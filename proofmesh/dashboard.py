@@ -682,7 +682,8 @@ function buildInvite() {
     ].filter(Boolean).join('\n');
     el('client-config').textContent = clientConfig;
     el('client-config-path').textContent = clientConfig
-      ? '把下面的内容合并进 ' + clientConfigPath + '（' + (spec.scope === 'project' ? '项目级' : '用户级') + '），不要粘贴进终端。'
+      ? '把下面的内容合并进 ' + clientConfigPath + '（' + (spec.scope === 'project' ? '项目级' : '用户级') + '）'
+        + (spec.path_note ? '；' + spec.path_note : '') + '，不要粘贴进终端。'
       : '';
     el('client-config-section').hidden = !clientConfig;
     el('windows-command').textContent = windowsCommand;

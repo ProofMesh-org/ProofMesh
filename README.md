@@ -66,11 +66,11 @@ flowchart LR
 
 每个节点都是闭合命题，默认 25 分钟租约到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
 
-## 支持 18 种 Agent 客户端
+## 支持 36 种 Agent 客户端
 
 内置客户端注册表与配置生成器，遵守**令牌不落盘**原则（支持环境变量或 `0600` 私有 `--token-file`）：
 
-`codex` · `claude-code` · `cursor` · `gemini-cli` · `antigravity` · `qwen-code` · `opencode` · `vscode-copilot` · `cline` · `roo-code` · `continue` · `goose` · `zed` · `kimi-code` · `copilot-cli` · `iflow` · `minimax-code` · `deepseek-harness`
+`codex` · `claude-code` · `cursor` · `gemini-cli` · `qwen-code` · `opencode` · `vscode-copilot` · `cline` · `roo-code` · `continue` · `goose` · `zed` · `kimi-code` · `copilot-cli` · `iflow` · `antigravity` · `minimax-code` · `deepseek-harness` · `claude-desktop` · `windsurf` · `kiro` · `junie` · `visual-studio` · `crush` · `amp` · `factory-droid` · `warp` · `5ire` · `jan` · `librechat` · `kilo-code` · `augment-code` · `trae` · `qoder` · `codebuddy` · `comate`
 
 ```sh
 proofmesh clients

@@ -44,6 +44,7 @@ class Client:
     transport: str  # preferred transport: "command", "remote" or "stdio"
     harness: str = ""
     config_path: str = ""
+    path_note: str = ""
     scope: str = "user"
     root: tuple[str, ...] = ("mcpServers",)
     remote_entry: dict | None = None
@@ -342,6 +343,253 @@ CLIENTS = (
              "工具名带前缀 mcp__proofmesh__（如 mcp__proofmesh__claim_next_node）。"
              "0.2.2-rc.5 没有 MCP 设置 GUI，改动后需重启 DSH。",
     ),
+    Client(
+        id="claude-desktop",
+        label="Claude Desktop",
+        docs="https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop",
+        transport="stdio",
+        harness="claude-desktop",
+        config_path="~/Library/Application Support/Claude/claude_desktop_config.json",
+        path_note="Windows: %APPDATA%\\Claude\\claude_desktop_config.json；"
+                  "Linux: ~/.config/Claude/claude_desktop_config.json",
+        scope="user",
+        stdio_entry={"command": STDIO_PROXY},
+        note="只有用户级配置：macOS ~/Library/Application Support/Claude/claude_desktop_config.json，"
+             "Windows %APPDATA%\\Claude\\claude_desktop_config.json，Linux ~/.config/Claude/claude_desktop_config.json。"
+             "配置文件不支持远程地址（远程连接在设置里的 Connectors 完成），改完必须完全退出并重启；"
+             "桌面端不继承 shell 环境变量，建议配合 --token-file。",
+    ),
+    Client(
+        id="windsurf",
+        label="Windsurf",
+        docs="https://docs.devin.ai/windsurf/plugins/cascade/mcp",
+        transport="remote",
+        config_path="~/.codeium/windsurf/mcp_config.json",
+        scope="user",
+        remote_entry={"serverUrl": URL, "headers": {"Authorization": "Bearer ${env:" + TOKEN + "}"}},
+        stdio_entry={"command": STDIO_PROXY},
+        note="远程字段是 serverUrl（也接受 url），headers 支持 ${env:VAR}；改完在 MCP 面板点刷新。"
+             "编辑器发现用 ~/.codeium/windsurf/mcp_config.json，Cortex 侧文件是 ~/.config/devin/mcp_config.json。",
+    ),
+    Client(
+        id="kiro",
+        label="Kiro",
+        docs="https://kiro.dev/docs/mcp/configuration/",
+        transport="remote",
+        config_path="~/.kiro/settings/mcp.json",
+        scope="user",
+        remote_entry={"url": URL, "headers": {"Authorization": "Bearer ${" + TOKEN + "}"}},
+        stdio_entry={"command": STDIO_PROXY},
+        note="项目级 .kiro/settings/mcp.json 优先于用户级；${VAR} 只展开在 MCP 已批准环境变量列表中的名字；"
+             "远程要求 https（localhost 例外），保存后热重载。",
+    ),
+    Client(
+        id="junie",
+        label="JetBrains Junie",
+        docs="https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html",
+        transport="stdio",
+        config_path="~/.junie/mcp/mcp.json",
+        scope="user",
+        stdio_entry={"command": STDIO_PROXY},
+        note="IDE 与 CLI 共用该 JSON（项目级 .junie/mcp/mcp.json）；headers 未文档化环境变量插值，默认走 stdio 代理。"
+             "IDE 里还需在 Tools | AI Assistant | Agents 勾选 Pass custom MCP servers。",
+    ),
+    Client(
+        id="visual-studio",
+        label="Visual Studio + Copilot",
+        docs="https://learn.microsoft.com/en-us/visualstudio/ide/mcp-servers",
+        transport="stdio",
+        harness="visual-studio",
+        config_path=".mcp.json",
+        scope="project",
+        root=("servers",),
+        stdio_entry={"type": "stdio", "command": STDIO_PROXY},
+        note="用户级 %USERPROFILE%\\.mcp.json，解决方案级 <SOLUTIONDIR>\\.mcp.json，顶层键是 servers。"
+             "请求头用的是 inputs/promptString 而不是环境变量，默认走 stdio 代理；新服务器的工具默认禁用，"
+             "需在 chat 的 Tools 里开启。",
+    ),
+    Client(
+        id="crush",
+        label="Crush",
+        docs="https://github.com/charmbracelet/crush/blob/main/docs/config/README.md",
+        transport="remote",
+        harness="crush",
+        config_path="~/.config/crush/crush.json",
+        scope="user",
+        root=("mcp",),
+        remote_entry={"type": "http", "url": URL, "headers": {"Authorization": "Bearer ${" + TOKEN + "}"}},
+        stdio_entry={"type": "stdio", "command": STDIO_PROXY},
+        note="JSON 配置仍受支持（新的 crushrc 是启动时执行的 Bash）；headers 做 shell 展开，令牌不落盘。"
+             "项目级 .crush.json / crush.json 优先。",
+    ),
+    Client(
+        id="amp",
+        label="Amp",
+        docs="https://ampcode.com/docs/customize/mcp",
+        transport="remote",
+        harness="amp",
+        config_path="~/.config/amp/settings.json",
+        scope="user",
+        root=("amp.mcpServers",),
+        remote_entry={"url": URL, "headers": {"Authorization": "Bearer ${" + TOKEN + "}"}},
+        stdio_entry={"command": STDIO_PROXY},
+        note="工作区 .amp/settings.json 可从当前目录向上覆盖；headers 支持 ${VAR}。"
+             "注意用 amp mcp remote 定义的 Authorization 会被服务端拒绝，本地 settings 条目不受影响。",
+    ),
+    Client(
+        id="factory-droid",
+        label="Factory Droid",
+        docs="https://docs.factory.com/harness/mcp",
+        transport="remote",
+        config_path="~/.factory/mcp.json",
+        scope="user",
+        remote_entry={"type": "http", "url": URL, "headers": {"Authorization": "Bearer ${" + TOKEN + "}"}},
+        stdio_entry={"command": STDIO_PROXY},
+        note="项目级 .factory/mcp.json 也可用（folder / project 两级合并）；${VAR} 只支持精确匹配、没有默认值语法，"
+             "变量缺失时连接失败。",
+    ),
+    Client(
+        id="warp",
+        label="Warp",
+        docs="https://docs.warp.dev/agents/capabilities/mcp/",
+        transport="stdio",
+        config_path="~/.warp/.mcp.json",
+        path_note="Windows: %USERPROFILE%\\.warp\\.mcp.json",
+        scope="user",
+        stdio_entry={"command": STDIO_PROXY},
+        note="App 与 Agent CLI 配置独立：App 用 ~/.warp/.mcp.json（项目级 .warp/.mcp.json），CLI 用 ~/.warp_cli/.mcp.json；"
+             "headers 的变量插值未文档化，默认走 stdio 代理。",
+    ),
+    Client(
+        id="5ire",
+        label="5ire",
+        docs="https://5ire.app/docs",
+        transport="stdio",
+        harness="other",
+        config_path="~/Library/Application Support/5ire/mcp.json",
+        path_note="Windows: %APPDATA%\\5ire\\mcp.json；Linux: ~/.config/5ire/mcp.json",
+        scope="user",
+        stdio_entry={"command": STDIO_PROXY, "isActive": True},
+        note="配置文件在 userData 下：macOS ~/Library/Application Support/5ire/mcp.json，"
+             "Windows %APPDATA%\\5ire\\mcp.json，Linux ~/.config/5ire/mcp.json。headers 不做环境变量展开，"
+             "默认走 stdio 代理；漏掉 isActive 不会自动连接。",
+    ),
+    Client(
+        id="jan",
+        label="Jan",
+        docs="https://docs.jan.ai/desktop/integrations/mcp-servers",
+        transport="stdio",
+        harness="other",
+        config_path="~/Library/Application Support/Jan/data/mcp_config.json",
+        path_note="Windows: %APPDATA%\\Jan\\data\\mcp_config.json；"
+                  "Linux: ~/.local/share/Jan/data/mcp_config.json",
+        scope="user",
+        stdio_entry={"command": STDIO_PROXY, "active": True},
+        note="配置在 Jan 数据目录：macOS ~/Library/Application Support/Jan/data/mcp_config.json，"
+             "Windows %APPDATA%\\Jan\\data\\mcp_config.json，Linux ~/.local/share/Jan/data/mcp_config.json。"
+             "headers 不展开环境变量，默认走 stdio 代理；args 必填，active 为 true 才会连接。",
+    ),
+    Client(
+        id="librechat",
+        label="LibreChat",
+        docs="https://www.librechat.ai/docs/configuration/librechat_yaml/object_structure/mcp_servers",
+        transport="remote",
+        harness="other",
+        config_path="librechat.yaml",
+        scope="project",
+        remote_yaml=(
+            "mcpServers:\n"
+            "  proofmesh:\n"
+            "    type: streamable-http\n"
+            "    url: " + URL + "\n"
+            "    headers:\n"
+            "      Authorization: 'Bearer ${" + TOKEN + "}'\n"
+        ),
+        stdio_yaml=(
+            "mcpServers:\n"
+            "  proofmesh:\n"
+            "    type: stdio\n"
+            "    command: " + STDIO_PROXY + "\n"
+            "    args:\n"
+            "      - --url\n"
+            "      - " + URL + "\n"
+        ),
+        note="项目根 librechat.yaml（容器挂到 /app/librechat.yaml）；${ENV_VAR} 从 .env 读取，令牌不落盘。"
+             "改完需重启，内网或 Docker 地址要配 mcpSettings.allowedAddresses。",
+    ),
+    Client(
+        id="kilo-code",
+        label="Kilo Code",
+        docs="https://kilo.ai/docs/automate/mcp/using-in-kilo-code",
+        transport="remote",
+        config_path="~/.config/kilo/kilo.jsonc",
+        scope="user",
+        root=("mcp",),
+        remote_entry={"type": "remote", "url": URL,
+                      "headers": {"Authorization": "Bearer {env:" + TOKEN + "}"}, "enabled": True},
+        stdio_entry={"type": "local", "command": [STDIO_PROXY]},
+        note="新版 kilo.jsonc 用 mcp 键（type: remote/local、command 为数组、环境变量键叫 environment），"
+             "配置里用 {env:VAR} 引用环境变量；"
+             "旧版 mcp_settings.json / .kilocode/mcp.json 用 mcpServers + streamable-http，两套互不兼容。",
+    ),
+    Client(
+        id="augment-code",
+        label="Augment Code",
+        docs="https://docs.augmentcode.com/cli/integrations",
+        transport="remote",
+        config_path="~/.augment/settings.json",
+        scope="user",
+        remote_entry={"type": "http", "url": URL, "headers": {"Authorization": "Bearer ${" + TOKEN + "}"}},
+        stdio_entry={"command": STDIO_PROXY},
+        note="项目级 .augment/settings.json，本地私有 .augment/settings.local.json；VS Code/JetBrains 扩展走设置面板的 "
+             "Import from JSON，与 CLI 的 settings.json 是两条路径。远程 type 必须写 http（SSE 才写 sse）。",
+    ),
+    Client(
+        id="trae",
+        label="Trae",
+        docs="https://docs.trae.ai/ide/add-mcp-servers",
+        transport="stdio",
+        config_path=".trae/mcp.json",
+        scope="project",
+        stdio_entry={"command": STDIO_PROXY},
+        note="项目级配置需先在 设置 > MCP 启用项目级 MCP；用户级由界面写入，官方未给绝对路径。"
+             "头里只认 ${workspaceFolder}，不支持环境变量，因此默认走 stdio 代理；命令本身不能含空格，"
+             "代理名不带路径可直接命中。",
+    ),
+    Client(
+        id="qoder",
+        label="Qoder",
+        docs="https://docs.qoder.cn/user-guide/guide-for-using-mcp",
+        transport="stdio",
+        config_path="~/.qoder-cn/mcp.json",
+        scope="user",
+        stdio_entry={"command": STDIO_PROXY},
+        note="Qoder CN（原通义灵码 Lingma，官方已更名）用户级 ~/.qoder-cn/mcp.json；国际版 IDE 未给配置文件路径，"
+             "只在界面里添加。IDE 的远程条目只写 url（SSE 加 type: sse），headers 仅 CLI 文档给出，默认走 stdio 代理。",
+    ),
+    Client(
+        id="codebuddy",
+        label="CodeBuddy",
+        docs="https://www.codebuddy.cn/docs/cli/mcp",
+        transport="remote",
+        config_path="~/.codebuddy/.mcp.json",
+        scope="user",
+        remote_entry={"type": "http", "url": URL, "headers": {"Authorization": "Bearer ${" + TOKEN + "}"}},
+        stdio_entry={"type": "stdio", "command": STDIO_PROXY},
+        note="CLI 写 ~/.codebuddy/.mcp.json（旧 mcp.json 已废弃），项目级 <root>/.mcp.json 优先；"
+             "支持 ${VAR} 与 ${VAR:-default}。IDE 与 CLI 的配置互不读取。",
+    ),
+    Client(
+        id="comate",
+        label="Baidu Comate",
+        docs="https://cloud.baidu.com/doc/COMATE/s/3msr9pbuy",
+        transport="stdio",
+        config_path="~/.comate/mcp.json",
+        scope="user",
+        stdio_entry={"command": STDIO_PROXY},
+        note="全局 ~/.comate/mcp.json，项目级 .comate/mcp.json，两份不会自动合并。官方只给 stdio 示例，"
+             "远程条目的字段名未文档化，默认走 stdio 代理。",
+    ),
 )
 
 _BY_ID = {client.id: client for client in CLIENTS}
@@ -557,9 +805,12 @@ def command_line(argv, shell="posix"):
 
 
 def config_hint(client):
-    if client.config_path:
-        return f"{client.config_path}（{client.scope}）"
-    return ""
+    if not client.config_path:
+        return ""
+    hint = f"{client.config_path}（{client.scope}）"
+    if client.path_note:
+        hint += f"；{client.path_note}"
+    return hint
 
 
 def invite_clients(token_env=DEFAULT_TOKEN_ENV):
@@ -569,7 +820,8 @@ def invite_clients(token_env=DEFAULT_TOKEN_ENV):
         mode = "stdio" if client.transport == "stdio" else "remote"
         rendered = render(client, mode, url=URL, token_env=token_env)
         spec = {"id": client.id, "label": client.label, "harness": client.harness_id,
-                "path": client.config_path, "scope": client.scope, "transport": client.transport}
+                "path": client.config_path, "path_note": client.path_note,
+                "scope": client.scope, "transport": client.transport}
         if rendered["kind"] == "argv":
             spec.update(kind="command", argv=rendered["payload"])
         else:
