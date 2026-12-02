@@ -112,6 +112,81 @@ def test_stdio_mcp(tmp_path, mode):
     assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
 
 
+def test_stdio_reads_token_from_a_private_file(tmp_path, monkeypatch):
+    token = os.urandom(16).hex()
+    secret = tmp_path / "member-token"
+    secret.write_text(token + "\n", encoding="utf-8")
+    os.chmod(secret, 0o600)
+    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+    messages = [rpc("initialize"), rpc("tools/list", id=2)]
+    with live(tmp_path, token) as (base, _):
+        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
+                               "--token-file", str(secret)], text=True, encoding="utf-8",
+                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
+                              check=True, timeout=10)
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [r["id"] for r in replies] == [1, 2]
+    missing = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
+                              "--token-file", str(tmp_path / "absent")],
+                             text=True, encoding="utf-8", capture_output=True, input="")
+    assert missing.returncode != 0 and "token file" in missing.stderr
+
+
+def test_stdio_honours_a_custom_token_variable(tmp_path, monkeypatch):
+    token = os.urandom(16).hex()
+    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+    monkeypatch.setenv("MESH_TOKEN", token)
+    messages = [rpc("initialize"), rpc("tools/list", id=2)]
+    with live(tmp_path, token) as (base, _):
+        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
+                               "--token-env", "MESH_TOKEN"], text=True, encoding="utf-8",
+                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
+                              check=True, timeout=10)
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [r["id"] for r in replies] == [1, 2]
+    assert not [r for r in replies if "error" in r]
+    # A missing variable must fail closed instead of silently sending no token.
+    monkeypatch.delenv("MESH_TOKEN")
+    with live(tmp_path, token) as (base, _):
+        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
+                               "--token-env", "MESH_TOKEN"], text=True, encoding="utf-8",
+                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
+                              check=True, timeout=10)
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert any("error" in r for r in replies)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits only")
+def test_stdio_rejects_a_group_readable_token_file(tmp_path, monkeypatch):
+    token = os.urandom(16).hex()
+    secret = tmp_path / "member-token"
+    secret.write_text(token + "\n", encoding="utf-8")
+    os.chmod(secret, 0o644)
+    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+    messages = [rpc("initialize")]
+    with live(tmp_path, token) as (base, _):
+        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
+                               "--token-file", str(secret)], text=True, encoding="utf-8",
+                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n")
+        assert proc.returncode != 0 and "chmod 600" in proc.stderr
+        os.chmod(secret, 0o600)
+        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
+                               "--token-file", str(secret)], text=True, encoding="utf-8",
+                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
+                              check=True)
+    assert json.loads(proc.stdout.splitlines()[0])["id"] == 1
+
+
+def test_stdio_rejects_an_invalid_token_variable():
+    proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", "http://127.0.0.1:1/mcp",
+                           "--token-env", "TO-KEN"], text=True, encoding="utf-8",
+                          capture_output=True, input="")
+    assert proc.returncode == 2 and "shell identifier" in proc.stderr
+    proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", "http://127.0.0.1:1/mcp",
+                           "--token-env", "令牌"], text=True, encoding="utf-8", capture_output=True, input="")
+    assert proc.returncode == 2
+
+
 def test_namespaces_hoist_imports_and_normalize():
     common = dict(statement="True", verified_body="by trivial", status="VERIFIED")
     nodes = [{**common, "node_id": "root", "parent_node_id": None, "status": "DECOMPOSED",

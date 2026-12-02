@@ -60,7 +60,7 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 【接入信息】
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
-- 我的模型与客户端：model_id=[实际规范模型 ID，例如 gpt-5.4]，harness=[codex / claude-code / cursor]
+- 我的模型与客户端：model_id=[实际规范模型 ID，例如 gpt-5.4]，harness=[proofmesh clients 输出的 HARNESS 列]
 - 任务范围：[留空表示由 Host 自动跨题派发；或填指定 task_id]
 
 只使用成员已注册的 ProofMesh MCP 工具。工具缺失或认证失败时提醒成员检查本机设置。

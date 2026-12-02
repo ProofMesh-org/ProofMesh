@@ -2,7 +2,7 @@
 
 **想直接开工？** 证明成员、拆题人和服务器管理员各有一段可复制的 Agent 提示词。[按角色上手](ROLE_GUIDES.md)
 
-从管理员处取得私有 MCP URL 和成员令牌，参与指定任务时再取得任务 ID。下面使用本机演示 URL，远端部署时替换为团队 HTTPS 地址。请通过环境变量或客户端私有配置传入令牌。演示任务 ID 为 `even_sum_bound`。通过 HTTP 或 stdio 代理使用远端 verifier 时，成员电脑无需安装 Lean。
+从管理员处取得私有 MCP URL 和成员令牌，参与指定任务时再取得任务 ID。各客户端的注册片段可用 `proofmesh connect --client <id>` 生成。下面使用本机演示 URL，远端部署时替换为团队 HTTPS 地址。请通过环境变量或客户端私有配置传入令牌。演示任务 ID 为 `even_sum_bound`。通过 HTTP 或 stdio 代理使用远端 verifier 时，成员电脑无需安装 Lean。
 
 ## L1 验证环境
 
@@ -100,6 +100,37 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
   }
 }
 ```
+
+## 更多客户端
+
+除上面三家之外，注册表还收录了下列客户端。先 `proofmesh clients` 查 id，再让生成器给出该客户端的注册片段：
+
+```sh
+proofmesh clients
+proofmesh connect --client gemini-cli
+proofmesh connect --client continue --json
+```
+
+| `--client` | 客户端 | 默认传输 | 注册位置 |
+| :--- | :--- | :--- | :--- |
+| `gemini-cli` | Gemini CLI | stdio 代理 | `~/.gemini/settings.json` |
+| `qwen-code` | Qwen Code | stdio 代理 | `~/.qwen/settings.json` |
+| `opencode` | OpenCode | Streamable HTTP | `opencode.json` |
+| `vscode-copilot` | VS Code + GitHub Copilot | Streamable HTTP | `.vscode/mcp.json` |
+| `cline` | Cline | stdio 代理 | `cline_mcp_settings.json` |
+| `roo-code` | Roo Code | Streamable HTTP | `.roo/mcp.json` |
+| `continue` | Continue | Streamable HTTP | `~/.continue/config.yaml` |
+| `goose` | goose | stdio 代理 | `~/.config/goose/config.yaml` |
+| `zed` | Zed | stdio 代理 | `~/.config/zed/settings.json` |
+| `kimi-code` | Kimi Code | Streamable HTTP | `~/.kimi-code/mcp.json` |
+| `copilot-cli` | GitHub Copilot CLI | Streamable HTTP | `~/.copilot/mcp-config.json` |
+| `iflow` | iFlow CLI | stdio 代理 | `~/.iflow/settings.json` |
+
+三条通用规则：
+
+- **令牌不落盘**：只有客户端文档确认能在 HTTP 头里展开环境变量时，注册表才写远程条目；否则一律使用本地 stdio 代理。代理默认从 `PROOFMESH_TOKEN` 读取令牌，可用 `--token-env` 换成别的变量名（默认名不会写进配置，保证与邀请页固定的发布版兼容；自定义变量名与 `--token-file` 需要包含本改动的版本）；IDE 或图形客户端拿不到 shell 环境变量时，用 `--token-file ~/.config/proofmesh/token` 指向一个 `0600` 私有文件，绝不要把令牌写进客户端配置。
+- **`harness` 用注册表里的值**：认领时填 `proofmesh clients --json` 中的 `harness` 字段。VS Code Copilot 上报 `github-copilot`，Copilot CLI 上报 `github-copilot-cli`，多数客户端与 `--client` 相同；写错会被服务端以 400 拒绝。
+- **字段差异由生成器处理**：OpenCode V2 的 `mcp.servers` 与 `oauth:false`、Continue 的 `requestOptions.headers` 列表格式、Cline 的 `streamableHttp` 与 Roo Code 的 `streamable-http`、Kimi Code 的 `bearerTokenEnvVar` 等都已写入注册表，不要手抄。
 
 ## 让 Host 选择节点
 

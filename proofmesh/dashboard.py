@@ -1,5 +1,9 @@
 """Host observatory and private blackboard. User-supplied values only enter DOM text nodes."""
 
+import json
+
+from . import clients as client_adapters
+
 PAGE = r"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ProofMesh · 协作黑板</title>
@@ -120,19 +124,21 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <section><h2>快速接入</h2><div class="invite-fields" id="invite-fields">
 <label>Host 基址<input id="invite-url" type="url" required></label>
 <label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option><option value="admin">Admin</option><option value="admin+verifier">Admin + Verifier</option></select></label>
-<label id="client-field">客户端<select id="invite-client"><option value="codex">Codex CLI（推荐）</option><option value="claude-code">Claude Code</option><option value="cursor">Cursor</option></select></label>
+<label id="client-field">客户端<select id="invite-client"></select></label>
 <label>成员 ID<input id="invite-member" placeholder="bob" maxlength="80"></label>
 <label id="model-field">模型 ID<input id="invite-model" value="gpt-5.4" maxlength="96"></label>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
 <p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
 <output id="invite-error"></output></section>
-<section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行</p><pre id="join-command"></pre></section>
+<section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。Windows 用户请用下方「Windows 注册命令」；配置类客户端直接合并配置文件即可，与操作系统无关。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 注册命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
+<section id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
 <p class="note">在服务端私密执行。将新凭据合入 Host 使用的名单并重启服务，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
 </div></main><script>
 const el = id => document.getElementById(id);
+const PM_CLIENTS = __PROOFMESH_CLIENTS__;
 const states = ['OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED'];
 let token = '', serial = 0, lastView = '', loading = false;
 function element(tag, text, className) {
@@ -549,6 +555,14 @@ function navigate() {
   update();
 }
 function shellQuote(value) { return "'" + value.replaceAll("'", "'\"'\"'") + "'"; }
+function quoteArg(value) {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : shellQuote(value);
+}
+function cmdQuote(value) {
+  if (value.includes('%'))
+    throw Error('参数含 %，cmd.exe 会把它当作环境变量展开；请改用 PowerShell 或换一个不含 % 的路径');
+  return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(value) ? value : '"' + value.replaceAll('"', '\\"') + '"';
+}
 function buildInvite() {
   const roles = el('invite-role').value.split('+'), verifier = roles.includes('verifier');
   const participant = roles[0] !== 'verifier', client = el('invite-client').value;
@@ -556,7 +570,7 @@ function buildInvite() {
   el('own-field').hidden = !verifier;
   const member = el('invite-member').value.trim() || 'bob', model = el('invite-model').value.trim() || 'gpt-5.4';
   const task = el('invite-task').value.trim();
-  const blocks = ['join-command','agent-prompt','admin-command'];
+  const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command'];
   try {
     const url = new URL(el('invite-url').value);
     if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
@@ -565,26 +579,28 @@ function buildInvite() {
     if (participant && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
     const base = url.href.replace(/\/+$/, ''), mcp = base + '/mcp';
-    const commands = [];
-    const launch = [];
+    const commands = [], launch = [], spec = PM_CLIENTS.find(item => item.id === client);
+    let clientConfig = '', clientConfigPath = '';
     if (participant) {
       commands.push('workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"');
     }
-    if (client === 'cursor' || verifier)
+    if ((spec && spec.kind === 'snippet' && spec.transport === 'stdio') || verifier)
       commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.10.0');
-    if (participant && client === 'codex')
-      commands.push('codex mcp add proofmesh --url ' + shellQuote(mcp) + ' --bearer-token-env-var PROOFMESH_TOKEN');
-    if (participant && client === 'claude-code') {
-      const config = {type:'http', url:mcp, headers:{Authorization:'Bearer ${PROOFMESH_TOKEN}'}};
-      commands.push('claude mcp add-json --scope user proofmesh ' + shellQuote(JSON.stringify(config)));
+    if (participant && spec) {
+      if (spec.kind === 'command') {
+        commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
+      } else {
+        clientConfig = spec.snippet.replaceAll('__URL__', mcp);
+        clientConfigPath = spec.path;
+      }
     }
-    if (participant && client === 'cursor') {
-      const config = {command:'proofmesh-mcp-stdio', args:['--url',mcp]};
-      const script = ['import json, pathlib, sys', 'p = pathlib.Path(".cursor/mcp.json")',
-        'p.parent.mkdir(exist_ok=True)', 'd = json.loads(p.read_text()) if p.exists() else {}',
-        'd.setdefault("mcpServers", {})["proofmesh"] = json.loads(sys.argv[1])',
-        'p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\\n")'].join('\n');
-      commands.push('python3 -c ' + shellQuote(script) + ' ' + shellQuote(JSON.stringify(config)));
+    let windowsCommand = '';
+    if (participant && spec && spec.kind === 'command') {
+      try {
+        windowsCommand = spec.argv.map(part => cmdQuote(part.replaceAll('__URL__', mcp))).join(' ');
+      } catch (e) {
+        windowsCommand = '# ' + e.message;
+      }
     }
     if (roles.includes('prover') && client === 'claude-code')
       launch.push('claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"');
@@ -609,14 +625,14 @@ function buildInvite() {
       '- 实时集群大屏：' + base + '/live',
       '- 我的成员 ID：' + member + '（角色：' + roleLabel + '）'
     ];
-    if (participant) lines.push('- 模型与客户端：model_id=' + model + '，harness=' + client);
+    if (participant) lines.push('- 模型与客户端：model_id=' + model + '，harness=' + (spec ? spec.harness : client));
     if (participant && task) lines.push('- 指定任务 ID：' + task);
     lines.push('', '只使用已注册的 ProofMesh MCP 工具。工具缺失或认证失败时，请成员在本机审核接入设置。PROOFMESH_TOKEN 由成员管理。');
     if (roles.includes('prover')) {
       lines.push(
         '',
         '【第 2 步：Prover 证明工作流（全流程通过 proofmesh MCP 工具完成）】',
-        '1. 领题：调用 claim_next_node，参数填 agent_id="' + member + '"（多窗口可用 "' + member + ':窗口名"）、model_id="' + model + '"、harness="' + client + '"、harness_version="unknown"' +
+        '1. 领题：调用 claim_next_node，参数填 agent_id="' + member + '"（多窗口可用 "' + member + ':窗口名"）、model_id="' + model + '"、harness="' + (spec ? spec.harness : client) + '"、harness_version="unknown"' +
           (task ? '、task_ids=' + JSON.stringify([task]) : '（留空即由 Host 按公平权重与依赖自动跨题派发）') + '。请传当前模型准确的规范 model_id，可用 get_model_tiers 核对档位。若返回 dispatched=false，请汇报 reason 与被最低档位挡住的节点数。',
         '2. 阅读冻结上下文：拿到返回的 node_id、template（含冻结定理签名与可用 import）、planner_guidance（Planner 权威数学思路）、depends_on（可直接按节点 ID 引用的前置假设）和 shared_prelude（通过 ProofMesh.Shared.<名称> 引用）。',
         'task_bulletin 只含权威公告。untrusted_notes_count 给出同伴笔记数，按需调用 list_notes；用 post_note 分享 Mathlib 4.36.0 引理名（mathlib_tip）、可复用思路（proof_idea）、阻塞（blocker）或问题（question）。',
@@ -648,6 +664,13 @@ function buildInvite() {
       workerCommand ? '# 请在独立终端运行 Verifier' : '',
       workerCommand
     ].filter(Boolean).join('\n');
+    el('client-config').textContent = clientConfig;
+    el('client-config-path').textContent = clientConfig
+      ? '把下面的内容合并进 ' + clientConfigPath + '（' + (spec.scope === 'project' ? '项目级' : '用户级') + '），不要粘贴进终端。'
+      : '';
+    el('client-config-section').hidden = !clientConfig;
+    el('windows-command').textContent = windowsCommand;
+    el('windows-command-section').hidden = !windowsCommand;
     el('agent-prompt').textContent = lines.join('\n');
     const flags = {admin:'--admins',planner:'--planner',prover:'--provers',verifier:'--verifiers'};
     el('admin-command').textContent = 'proofmesh init-tokens ' + roles.map(r => flags[r] + ' ' + shellQuote(member)).join(' ') +
@@ -840,6 +863,12 @@ el('auth').onsubmit = e => {
 };
 bindWorkbench();
 el('reload-page').onclick = () => window.location.reload();
+for (const client of PM_CLIENTS) {
+  const option = document.createElement('option');
+  option.value = client.id;
+  option.textContent = client.label + (client.id === 'codex' ? '（推荐）' : '');
+  el('invite-client').appendChild(option);
+}
 el('invite-url').value = window.location.origin;
 el('invite-fields').oninput = buildInvite;
 for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(b.dataset.copy);
@@ -849,3 +878,6 @@ navigate();
 setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
+
+PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
+                    json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))

@@ -4,8 +4,10 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
+from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, build_opener
 
@@ -31,12 +33,39 @@ def remote(url, token, message):
         return (None if response.status == 202 else json.load(response)), meta
 
 
+_TOKEN_ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def token_env_name(value):
+    if not _TOKEN_ENV.fullmatch(value or ""):
+        raise argparse.ArgumentTypeError("--token-env must be an ASCII shell identifier")
+    return value
+
+
+def read_token_file(path):
+    candidate = Path(path).expanduser()
+    try:
+        with candidate.open("rb") as stream:
+            if sys.platform != "win32" and os.fstat(stream.fileno()).st_mode & 0o077:
+                raise ValueError(f"token file is group/world accessible; run chmod 600 {candidate}")
+            token = stream.read().decode("utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"cannot read token file: {exc}") from exc
+    if not token:
+        raise ValueError("token file is empty")
+    return token
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--db")
     mode.add_argument("--url")
-    parser.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    parser.add_argument("--token", default=None)
+    parser.add_argument("--token-env", default="PROOFMESH_TOKEN", type=token_env_name,
+                        help="environment variable holding the member token")
+    parser.add_argument("--token-file", type=Path,
+                        help="read the member token from a private file instead of the environment")
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
@@ -47,6 +76,13 @@ def main():
         parser.error("--max-minutes must be finite and non-negative")
     if args.max_calls is not None and args.max_calls < 0:
         parser.error("--max-calls must be non-negative")
+    if args.token_file is not None:
+        try:
+            args.token = read_token_file(args.token_file)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.token is None:
+        args.token = os.getenv(args.token_env)
     started = time.monotonic()
     calls = 0
     last_tools_hash = None

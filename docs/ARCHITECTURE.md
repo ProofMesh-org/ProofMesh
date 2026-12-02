@@ -64,6 +64,17 @@ Planner 可直接用 MCP 完成整个任务：
 
 失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_HYPOTHESIS`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
 
+## 客户端接入
+
+`proofmesh/clients.py` 是客户端注册表的唯一来源：`proofmesh clients`、`proofmesh connect`、公开邀请页和接入文档都由它渲染。新增客户端时只改注册表并补一条测试，不要在页面或文档里另写分支。
+
+注册表的不变量：
+
+- **令牌不落盘**。只有客户端文档确认能在 HTTP 头里展开环境变量时才生成远程条目，否则生成 `proofmesh-mcp-stdio` 本地代理；代理从 `PROOFMESH_TOKEN` 读取令牌（`--token-env` 可改变量名），或用 `--token-file` 指向 0600 私有文件。默认只输出发布版已支持的参数，`--token-env`（自定义变量名）与 `--token-file` 仅在显式请求时追加。
+- **`harness` 必须是 `attribution.HARNESS_NAMES` 中的名字**，可以与客户端 id 不同（VS Code Copilot 上报 `github-copilot`，Copilot CLI 上报 `github-copilot-cli`）；认领时填错会被服务端以 400 拒绝。
+- **只收录有官方文档依据的客户端**；文档未核实的字段不生成，改用 stdio 代理，并在 `note` 里写明原因。
+- 每个客户端都保留 stdio 回退，因为 stdio 是 MCP 客户端唯一普遍支持的传输。
+
 ## 任务公告
 
 `GET /api/tasks/<task_id>/notes` 和 `POST /api/tasks/<task_id>/notes` 与同名 MCP 操作共用服务。Prover、Planner、Admin 可读写，Verifier 单角色无法访问。每条正文清理控制字符后限 2048 个 UTF-8 字节。服务在同一写事务中校验节点归属、检查每任务 500 条上限、插入公告并更新成员在线记录。作者与权限来自认证身份。Prover 公告标为 `untrusted_peer`，Planner 和 Admin 公告标为 `authoritative`，后两种角色可使用 `planner_broadcast`。

@@ -107,13 +107,24 @@ async function check() {
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
     await page.locator('#invite-task').fill('second');
-    for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor','proofmesh-mcp-stdio']]) {
+    for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor',null],['continue',null]]) {
       await page.locator('#invite-client').selectOption(client);
-      assert((await page.locator('#join-command').textContent()).includes(command));
+      const setup = await page.locator('#join-command').textContent();
+      const config = await page.locator('#client-config').textContent();
+      const configSection = page.locator('#client-config-section');
+      assert(setup.includes('/tmp/proofmesh-sandbox'));
+      if (command) {
+        assert(setup.includes(command));
+        assert(await configSection.isHidden());
+        assert.equal(config, '');
+      } else {
+        assert(!setup.includes('mcpServers') && !setup.includes('- name: proofmesh'));
+        assert(await configSection.isVisible());
+        assert(config.includes(client === 'continue' ? 'mcpServers:' : '"mcpServers"'));
+        assert((await page.locator('#client-config-path').textContent()).includes(client === 'continue' ? '.continue/config.yaml' : '.cursor/mcp.json'));
+      }
       const promptText = await page.locator('#agent-prompt').textContent();
       assert(!/pip install|codex mcp add|claude mcp add-json/.test(promptText));
-      const setup = await page.locator('#join-command').textContent();
-      assert(setup.includes('/tmp/proofmesh-sandbox'));
       if (client === 'claude-code') assert(setup.includes('--disallowedTools') && setup.includes('mcp__proofmesh__*'));
       if (client === 'codex') assert(setup.includes('--sandbox read-only') && setup.includes('--disable shell_tool'));
       if (client === 'cursor') assert(setup.includes('ProofMesh.git@v2.10.0'));
@@ -124,6 +135,17 @@ async function check() {
       assert(promptText.includes('propose_replan'));
       assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
     }
+    await page.locator('#invite-client').selectOption('codex');
+    await page.locator('#invite-url').fill('https://team.example.org/proofmesh');
+    const windowsCommand = await page.locator('#windows-command').textContent();
+    assert(windowsCommand.startsWith('codex mcp add proofmesh --url https://team.example.org/proofmesh/mcp'));
+    assert(!windowsCommand.includes("'"));
+    assert(await page.locator('#windows-command-section').isVisible());
+    await page.locator('#invite-client').selectOption('claude-code');
+    assert((await page.locator('#windows-command').textContent()).includes('scope user proofmesh "'));
+    await page.locator('#invite-client').selectOption('cursor');
+    assert(await page.locator('#windows-command-section').isHidden());
+    await page.locator('#invite-url').fill(base);
     for (const role of ['planner', 'planner+verifier', 'prover+verifier', 'verifier']) {
       await page.locator('#invite-role').selectOption(role);
       if (role.startsWith('planner')) {
@@ -140,10 +162,18 @@ async function check() {
       assert(admin.includes("'bob'") && admin.includes('proofmesh init-tokens'));
       assert(!(await page.locator('#invite').textContent()).includes(credential));
     }
+    await page.locator('#invite-client').selectOption('cursor');
     await page.locator('[data-copy="join-command"]').click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#join-command').textContent());
+    await page.locator('[data-copy="client-config"]').click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#client-config').textContent());
+    await page.locator('#invite-client').selectOption('codex');
+    await page.locator('[data-copy="windows-command"]').click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#windows-command').textContent());
     await page.locator('#invite-url').fill('https://name:private@example.invalid');
     assert(await page.locator('[data-copy="join-command"]').isDisabled());
+    assert(await page.locator('[data-copy="client-config"]').isDisabled());
+    assert(await page.locator('[data-copy="windows-command"]').isDisabled());
     const panel = page.locator('#admin-invites-panel');
     await panel.waitFor();
     assert.equal(await panel.locator('#create-uses').inputValue(), '20');

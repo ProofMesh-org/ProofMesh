@@ -225,7 +225,7 @@ def test_dashboard_dom_integrity():
     parser.feed(PAGE)
     assert len(parser.ids) == len(set(parser.ids))
     assert {"identity", "tasks", "counts", "progress", "nodes", "prelude", "runs", "cache",
-            "copy-proof", "copy-credits", "download"} <= set(parser.ids)
+            "copy-proof", "copy-credits", "download", "client-config", "client-config-section"} <= set(parser.ids)
     for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert sink not in PAGE
     for required in ("role === 'planner'", "n.status === 'LEASED'", "'/guidance'", "'/release'",

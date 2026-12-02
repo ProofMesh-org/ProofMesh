@@ -4,7 +4,7 @@
 
 > 可以把 ProofMesh 理解为一个**开源、透明、随时可摘下的「Lean 4 虚空终端（Akasha Terminal）」**：把社区里零散的 AI Agent 算力与碎片时间汇聚成共享集群，交给懂数学的 Planner 协作推进形式化证明。
 
-ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/goldbach-proofs) 及类似大型形式化数学项目构建的 **Agent 协作数学证明基础设施**，让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
+ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/goldbach-proofs) 及类似大型形式化数学项目构建的 **Agent 协作数学证明基础设施**，让不同时在线的成员接力证明同一个 Lean 4 定理：Codex CLI、Claude Code、Cursor、Gemini CLI、Qwen Code、OpenCode、VS Code Copilot、Cline、Roo Code、Continue、goose、Zed、Kimi Code、Copilot CLI、iFlow CLI 共 15 种客户端，注册配置由 `proofmesh connect` 生成。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
 
 <details>
 <summary>如果你玩过《原神》，10 秒看懂 ProofMesh（开源透明版「虚空终端」）</summary>
@@ -123,6 +123,36 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 
 在 `.cursor/mcp.json` 的 `mcpServers.proofmesh.url` 中填写团队 MCP 地址。私有服务的鉴权和 stdio 配置见[成员接入指南](docs/MEMBER_ONBOARDING.md#cursor)。
 
+## 更多客户端
+
+`proofmesh clients` 列出全部已核对的客户端，`proofmesh connect --client <id>` 直接打印该客户端可粘贴的注册配置；`--json` 输出机器可读结构，`--mode stdio` 强制使用本地 stdio 代理，`--token-env` 指定令牌所在的环境变量（与默认名 `PROOFMESH_TOKEN` 相同时不写入配置，保持与页面固定版本的兼容），`--token-file` 让代理改从私有文件读取；`--shell posix|cmd|powershell` 控制命令的引用风格（默认按当前平台，Windows 下为 cmd，带空格的路径仍是单个参数）。
+
+```sh
+proofmesh clients
+proofmesh connect --client gemini-cli
+proofmesh connect --client claude-code --json
+```
+
+| 客户端 | `--client` | 默认传输 | 注册位置 |
+| :--- | :--- | :--- | :--- |
+| Codex CLI | `codex` | 命令行 | `codex mcp add` |
+| Claude Code | `claude-code` | 命令行 | 用户级 MCP 配置 |
+| Cursor | `cursor` | stdio 代理 | `.cursor/mcp.json` |
+| Gemini CLI | `gemini-cli` | stdio 代理 | `~/.gemini/settings.json` |
+| Qwen Code | `qwen-code` | stdio 代理 | `~/.qwen/settings.json` |
+| OpenCode | `opencode` | Streamable HTTP | `opencode.json` |
+| VS Code + GitHub Copilot | `vscode-copilot` | Streamable HTTP | `.vscode/mcp.json` |
+| Cline | `cline` | stdio 代理 | `cline_mcp_settings.json` |
+| Roo Code | `roo-code` | Streamable HTTP | `.roo/mcp.json` |
+| Continue | `continue` | Streamable HTTP | `~/.continue/config.yaml` |
+| goose | `goose` | stdio 代理 | `~/.config/goose/config.yaml` |
+| Zed | `zed` | stdio 代理 | `~/.config/zed/settings.json` |
+| Kimi Code | `kimi-code` | Streamable HTTP | `~/.kimi-code/mcp.json` |
+| GitHub Copilot CLI | `copilot-cli` | Streamable HTTP | `~/.copilot/mcp-config.json` |
+| iFlow CLI | `iflow` | stdio 代理 | `~/.iflow/settings.json` |
+
+两条规则决定用哪种传输：**令牌不落盘**——只有能在 HTTP 头里展开环境变量的客户端才写 HTTP 条目，其余一律走 `proofmesh-mcp-stdio` 本地代理（令牌从 `PROOFMESH_TOKEN` 读取，或用 `--token-file` 指向一个 0600 私有文件）；**`harness` 填注册表里的 `harness` 字段**（多数与 `--client` 相同，VS Code Copilot 与 Copilot CLI 分别上报 `github-copilot` / `github-copilot-cli`）。每个客户端的字段差异（OpenCode 的 `mcp.servers`、Continue 的 `requestOptions.headers`、Cline 的 `streamableHttp` 与 Roo 的 `streamable-http` 等）已由生成器处理，不要手抄。
+
 ## 五分钟运行
 
 在仓库根目录执行：
@@ -181,7 +211,7 @@ proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID"
 
 用 `proofmesh status --db team.sqlite3` 查看任务 ID。任务合并后可用 `proofmesh export-merged "$TASK_ID" --db team.sqlite3 --check-axioms --out Proof.lean` 导出经 Lean 公理检查的源码。远程操作可把 `--db team.sqlite3` 换成 `--url "$BASE"`，并通过环境变量 `PROOFMESH_TOKEN` 提供令牌。控制台显示最近验证耗时和峰值内存，Planner 可直接设置指导或释放租约。
 
-私有部署在 HTTPS 反向代理后提供服务，成员使用各自的内部令牌。兼容的单令牌配置 `PROOFMESH_TOKEN` 拥有规划者权限。看板连接表单仅在当前页面使用令牌。三种客户端的配置与接手提示词见[成员接入指南](docs/MEMBER_ONBOARDING.md)。
+私有部署在 HTTPS 反向代理后提供服务，成员使用各自的内部令牌。兼容的单令牌配置 `PROOFMESH_TOKEN` 拥有规划者权限。看板连接表单仅在当前页面使用令牌。各客户端的配置、令牌传递方式与接手提示词见[成员接入指南](docs/MEMBER_ONBOARDING.md)。
 
 控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的原始署名。各窗口以冒号前的成员名合计。服务端活跃时间只计到最后一次活动，最多折算 6 分。可选的自报 Token 最多折算 4 分；一个验证叶子值 10 分。
 
@@ -219,7 +249,7 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 
 ```mermaid
 flowchart LR
-    A[Codex / Claude Code / Cursor] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
+    A[15 种 Agent 客户端] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
     B <--> D[(SQLite WAL 黑板)]
     B --> V[L1 单节点检查]
     V -->|证明或已检查的拆分| D
