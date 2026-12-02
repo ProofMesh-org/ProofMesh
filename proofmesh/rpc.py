@@ -83,6 +83,9 @@ def tool_definition(name):
         elif key == "skeleton_proof":
             schema["description"] = ("Lean proof term containing 1–8 distinct have name : closed_prop := by sorry "
                                      "or := sorry holes. Other sorry occurrences are forbidden.")
+        elif key == "keep_hole":
+            schema = {"type": ["string", "null"], "description": "Optional hole name to lease immediately to the "
+                      "submitting agent as a hard child. The new lease and proof template are returned in kept_claim."}
         elif key == "default_difficulty":
             schema.update(enum=["chore", "normal"], description="Dispatch difficulty for every generated child.")
         elif key == "shared_prelude":

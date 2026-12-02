@@ -80,7 +80,7 @@ def expand_skeleton(skeleton_proof, default_difficulty="chore", imports=None):
         statement = visible[header.end():assignment.start()].strip()
         if not statement:
             raise ValueError("empty skeleton hole proposition")
-        children.append(dict(node_id=node_id, statement=statement, difficulty=default_difficulty,
+        children.append(dict(node_id=node_id, hole_name=name, statement=statement, difficulty=default_difficulty,
                              imports=[] if imports is None else imports))
         # Change only the placeholder token, retaining comments, layout and the rest of the proof.
         pieces.extend((source[previous:rhs.start(2)], ("exact " if rhs[1] else "") + node_id))

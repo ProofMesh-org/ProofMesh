@@ -70,7 +70,7 @@ def fail(svc, model, kind, approach, member="peer", checked_failure=None):
 
 
 def test_second_distinct_failure_escalates(tmp_path):
-    for difficulty, minimum in [("chore", None), ("normal", "C")]:
+    for difficulty, minimum in [("normal", None), ("chore", "C")]:
         with mock_service(tmp_path / f"{difficulty}.db") as service:
             service.create_task(**task("tree"))
             service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum)
