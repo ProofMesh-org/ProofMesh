@@ -85,7 +85,7 @@ def test_second_distinct_failure_escalates(tmp_path):
 def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
     for reports, reason in [
         ([("deepseek-flash", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
-        ([("qwen4-max", "LOCAL_STUCK"), ("deepseek-v4-pro-max", "TACTIC_TIMEOUT")], "Tier A"),
+        ([("qwen4-max", "LOCAL_STUCK"), ("claude-opus-5", "TACTIC_TIMEOUT")], "Tier A"),
         ([("deepseek-flash", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
         ([("unknown", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
     ]:

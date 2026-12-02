@@ -128,7 +128,7 @@ def test_trusted_evidence_is_from_own_attempt(service, monkeypatch):
     assert peer_value(entry["[COMPILER-VERIFIED]"]["lean_error_digest"]) == "actual diagnostic"
     assert peer_value(entry["[AGENT-HYPOTHESIS]"]["lean_error_digest"]) == "my guess"
     service.report_failure("root", "b", "LOCAL_STUCK", "second")
-    facts = service.claim_node("root", "a", model_id="gpt-6")["negative_cache"][0]["[COMPILER-VERIFIED]"]
+    facts = service.claim_node("root", "a", model_id="gpt-6.1-terra")["negative_cache"][0]["[COMPILER-VERIFIED]"]
     assert all(peer_value(value) == "" for value in facts.values())
 
 

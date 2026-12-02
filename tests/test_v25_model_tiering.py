@@ -27,22 +27,38 @@ def service():
 
 def test_catalog_and_fallbacks():
     for tier, models in [
-        ("S", ["gpt-6.2-astra", "gemini-4-neon", "claude-fable-5-2", "openai/gpt-6.2-astra", "gemini-neon",
-               "CODEX/GPT_6.1_SOL-xhigh", "claude-opus-5-5", "claude-fable-5.2", "claude-opus-5.5"]),
-        ("A", ["gemini-4-carbon", "gpt-6.1-terra", "gemini-4-hydrogen", "deepseek-v4-pro-max-high"]),
-        ("B", ["kimi-k3.1-pro", "moonshot/k3.1-pro", "deepseek-v4-pro", "claude-opus-5", "deepseek-v4-flash-max", "tencent-hunyuan-hy"]),
-        ("C", ["deepseek-flash", "deepseek-v4.1-flash", "big fat fish v4.1-flash", "glm-5.3", "qwen4-max",
-               "deepseek-v4.1-flash-free", "deepseek-flash-preview", "qwen3.8-max-high"]),
-        ("U", ["gpt-5.4", "o3", "deepseek-r1", "gpt-4o-mini", "unknown", "unlisted-model", "claude-haiku-4-5",
-               "gemini-2.5-flash", "qwen3-max-high", "claude-opus-4.6"]),
+        ("S", ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gemini-4-neon",
+               "gemini-4-carbon", "claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5",
+               "openai/gpt-6.2-astra", "gemini-neon", "CODEX/GPT_6.1_SOL-xhigh",
+               "claude-fable-5.2", "claude-opus-5.5"]),
+        ("A", ["gpt-6.1-terra", "claude-fable-5-1", "gpt-6-sol", "gpt-5.6-sol", "claude-sonnet-5-5",
+               "gemini-4-hydrogen", "gpt-5.5-pro", "claude-fable-5", "gemini-4-argon", "claude-opus-5",
+               "gpt-5.5", "gemini-4-hydrogen-high"]),
+        ("B", ["kimi-k3.1-pro", "moonshot/k3.1-pro", "qwen4-max", "qwen3.8-max", "claude-opus-4-8",
+               "gpt-6-luna", "gpt-5.4", "gpt-5.4-pro", "muse-spark-1.3", "gemini-3.7-flash",
+               "claude-opus-4.7", "claude-haiku-5-5", "muse-wonder", "gpt-5.6-terra"]),
+        ("C", ["glm-5.3", "gemini-3.8-flash", "deepseek-v4.1-flash", "big fat fish v4.1-flash",
+               "gpt-5.2", "claude-opus-4.6", "claude-sonnet-5", "deepseek-v4-pro",
+               "deepseek-v4-pro-max-high", "qwen3.7-max", "gemini-3.5-flash", "kimi-k3",
+               "tencent-hunyuan-hy", "deepseek-flash", "hy4-preview"]),
+        ("U", ["gpt-5.4-mini", "o3", "deepseek-r1", "gpt-4o-mini", "unknown", "unlisted-model",
+               "claude-haiku-4-5", "gemini-2.5-flash", "qwen3-max-high", "claude-opus-4.5",
+               "deepseek-v4-flash", "gemini-3.1-pro", "gemini-3-pro",
+               "gpt-6-astra-pro", "deepseek-v4.1-flash-free"]),
     ]:
         for model in models:
             result = classify_model(model)
             assert result["model_id"] == model and result["tier"] == tier, model
             assert result["rank"] == "UCBAS".index(tier)
-            assert result["benchmark_sources"] == ["FrontierMath v2 (Epoch AI)", "MathArena (ETH Zurich)"]
+            assert result["benchmark_sources"] == [
+                "FrontierMath v2 Tiers 1-3 (Epoch AI, 2026-11-27)",
+                "MathArena expected performance (ETH Zurich, 2026-12-01)",
+                "Artificial Analysis HLE-Diamond (2026-12-02)",
+            ]
     assert classify_model("Google/Gemini_Neon-medium")["canonical_model"] == "gemini-4-neon"
-    assert classify_model("tencent-hunyuan-hy")["canonical_model"] == "hy4-preview"
+    assert classify_model("tencent-hunyuan-hy")["canonical_model"] == "hy4"
+    # The rubric floor is a hard boundary: 59.6% on FrontierMath stays U.
+    assert classify_model("gemini-3.1-pro")["tier"] == "U"
 
 
 def test_host_overrides_cli_and_unknown_distance(tmp_path, monkeypatch, capsys):
@@ -80,7 +96,7 @@ def test_dispatch_order_and_eligibility(service):
     service.create_task(**task("tree"), child_specs=children, glue_proof="by exact normalStep")
     service.set_node_routing("choreStep", min_tier="C")
     with pytest.raises(PermissionError, match="node requires model tier >= C"):
-        service.claim_node("choreStep", "old", model_id="gpt-5.4")
+        service.claim_node("choreStep", "old", model_id="gpt-5.4-mini")
     frontier = "gpt-6.2-astra"
     flash = "deepseek-flash"
     queue = service.get_dispatch_queue(model_id=flash)
