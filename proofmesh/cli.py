@@ -372,6 +372,8 @@ def read_payload(args, resource=""):
             path += "/" + quote(task, safe="")
         if resource and task is not None:
             path += "/" + resource
+        if resource == "metacognition":
+            path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
         return request_json(args, path)
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
@@ -388,14 +390,17 @@ def read_payload(args, resource=""):
                     "SELECT DISTINCT backend FROM tasks WHERE status='ACTIVE' AND dispatch_enabled=1")]
             verifier = Verifier(backends[0] if len(backends) == 1 else None)
             return ProofMeshService(db, verifier).get_dispatch_queue()
-        service = ProofMeshService(db)
+        service = ProofMeshService(db, enable_metacognition=resource == "metacognition")
+        if resource == "metacognition":
+            return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
         if resource == "live":
             return service.get_cluster_live()
         if resource == "leaderboard":
             return service.get_leaderboard()
         if task is None:
             return service.list_tasks()
-        method = {"": service.get_task_overview, "merged": service.get_merged_proof, "credits": service.get_task_credits}
+        method = {"": service.get_task_overview, "merged": service.get_merged_proof,
+                  "credits": service.get_task_credits, "metacognition": service.get_metacognition_report}
         return method[resource](task)
 
 
@@ -534,6 +539,43 @@ def dispatch_queue(args):
               f"load={node['fair_share_load']:.3f}", sep="  ")
     if not data["queue"]:
         print("No claimable open nodes")
+
+
+def metacognition(args):
+    report = read_payload(args, "metacognition")
+    if report.get("enabled") is False:
+        message = f"metacognition is disabled on this Host: {report.get('error', '')}"
+        if args.json:
+            print_json(report)
+        else:
+            print(message, file=sys.stderr)
+        return 0
+    if not report.get("available", True):
+        message = f"metacognition unavailable for {report['task_id']}: {report.get('error', 'unknown error')}"
+        if args.json:
+            print_json(report)
+        else:
+            print(message, file=sys.stderr)
+        return 0
+    if args.json:
+        print_json(report)
+        return
+    summary = report["summary"]
+    print(f"Metacognition {report['task_id']}: {summary['active']} active · {summary['open']} open · "
+          f"{summary['leased']} leased · {summary['closed']} closed · [meta] {summary['meta_coverage']:.0%} · "
+          f"pending {summary['pending_proposals']} · {summary['highest_severity']}")
+    for signal in report["global_signals"]:
+        print(f"  {signal['severity'].upper():5} {signal['code']}: {signal['detail']}")
+    for node in report["nodes"]:
+        for signal in node["signals"]:
+            print(f"  {signal['severity'].upper():5} {node['node_id']}: {signal['code']}: {signal['detail']}")
+    if report["recommended_actions"]:
+        print("Next actions:")
+        for action in report["recommended_actions"]:
+            nodes = " [" + ", ".join(action["nodes"]) + "]" if action["nodes"] else ""
+            print(f"  - {action['action']}{nodes}")
+    else:
+        print("No metacognitive signals")
 
 
 def verifiers(args):
@@ -719,7 +761,8 @@ def main(argv=None):
             p.set_defaults(run=manage_credentials)
     for command, handler in (("status", status), ("export-merged", export_merged),
                              ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
-                             ("dispatch-queue", dispatch_queue), ("live", live), ("planner-watch", planner_watch)):
+                             ("dispatch-queue", dispatch_queue), ("live", live), ("planner-watch", planner_watch),
+                             ("metacognition", metacognition)):
         p = commands.add_parser(command)
         if command == "planner-watch":
             p.add_argument("--task-id")
@@ -741,6 +784,9 @@ def main(argv=None):
             p.add_argument("--lean-project", type=Path)
         else:
             p.add_argument("--json", action="store_true")
+        if command == "metacognition":
+            p.add_argument("--detail", choices=("summary", "full"), default="full",
+                           help="summary returns the aggregate view, full adds per-node evidence")
         p.set_defaults(run=handler)
     p = commands.add_parser("smoke-test", help="exercise MCP, verification and merge on a temporary server")
     p.add_argument("--backend", choices=("mock", "lean"), default="mock")

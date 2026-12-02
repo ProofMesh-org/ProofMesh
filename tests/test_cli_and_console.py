@@ -238,6 +238,9 @@ def test_dashboard_dom_integrity():
 
     prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
     assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
+    for phrase in ("Planner 元认知层", "[meta]", "get_metacognition_report", "list_failure_history",
+                   "预测覆盖率", "STATEMENT_FALSE", "replan_node 的 rationale"):
+        assert phrase in prompt, phrase
     assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.11.0" in PAGE
 
 

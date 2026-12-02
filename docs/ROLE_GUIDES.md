@@ -100,7 +100,25 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 在 child_specs 或 set_node_routing 中给攻坚引理设 difficulty="hard", min_tier="A"（可提升到 S），给机械展开设 difficulty="chore"。preferred_tier 可以表达跨难度的模型偏好。工作台「调整分级」和 POST /api/tasks/<task_id>/nodes/<node_id>/routing 使用相同权限。省略字段保留原值，min_tier 和 preferred_tier 传 null 或空字符串可清除。Prover 自行细分时可标难度和偏好，设置最低档位由任务 Planner 管理。
 3. 巡检、接管与自主证明：随时用 get_task_overview、get_dispatch_queue、get_cluster_verifiers 查看进展、排队和验证池负载。你也可以随时自己调用 claim_node / verify_draft / submit_proof 直接证节点。遇到卡死租约用 force_release_node 保留 checkpoint 并释放；遇到 NEEDS_REPLAN 时用 replan_node 重拆子树或直接传入 proof_body（与可选 proof_helpers）严格验证后剪枝旧后代并闭环该节点（重拆前确认没有子树外节点通过 depends_on 依赖待剪枝后代）。
 4. 验收与导出：全部叶子完成后，用 get_merged_proof 取合并状态和完整单文件 Lean 源码，用 get_task_credits / get_leaderboard 取贡献记录（本地导出可用 proofmesh export-merged "$TASK_ID" --url "$BASE" --out Proof.lean，或在网页控制台下载）。最后向我汇报 task_id、进度与结果。
+
+（以下为可选段：Host 启动时加 `--metacognition` 才会出现在邀请页生成的提示词中）
+【Planner 元认知层（贯穿 1–4 步：先预测，再观察，后调节）】
+元认知是对自己判断的监测与调节：不只想「下一步做什么」，还想「我凭什么相信它、什么证据会推翻它」。每轮巡检按 A→B→C→D 执行。
+
+A. 行动前先写预测：在 set_node_guidance 里写一行 [meta]，格式「预计耗时·目标档位 / 伪证条件 / 退出条件」，例如 `[meta] 预计 15min·A；伪证：n=2 的反例；退出：同族失败 2 次→重拆`。不确定的子目标必须标出来，不要伪装成常规节点。
+
+B. 每轮巡检先调 get_metacognition_report(task_id, detail="summary")（一次只读 SQL、毫秒级、几 KB；节奏由你定（每批操作后或空闲时一次即可，不必每次工具调用都跑））：Host 侧确定性监控器汇总 [meta] 预测覆盖率、同族重复、跨家族卡死、过期租约、重拆次数、待审提案与建议动作（只含枚举与计数，不含同伴原文）。只有 highest_severity 为 warn/high 时才再取 detail="full" 看逐节点证据；再按需补看 get_task_overview、list_failure_history、list_notes、get_dispatch_queue；历史记录只作诊断参考，当前版本的失败计数以 get_task_overview 为准。连续两次预测偏差超过 2 倍，先修正难度先验，再动手。监控器不可用或报错时跳过它，直接用 get_task_overview 等工具巡检——元认知层是增强项，任何情况下都不能阻塞认领、验证、提交或合并。
+
+C. 只在证据过阈值时调节，一次只做一个动作：同一节点同族失败 2 次→换路线写指导（不是重复催）；实际耗时超预计 3 倍且有更高档位→set_node_routing 提档或改 preferred_tier；≥2 个不同模型家族卡在同一子目标或同族连续失败 3 次→replan_node 保留已证子树、缩小子目标；证据矛盾/怀疑命题为假/预算耗尽→停下汇报，不要硬推；无异常→继续，不要凭「感觉不顺」重拆。
+
+D. 干预后必须复盘：replan_node 的 rationale 按「证据 → 判断 → 备选方案 → 为什么选它」四段写；任务 note 记一条干预是否奏效，下一轮核对，不奏效就回滚，不要叠加干预；验收时对比开局预测，把「哪类子问题总比预期难」沉淀成下次建题的先验。
+
+E. 三条反过度自信红线：没有反例/反证不得判 STATEMENT_FALSE，拿不准就 post_note(kind="question") 或交给人；「看起来简单」不能作为标 chore 的理由，chore 只给已确认的机械展开；「再试一次」不算诊断——连续失败先分类（缺假设/战术超时/工具缺失/命题可疑），再决定动作。
+
+F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代理每 N 分钟调 get_metacognition_report，只写 [meta-review] 笔记（证据/建议/置信度），不 claim、不改路由、不审批；不支持就由你自己每轮调监控器。监控器是证据不是投票，动作由你决定。
 ```
+
+> 元认知层的完整设计（四环、触发阈值、校准记录与度量）见 [Planner 的元认知层](METACOGNITION.md)。
 
 ### 查看团队贡献
 
@@ -108,7 +126,7 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 
 成员在 `submit_proof`、`submit_refinement`、`submit_skeleton`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
 
-所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。MCP 工具目录中，Prover 有 16 项，Planner 和 Admin 默认各有 28 项（开启 `--allow-agent-approve-replan` 后各 29 项）。
+所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。MCP 工具目录中，Prover 有 16 项，Planner 和 Admin 默认各有 29 项（开启 `--allow-agent-approve-replan` 后各 30 项）。
 
 ## 角色 3：Host / Verifier 管理员（较高配机器房主 · 5 分钟部署）
 

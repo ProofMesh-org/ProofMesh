@@ -142,6 +142,7 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
 <p class="note">在服务端私密执行。将新凭据合入 Host 使用的名单并重启服务，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
 </div></main><script>
+const PM_METACOGNITION = __PROOFMESH_METACOGNITION__;
 const el = id => document.getElementById(id);
 const PM_CLIENTS = __PROOFMESH_CLIENTS__;
 const states = ['OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED'];
@@ -671,6 +672,17 @@ function buildInvite() {
         '用 keep_children 指定应保留的直属子节点；用 list_replan_proposals 查看提案，检查理由、子命题与胶水，请人类 Planner 在 Web Console 或 CLI 采纳或拒绝。',
         '4. 验收交付：全部叶子完成后，调用 get_merged_proof 取回完整单文件 Lean 源码，调用 get_task_credits / get_leaderboard 查看团队贡献，并向我汇报 task_id 与结果。'
       );
+      if (PM_METACOGNITION) lines.push(
+        '',
+        '【Planner 元认知层（贯穿上面 1–4 步：先预测，再观察，后调节）】',
+        '元认知是对自己判断的监测与调节：不只想「下一步做什么」，还想「我凭什么相信它、什么证据会推翻它」。每轮巡检按 A→B→C→D 执行。',
+        'A. 行动前先写预测：在 set_node_guidance 里写一行 [meta]，格式「预计耗时·目标档位 / 伪证条件 / 退出条件」，例如 [meta] 预计 15min·A；伪证：n=2 的反例；退出：同族失败 2 次→重拆。不确定的子目标必须标出来，不要伪装成常规节点。',
+        'B. 每轮巡检先调 get_metacognition_report(task_id, detail="summary")（一次只读 SQL、毫秒级、几 KB；节奏由你定（每批操作后或空闲时一次即可，不必每次工具调用都跑））：Host 侧确定性监控器汇总 [meta] 预测覆盖率、同族重复、跨家族卡死、过期租约、重拆次数、待审提案与建议动作（只含枚举与计数，不含同伴原文）。只有 highest_severity 为 warn/high 时才再取 detail="full" 看逐节点证据；再按需补看 get_task_overview、list_failure_history、list_notes、get_dispatch_queue；历史记录只作诊断参考，当前版本的失败计数以 get_task_overview 为准。连续两次预测偏差超过 2 倍，先修正难度先验，再动手。监控器不可用或报错时跳过它，直接用 get_task_overview 等工具巡检——元认知层是增强项，任何情况下都不能阻塞认领、验证、提交或合并。',
+        'C. 只在证据过阈值时调节，一次只做一个动作：同一节点同族失败 2 次→换路线写指导（不是重复催）；实际耗时超预计 3 倍且有更高档位→set_node_routing 提档或改 preferred_tier；≥2 个不同模型家族卡在同一子目标或同族连续失败 3 次→replan_node 保留已证子树、缩小子目标；证据矛盾/怀疑命题为假/预算耗尽→停下汇报，不要硬推；无异常→继续，不要凭「感觉不顺」重拆。',
+        'D. 干预后必须复盘：replan_node 的 rationale 按「证据 → 判断 → 备选方案 → 为什么选它」四段写；任务 note 记一条干预是否奏效，下一轮核对，不奏效就回滚，不要叠加干预；验收时对比开局预测，把「哪类子问题总比预期难」沉淀成下次建题的先验。',
+        'E. 三条反过度自信红线：没有反例/反证不得判 STATEMENT_FALSE，拿不准就 post_note(kind="question") 或交给人；「看起来简单」不能作为标 chore 的理由，chore 只给已确认的机械展开；「再试一次」不算诊断——连续失败先分类（缺假设/战术超时/工具缺失/命题可疑），再决定动作。',
+        'F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代理每 N 分钟调 get_metacognition_report，只写 [meta-review] 笔记（证据/建议/置信度），不 claim、不改路由、不审批；不支持就由你自己每轮调监控器。监控器是证据不是投票，动作由你决定。'
+      );
     }
     if (verifier) lines.push('验证节点由成员在独立终端启动和维护。');
     const setup = [...commands, ...launch].join(' &&\n');
@@ -923,3 +935,8 @@ setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 
 PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
+
+
+def render(metacognition=False):
+    """Serve the console with the opt-in metacognition block enabled or hidden."""
+    return PAGE.replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")

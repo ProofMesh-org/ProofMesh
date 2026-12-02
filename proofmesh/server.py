@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .dashboard import PAGE
+from .dashboard import render
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
 from .invites import VERIFIER_ROLES, credential_pattern, member_roles, static_token_map
@@ -149,17 +149,20 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.service.db.transaction() as conn:
                 touch_presence(conn, self.member_id, role=self.role, roles=self.roles, action=action)
 
+    def page(self):
+        return render(self.server.service.metacognition_enabled)
+
     def do_GET(self):
         path = urlsplit(self.path).path
         shell = path in ("/", "/live", "/status")
         if shell and not self.headers.get("Authorization") and (
                 self.server.public_dashboard or not self.server.has_any_invites()):
-            return self.reply(200, PAGE, html=True)
+            return self.reply(200, self.page(), html=True)
         if not self.allowed(public_live=path in ("/api/cluster/live", "/api/models/tiers")):
             return
         service = self.server.service
         if shell:
-            return self.reply(200, PAGE, html=True)
+            return self.reply(200, self.page(), html=True)
         if path.startswith("/api/") and not self.public_view:
             self.planner_presence("view_cluster" if path == "/api/cluster/live" else "view_blackboard")
         if path == "/api/admin/invites":
@@ -225,6 +228,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, service.get_merged_proof(parts[2]))
                 if len(parts) == 4 and parts[3] == "credits":
                     return self.reply(200, service.get_task_credits(parts[2]))
+                if len(parts) == 4 and parts[3] == "metacognition":
+                    if self.role not in ("planner", "admin"):
+                        return self.reply(403, {"error": "planner role required"})
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query.keys() - {"detail"} or len(query.get("detail", [])) > 1:
+                        raise ValueError("invalid metacognition query")
+                    detail = query.get("detail", ["summary"])[0]
+                    return self.reply(200, service.get_metacognition_report(parts[2], detail=detail))
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
         except KeyError:
@@ -521,6 +532,9 @@ def main(argv=None):
     parser.add_argument("--public-live-cache-seconds", type=float, help="TTL for serialized anonymous snapshots")
     parser.add_argument("--public-dashboard", action="store_true", default=os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1",
                         help="allow anonymous access to the sanitized live snapshot")
+    parser.add_argument("--metacognition", action="store_true",
+                        default=os.getenv("PROOFMESH_METACOGNITION") == "1",
+                        help="enable the opt-in Planner metacognition monitor (disabled by default)")
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args(argv)
     if args.trust_proxy_hops < 0:
@@ -562,7 +576,8 @@ def main(argv=None):
                                 project_dir=paths["lean_project"], lean_bin=paths["lean_bin"],
                                 l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
-        service = ProofMeshService(db, verifier, tier_overrides=overrides)
+        service = ProofMeshService(db, verifier, tier_overrides=overrides,
+                                   enable_metacognition=args.metacognition)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
                                  args.public_live_cache_seconds, args.allow_agent_approve_replan,
                                  trust_proxy_hops=args.trust_proxy_hops) as server:

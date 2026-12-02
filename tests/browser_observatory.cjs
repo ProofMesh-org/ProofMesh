@@ -134,6 +134,8 @@ async function check() {
       for (const field of ['task_bulletin', 'list_notes', 'post_note', 'untrusted_peer']) assert(promptText.includes(field));
       assert(promptText.includes('propose_replan'));
       assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
+      assert(promptText.includes('元认知层') && promptText.includes('[meta]'));
+      assert(promptText.includes('get_metacognition_report') && promptText.includes('预测覆盖率'));
     }
     await page.locator('#invite-client').selectOption('codex');
     await page.locator('#invite-url').fill('https://team.example.org/proofmesh');

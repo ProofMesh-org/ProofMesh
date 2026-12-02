@@ -2,6 +2,7 @@
 
 import heapq
 import json
+import logging
 import os
 import re
 import secrets
@@ -15,6 +16,13 @@ from contextvars import ContextVar
 from dataclasses import asdict
 
 from . import __version__
+
+try:  # The metacognition monitor is optional: a broken monitor must never block the service.
+    from . import metacognition
+except Exception:  # pragma: no cover - import-time isolation
+    metacognition = None
+
+logger = logging.getLogger(__name__)
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
 from .db import FAILURE_CLASSES, NOTE_KINDS, ProofMeshDB, sqlite_count, start_session, touch_presence
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
@@ -26,6 +34,35 @@ from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
 from .verifier import Verifier, configured_timeout
+
+def _metacognition_disabled(task_id):
+    """Payload returned while the opt-in monitor is switched off (the default)."""
+    return {
+        "task_id": task_id, "generated_at": time.time(), "enabled": False, "available": False,
+        "degraded": False,
+        "error": "metacognition is opt-in and disabled on this Host (start it with --metacognition)",
+        "policy": "Metacognition is disabled by default. Task operations are unaffected.",
+        "summary": {"nodes": 0, "open": 0, "leased": 0, "needs_replan": 0, "closed": 0, "active": 0,
+                    "pending_proposals": 0, "meta_coverage": 0.0, "signal_counts": {},
+                    "highest_severity": "none"},
+        "global_signals": [], "nodes": [], "recommended_actions": [],
+    }
+
+
+def _metacognition_unavailable(task_id, error):
+    """Degraded payload returned when the optional monitor cannot run."""
+    detail = f"{type(error).__name__}: {error}"[:300] if str(error) else type(error).__name__
+    return {
+        "task_id": task_id, "generated_at": time.time(), "enabled": True, "available": False, "degraded": True,
+        "error": detail,
+        "policy": "Metacognition is an optional monitor. Its failure is isolated and must not block "
+                  "leasing, verification or merging.",
+        "summary": {"nodes": 0, "open": 0, "leased": 0, "needs_replan": 0, "closed": 0, "active": 0,
+                    "pending_proposals": 0, "meta_coverage": 0.0, "signal_counts": {},
+                    "highest_severity": "none"},
+        "global_signals": [], "nodes": [], "recommended_actions": [],
+    }
+
 
 IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
 MODULE = re.compile(r"Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*")
@@ -616,13 +653,15 @@ def member_markdown(members):
 
 
 class ProofMeshService(InviteService):
-    def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *, max_active_leases_per_member=None):
+    def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
+                 max_active_leases_per_member=None, enable_metacognition=False):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
                                else validate_tier_overrides(tier_overrides))
         catalog = tier_catalog_payload(self.tier_overrides)
         self.model_tiers_summary = dict(sources=list(SOURCES), labels=dict(LABELS), descriptions=dict(RUBRIC),
                                         examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self.db = db
+        self.metacognition_enabled = bool(enable_metacognition)
         self.verifier = verifier or Verifier()
         self.host_credential_pattern = None
         self.static_members = None
@@ -1314,6 +1353,33 @@ class ProofMeshService(InviteService):
             if nonce is not None:
                 overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return overview
+
+    def get_metacognition_report(self, task_id, detail="summary"):
+        """Return the deterministic metacognition monitor for one proof task.
+
+        The monitor is an optional enhancement.  Its failure (import, SQL or a
+        bug in the report) is isolated here and reported as a degraded payload
+        so that leasing, verification and merging keep working normally.
+        """
+        task_identifier(string(task_id, "task_id", 512))
+        if detail not in ("summary", "full"):
+            raise ValueError("detail must be 'summary' or 'full'")
+        if _identity.get()[0] not in ("planner", "admin"):
+            raise PermissionError("planner role required")
+        if not self.metacognition_enabled:
+            return _metacognition_disabled(task_id)
+        try:
+            with self.db.transaction(write=False) as conn:
+                required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
+                if metacognition is None:
+                    raise LookupError("monitor module unavailable")
+                return metacognition.build_report(conn, task_id, detail=detail,
+                                                  tier_overrides=self.tier_overrides)
+        except KeyError:
+            raise
+        except Exception as exc:  # fail-open boundary: never propagate monitor faults
+            logger.warning("metacognition monitor failed for task %s: %s", task_id, exc)
+            return _metacognition_unavailable(task_id, exc)
 
     def get_task_credits(self, task_id):
         self.db.reclaim_expired_leases()

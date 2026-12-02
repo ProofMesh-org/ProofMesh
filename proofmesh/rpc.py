@@ -31,6 +31,7 @@ PROVER_TOOLS = {
     "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
 PLANNER_TOOLS = {
+    "get_metacognition_report": "Read the deterministic metacognition monitor for a task: planner predictions, same-class repeats, cross-family impasses, stale leases, replan churn and suggested actions.",
     "review_replan_proposal": "Approve and apply a pending proposal, or reject it with a review note.",
     "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
@@ -74,6 +75,8 @@ def tool_definition(name):
             schema = {"type": "array", "items": {"type": "string"}, "maxItems": 8, "uniqueItems": True}
         elif key == "decision":
             schema["enum"] = ["approve", "reject"]
+        elif key == "detail":
+            schema["enum"] = ["summary", "full"]
         elif key == "status":
             schema["enum"] = ["PENDING", "APPROVED", "REJECTED"]
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):
