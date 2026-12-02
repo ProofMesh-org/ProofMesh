@@ -1691,6 +1691,9 @@ class ProofMeshService(InviteService):
                     assert_can_manage_task(conn, current["task_id"])
                 outcome = "DECOMPOSED" if children else "VERIFIED"
                 record_activity(conn, current, now, result=result, tokens=tokens, outcome=outcome)
+                for child in children:
+                    if child["difficulty"] == "hard" and child["min_tier"] is None:
+                        child["min_tier"] = current["min_tier"]
                 add_children(conn, node["task_id"], node_id, children)
                 conn.execute("""UPDATE nodes SET status=?,verified_body=?,glue_proof=?,claimed_by=NULL,
                                 verified_helpers=?,glue_helpers=?,lease_expires_at=NULL,contributor=? WHERE node_id=?""",

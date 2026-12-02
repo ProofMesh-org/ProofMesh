@@ -125,6 +125,24 @@ def test_replan_refinement_and_routing(service):
             service.set_node_routing("leftSide", **{field: "U"})
 
 
+def test_prover_refinement_inherits_parent_floor_only_for_hard_children(service):
+    with authenticated_as("planner", "owner"):
+        service.create_task(**task("tree", owner_planner="owner"))
+        service.set_node_routing("treeRoot", difficulty="hard", min_tier="A")
+    children = [dict(node_id=name, statement="True", difficulty=name)
+                for name in ("hard", "normal", "chore")]
+    with authenticated_as("prover", "member"):
+        service.claim_node("treeRoot", "member", model_id="gpt-6.2-astra")
+        assert service.submit_refinement("treeRoot", "member", children, "by exact hard")["ok"]
+    floors = {node["node_id"]: node["min_tier"] for node in service.list_open_nodes("tree")}
+    assert floors == {"hard": "A", "normal": None, "chore": None}
+    with authenticated_as("prover", "member"), pytest.raises(PermissionError, match="tier >= A"):
+        service.claim_node("hard", "member", model_id="deepseek-flash")
+    with authenticated_as("planner", "owner"):
+        assert service.set_node_routing("hard", min_tier="B")["min_tier"] == "B"
+        assert service.set_node_routing("hard", min_tier=None)["min_tier"] is None
+
+
 def test_transport_roles_public_tiers_and_live(service, monkeypatch, capsys):
     keys, tokens = roster(owner="planner", other="planner", bob="prover", worker="verifier", ops="admin")
     tiers = "/api/models/tiers?model_id=deepseek-flash"
