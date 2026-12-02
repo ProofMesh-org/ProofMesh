@@ -24,7 +24,7 @@ PROVER_TOOLS = {
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
-    "submit_skeleton": "Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes as child nodes.",
+    "submit_skeleton": "Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously.",
     "submit_refinement": "Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof term and handoff note, optionally releasing the lease.",
     "report_failure": "Record a bounded failure report and release the lease.",
