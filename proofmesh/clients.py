@@ -268,6 +268,20 @@ CLIENTS = (
         note="文档对远程 HTTP 只给出 CLI --transport http 形式，settings.json 的远程字段未核实，"
              "默认走 stdio 代理。",
     ),
+    Client(
+        id="antigravity",
+        label="Antigravity",
+        docs="https://antigravity.google/docs/mcp",
+        transport="stdio",
+        config_path="~/.gemini/config/mcp_config.json",
+        scope="user",
+        stdio_entry={"command": STDIO_PROXY},
+        note="覆盖 Antigravity App / IDE / CLI（全局 ~/.gemini/config/mcp_config.json，"
+             "也支持工作区级 .agents/mcp_config.json）；远程 Streamable HTTP 字段为 "
+             "serverUrl（或 url），但官方文档未提供 headers 环境变量插值，故默认走 stdio "
+             "代理保证令牌不落盘。图形端拿不到 shell 环境变量时可配合 --token-file；"
+             "单次工具调用默认超时 180 秒，长时验证可按需在条目中添加 timeoutSeconds。",
+    ),
 )
 
 _BY_ID = {client.id: client for client in CLIENTS}

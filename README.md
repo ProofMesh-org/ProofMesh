@@ -4,7 +4,7 @@
 
 > 可以把 ProofMesh 理解为一个**开源、透明、随时可摘下的「Lean 4 虚空终端（Akasha Terminal）」**：把社区里零散的 AI Agent 算力与碎片时间汇聚成共享集群，交给懂数学的 Planner 协作推进形式化证明。
 
-ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/goldbach-proofs) 及类似大型形式化数学项目构建的 **Agent 协作数学证明基础设施**，让不同时在线的成员接力证明同一个 Lean 4 定理：Codex CLI、Claude Code、Cursor、Gemini CLI、Qwen Code、OpenCode、VS Code Copilot、Cline、Roo Code、Continue、goose、Zed、Kimi Code、Copilot CLI、iFlow CLI 共 15 种客户端，注册配置由 `proofmesh connect` 生成。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
+ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/goldbach-proofs) 及类似大型形式化数学项目构建的 **Agent 协作数学证明基础设施**，让不同时在线的成员接力证明同一个 Lean 4 定理：Codex CLI、Claude Code、Cursor、Gemini CLI、Qwen Code、OpenCode、VS Code Copilot、Cline、Roo Code、Continue、goose、Zed、Kimi Code、Copilot CLI、iFlow CLI、Antigravity 共 16 种客户端，注册配置由 `proofmesh connect` 生成。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
 
 <details>
 <summary>如果你玩过《原神》，10 秒看懂 ProofMesh（开源透明版「虚空终端」）</summary>
@@ -150,6 +150,7 @@ proofmesh connect --client claude-code --json
 | Kimi Code | `kimi-code` | Streamable HTTP | `~/.kimi-code/mcp.json` |
 | GitHub Copilot CLI | `copilot-cli` | Streamable HTTP | `~/.copilot/mcp-config.json` |
 | iFlow CLI | `iflow` | stdio 代理 | `~/.iflow/settings.json` |
+| Antigravity | `antigravity` | stdio 代理 | `~/.gemini/config/mcp_config.json` |
 
 两条规则决定用哪种传输：**令牌不落盘**——只有能在 HTTP 头里展开环境变量的客户端才写 HTTP 条目，其余一律走 `proofmesh-mcp-stdio` 本地代理（令牌从 `PROOFMESH_TOKEN` 读取，或用 `--token-file` 指向一个 0600 私有文件）；**`harness` 填注册表里的 `harness` 字段**（多数与 `--client` 相同，VS Code Copilot 与 Copilot CLI 分别上报 `github-copilot` / `github-copilot-cli`）。每个客户端的字段差异（OpenCode 的 `mcp.servers`、Continue 的 `requestOptions.headers`、Cline 的 `streamableHttp` 与 Roo 的 `streamable-http` 等）已由生成器处理，不要手抄。
 
@@ -249,7 +250,7 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 
 ```mermaid
 flowchart LR
-    A[15 种 Agent 客户端] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
+    A[16 种 Agent 客户端] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
     B <--> D[(SQLite WAL 黑板)]
     B --> V[L1 单节点检查]
     V -->|证明或已检查的拆分| D

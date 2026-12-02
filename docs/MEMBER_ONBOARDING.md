@@ -125,6 +125,7 @@ proofmesh connect --client continue --json
 | `kimi-code` | Kimi Code | Streamable HTTP | `~/.kimi-code/mcp.json` |
 | `copilot-cli` | GitHub Copilot CLI | Streamable HTTP | `~/.copilot/mcp-config.json` |
 | `iflow` | iFlow CLI | stdio 代理 | `~/.iflow/settings.json` |
+| `antigravity` | Antigravity | stdio 代理 | `~/.gemini/config/mcp_config.json` |
 
 三条通用规则：
 

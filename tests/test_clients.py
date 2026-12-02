@@ -311,3 +311,53 @@ def test_docs_list_every_client():
         text = (root / name).read_text(encoding="utf-8")
         missing = [client.id for client in clients.all_clients() if client.id not in text]
         assert not missing, f"{name} is missing {missing}"
+
+
+def test_antigravity_adapter_contract(capsys):
+    from proofmesh.attribution import normalize_harness
+
+    client = clients.find("antigravity")
+    assert client.label == "Antigravity"
+    assert client.docs == "https://antigravity.google/docs/mcp"
+    assert client.transport == "stdio"
+    assert client.config_path == "~/.gemini/config/mcp_config.json"
+    assert client.scope == "user"
+    assert client.harness_id == "antigravity"
+    assert normalize_harness("Antigravity") == "antigravity"
+
+    default_entry = clients.render(client)["payload"]["mcpServers"]["proofmesh"]
+    assert default_entry == {
+        "command": clients.STDIO_PROXY,
+        "args": ["--url", "http://127.0.0.1:8765/mcp"],
+    }
+
+    custom_entry = clients.render(
+        client,
+        url="https://team.example.org/proofmesh",
+        token_env="TEAM_PM_TOKEN",
+        token_file=r"C:\Program Files\ProofMesh\token",
+    )["payload"]["mcpServers"]["proofmesh"]
+    assert custom_entry == {
+        "command": clients.STDIO_PROXY,
+        "args": [
+            "--url", "https://team.example.org/proofmesh/mcp",
+            "--token-env", "TEAM_PM_TOKEN",
+            "--token-file", r"C:\Program Files\ProofMesh\token",
+        ],
+    }
+
+    assert cli.main(["connect", "--client", "antigravity", "--url", "https://team.example.org", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["client"] == "antigravity"
+    assert payload["config_path"] == "~/.gemini/config/mcp_config.json"
+    assert json.loads(payload["snippet"])["mcpServers"]["proofmesh"]["args"] == [
+        "--url", "https://team.example.org/mcp"
+    ]
+
+    assert cli.main(["connect", "--client", "antigravity", "--mode", "remote"]) == 1
+    assert "stdio" in capsys.readouterr().err
+
+    assert cli.main(["clients"]) == 0
+    row = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("antigravity"))
+    assert "antigravity" in row and "~/.gemini/config/mcp_config.json" in row
+
