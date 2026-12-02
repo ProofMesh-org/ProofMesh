@@ -25,7 +25,7 @@ from . import clients as client_adapters
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
 from .db import NOTE_KINDS, ProofMeshDB
-from .local_config import (REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
+from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
 from .invites import VERIFIER_ROLES
 from .service import ProofMeshService, member_identifier
@@ -89,17 +89,16 @@ def doctor(args):
         path = paths[name]
         missing = [f for f in files if not path or not (path / f).is_file()]
         check(name, not missing, ("missing " + ", ".join(missing)) if path and missing else path or "not configured")
-    required = ["python"]
-    if sources["lean_project"] in ("cli", "config"):
-        required.extend(["lean_project", "pinned_4.36.0", "mathlib_cache"])
-    required.extend(name for name in ("lean_bin", "goldbach_repo", "toolkit_dir") if sources[name] in ("cli", "config"))
+    config_paths = {key: str(paths[key]) for key in PATH_KEYS if paths[key] is not None}
+    required = {key for key in config_paths if args.write_config or sources[key] in ("cli", "config")}
+    required.add("python")
+    if "lean_project" in required:
+        required.update(("pinned_4.36.0", "mathlib_cache"))
     for name, source in sources.items():
         checks[name]["source"] = source
     ok = all(checks[name]["ok"] for name in required)
     if ok and args.write_config:
-        template = {key: str(paths[key]) for key in ("lean_project", "lean_bin", "goldbach_repo", "toolkit_dir")
-                    if paths[key] is not None}
-        template["token_env"] = "PROOFMESH_TOKEN"
+        template = {**config_paths, "token_env": "PROOFMESH_TOKEN"}
         if image:
             template["l2_image"] = image
         path = args.write_config.expanduser()
