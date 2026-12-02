@@ -191,6 +191,11 @@ class RemoteVerifier(VerificationChecks):
         if not worker_version.isprintable():
             raise ValueError("invalid worker_version")
         worker_identity(worker_id, backend)
+        # The version is self-reported, so this only rejects values that cannot be a release at all.
+        # A version above the Host's is accepted on purpose: nothing trusts a higher worker_version,
+        # while rejecting it would strand canary workers during a rolling upgrade.
+        if backend == "lean" and worker_version != "unknown" and parse_semver(worker_version) is None:
+            raise ValueError("lean worker_version must be a release version such as 2.11.0")
         if (type(max_concurrency) is not int or type(active_jobs) is not int
                 or not 1 <= max_concurrency < 2**63 or not 0 <= active_jobs <= max_concurrency
                 or (capabilities is not None and not isinstance(capabilities, dict))):
@@ -228,11 +233,17 @@ class RemoteVerifier(VerificationChecks):
             with self.db.transaction() as conn:
                 touched = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at,trusted)
                     VALUES(?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at,
-                    trusted=excluded.trusted,backend=excluded.backend WHERE member_id IS excluded.member_id RETURNING worker_version""",
+                    trusted=excluded.trusted,backend=excluded.backend WHERE member_id IS excluded.member_id RETURNING worker_version,capabilities""",
                     (worker_id, member_id, backend, time.time(), trusted))
                 worker = touched.fetchone()
                 if worker is None:
                     raise ValueError("worker_id registered to another member")
+                # A worker may only claim the kinds its heartbeat declared; L2 needs an image, so it is
+                # never implicit. Checked inside the transaction so a rejected claim leaves no worker row.
+                declared = json.loads(worker["capabilities"]).get("kinds")
+                kinds = [kind for kind in kinds if kind in (declared if isinstance(declared, list) else ("L1", "AXIOMS"))]
+                if not kinds:
+                    raise ValueError("worker has not registered support for the requested job kinds")
             # Earlier workers lack v2.10.0 minimal bwrap rootfs isolation and kernel cgroup enforcement.
             if backend == "lean" and (parse_semver(worker["worker_version"]) or ()) < (2, 10, 0):
                 kinds = [kind for kind in kinds if kind == "L2"]
@@ -315,9 +326,10 @@ class RemoteVerifier(VerificationChecks):
             backend = "docker" if job["kind"] == "L2" else job["backend"]
             if result.backend != backend or (result.ok and backend != "mock" and not result.compiler_checked):
                 raise ValueError("result does not match requested compiler")
-            ceiling = max(self.l1_timeout, self.l2_timeout) * 1000 + 60_000
+            # The Host's own claim-to-completion window bounds the reported compile time.
+            ceiling = max(self.l1_timeout, self.l2_timeout) * 1000
             if job["started_at"] is not None:
-                ceiling = min(ceiling, int((now - job["started_at"]) * 1000) + 60_000)
+                ceiling = min(ceiling, int((now - job["started_at"]) * 1000))
             result.duration_ms = max(0, min(result.duration_ms, ceiling, 2**63 - 1))
             conn.execute("""UPDATE verification_jobs SET status='DONE',source='',completed_at=?,result_json=? WHERE job_id=?""",
                          (now, json.dumps(asdict(result)), job_id))

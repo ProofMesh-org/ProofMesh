@@ -1,9 +1,10 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -176,6 +177,105 @@ def test_stdio_rejects_a_group_readable_token_file(tmp_path, monkeypatch):
                               capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
                               check=True)
     assert json.loads(proc.stdout.splitlines()[0])["id"] == 1
+
+
+def test_stdio_survives_a_database_error(tmp_path):
+    path = tmp_path / "toy.sqlite"
+    with closing(ProofMeshDB(path)) as db:
+        ProofMeshService(db, Verifier("mock")).create_task(MODULE, "True", task_id="toy", root_node_id="root")
+
+    def packet(i, method, params=None):
+        return json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params or {})) + "\n"
+
+    with subprocess.Popen([sys.executable, "-m", "proofmesh.mcp_stdio", "--db", str(path),
+                           "--verifier-backend", "mock"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8") as proc:
+        proc.stdin.write(packet(1, "initialize"))
+        proc.stdin.flush()
+        assert json.loads(proc.stdout.readline())["id"] == 1
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("DROP TABLE member_presence")
+            conn.commit()
+        rest, stderr = proc.communicate(packet(2, "tools/call", {"name": "claim_node", "arguments": {
+            "node_id": "root", "agent_id": "a"}}) + packet(3, "tools/list"), timeout=30)
+        assert proc.returncode == 0, stderr
+    replies = [json.loads(line) for line in rest.splitlines()]
+    assert [r["id"] for r in replies] == [2, 3]
+    assert replies[0]["error"] == {"code": -32603, "message": "Proxy request failed"}
+    assert "tools" in replies[1]["result"]
+
+
+def test_smoke_client_refuses_redirects():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from proofmesh.smoke import Client
+
+    hits = []
+
+    class Redirect(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            # Drain the request body so closing the socket cannot reset the client.
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            hits.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Redirect) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            with pytest.raises(HTTPError) as exc:
+                Client(f"http://127.0.0.1:{server.server_port}", "probe", "gpt")
+            assert exc.value.code == 302 and hits == ["/mcp"]
+            exc.value.close()
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def test_import_gap_refuses_non_http_urls_and_failed_imports(tmp_path, monkeypatch, capsys):
+    from proofmesh import import_gap
+
+    lease = tmp_path / "lease.json"
+    lease.write_text(json.dumps(dict(gap=dict(id="L-demo-toy", module=MODULE, statement="True", imports=[]),
+                                     token="unused", path="unused")), encoding="utf-8")
+    local = tmp_path / "local.txt"
+    local.write_text("not a task", encoding="utf-8")
+
+    class Response:
+        def __init__(self, status):
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class Opener:
+        def __init__(self, status):
+            self.status = status
+
+        def open(self, request, timeout):
+            assert request.full_url == "https://example.invalid/api/tasks"
+            return Response(self.status)
+
+    with pytest.raises(ValueError, match="http"):
+        import_gap.main([str(lease), "--url", local.as_uri()])
+    assert capsys.readouterr().out == ""
+    for status in (302, 500):
+        monkeypatch.setattr(import_gap, "build_opener", lambda *args, code=status: Opener(code))
+        with pytest.raises(ValueError, match=f"HTTP {status}"):
+            import_gap.main([str(lease), "--url", "https://example.invalid/api/tasks"])
+        assert capsys.readouterr().out == ""
+    monkeypatch.setattr(import_gap, "build_opener", lambda *args: Opener(201))
+    import_gap.main([str(lease), "--url", "https://example.invalid/api/tasks"])
+    assert capsys.readouterr().out.strip() == "L-demo-toy"
 
 
 def test_stdio_rejects_an_invalid_token_variable():

@@ -260,6 +260,32 @@ def test_connect_honours_url_token_and_token_file(capsys):
     assert "available" in capsys.readouterr().err
 
 
+def test_remote_registration_refuses_a_private_token_file(capsys):
+    for client in clients.all_clients():
+        with pytest.raises(ValueError, match="stdio"):
+            clients.render(client, "remote", token_file="D:/private/token")
+        assert "--token-file" in _stdio_text(clients.render(client, "stdio", token_file="D:/private/token"), client), client.id
+    assert cli.main(["connect", "--client", "claude-code", "--token-file", "D:/private/token"]) == 1
+    assert "stdio" in capsys.readouterr().err
+
+
+def test_placeholder_values_are_never_substituted_again():
+    assert clients._substitute(clients.TOKEN, "http://127.0.0.1:8765/mcp", "__URL__", None) == "__URL__"
+    assert clients._substitute(clients.TOKEN_FILE, "http://127.0.0.1:8765/mcp", "MESH_TOKEN", "__TOKEN__") == "__TOKEN__"
+    payload = clients.render(clients.find("codex"), token_env="__URL__")["payload"]
+    assert payload[-2:] == ["--bearer-token-env-var", "__URL__"]
+    entry = json.loads(clients.render(clients.find("claude-code"), token_env="__URL__")["payload"][-1])
+    assert entry == {"type": "http", "url": "http://127.0.0.1:8765/mcp",
+                     "headers": {"Authorization": "Bearer ${__URL__}"}}
+
+
+def test_stdio_yaml_without_a_url_line_is_refused():
+    fake = clients.Client(id="fake", label="Fake", docs="https://example.invalid", transport="stdio",
+                          stdio_yaml="mcpServers:\n  - name: proofmesh\n    command: " + clients.STDIO_PROXY + "\n")
+    with pytest.raises(ValueError, match="argument line"):
+        clients.render(fake, "stdio", token_env="MESH_TOKEN")
+
+
 def test_clients_command_lists_every_entry(capsys):
     assert cli.main(["clients", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)["clients"]
@@ -538,3 +564,43 @@ def test_step_code_harness_is_accepted_by_the_server_contract():
     for bad in ("StepCode", "Step"):
         with pytest.raises(ValueError):
             normalize_harness(bad)
+
+
+def test_workbuddy_adapter_contract():
+    client = clients.find("workbuddy")
+    assert client.transport == "stdio"
+    assert client.config_path == "~/.workbuddy/mcp.json"
+    assert client.scope == "user"
+    assert client.harness_id == "workbuddy"
+    rendered = clients.render(client)["payload"]
+    entry = rendered["mcpServers"]["proofmesh"]
+    assert entry["command"] == clients.STDIO_PROXY
+    assert entry["args"] == ["--url", "http://127.0.0.1:8765/mcp"]
+    default_text = _stdio_text(clients.render(client, "stdio"), client)
+    assert "--token-env" not in default_text and "--token-file" not in default_text
+    custom = _stdio_text(clients.render(client, "stdio", token_env="MESH_TOKEN",
+                                        token_file="D:/private/token"), client)
+    assert "--token-env" in custom and "MESH_TOKEN" in custom
+    assert "--token-file" in custom and "D:/private/token" in custom
+    with pytest.raises(ValueError, match="stdio"):
+        clients.render(client, "remote")
+
+
+def test_workbuddy_harness_is_accepted_by_the_server_contract():
+    from proofmesh.attribution import normalize_harness
+
+    assert normalize_harness("WorkBuddy") == "workbuddy"
+    for bad in ("Work Buddy", "WorkBuddy Code"):
+        with pytest.raises(ValueError):
+            normalize_harness(bad)
+
+
+def test_codex_label_covers_chatgpt_desktop_and_codex_cli():
+    codex = clients.find("codex")
+    assert codex.harness_id == "codex"
+    assert "ChatGPT" in codex.label and "Codex" in codex.label
+    assert "config.toml" in codex.note
+    assert codex.transport == "command"
+    remote = clients.render(codex)["payload"]
+    assert remote[:4] == ["codex", "mcp", "add", "proofmesh"]
+    assert "--bearer-token-env-var" in remote and "PROOFMESH_TOKEN" in remote

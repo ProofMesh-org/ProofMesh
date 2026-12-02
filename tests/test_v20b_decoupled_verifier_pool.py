@@ -304,6 +304,7 @@ def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
         with service.verifier._cond:
             assert service.verifier._cond.wait_for(lambda: service.get_cluster_verifiers()["jobs"]["QUEUED"], 1)
         assert not basic.run_once()
+        capable._heartbeat()
         assert capable.run_once()
         assert submit.result()["ok"]
         assert service.get_merged_proof("preflight")["status"] == "PREFLIGHT_PASSED"
@@ -318,11 +319,51 @@ def test_failed_check_is_counted_once(db):
         wait = clients.submit(pool.verify, SOURCE, SIG)
         job = pool.claim_job("w", trusted=True, backend="mock", wait_seconds=1)["job"]
         report = asdict(Verifier("mock").verify(SOURCE, SIG))
-        report.update(errors=["failed"], duration_ms=17)
+        report.update(errors=["failed"], duration_ms=0)
         pool.complete_job(job["job_id"], "w", job["lease_epoch"], report, trusted=True)
         assert not wait.result(timeout=1).ok
     worker, = pool.pool_status()["workers"]
-    assert (worker["jobs_completed"], worker["jobs_failed"], worker["total_compile_ms"]) == (0, 1, 17)
+    # A reported 0 ms must not be inflated. The non-zero bound of this cap is asserted
+    # deterministically under a frozen clock in test_duration_bounds_and_terminal_pruning.
+    assert (worker["jobs_completed"], worker["jobs_failed"], worker["total_compile_ms"]) == (0, 1, 0)
+
+
+def test_claim_requires_registered_capabilities(db):
+    pool = RemoteVerifier(db, "mock", l2_enabled=True)
+    with db.transaction() as conn:
+        conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                            VALUES(?,?,'mock',?,?)""",
+                         [("l1", "L1", SOURCE, time.time()), ("ax", "AXIOMS", SOURCE, time.time()),
+                          ("l2", "L2", SOURCE, time.time())])
+    # L2 needs a container image, so a worker that never declared it must not receive L2 jobs.
+    with pytest.raises(ValueError, match="registered support"):
+        pool.claim_job("fresh", trusted=True, backend="mock", kinds=["L2"])
+    # A worker without a heartbeat keeps the historical L1/AXIOMS default.
+    assert pool.claim_job("fresh", trusted=True, backend="mock", kinds=["L1"])["job"]["job_id"] == "l1"
+    pool.record_heartbeat("plain", trusted=True, backend="mock", capabilities={"kinds": ["L1"]})
+    with pytest.raises(ValueError, match="registered support"):
+        pool.claim_job("plain", trusted=True, backend="mock", kinds=["AXIOMS"])
+    assert pool.claim_job("plain", trusted=True, backend="mock")["job"] is None
+    pool.record_heartbeat("full", trusted=True, backend="mock", max_concurrency=2,
+                          capabilities={"kinds": ["L1", "AXIOMS", "L2"]})
+    assert pool.claim_job("full", trusted=True, backend="mock")["job"]["job_id"] == "ax"
+    assert pool.claim_job("full", trusted=True, backend="mock", kinds=["L2"])["job"]["job_id"] == "l2"
+
+
+def test_heartbeat_rejects_unverifiable_worker_version(db):
+    pool = RemoteVerifier(db, "lean")
+    for version in ("latest", "2.10", "v2.10.0-rc1", "2.10.0.1"):
+        with pytest.raises(ValueError, match="worker_version"):
+            pool.record_heartbeat("w", trusted=True, backend="lean", worker_version=version)
+    # A worker newer than the Host is accepted: nothing trusts a higher worker_version, and rejecting
+    # it would strand canary workers during a rolling upgrade.
+    assert pool.record_heartbeat("w", trusted=True, backend="lean", worker_version="99.0.0")["ok"]
+    # An unreported version stays acceptable and is still barred from Lean L1 by the claim gate.
+    assert pool.record_heartbeat("w", trusted=True, backend="lean")["ok"]
+    with pytest.raises(ValueError, match="v2.10.0"):
+        pool.claim_job("w", trusted=True, backend="lean", kinds=["L1"])
+    assert pool.record_heartbeat("w", trusted=True, backend="lean", worker_version="2.10.0")["ok"]
+    assert pool.record_heartbeat("m", trusted=True, backend="mock", worker_version="latest")["ok"]
 
 
 def test_remote_host_defaults_without_lake(tmp_path, monkeypatch):

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -39,14 +40,15 @@ def resolve_redeemed_roles(invite_role, requested_roles=None):
         raise ValueError("roles must be a non-empty list of role names")
     picked = set(requested_roles)
     if invite_role == "planner":
-        allowed = {"planner", "prover", "verifier", "trusted_verifier"}
+        # trusted_verifier is an explicit admin grant, so an invite can only mint a draft verifier.
+        allowed = {"planner", "prover", "verifier"}
         unknown = picked - allowed
         if unknown:
-            if unknown & {"admin", "draft_verifier"}:
+            if unknown & {"admin", "draft_verifier", "trusted_verifier"}:
                 raise PermissionError("invite does not grant requested role")
             raise ValueError("invalid requested role")
         primary = "planner" if "planner" in picked else ("prover" if "prover" in picked else None)
-        verifier = "trusted_verifier" if (picked & {"verifier", "trusted_verifier"}) else None
+        verifier = "draft_verifier" if "verifier" in picked else None
     else:
         allowed = {"prover", "verifier", "draft_verifier"}
         unknown = picked - allowed
@@ -84,7 +86,14 @@ SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|pm_[A-Za-z0-9_-]{43}")
 
 
 def static_token_map(path):
-    raw = Path(path).read_text(encoding="utf-8") if path else os.getenv("PROOFMESH_TOKENS")
+    if not path:
+        raw = os.getenv("PROOFMESH_TOKENS")
+    else:
+        candidate = Path(path)
+        with candidate.open("rb") as stream:
+            if sys.platform != "win32" and os.fstat(stream.fileno()).st_mode & 0o077:
+                raise ValueError(f"token file is group/world accessible; run chmod 600 {candidate}")
+            raw = stream.read().decode("utf-8")
     if raw is None:
         return None
     tokens = json.loads(raw)

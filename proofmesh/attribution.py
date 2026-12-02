@@ -8,7 +8,7 @@ HARNESS_NAMES = frozenset("""
     github-copilot-cli windsurf cline roo-code kilo-code continue aider goose openhands
     kiro amazon-q augment-code auggie devin devin-desktop jetbrains-ai jetbrains-air
     junie zed warp tabnine replit-agent factory-droid mistral-vibe pi antigravity
-    claude-desktop visual-studio crush amp
+    claude-desktop visual-studio crush amp workbuddy
     hermes-agent swe-agent mini-swe-agent open-interpreter other unknown
 """.split())
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}")
@@ -44,6 +44,10 @@ def normalize_model_id(value):
 
 def infer_model_family(model_id, explicit_family="unknown"):
     if explicit_family != "unknown":
+        # A self-reported family reaches the blackboard, credits and leaderboards,
+        # so it gets the same character set and length check as a model_id.
+        if not isinstance(explicit_family, str) or not MODEL_ID.fullmatch(explicit_family):
+            raise ValueError("invalid model_family")
         return explicit_family
     name = model_id.lower().rsplit("/", 1)[-1]
     if re.match(r"o[134](?:$|[-. ])", name):

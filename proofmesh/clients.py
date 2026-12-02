@@ -66,12 +66,15 @@ class Client:
 CLIENTS = (
     Client(
         id="codex",
-        label="Codex CLI",
+        label="ChatGPT 客户端 / Codex CLI",
         docs="https://developers.openai.com/codex/mcp/",
         transport="command",
         argv=("codex", "mcp", "add", "proofmesh", "--url", URL, "--bearer-token-env-var", TOKEN),
         stdio_argv=("codex", "mcp", "add", "proofmesh", "--", STDIO_PROXY),
-        note="默认直接连 Streamable HTTP，令牌由 --bearer-token-env-var 指定的环境变量提供。",
+        note="默认直接连 Streamable HTTP，令牌由 --bearer-token-env-var 指定的环境变量提供。"
+             "ChatGPT 桌面应用、Codex CLI 与 IDE 扩展共用同一份 ~/.codex/config.toml"
+             "（官方文档：三者在同一 Codex 主机上共用 MCP 配置），用任一客户端写入后其余无需重复配置；"
+             "但所选环境变量必须在各客户端自己的启动环境中存在。",
     ),
     Client(
         id="claude-code",
@@ -623,6 +626,25 @@ CLIENTS = (
              "GUI 拿不到 shell 环境变量时用 --mode stdio 与 --token-file。"
              "工具名形如 proofmesh__claim_next_node；step mcp login 仅用于 OAuth，静态 Bearer 不需要。",
     ),
+    Client(
+        id="workbuddy",
+        label="WorkBuddy",
+        docs="https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/"
+             "Function-Description/MCP-Guide",
+        transport="stdio",
+        config_path="~/.workbuddy/mcp.json",
+        scope="user",
+        harness="workbuddy",
+        stdio_entry={"command": STDIO_PROXY},
+        note="腾讯 WorkBuddy 桌面版（办公 Agent，与 WorkBuddy Code/CodeBuddy 是不同产品）："
+             "官方在「插件 → MCP 服务器 → 配置 MCP」中编辑用户级 ~/.workbuddy/mcp.json 或项目级 "
+             "<项目>/.workbuddy/mcp.json，mcpServers 支持 command/args/env（stdio）。"
+             "官方未文档化远程 HTTP headers 的环境变量插值，因此只走 stdio 代理。"
+             "GUI 通常不继承 shell 环境变量：用 --token-file 指向私有文件（POSIX 需 0600），"
+             "Windows 上代理不做权限检查，须自行 icacls 收紧 ACL；PATH 找不到代理时改用绝对路径。"
+             "默认权限对执行外部程序/网络会请求确认，适合有人看着的短任务，不适合无人值守长任务；"
+             "请保持 URL 为 127.0.0.1 并用最小权限成员令牌。",
+    ),
 )
 
 _BY_ID = {client.id: client for client in CLIENTS}
@@ -677,10 +699,14 @@ def normalize_token_file(value):
     return value
 
 
+_PLACEHOLDERS = re.compile("|".join(map(re.escape, (TOKEN_FILE, TOKEN, URL))))
+
+
 def _substitute(text, url, token_env, token_file):
-    return (text.replace(TOKEN_FILE, token_file or DEFAULT_TOKEN_FILE)
-                .replace(TOKEN, token_env)
-                .replace(URL, url))
+    # One pass over the text: a substituted value is never scanned again, so a
+    # token variable named like a placeholder cannot rewrite the output.
+    values = {TOKEN_FILE: token_file or DEFAULT_TOKEN_FILE, TOKEN: token_env, URL: url}
+    return _PLACEHOLDERS.sub(lambda match: values[match.group()], text)
 
 
 def _substitute_tree(value, url, token_env, token_file):
@@ -727,7 +753,8 @@ def _yaml_stdio(text, url, token_env, token_file):
     # flat mcpServers block.
     match = re.search(rf"(?m)^([ \t]*)- {re.escape(url)}$", text)
     if match is None:
-        return text
+        raise ValueError(f"stdio YAML template has no '- {url}' argument line; "
+                         "--token-env and --token-file cannot be added")
     indent = match.group(1)
     extra = ""
     if token_env != DEFAULT_TOKEN_ENV:
@@ -760,6 +787,9 @@ def render(client, mode=None, *, url=DEFAULT_URL, token_env=DEFAULT_TOKEN_ENV,
                          f"use --mode stdio")
     if mode == "stdio" and not any((client.stdio_entry, client.stdio_yaml, client.stdio_argv)):
         raise ValueError(f"{client.id} has no documented stdio registration")
+    if mode == "remote" and token_file:
+        raise ValueError(f"{client.id} reads its token from an environment variable over remote HTTP; "
+                         f"use --mode stdio for a private token file or --token-env")
 
     if client.argv is not None and mode == "remote":
         argv = [_substitute(item, url, token_env, token_file) for item in client.argv]

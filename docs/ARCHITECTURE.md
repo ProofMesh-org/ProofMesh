@@ -49,7 +49,7 @@
 | `submit_proof` | 同上。严格检查完整证明项，成功后提交为 `VERIFIED`。最后一个叶子触发合并。 |
 | `submit_skeleton` | 随证明体提交认领回包中的 `lease_epoch`，Host 在编译前和写回时分别检查。标记 1–8 个形如 `have h : P := by sorry` 或 `have h : P := sorry` 的微坑，每个名字须唯一，且 `P` 单独闭合。胶水核验通过后自动生成子节点，难度默认 `chore`，可指定 `normal`。可用 `keep_hole` 指定自留坑名，成功时从 `kept_claim` 取得新租约和模板。自留坑为 `hard`，继承父节点最低档位；其他坑同时开放。回包 `holes` 列出全部孔名与节点 ID。自留租约可另设 `available_minutes`、`max_verify_attempts` 和 `token_budget`，省略时使用普通认领默认值。核验期间档位提高导致自留失败时，默认返回 `KEEP_TIER_CHANGED` 并回滚；显式设置 `keep_fallback="open"` 会提交胶水并按新门槛公开自留坑。 |
 | `submit_refinement` | 输入 `node_id, agent_id, child_specs, glue_proof`。每个 child spec 含 `node_id, statement` 和可选导入 `imports`。用 2–4 个子命题作为临时假设检查胶水，成功后原子写入父节点与子节点。 |
-| `save_checkpoint` | 输入 `node_id, agent_id, partial_code`，可选 `note, release`。保存最新草稿，默认续租，指定 `release=true` 立即交接。 |
+| `save_checkpoint` | 输入 `node_id, agent_id`。可选的 `partial_code, helpers, note` 中任一项含非空白内容时，整份替换上次草稿。三项均省略或为空白时，保留原草稿和作者。默认续租，指定 `release=true` 立即交接。 |
 | `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, model_family`。压缩记录，立即释放租约，并返回状态。 |
 
 Planner 可直接用 MCP 完成整个任务：
@@ -105,9 +105,9 @@ Planner 可直接用 MCP 完成整个任务：
 
 Host 先回收过期租约，再在同一写事务里选题并认领。候选节点须开放，所属任务须为 ACTIVE、开启派发且与 Host 验证后端相同。`task_ids` 和 `exclude_task_ids` 限定任务范围，`required_tags` 必须全部匹配。在候选中依次优先选择偏好的任务（`preferred_task_id`）、每个依赖都已 VERIFIED 或 DECOMPOSED 的节点、与调用模型档位距离最近的节点、其他模型族在当前版本失败过的节点。已知模型族重试自己失败的节点排在未尝试节点之后。随后按任务的活跃租约数除以优先级升序排列，再按可解锁节点数、已有 checkpoint、任务优先级降序，最后按节点入库顺序。没有候选时返回 `dispatched=false`。
 
-每个节点保存 `difficulty`、`min_tier` 和 `preferred_tier`。v2.4 数据库首次启动时，既有行取 `normal` 和两个 NULL，活动租约继续有效。S/A/B/C/U 的秩为 4/3/2/1/0。自动派发先排除低于最低档位的节点，再按模型秩到目标秩的绝对距离排序。hard/normal/chore 的目标秩分别是 4/2/1，显式 preferred_tier 优先。U 遇到 hard 或明确偏好 S/A 时距离为 2，其他情况为 0。普通 Prover 手动认领同样受最低档位约束，Planner/Admin 可手动接管。队列的 `blocked_by_min_tier` 计数遵循当前任务和标签过滤条件。
+每个节点保存 `difficulty`、`min_tier` 和 `preferred_tier`。v2.4 数据库首次启动时，既有行取 `normal` 和两个 NULL，活动租约继续有效。S/A/B/C/U 的秩为 4/3/2/1/0。自动派发先排除低于最低档位的节点，再按模型秩到目标秩的绝对距离排序。hard/normal/chore 的目标秩分别是 4/2/1，显式 preferred_tier 优先。U 遇到 hard 或明确偏好 S/A 时距离为 2，其他情况为 0。普通 Prover 手动认领同样受最低档位约束，Planner/Admin 可手动接管。队列的 `blocked_by_min_tier` 计数遵循当前任务和标签过滤条件。调用方档位由自报的 `model_id` 分类得出，因此最低档位门禁只在分类不会把未知变体算作更强模型时才成立。
 
-Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `PROOFMESH_MODEL_TIERS_FILE` 加载 UTF-8 JSON，例如 `{"lab-prover":"A","lab-flash-*":"C"}`。键匹配规范模型名，精确覆盖优先，然后按文件顺序匹配通配符 `*` 和 `?`，最后使用内置目录和模型族规则。显式文件优先于环境变量。`GET /api/models/tiers?model_id=lab-prover` 返回当前 Host 的分级。公开大屏开启时访客也可读取。
+Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `PROOFMESH_MODEL_TIERS_FILE` 加载 UTF-8 JSON，例如 `{"lab-prover":"A","lab-flash-*":"C"}`。键匹配规范模型名，精确覆盖优先，然后按文件顺序匹配通配符 `*` 和 `?`，最后使用内置目录和模型族规则。覆盖键只做大小写、下划线、厂商前缀和别名规范化，不剥离 `-low` / `-medium` / `-high` / `-xhigh` / `-max` 等 effort 后缀，所以 `deepseek-*-max` 只作用于该变体而不会扩大到整个 `deepseek-*`；键要写成规范名或规范名上的通配。模型族规则整体锚定：S 与 A 只匹配目录内的精确名字；B 与 C 额外接受该家族自己的版本段与真实厂商后缀（例如 `claude-opus-5-1`、`gemini-3-pro-exp`，都不会超过该家族目录条目的档位），并允许可选 `-preview`。既不在目录里、也不符合这些形状的未知变体（例如 `gpt-6.2-astra-mini`、`claude-opus-5-5-turbo`）一律归 `U`，不会继承更强模型的档位。覆盖键必须写成规范名：带 effort 后缀的精确键永远匹配不到（`model_id` 规范化会剥离该后缀），因此会被直接拒绝而不是静默失效。显式文件优先于环境变量。`GET /api/models/tiers?model_id=lab-prover` 返回当前 Host 的分级。公开大屏开启时访客也可读取。
 
 任何已认证成员可用 `GET /api/dispatch/queue` 查看同一算法生成的队列快照。可带 `model_id`、`model_family`、重复的 `required_tags` 和 `limit` 查询参数。CLI 使用 `proofmesh dispatch-queue --url "$BASE" --json`。本地 `--db` 模式使用可派发任务的唯一后端；库中混用后端时使用本机默认 verifier，在线队列以 Host 为准。
 
@@ -131,6 +131,8 @@ Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `
 - Planner 可通过 `POST /api/tasks/<task_id>/nodes/<node_id>/guidance` 传入 `guidance`，或通过同一路径下的 `release` 传入可选 `reason` 回收租约。
 - `GET /api/leaderboard` 允许 Prover 和 Planner 读取全榜。CLI 使用 `proofmesh leaderboard --url "$BASE"` 或 `--db team.sqlite3`，可加 `--json`。
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
+- 邀请码兑换最多签发 `draft_verifier`。`trusted_verifier` 只能由管理员通过 `POST /api/admin/tokens/<token_id>/trust` 或 `proofmesh tokens trust` 显式授予；已入库的 `trusted_verifier` 令牌继续有效。
+- `--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指向的令牌文件在 POSIX 上必须为私有（group/world 可访问会被拒绝并提示 `chmod 600`）；Windows 没有 POSIX 权限位，故跳过该检查。`PROOFMESH_TOKENS` 环境变量不做文件权限校验。容器部署需自行保证挂载后的权限位：Kubernetes Secret 卷默认 `0644`、Docker Swarm secret 默认 `0444`，都会被拒绝，需改用 `defaultMode`/`mode` 或改传 `PROOFMESH_TOKENS`。
 - `python -m proofmesh.mcp_stdio --db demo.sqlite3 --verifier-backend mock` 直接使用本地黑板。`--url http://127.0.0.1:8765/mcp` 逐条代理到远端。两种方式使用相同的 JSON-RPC 输入和输出。
 
 [Streamable HTTP 与 stdio 传输规范](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
@@ -176,13 +178,17 @@ docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_
 
 `--verifier-mode local` 沿用内嵌验证器。`--verifier-mode remote`（或 `PROOFMESH_VERIFIER_MODE=remote`）保留任务原有的 `lean` 或 `mock` 后端。Host 先检查源码、冻结签名和审计目标，通过后把 L1、L2 或 AXIOMS 请求写入 SQLite。等待结果期间释放数据库锁。单个活动 Host 的条件变量唤醒等待结果的请求和长轮询的 Worker。
 
-`proofmesh verifier-worker` 在较高配 Linux 节点上通过出站 HTTPS 连接 Host。每个槽位领取匹配后端和检查种类的任务，优先领取本人的作业，同级按入队顺序处理。作业租约默认 60 秒，可用 `--job-lease-ttl` 调整。Worker 在编译期间续租，Host 在到期后允许其他 Worker 接管。每次认领递增 epoch，回传结果时同时核对 worker_id、成员身份、epoch 和有效期。默认第三次认领到期后作业转为 EXPIRED。外层 L1/L2 限时包含等待可用节点的时间。成功接收结果记为 DONE，证明是否通过保存在结果中。
+`proofmesh verifier-worker` 在较高配 Linux 节点上通过出站 HTTPS 连接 Host。每个槽位领取匹配后端和检查种类的任务，优先领取本人的作业，同级按入队顺序处理。作业租约默认 60 秒，可用 `--job-lease-ttl` 调整。Worker 在编译期间续租，Host 在到期后允许其他 Worker 接管。每次认领递增 epoch，回传结果时同时核对 worker_id、成员身份、epoch 和有效期。默认第三次认领到期后作业转为 EXPIRED。外层 L1/L2 限时包含等待可用节点的时间。成功接收结果记为 DONE，证明是否通过保存在结果中。回传的 `duration_ms` 以 Host 自身观测到的认领至完成时长与配置编译超时中的较小值为上限，因此节点无法自报超过实际持锁时长的耗时；节点仍可通过延长持锁时间抬高该指标，真正的隔离取决于节点管理员。
 
 Worker 注册与认领分别使用 `POST /api/verifiers/heartbeat` 和 `POST /api/verifiers/jobs/claim`。续租与完成使用 `POST /api/verifiers/jobs/<job_id>/heartbeat` 和 `.../complete`。这些写操作向 verifier、admin 和兼容单令牌身份开放。纯 verifier 令牌仅可读取健康状态和池状态，并执行 Worker 操作。Host 信任持有这些凭据的节点提供的编译结果。所有已认证成员可读 `GET /api/verifiers`，或运行 `proofmesh verifiers --url "$BASE"`。默认超过 90 秒未更新心跳显示 STALE。
 
 Host 在认领的同一写事务中，用该 `worker_id` 持有的 CLAIMED 作业数检查注册的 `max_concurrency`，容量计入该身份的全部后端和检查种类。心跳上报的 `active_jobs` 用于负载展示，延迟心跳不能释放仍有效的作业租约。未注册容量时默认一个槽位。满载时立即认领返回空作业，长轮询则等待完成通知、租约到期或轮询截止。
 
-Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Docker 镜像的 Worker 才领取 L2。Lean 的公理审计同样可由远程 Worker 执行。官方核验仍由受控网关完成。
+认领请求的 `kinds` 会被收敛到该 Worker 心跳注册的 `capabilities.kinds` 之内：从未上报心跳的 Worker 只能领取 L1 与 AXIOMS，L2 必须由心跳显式声明。`capabilities` 同样是 Worker 自报数据，因此这层校验用于防止未声明能力的节点（例如没有固定镜像却请求 L2）领到作业，而不是身份或能力证明。
+
+Lean L1/AXIOMS 的版本闸门依据心跳自报的 `worker_version`，Host 只要求它是合法 semver。该字段无法被 Host 验证，因此这是尽力而为的启发式，用于避免旧版 Worker 误领作业，不是安全边界；真正的隔离取决于 Worker 节点自身的沙箱配置与节点管理员。Host 不拒绝版本号高于自身的 Worker：没有任何逻辑信任更高的版本号，而拒绝会让滚动升级中的节点心跳持续失败并静默失去认领能力。
+
+Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Docker 镜像的 Worker 才领取 L2：Worker 仅在配置镜像时于心跳声明 L2，Host 在认领时按声明收敛。Lean 的公理审计同样可由远程 Worker 执行。官方核验仍由受控网关完成。
 
 ### 成员身份与本机优先调度
 

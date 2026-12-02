@@ -231,7 +231,8 @@ def test_member_job_limit_across_draft_and_strict(service, monkeypatch, tmp_path
 def test_duration_bounds_and_terminal_pruning(tmp_path, monkeypatch):
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
-    for age, reported, expected in [(2, 2**70, 62000), (None, 2**63 - 1, 65000), (1, -9, 0)]:
+    # Reported compile time is bounded by the Host's own claim-to-completion window, never inflated by the worker.
+    for age, reported, expected in [(2, 2**70, 2000), (None, 2**63 - 1, 5000), (1, -9, 0)]:
         with mock_service(tmp_path / f"{age}.db") as service:
             pool = RemoteVerifier(service.db, "mock", l1_timeout=2, l2_timeout=5)
             with service.db.transaction() as conn:
@@ -301,7 +302,7 @@ def test_v2101_audit_polish(tmp_path, capsys):
                          "--task-id", "owned", "--l1-sandbox", "none"]) == 1
         assert "unsandboxed L1" in capsys.readouterr().err
         # Two-tier flexible invites: non-planner invite allows prover/verifier combos (default draft_verifier + admin one-click trust);
-        # planner invite allows planner/prover/verifier combos with automatic trusted_verifier.
+        # planner invite allows planner/prover/verifier combos, still capped at draft_verifier until an admin grants trust.
         service.verifier = RemoteVerifier(service.db, "mock")
         p_inv = service.create_invite(role="prover", max_uses=5)["code"]
         with pytest.raises(PermissionError, match="does not grant"):
@@ -310,7 +311,7 @@ def test_v2101_audit_polish(tmp_path, capsys):
         assert v_only["role"] == "draft_verifier" and v_only["roles"] == ["draft_verifier"]
         pl_inv = service.create_invite(role="planner", max_uses=5)["code"]
         pl_combo = service.redeem_invite(pl_inv, "mathlead", roles=["planner", "prover", "verifier"])
-        assert pl_combo["role"] == "planner" and set(pl_combo["roles"]) == {"planner", "trusted_verifier"}
+        assert pl_combo["role"] == "planner" and set(pl_combo["roles"]) == {"planner", "draft_verifier"}
         with service.db.transaction() as conn:
             conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier)
                             VALUES('authjob','L1','mock','theorem t : True := by trivial',0,'AUTHORITATIVE')""")

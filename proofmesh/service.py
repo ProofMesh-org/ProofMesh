@@ -1733,11 +1733,9 @@ class ProofMeshService(InviteService):
                     assert_can_manage_task(conn, current["task_id"])
                 outcome = "DECOMPOSED" if children else "VERIFIED"
                 record_activity(conn, current, now, result=result, tokens=tokens, outcome=outcome)
-                if keep_id is not None:
-                    # Routing may have changed while Lean was checking the glue.
-                    for child in children:
-                        if child["node_id"] == keep_id:
-                            child["min_tier"] = current["min_tier"]
+                for child in children:
+                    if child["difficulty"] == "hard" and child["min_tier"] is None:
+                        child["min_tier"] = current["min_tier"]
                 add_children(conn, node["task_id"], node_id, children)
                 conn.execute("""UPDATE nodes SET status=?,verified_body=?,glue_proof=?,claimed_by=NULL,
                                 verified_helpers=?,glue_helpers=?,lease_expires_at=NULL,contributor=? WHERE node_id=?""",
@@ -1818,17 +1816,18 @@ class ProofMeshService(InviteService):
         pattern = self._credential_pattern()
         if any(pattern.search(checkpoint[key]) for key in ("note", "partial_code", "helpers")):
             raise ValueError("submitted checkpoint contains a ProofMesh credential")
+        has_content = any(checkpoint[key].strip() for key in ("partial_code", "note", "helpers"))
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'save_checkpoint', node["harness"], node["model_id"])
             now = time.time()
             record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
-                            checkpoint=any(checkpoint[key].strip() for key in ("partial_code", "note", "helpers")))
+                            checkpoint=has_content)
             until = None if release else lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
-            conn.execute("""UPDATE nodes SET draft_checkpoint=?,status=?,claimed_by=?,lease_expires_at=?
-                            WHERE node_id=?""", (json.dumps(checkpoint), "OPEN" if release else "LEASED",
-                                                 None if release else agent_id,
-                                                 until, node_id))
+            conn.execute("""UPDATE nodes SET draft_checkpoint=COALESCE(?,draft_checkpoint),
+                            status=?,claimed_by=?,lease_expires_at=? WHERE node_id=?""",
+                         (json.dumps(checkpoint) if has_content else None, "OPEN" if release else "LEASED",
+                          None if release else agent_id, until, node_id))
         return {"saved": True, "released": release}
 
     def report_failure(self, node_id, agent_id, failure_class, tried_approach, strategy_fingerprint="",
@@ -1846,7 +1845,8 @@ class ProofMeshService(InviteService):
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'report_failure', node["harness"], node["model_id"])
-            family = node["model_family"] if model_family == "unknown" else string(model_family, "model_family")
+            family = node["model_family"] if model_family == "unknown" else infer_model_family(
+                node["model_id"] or "unknown", string(model_family, "model_family"))
             if node["model_family"] not in ("unknown", family):
                 raise ValueError("model family differs from claim")
             family = family.strip().casefold()

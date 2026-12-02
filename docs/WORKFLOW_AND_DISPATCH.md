@@ -19,15 +19,16 @@ Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，
 
 ## 按模型能力分层派发
 
-Host 以 **FrontierMath v2（Epoch AI）** 和 **MathArena（ETH Zurich）** 为数学能力参考，内置 `S / A / B / C` 四档目录，以 `deepseek-flash` 作为 `C` 档下限，低于下限及未分类模型归 `U` 档（设置 `min_tier="C"` 即可限制领取资格）：
+Host 以 **FrontierMath v2 Tiers 1-3（Epoch AI，2026-11-27）**、**MathArena（ETH Zurich，2026-12-01）** 和 **Artificial Analysis HLE-Diamond（2026-12-02）** 为数学能力参考，内置 `S / A / B / C` 四档目录，以 `deepseek-v4.1-flash` 作为 `C` 档下限，低于下限及未分类模型归 `U` 档（设置 `min_tier="C"` 即可限制领取资格）。逐模型的分数、日期与入选理由见 [模型能力分档证据表](MODEL_TIERS.md)：
 
 ```sh
 proofmesh tiers                                      # 查看完整目录与参考来源
-proofmesh tiers gpt-6.2-astra deepseek-flash --json  # 查询指定模型归档
+proofmesh tiers gpt-6.2-sol deepseek-v4-pro --json     # 查询指定模型归档
 proofmesh tiers --url "$BASE"                        # 查询运行中的 Host 目录与覆盖规则
 ```
 
 - Planner 可在 `child_specs` 中用 `{"difficulty":"hard","min_tier":"A"}` 标记攻坚节点，或在工作台点击「调整分级」；机械展开可标为 `chore`。
+- 用 `submit_refinement` 拆分节点时，未单独指定门槛的 `hard` 子节点继承父节点当前的 `min_tier`。`normal` 和 `chore` 子节点保留各自的设置。任务 Planner 或 Admin 可用 `set_node_routing` 调整门槛，传入 `min_tier=null` 即可清除。
 - Prover 认领时上报实际规范 `model_id`；Host 优先派发难度最匹配的节点，在满足 `min_tier` 时也可跨档补位。
 
 ## 卡住的节点与自适应重规划

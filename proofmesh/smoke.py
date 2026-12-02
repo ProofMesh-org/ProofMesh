@@ -6,11 +6,12 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
+from proofmesh.import_gap import NoRedirect
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -33,7 +34,7 @@ class Client:
             packet["id"] = self.counter
         request = Request(self.base + "/mcp", data=json.dumps(packet).encode(),
                           headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
-        with urlopen(request, timeout=180) as response:
+        with build_opener(NoRedirect).open(request, timeout=180) as response:
             if notify:
                 if response.status != 202 or response.read():
                     raise ValueError("MCP notification was not acknowledged")
@@ -59,7 +60,7 @@ class Client:
 
 
 def fetch(base, tail):
-    with urlopen(f"{base}/api/tasks/{TASK}{tail}", timeout=5) as response:
+    with build_opener(NoRedirect).open(f"{base}/api/tasks/{TASK}{tail}", timeout=5) as response:
         return json.load(response)
 
 

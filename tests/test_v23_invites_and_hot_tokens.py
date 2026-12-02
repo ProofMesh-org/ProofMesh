@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import sys
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from suite_helpers import case_context, mock_service
 
 from proofmesh import cli
 from proofmesh.db import ProofMeshDB
+from proofmesh.invites import digest, static_token_map
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
@@ -243,3 +245,59 @@ def test_migration_preserves_data_and_tokens(tmp_path):
             None, [], 10, [], True)
         assert service.list_invites()[0]["expires_at"] is None
         assert service.authenticate_dynamic_token(personal["token"]) == ("prover", {"prover"}, "new")
+
+
+def test_invite_redemption_cannot_grant_trusted_verifier(service):
+    code = service.create_invite(role="planner", max_uses=5)["code"]
+    for roles in (["trusted_verifier"], ["planner", "trusted_verifier"], ["planner", "verifier", "trusted_verifier"]):
+        with pytest.raises(PermissionError, match="does not grant"):
+            service.redeem_invite(code, "eager", roles=roles)
+    issued = service.redeem_invite(code, "modest", roles=["planner", "prover", "verifier"])
+    assert issued["role"] == "planner" and issued["roles"] == ["draft_verifier", "planner"]
+    assert not issued["trusted_verifier"]
+    assert service.authenticate_dynamic_token(issued["token"]) == ("planner", {"planner", "draft_verifier"}, "modest")
+    # Only an explicit admin grant promotes a node to authoritative compute.
+    service.set_member_token_trusted(issued["token_id"], True)
+    assert service.authenticate_dynamic_token(issued["token"]) == ("planner", {"planner", "trusted_verifier"}, "modest")
+    service.set_member_token_trusted(issued["token_id"], False)
+    assert service.authenticate_dynamic_token(issued["token"]) == ("planner", {"planner", "draft_verifier"}, "modest")
+    # A prover invite still cannot request planner or trusted_verifier.
+    prover = service.create_invite(role="prover", max_uses=5)["code"]
+    for roles in (["planner"], ["trusted_verifier"], ["prover", "trusted_verifier"]):
+        with pytest.raises(PermissionError, match="does not grant"):
+            service.redeem_invite(prover, "other", roles=roles)
+
+
+def test_existing_trusted_token_keeps_authoritative_access(service):
+    token = "pm_" + secrets.token_urlsafe(32)
+    service.verifier = RemoteVerifier(service.db, "mock")
+    with service.db.transaction() as conn:
+        conn.execute("""INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,roles,created_at)
+                        VALUES('tok_legacy',?,'pm_old…oken','legacy','trusted_verifier',?,0)""",
+                     (digest(token), json.dumps(["trusted_verifier"])))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier)
+                        VALUES('authjob','L1','mock','theorem t : True := by trivial',0,'AUTHORITATIVE')""")
+    assert service.authenticate_dynamic_token(token) == ("trusted_verifier", {"trusted_verifier"}, "legacy")
+    with team_server(service) as base:
+        status, claimed = request(base, "/api/verifiers/jobs/claim", dict(worker_id="legacy", backend="mock"), token)
+        assert status == 200 and claimed["job"]["job_id"] == "authjob"
+
+
+def test_static_token_map_requires_private_permissions(tmp_path, monkeypatch):
+    payload = {secrets.token_urlsafe(): {"role": "prover", "member_id": "alice"}}
+    path = tmp_path / "members.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    native = sys.platform
+    if native != "win32":
+        path.chmod(0o600)
+    assert static_token_map(path) == payload
+    # The environment variable carries no file permissions to check.
+    monkeypatch.setenv("PROOFMESH_TOKENS", json.dumps(payload))
+    assert static_token_map(None) == payload
+    if native != "win32":
+        path.chmod(0o644)
+    with monkeypatch.context() as posix:
+        posix.setattr(sys, "platform", "linux")
+        with pytest.raises(ValueError, match="chmod 600"):
+            static_token_map(path)
+        assert static_token_map(None) == payload

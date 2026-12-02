@@ -247,6 +247,26 @@ def test_discovery_and_sources(layout, monkeypatch, tmp_path, capsys):
     assert status == 1 and checks["lean_project"]["source"] == "cli"
 
 
+def test_doctor_refuses_to_save_discovered_project_without_cache(layout, tmp_path, capsys):
+    layout["mathlib_cache"].unlink()
+    path = tmp_path / "verifier.json"
+    assert cli.main(["doctor", "--write-config", str(path), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["checks"]["lean_project"]["source"] == "auto"
+    assert not report["checks"]["mathlib_cache"]["ok"] and not report["ok"]
+    assert not path.exists()
+
+
+def test_doctor_refuses_to_save_missing_toolkit_from_env(layout, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PROOFMESH_TOOLKIT_DIR", str(tmp_path / "missing"))
+    path = tmp_path / "verifier.json"
+    assert cli.main(["doctor"]) == 0
+    capsys.readouterr()
+    assert cli.main(["doctor", "--write-config", str(path)]) == 1
+    assert "FAIL  toolkit_dir" in capsys.readouterr().out
+    assert not path.exists()
+
+
 def test_doctor_config_and_worker_roundtrip(service, layout, tmp_path, capsys, monkeypatch):
     path = tmp_path / "nested/verifier.json"
     secret = "pm_" + secrets.token_urlsafe()

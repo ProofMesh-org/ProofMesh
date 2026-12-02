@@ -6,6 +6,7 @@ import os
 import re
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 from .db import ProofMeshDB
@@ -58,12 +59,15 @@ def main(argv=None):
         with closing(ProofMeshDB(args.db)) as db:
             ProofMeshService(db, Verifier(args.verifier_backend)).create_task(**payload)
     else:
+        if urlsplit(args.url).scheme not in ("http", "https"):
+            raise ValueError("--url must be an http(s) endpoint")
         headers = {"Content-Type": "application/json"}
         if args.token:
             headers["Authorization"] = "Bearer " + args.token
         request = Request(args.url, json.dumps(payload).encode(), headers)
-        with build_opener(NoRedirect).open(request, timeout=180):
-            pass
+        with build_opener(NoRedirect).open(request, timeout=180) as response:
+            if not 200 <= response.status < 300:
+                raise ValueError(f"task import failed with HTTP {response.status}")
     print(payload["task_id"])
 
 

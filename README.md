@@ -23,8 +23,8 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | 文档 | 内容 |
 | :--- | :--- |
 | [五分钟角色指南](docs/ROLE_GUIDES.md) | 单人模式、Prover、Planner、独立 Verifier 与 Host 的开箱提示词和速查表 |
-| [成员接入指南](docs/MEMBER_ONBOARDING.md) | 38 种 Agent 客户端配置、零 Shell 安全启动模板、预算保护与标准 Prover 提示词 |
-| [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena 模型分层、自适应重规划、公告板与贡献榜 |
+| [成员接入指南](docs/MEMBER_ONBOARDING.md) | 39 种 Agent 客户端配置、零 Shell 安全启动模板、预算保护与标准 Prover 提示词 |
+| [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
 | [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级与 Goldbach 边界 |
 | [架构与接口](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
@@ -55,7 +55,7 @@ proofmesh doctor && proofmesh smoke-test
 
 ```mermaid
 flowchart LR
-    A[38 种 Agent 客户端] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
+    A[39 种 Agent 客户端] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
     B <--> D[(SQLite WAL 黑板)]
     B --> V[L1 沙箱单节点检查与公理审计]
     V -->|证明或已检查的拆分| D
@@ -66,11 +66,11 @@ flowchart LR
 
 每个节点都是闭合命题，默认 25 分钟租约到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
 
-## 支持 38 种 Agent 客户端
+## 支持 39 种 Agent 客户端
 
 内置客户端注册表与配置生成器，遵守**令牌不落盘**原则（支持环境变量或 `0600` 私有 `--token-file`）：
 
-`codex` · `claude-code` · `cursor` · `gemini-cli` · `qwen-code` · `opencode` · `vscode-copilot` · `cline` · `roo-code` · `continue` · `goose` · `zed` · `kimi-code` · `copilot-cli` · `iflow` · `antigravity` · `minimax-code` · `deepseek-harness` · `claude-desktop` · `windsurf` · `kiro` · `junie` · `visual-studio` · `crush` · `amp` · `factory-droid` · `warp` · `5ire` · `jan` · `librechat` · `kilo-code` · `augment-code` · `trae` · `qoder` · `codebuddy` · `comate` · `zcode` · `step-code`
+`codex` · `claude-code` · `cursor` · `gemini-cli` · `qwen-code` · `opencode` · `vscode-copilot` · `cline` · `roo-code` · `continue` · `goose` · `zed` · `kimi-code` · `copilot-cli` · `iflow` · `antigravity` · `minimax-code` · `deepseek-harness` · `claude-desktop` · `windsurf` · `kiro` · `junie` · `visual-studio` · `crush` · `amp` · `factory-droid` · `warp` · `5ire` · `jan` · `librechat` · `kilo-code` · `augment-code` · `trae` · `qoder` · `codebuddy` · `comate` · `zcode` · `step-code` · `workbuddy`
 
 ```sh
 proofmesh clients

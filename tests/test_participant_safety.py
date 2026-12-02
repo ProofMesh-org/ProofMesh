@@ -63,6 +63,30 @@ def test_attribution_validation(service):
             service.claim_node("root", "a", **args)
 
 
+def test_reported_model_family_is_validated(service):
+    for bad in ["<script>alert(1)</script>", "a\nb", "x" * 97, " claude", "family|pipe", "claude\x00", None, 7]:
+        with pytest.raises(ValueError):
+            infer_model_family("gpt-5", bad)
+        with pytest.raises(ValueError):
+            service.claim_node("root", "a", model_family=bad)
+    # get_dispatch_queue strips the reported family before validating it.
+    for bad in ["<script>alert(1)</script>", "a\nb", "x" * 97, "family|pipe", "claude\x00", None, 7]:
+        with pytest.raises(ValueError):
+            service.get_dispatch_queue(model_family=bad)
+    # report_failure validates the reported family too, so it cannot reach the blackboard.
+    for bad in ["<script>alert(1)</script>", "a\nb", "x" * 97, "family|pipe", "claude\x00", None, 7]:
+        service.claim_node("root", "a")
+        with pytest.raises(ValueError, match="model_family"):
+            service.report_failure("root", "a", "LOCAL_STUCK", "tried", model_family=bad)
+        service.force_release_node("root")
+    assert service.claim_node("root", "a", model_family="custom")["model_family"] == "custom"
+    assert service.get_dispatch_queue(model_family="custom")["caller_tier"] == "U"
+    assert service.report_failure("root", "a", "LOCAL_STUCK", "tried", model_family="custom")["status"] == "OPEN"
+    service.claim_node("root", "a", model_family="custom")
+    with pytest.raises(ValueError, match="model family differs from claim"):
+        service.report_failure("root", "a", "LOCAL_STUCK", "tried", model_family="other")
+
+
 CHILDREN = [{"node_id": name, "statement": "True"} for name in ("aa", "bb")]
 
 

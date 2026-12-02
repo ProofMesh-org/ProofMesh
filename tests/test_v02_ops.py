@@ -87,11 +87,17 @@ def test_import_projection(tmp_path, monkeypatch):
     with closing(ProofMeshDB(db_path)) as db:
         assert db.conn.execute("SELECT status FROM nodes WHERE parent_node_id IS NULL").fetchone()[0] == "DECOMPOSED"
 
+    class Response:
+        status = 200
+
+        def close(self):
+            pass
+
     class Receiver:
         def open(self, request, timeout):
             assert json.loads(request.data) == safe
             assert secret not in str(request.headers)
-            return closing(open(os.devnull))
+            return closing(Response())
     monkeypatch.setattr(import_gap, "build_opener", lambda *args: Receiver())
     import_gap.main([str(lease), "--url", "https://example.invalid/api/tasks"])
 

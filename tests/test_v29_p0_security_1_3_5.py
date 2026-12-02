@@ -78,6 +78,8 @@ def test_g1_dispatch_assigns_tier_before_claim(tmp_path):
     for kind, allow_sorry in [("L1", True), ("L1", False), ("L2", False), ("AXIOMS", False)]:
         with closing(ProofMeshDB(tmp_path / f"{kind}-{allow_sorry}.db")) as db:
             pool = RemoteVerifier(db, "mock", l2_enabled=True)
+            pool.record_heartbeat("host", member_id="alice", trusted=True, backend="mock",
+                                  capabilities={"kinds": ["L1", "AXIOMS", "L2"]})
             signature = "theorem Example : True"
 
             def check():
