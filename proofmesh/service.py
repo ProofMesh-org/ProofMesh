@@ -23,6 +23,7 @@ from .merger import import_header, merge_task, obligation, proof_order, shared_h
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
                           load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .skeleton import expand_skeleton, forwards_only_hole
+from .submissions import Submission
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
 from .verifier import Verifier, configured_timeout
 
@@ -1448,6 +1449,11 @@ class ProofMeshService(InviteService):
                              (agent_id, until, model_family, harness, model_id, harness_version,
                               deadline, max_verify_attempts, token_budget, node_id)).fetchone()
         start_session(conn, node, claim["lease_epoch"], agent_id, model_id, model_family, harness, harness_version, now)
+        node.update(dict(claim), model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version)
+        return self._claim_response(conn, node, now)
+
+    def _claim_response(self, conn, node, now):
+        node_id = node["node_id"]
         template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
                                    node_id=node_id if node["parent_node_id"] else None,
                                    deps=node["deps"], shared_prelude=node["shared_prelude"])
@@ -1460,9 +1466,10 @@ class ProofMeshService(InviteService):
         peer_notes = conn.execute("SELECT count(*) FROM task_notes WHERE task_id=? AND authority='untrusted_peer'",
                                   (node["task_id"],)).fetchone()[0]
         return dict(node_id=node_id, depends_on=node["depends_on"], shared_prelude=node["shared_prelude"],
-                    template=template, signature=sig, lease_expires_at=until, lease_epoch=claim["lease_epoch"],
-                    model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version,
-                    peer_data_policy=PEER_POLICY, peer_policy=PEER_POLICY, budget=session_budget(claim, now),
+                    template=template, signature=sig, lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
+                    model_id=node["model_id"], model_family=node["model_family"], harness=node["harness"],
+                    harness_version=node["harness_version"], peer_data_policy=PEER_POLICY, peer_policy=PEER_POLICY,
+                    budget=session_budget(node, now),
                     task_bulletin=task_notes(conn, node["task_id"], 10, authority="authoritative"),
                     untrusted_notes_count=peer_notes, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}",
                     planner_guidance=node["planner_guidance"],
@@ -1636,10 +1643,11 @@ class ProofMeshService(InviteService):
         return self._verify(node_id, agent_id, glue_proof, action="submit_refinement", helpers=helpers, specs=child_specs,
                             tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
 
-    def submit_skeleton(self, node_id, agent_id, skeleton_proof, *, lease_epoch, helpers="", default_difficulty="chore",
+    def submit_skeleton(self, node_id, agent_id, skeleton_proof, *, lease_epoch, submission_id, helpers="", default_difficulty="chore",
                         imports=None, tokens_used=None, input_tokens=None, output_tokens=None, keep_hole=None,
                         keep_fallback="rollback", available_minutes=None, max_verify_attempts=None, token_budget=None):
         check_agent_identity(agent_id)
+        string(agent_id, "agent_id")
         if type(lease_epoch) is not int or not 1 <= lease_epoch < 2**63:
             raise ValueError("lease_epoch must be the positive integer returned by claim")
         if keep_fallback not in ("rollback", "open"):
@@ -1658,9 +1666,13 @@ class ProofMeshService(InviteService):
                 raise ValueError("keep_hole must name a hole in this skeleton")
             keep_id = kept["node_id"]
             kept["difficulty"] = "hard"
+        tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
+        member = _identity.get()[1] or canonical_member(agent_id)
+        submission = Submission.from_request("submit_skeleton", member, agent_id, node_id, lease_epoch, submission_id,
+            dict(skeleton_proof=skeleton_proof, helpers=helpers, default_difficulty=default_difficulty,
+                 imports=imports, keep_hole=keep_hole, keep_fallback=keep_fallback, limits=limits, tokens=tokens))
         return self._verify(node_id, agent_id, glue, action="submit_skeleton", helpers=helpers, specs=children,
-                            keep_id=keep_id, expected_epoch=lease_epoch, keep_limits=limits, keep_fallback=keep_fallback,
-                            tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
+                            keep_id=keep_id, submission=submission, keep_limits=limits, keep_fallback=keep_fallback, tokens=tokens)
 
     def _check_local_sandbox_policy(self):
         if (getattr(self.verifier, "mode", "local") != "local"
@@ -1674,14 +1686,33 @@ class ProofMeshService(InviteService):
             if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
                 raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
 
-    def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, keep_id=None, expected_epoch=None,
+    def _replay_submission(self, conn, submission):
+        receipt = submission.find(conn)
+        if receipt is None:
+            return None
+        response = json.loads(receipt["result_json"])
+        if receipt["kept_node_id"] is not None:
+            child = self._node(conn, receipt["kept_node_id"])
+            now = time.time()
+            status = child["status"]
+            if status == "LEASED" and child["lease_expires_at"] <= now:
+                status = "OPEN"
+            response.update(keep_status=status, kept_claim=None)
+            if (status == "LEASED" and child["claimed_by"] == submission.agent_id
+                    and child["lease_epoch"] == receipt["kept_epoch"]):
+                response["kept_claim"] = self._claim_response(conn, child, now)
+        return response
+
+    def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, keep_id=None, submission=None,
                 keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0)):
         draft = action == "verify_draft"
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         body = scoped_fragment(body, "proof term")
         self._check_local_sandbox_policy()
         with self.db.transaction() as conn:
-            node = self._owned(conn, node_id, agent_id, expected_epoch)
+            if submission and (prior := self._replay_submission(conn, submission)) is not None:
+                return prior
+            node = self._owned(conn, node_id, agent_id, submission.lease_epoch if submission else None)
             touch_prover(conn, agent_id, action, node["harness"], node["model_id"])
             children = []
             if specs is not None:
@@ -1718,6 +1749,8 @@ class ProofMeshService(InviteService):
         final_source = None
         response = asdict(result)
         with self.db.transaction() as conn:
+            if submission and (prior := self._replay_submission(conn, submission)) is not None:
+                return prior
             current = self._owned(conn, node_id, agent_id, node["lease_epoch"])
             tier = "DRAFT" if draft and getattr(self.verifier, "mode", "local") == "remote" else "L1"
             record(conn, node_id, node["lease_epoch"], result, tier=tier)
@@ -1756,6 +1789,9 @@ class ProofMeshService(InviteService):
                         response.update(kept_claim=None, keep_status="OPEN", keep_reason="KEEP_TIER_CHANGED")
                 elif not children:
                     final_source = self._merge_if_ready(conn, node)
+                if submission:
+                    response["submission_id"] = submission.submission_id
+                    submission.save(conn, response, keep_id)
         if final_source and self.verifier.l2_image:
             with verification_requester(requester, authenticated=member is not None):
                 self.run_preflight(node["task_id"])

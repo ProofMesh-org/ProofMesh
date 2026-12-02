@@ -83,6 +83,9 @@ def tool_definition(name):
         elif key == "skeleton_proof":
             schema["description"] = ("Lean proof term containing 1–8 distinct have name : closed_prop := by sorry "
                                      "or := sorry holes. Other sorry occurrences are forbidden.")
+        elif key == "submission_id":
+            schema.update(pattern=r"^[A-Za-z0-9_.-]{1,96}$", description="Persist this client-generated ID before "
+                          "sending. Retry the same arguments and ID to recover the receipt and current kept claim.")
         elif key == "lease_epoch":
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
                       "description": "Epoch returned by the parent claim."}

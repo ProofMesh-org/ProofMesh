@@ -76,7 +76,7 @@ def start(service, goal=GOAL):
 
 
 def fill(service, name, barrier=None):
-    claim = service.claim_next_node(name, model_id="deepseek-flash")
+    claim = service.claim_next_node(name, model_id="deepseek-v4.1-flash")
     assert claim["model_tier"] == "C" and claim["node_difficulty"] == "chore"
     if barrier:
         barrier.wait(timeout=10)
@@ -89,7 +89,7 @@ def test_concurrent_chore_dispatch(tmp_path):
     with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
         service = ProofMeshService(db, Verifier("mock"))
         start(service)
-        result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, input_tokens=12, output_tokens=6)
+        result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, submission_id="sample", input_tokens=12, output_tokens=6)
         assert result["ok"] and not result["compiler_checked"]
         nodes = service.get_task_overview("toy")["nodes"]
         root, *children = nodes
@@ -109,7 +109,7 @@ def test_concurrent_chore_dispatch(tmp_path):
 
 def test_schema_and_submission_boundaries(tmp_path):
     schema = tool_definition("submit_skeleton")["inputSchema"]
-    assert schema["required"] == ["node_id", "agent_id", "skeleton_proof", "lease_epoch"]
+    assert schema["required"] == ["node_id", "agent_id", "skeleton_proof", "lease_epoch", "submission_id"]
     assert schema["properties"]["keep_hole"]["type"] == ["string", "null"]
     difficulty = schema["properties"]["default_difficulty"]
     assert difficulty["default"] == "chore" and difficulty["enum"] == ["chore", "normal"]
@@ -119,13 +119,13 @@ def test_schema_and_submission_boundaries(tmp_path):
         for options in [dict(default_difficulty="hard"), dict(imports=["Unknown.Module"]),
                         dict(imports="Mathlib"), dict(output_tokens=-1), dict(keep_hole="missing"), dict(keep_hole=[])]:
             with pytest.raises(ValueError):
-                service.submit_skeleton("root", "strong", ONE, lease_epoch=1, **options)
+                service.submit_skeleton("root", "strong", ONE, lease_epoch=1, submission_id="sample", **options)
         with pytest.raises(ValueError, match="lease"):
-            service.submit_skeleton("root", "other", ONE, lease_epoch=1)
+            service.submit_skeleton("root", "other", ONE, lease_epoch=1, submission_id="sample")
         assert len(service.get_task_overview("toy")["nodes"]) == 1
         # A user can reuse an existing node ID as a local hole name.
         assert service.submit_skeleton("root", "strong", "by have root : True := sorry; exact And.intro root root",
-                                       lease_epoch=1, default_difficulty="normal")["ok"]
+                                       lease_epoch=1, submission_id="sample", default_difficulty="normal")["ok"]
         _, child = service.get_task_overview("toy")["nodes"]
         assert child["difficulty"] == "normal" and child["node_id"] != "root"
 
@@ -135,7 +135,7 @@ def test_rpc_credential_rejected_before_commit(tmp_path):
         service = ProofMeshService(db, Verifier("mock"))
         start(service, "True ∧ True")
         credential = "pm_" + secrets.token_urlsafe(32)
-        args = dict(node_id="root", agent_id="strong", lease_epoch=1, skeleton_proof=ONE + " -- " + credential)
+        args = dict(node_id="root", agent_id="strong", lease_epoch=1, submission_id="sample", skeleton_proof=ONE + " -- " + credential)
         request = dict(jsonrpc="2.0", id=1, method="tools/call",
                        params=dict(name="submit_skeleton", arguments=args))
         response = dispatch(service, request, member_id="strong", role="prover")["result"]
@@ -158,7 +158,7 @@ def test_reclaimed_lease_discards_inflight_glue(tmp_path, monkeypatch):
 
         monkeypatch.setattr(service.verifier, "verify", reclaim_and_verify)
         with pytest.raises(ValueError, match="active lease"):
-            service.submit_skeleton("root", "strong", ONE, lease_epoch=1, keep_hole="h")
+            service.submit_skeleton("root", "strong", ONE, lease_epoch=1, submission_id="sample", keep_hole="h")
         root, = service.get_task_overview("toy")["nodes"]
         assert root["status"] == "LEASED"
 
@@ -182,7 +182,7 @@ def real_service(tmp_path):
 def test_real_lean_closed_holes_merge_and_axioms(real_service):
     service = real_service
     start(service)
-    result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1)
+    result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, submission_id="sample")
     assert result["ok"] and result["compiler_checked"], result
     for name in ("workerA", "workerB"):
         assert fill(service, name)["compiler_checked"]
@@ -199,7 +199,7 @@ def test_real_lean_free_variable_rejected_atomically(real_service):
   intro localNat
   have closed : True := by sorry
   have dependent : localNat = localNat := sorry
-  exact dependent""", lease_epoch=1, keep_hole="closed")
+  exact dependent""", lease_epoch=1, submission_id="sample", keep_hole="closed")
     assert not result["ok"] and result["compiler_checked"] and result["guard_ok"], result
     assert "kept_claim" not in result
     assert "unknown identifier" in result["diagnostic"].lower() and "localNat" in result["diagnostic"]
@@ -217,7 +217,7 @@ def exercise_async_pipeline(service):
     assert not before["downstream"]["deps_ready"]
     parent = service.claim_next_node("strong", **frontier)
     assert parent["node_id"] == "upstream"
-    result = service.submit_skeleton("upstream", "strong", SKELETON, lease_epoch=1, keep_hole="rightSide")
+    result = service.submit_skeleton("upstream", "strong", SKELETON, lease_epoch=1, submission_id="sample", keep_hole="rightSide")
     assert result["ok"], result
     kept = result["kept_claim"]
     assert kept["lease_epoch"] == 1 and kept["lease_expires_at"] > 0
@@ -235,7 +235,7 @@ def exercise_async_pipeline(service):
     claimed, finish = threading.Event(), threading.Event()
 
     def background():
-        leaf = service.claim_next_node("flash", model_id="deepseek-flash")
+        leaf = service.claim_next_node("flash", model_id="deepseek-v4.1-flash")
         assert leaf["node_id"] == queued[1]["node_id"]
         claimed.set()
         assert finish.wait(timeout=60)
@@ -277,7 +277,7 @@ def test_keep_hole_replaces_authenticated_lease_at_quota(tmp_path):
         service.set_node_routing("root", min_tier="A")
         with authenticated_as("prover", "strong"):
             service.claim_node("root", "strong", model_id="gpt-6.2-astra")
-            result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, keep_hole="h₁", default_difficulty="normal")
+            result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, submission_id="sample", keep_hole="h₁", default_difficulty="normal")
             root, kept, other = service.get_task_overview("toy")["nodes"]
             assert root["status"] == "DECOMPOSED" and root["claimed_by"] is None
             assert kept["node_id"] == result["kept_claim"]["node_id"] and kept["min_tier"] == "A"
@@ -294,15 +294,15 @@ def test_chore_two_failed_leases_escalate_to_strong(tmp_path, second):
     with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
         service = ProofMeshService(db, Verifier("mock"))
         start(service, "True ∧ True")
-        assert service.submit_skeleton("root", "strong", ONE, lease_epoch=1)["ok"]
+        assert service.submit_skeleton("root", "strong", ONE, lease_epoch=1, submission_id="sample")["ok"]
         for kind in ("LOCAL_STUCK", second):
-            claim = service.claim_next_node("flash", model_id="deepseek-flash")
+            claim = service.claim_next_node("flash", model_id="deepseek-v4.1-flash")
             failed = service.report_failure(claim["node_id"], "flash", kind, "same strategy")
             if claim["lease_epoch"] == 1:
                 assert not failed["escalated"] and failed["min_tier"] is None
         assert failed["status"] == "OPEN" and failed["escalated_min_tier"] == "A" and failed["difficulty"] == "hard"
-        assert not service.claim_next_node("flash", model_id="deepseek-flash")["dispatched"]
-        recovered = service.claim_next_node("strong", model_id="deepseek-v4-pro-max")
+        assert not service.claim_next_node("flash", model_id="deepseek-v4.1-flash")["dispatched"]
+        recovered = service.claim_next_node("strong", model_id="gpt-6.1-terra")
         assert recovered["node_id"] == claim["node_id"] and recovered["model_tier"] == "A"
         assert service.submit_proof(recovered["node_id"], "strong", "by trivial")["ok"]
         assert service.get_merged_proof("toy")["status"] == "MERGED"
@@ -313,11 +313,11 @@ def test_chore_escalation_is_versioned_and_replan_wins(tmp_path, checked_failure
         service = ProofMeshService(db, Verifier("mock"))
         service.create_task(MODULE, "True", task_id="toy", root_node_id="root")
         service.set_node_routing("root", difficulty="chore")
-        service.claim_node("root", "flash", model_id="deepseek-flash")
+        service.claim_node("root", "flash", model_id="deepseek-v4.1-flash")
         service.report_failure("root", "flash", "OOM_BLOWUP", "first version")
         service.replan_node("root")
         for kind in ("HYPOTHESIS_WEAK", "LOCAL_STUCK"):
-            service.claim_node("root", "flash", model_id="deepseek-flash")
+            service.claim_node("root", "flash", model_id="deepseek-v4.1-flash")
             assert not service.report_failure("root", "flash", kind, kind)["escalated"]
         service.claim_node("root", "peer", model_id="gemini-4-neon")
         checked_failure(service, "root")
@@ -334,7 +334,7 @@ def test_delayed_submission_cannot_consume_reacquired_lease(tmp_path, monkeypatc
         new = service.claim_node("root", "strong")
         monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("stale request compiled"))
         request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="submit_skeleton",
-                       arguments=dict(node_id="root", agent_id="strong", lease_epoch=1, skeleton_proof=SKELETON)))
+                       arguments=dict(node_id="root", agent_id="strong", lease_epoch=1, submission_id="sample", skeleton_proof=SKELETON)))
         response = dispatch(service, request, member_id="strong", role="prover")["result"]
         assert response["isError"] and "active lease" in response["content"][0]["text"]
         root, = service.get_task_overview("toy")["nodes"]
@@ -357,8 +357,8 @@ def test_tier_change_during_compile(tmp_path, monkeypatch, fallback):
 
         monkeypatch.setattr(service.verifier, "verify", reroute)
         with authenticated_as("prover", "weak"):
-            claim = service.claim_node("root", "weak", model_id="deepseek-flash")
-            args = dict(lease_epoch=claim["lease_epoch"], keep_hole="rightSide", keep_fallback=fallback)
+            claim = service.claim_node("root", "weak", model_id="deepseek-v4.1-flash")
+            args = dict(lease_epoch=claim["lease_epoch"], submission_id="sample", keep_hole="rightSide", keep_fallback=fallback)
             if fallback == "rollback":
                 with pytest.raises(PermissionError, match="KEEP_TIER_CHANGED"):
                     service.submit_skeleton("root", "weak", SKELETON, **args)
@@ -380,9 +380,9 @@ def test_new_kept_budget_and_direct_handoff(tmp_path):
         service = ProofMeshService(db, Verifier("mock"))
         start(service, "True")
         with pytest.raises(ValueError, match="save_checkpoint"):
-            service.submit_skeleton("root", "strong", "by have h : True := by sorry; exact h", lease_epoch=1)
+            service.submit_skeleton("root", "strong", "by have h : True := by sorry; exact h", lease_epoch=1, submission_id="sample")
         proof = "by have h : 0 = 0 := sorry; trivial"
-        result = service.submit_skeleton("root", "strong", proof, lease_epoch=1, keep_hole="h",
+        result = service.submit_skeleton("root", "strong", proof, lease_epoch=1, submission_id="sample", keep_hole="h",
                                          available_minutes=1, max_verify_attempts=1, token_budget=23)
         kept = result["kept_claim"]
         assert result["holes"] == [dict(hole_name="h", node_id=kept["node_id"])]
@@ -397,7 +397,7 @@ def test_real_lean_hole_identifier_and_nested_have(real_service):
   have left?_eq : True := sorry
   have right!_eq : (have witness : True := True.intro; True) := by sorry
   exact And.intro left?_eq right!_eq"""
-    result = real_service.submit_skeleton("root", "strong", proof, lease_epoch=1)
+    result = real_service.submit_skeleton("root", "strong", proof, lease_epoch=1, submission_id="sample")
     assert result["ok"] and result["compiler_checked"], result
     assert [h["hole_name"] for h in result["holes"]] == ["left?_eq", "right!_eq"]
     for hole in result["holes"]:
@@ -407,3 +407,60 @@ def test_real_lean_hole_identifier_and_nested_have(real_service):
     merged = real_service.get_merged_proof("toy")
     assert merged["status"] == "MERGED"
     assert real_service.verifier.check_axioms(merged["merged_source"], MODULE).ok
+
+
+def test_receipt_survives_restart_and_never_recreates_kept_lease(tmp_path, monkeypatch):
+    path = tmp_path / "mesh.db"
+    args = dict(node_id="root", agent_id="strong", skeleton_proof=SKELETON, keep_hole="rightSide",
+                lease_epoch=1, submission_id="after-reconnect", input_tokens=19)
+    with closing(ProofMeshDB(path)) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service)
+        original = service.submit_skeleton(**args)
+        kept = original["kept_claim"]
+        service.claim_node(original["holes"][0]["node_id"], "other")
+    with closing(ProofMeshDB(path)) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("replay compiled"))
+        with authenticated_as("prover", "other"):
+            with pytest.raises(PermissionError):
+                service.submit_skeleton(**args)
+        with authenticated_as("prover", "strong"):
+            replay = service.submit_skeleton(**args)
+            assert replay["holes"] == original["holes"]
+            claim = replay["kept_claim"]
+            for key in ("node_id", "signature", "template", "lease_epoch", "lease_expires_at"):
+                assert claim[key] == kept[key]
+            with pytest.raises(ValueError, match="SUBMISSION_CONFLICT"):
+                service.submit_skeleton(**dict(args, keep_hole=None))
+            service.save_checkpoint(kept["node_id"], "strong", release=True)
+            assert service.submit_skeleton(**args)["keep_status"] == "OPEN"
+            service.claim_node(kept["node_id"], "strong")
+            replay = service.submit_skeleton(**args)
+            assert replay["keep_status"] == "LEASED" and replay["kept_claim"] is None
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM submission_receipts").fetchone()[0] == 1
+            session = conn.execute("SELECT verify_calls,reported_total_tokens FROM contribution_sessions WHERE node_id='root'").fetchone()
+            assert tuple(session) == (1, 19)
+
+
+def test_concurrent_duplicate_skeleton_commits_once(tmp_path, monkeypatch):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service)
+        barrier = threading.Barrier(2)
+        verify = service.verifier.verify
+
+        def concurrent(*a, **kw):
+            barrier.wait(timeout=10)
+            return verify(*a, **kw)
+
+        monkeypatch.setattr(service.verifier, "verify", concurrent)
+        with ThreadPoolExecutor(2) as pool:
+            submissions = [pool.submit(service.submit_skeleton, "root", "strong", SKELETON,
+                                       lease_epoch=1, submission_id="concurrent") for _ in range(2)]
+            first, second = [future.result() for future in submissions]
+        assert first == second and len(first["holes"]) == 2
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM submission_receipts").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM verifications WHERE node_id='root'").fetchone()[0] == 1
