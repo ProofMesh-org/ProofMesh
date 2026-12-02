@@ -269,7 +269,7 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
     owner = dict(node_id="root", agent_id="a")
     messages = [{"method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                 {"method": "tools/list"}, tool("claim_node", **owner)]
-    for name in ("claim_node", "verify_draft", "submit_proof", "submit_refinement"):
+    for name in ("claim_node", "verify_draft", "submit_proof", "submit_refinement", "submit_skeleton"):
         messages.append(tool(name, **owner))
     messages.append(tool("claim_next_node", agent_id="a"))
     messages.extend([tool("save_checkpoint", **owner, partial_code="by trivial", release=True),
@@ -299,10 +299,10 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
         assert schema["properties"][name]["type"] == "integer" and schema["properties"][name]["minimum"] == 1
     if limit != "minutes":
         assert not replies[2]["result"]["isError"]
-    for reply in replies[2 if limit == "minutes" else 3:8]:
+    for reply in replies[2 if limit == "minutes" else 3:-3]:
         assert reply["error"] == {"code": -32010, "message": BUDGET_MESSAGE}
-    assert not replies[8]["result"]["isError"] and not replies[9]["result"]["isError"]
-    assert replies[10]["error"]["code"] == -32602  # Dispatched to normal argument validation.
+    assert not replies[-3]["result"]["isError"] and not replies[-2]["result"]["isError"]
+    assert replies[-1]["error"]["code"] == -32602  # Dispatched to normal argument validation.
     assert row(service)["status"] == "OPEN"
 
 

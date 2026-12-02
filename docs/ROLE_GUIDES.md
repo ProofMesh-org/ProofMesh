@@ -104,9 +104,9 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 
 成员可在控制台、`GET /api/leaderboard` 或 `proofmesh leaderboard --url "$BASE"` 查看成果分、最后活动前的服务端会话时长及自报 Token；Planner 还可调用 MCP 的 `get_leaderboard`。验证叶子计 10 分，拆分、跨成员交接和促成重规划的报告也有成果分。活跃时间和自报 Token 的投入分分别封顶 6 和 4 分。
 
-成员在 `submit_proof`、`submit_refinement`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
+成员在 `submit_proof`、`submit_refinement`、`submit_skeleton`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
 
-所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。MCP 工具目录中，Prover 有 15 项，Planner 和 Admin 默认各有 27 项（开启 `--allow-agent-approve-replan` 后各 28 项）。
+所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。MCP 工具目录中，Prover 有 16 项，Planner 和 Admin 默认各有 28 项（开启 `--allow-agent-approve-replan` 后各 29 项）。
 
 ## 角色 3：Host / Verifier 管理员（较高配机器房主 · 5 分钟部署）
 

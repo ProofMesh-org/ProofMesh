@@ -102,30 +102,32 @@ class GuardResult:
     theorem_count: int = 0
 
 
+_COMMENT_START = re.compile(r"--[^\n]*|/-|-/")
+_BLOCK_MARKER = re.compile(r"/-|-/")
+
+
 def visible_source(source):
-    """Mask comments without changing line boundaries or joining adjacent tokens."""
-    depth = 0
+    """Mask nested and line comments while preserving every source offset."""
     visible = []
-    line_comment = False
-    for token in re.split(r"(/-|-/|--|\n)", source):
-        if token == "\n":
-            line_comment = False
-            visible.append(token)
-        elif line_comment:
-            continue
-        elif token == "/-":
-            depth += 1
-            visible.append(" ")
-        elif token == "-/":
-            if not depth:
-                return None
-            depth -= 1
-        elif not depth:
-            if token == "--":
-                line_comment = True
-            else:
-                visible.append(token)
-    return None if depth else "".join(visible)
+    pos = 0
+    while marker := _COMMENT_START.search(source, pos):
+        visible.append(source[pos:marker.start()])
+        if marker[0] == "-/":
+            return None
+        end = marker.end()
+        if marker[0] == "/-":
+            depth = 1
+            while depth:
+                nested = _BLOCK_MARKER.search(source, end)
+                if nested is None:
+                    return None
+                depth += 1 if nested[0] == "/-" else -1
+                end = nested.end()
+        comment = source[marker.start():end]
+        visible.append(re.sub(r"[^\n]+", lambda m: " " * len(m[0]), comment))
+        pos = end
+    visible.append(source[pos:])
+    return "".join(visible)
 
 
 def check_scoped_fragment(code: str, *, allow_global_open: bool = False) -> list[str]:

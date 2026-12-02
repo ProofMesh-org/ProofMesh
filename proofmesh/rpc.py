@@ -24,6 +24,7 @@ PROVER_TOOLS = {
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
+    "submit_skeleton": "Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes as child nodes.",
     "submit_refinement": "Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof term and handoff note, optionally releasing the lease.",
     "report_failure": "Record a bounded failure report and release the lease.",
@@ -77,6 +78,13 @@ def tool_definition(name):
             schema["enum"] = ["PENDING", "APPROVED", "REJECTED"]
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):
             schema = {"type": "array", "items": {"type": "string"}}
+            if key == "imports" and name == "submit_skeleton":
+                schema["description"] = "Additional allowed imports shared by all holes. Parent imports are inherited."
+        elif key == "skeleton_proof":
+            schema["description"] = ("Lean proof term containing 1–8 distinct have name : closed_prop := by sorry "
+                                     "or := sorry holes. Other sorry occurrences are forbidden.")
+        elif key == "default_difficulty":
+            schema.update(enum=["chore", "normal"], description="Dispatch difficulty for every generated child.")
         elif key == "shared_prelude":
             schema["description"] = "Task-wide Lean declarations in the ProofMesh.Shared namespace."
         elif key == "helpers":

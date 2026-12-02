@@ -1,0 +1,202 @@
+"""Named skeleton holes, collaborative dispatch, and real Lean closure checks."""
+
+import secrets
+import shutil
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from proofmesh.db import ProofMeshDB
+from proofmesh.rpc import dispatch, tool_definition
+from proofmesh.service import ProofMeshService
+from proofmesh.skeleton import expand_skeleton
+from proofmesh.verifier import Verifier
+
+
+MODULE = "Conjectures.Demo.EvenSumBound"
+SKELETON = """by
+  have h₁ : (0 : Nat) = 0 := by
+    sorry
+  have rightSide :
+      ((fun (x : Nat) => x) 1 = 1) := sorry
+  exact And.intro h₁ rightSide"""
+GOAL = "(0 : Nat) = 0 ∧ (1 : Nat) = 1"
+ONE = "by have h : True := sorry; exact h"
+
+
+def test_preserve_layout_comments_and_nested_assignment():
+    source = """by
+  have ordinary : True := by trivial
+  have h :
+      (let n := (0 : Nat)
+       n = n) := by /- outer /- nested -/ -/
+        sorry
+  -- have fake : True := by trivial
+  exact h"""
+    children, glue = expand_skeleton(source)
+    child, = children
+    assert child["statement"] == "(let n := (0 : Nat)\n       n = n)"
+    assert glue == source.replace("        sorry", "        exact " + child["node_id"])
+
+
+def test_range_names_and_shared_imports():
+    source = "\n".join(f"  have h{i} : True := sorry" for i in range(8))
+    children, glue = expand_skeleton("by\n" + source + "\n  trivial", "normal", ["Fixture"])
+    assert len({c["node_id"] for c in children}) == 8
+    assert all(c["difficulty"] == "normal" and c["imports"] == ["Fixture"] for c in children)
+    assert "sorry" not in glue
+
+
+@pytest.mark.parametrize("source", [
+    "by trivial", "by sorry", "by\n  -- have h : True := sorry\n  trivial",
+    "by\n  /- outer /- nested -/ have h : True := by sorry -/\n  trivial",
+    'by let s := "have h : True := sorry"; trivial',
+    ONE + " -- sorry", ONE + " /- /- comment -/ sorry -/", ONE + "\n  exact sorry",
+    "by have h : True := by -- sorry\n  trivial",
+    "by have h : True := sorry; have h : True := by sorry; exact h",
+    "by have 9h : True := sorry; trivial", "by have by : True := sorry; trivial",
+    "by have h : True := by exact sorry", "by have h : True := (sorry)",
+    "by have h : True := sorry True", "by have h : True\n  let other := sorry",
+    "by\n" + "\n".join(f"  have h{i} : True := sorry" for i in range(9)),
+])
+def test_reject_invalid_skeleton(source):
+    with pytest.raises(ValueError):
+        expand_skeleton(source)
+
+
+def start(service, goal=GOAL):
+    service.create_task(MODULE, goal, task_id="toy", root_node_id="root")
+    claim = service.claim_next_node("strong", model_id="gpt-6.2-astra")
+    assert claim["node_id"] == "root" and claim["model_tier"] == "S"
+
+
+def fill(service, name, barrier=None):
+    claim = service.claim_next_node(name, model_id="deepseek-flash")
+    assert claim["model_tier"] == "C" and claim["node_difficulty"] == "chore"
+    if barrier:
+        barrier.wait(timeout=10)
+    result = service.submit_proof(claim["node_id"], name, "by rfl")
+    assert result["ok"], result
+    return result
+
+
+def test_concurrent_chore_dispatch(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service)
+        result = service.submit_skeleton("root", "strong", SKELETON, input_tokens=12, output_tokens=6)
+        assert result["ok"] and not result["compiler_checked"]
+        nodes = service.get_task_overview("toy")["nodes"]
+        root, *children = nodes
+        assert root["status"] == "DECOMPOSED" and len(children) == 2
+        assert all(n["parent_node_id"] == "root" and n["status"] == "OPEN" for n in children)
+        with ThreadPoolExecutor(2) as workers:
+            barrier = threading.Barrier(2)
+            futures = [workers.submit(fill, service, name, barrier) for name in ("workerA", "workerB")]
+            for future in futures:
+                future.result()
+        merged = service.get_merged_proof("toy")
+        assert merged["status"] == "MERGED" and "sorry" not in merged["merged_source"]
+        with db.transaction(write=False) as conn:
+            tokens = conn.execute("SELECT reported_total_tokens FROM contribution_sessions WHERE node_id='root'").fetchone()
+            assert int(tokens[0]) == 18
+
+
+def test_schema_and_submission_boundaries(tmp_path):
+    schema = tool_definition("submit_skeleton")["inputSchema"]
+    assert schema["required"] == ["node_id", "agent_id", "skeleton_proof"]
+    difficulty = schema["properties"]["default_difficulty"]
+    assert difficulty["default"] == "chore" and difficulty["enum"] == ["chore", "normal"]
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service, "True")
+        for options in [dict(default_difficulty="hard"), dict(imports=["Unknown.Module"]),
+                        dict(imports="Mathlib"), dict(output_tokens=-1)]:
+            with pytest.raises(ValueError):
+                service.submit_skeleton("root", "strong", ONE, **options)
+        with pytest.raises(ValueError, match="lease"):
+            service.submit_skeleton("root", "other", ONE)
+        assert len(service.get_task_overview("toy")["nodes"]) == 1
+        # A user can reuse an existing node ID as a local hole name.
+        assert service.submit_skeleton("root", "strong", "by have root : True := sorry; exact root",
+                                       default_difficulty="normal")["ok"]
+        _, child = service.get_task_overview("toy")["nodes"]
+        assert child["difficulty"] == "normal" and child["node_id"] != "root"
+
+
+def test_rpc_credential_rejected_before_commit(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service, "True")
+        credential = "pm_" + secrets.token_urlsafe(32)
+        args = dict(node_id="root", agent_id="strong", skeleton_proof=ONE + " -- " + credential)
+        request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name="submit_skeleton", arguments=args))
+        response = dispatch(service, request, member_id="strong", role="prover")["result"]
+        assert response["isError"] and "credential" in response["content"][0]["text"]
+        assert credential not in str(response)
+        root, = service.get_task_overview("toy")["nodes"]
+        assert root["status"] == "LEASED"
+
+
+def test_reclaimed_lease_discards_inflight_glue(tmp_path, monkeypatch):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service, "True")
+        verify = service.verifier.verify
+
+        def reclaim_and_verify(*args, **kwargs):
+            service.force_release_node("root")
+            service.claim_node("root", "strong")
+            return verify(*args, **kwargs)
+
+        monkeypatch.setattr(service.verifier, "verify", reclaim_and_verify)
+        with pytest.raises(ValueError, match="active lease"):
+            service.submit_skeleton("root", "strong", ONE)
+        root, = service.get_task_overview("toy")["nodes"]
+        assert root["status"] == "LEASED"
+
+
+@pytest.fixture
+def real_service(tmp_path):
+    pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+    lake = pinned / "lake" if (pinned / "lean").is_file() and (pinned / "lake").is_file() else shutil.which("lake")
+    if not lake or not shutil.which("lean", path=str(Path(lake).parent)):
+        pytest.skip("requires Lean and Lake")
+    (tmp_path / "lakefile.toml").write_text('name = "skeleton"\n', encoding="utf-8")
+    # The production compiler sandbox mounts its project read-only.
+    subprocess.run([lake, "update"], cwd=tmp_path, check=True, timeout=30)
+    verifier = Verifier("lean", project_dir=tmp_path, lean_bin=Path(lake).parent)
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        yield ProofMeshService(db, verifier)
+
+
+def test_real_lean_closed_holes_merge_and_axioms(real_service):
+    service = real_service
+    start(service)
+    result = service.submit_skeleton("root", "strong", SKELETON)
+    assert result["ok"] and result["compiler_checked"], result
+    for name in ("workerA", "workerB"):
+        assert fill(service, name)["compiler_checked"]
+    merged = service.get_merged_proof("toy")
+    assert merged["status"] == "MERGED" and "sorry" not in merged["merged_source"]
+    audit = service.verifier.check_axioms(merged["merged_source"], MODULE)
+    assert audit.compiler_checked and audit.ok, audit.diagnostic
+
+
+def test_real_lean_free_variable_rejected_atomically(real_service):
+    service = real_service
+    start(service, "∀ n : Nat, n = n")
+    result = service.submit_skeleton("root", "strong", """by
+  intro localNat
+  have closed : True := by sorry
+  have dependent : localNat = localNat := sorry
+  exact dependent""")
+    assert not result["ok"] and result["compiler_checked"] and result["guard_ok"], result
+    assert "unknown identifier" in result["diagnostic"].lower() and "localNat" in result["diagnostic"]
+    root, = service.get_task_overview("toy")["nodes"]
+    assert root["status"] == "LEASED" and root["claimed_by"] == "strong"

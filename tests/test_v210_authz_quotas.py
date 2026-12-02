@@ -46,6 +46,7 @@ def test_named_lease_identity_at_both_entry_points(tmp_path):
                     ("verify_draft", dict(lease, proof_body="by trivial")),
                     ("submit_proof", dict(lease, proof_body="by trivial")),
                     ("submit_refinement", dict(lease, child_specs=[], glue_proof="by trivial")),
+                    ("submit_skeleton", dict(lease, skeleton_proof="by have h : True := sorry; exact h")),
                     ("report_failure", dict(lease, failure_class="LOCAL_STUCK", tried_approach="idea")),
                     ("propose_replan", dict(target_node_id="treeRoot", agent_id="peer", glue_proof="by trivial", rationale="idea")),
                 ]:

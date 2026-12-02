@@ -37,6 +37,7 @@
 | `renew_lease` | 输入 `node_id, agent_id`，有效持有者续租并获取 `lease_expires_at` 和 `budget`。保留草稿验证次数。 |
 | `verify_draft` | 输入 `node_id, agent_id, proof_body`。以允许 `sorry` 的 L1 检查草稿，续租并返回结构化结果。 |
 | `submit_proof` | 同上。严格检查完整证明项，成功后提交为 `VERIFIED`。最后一个叶子触发合并。 |
+| `submit_skeleton` | 提交持有租约的节点的 Lean 证明体。标记 1–8 个形如 `have h : P := by sorry` 或 `have h : P := sorry` 的微坑，每个名字须唯一，且 `P` 单独闭合。胶水核验通过后自动生成子节点，难度默认 `chore`，可指定 `normal`。 |
 | `submit_refinement` | 输入 `node_id, agent_id, child_specs, glue_proof`。每个 child spec 含 `node_id, statement` 和可选导入 `imports`。用 2–4 个子命题作为临时假设检查胶水，成功后原子写入父节点与子节点。 |
 | `save_checkpoint` | 输入 `node_id, agent_id, partial_code`，可选 `note, release`。保存最新草稿，默认续租，指定 `release=true` 立即交接。 |
 | `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, model_family`。压缩记录，立即释放租约，并返回状态。 |
@@ -106,7 +107,7 @@ Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `
 
 - **成果分**按当前树计。每个有署名的验证叶子得 10 分，已采纳拆分得 6 分。成员在同版本留下非空检查点，随后由其他成员完成，可得 3 分。报告 `STATEMENT_FALSE` 后节点版本确实前进且仍在树中，可得 3 分。两项协作指标各自按成员、任务、节点、版本去重。已接纳的正文、胶水及相应 helpers 每 25 个非空行加 1 分，最多 4 分。
 - **服务端时间**从认领计到最后一次续租、核验、保存或提交。静默到期、强制释放和剪枝均止于最后活动，认领后无活动计零。多窗口各自累计会话时间。服务同时给出核验次数与累计耗时。历史数据库沿用已有成果署名，进行中的租约从升级时开始计时。
-- **自报 Token** 可随 `submit_proof`、`submit_refinement`、`save_checkpoint`、`report_failure` 和带证明或胶水的 `replan_node` 填写。每次只报新增用量。`tokens_used` 可单独填写，省略时取 `input_tokens + output_tokens`，缺项按零计；三项同报时总数须覆盖分项。每个字段允许 0 至 2⁶² 的整数。普通提交核验失败时保留会话及核验记录，Token 在成功提交时计入。
+- **自报 Token** 可随 `submit_proof`、`submit_refinement`、`submit_skeleton`、`save_checkpoint`、`report_failure` 和带证明或胶水的 `replan_node` 填写。每次只报新增用量。`tokens_used` 可单独填写，省略时取 `input_tokens + output_tokens`，缺项按零计；三项同报时总数须覆盖分项。每个字段允许 0 至 2⁶² 的整数。普通提交核验失败时保留会话及核验记录，Token 在成功提交时计入。
 
 投入分为 `min(活跃分钟 / 15, 6) + min(自报 Token / 100000, 4)`，最多 10 分。成果分和投入分各保留两位小数后相加，份额为成员总分占范围内总分的百分比。相同总分依次按成果分、验证叶子、活跃秒数降序和成员名升序排列。`scoring_formula` 随接口响应返回。
 

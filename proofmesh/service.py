@@ -22,6 +22,7 @@ from .invites import InviteService, clean_peer_text, credential_pattern, member_
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
                           load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
+from .skeleton import expand_skeleton
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
 from .verifier import Verifier, configured_timeout
 
@@ -1616,18 +1617,24 @@ class ProofMeshService(InviteService):
             worker.join()
 
     def verify_draft(self, node_id, agent_id, proof_body, helpers=""):
-        return self._verify(node_id, agent_id, proof_body, helpers=helpers, draft=True)
+        return self._verify(node_id, agent_id, proof_body, action="verify_draft", helpers=helpers)
 
     def submit_proof(self, node_id, agent_id, proof_body, helpers="",
                      tokens_used=None, input_tokens=None, output_tokens=None):
-        return self._verify(node_id, agent_id, proof_body, helpers=helpers,
+        return self._verify(node_id, agent_id, proof_body, action="submit_proof", helpers=helpers,
                             tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
 
     def submit_refinement(self, node_id, agent_id, child_specs, glue_proof, helpers="",
                           tokens_used=None, input_tokens=None, output_tokens=None):
         if child_specs is None:
             raise ValueError("missing child_specs")
-        return self._verify(node_id, agent_id, glue_proof, helpers=helpers, specs=child_specs,
+        return self._verify(node_id, agent_id, glue_proof, action="submit_refinement", helpers=helpers, specs=child_specs,
+                            tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
+
+    def submit_skeleton(self, node_id, agent_id, skeleton_proof, helpers="", default_difficulty="chore",
+                        imports=None, tokens_used=None, input_tokens=None, output_tokens=None):
+        children, glue = expand_skeleton(skeleton_proof, default_difficulty, imports)
+        return self._verify(node_id, agent_id, glue, action="submit_skeleton", helpers=helpers, specs=children,
                             tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
 
     def _check_local_sandbox_policy(self):
@@ -1642,16 +1649,19 @@ class ProofMeshService(InviteService):
             if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
                 raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
 
-    def _verify(self, node_id, agent_id, body, *, helpers="", draft=False, specs=None, tokens=(0, 0, 0)):
+    def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, tokens=(0, 0, 0)):
+        draft = action == "verify_draft"
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         body = scoped_fragment(body, "proof term")
         self._check_local_sandbox_policy()
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
-            action = "verify_draft" if draft else "submit_proof" if specs is None else "submit_refinement"
             touch_prover(conn, agent_id, action, node["harness"], node["model_id"])
-            children = [] if specs is None else child_nodes(
-                specs, node["imports"], node["module_name"], node["allowed_imports"], min_children=2, max_children=4)
+            children = []
+            if specs is not None:
+                minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
+                children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
+                                       min_children=minimum, max_children=maximum)
             sets_min_tier = any(child["min_tier"] is not None for child in children)
             if sets_min_tier:
                 if not {"planner", "admin"}.intersection(_identity.get()[2]):
