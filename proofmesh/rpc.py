@@ -26,7 +26,7 @@ PROVER_TOOLS = {
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
     "submit_skeleton": "Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously.",
     "submit_refinement": "Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
-    "save_checkpoint": "Save a partial proof term and handoff note, optionally releasing the lease.",
+    "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
     "report_failure": "Record a bounded failure report and release the lease.",
     "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
@@ -85,10 +85,10 @@ def tool_definition(name):
                                      "or := sorry holes. Other sorry occurrences are forbidden.")
         elif key == "submission_id":
             schema.update(pattern=r"^[A-Za-z0-9_.-]{1,96}$", description="Persist this client-generated ID before "
-                          "sending. Retry the same arguments and ID to recover the receipt and current kept claim.")
+                          "sending. Supply lease_epoch too. Retry with the same arguments to recover a successful submission.")
         elif key == "lease_epoch":
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
-                      "description": "Epoch returned by the parent claim."}
+                      "description": "Epoch returned by claim. Supply together with submission_id."}
         elif key == "keep_fallback":
             schema.update(enum=["rollback", "open"], description="If routing prevents keeping the hole, "
                           "roll back or commit and leave the hard child open under the new minimum tier.")

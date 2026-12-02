@@ -181,6 +181,15 @@ def check_agent_identity(agent_id):
         raise PermissionError("agent_id does not belong to authenticated member")
 
 
+def lease_submission(operation, node_id, agent_id, lease_epoch, submission_id, payload):
+    check_agent_identity(agent_id)
+    if operation != "submit_skeleton" and lease_epoch is None and submission_id is None:
+        return None  # Existing clients may omit both fields.
+    string(agent_id, "agent_id")
+    member = _identity.get()[1] or canonical_member(agent_id)
+    return Submission.from_request(operation, member, agent_id, node_id, lease_epoch, submission_id, payload)
+
+
 def touch_prover(conn, agent_id, action, harness, model_id):
     role, member, roles = _identity.get()
     touch_presence(conn, member or canonical_member(agent_id), role=role if member else "prover",
@@ -1632,24 +1641,27 @@ class ProofMeshService(InviteService):
         return self._verify(node_id, agent_id, proof_body, action="verify_draft", helpers=helpers)
 
     def submit_proof(self, node_id, agent_id, proof_body, helpers="",
-                     tokens_used=None, input_tokens=None, output_tokens=None):
+                     tokens_used=None, input_tokens=None, output_tokens=None, *, lease_epoch=None, submission_id=None):
+        tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
+        submission = lease_submission("submit_proof", node_id, agent_id, lease_epoch, submission_id,
+                                      dict(proof_body=proof_body, helpers=helpers, tokens=tokens))
         return self._verify(node_id, agent_id, proof_body, action="submit_proof", helpers=helpers,
-                            tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
+                            tokens=tokens, submission=submission)
 
     def submit_refinement(self, node_id, agent_id, child_specs, glue_proof, helpers="",
-                          tokens_used=None, input_tokens=None, output_tokens=None):
+                          tokens_used=None, input_tokens=None, output_tokens=None, *, lease_epoch=None, submission_id=None):
         if child_specs is None:
             raise ValueError("missing child_specs")
+        tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
+        submission = lease_submission("submit_refinement", node_id, agent_id, lease_epoch, submission_id,
+                                      dict(child_specs=child_specs, glue_proof=glue_proof, helpers=helpers, tokens=tokens))
         return self._verify(node_id, agent_id, glue_proof, action="submit_refinement", helpers=helpers, specs=child_specs,
-                            tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
+                            tokens=tokens, submission=submission)
 
     def submit_skeleton(self, node_id, agent_id, skeleton_proof, *, lease_epoch, submission_id, helpers="", default_difficulty="chore",
                         imports=None, tokens_used=None, input_tokens=None, output_tokens=None, keep_hole=None,
                         keep_fallback="rollback", available_minutes=None, max_verify_attempts=None, token_budget=None):
         check_agent_identity(agent_id)
-        string(agent_id, "agent_id")
-        if type(lease_epoch) is not int or not 1 <= lease_epoch < 2**63:
-            raise ValueError("lease_epoch must be the positive integer returned by claim")
         if keep_fallback not in ("rollback", "open"):
             raise ValueError("keep_fallback must be rollback or open")
         limits = dict(available_minutes=available_minutes, max_verify_attempts=max_verify_attempts, token_budget=token_budget)
@@ -1667,8 +1679,7 @@ class ProofMeshService(InviteService):
             keep_id = kept["node_id"]
             kept["difficulty"] = "hard"
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
-        member = _identity.get()[1] or canonical_member(agent_id)
-        submission = Submission.from_request("submit_skeleton", member, agent_id, node_id, lease_epoch, submission_id,
+        submission = lease_submission("submit_skeleton", node_id, agent_id, lease_epoch, submission_id,
             dict(skeleton_proof=skeleton_proof, helpers=helpers, default_difficulty=default_difficulty,
                  imports=imports, keep_hole=keep_hole, keep_fallback=keep_fallback, limits=limits, tokens=tokens))
         return self._verify(node_id, agent_id, glue, action="submit_skeleton", helpers=helpers, specs=children,
@@ -1830,10 +1841,12 @@ class ProofMeshService(InviteService):
         return asdict(result)
 
     def save_checkpoint(self, node_id, agent_id, partial_code="", note="", release=False, helpers="",
-                        tokens_used=None, input_tokens=None, output_tokens=None):
+                        tokens_used=None, input_tokens=None, output_tokens=None, *, lease_epoch=None, submission_id=None):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         if not isinstance(release, bool):
             raise ValueError("release must be boolean")
+        if not release and (lease_epoch is not None or submission_id is not None):
+            raise ValueError("checkpoint submission receipts require release=True")
         note = clean_peer_text(string(note, "note", MAX_CHECKPOINT_NOTE_BYTES, empty=True))
         if "```" in note or re.search(r"<[^>]*>", note):
             raise ValueError("checkpoint note contains a code fence or tag")
@@ -1853,8 +1866,13 @@ class ProofMeshService(InviteService):
         if any(pattern.search(checkpoint[key]) for key in ("note", "partial_code", "helpers")):
             raise ValueError("submitted checkpoint contains a ProofMesh credential")
         has_content = any(checkpoint[key].strip() for key in ("partial_code", "note", "helpers"))
+        submission = lease_submission("save_checkpoint", node_id, agent_id, lease_epoch, submission_id,
+                                      dict(checkpoint=checkpoint, release=release, tokens=tokens))
+        response = {"saved": True, "released": release}
         with self.db.transaction() as conn:
-            node = self._owned(conn, node_id, agent_id)
+            if submission and (prior := self._replay_submission(conn, submission)) is not None:
+                return prior
+            node = self._owned(conn, node_id, agent_id, submission.lease_epoch if submission else None)
             touch_prover(conn, agent_id, 'save_checkpoint', node["harness"], node["model_id"])
             now = time.time()
             record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
@@ -1864,7 +1882,10 @@ class ProofMeshService(InviteService):
                             status=?,claimed_by=?,lease_expires_at=? WHERE node_id=?""",
                          (json.dumps(checkpoint) if has_content else None, "OPEN" if release else "LEASED",
                           None if release else agent_id, until, node_id))
-        return {"saved": True, "released": release}
+            if submission:
+                response["submission_id"] = submission.submission_id
+                submission.save(conn, response)
+        return response
 
     def report_failure(self, node_id, agent_id, failure_class, tried_approach, strategy_fingerprint="",
                        lean_error_digest="", verifiable_fact="", recommended_action="", model_family="unknown",

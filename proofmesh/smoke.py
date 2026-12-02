@@ -94,16 +94,17 @@ def run_flow(base, *, exercise_expiry=True):
     delimiter = handoff["untrusted_data_delimiter"]
     if handoff["negative_cache"][0]["strategy_fingerprint"] != f"<{delimiter}>\ndirect\n</{delimiter}>":
         raise ValueError("missing failure handoff")
-    cursor.call("submit_refinement", node_id="sub_1", child_specs=[
+    cursor.call("submit_refinement", node_id="sub_1", lease_epoch=handoff["lease_epoch"], submission_id="split", child_specs=[
         {"node_id": "sub_1_a", "statement": "2 + 2 ≤ 4"}, {"node_id": "sub_1_b", "statement": "4 ≤ 6"}],
         glue_proof="by\n  exact Nat.le_trans sub_1_a sub_1_b")
     # A new client session resumes later. The committed refinement lives on the server.
     codex = Client(base, "codex", "gpt")
     cursor = Client(base, "cursor", "cursor-demo")
     for agent, node in [(codex, "sub_1_a"), (cursor, "sub_1_b"), (codex, "sub_2")]:
-        agent.call("claim_node", node_id=node)
+        claim = agent.call("claim_node", node_id=node)
         agent.call("verify_draft", node_id=node, proof_body="by decide")
-        agent.call("submit_proof", node_id=node, proof_body="by decide")
+        agent.call("submit_proof", node_id=node, proof_body="by decide",
+                   lease_epoch=claim["lease_epoch"], submission_id="final")
     merged = fetch(base, "/merged")
     if merged["status"] not in ("MERGED", "PREFLIGHT_PASSED"):
         raise ValueError(merged.get("merge_error") or merged["status"])
