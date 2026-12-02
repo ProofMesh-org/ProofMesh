@@ -7,8 +7,8 @@ from .guard import MAX_PROOF_BYTES, visible_source
 from .invites import string
 
 
-_HEADER = re.compile(r"(?<![\w'.])have\s+([^\W\d][\w']*[!?]?)\s*:(?!=)")
-_DELIMITER = re.compile(r":=|[()\[\]{}⟨⟩;\n]|(?<![\w'.])have(?![\w'.])")
+_HEADER = re.compile(r"(?<![\w'!?.])have\s+([^\W\d][\w'!?]*)\s*:(?!=)")
+_DELIMITER = re.compile(r":=|[()\[\]{}⟨⟩;\n]|(?<![\w'!?.])have(?![\w'!?.])")
 _RHS = re.compile(r"\s*(?:(by)\s+)?(sorry)(?![\w'.])(?=[ \t\r]*(?:\n|$|[;)\]}⟩]))")
 _INDENT = re.compile(r"[ \t]*")
 _CHAR = re.compile(r"(?<![\w'])'(?:\\.|[^'\\\n])'")
@@ -28,7 +28,7 @@ def _assignment(code, header):
         elif value in _CLOSE.values():
             if not closing or closing.pop() != value:
                 break
-        elif value == "have":
+        elif value == "have" and not closing:
             break
         elif not closing:
             if value == ":=":
@@ -91,3 +91,11 @@ def expand_skeleton(skeleton_proof, default_difficulty="chore", imports=None):
     if "sorry" in glue:
         raise ValueError("unexpected sorry outside a skeleton hole (including comments)")
     return children, glue
+
+
+def forwards_only_hole(glue, child, hole_name):
+    """Recognize the direct handoff idiom without guessing Lean equivalence."""
+    name, node = re.escape(hole_name), re.escape(child["node_id"])
+    direct = (rf"\s*by\s+have\s+{name}\s*:\s*{re.escape(child['statement'])}"
+              rf"\s*:=\s*(?:by\s+exact\s+)?{node}\s*(?:;|\n)\s*exact\s+{name}\s*")
+    return re.fullmatch(direct, visible_source(glue)) is not None

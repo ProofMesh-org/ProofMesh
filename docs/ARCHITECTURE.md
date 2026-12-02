@@ -19,9 +19,19 @@
 
 默认不设时间和 Token 上限。认领时可指定 `available_minutes`（1–10080）、`max_verify_attempts`（1–10000）及正整数 `token_budget`。Token 预算仅供客户端跟踪。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`、Token 预算和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。
 
+### 异步提交的协议边界
+
+骨架提交同时结束父租约、创建多个开放节点，并可能授予一份新的子租约。客户端应将父节点 ID 和认领返回的 `lease_epoch` 一起保存。Host 在进入 Lean 前验证二者与持有者，编译期间释放写锁，写回时再次验证。路由和配额取写回事务中的当前值。`holes` 记录本次创建的全部节点，即使随后有其他成员领走其中一个，客户端仍可定位它。
+
+**断线恢复的下一步设计。** 引入持久化提交回执。客户端在首次请求前生成并保存 `submission_id`，重发时沿用。以操作、成员及其 Agent、父节点、轮次和提交 ID 为键，将请求内容、已创建的孔名映射、自留节点及当时的子租约轮次，与拆分结果在同一事务提交。相同键与内容命中回执时跳过 Lean 和贡献计数；不同内容返回冲突。恢复模板前重新读取当前持有者、轮次和到期时间，子租约已结束时仅返回当前状态。两次并发重试还须在写回事务内再次查回执，使一次提交最多产生一次状态变化。
+
+`rpc.py` 向 HTTP 和 stdio 暴露同一份参数契约，`skeleton.py` 只负责识别孔和生成胶水，`service.py` 负责租约与写回，`db.py` 负责持久化。可先在骨架提交验证恢复协议，再将同一契约用于 `submit_proof`、`submit_refinement` 和会释放租约的 checkpoint。每个入口需覆盖三种时序：旧请求在重新认领后到达、编译期间换租、事务成功后应答丢失。
+
+真实模型 A/B 应使用相同题集、模型配置、合并及公理检查标准。分别记录每题完成率、强弱模型各自的 token、MCP 往返数和字节、Lean 编译次数及端到端墙钟时间，保留未完成题的成本与终止原因。
+
 ## MCP 工具
 
-`tools/list` 向 Prover 列出下表的 15 个工具，向 Planner 和 Admin 默认列出 27 个工具（开启 `--allow-agent-approve-replan` 后开放 `review_replan_proposal`，共 28 个）。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 向 Prover 列出下表的 16 个工具，向 Planner 和 Admin 默认列出 28 个工具（开启 `--allow-agent-approve-replan` 后开放 `review_replan_proposal`，共 29 个）。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
@@ -37,7 +47,7 @@
 | `renew_lease` | 输入 `node_id, agent_id`，有效持有者续租并获取 `lease_expires_at` 和 `budget`。保留草稿验证次数。 |
 | `verify_draft` | 输入 `node_id, agent_id, proof_body`。以允许 `sorry` 的 L1 检查草稿，续租并返回结构化结果。 |
 | `submit_proof` | 同上。严格检查完整证明项，成功后提交为 `VERIFIED`。最后一个叶子触发合并。 |
-| `submit_skeleton` | 提交持有租约的节点的 Lean 证明体。标记 1–8 个形如 `have h : P := by sorry` 或 `have h : P := sorry` 的微坑，每个名字须唯一，且 `P` 单独闭合。胶水核验通过后自动生成子节点，难度默认 `chore`，可指定 `normal`。可用 `keep_hole` 指定自留坑名，成功时从 `kept_claim` 取得新租约和模板。自留坑为 `hard`，继承父节点最低档位；其他坑同时开放。 |
+| `submit_skeleton` | 随证明体提交认领回包中的 `lease_epoch`，Host 在编译前和写回时分别检查。标记 1–8 个形如 `have h : P := by sorry` 或 `have h : P := sorry` 的微坑，每个名字须唯一，且 `P` 单独闭合。胶水核验通过后自动生成子节点，难度默认 `chore`，可指定 `normal`。可用 `keep_hole` 指定自留坑名，成功时从 `kept_claim` 取得新租约和模板。自留坑为 `hard`，继承父节点最低档位；其他坑同时开放。回包 `holes` 列出全部孔名与节点 ID。自留租约可另设 `available_minutes`、`max_verify_attempts` 和 `token_budget`，省略时使用普通认领默认值。核验期间档位提高导致自留失败时，默认返回 `KEEP_TIER_CHANGED` 并回滚；显式设置 `keep_fallback="open"` 会提交胶水并按新门槛公开自留坑。 |
 | `submit_refinement` | 输入 `node_id, agent_id, child_specs, glue_proof`。每个 child spec 含 `node_id, statement` 和可选导入 `imports`。用 2–4 个子命题作为临时假设检查胶水，成功后原子写入父节点与子节点。 |
 | `save_checkpoint` | 输入 `node_id, agent_id, partial_code`，可选 `note, release`。保存最新草稿，默认续租，指定 `release=true` 立即交接。 |
 | `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, model_family`。压缩记录，立即释放租约，并返回状态。 |

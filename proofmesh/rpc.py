@@ -83,9 +83,15 @@ def tool_definition(name):
         elif key == "skeleton_proof":
             schema["description"] = ("Lean proof term containing 1–8 distinct have name : closed_prop := by sorry "
                                      "or := sorry holes. Other sorry occurrences are forbidden.")
+        elif key == "lease_epoch":
+            schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
+                      "description": "Epoch returned by the parent claim."}
+        elif key == "keep_fallback":
+            schema.update(enum=["rollback", "open"], description="If routing prevents keeping the hole, "
+                          "roll back or commit and leave the hard child open under the new minimum tier.")
         elif key == "keep_hole":
             schema = {"type": ["string", "null"], "description": "Optional hole name to lease immediately to the "
-                      "submitting agent as a hard child. The new lease and proof template are returned in kept_claim."}
+                      "submitting agent as a hard child. Set available_minutes, max_verify_attempts and token_budget for the new lease; omitted limits use claim defaults. Read kept_claim for its template."}
         elif key == "default_difficulty":
             schema.update(enum=["chore", "normal"], description="Dispatch difficulty for every generated child.")
         elif key == "shared_prelude":

@@ -1,5 +1,6 @@
 """Named skeleton holes, collaborative dispatch, and real Lean closure checks."""
 
+import os
 import secrets
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ SKELETON = """by
       ((fun (x : Nat) => x) 1 = 1) := sorry
   exact And.intro h₁ rightSide"""
 GOAL = "(0 : Nat) = 0 ∧ (1 : Nat) = 1"
-ONE = "by have h : True := sorry; exact h"
+ONE = "by have h : True := sorry; exact And.intro h h"
 
 
 def test_preserve_layout_comments_and_nested_assignment():
@@ -88,7 +89,7 @@ def test_concurrent_chore_dispatch(tmp_path):
     with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
         service = ProofMeshService(db, Verifier("mock"))
         start(service)
-        result = service.submit_skeleton("root", "strong", SKELETON, input_tokens=12, output_tokens=6)
+        result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, input_tokens=12, output_tokens=6)
         assert result["ok"] and not result["compiler_checked"]
         nodes = service.get_task_overview("toy")["nodes"]
         root, *children = nodes
@@ -108,23 +109,23 @@ def test_concurrent_chore_dispatch(tmp_path):
 
 def test_schema_and_submission_boundaries(tmp_path):
     schema = tool_definition("submit_skeleton")["inputSchema"]
-    assert schema["required"] == ["node_id", "agent_id", "skeleton_proof"]
+    assert schema["required"] == ["node_id", "agent_id", "skeleton_proof", "lease_epoch"]
     assert schema["properties"]["keep_hole"]["type"] == ["string", "null"]
     difficulty = schema["properties"]["default_difficulty"]
     assert difficulty["default"] == "chore" and difficulty["enum"] == ["chore", "normal"]
     with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
         service = ProofMeshService(db, Verifier("mock"))
-        start(service, "True")
+        start(service, "True ∧ True")
         for options in [dict(default_difficulty="hard"), dict(imports=["Unknown.Module"]),
                         dict(imports="Mathlib"), dict(output_tokens=-1), dict(keep_hole="missing"), dict(keep_hole=[])]:
             with pytest.raises(ValueError):
-                service.submit_skeleton("root", "strong", ONE, **options)
+                service.submit_skeleton("root", "strong", ONE, lease_epoch=1, **options)
         with pytest.raises(ValueError, match="lease"):
-            service.submit_skeleton("root", "other", ONE)
+            service.submit_skeleton("root", "other", ONE, lease_epoch=1)
         assert len(service.get_task_overview("toy")["nodes"]) == 1
         # A user can reuse an existing node ID as a local hole name.
-        assert service.submit_skeleton("root", "strong", "by have root : True := sorry; exact root",
-                                       default_difficulty="normal")["ok"]
+        assert service.submit_skeleton("root", "strong", "by have root : True := sorry; exact And.intro root root",
+                                       lease_epoch=1, default_difficulty="normal")["ok"]
         _, child = service.get_task_overview("toy")["nodes"]
         assert child["difficulty"] == "normal" and child["node_id"] != "root"
 
@@ -132,9 +133,9 @@ def test_schema_and_submission_boundaries(tmp_path):
 def test_rpc_credential_rejected_before_commit(tmp_path):
     with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
         service = ProofMeshService(db, Verifier("mock"))
-        start(service, "True")
+        start(service, "True ∧ True")
         credential = "pm_" + secrets.token_urlsafe(32)
-        args = dict(node_id="root", agent_id="strong", skeleton_proof=ONE + " -- " + credential)
+        args = dict(node_id="root", agent_id="strong", lease_epoch=1, skeleton_proof=ONE + " -- " + credential)
         request = dict(jsonrpc="2.0", id=1, method="tools/call",
                        params=dict(name="submit_skeleton", arguments=args))
         response = dispatch(service, request, member_id="strong", role="prover")["result"]
@@ -147,7 +148,7 @@ def test_rpc_credential_rejected_before_commit(tmp_path):
 def test_reclaimed_lease_discards_inflight_glue(tmp_path, monkeypatch):
     with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
         service = ProofMeshService(db, Verifier("mock"))
-        start(service, "True")
+        start(service, "True ∧ True")
         verify = service.verifier.verify
 
         def reclaim_and_verify(*args, **kwargs):
@@ -157,7 +158,7 @@ def test_reclaimed_lease_discards_inflight_glue(tmp_path, monkeypatch):
 
         monkeypatch.setattr(service.verifier, "verify", reclaim_and_verify)
         with pytest.raises(ValueError, match="active lease"):
-            service.submit_skeleton("root", "strong", ONE, keep_hole="h")
+            service.submit_skeleton("root", "strong", ONE, lease_epoch=1, keep_hole="h")
         root, = service.get_task_overview("toy")["nodes"]
         assert root["status"] == "LEASED"
 
@@ -167,6 +168,8 @@ def real_service(tmp_path):
     pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
     lake = pinned / "lake" if (pinned / "lean").is_file() and (pinned / "lake").is_file() else shutil.which("lake")
     if not lake or not shutil.which("lean", path=str(Path(lake).parent)):
+        if os.getenv("PROOFMESH_REQUIRE_TEST_LEAN") == "1":
+            pytest.fail("Lean and Lake are required in this job")
         pytest.skip("requires Lean and Lake")
     (tmp_path / "lakefile.toml").write_text('name = "skeleton"\n', encoding="utf-8")
     # The production compiler sandbox mounts its project read-only.
@@ -179,7 +182,7 @@ def real_service(tmp_path):
 def test_real_lean_closed_holes_merge_and_axioms(real_service):
     service = real_service
     start(service)
-    result = service.submit_skeleton("root", "strong", SKELETON)
+    result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1)
     assert result["ok"] and result["compiler_checked"], result
     for name in ("workerA", "workerB"):
         assert fill(service, name)["compiler_checked"]
@@ -196,7 +199,7 @@ def test_real_lean_free_variable_rejected_atomically(real_service):
   intro localNat
   have closed : True := by sorry
   have dependent : localNat = localNat := sorry
-  exact dependent""", keep_hole="closed")
+  exact dependent""", lease_epoch=1, keep_hole="closed")
     assert not result["ok"] and result["compiler_checked"] and result["guard_ok"], result
     assert "kept_claim" not in result
     assert "unknown identifier" in result["diagnostic"].lower() and "localNat" in result["diagnostic"]
@@ -214,7 +217,7 @@ def exercise_async_pipeline(service):
     assert not before["downstream"]["deps_ready"]
     parent = service.claim_next_node("strong", **frontier)
     assert parent["node_id"] == "upstream"
-    result = service.submit_skeleton("upstream", "strong", SKELETON, keep_hole="rightSide")
+    result = service.submit_skeleton("upstream", "strong", SKELETON, lease_epoch=1, keep_hole="rightSide")
     assert result["ok"], result
     kept = result["kept_claim"]
     assert kept["lease_epoch"] == 1 and kept["lease_expires_at"] > 0
@@ -274,7 +277,7 @@ def test_keep_hole_replaces_authenticated_lease_at_quota(tmp_path):
         service.set_node_routing("root", min_tier="A")
         with authenticated_as("prover", "strong"):
             service.claim_node("root", "strong", model_id="gpt-6.2-astra")
-            result = service.submit_skeleton("root", "strong", SKELETON, keep_hole="h₁", default_difficulty="normal")
+            result = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, keep_hole="h₁", default_difficulty="normal")
             root, kept, other = service.get_task_overview("toy")["nodes"]
             assert root["status"] == "DECOMPOSED" and root["claimed_by"] is None
             assert kept["node_id"] == result["kept_claim"]["node_id"] and kept["min_tier"] == "A"
@@ -290,8 +293,8 @@ def test_keep_hole_replaces_authenticated_lease_at_quota(tmp_path):
 def test_chore_two_failed_leases_escalate_to_strong(tmp_path, second):
     with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
         service = ProofMeshService(db, Verifier("mock"))
-        start(service, "True")
-        assert service.submit_skeleton("root", "strong", ONE)["ok"]
+        start(service, "True ∧ True")
+        assert service.submit_skeleton("root", "strong", ONE, lease_epoch=1)["ok"]
         for kind in ("LOCAL_STUCK", second):
             claim = service.claim_next_node("flash", model_id="deepseek-flash")
             failed = service.report_failure(claim["node_id"], "flash", kind, "same strategy")
@@ -321,3 +324,86 @@ def test_chore_escalation_is_versioned_and_replan_wins(tmp_path, checked_failure
         result = service.report_failure("root", "peer", "TACTIC_TIMEOUT", "second stuck lease")
         assert result["status"] == "NEEDS_REPLAN" and result["min_tier"] is None
         assert not result["escalated"] and "escalated_min_tier" not in result
+
+
+def test_delayed_submission_cannot_consume_reacquired_lease(tmp_path, monkeypatch):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service)
+        service.force_release_node("root")
+        new = service.claim_node("root", "strong")
+        monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("stale request compiled"))
+        request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="submit_skeleton",
+                       arguments=dict(node_id="root", agent_id="strong", lease_epoch=1, skeleton_proof=SKELETON)))
+        response = dispatch(service, request, member_id="strong", role="prover")["result"]
+        assert response["isError"] and "active lease" in response["content"][0]["text"]
+        root, = service.get_task_overview("toy")["nodes"]
+        assert root["status"] == "LEASED" and root["claimed_by"] == "strong" and new["lease_epoch"] == 2
+
+
+@pytest.mark.parametrize("fallback", ["open", "rollback"])
+def test_tier_change_during_compile(tmp_path, monkeypatch, fallback):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        service.create_task(MODULE, GOAL, task_id="toy", root_node_id="root")
+        verify = service.verifier.verify
+        calls = []
+
+        def reroute(*args, **kwargs):
+            with authenticated_as("admin", None):
+                service.set_node_routing("root", min_tier="A")
+            calls.append(1)
+            return verify(*args, **kwargs)
+
+        monkeypatch.setattr(service.verifier, "verify", reroute)
+        with authenticated_as("prover", "weak"):
+            claim = service.claim_node("root", "weak", model_id="deepseek-flash")
+            args = dict(lease_epoch=claim["lease_epoch"], keep_hole="rightSide", keep_fallback=fallback)
+            if fallback == "rollback":
+                with pytest.raises(PermissionError, match="KEEP_TIER_CHANGED"):
+                    service.submit_skeleton("root", "weak", SKELETON, **args)
+                root, = service.get_task_overview("toy")["nodes"]
+                assert root["status"] == "LEASED" and root["claimed_by"] == "weak"
+            else:
+                result = service.submit_skeleton("root", "weak", SKELETON, **args)
+                assert result["ok"] and result["kept_claim"] is None
+                mapping = {h["hole_name"]: h["node_id"] for h in result["holes"]}
+                nodes = {n["node_id"]: n for n in service.get_task_overview("toy")["nodes"]}
+                kept = nodes[mapping["rightSide"]]
+                assert kept["status"] == "OPEN" and kept["min_tier"] == "A"
+                assert nodes[mapping["h₁"]]["status"] == "OPEN"
+            assert len(calls) == 1
+
+
+def test_new_kept_budget_and_direct_handoff(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service, "True")
+        with pytest.raises(ValueError, match="save_checkpoint"):
+            service.submit_skeleton("root", "strong", "by have h : True := by sorry; exact h", lease_epoch=1)
+        proof = "by have h : 0 = 0 := sorry; trivial"
+        result = service.submit_skeleton("root", "strong", proof, lease_epoch=1, keep_hole="h",
+                                         available_minutes=1, max_verify_attempts=1, token_budget=23)
+        kept = result["kept_claim"]
+        assert result["holes"] == [dict(hole_name="h", node_id=kept["node_id"])]
+        budget = kept["budget"]
+        assert budget["remaining_seconds"] <= 60 and budget["session_deadline_at"] is not None
+        assert budget["max_verify_attempts"] == 1 and budget["token_budget"] == 23
+
+
+def test_real_lean_hole_identifier_and_nested_have(real_service):
+    start(real_service, "True ∧ True")
+    proof = """by
+  have left?_eq : True := sorry
+  have right!_eq : (have witness : True := True.intro; True) := by sorry
+  exact And.intro left?_eq right!_eq"""
+    result = real_service.submit_skeleton("root", "strong", proof, lease_epoch=1)
+    assert result["ok"] and result["compiler_checked"], result
+    assert [h["hole_name"] for h in result["holes"]] == ["left?_eq", "right!_eq"]
+    for hole in result["holes"]:
+        node = hole["node_id"]
+        real_service.claim_node(node, "peer")
+        assert real_service.submit_proof(node, "peer", "by trivial")["ok"]
+    merged = real_service.get_merged_proof("toy")
+    assert merged["status"] == "MERGED"
+    assert real_service.verifier.check_axioms(merged["merged_source"], MODULE).ok
