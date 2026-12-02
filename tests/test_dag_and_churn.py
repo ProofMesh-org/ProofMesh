@@ -41,6 +41,27 @@ def test_checkpoint_reclaim_and_stale_writer(service, caplog):
     assert service.get_merged_proof("toy")["status"] == "MERGED"
 
 
+def test_empty_checkpoint_preserves_previous_handoff(service):
+    service.claim_node("root", "alice")
+    service.save_checkpoint("root", "alice", "by sorry", note="try trivial", release=True)
+    service.claim_node("root", "bob")
+    service.save_checkpoint("root", "bob", partial_code="  ", note=" ", helpers="\n")
+    service.save_checkpoint("root", "bob", release=True)
+
+    draft = service.claim_node("root", "carol")["draft_checkpoint"]
+    assert peer_value(draft["agent_id"]) == "alice"
+    assert peer_value(draft["partial_code"]) == "by sorry"
+    assert peer_value(draft["note"]) == "try trivial"
+
+
+def test_empty_release_leaves_new_node_without_checkpoint(service):
+    service.claim_node("root", "alice")
+    service.save_checkpoint("root", "alice", release=True)
+    [candidate] = service.get_dispatch_queue()["queue"]
+    assert not candidate["has_checkpoint"]
+    assert service.claim_node("root", "bob")["draft_checkpoint"] is None
+
+
 def test_verifier_completion_cannot_overwrite_reissued_lease(service, monkeypatch):
     def try_claim(i):
         try:

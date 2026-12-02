@@ -1759,17 +1759,18 @@ class ProofMeshService(InviteService):
         pattern = self._credential_pattern()
         if any(pattern.search(checkpoint[key]) for key in ("note", "partial_code", "helpers")):
             raise ValueError("submitted checkpoint contains a ProofMesh credential")
+        has_content = any(checkpoint[key].strip() for key in ("partial_code", "note", "helpers"))
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'save_checkpoint', node["harness"], node["model_id"])
             now = time.time()
             record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
-                            checkpoint=any(checkpoint[key].strip() for key in ("partial_code", "note", "helpers")))
+                            checkpoint=has_content)
             until = None if release else lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
-            conn.execute("""UPDATE nodes SET draft_checkpoint=?,status=?,claimed_by=?,lease_expires_at=?
-                            WHERE node_id=?""", (json.dumps(checkpoint), "OPEN" if release else "LEASED",
-                                                 None if release else agent_id,
-                                                 until, node_id))
+            conn.execute("""UPDATE nodes SET draft_checkpoint=COALESCE(?,draft_checkpoint),
+                            status=?,claimed_by=?,lease_expires_at=? WHERE node_id=?""",
+                         (json.dumps(checkpoint) if has_content else None, "OPEN" if release else "LEASED",
+                          None if release else agent_id, until, node_id))
         return {"saved": True, "released": release}
 
     def report_failure(self, node_id, agent_id, failure_class, tried_approach, strategy_fingerprint="",
