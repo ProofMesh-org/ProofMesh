@@ -70,7 +70,7 @@ flowchart LR
 
 内置客户端注册表与配置生成器，遵守**令牌不落盘**原则（支持环境变量或 `0600` 私有 `--token-file`）：
 
-`codex` · `claude-code` · `cursor` · `gemini-cli` · `qwen-code` · `opencode` · `vscode-copilot` · `cline` · `roo-code` · `continue` · `goose` · `zed` · `kimi-code` · `copilot-cli` · `iflow` · `antigravity` · `minimax-code` · `deepseek-harness` · `claude-desktop` · `windsurf` · `kiro` · `junie` · `visual-studio` · `crush` · `amp` · `factory-droid` · `warp` · `5ire` · `jan` · `librechat` · `kilo-code` · `augment-code` · `trae` · `qoder` · `codebuddy` · `comate` · `zcode` · `step-code` · `workbuddy`
+`codex` · `claude-code` · `claude-desktop` · `antigravity` · `gemini-cli` · `opencode` · `cursor` · `minimax-code` · `workbuddy` · `codebuddy` · `qoder` · `deepseek-harness` · `zcode` · `trae` · `kimi-code` · `qwen-code` · `step-code` · `copilot-cli` · `vscode-copilot` · `visual-studio` · `amp` · `augment-code` · `comate` · `cline` · `continue` · `crush` · `factory-droid` · `goose` · `iflow` · `jan` · `junie` · `kilo-code` · `kiro` · `librechat` · `roo-code` · `warp` · `windsurf` · `zed` · `5ire`
 
 ```sh
 proofmesh clients

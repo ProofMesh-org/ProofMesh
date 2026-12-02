@@ -16,7 +16,7 @@ from proofmesh.dashboard import PAGE
 def test_registry_is_well_formed():
     ids = [client.id for client in clients.all_clients()]
     assert len(ids) == len(set(ids))
-    assert ids[:3] == ["codex", "claude-code", "cursor"]
+    assert ids[:3] == ["codex", "claude-code", "claude-desktop"]
     for client in clients.all_clients():
         assert client.harness_id in HARNESS_NAMES, client.id
         assert client.docs.startswith("https://"), client.id

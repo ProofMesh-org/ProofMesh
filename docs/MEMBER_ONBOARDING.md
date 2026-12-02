@@ -113,42 +113,42 @@ proofmesh connect --client continue --json
 
 | `--client` | 客户端 | 默认传输 | 注册位置 |
 | :--- | :--- | :--- | :--- |
-| `gemini-cli` | Gemini CLI | stdio 代理 | `~/.gemini/settings.json` |
-| `qwen-code` | Qwen Code | stdio 代理 | `~/.qwen/settings.json` |
-| `opencode` | OpenCode | Streamable HTTP | `opencode.json` |
-| `vscode-copilot` | VS Code + GitHub Copilot | Streamable HTTP | `.vscode/mcp.json` |
-| `cline` | Cline | stdio 代理 | `~/.cline/data/settings/cline_mcp_settings.json` |
-| `roo-code` | Roo Code | Streamable HTTP | `.roo/mcp.json` |
-| `continue` | Continue | Streamable HTTP | `~/.continue/config.yaml` |
-| `goose` | goose | stdio 代理 | `~/.config/goose/config.yaml` |
-| `zed` | Zed | stdio 代理 | `~/.config/zed/settings.json` |
-| `kimi-code` | Kimi Code | Streamable HTTP | `~/.kimi-code/mcp.json` |
-| `copilot-cli` | GitHub Copilot CLI | Streamable HTTP | `~/.copilot/mcp-config.json` |
-| `iflow` | iFlow CLI | stdio 代理 | `~/.iflow/settings.json` |
-| `antigravity` | Antigravity | stdio 代理 | `~/.gemini/config/mcp_config.json` |
-| `minimax-code` | MiniMax Code | Streamable HTTP | `.mcp.json` |
-| `deepseek-harness` | DeepSeek Harness (DSH) | Streamable HTTP | `~/.dsh/cordis.patch.yml` |
 | `claude-desktop` | Claude Desktop | stdio 代理 | `~/Library/Application Support/Claude/claude_desktop_config.json` |
-| `windsurf` | Windsurf | Streamable HTTP | `~/.codeium/windsurf/mcp_config.json` |
-| `kiro` | Kiro | Streamable HTTP | `~/.kiro/settings/mcp.json` |
-| `junie` | JetBrains Junie | stdio 代理 | `~/.junie/mcp/mcp.json` |
-| `visual-studio` | Visual Studio + Copilot | stdio 代理 | `.mcp.json` |
-| `crush` | Crush | Streamable HTTP | `~/.config/crush/crush.json` |
-| `amp` | Amp | Streamable HTTP | `~/.config/amp/settings.json` |
-| `factory-droid` | Factory Droid | Streamable HTTP | `~/.factory/mcp.json` |
-| `warp` | Warp | stdio 代理 | `~/.warp/.mcp.json` |
-| `5ire` | 5ire | stdio 代理 | `~/Library/Application Support/5ire/mcp.json` |
-| `jan` | Jan | stdio 代理 | `~/Library/Application Support/Jan/data/mcp_config.json` |
-| `librechat` | LibreChat | Streamable HTTP | `librechat.yaml` |
-| `kilo-code` | Kilo Code | Streamable HTTP | `~/.config/kilo/kilo.jsonc` |
-| `augment-code` | Augment Code | Streamable HTTP | `~/.augment/settings.json` |
-| `trae` | Trae | stdio 代理 | `.trae/mcp.json` |
-| `qoder` | Qoder | stdio 代理 | `~/.qoder-cn/mcp.json` |
-| `codebuddy` | CodeBuddy | Streamable HTTP | `~/.codebuddy/.mcp.json` |
-| `comate` | Baidu Comate | stdio 代理 | `~/.comate/mcp.json` |
-| `zcode` | ZCode | stdio 代理 | `~/.zcode/cli/config.json` |
-| `step-code` | Step Code | 命令行 | `~/.stepcode/config.toml` |
+| `antigravity` | Antigravity | stdio 代理 | `~/.gemini/config/mcp_config.json` |
+| `gemini-cli` | Gemini CLI | stdio 代理 | `~/.gemini/settings.json` |
+| `opencode` | OpenCode | Streamable HTTP | `opencode.json` |
+| `minimax-code` | MiniMax Code | Streamable HTTP | `.mcp.json` |
 | `workbuddy` | WorkBuddy | stdio 代理 | `~/.workbuddy/mcp.json` |
+| `codebuddy` | CodeBuddy | Streamable HTTP | `~/.codebuddy/.mcp.json` |
+| `qoder` | Qoder | stdio 代理 | `~/.qoder-cn/mcp.json` |
+| `deepseek-harness` | DeepSeek Harness (DSH) | Streamable HTTP | `~/.dsh/cordis.patch.yml` |
+| `zcode` | ZCode | stdio 代理 | `~/.zcode/cli/config.json` |
+| `trae` | Trae | stdio 代理 | `.trae/mcp.json` |
+| `kimi-code` | Kimi Code | Streamable HTTP | `~/.kimi-code/mcp.json` |
+| `qwen-code` | Qwen Code | stdio 代理 | `~/.qwen/settings.json` |
+| `step-code` | Step Code | 命令行 | `~/.stepcode/config.toml` |
+| `copilot-cli` | GitHub Copilot CLI | Streamable HTTP | `~/.copilot/mcp-config.json` |
+| `vscode-copilot` | VS Code + GitHub Copilot | Streamable HTTP | `.vscode/mcp.json` |
+| `visual-studio` | Visual Studio + Copilot | stdio 代理 | `.mcp.json` |
+| `amp` | Amp | Streamable HTTP | `~/.config/amp/settings.json` |
+| `augment-code` | Augment Code | Streamable HTTP | `~/.augment/settings.json` |
+| `comate` | Baidu Comate | stdio 代理 | `~/.comate/mcp.json` |
+| `cline` | Cline | stdio 代理 | `~/.cline/data/settings/cline_mcp_settings.json` |
+| `continue` | Continue | Streamable HTTP | `~/.continue/config.yaml` |
+| `crush` | Crush | Streamable HTTP | `~/.config/crush/crush.json` |
+| `factory-droid` | Factory Droid | Streamable HTTP | `~/.factory/mcp.json` |
+| `goose` | goose | stdio 代理 | `~/.config/goose/config.yaml` |
+| `iflow` | iFlow CLI | stdio 代理 | `~/.iflow/settings.json` |
+| `jan` | Jan | stdio 代理 | `~/Library/Application Support/Jan/data/mcp_config.json` |
+| `junie` | JetBrains Junie | stdio 代理 | `~/.junie/mcp/mcp.json` |
+| `kilo-code` | Kilo Code | Streamable HTTP | `~/.config/kilo/kilo.jsonc` |
+| `kiro` | Kiro | Streamable HTTP | `~/.kiro/settings/mcp.json` |
+| `librechat` | LibreChat | Streamable HTTP | `librechat.yaml` |
+| `roo-code` | Roo Code | Streamable HTTP | `.roo/mcp.json` |
+| `warp` | Warp | stdio 代理 | `~/.warp/.mcp.json` |
+| `windsurf` | Windsurf | Streamable HTTP | `~/.codeium/windsurf/mcp_config.json` |
+| `zed` | Zed | stdio 代理 | `~/.config/zed/settings.json` |
+| `5ire` | 5ire | stdio 代理 | `~/Library/Application Support/5ire/mcp.json` |
 
 三条通用规则：
 
