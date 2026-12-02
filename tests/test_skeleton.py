@@ -111,6 +111,8 @@ def test_schema_and_submission_boundaries(tmp_path):
     schema = tool_definition("submit_skeleton")["inputSchema"]
     assert schema["required"] == ["node_id", "agent_id", "skeleton_proof", "lease_epoch", "submission_id"]
     assert schema["properties"]["keep_hole"]["type"] == ["string", "null"]
+    deps = schema["properties"]["hole_dependencies"]
+    assert deps["type"] == "object" and deps["additionalProperties"]["items"]["type"] == "string"
     difficulty = schema["properties"]["default_difficulty"]
     assert difficulty["default"] == "chore" and difficulty["enum"] == ["chore", "normal"]
     with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
@@ -464,3 +466,59 @@ def test_concurrent_duplicate_skeleton_commits_once(tmp_path, monkeypatch):
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT COUNT(*) FROM submission_receipts").fetchone()[0] == 1
             assert conn.execute("SELECT COUNT(*) FROM verifications WHERE node_id='root'").fetchone()[0] == 1
+
+
+def test_real_lean_selected_parent_dependency_survives_merge(real_service):
+    service = real_service
+    upstream = "∀ n : Nat, n = n"
+    goal = f"({upstream}) ∧ True"
+    service.create_task(MODULE, goal, task_id="toy", root_node_id="root", child_specs=[
+        dict(node_id="upstream", statement=upstream),
+        dict(node_id="parent", statement=goal, depends_on=["upstream"]),
+    ], glue_proof="by exact parent")
+    service.claim_node("upstream", "peer")
+    assert service.submit_proof("upstream", "peer", "by intro n; rfl")["ok"]
+    parent = service.claim_node("parent", "strong")
+    args = dict(node_id="parent", agent_id="strong", lease_epoch=parent["lease_epoch"], submission_id="split",
+                skeleton_proof=f"by\n  have h : {upstream} := sorry\n  have t : True := sorry\n  exact ⟨h, t⟩",
+                keep_hole="h", hole_dependencies={"h": ["upstream"]})
+    result = service.submit_skeleton(**args)
+    assert result["ok"] and result["compiler_checked"], result
+    kept = result["kept_claim"]
+    assert kept["depends_on"] == ["upstream"]
+    assert service.submit_skeleton(**args)["kept_claim"]["node_id"] == kept["node_id"]
+    with pytest.raises(ValueError, match="SUBMISSION_CONFLICT"):
+        service.submit_skeleton(**dict(args, hole_dependencies={"t": ["upstream"]}))
+    assert service.submit_proof(kept["node_id"], "strong", "by exact upstream")["ok"]
+    sibling = service.claim_next_node("peer")
+    assert sibling["depends_on"] == []
+    assert "upstream" not in sibling["signature"]
+    unavailable = service.verify_draft(sibling["node_id"], "peer", "by exact upstream")
+    assert unavailable["compiler_checked"] and not unavailable["ok"]
+    assert "unknown identifier" in unavailable["diagnostic"].lower()
+    assert service.submit_proof(sibling["node_id"], "peer", "by trivial")["ok"]
+    merged = service.get_merged_proof("toy")
+    assert merged["status"] == "MERGED"
+    audit = service.verifier.check_axioms(merged["merged_source"], MODULE)
+    assert audit.ok and audit.compiler_checked, audit.diagnostic
+
+
+@pytest.mark.parametrize("mapping", [
+    ["upstream"], {"missingHole": []}, {"h": "upstream"}, {"h": ["root"]}, {"h": ["unrelated"]},
+])
+def test_invalid_hole_dependencies_leave_parent_leased(tmp_path, mapping, monkeypatch):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        service.create_task(MODULE, "True ∧ True", task_id="toy", root_node_id="root", child_specs=[
+            dict(node_id="unrelated", statement="True"), dict(node_id="parent", statement="True ∧ True"),
+        ], glue_proof="by exact parent")
+        claim = service.claim_node("parent", "strong")
+        monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("invalid dependency compiled"))
+        with pytest.raises(ValueError, match="hole_dependencies|depends_on"):
+            service.submit_skeleton("parent", "strong", ONE, lease_epoch=claim["lease_epoch"],
+                                    submission_id="invalid", hole_dependencies=mapping)
+        with db.transaction(write=False) as conn:
+            node = conn.execute("SELECT status,claimed_by FROM nodes WHERE node_id='parent'").fetchone()
+            assert tuple(node) == ("LEASED", "strong")
+            assert not conn.execute("SELECT 1 FROM nodes WHERE parent_node_id='parent'").fetchone()
+            assert not conn.execute("SELECT 1 FROM submission_receipts").fetchone()

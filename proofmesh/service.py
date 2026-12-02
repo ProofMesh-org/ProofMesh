@@ -1660,7 +1660,8 @@ class ProofMeshService(InviteService):
 
     def submit_skeleton(self, node_id, agent_id, skeleton_proof, *, lease_epoch, submission_id, helpers="", default_difficulty="chore",
                         imports=None, tokens_used=None, input_tokens=None, output_tokens=None, keep_hole=None,
-                        keep_fallback="rollback", available_minutes=None, max_verify_attempts=None, token_budget=None):
+                        keep_fallback="rollback", available_minutes=None, max_verify_attempts=None, token_budget=None,
+                        hole_dependencies=None):
         check_agent_identity(agent_id)
         if keep_fallback not in ("rollback", "open"):
             raise ValueError("keep_fallback must be rollback or open")
@@ -1671,6 +1672,13 @@ class ProofMeshService(InviteService):
         bounded_integer(max_verify_attempts, "max_verify_attempts", 10000)
         bounded_integer(token_budget, "token_budget", 2**63 - 1)
         children, glue = expand_skeleton(skeleton_proof, default_difficulty, imports)
+        if hole_dependencies is not None:
+            if not isinstance(hole_dependencies, dict):
+                raise ValueError("hole_dependencies must map hole names to lists of parent dependency IDs")
+            if hole_dependencies.keys() - {child["hole_name"] for child in children}:
+                raise ValueError("hole_dependencies contains an unknown hole name")
+            for child in children:
+                child["depends_on"] = hole_dependencies.get(child["hole_name"], [])
         keep_id = None
         if keep_hole is not None:
             kept = next((child for child in children if child["hole_name"] == keep_hole), None)
@@ -1679,9 +1687,12 @@ class ProofMeshService(InviteService):
             keep_id = kept["node_id"]
             kept["difficulty"] = "hard"
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
-        submission = lease_submission("submit_skeleton", node_id, agent_id, lease_epoch, submission_id,
-            dict(skeleton_proof=skeleton_proof, helpers=helpers, default_difficulty=default_difficulty,
-                 imports=imports, keep_hole=keep_hole, keep_fallback=keep_fallback, limits=limits, tokens=tokens))
+        payload = dict(skeleton_proof=skeleton_proof, helpers=helpers, default_difficulty=default_difficulty,
+                       imports=imports, keep_hole=keep_hole, keep_fallback=keep_fallback, limits=limits, tokens=tokens)
+        # Keep receipts issued before per-hole dependencies were supported replayable.
+        if hole_dependencies:
+            payload["hole_dependencies"] = hole_dependencies
+        submission = lease_submission("submit_skeleton", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._verify(node_id, agent_id, glue, action="submit_skeleton", helpers=helpers, specs=children,
                             keep_id=keep_id, submission=submission, keep_limits=limits, keep_fallback=keep_fallback, tokens=tokens)
 
@@ -1730,11 +1741,17 @@ class ProofMeshService(InviteService):
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)
-            if action == "submit_skeleton" and len(children) == 1:
-                child = children[0]
-                if (child["statement"] == node["statement"] and set(child["imports"]) == set(node["imports"])
-                        and not node["deps"] and not helpers and forwards_only_hole(body, child, specs[0]["hole_name"])):
-                    raise ValueError("identical single hole: use save_checkpoint(release=True) for a handoff")
+            if action == "submit_skeleton":
+                allowed_deps = set(node["depends_on"])
+                for child in children:
+                    if not allowed_deps.issuperset(child["depends_on"]):
+                        raise ValueError("hole_dependencies may only select the parent's declared depends_on IDs")
+                if len(children) == 1:
+                    child = children[0]
+                    if (child["statement"] == node["statement"] and set(child["imports"]) == set(node["imports"])
+                            and allowed_deps == set(child["depends_on"]) and not helpers
+                            and forwards_only_hole(body, child, specs[0]["hole_name"])):
+                        raise ValueError("identical single hole: use save_checkpoint(release=True) for a handoff")
             sets_min_tier = any(child["min_tier"] is not None for child in children)
             if sets_min_tier:
                 if not {"planner", "admin"}.intersection(_identity.get()[2]):

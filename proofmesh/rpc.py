@@ -80,6 +80,11 @@ def tool_definition(name):
             schema = {"type": "array", "items": {"type": "string"}}
             if key == "imports" and name == "submit_skeleton":
                 schema["description"] = "Additional allowed imports shared by all holes. Parent imports are inherited."
+        elif key == "hole_dependencies":
+            schema = {"type": "object", "maxProperties": 8,
+                      "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                      "description": "Map hole names to selected node IDs from the parent claim's depends_on. "
+                                     "Unlisted holes have no upstream hypotheses."}
         elif key == "skeleton_proof":
             schema["description"] = ("Lean proof term containing 1–8 distinct have name : closed_prop := by sorry "
                                      "or := sorry holes. Other sorry occurrences are forbidden.")
