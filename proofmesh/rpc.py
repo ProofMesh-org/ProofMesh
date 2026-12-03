@@ -28,7 +28,7 @@ PROVER_TOOLS = {
     "submit_refinement": "Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
     "report_failure": "Record a bounded failure report and release the lease.",
-    "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
+    "renew_lease": "Renew the rolling lease without spending a draft attempt. Until verification starts or a nonempty checkpoint is saved, the initial deadline still applies.",
 }
 PLANNER_TOOLS = {
     "get_metacognition_report": "Read the deterministic metacognition monitor for a task: planner predictions, same-class repeats, cross-family impasses, stale leases, replan churn and suggested actions.",

@@ -65,7 +65,7 @@ flowchart LR
     D --> W[实时大屏与工作台]
 ```
 
-每个节点都是闭合命题，默认 25 分钟租约到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
+每个节点都是闭合命题，认领后默认有 10 分钟开始验证或保存非空草稿，此后租约按 25 分钟滚动续期，到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
 
 ## 支持 51 种 Agent 客户端
 

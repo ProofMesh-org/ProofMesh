@@ -495,7 +495,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         return value
 
     def _reconcile(self):
-        interval = min(30, max(1, self.service.db.lease_ttl // 3))
+        ttl = min(self.service.db.lease_ttl, self.service.db.initial_activity_ttl)
+        interval = min(30, max(1, ttl // 3))
         while not self.stop_reconciler.wait(interval):
             self.service.db.reclaim_expired_leases()
 
@@ -520,6 +521,8 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", default="proofmesh.sqlite3")
     parser.add_argument("--lease-ttl", type=int)
+    parser.add_argument("--initial-activity-ttl", type=int, help="Seconds allowed for first lease activity (default 600)")
+    parser.add_argument("--max-active-leases-per-member", type=int, help="Concurrent leases per authenticated member (default 4)")
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
     parser.add_argument("--job-lease-ttl", type=int, default=60)
     parser.add_argument("--remote-l2", action="store_true")
@@ -547,7 +550,7 @@ def main(argv=None):
         overrides = load_tier_overrides(args.model_tiers_file)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    db = ProofMeshDB(args.db, args.lease_ttl)
+    db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl)
     try:
         if args.host not in ("127.0.0.1", "::1", "localhost") and not (args.token or tokens):
             with db.transaction(write=False) as conn:
@@ -579,6 +582,7 @@ def main(argv=None):
                                 l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier, tier_overrides=overrides,
+                                   max_active_leases_per_member=args.max_active_leases_per_member,
                                    enable_metacognition=args.metacognition)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
                                  args.public_live_cache_seconds, args.allow_agent_approve_replan,

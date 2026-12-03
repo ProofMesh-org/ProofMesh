@@ -203,7 +203,7 @@ def test_family_diversity_and_version(service, monkeypatch):
     now = claim["lease_expires_at"] + 1
     assert service.claim_next_node("next", model_family="fresh")["node_id"] == "a1"
     with service.db.transaction(write=False) as conn:
-        assert conn.execute("SELECT outcome FROM contribution_sessions WHERE agent_id='fresh'").fetchone()[0] == "EXPIRED"
+        assert conn.execute("SELECT outcome FROM contribution_sessions WHERE agent_id='fresh'").fetchone()[0] == "EXPIRED_INITIAL_INACTIVITY"
     service.report_failure("a1", "next", "LOCAL_STUCK", "another approach")
     assert service.claim_node("a1", "three", model_id="claude-4")["negative_cache"]
     service.replan_node("a1")

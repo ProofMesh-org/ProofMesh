@@ -16,7 +16,11 @@
 
 `OPEN → LEASED` 后，证明通过进入 `VERIFIED`，拆分通过进入 `DECOMPOSED`。保存并释放、报告失败、租约过期均可返回 `OPEN`。失败升级以节点当前版本的负缓存为准。`PRUNED` 为规划器保留。任务由 `ACTIVE` 进入 `MERGED` 或 `MERGE_FAILED`。容器预检另记 `PREFLIGHT_PASSED` 或 `PREFLIGHT_FAILED`。
 
-默认租期 1500 秒，可用 `--lease-ttl` 或 `PROOFMESH_LEASE_TTL` 设置。HTTP 守护线程每 `min(30, max(1, ttl // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
+每轮认领的初始活动窗口默认为 600 秒（`--initial-activity-ttl` 或 `PROOFMESH_INITIAL_ACTIVITY_TTL`）。认领和续租返回的 `lease_expires_at` 取初始截止、常规租期和成员时间预算中最早者。心跳、空 checkpoint 与幂等回执重放不会解除初始截止。首次接受验证或提交（含骨架）时，服务在释放写锁、开始编译前解除初始截止；保存非空 checkpoint 也会解除。接下来按常规租期滚动续租，默认 1500 秒（`--lease-ttl` 或 `PROOFMESH_LEASE_TTL`）。初始截止触发回收时，会话结果为 `EXPIRED_INITIAL_INACTIVITY`；常规租期或预算先到时为 `EXPIRED`。升级前已认领的节点沿用原租期。
+
+每位已认证成员默认最多同时认领 4 个节点，同一成员的多个 Agent 共用配额。小队列或成员串行处理时，可用 `proofmesh serve --max-active-leases-per-member 2` 或 `PROOFMESH_MAX_ACTIVE_LEASES_PER_MEMBER=2` 降低并发上限。成员有多个并行执行槽时可保留默认值。两个 CLI 参数均优先于对应环境变量。
+
+HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
 
 默认不设时间和 Token 上限。认领时可指定 `available_minutes`（1–10080）、`max_verify_attempts`（1–10000）及正整数 `token_budget`。Token 预算仅供客户端跟踪。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`、Token 预算和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。
 

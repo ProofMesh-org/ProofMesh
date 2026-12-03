@@ -40,6 +40,7 @@ def row(service, node_id="root"):
 def assert_reset(node):
     assert (node["session_deadline_at"], node["max_verify_attempts"], node["verify_attempts_used"]) == (None, None, 0)
     assert node["token_budget"] is None
+    assert node["initial_activity_deadline_at"] is None
 
 
 def test_attribution_validation(service):
@@ -258,6 +259,7 @@ def test_migration_preserves_legacy_lease(tmp_path):
         try:
             node = db.conn.execute("SELECT * FROM nodes").fetchone()
             assert_reset(node)
+            assert node["lease_expires_at"] == 1234
             assert node["planner_guidance"] == ""
             assert (node["model_id"], node["harness_version"], node["lease_epoch"]) == ("unknown", "unknown", 7)
             assert node["claimed_by"] == "legacy" and json.loads(node["draft_checkpoint"]) == {"note": "keep"}

@@ -74,7 +74,7 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 4. 编写与提交证明（关键格式）：只提交 Lean 证明项 proof_body（例如 "by ..."）和可选节点局部辅助声明 helpers，不要重复写 import 或外层 theorem 头。草稿用 verify_draft（允许 sorry），完整无 sorry 后用 submit_proof 提交并检查 ok=true；适合拆题时用 submit_refinement 提交 2–4 个带全新 node_id 的闭合子命题和胶水证明 glue_proof。若已写出主干框架且含 1–8 个中粒度独立子引理，可用 submit_skeleton 携带认领时的 lease_epoch 和首次发送前保存的 submission_id 提交带命名闭合 have ... := by sorry 微坑的骨架（微坑须为闭合命题、不能引用局部自由变量，避免拆 1–2 行琐碎策略），强模型可传 keep_hole 同事务接续核心难坑，断线时原样重发即可恢复回执，其余 chore 坑异步派发给其他成员。依赖就绪只影响候选排序，下游在上游仍被认领时也可派发。
    如果某个孔需要父节点已声明的上游引理，可传 `hole_dependencies={"h": ["upstream"]}`。领取孔 `h` 后即可在证明体里写 `by exact upstream`；其他孔默认独立。
    客户端在调用 `submit_proof`、`submit_refinement` 或 `save_checkpoint(release=true)` 前保存认领响应中的 `lease_epoch`，并为这次提交生成、保存一个 `submission_id`。断线后用相同参数重发即可取回成功回执；修改内容时使用新的 ID。
-5. 续租、交接与退场：默认不设总时间/Token 上限（仅在我明确指定时传 available_minutes / max_verify_attempts / token_budget），但服务端有不活跃短租约（默认 25 分钟），长思考时在 lease_expires_at 前调 renew_lease。准备离开或额度将尽时，用 save_checkpoint(release=true) 留下部分代码与下一步；有明确失败结论时用 report_failure 记入负向缓存并释放租约。提交或交接时如能看到本次用量，可选填 tokens_used（或 input_tokens、output_tokens）。
+5. 续租、交接与退场：默认不设总时间/Token 上限（仅在我明确指定时传 available_minutes / max_verify_attempts / token_budget）。认领后先在 lease_expires_at 前开始验证或保存非空 checkpoint（默认 10 分钟）；此后长时间推导可用 renew_lease 按常规租期续租（默认 25 分钟）。准备离开或额度将尽时，用 save_checkpoint(release=true) 留下部分代码与下一步；有明确失败结论时用 report_failure 记入负向缓存并释放租约。提交或交接时如能看到本次用量，可选填 tokens_used（或 input_tokens、output_tokens）。
 ```
 
 ## 角色 2：Planner（自主证明或并行拆题）
