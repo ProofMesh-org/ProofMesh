@@ -132,7 +132,8 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 </div></div>
 <div id="invite" hidden>
 <section><h2>成员如何加入</h2>
-<p><strong>普通链接</strong>可选 Prover（做证明）、Verifier（提供算力），也可两者都选。<strong>高级链接</strong>还可选 Planner（建题、拆题）。</p>
+<p><span id="ordinary-invite-guide"><strong>普通链接</strong>可选 Prover（做证明）、Verifier（提供算力），也可两者都选。</span>
+<span id="advanced-invite-guide"><strong>高级链接</strong>可从 Planner（建题、拆题）、Prover（做证明）和 Verifier（提供算力）中任选一项或多项。</span></p>
 <button type="button" data-copy="join-prompt">复制加入提示词</button>
 <p class="note">粘贴到你的 AI 客户端，把方括号换成你的角色、成员 ID 和实际模型名。只做 Verifier 时，模型名填「无」。</p>
 <pre id="join-prompt">我要加入 ProofMesh（<span id="join-host"></span>）。我的角色是[想担任的角色]，成员 ID 是[我的 ID]，模型名是[实际模型名]。请按我的角色指导我领取个人令牌、在本机配置客户端或验证节点，并确认连接成功。邀请码和令牌由我在本机填写。</pre>
@@ -612,6 +613,8 @@ function navigate() {
     const params = new URLSearchParams(query);
     const code = params.get('code');
     const scope = params.get('scope');
+    el('ordinary-invite-guide').hidden = scope === 'planner';
+    el('advanced-invite-guide').hidden = scope === 'prover';
     if (code !== null) el('redeem-code').value = code;
     if (scope === 'planner') {
       el('redeem-role-planner').checked = true;

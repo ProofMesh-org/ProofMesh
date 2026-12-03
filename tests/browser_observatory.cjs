@@ -197,6 +197,8 @@ async function check() {
     assert.equal(new URL(guest.url()).hash, '#invite');
     assert(await guest.locator('#admin-invites-panel').isHidden());
     assert(await guest.locator('#redeem-role-planner-wrap').isHidden());
+    assert(await guest.locator('#ordinary-invite-guide').isVisible());
+    assert(await guest.locator('#advanced-invite-guide').isHidden());
     assert((await guest.locator('#redeem-code').inputValue()).startsWith('pmi_'));
     await guest.getByRole('button', {name:'复制加入提示词'}).click();
     const joinPrompt = await guest.evaluate(() => navigator.clipboard.readText());
