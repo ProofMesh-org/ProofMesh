@@ -36,6 +36,7 @@ proofmesh tokens revoke "$TOKEN_ID" --url "$PROOFMESH_URL"    # 立即吊销并�
 - 请在 HTTPS 团队 Host 上分发群发链接 `/live#invite?code=…&scope=…`；个人令牌仅展示一次。
 - 邀请码不再授予可信算力：兑换时请求 `trusted_verifier` 会被拒绝（`invite does not grant requested role`）。已签发的 `trusted_verifier` 令牌继续按可信算力工作，管理员可随时用 `tokens untrust` 降级。
 - 成员 ID 限制为 1–32 位 ASCII 字母/数字/点/下划线/连字符，忽略大小写永久保留（吊销后仍保留）。
+- 受邀 Planner 建题与后续调优的 priority 默认最高为 80；Host 可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100。Admin 不受此上限限制，仍可设 1–100。
 - 上述命令也支持 `--db team.sqlite3` 直接操作本地数据库。
 
 ## L1 验证沙箱与公理审计

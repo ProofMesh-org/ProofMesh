@@ -142,6 +142,32 @@ def test_policy_validation(service):
                 service.update_task_policy("a", **policy)
 
 
+@pytest.mark.parametrize("configured_cap, cap", [(None, 80), ("60", 60)])
+def test_invited_planner_priority_cap_applies_to_create_and_update(service, monkeypatch, configured_cap, cap):
+    if configured_cap is None:
+        monkeypatch.delenv("PROOFMESH_PLANNER_PRIORITY_CAP", raising=False)
+    else:
+        monkeypatch.setenv("PROOFMESH_PLANNER_PRIORITY_CAP", configured_cap)
+    limited = ProofMeshService(service.db, Verifier("mock"))
+    keys, tokens = roster(alice="planner", lead="admin")
+    with team_server(limited, tokens) as base:
+        denied = call(base, keys["alice"], "create_task", **task("too_high", priority=cap + 1))
+        assert denied["error"]["code"] == -32003
+        created = success(base, keys["alice"], "create_task", **task("allowed", priority=cap))
+        assert created["priority"] == cap
+        denied = call(base, keys["alice"], "update_task_policy", task_id="allowed", priority=cap + 1)
+        assert denied["error"]["code"] == -32003
+        assert limited.update_task_policy("allowed")["priority"] == cap
+        assert success(base, keys["lead"], "update_task_policy", task_id="allowed", priority=100)["priority"] == 100
+        assert success(base, keys["lead"], "create_task", **task("admin", priority=100))["priority"] == 100
+
+
+def test_planner_priority_cap_rejects_invalid_configuration(service, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_PLANNER_PRIORITY_CAP", "101")
+    with pytest.raises(ValueError, match="PROOFMESH_PLANNER_PRIORITY_CAP"):
+        ProofMeshService(service.db, Verifier("mock"))
+
+
 def test_weighted_fair_share(tmp_path, monkeypatch):
     monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
     for weighted in [False, True]:

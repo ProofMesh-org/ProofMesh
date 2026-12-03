@@ -628,6 +628,18 @@ class ProofMeshService(InviteService):
         self.static_members = None
         self.max_active_leases_per_member = configured_timeout(
             max_active_leases_per_member, "max_active_leases_per_member", 4)
+        raw_cap = os.getenv("PROOFMESH_PLANNER_PRIORITY_CAP", "80")
+        try:
+            self.planner_priority_cap = bounded_integer(int(raw_cap), "planner priority cap", 100)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("PROOFMESH_PLANNER_PRIORITY_CAP must be an integer from 1 to 100") from exc
+
+    def _check_task_priority(self, priority):
+        bounded_integer(priority, "priority", 100)
+        _, member, roles = _identity.get()
+        if member is not None and "admin" not in roles and priority > self.planner_priority_cap:
+            raise PermissionError(f"priority exceeds non-admin planner cap ({self.planner_priority_cap})")
+        return priority
 
     def _credential_pattern(self):
         pattern = self.host_credential_pattern
@@ -800,7 +812,7 @@ class ProofMeshService(InviteService):
         tags = unique_list(tags, "tags", normalized_tag, 16)
         if priority is None:
             raise ValueError("priority must be an integer from 1 to 100")
-        bounded_integer(priority, "priority", 100)
+        self._check_task_priority(priority)
         dispatch_flag(dispatch_enabled)
         if not isinstance(module_name, str) or not MODULE.fullmatch(module_name):
             raise ValueError("expected Conjectures.Area.Name")
@@ -1144,7 +1156,7 @@ class ProofMeshService(InviteService):
             assert_can_manage_task(conn, task_id, change_members=owner_planner is not _UNSET or co_planners is not None)
             changes = {}
             if priority is not None:
-                changes["priority"] = bounded_integer(priority, "priority", 100)
+                changes["priority"] = self._check_task_priority(priority)
             if tags is not None:
                 changes["tags"] = json.dumps(unique_list(tags, "tags", normalized_tag, 16))
             if co_planners is not None:
