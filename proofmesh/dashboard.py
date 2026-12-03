@@ -131,7 +131,12 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <div id="leaderboard" class="table-wrap"></div><details><summary>计分公式</summary><pre id="formula"></pre></details></section>
 </div></div>
 <div id="invite" hidden>
-<section><h2>成员自助领取个人令牌</h2><p class="note">无需登录。填写团队邀请码、成员 ID，并自由勾选要担任的角色组合。</p>
+<section><h2>成员如何加入</h2>
+<p><strong>普通链接</strong>可选 Prover（做证明）、Verifier（提供算力），也可两者都选。<strong>高级链接</strong>还可选 Planner（建题、拆题）。</p>
+<button type="button" data-copy="join-prompt">复制加入提示词</button>
+<p class="note">粘贴到你的 AI 客户端，把方括号换成你的角色、成员 ID 和实际模型名。只做 Verifier 时，模型名填「无」。</p>
+<pre id="join-prompt">我要加入 ProofMesh（<span id="join-host"></span>）。我的角色是[想担任的角色]，成员 ID 是[我的 ID]，模型名是[实际模型名]。请按我的角色指导我领取个人令牌、在本机配置客户端或验证节点，并确认连接成功。邀请码和令牌由我在本机填写。</pre>
+<h3>领取个人令牌</h3><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
 <form id="redeem-form" autocomplete="off"><div class="invite-fields">
 <label>邀请码<input required id="redeem-code" type="password" autocomplete="off"></label>
 <label>成员 ID<input required id="redeem-member" maxlength="80"></label></div>
@@ -145,18 +150,19 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <pre id="redeem-token"></pre><button data-copy="redeem-token">复制个人令牌</button>
 <pre id="redeem-shell"></pre><button data-copy="redeem-shell">复制 shell 环境变量</button>
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
-<section id="admin-invites-panel" hidden><h2>管理员邀请码与成员令牌管理</h2>
+<section id="admin-invites-panel" hidden><h2>管理员如何邀请成员</h2>
+<p>选链接类型，确认可用次数和有效期，点击「生成邀请码」，再点「复制邀请链接」发给成员。需要对方建题、拆题时选高级链接。</p>
 <form id="create-invite"><div class="invite-fields"><label>邀请权限<select id="create-role">
-<option value="prover">无 Planner 权限（可自由选 Prover / Verifier）</option><option value="planner">有 Planner 权限（可自由组合，Verifier 不会自动可信，需管理员显式提升）</option></select></label>
+<option value="prover">普通链接（Prover / Verifier）</option><option value="planner">高级链接（还可选 Planner）</option></select></label>
 <label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
 <label>有效期（小时）<input id="create-hours" type="number" min="0.01" max="720" step="any" value="48" required></label>
 <label>备注<input id="create-note" maxlength="240"></label></div><button>生成邀请码（免重启生效）</button></form>
 <output id="create-error" aria-live="polite"></output>
 <article id="created-result" hidden><strong>邀请码仅展示一次</strong><pre id="created-code"></pre><button data-copy="created-code">复制邀请码</button>
-<pre id="created-url"></pre><button data-copy="created-url">复制群发自助链接</button></article>
+<pre id="created-url"></pre><button data-copy="created-url">复制邀请链接</button></article>
 <h3>已发邀请码</h3><div class="table-wrap" id="admin-invites"></div>
 <h3>成员令牌列表</h3><div class="table-wrap" id="admin-tokens"></div></section>
-<section><h2>快速接入</h2><div class="invite-fields" id="invite-fields">
+<section><h2>配置客户端或验证节点</h2><p>领取后核对角色和成员 ID。Prover 和 Planner 选择客户端并填实际模型名，Verifier 按下方命令启动验证节点。</p><div class="invite-fields" id="invite-fields">
 <label>Host 基址<input id="invite-url" type="url" required></label>
 <label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option><option value="admin">Admin</option><option value="admin+verifier">Admin + Verifier</option></select></label>
 <label id="client-field">客户端<select id="invite-client"></select></label>
@@ -983,6 +989,7 @@ for (const client of PM_CLIENTS) {
   option.textContent = client.label + (client.id === 'codex' ? '（推荐）' : '');
   el('invite-client').appendChild(option);
 }
+el('join-host').textContent = window.location.origin;
 el('invite-url').value = window.location.origin;
 el('invite-fields').oninput = buildInvite;
 for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(b.dataset.copy);
