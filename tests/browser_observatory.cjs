@@ -47,6 +47,28 @@ async function check() {
     await page.locator('#queue-model').press('Tab');
     await page.locator('#queue').getByText('攻坚 hard').waitFor();
     await page.locator('#queue').getByText('≥A').waitFor();
+    await page.getByRole('link', {name:'管理员', exact:true}).click();
+    const cap = page.getByLabel('Planner 优先级上限');
+    await cap.fill('61');
+    await cap.locator('..').getByRole('button', {name:'应用'}).click();
+    await page.locator('#admin-feedback').getByText('Planner 优先级上限已更新。').waitFor();
+    await page.locator('#admin-controls').getByText('当前 61 · 启动值 80').waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await cap.locator('..').getByRole('button', {name:'恢复启动值'}).click();
+    await page.locator('#admin-controls').getByText('当前 80 · 启动值 80').waitFor();
+    await page.getByRole('button', {name:'退出管理'}).click();
+    assert.equal(await page.locator('#admin-controls input').count(), 0);
+    await page.locator('#token').fill(credential);
+    await page.locator('#auth button').click();
+    await cap.waitFor();
+    const direct = await context.newPage();
+    await direct.goto(base + '/admin');
+    await direct.locator('#admin-access').getByText('请在上方连接管理员或 Host 令牌。').waitFor();
+    assert(await direct.locator('#admin-content').isHidden());
+    await direct.close();
+    await page.getByRole('link', {name:'任务工作台', exact:true}).click();
+    await page.locator('#tasks').selectOption('second');
+    await page.locator('#workspace').waitFor();
     const visitor = await context.newPage();
     await visitor.goto(base + '/live');
     await visitor.locator('#live-notes').getByText('暂无公告').waitFor();
@@ -134,8 +156,6 @@ async function check() {
       for (const field of ['task_bulletin', 'list_notes', 'post_note', 'untrusted_peer']) assert(promptText.includes(field));
       assert(promptText.includes('propose_replan'));
       assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
-      assert(promptText.includes('元认知层') && promptText.includes('[meta]'));
-      assert(promptText.includes('get_metacognition_report') && promptText.includes('预测覆盖率'));
     }
     await page.locator('#invite-client').selectOption('codex');
     await page.locator('#invite-url').fill('https://team.example.org/proofmesh');
@@ -153,6 +173,8 @@ async function check() {
       await page.locator('#invite-role').selectOption(role);
       if (role.startsWith('planner')) {
         const prompt = await page.locator('#agent-prompt').textContent();
+        assert(prompt.includes('元认知层') && prompt.includes('[meta]'));
+        assert(prompt.includes('get_metacognition_report') && prompt.includes('预测覆盖率'));
         assert(prompt.includes('set_node_routing') && prompt.includes('difficulty="chore"'));
         assert(prompt.includes('keep_children') && prompt.includes('Web Console'));
         assert(prompt.includes('recent_notes') && prompt.includes('post_note(kind="planner_broadcast")'));
@@ -212,6 +234,7 @@ async function check() {
     const health = () => guest.evaluate(async secret => (await fetch('/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
+    guest.once('dialog', dialog => dialog.accept()); // The member has saved the one-time token.
     await guest.getByRole('link', {name:'任务工作台'}).click();
     await guest.locator('#token').fill(bearer);
     await guest.locator('#auth button').click();
@@ -242,4 +265,4 @@ async function check() {
     await browser.close();
   }
 }
-check().catch(error => { console.error(error.message); process.exitCode = 1; });
+check().catch(error => { console.error(error.stack); process.exitCode = 1; });

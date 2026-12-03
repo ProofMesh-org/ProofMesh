@@ -2,6 +2,7 @@
 
 import json
 
+from . import admin_view
 from . import clients as client_adapters
 
 PAGE = r"""<!doctype html>
@@ -26,7 +27,7 @@ article{margin-top:10px;padding:10px 14px;border:1px solid var(--edge);border-in
 td,th{text-align:left;padding:8px;border-bottom:1px solid var(--edge)}th{color:var(--muted)}summary{cursor:pointer}
 output{display:block;color:#873a20}.note{color:var(--muted)}[hidden]{display:none!important}
 main{max-width:1280px}header{padding:12px 0 20px}header h1{color:#123e35}.badge:empty{display:none}
-nav{display:flex;gap:8px;margin:16px 0 24px;border-bottom:1px solid var(--edge);overflow:auto;position:sticky;top:0;z-index:20;background:#f2f5f1;padding-top:4px}#live,#workbench,#invite{scroll-margin-top:60px}
+nav{display:flex;gap:8px;margin:16px 0 24px;border-bottom:1px solid var(--edge);overflow:auto;position:sticky;top:0;z-index:20;background:#f2f5f1;padding-top:4px}#live,#workbench,#invite,#admin{scroll-margin-top:60px}
 nav a{white-space:nowrap;text-decoration:none;color:var(--muted);font-weight:600;padding:9px 12px;border-bottom:3px solid transparent}
 nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 .kpis,.task-grid,.invite-fields,.pair{display:grid;gap:12px}
@@ -37,6 +38,10 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 .pair section{min-width:0;margin:0 0 12px}.task-grid,.invite-fields{grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))}
 .task-grid article{display:grid;gap:6px;overflow-wrap:anywhere}.task-grid button{justify-self:start}.task-grid progress{width:100%}
 .invite-fields{margin:16px 0}.invite-fields input:not([type=checkbox]),.invite-fields select{display:block;width:100%}
+#admin-controls{margin-top:12px}#admin-controls article{align-content:start;gap:8px}
+#admin-controls label{font-weight:650}#admin-controls small{color:var(--muted)}
+#admin-controls input{width:100%}#admin-controls button[type=button]{background:white;color:var(--sea)}
+#admin-access{margin:16px 0}#admin-content a{color:var(--sea);text-underline-offset:3px}
 #alerts p{margin:8px 0;background:#f9eccf;border-left:4px solid #ac741b;padding:8px 12px}#alerts .bad{border-color:#b63930;background:#fce7e4}
 #alerts .info{border-color:#39847e;background:#e1f0eb}.feed{border-bottom:1px solid var(--edge);padding:8px 0;overflow-wrap:anywhere}
 #invite pre{background:#f5f8f6;padding:12px}output:not(:empty){margin:8px 0}
@@ -81,8 +86,9 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
   <div class="row"><h1>ProofMesh</h1><span class="badge" id="host-clock">等待连接</span><span class="badge" id="host-mode"></span><span class="badge" id="host-version"></span></div>
   <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><span id="identity"></span></form>
 </header>
-<nav aria-label="Host 控制台"><a href="#live">实时集群大屏</a><a href="#workbench">任务工作台</a><a href="#invite">快速拉人加入</a></nav>
+<nav aria-label="Host 控制台"><a href="#live">实时集群大屏</a><a href="#workbench">任务工作台</a><a href="#invite">快速拉人加入</a><a href="#admin">管理员</a></nav>
 <output id="message" aria-live="polite"></output>
+__PROOFMESH_ADMIN_PANEL__
 <div id="live">
 <div class="row heading"><h2>集群概览</h2><small class="note" id="as-of"></small></div>
 <div id="alerts" aria-live="polite" hidden></div>
@@ -172,7 +178,7 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
 <p class="note">在服务端私密执行。将新凭据合入 Host 使用的名单并重启服务，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
 </div></main><script>
-const PM_METACOGNITION = __PROOFMESH_METACOGNITION__;
+let PM_METACOGNITION = __PROOFMESH_METACOGNITION__;
 const el = id => document.getElementById(id);
 const PM_CLIENTS = __PROOFMESH_CLIENTS__;
 const states = ['OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED'];
@@ -201,7 +207,7 @@ async function api(path, data) {
   try {
     const r = await fetch(path, options);
     const result = await r.json();
-    if (!r.ok) throw Error(result.error || 'HTTP ' + r.status);
+    if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {status:r.status});
     return result;
   } catch (e) {
     if (e.name === 'AbortError') throw Error('请求超时，请检查网络或 Host 状态');
@@ -514,15 +520,18 @@ function showHostVersion(version) {
   }
   seenVersion = version;
 }
-function renderLive(data) {
-  const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
+function renderHostStatus(r, v) {
   showHostVersion(r.version);
-  const v = online.verifiers;
   const synced = performance.now();
   clockBase = synced - 1000 * Math.max(0, r.server_time - r.host_started_at);
   serverSync = {epoch: r.server_time, mono: synced};
   drawClock();
   el('host-mode').textContent = v.verifier_mode + ' / ' + v.backend;
+}
+function renderLive(data) {
+  const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
+  const v = online.verifiers;
+  renderHostStatus(r, v);
   el('as-of').textContent = '更新于 ' + new Date(r.server_time*1000).toLocaleTimeString();
   const view = JSON.stringify([online.total_nodes, online.planners.count, online.provers.members, data.model_tiers_summary, v, o, t, b,
     a.recent_notes_count, a.recent_notes, a.recent_completions, a.recent_verifications.map(run => run.run_id), data.tasks_summary, data.alerts, r.total_active_minutes]);
@@ -593,7 +602,8 @@ function renderLive(data) {
 function navigate() {
   const [route, query] = location.hash.slice(1).split('?');
   const [name, id] = route.split('/');
-  const next = ['workbench','invite'].includes(name) ? name : 'live';
+  const next = ['workbench','invite','admin'].includes(name) ? name :
+    (!name && location.pathname === '/admin' ? 'admin' : 'live');
   if (tab === 'invite' && next !== 'invite' && !el('redeem-result').hidden) {
     if (!confirm('离开领取页会清除页面上展示的个人令牌（仅展示一次）。已复制保存？')) {
       history.replaceState(null, '', '#invite');
@@ -618,6 +628,7 @@ function navigate() {
     history.replaceState(null, '', '#invite');
   }
   selectedTask = name === 'workbench' && id ? id : '';
+  if (tab === 'admin' && next !== tab) clearAdminSettings();
   tab = next;
   for (const link of document.querySelectorAll('nav a')) {
     const target = link.hash.slice(1);
@@ -853,11 +864,27 @@ function renderCredentials(invites, tokens) {
     date(t.last_used_at), t.active ? '有效' : '已吊销', tokenActions(t)]));
   el('admin-invites-panel').hidden = false;
 }
+__PROOFMESH_ADMIN_SCRIPT__
 async function update() {
   const seq = ++serial;
   loading = true;
   let receivedSnapshot = false;
   try {
+    if (tab === 'admin') {
+      if (!window.isSecureContext || !token) {
+        clearAdminSettings();
+        if (!window.isSecureContext) el('admin-access').textContent = '请通过 HTTPS 或本机回环地址连接管理员控制台。';
+        return;
+      }
+      const {config, live:snapshot} = await api('/api/admin/overview');
+      if (seq !== serial) return;
+      PM_METACOGNITION = config.metacognition;
+      renderAdminSettings(config, snapshot);
+      renderHostStatus(snapshot.runtime, snapshot.online.verifiers);
+      el('identity').replaceChildren(badge('管理员'));
+      el('message').textContent = '';
+      return;
+    }
     const snapshot = await api('/api/cluster/live');
     if (seq !== serial) return;
     receivedSnapshot = true;
@@ -917,19 +944,30 @@ async function update() {
     el('message').textContent = '';
   } catch (e) {
     if (seq !== serial) return;
-    el('workspace').hidden = true;
-    el('pool').hidden = true;
-    hideAdmin();
+    if (tab === 'admin' && e.status !== 401 && e.status !== 403 && !el('admin-content').hidden) {
+      el('admin-access').hidden = false;
+      el('admin-access').textContent = '刷新失败，当前显示上次读取的数据。' + e.message;
+      return;
+    }
     el('identity').replaceChildren();
-    el('tasks').replaceChildren();
-    el('nodes').replaceChildren();
-    lastView = '';
     if (!receivedSnapshot) {
       clockBase = serverSync = null;
       el('host-clock').textContent = '未连接';
       el('host-mode').textContent = '';
       el('live').hidden = true;
     }
+    if (tab === 'admin') {
+      clearAdminSettings();
+      el('admin-access').textContent = e.status === 403 ? '访问被拒绝，请检查管理员权限或 Host 允许的来源。' :
+        e.status === 401 ? '令牌无效，请重新连接。' : '读取失败：' + e.message;
+      return;
+    }
+    el('workspace').hidden = true;
+    el('pool').hidden = true;
+    hideAdmin();
+    el('tasks').replaceChildren();
+    el('nodes').replaceChildren();
+    lastView = '';
     if (tab !== 'invite') el('message').textContent = e.message.includes('token') ? '请输入有效的访问令牌以连接 Host' : e.message;
   } finally { if (seq === serial) loading = false; }
 }
@@ -948,6 +986,7 @@ async function copy(id) {
     el('message').textContent = '已复制';
   } catch { el('message').textContent = '剪贴板不可用，请手动复制'; }
 }
+const emptyLive = el('live').cloneNode(true);
 const emptyWorkbench = el('workbench').cloneNode(true);
 function bindWorkbench() {
   el('copy-proof').onclick = () => copy('proof');
@@ -959,10 +998,13 @@ function bindWorkbench() {
 el('auth').onsubmit = e => {
   e.preventDefault();
   ++authEpoch;
+  clearAdminSettings();
   clearRedemption();
   el('redeem-code').value = '';
   hideAdmin();
-  token = el('token').value;
+  token = tab === 'admin' && !window.isSecureContext ? '' : el('token').value;
+  if (!token) el('token').value = '';
+  el('live').replaceWith(emptyLive.cloneNode(true));
   el('workbench').replaceWith(emptyWorkbench.cloneNode(true));
   el('workbench').hidden = tab !== 'workbench';
   bindWorkbench();
@@ -993,6 +1035,7 @@ setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
 
+PAGE = PAGE.replace("__PROOFMESH_ADMIN_PANEL__", admin_view.PANEL).replace("__PROOFMESH_ADMIN_SCRIPT__", admin_view.SCRIPT)
 PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 

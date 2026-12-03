@@ -263,7 +263,7 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     keys, tokens = roster(ops="admin")
     member = '<b id="browser-injection">peer</b>'
     svc.create_task(**task("first"))
-    svc.claim_node("firstRoot", member, model_id="gpt-5.4")
+    svc.claim_node("firstRoot", member, model_id="unknown-browser-model")
     svc.create_task(**task("second"))
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     with team_server(svc, tokens) as base:

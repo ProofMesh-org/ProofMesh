@@ -65,8 +65,8 @@ def test_page_toggles_the_optional_block():
     from proofmesh.dashboard import render
 
     disabled, enabled = render(False), render(True)
-    assert "const PM_METACOGNITION = false;" in disabled
-    assert "const PM_METACOGNITION = true;" in enabled
+    assert "let PM_METACOGNITION = false;" in disabled
+    assert "let PM_METACOGNITION = true;" in enabled
     assert "__PROOFMESH_METACOGNITION__" not in enabled
 
 

@@ -280,6 +280,7 @@ class Verifier(VerificationChecks):
             max_concurrency = int(os.getenv("PROOFMESH_MAX_CONCURRENT_CHECKS", "2"))
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be a positive integer")
+        self.max_concurrency = max_concurrency
         self._compile_slots = threading.BoundedSemaphore(max_concurrency)
         self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
         self.goldbach_repo = goldbach_repo
