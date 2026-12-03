@@ -151,7 +151,8 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <pre id="redeem-shell"></pre><button data-copy="redeem-shell">复制 shell 环境变量</button>
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
 <section id="admin-invites-panel" hidden><h2>管理员如何邀请成员</h2>
-<p>选链接类型，确认可用次数和有效期，点击「生成邀请码」，再点「复制邀请链接」发给成员。需要对方建题、拆题时选高级链接。</p>
+<p>需要对方建题、拆题时选高级链接，其余选普通链接。确认次数和有效期，点「生成邀请码」→「复制邀请链接」，发给成员。</p>
+<p class="note">网页自助加入需要 Host 启用 <code>--public-dashboard</code>。访客也能查看脱敏的集群大屏。</p>
 <form id="create-invite"><div class="invite-fields"><label>邀请权限<select id="create-role">
 <option value="prover">普通链接（Prover / Verifier）</option><option value="planner">高级链接（还可选 Planner）</option></select></label>
 <label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
