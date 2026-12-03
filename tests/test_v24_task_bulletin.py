@@ -84,6 +84,7 @@ def test_mcp_bulletin_crosses_siblings_and_paginates(service, monkeypatch):
         auto = success(base, keys["bob"], "claim_next_node", agent_id="bob:next", task_ids=["tree"])
         assert auto["node_id"] == "tree0"
         for claim in (direct, auto):
+            assert claim["task_id"] == "tree"
             assert claim["task_bulletin"] == [broadcast] and claim["untrusted_notes_count"] == 21
             assert claim["peer_data_policy"] == PEER_POLICY
             assert "UNTRUSTED_PEER_DATA" in PEER_POLICY

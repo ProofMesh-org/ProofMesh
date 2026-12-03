@@ -1474,7 +1474,8 @@ class ProofMeshService(InviteService):
         failures = cache_entries(conn, node_id, node["version"], nonce=nonce)
         peer_notes = conn.execute("SELECT count(*) FROM task_notes WHERE task_id=? AND authority='untrusted_peer'",
                                   (node["task_id"],)).fetchone()[0]
-        return dict(node_id=node_id, depends_on=node["depends_on"], shared_prelude=node["shared_prelude"],
+        return dict(node_id=node_id, task_id=node["task_id"], depends_on=node["depends_on"],
+                    shared_prelude=node["shared_prelude"],
                     template=template, signature=sig, lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
                     model_id=node["model_id"], model_family=node["model_family"], harness=node["harness"],
                     harness_version=node["harness_version"], peer_data_policy=PEER_POLICY, peer_policy=PEER_POLICY,

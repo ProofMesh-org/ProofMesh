@@ -1,6 +1,7 @@
 """Line-delimited MCP endpoint, in-process or proxied over HTTP."""
 
 import argparse
+from http.client import IncompleteRead
 import json
 import math
 import os
@@ -116,7 +117,7 @@ def main():
                             listed = isinstance(message, dict) and message.get("method") == "tools/list"
                             notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
                             last_tools_hash = tools_hash
-                except (OSError, ValueError, URLError, sqlite3.Error) as exc:
+                except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
                     print(f"Proxy error: {exc}", file=sys.stderr)
                     response = (None if isinstance(message, dict) and "id" not in message
                                 else error(message.get("id") if isinstance(message, dict) else None,
