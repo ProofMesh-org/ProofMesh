@@ -508,6 +508,7 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", default="proofmesh.sqlite3")
     parser.add_argument("--lease-ttl", type=int)
+    parser.add_argument("--initial-activity-ttl", type=int, help="seconds before an untouched claim is reclaimed (default 600)")
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
     parser.add_argument("--job-lease-ttl", type=int, default=60)
     parser.add_argument("--remote-l2", action="store_true")
@@ -531,7 +532,7 @@ def main(argv=None):
         overrides = load_tier_overrides(args.model_tiers_file)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    db = ProofMeshDB(args.db, args.lease_ttl)
+    db = ProofMeshDB(args.db, args.lease_ttl, args.initial_activity_ttl)
     try:
         if args.host not in ("127.0.0.1", "::1", "localhost") and not (args.token or tokens):
             with db.transaction(write=False) as conn:

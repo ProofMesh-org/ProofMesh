@@ -44,7 +44,7 @@ def test_time_verifications_and_retry(svc, monkeypatch):
     now += 1600
     report = svc.get_leaderboard()
     idle, = sessions(svc)
-    assert (idle["outcome"], idle["active_seconds"], idle["ended_at"]) == ("EXPIRED", 0, now)
+    assert (idle["outcome"], idle["active_seconds"], idle["ended_at"]) == ("INACTIVE_EXPIRED", 0, now)
     assert report["members"][0]["share_pct"] == 0
     svc.claim_node("root", "active")
     verify = svc.verifier.verify
@@ -114,6 +114,7 @@ def test_slots_current_impact_and_global_grouping(svc, monkeypatch):
     svc.create_task(**TASK)
     assert svc.get_task_credits("toy")["contributors"] == []
     svc.claim_node("root", "alice:cursor", model_id="claude-4", harness="cursor")
+    svc.save_checkpoint("root", "alice:cursor")  # Work began before the initial activity window.
     now += 600
     svc.submit_refinement("root", "alice:cursor", children("first", "second"), "by exact first")
     svc.claim_node("first", "alice:codex-1", model_id="gpt-5", harness="codex")
@@ -192,6 +193,7 @@ def test_passive_release_and_effort_cap(svc, monkeypatch):
     idle, = sessions(svc)
     assert (idle["outcome"], idle["active_seconds"]) == ("FORCE_RELEASED", 0)
     svc.claim_node("first", "spender", available_minutes=120)
+    svc.save_checkpoint("first", "spender")  # Subsequent lease renewals are for an active session.
     for _ in range(5):
         now += 1200
         svc.renew_lease("first", "spender")

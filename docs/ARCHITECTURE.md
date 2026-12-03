@@ -16,7 +16,7 @@
 
 `OPEN → LEASED` 后，证明通过进入 `VERIFIED`，拆分通过进入 `DECOMPOSED`。保存并释放、报告失败、租约过期均可返回 `OPEN`。失败升级以节点当前版本的负缓存为准。`PRUNED` 为规划器保留。任务由 `ACTIVE` 进入 `MERGED` 或 `MERGE_FAILED`。容器预检另记 `PREFLIGHT_PASSED` 或 `PREFLIGHT_FAILED`。
 
-默认租期 1500 秒，可用 `--lease-ttl` 或 `PROOFMESH_LEASE_TTL` 设置。HTTP 守护线程每 `min(30, max(1, ttl // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
+默认租期 1500 秒，可用 `--lease-ttl` 或 `PROOFMESH_LEASE_TTL` 设置。新认领若在前 600 秒内始终没有验证、保存草稿、提交或报告失败，即使仅续租也会提前回收；可用 `--initial-activity-ttl` 或 `PROOFMESH_INITIAL_ACTIVITY_TTL` 调整。HTTP 守护线程每 `min(30, max(1, ttl // 3))` 秒回收一次，列出开放节点和认领时也回收。实质操作在编译前登记，因此在途编译可每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间和首次实质活动记录处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
 
 默认不设时间和 Token 上限。认领时可指定 `available_minutes`（1–10080）、`max_verify_attempts`（1–10000）及正整数 `token_budget`。Token 预算仅供客户端跟踪。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`、Token 预算和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。
 

@@ -63,15 +63,18 @@ def validate_token_usage(tokens_used=None, input_tokens=None, output_tokens=None
     return input_tokens or 0, output_tokens or 0, subtotal if tokens_used is None else tokens_used
 
 
-def record_activity(conn, node, now, *, tokens=(0, 0, 0), outcome=None, result=None, checkpoint=False):
+def record_activity(conn, node, now, *, tokens=(0, 0, 0), outcome=None, result=None,
+                    checkpoint=False, substantive=True):
     conn.execute("""UPDATE contribution_sessions SET last_activity_at=?, active_seconds=MAX(0.0,?-started_at),
+        first_substantive_at=CASE WHEN ? THEN COALESCE(first_substantive_at,?) ELSE first_substantive_at END,
         verify_calls=verify_calls+?, compile_ms=compile_ms+?, saved_checkpoint=MAX(saved_checkpoint,?),
         reported_input_tokens=add_tokens(reported_input_tokens,?),
         reported_output_tokens=add_tokens(reported_output_tokens,?),
         reported_total_tokens=add_tokens(reported_total_tokens,?),
         outcome=COALESCE(?,outcome), ended_at=?
         WHERE node_id=? AND lease_epoch=? AND outcome='ACTIVE'""",
-        (now, now, int(result is not None), result.duration_ms if result is not None else 0, int(checkpoint),
+        (now, now, int(substantive), now, int(result is not None),
+         result.duration_ms if result is not None else 0, int(checkpoint),
          *map(sqlite_count, tokens), outcome, now if outcome else None, node["node_id"], node["lease_epoch"]))
 
 
@@ -1595,7 +1598,7 @@ class ProofMeshService(InviteService):
             now = time.time()
             until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
             conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (until, node_id))
-            record_activity(conn, node, now)
+            record_activity(conn, node, now, substantive=False)
             node["lease_expires_at"] = until
             return {"lease_expires_at": until, "budget": session_budget(node, now)}
 
@@ -1606,8 +1609,13 @@ class ProofMeshService(InviteService):
     def _owned(self, conn, node_id, agent_id, epoch=None):
         check_agent_identity(agent_id)
         node = self._node(conn, node_id)
-        if (node["status"] != "LEASED" or node["claimed_by"] != agent_id or node["lease_expires_at"] <= time.time()
+        now = time.time()
+        if (node["status"] != "LEASED" or node["claimed_by"] != agent_id or node["lease_expires_at"] <= now
                 or (epoch is not None and epoch != node["lease_epoch"])):
+            raise ValueError("active lease required")
+        if conn.execute("""SELECT 1 FROM contribution_sessions WHERE node_id=? AND lease_epoch=?
+                AND outcome='ACTIVE' AND first_substantive_at IS NULL AND started_at+?<=?""",
+                (node_id, node["lease_epoch"], self.db.initial_activity_ttl, now)).fetchone():
             raise ValueError("active lease required")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
@@ -1765,6 +1773,10 @@ class ProofMeshService(InviteService):
             conn.execute("""UPDATE nodes SET lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
                             WHERE node_id=?""",
                          (lease_expiry(time.time(), self.db.lease_ttl, node["session_deadline_at"]), int(draft), node_id))
+            # Mark real work before the write lock is released for a long compile.
+            conn.execute("""UPDATE contribution_sessions SET first_substantive_at=COALESCE(first_substantive_at,?)
+                            WHERE node_id=? AND lease_epoch=? AND outcome='ACTIVE'""",
+                         (time.time(), node_id, node["lease_epoch"]))
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
