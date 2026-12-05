@@ -51,9 +51,11 @@ def build_packet(overview, node_id, report=None):
     return {
         "task_id": task_id,
         "backend": overview["backend"],
-        "node": {key: target[key] for key in ("node_id", "version", "status", "statement", "depends_on")},
+        "node": {**{key: target[key] for key in ("node_id", "version", "statement", "depends_on")},
+                 "status_at_export": target["status"]},
         "explicit_dependents": [
-            {key: nodes[other][key] for key in ("node_id", "version", "status")}
+            {"node_id": nodes[other]["node_id"], "version": nodes[other]["version"],
+             "status_at_export": nodes[other]["status"]}
             for other in sorted(seen - {node_id})
         ],
         "monitoring": monitoring,

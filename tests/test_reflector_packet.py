@@ -29,6 +29,7 @@ def test_cli_reads_real_exports_without_copying_peer_metadata(tmp_path):
     )
     packet = json.loads(result.stdout)
     assert packet["node"]["statement"] == "2 + 2 ≤ 6"
+    assert packet["node"]["status_at_export"] == target["status"]
     assert packet["backend"] == "mock"
     assert packet["monitoring"]["failures"]["total"] == 0
     assert "planner-private-example" not in result.stdout
