@@ -39,6 +39,14 @@ def test_cli_reads_real_exports_without_copying_peer_metadata(tmp_path):
     next(node for node in report["nodes"] if node["node_id"] == "sub_1")["version"] += 1
     with pytest.raises(ValueError, match="version changed"):
         build_packet(overview, "sub_1", report)
+    next(node for node in report["nodes"] if node["node_id"] == "sub_1")["version"] -= 1
+    next(node for node in report["nodes"] if node["node_id"] == "sub_1")["status"] = "PRUNED"
+    with pytest.raises(ValueError, match="status changed"):
+        build_packet(overview, "sub_1", report)
+    target["status"] = "PRUNED"
+    with pytest.raises(ValueError, match="pruned or verified"):
+        build_packet(overview, "sub_1", report)
+    target["status"] = "OPEN"
     with pytest.raises(ValueError, match="different tasks"):
         build_packet(overview, "sub_1", {**report, "task_id": "other"})
 

@@ -13,6 +13,8 @@ def build_packet(overview, node_id, report=None):
     if node_id not in nodes:
         raise ValueError(f"node {node_id!r} is absent from task {task_id!r}")
     target = nodes[node_id]
+    if target["status"] in {"PRUNED", "VERIFIED"}:
+        raise ValueError("node has already been pruned or verified; choose an active target")
 
     # Follow explicit depends_on edges in reverse. Tree parentage and implicit
     # mathematical dependencies carry different meanings and are not inferred.
@@ -38,6 +40,8 @@ def build_packet(overview, node_id, report=None):
             raise ValueError("report lacks the node; export detail='full'")
         if evidence["version"] != target["version"]:
             raise ValueError("node version changed between exports; export both again")
+        if evidence["status"] != target["status"]:
+            raise ValueError("node status changed between exports; export both again")
         failures = evidence["failures"]
         monitoring = {
             "generated_at": report["generated_at"],
