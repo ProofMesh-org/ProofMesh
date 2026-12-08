@@ -79,6 +79,35 @@ def query_boolean(values, name):
     return raw[0].lower() == "true"
 
 
+def _is_loopback_host(hostname):
+    if not hostname:
+        return False
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalized_authority(raw_host, scheme):
+    """将 Host / X-Forwarded-Host 规范化为 (小写主机名, 非默认端口或 None)。"""
+    if not raw_host or not isinstance(raw_host, str):
+        return None
+    value = raw_host.strip()
+    if not value or any(ch in value for ch in "/?#@\\ \t\r\n"):
+        return None
+    try:
+        parsed = urlsplit(f"{scheme}://{value}")
+        port = parsed.port
+    except ValueError:
+        return None
+    if not parsed.hostname or parsed.username is not None or parsed.path or parsed.query or parsed.fragment:
+        return None
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return parsed.hostname.lower(), None if port == default_port else port
+
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
@@ -441,6 +470,41 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.service.db.transaction() as conn:
                 touch_presence(conn, self.member_id, role=self.role, roles=self.roles, action=action)
 
+    def _request_authority(self, scheme):
+        """解析请求的生效主机名与端口（仅在可信代理跳数内读取 X-Forwarded-Host）。"""
+        raw_host = None
+        hops = self.server.trust_proxy_hops
+        if hops and ipaddress.ip_address(self.client_address[0]).is_loopback:
+            chain = [item.strip() for item in ",".join(self.headers.get_all("X-Forwarded-Host", [])).split(",") if item.strip()]
+            if len(chain) >= hops:
+                raw_host = chain[-hops]
+        if not raw_host:
+            raw_host = self.headers.get("Host", "")
+        return _normalized_authority(raw_host, scheme)
+
+    def _redirect_to_canonical_origin(self, path):
+        """在启用 GitHub 登录且访问主机与规范 origin 不一致时，302 跳转至规范 origin（不种 Cookie）。"""
+        app = self.server.github
+        if not app:
+            return False
+        parsed_origin = urlsplit(app.origin)
+        canonical = _normalized_authority(parsed_origin.netloc, parsed_origin.scheme)
+        requested = self._request_authority(parsed_origin.scheme)
+        if canonical is None or requested is None or requested == canonical:
+            return False
+        # 规范来源为公网域名而请求直连回环地址（如本地调试或单元测试）时保持不跳转。
+        if _is_loopback_host(requested[0]) and not _is_loopback_host(canonical[0]):
+            return False
+        query = urlsplit(self.path).query
+        target = app.origin + path + (f"?{query}" if query else "")
+        self.send_response(302)
+        self.send_header("Location", target)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def github_login(self, path):
         app = self.server.github
         if not app:
@@ -448,8 +512,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/auth/github/session":
             return self.reply(200, self.github_session_status())
         if path == "/auth/github/account":
+            if self._redirect_to_canonical_origin(path):
+                return
             return self.reply(200, github_view.ACCOUNT, html=True)
         if path == "/auth/github/start":
+            if self._redirect_to_canonical_origin(path):
+                return
             if not self.server.allow_invite_attempt(self._client_ip()):
                 return self.reply(429, {"error": "too many login attempts"})
             state, target = app.begin(self.server.service.db)
@@ -516,6 +584,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "unknown WorkBench asset"})
         service = self.server.service
         if path in ("/admin", "/join", "/join/form", "/", "/live", "/status"):
+            if path in ("/join", "/join/form") and self._redirect_to_canonical_origin(path):
+                return
             remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
             installer_origin = self.server.github.origin if self.server.github else None
             if path == "/join":

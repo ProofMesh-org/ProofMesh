@@ -8,6 +8,10 @@
     }
 }
 
+# If you also serve an IP or alias host alongside {$PROOFMESH_DOMAIN}, redirect it
+# to https://{$PROOFMESH_DOMAIN}{uri} here so browser sessions and __Host- cookies
+# stay on the canonical OAuth origin (the Host also redirects /join, /join/form and
+# /auth/github/{start,account} to PROOFMESH_ORIGIN as a defense-in-depth fallback).
 {$PROOFMESH_DOMAIN} {
     @polling path /api/cluster/live /api/verifiers
     encode @polling zstd gzip

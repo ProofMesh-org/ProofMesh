@@ -277,3 +277,78 @@ def test_account_profile_keeps_the_avatar_square():
     assert "#profile > div{min-width:0;flex:1}" not in css
     avatar = css.split(".avatar{", 1)[1].split("}", 1)[0]
     assert "flex:none" in avatar and "width:5rem" in avatar and "height:5rem" in avatar
+
+
+def test_non_canonical_host_redirects_oauth_and_join_without_setting_state_cookie(tmp_path, app, monkeypatch):
+    """复现 #204：IP 或别名 Host 入口应 302 跳至规范 PROOFMESH_ORIGIN，不种错源 __Host- Cookie。"""
+    from urllib.error import HTTPError
+    from urllib.request import Request, build_opener
+    from proofmesh.import_gap import NoRedirect
+
+    opener = build_opener(NoRedirect())
+    with mock_service(tmp_path / "team.db") as svc, team_server(svc) as base:
+        # 1) 非规范 IP Host 访问 /auth/github/start、/auth/github/account、/join、/join/form -> 302 到规范域名
+        for path in ("/auth/github/start", "/auth/github/account", "/join", "/join/form", "/join/form?next=1"):
+            for host in ("8.130.165.51", "8.130.165.51:443", "alias.example"):
+                with pytest.raises(HTTPError) as redirected:
+                    opener.open(Request(base + path, headers={"Host": host}))
+                with redirected.value as res:
+                    assert res.code == 302
+                    assert res.headers["Location"] == app.origin + path
+                    assert res.headers["Cache-Control"] == "no-store"
+                    assert res.headers["Referrer-Policy"] == "no-referrer"
+                    assert res.headers.get("Set-Cookie") is None
+        # 跳转阶段不得创建未使用的 github_flows 记录
+        with svc.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT count(*) FROM github_flows").fetchone()[0] == 0
+
+        # 2) 规范域名（大小写与默认 :443 端口归一化）正常发起 GitHub OAuth 并种 __Host-proofmesh_state
+        for canonical_host in ("host.example", "HOST.EXAMPLE:443"):
+            with pytest.raises(HTTPError) as oauth:
+                opener.open(Request(base + "/auth/github/start", headers={"Host": canonical_host}))
+            with oauth.value as res:
+                assert res.code == 303
+                assert res.headers["Location"].startswith("https://github.com/login/oauth/authorize?")
+                assert "__Host-proofmesh_state=" in res.headers["Set-Cookie"]
+
+        # 3) /auth/github/callback 绝不重定向，缺少同源 state cookie 仍严格返回 403
+        with pytest.raises(HTTPError) as cb_denied:
+            opener.open(Request(base + "/auth/github/callback?code=fake&state=fake",
+                                headers={"Host": "8.130.165.51"}))
+        assert cb_denied.value.code == 403
+
+        # 4) 未启用 trust_proxy_hops 时忽略伪造的 X-Forwarded-Host（直连回环仍放行本地测试）
+        with pytest.raises(HTTPError) as ignored_xfh:
+            opener.open(Request(base + "/auth/github/start", headers={"X-Forwarded-Host": "8.130.165.51"}))
+        assert ignored_xfh.value.code == 303
+
+
+def test_trusted_proxy_forwarded_host_and_loopback_origin_mismatch_redirect(tmp_path, monkeypatch):
+    """验证可信代理 X-Forwarded-Host 与回环规范来源（localhost vs 127.0.0.1）均正确跳转。"""
+    from urllib.error import HTTPError
+    from urllib.request import Request, build_opener
+    from proofmesh.import_gap import NoRedirect
+
+    opener = build_opener(NoRedirect())
+    monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_ID", "fixture")
+    monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_SECRET", "private-fixture")
+    monkeypatch.setenv("PROOFMESH_ORIGIN", "https://host.example")
+
+    # 可信代理跳数=1：代理转发的 X-Forwarded-Host=8.130.165.51 触发 302 跳转至规范域名
+    with mock_service(tmp_path / "proxy.db") as svc, team_server(svc, trust_proxy_hops=1) as base:
+        with pytest.raises(HTTPError) as redirected:
+            opener.open(Request(base + "/auth/github/start", headers={"X-Forwarded-Host": "8.130.165.51"}))
+        with redirected.value as res:
+            assert res.code == 302
+            assert res.headers["Location"] == "https://host.example/auth/github/start"
+            assert res.headers.get("Set-Cookie") is None
+
+    # 规范来源为 localhost 时，通过 127.0.0.1 访问同样跳转至 localhost，避免 __Host- cookie 跨主机丢失
+    monkeypatch.setenv("PROOFMESH_ORIGIN", "http://localhost:8765")
+    with mock_service(tmp_path / "local.db") as svc, team_server(svc) as base:
+        with pytest.raises(HTTPError) as redirected:
+            opener.open(Request(base + "/auth/github/start", headers={"Host": "127.0.0.1:8765"}))
+        with redirected.value as res:
+            assert res.code == 302
+            assert res.headers["Location"] == "http://localhost:8765/auth/github/start"
+            assert res.headers.get("Set-Cookie") is None
