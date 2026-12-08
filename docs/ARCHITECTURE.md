@@ -118,13 +118,13 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 Host 管理员在与验证器一致、已编译的可信 Lean 依赖项目中运行导出器。以下例子使用 ProofMesh 源码中的脚本，版本参数取自该依赖项目。导出器也随 Python 包安装在 `proofmesh/export_signatures.lean`。
 
 ```sh
-lake env lean --run /path/to/ProofMesh/proofmesh/export_signatures.lean "$(git rev-parse HEAD)" ResearchSupport.GRH > signatures.json
+lake env lean --run /path/to/ProofMesh/proofmesh/export_signatures.lean "$(git rev-parse HEAD)" Main Statements ResearchSupport.GRH > signatures.json
 proofmesh serve --import-signature-index signatures.json
 ```
 
 导出器记录指定模块公开的 theorem、def 和 abbrev 的名称、类型及传递依赖的公理名。`axioms: []` 表示无公理依赖。若依赖列表含私有名、内部名或路径分隔符，或超出索引容量限制，导出器省略整个 `axioms` 字段。它跳过私有、内部声明以及类型中带私有引用或字符串字面量的声明。JSON 中的 `revision` 标记这次构建的依赖基线；多仓库部署可传标识整组锁定依赖的版本号。Host 在启动时载入一份索引，也可通过 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 指定。本地 stdio 的 `--db` 模式读取同一环境变量；`--url` 模式使用远端 Host 的索引。切换基线时重新导出并随 Host 配置一起更新。
 
-查询只取任务数据库中冻结的 `allowed_imports` 与登记模块的交集，排除目标模块。已有任务使用同一读取路径。未配置索引时，汇总查询返回空列表及空版本。每页 MCP 文本上限为 8192 个 UTF-8 字节；单条记录连同分页字段超出一页时保留名称，返回 `type: null` 和 `type_omitted: "byte_limit"`。分页时沿用相同的任务和模块过滤条件；Host 的索引版本变更后从第一页重新读取。
+查询只取任务数据库中冻结的 `allowed_imports` 与登记模块的交集，排除目标模块；当 `allowed_imports` 含 `Mathlib` 时，Goldbach 基线中已用 Lean 完整证明的 `Main`、`Statements`、`Lib.*`、`New.*`（标准公理内，无额外公理）也在查询作用域内；当含 `ResearchSupport.GRH` 时，`ResearchSupport.GRHSource.*` 亦同。已有任务使用同一读取路径。未配置索引时，汇总查询返回空列表及空版本。每页 MCP 文本上限为 8192 个 UTF-8 字节；单条记录连同分页字段超出一页时保留名称，返回 `type: null` 和 `type_omitted: "byte_limit"`。分页时沿用相同的任务和模块过滤条件；Host 的索引版本变更后从第一页重新读取。
 
 ## 客户端接入
 

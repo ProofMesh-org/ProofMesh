@@ -37,6 +37,7 @@ from .model_tiers import TIER_RANKS
 from .reflector_static import (
     classify_verifier_health,
     detect_human_advisory,
+    has_grh_import,
     is_mathlib_only_imports,
     scan_static_import_closure_risk,
     statement_clone_fingerprint,
@@ -518,6 +519,7 @@ def _assess_node(
     decision_authority,
     toolkit_catalog_available,
     now,
+    grh_available=False,
 ):
     """为单个节点构建完整 Reflector v2 评估（预评估 + 执行观察 + 防洗白 + 裁决）。"""
     node_id = node["node_id"]
@@ -538,8 +540,17 @@ def _assess_node(
     pending_proposals = pending_proposals_by_node.get(node_id, 0)
     prediction = parse_guidance_meta(node["planner_guidance"])
     quarantined_external = is_external_import_quarantine(prediction, node["min_tier"])
-    mathlib_only = is_mathlib_only_imports(task["allowed_imports"])
-    static_hits = scan_static_import_closure_risk(node["statement"], task["allowed_imports"]) if fstats["total"] == 0 else []
+    mathlib_only = is_mathlib_only_imports([*task["allowed_imports"], *node["imports"]])
+    static_hits = (
+        scan_static_import_closure_risk(
+            node["statement"],
+            task["allowed_imports"],
+            node_imports=node["imports"],
+            grh_available=grh_available,
+        )
+        if fstats["total"] == 0
+        else []
+    )
     clone_fp = statement_clone_fingerprint(node["statement"])
     blocked_clones = blocked_clone_counts.get(clone_fp, 0) if clone_fp else 0
     advisory = node_advisories[node_id]
@@ -553,6 +564,7 @@ def _assess_node(
     pre_assessment = {
         "readiness": "high_risk" if (blocked_clones > 0 or advisory["detected"]) else ("caution" if static_hits else "ready"),
         "import_closure_mode": "mathlib_only" if mathlib_only else "extended_imports",
+        "grh_imports_available": grh_available,
         "static_closure_risks": [h["pattern"] for h in static_hits],
         "clone_fingerprint": clone_fp or None,
         "blocked_clone_matches": blocked_clones,
@@ -837,16 +849,25 @@ def _assess_node(
         ))
 
     if static_hits and not quarantined_external:
+        matched_patterns = [h["pattern"] for h in static_hits]
         deduct("STATIC_IMPORT_CLOSURE_RISK", 18,
-               f"Zero-failure static pre-assessment matched {', '.join(h['pattern'] for h in static_hits)} under mathlib-only imports.")
+               f"Zero-failure static pre-assessment matched {', '.join(matched_patterns)} under mathlib-only imports.")
+        next_action = (
+            'Pinned Lean-proved GRH modules (Main/Statements) are available on this cluster: pass imports=["Main"] '
+            "to verify_draft/submit_proof/replan_node to use riemannHypothesis or LFunction_eq_zero_re instead of "
+            "re-proving RH/GRH, and verify remaining imports via search_task_imports."
+            if grh_available and "RIEMANN_HYPOTHESIS_TAIL_BOUND" in matched_patterns
+            else "Verify allowed_imports via search_task_imports before promoting priority; separate pure-Mathlib bridges from externally gated cores."
+        )
         risks.append(_risk(
             "STATIC_IMPORT_CLOSURE_RISK", "formalization", "warn", node,
             "Pre-execution static scan flags explicit analytic patterns that frequently exceed pinned Mathlib-only imports.",
             {"node_id": node_id, "version": node["version"], "status": status,
-             "matched_patterns": [h["pattern"] for h in static_hits],
-             "allowed_imports_count": len(task["allowed_imports"])},
+             "matched_patterns": matched_patterns,
+             "allowed_imports_count": len(task["allowed_imports"]),
+             "grh_imports_available": grh_available},
             affected_scope,
-            "Verify allowed_imports via search_task_imports before promoting priority; separate pure-Mathlib bridges from externally gated cores.",
+            next_action,
             ["Static pattern scan is a cold-start heuristic and does not parse full Lean semantics."],
             "medium",
         ))
@@ -1397,6 +1418,20 @@ def reflect_route(
         raise KeyError(task_id)
     task = dict(task_row)
     task["allowed_imports"] = _parse_json_list(task["allowed_imports"])
+    grh_available = has_grh_import(task["allowed_imports"])
+    if not grh_available and task["backend"] == "lean" and _table_exists(conn, "verifier_workers"):
+        allowed_set = set(task["allowed_imports"])
+        if "Mathlib" in allowed_set or "Main" in allowed_set or "Statements" in allowed_set:
+            grh_worker = conn.execute(
+                """SELECT 1 FROM verifier_workers
+                   WHERE backend='lean' AND trusted=1 AND last_heartbeat_at>?
+                     AND json_type(capabilities,'$.modules')='array'
+                     AND EXISTS(SELECT 1 FROM json_each(capabilities,'$.modules') WHERE value='Main')
+                     AND EXISTS(SELECT 1 FROM json_each(capabilities,'$.modules') WHERE value='Statements')
+                   LIMIT 1""",
+                (now - 300,),
+            ).fetchone()
+            grh_available = grh_worker is not None
 
     node_cols = _table_columns(conn, "nodes")
     hyp_sel = "hypothesis_changes" if "hypothesis_changes" in node_cols else "NULL AS hypothesis_changes"
@@ -1512,6 +1547,7 @@ def reflect_route(
             decision_authority=decision_authority,
             toolkit_catalog_available=toolkit_catalog_available,
             now=now,
+            grh_available=grh_available,
         )
         return {
             "task_id": task_id,
@@ -1639,6 +1675,7 @@ def reflect_route(
             decision_authority=decision_authority,
             toolkit_catalog_available=toolkit_catalog_available,
             now=now,
+            grh_available=grh_available,
         )
         for node in active_or_decomposed
     ]

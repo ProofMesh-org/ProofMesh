@@ -34,10 +34,10 @@ PROVER_TOOLS = {
     "list_active_leases": "List the authenticated member's current node and exploration leases with expiry and task IDs.",
     "claim_next_node": "Lease the highest ranked eligible open node. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
-    "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry. Optional lease_epoch and submission_id make reconnect status and retry receipts durable.",
-    "submit_proof": "Strictly check a complete proof term and commit a leaf.",
+    "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry. Optional imports adds allowed modules (e.g. [\"Main\"] for Goldbach's Lean-proved RH/GRH theorems). Optional lease_epoch and submission_id make reconnect status and retry receipts durable.",
+    "submit_proof": "Strictly check a complete proof term and commit a leaf. Optional imports adds allowed modules (e.g. [\"Main\"] for Goldbach's Lean-proved RH/GRH theorems) and persists them for task merge.",
     "submit_skeleton": "S/A only. Before proving independent sub-lemmas, consider submitting a leased node’s skeleton to dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously. Use a full proof when no lower-tier capacity is available.",
-    "submit_refinement": "S/A only. Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
+    "submit_refinement": "S/A only. Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses. Optional imports adds allowed modules to the parent glue header.",
     "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
     "report_failure": "Record a failure and release the lease. Name a missing module, declaration or hypothesis with missing_prerequisite so same-cause failures can aggregate; the Host also extracts Unknown identifier/constant diagnostics. For a finite count-bound counterexample, pass STATEMENT_FALSE, lease_epoch and count_counterexample. A task planner can review the evidence.",
     "renew_lease": "Renew the rolling lease without spending a draft attempt. Until verification starts or a nonempty checkpoint is saved, the initial deadline still applies. Returns remaining lease time and the latest durable submission state.",
@@ -74,7 +74,7 @@ RESEARCH_TOOLS = {
     "guide_exploration_node": "Update guidance or routing inside a preauthorized subtree at the expected version.",
     "renew_exploration": "Renew an active exploration within its original deadline.",
     "publish_exploration": "Record research findings or raise an obstacle for the Planner. Use handoff to release the current lease. Token usage is optional and recorded for statistics. The task owner or an Admin can end the entire order with close_exploration.",
-    "check_exploration": "Run a budgeted Lean check against the research target without claiming a proof node.",
+    "check_exploration": "Run a budgeted Lean check against the research target without claiming a proof node. Optional imports adds allowed modules (e.g. [\"Main\"] for Goldbach's Lean-proved RH/GRH theorems).",
     "submit_exploration_candidate": "Preserve an immutable candidate decomposition for review.",
     "apply_exploration_candidate": "With epoch, apply your own candidate to an open leaf under an explicit execution grant. Without epoch, manager approval requires the Host approval policy.",
 }
@@ -215,6 +215,11 @@ def tool_definition(name):
             schema = {"type": "array", "items": {"type": "string"}}
             if key == "imports" and name == "submit_skeleton":
                 schema["description"] = "Additional allowed imports shared by all holes. Parent imports are inherited."
+            elif key == "imports" and name in ("verify_draft", "submit_proof", "submit_refinement", "check_exploration"):
+                schema["description"] = (
+                    'Additional allowed imports to merge into the node header (e.g. ["Main"] or ["Statements"] '
+                    "for Goldbach's Lean-proved RH/GRH theorems). Existing node imports are preserved."
+                )
         elif key == "hole_hypothesis_changes":
             schema = {"type": "object", "maxProperties": 8, "additionalProperties": HYPOTHESIS_CHANGES_SCHEMA}
         elif key == "hole_dependencies":

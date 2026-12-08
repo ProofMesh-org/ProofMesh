@@ -115,8 +115,24 @@ _COMMENT_OR_LITERAL = re.compile(
 )
 
 
+GRH_BASE_MODULES = ("Main", "Statements")
+GRH_BASE_PREFIXES = ("Lib.", "New.")
+GRH_PROVED_THEOREMS = (
+    "riemannHypothesis",
+    "riemannZeta_eq_zero_re",
+    "LFunction_ne_zero_of_half_lt_re",
+    "LFunction_eq_zero_re",
+    "LFunction_eq_zero_re_of_isPrimitive",
+)
+
+
+def is_grh_base_import(module):
+    """判断模块是否属于 Goldbach 基线预编译的 Lean 已证明 GRH 库（Main/Statements/Lib.*/New.*）。"""
+    return module in GRH_BASE_MODULES or module.startswith(GRH_BASE_PREFIXES)
+
+
 def is_base_import(module):
-    return module in {"Mathlib", "Main", "Statements"} or module.startswith(("Mathlib.", "Lib.", "New."))
+    return module == "Mathlib" or module.startswith("Mathlib.") or is_grh_base_import(module)
 
 
 def visible_source(source, *, mask_literals=False):

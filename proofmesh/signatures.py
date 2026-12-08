@@ -5,7 +5,7 @@ import re
 from itertools import chain, islice
 from pathlib import Path
 
-from .guard import is_base_import
+from .guard import is_base_import, is_grh_base_import
 
 
 PAGE_BYTES = 8192
@@ -23,12 +23,15 @@ def extension_module(name):
 
 def index_module(name):
     return bool(extension_module(name) or (isinstance(name, str) and len(name) <= 256
-                and MODULE_NAME.fullmatch(name) and (name == "Mathlib" or name.startswith("Mathlib."))))
+                and MODULE_NAME.fullmatch(name) and is_base_import(name)))
 
 
 def in_scope(module, allowed, target):
-    return module != target and (module in allowed or
-        ("Mathlib" in allowed and module.startswith("Mathlib.")))
+    return module != target and (
+        module in allowed
+        or ("Mathlib" in allowed and (module.startswith("Mathlib.") or is_grh_base_import(module)))
+        or ("ResearchSupport.GRH" in allowed and module.startswith("ResearchSupport.GRHSource."))
+    )
 
 
 def signature_index_ready(index, module):
@@ -36,6 +39,8 @@ def signature_index_ready(index, module):
     modules = index.modules
     if module == "Mathlib":
         return any(name == "Mathlib" or name.startswith("Mathlib.") for name in modules)
+    if module == "ResearchSupport.GRH":
+        return module in modules or any(name.startswith("ResearchSupport.GRHSource.") for name in modules)
     return module in modules
 
 

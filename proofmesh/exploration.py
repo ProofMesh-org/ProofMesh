@@ -668,9 +668,12 @@ class ExplorationService:
                 FROM nodes n JOIN subtree s ON n.parent_node_id=s.node_id WHERE n.task_id=? AND n.status!='PRUNED')
                 SELECT * FROM subtree WHERE node_id>? ORDER BY node_id LIMIT ?""",
                 (root, row["task_id"], row["task_id"], cursor, limit + 1)).fetchall()
-            return {"work_id": work_id, "task_id": row["task_id"], "root_node_id": root,
-                    "target": self._proof_context(node), "targets": [dict(item) for item in targets[:limit]],
-                    "next_after_node_id": targets[limit - 1]["node_id"] if len(targets) > limit else None}
+            response = {"work_id": work_id, "task_id": row["task_id"], "root_node_id": root,
+                        "target": self._proof_context(node), "targets": [dict(item) for item in targets[:limit]],
+                        "next_after_node_id": targets[limit - 1]["node_id"] if len(targets) > limit else None}
+            if (grh := self._grh_support(conn, node["allowed_imports"], node["overlay_pins"])) is not None:
+                response["grh_support"] = grh
+            return response
 
     def list_exploration(self, task_id=None, work_id=None, since_id=0, limit=30, decisions_only=False, after_work_id=0):
         from .service import PEER_POLICY, _identity, spotlight_untrusted
@@ -937,8 +940,8 @@ class ExplorationService:
             event(conn, original, agent_id, "resolved", resolution, source=original["event_id"], decision=decision_id)
             return {"decision_id": decision_id, "resolved_by": member}
 
-    def check_exploration(self, work_id, agent_id, epoch, proof_body, helpers="", strict=False):
-        from .service import scoped_fragment
+    def check_exploration(self, work_id, agent_id, epoch, proof_body, helpers="", strict=False, imports=None):
+        from .service import module_names, modules, scoped_fragment
         from .verifier_pool import verification_overlays, verification_requester, verification_task
         if type(strict) is not bool:
             raise ValueError("strict must be boolean")
@@ -951,9 +954,12 @@ class ExplorationService:
             node = self._node(conn, row["node_id"])
             if node["backend"] != self.verifier.backend:
                 raise ValueError("research target backend mismatch")
+            used_imports = self._imports(node["imports"], node["deps"])
+            if imports is not None:
+                used_imports = modules(used_imports + module_names(imports), node["module_name"], node["allowed_imports"])
             self._check_local_sandbox_policy()
             consume_compile(conn, row, agent_id, "check_requested")
-        source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], node["deps"]),
+        source, sig = obligation(self._name(node), node["statement"], used_imports,
             proof_body, helpers=helpers, node_id=node["node_id"] if node["parent_node_id"] else None,
             deps=node["deps"], shared_prelude=node["shared_prelude"])
         target = f"ProofMesh.Node_{node['node_id']}.goal" if node["parent_node_id"] else node["module_name"]
@@ -963,11 +969,14 @@ class ExplorationService:
         with self.db.transaction() as conn:
             self._require_exploration_holder(conn, work(conn, work_id), agent_id, epoch)
             verified = strict and result.ok and result.compiler_checked and result.backend == "lean"
-            receipt = json.dumps({
+            receipt_data = {
                 "ok": result.ok, "compiler_checked": result.compiler_checked, "backend": result.backend,
                 "strict": strict, "duration_ms": result.duration_ms, "node_id": node["node_id"],
                 "version": node["version"], "proof_body": proof_body, "helpers": helpers,
-            })
+            }
+            if imports is not None:
+                receipt_data["imports"] = used_imports
+            receipt = json.dumps(receipt_data)
             eid = event(conn, row, agent_id, "lean_verified" if verified else "draft_check", receipt)
         return {"event_id": eid, "ok": result.ok, "errors": result.errors, "lean_verified": verified}
 

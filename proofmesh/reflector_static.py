@@ -29,7 +29,7 @@ _STATIC_CLOSURE_PATTERNS = (
     (
         "RIEMANN_HYPOTHESIS_TAIL_BOUND",
         re.compile(r"(?:√|Real\.sqrt).*?(?:Real\.log.*?\^\s*2|log\s*²).*?/\s*\(?8\s*\*\s*(?:Real\.pi|π)\)?", re.DOTALL),
-        "命题形式高度疑似等价于黎曼猜想（Schoenfeld √x·log²x/(8π) 尾界），需先验核对是否缺失 RH 前提",
+        "命题形式高度疑似依赖黎曼猜想/广义黎曼猜想（Schoenfeld √x·log²x/(8π) 尾界）；若验证池具备 Goldbach 已形式化证明的 GRH 基线（Main/Statements），请直接通过 imports=[\"Main\"] 引用 riemannHypothesis / LFunction_eq_zero_re，切勿徒手重证 RH/GRH 或误判缺失前提",
     ),
     (
         "EXPLICIT_AP_LARGE_SCALE_BOUND",
@@ -68,6 +68,15 @@ _BINDER_DECL_RE = re.compile(r"\(([^():]+):")
 _WS_RE = re.compile(r"\s+")
 
 
+def has_grh_import(imports) -> bool:
+    """判断节点或任务导入列表是否已显式包含 Lean 已证明的 GRH 模块。"""
+    for mod in imports or ():
+        name = str(mod or "").strip()
+        if name in ("Main", "ResearchSupport.GRH") or name.startswith(("New.", "ResearchSupport.GRHSource.")):
+            return True
+    return False
+
+
 def is_mathlib_only_imports(allowed_imports) -> bool:
     """若任务未声明额外项目/外部定理模块，仅依赖基础 Mathlib 闭包则返回 True。"""
     if not allowed_imports:
@@ -82,13 +91,27 @@ def is_mathlib_only_imports(allowed_imports) -> bool:
     return True
 
 
-def scan_static_import_closure_risk(statement: str, allowed_imports) -> list[dict]:
+def scan_static_import_closure_risk(
+    statement: str,
+    allowed_imports,
+    *,
+    node_imports=None,
+    grh_available: bool = False,
+) -> list[dict]:
     """在 0 失败冷启动前对纯 Mathlib 任务的命题执行轻量静态导入闭包预扫。"""
-    if not statement or not is_mathlib_only_imports(allowed_imports):
+    effective_imports = [*(allowed_imports or ()), *(node_imports or ())]
+    if not statement or not is_mathlib_only_imports(effective_imports):
         return []
     hits = []
     for pattern_id, regex, hint in _STATIC_CLOSURE_PATTERNS:
         if regex.search(statement):
+            if pattern_id == "RIEMANN_HYPOTHESIS_TAIL_BOUND" and grh_available:
+                hint = (
+                    "命题形式高度疑似依赖 RH/GRH（Schoenfeld √x·log²x/(8π) 尾界），"
+                    "当前集群验证池已具备 Lean 完整证明的 GRH 模块（Main/Statements），"
+                    "但本节点尚未导入；请直接传 imports=[\"Main\"] 使用 riemannHypothesis / LFunction_eq_zero_re，"
+                    "切勿徒手重证 RH/GRH"
+                )
             hits.append({"pattern": pattern_id, "hint": hint})
     return hits
 

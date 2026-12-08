@@ -32,7 +32,8 @@ logger = logging.getLogger(__name__)
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
 from .db import (FAILURE_CLASSES, NOTE_KINDS, PREREQUISITE_FAILURE_CLASSES, REPLAN_PROPOSAL_STATUSES,
                  ProofMeshDB, sqlite_count, start_session, touch_presence)
-from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, visible_source
+from .guard import (GRH_BASE_MODULES, GRH_BASE_PREFIXES, GRH_PROVED_THEOREMS, MAX_PROOF_BYTES,
+                    check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, visible_source)
 from .instances import ProverInstances, check_instance_lease, recent_handoffs
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
 from .merger import assemblable_nodes, check_split_universes, diagnostic_locations, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
@@ -2570,15 +2571,59 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                   for kind in ("node", "exploration")}
         return {"member_id": member, "counts": dict(**counts, total=len(leases)), "leases": leases}
 
+    def _grh_support(self, conn, allowed_imports, overlay_pins):
+        """返回基于实际验证器库存与任务白名单观察到的 GRH 导入能力，绝不虚构环境覆盖。"""
+        allowed = set(allowed_imports or ())
+        pins_json = overlay_pins if isinstance(overlay_pins, str) else json.dumps(overlay_pins or {})
+        remote_lean = getattr(self.verifier, "mode", "local") == "remote" and self.verifier.backend == "lean"
+        cache = {}
+        modules_ready = []
+        prefix_namespaces = []
+        verifier_ready_observed = False
+
+        if remote_lean:
+            verifier_ready_observed = True
+            if "Mathlib" in allowed or allowed.intersection(GRH_BASE_MODULES):
+                if self._template_environment_error(conn, list(GRH_BASE_MODULES), pins_json, cache) is None:
+                    modules_ready.extend(GRH_BASE_MODULES)
+                    prefix_namespaces.extend(GRH_BASE_PREFIXES)
+            if "ResearchSupport.GRH" in allowed:
+                if self._template_environment_error(conn, ["ResearchSupport.GRH"], pins_json, cache) is None:
+                    modules_ready.append("ResearchSupport.GRH")
+                    prefix_namespaces.append("ResearchSupport.GRHSource.")
+        else:
+            for mod in GRH_BASE_MODULES:
+                if mod in allowed:
+                    modules_ready.append(mod)
+            if modules_ready:
+                prefix_namespaces.extend(GRH_BASE_PREFIXES)
+            if "ResearchSupport.GRH" in allowed:
+                modules_ready.append("ResearchSupport.GRH")
+                prefix_namespaces.append("ResearchSupport.GRHSource.")
+
+        if not modules_ready:
+            return None
+        return dict(
+            available=True,
+            verifier_ready_observed=verifier_ready_observed,
+            modules=modules_ready,
+            prefix_namespaces=prefix_namespaces,
+            theorems=list(GRH_PROVED_THEOREMS),
+            usage=("RH/GRH is formally proved in Lean using standard axioms only. "
+                   f'Pass imports=["{modules_ready[0]}"] to verify_draft, submit_proof, submit_refinement, '
+                   "submit_skeleton, check_exploration, or replan_node instead of re-proving RH/GRH."),
+        )
+
     def get_task_overview(self, task_id):
         with self.db.transaction(write=False) as conn:
             task = required(conn, f"""SELECT t.task_id,t.module_name,t.frozen_statement,t.shared_prelude,t.status,t.backend,
                 t.merge_error,t.owner_planner,t.co_planners,t.priority,t.tags,t.dispatch_enabled,t.overlay_pins,
-                {exploration.GATEWAY_PAUSED} AS focus_paused,
+                t.allowed_imports,{exploration.GATEWAY_PAUSED} AS focus_paused,
                 s.enabled,s.max_active,s.draft_limit,s.drafts_used FROM tasks t
                 LEFT JOIN exploration_settings s ON s.task_id=t.task_id WHERE t.task_id=?""", task_id)
             settings = {name: task.pop(name) for name in ("enabled","max_active","draft_limit","drafts_used")}
             pins_json = task.pop("overlay_pins") or "{}"
+            task_allowed_imports = json.loads(task.pop("allowed_imports") or "[]")
             focus_paused = task.pop("focus_paused")
             nodes = [dict(r) for r in conn.execute(f"""SELECT node_id,parent_node_id,status,statement,imports,version,replan_count,dispatch_paused,pause_reason,pause_category,depends_on,{ASSEMBLY_BODY},
                      glue_proof IS NOT NULL AS has_glue, hypothesis_changes,
@@ -2652,6 +2697,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         "nodes": nodes, "failure_aggregates": aggregates,
                         "pending_proposals": [proposal_payload(p, nonce) for p in pending],
                         "recent_notes": task_notes(conn, task_id, 20, nonce=nonce)}
+            if (grh := self._grh_support(conn, task_allowed_imports, pins_json)) is not None:
+                overview["grh_support"] = grh
             if settings["enabled"] is not None:
                 settings["pending_decisions"] = conn.execute("""SELECT count(*) FROM exploration_decisions
                     WHERE task_id=? AND resolved_by IS NULL""", (task_id,)).fetchone()[0]
@@ -3181,7 +3228,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         failures = cache_entries(conn, node_id, node["version"], nonce=nonce)
         peer_notes = conn.execute("SELECT count(*) FROM task_notes WHERE task_id=? AND authority='untrusted_peer'",
                                   (node["task_id"],)).fetchone()[0]
-        return dict(**self._proof_context(node), task_id=node["task_id"], lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
+        response = dict(**self._proof_context(node), task_id=node["task_id"], lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
                     model_id=node["model_id"], model_family=node["model_family"], harness=node["harness"],
                     harness_version=node["harness_version"], peer_data_policy=PEER_POLICY, peer_policy=PEER_POLICY,
                     attribution_policy=ATTRIBUTION_POLICY,
@@ -3194,6 +3241,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     negative_cache=failures,
                     draft_checkpoint=checkpoint,
                     latest_submission=latest_submission_status(conn, node_id, node["claimed_by"]))
+        if (grh := self._grh_support(conn, node["allowed_imports"], node["overlay_pins"])) is not None:
+            response["grh_support"] = grh
+        return response
 
     def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=(),
                              model_id="unknown", skipped=(), unavailable=None, *, tier_overrides=None,
@@ -3462,31 +3512,40 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             stop.set()
             worker.join()
 
-    def verify_draft(self, node_id, agent_id, proof_body, helpers="", *, lease_epoch=None, submission_id=None):
-        submission = lease_submission("verify_draft", node_id, agent_id, lease_epoch, submission_id,
-                                      dict(proof_body=proof_body, helpers=helpers))
+    def verify_draft(self, node_id, agent_id, proof_body, helpers="", imports=None, *, lease_epoch=None, submission_id=None):
+        payload = dict(proof_body=proof_body, helpers=helpers)
+        if imports is not None:
+            payload["imports"] = imports
+        submission = lease_submission("verify_draft", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._track_submission(submission, lambda: self._verify(
-            node_id, agent_id, proof_body, action="verify_draft", helpers=helpers, submission=submission))
+            node_id, agent_id, proof_body, action="verify_draft", helpers=helpers,
+            extra_imports=imports, submission=submission))
 
     def submit_proof(self, node_id, agent_id, proof_body, helpers="",
-                     tokens_used=None, input_tokens=None, output_tokens=None, *, lease_epoch=None, submission_id=None):
+                     tokens_used=None, input_tokens=None, output_tokens=None, imports=None,
+                     *, lease_epoch=None, submission_id=None):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
-        submission = lease_submission("submit_proof", node_id, agent_id, lease_epoch, submission_id,
-                                      dict(proof_body=proof_body, helpers=helpers, tokens=tokens))
+        payload = dict(proof_body=proof_body, helpers=helpers, tokens=tokens)
+        if imports is not None:
+            payload["imports"] = imports
+        submission = lease_submission("submit_proof", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._track_submission(submission, lambda: self._verify(
             node_id, agent_id, proof_body, action="submit_proof", helpers=helpers,
-            tokens=tokens, submission=submission))
+            tokens=tokens, extra_imports=imports, submission=submission))
 
     def submit_refinement(self, node_id, agent_id, child_specs, glue_proof, helpers="",
-                          tokens_used=None, input_tokens=None, output_tokens=None, *, lease_epoch=None, submission_id=None):
+                          tokens_used=None, input_tokens=None, output_tokens=None, imports=None,
+                          *, lease_epoch=None, submission_id=None):
         if child_specs is None:
             raise ValueError("missing child_specs")
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
-        submission = lease_submission("submit_refinement", node_id, agent_id, lease_epoch, submission_id,
-                                      dict(child_specs=child_specs, glue_proof=glue_proof, helpers=helpers, tokens=tokens))
+        payload = dict(child_specs=child_specs, glue_proof=glue_proof, helpers=helpers, tokens=tokens)
+        if imports is not None:
+            payload["imports"] = imports
+        submission = lease_submission("submit_refinement", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._track_submission(submission, lambda: self._verify(
             node_id, agent_id, glue_proof, action="submit_refinement", helpers=helpers, specs=child_specs,
-            tokens=tokens, submission=submission))
+            tokens=tokens, extra_imports=imports, submission=submission))
 
     def submit_skeleton(self, node_id, agent_id, skeleton_proof, *, lease_epoch, submission_id, helpers="", default_difficulty="chore",
                         imports=None, tokens_used=None, input_tokens=None, output_tokens=None, keep_hole=None,
@@ -3598,7 +3657,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                   "Use submit_proof to complete the node.")
 
     def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, keep_id=None, submission=None,
-                keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0), original_skeleton=None):
+                keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0), original_skeleton=None,
+                extra_imports=None):
         original_helpers = helpers
         original_body = original_skeleton if original_skeleton is not None else body
         draft = action == "verify_draft"
@@ -3611,6 +3671,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             node = self._owned(conn, node_id, agent_id, submission.lease_epoch if submission else None)
             reserved = submission.require_current(conn) if submission else False
             touch_prover(conn, agent_id, action)
+            node_imports = node["imports"]
+            if extra_imports is not None:
+                node_imports = modules(node_imports + module_names(extra_imports), node["module_name"], node["allowed_imports"])
             children = []
             if specs is not None:
                 self._require_split_tier(node["model_id"], self.routing_tier_overrides)
@@ -3649,7 +3712,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if submission and getattr(self.verifier, "mode", "local") != "remote":
                 submission.mark(conn, "RUNNING")
         source_map = {}
-        source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
+        source, sig = obligation(self._name(node), node["statement"],
+                                 self._imports(node_imports, [*node["deps"], *children]),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
                                  deps=node["deps"], shared_prelude=node["shared_prelude"], source_map=source_map)
         member = _identity.get()[1]
@@ -3745,9 +3809,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     response.update(glue_check=check, children=[
                         dict(node_id=child["node_id"], leaf_check="UNVERIFIED")
                         for child in children])
-                conn.execute("""UPDATE nodes SET status=?,verified_body=?,glue_proof=?,claimed_by=NULL,
+                conn.execute("""UPDATE nodes SET status=?,imports=?,verified_body=?,glue_proof=?,claimed_by=NULL,
                                 verified_helpers=?,glue_helpers=?,lease_expires_at=NULL,contributor=? WHERE node_id=?""",
-                             (outcome, None if children else body,
+                             (outcome, json.dumps(node_imports), None if children else body,
                               body if children else None, "" if children else helpers, helpers if children else "",
                               agent_id, node_id))
                 if action == "submit_skeleton":
