@@ -343,6 +343,23 @@ def test_trusted_proxy_forwarded_host_and_loopback_origin_mismatch_redirect(tmp_
             assert res.headers["Location"] == "https://host.example/auth/github/start"
             assert res.headers.get("Set-Cookie") is None
 
+    # X-Forwarded-For may contain two IPs while Caddy sends one X-Forwarded-Host.
+    # The proxy hop count must not be applied to the independent host header.
+    with mock_service(tmp_path / "two-proxies.db") as svc, team_server(svc, trust_proxy_hops=2) as base:
+        for path in ("/join/form", "/auth/github/start"):
+            with pytest.raises(HTTPError) as redirected:
+                opener.open(Request(base + path, headers={
+                    "Host": "host.example",
+                    "X-Forwarded-Host": "alias.example",
+                    "X-Forwarded-For": "203.0.113.4, 127.0.0.1",
+                }))
+            with redirected.value as res:
+                assert res.code == 302
+                assert res.headers["Location"] == "https://host.example" + path
+                assert res.headers.get("Set-Cookie") is None
+        with svc.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT count(*) FROM github_flows").fetchone()[0] == 0
+
     # 规范来源为 localhost 时，通过 127.0.0.1 访问同样跳转至 localhost，避免 __Host- cookie 跨主机丢失
     monkeypatch.setenv("PROOFMESH_ORIGIN", "http://localhost:8765")
     with mock_service(tmp_path / "local.db") as svc, team_server(svc) as base:

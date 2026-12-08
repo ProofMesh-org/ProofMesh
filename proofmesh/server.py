@@ -471,13 +471,12 @@ class Handler(BaseHTTPRequestHandler):
                 touch_presence(conn, self.member_id, role=self.role, roles=self.roles, action=action)
 
     def _request_authority(self, scheme):
-        """解析请求的生效主机名与端口（仅在可信代理跳数内读取 X-Forwarded-Host）。"""
+        """解析请求主机名；可信代理的转发主机名独立于 X-Forwarded-For 跳数。"""
         raw_host = None
-        hops = self.server.trust_proxy_hops
-        if hops and ipaddress.ip_address(self.client_address[0]).is_loopback:
+        if self.server.trust_proxy_hops and ipaddress.ip_address(self.client_address[0]).is_loopback:
             chain = [item.strip() for item in ",".join(self.headers.get_all("X-Forwarded-Host", [])).split(",") if item.strip()]
-            if len(chain) >= hops:
-                raw_host = chain[-hops]
+            if chain:
+                raw_host = chain[-1]
         if not raw_host:
             raw_host = self.headers.get("Host", "")
         return _normalized_authority(raw_host, scheme)
