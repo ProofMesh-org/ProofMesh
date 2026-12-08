@@ -13,6 +13,16 @@ from . import __version__
 
 MAINTENANCE_ERROR = "host_maintenance"
 MAINTENANCE_MESSAGE = "Host is under maintenance."
+MAINTENANCE_HTML = (
+    "<!doctype html><html lang=zh-CN><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>ProofMesh · 停机维护中</title>"
+    "<style>body{font:16px/1.6 system-ui,sans-serif;max-width:34rem;margin:14vh auto;padding:0 1.2rem;color:#222}"
+    "h1{font-size:1.35rem;margin:0 0 .6rem}p{margin:.4rem 0;color:#555}</style>"
+    "<h1>ProofMesh 正在停机维护</h1>"
+    "<p>当前站点已临时停机维护，以节约服务流量与算力开销，请稍后再试。</p>"
+    "<p>Host is currently under maintenance. Please try again later.</p></html>"
+)
 
 
 def maintenance_marker(database):
@@ -24,6 +34,10 @@ def set_maintenance(args):
     if not args.db.is_file():
         raise ValueError(f"Host database does not exist: {args.db}")
     marker = maintenance_marker(args.db)
+    if args.state == "status":
+        state = "on" if marker.exists() else "off"
+        print(f"Maintenance {state} for {args.db.resolve()}")
+        return
     if args.state == "on":
         marker.touch()
     else:

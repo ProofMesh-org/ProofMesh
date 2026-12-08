@@ -36,7 +36,7 @@ from .instances import SESSION_PREFIX
 from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
                           research_session, transport_identity_check)
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
-from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, UpgradeControl,
+from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_HTML, MAINTENANCE_MESSAGE, UpgradeControl,
                          maintenance_marker, startup_phase)
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
@@ -96,6 +96,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.request_slot is not None:
                 self.request_slot.release()
 
+    def _wants_maintenance_html(self, path):
+        if self.command != "GET":
+            return False
+        if path == "/mcp" or path.startswith(("/api/", "/auth/github/session")):
+            return False
+        return "text/html" in (self.headers.get("Accept") or "").lower()
+
     def parse_request(self):
         if not super().parse_request():
             return False
@@ -103,7 +110,10 @@ class Handler(BaseHTTPRequestHandler):
         marker = self.server.maintenance_marker
         if marker is not None and marker.exists():
             self.close_connection = True
-            self.reply(503, {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE})
+            if self._wants_maintenance_html(path):
+                self.reply(503, MAINTENANCE_HTML, html=True)
+            else:
+                self.reply(503, {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE})
             return False
         worker = ((self.command == "POST" and path.startswith("/api/verifiers/"))
                   or (self.command == "GET" and (path == "/api/verifiers/admission"

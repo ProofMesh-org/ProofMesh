@@ -931,8 +931,8 @@ def main(argv=None):
     commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
     from .host_drain import set_maintenance
-    p = commands.add_parser("maintenance", help="toggle emergency maintenance for a local Host")
-    p.add_argument("state", choices=("on", "off"))
+    p = commands.add_parser("maintenance", help="toggle or inspect emergency maintenance for a local Host")
+    p.add_argument("state", choices=("on", "off", "status"))
     p.add_argument("--db", type=Path, default=Path("proofmesh.sqlite3"), help="running Host database path")
     p.set_defaults(run=set_maintenance)
     from .provider import MAX_INSTANCES, provide

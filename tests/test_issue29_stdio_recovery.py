@@ -193,3 +193,53 @@ def test_other_proxy_failures_still_spend_the_call(monkeypatch, failure):
     assert first["error"]["code"] == (-32011 if failure == "rpc_error" else -32603)
     assert retry["error"]["code"] == -32010
     assert forwarded == [1]
+
+
+def test_http_maintenance_returns_lightweight_html_for_web_and_json_for_api_mcp(tmp_path, capsys):
+    """验证 #129：开启关站维护后，网页端返回极简低流量静态 503 HTML，MCP/API 返回结构化 503 JSON。"""
+    from urllib.request import Request, urlopen
+    from proofmesh import cli
+    from proofmesh.host_drain import MAINTENANCE_HTML, MAINTENANCE_MESSAGE
+    from test_mcp_and_merger import rpc
+    from test_v02_ops import team_server
+
+    db_path = tmp_path / "board.db"
+    with closing(ProofMeshDB(db_path)) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        with team_server(service) as base:
+            assert cli.main(["maintenance", "status", "--db", str(db_path)]) == 0
+            assert "Maintenance off" in capsys.readouterr().out
+
+            assert cli.main(["maintenance", "on", "--db", str(db_path)]) == 0
+            assert "Maintenance on" in capsys.readouterr().out
+
+            # 1) 浏览器 HTML 访问返回极简静态维护页（无外链脚本/样式，单次体积 < 1KB）
+            for path in ("/", "/live", "/join", "/admin"):
+                with pytest.raises(HTTPError) as exc:
+                    urlopen(Request(base + path, headers={"Accept": "text/html,application/xhtml+xml"}))
+                assert exc.value.code == 503
+                assert exc.value.headers.get_content_type() == "text/html"
+                body = exc.value.read().decode("utf-8")
+                assert body == MAINTENANCE_HTML
+                assert len(body.encode("utf-8")) < 1024
+                assert "<script" not in body.lower() and "停机维护" in body
+
+            # 2) API / MCP / 非 HTML 客户端返回结构化 JSON 错误（即使 API 路径携带 Accept: text/html 也返回 JSON）
+            for path, data, headers in (
+                ("/api/health", None, {"Accept": "text/html"}),
+                ("/api/cluster/live", None, {}),
+                ("/mcp", json.dumps(rpc("ping")).encode(), {"Content-Type": "application/json", "Accept": "text/html"}),
+                ("/", None, {"Accept": "application/json"}),
+            ):
+                with pytest.raises(HTTPError) as exc:
+                    urlopen(Request(base + path, data=data, headers=headers))
+                assert exc.value.code == 503
+                assert exc.value.headers.get_content_type() == "application/json"
+                payload = json.loads(exc.value.read().decode("utf-8"))
+                assert payload == {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE}
+
+            # 3) 关闭维护模式后立即恢复正常访问
+            assert cli.main(["maintenance", "off", "--db", str(db_path)]) == 0
+            assert "Maintenance off" in capsys.readouterr().out
+            with urlopen(Request(base + "/api/health")) as res:
+                assert res.status == 200
