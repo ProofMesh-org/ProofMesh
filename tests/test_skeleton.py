@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.merger import check_split_universes, frozen_contract, obligation
+from proofmesh.merger import check_split_quantifier_flip, check_split_universes, frozen_contract, obligation
 from proofmesh.rpc import dispatch, tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.skeleton import expand_skeleton
@@ -724,3 +724,145 @@ def test_real_lean_inferred_parent_universe_with_fixed_universe_child(real_servi
     assert merged["status"] == "MERGED"
     audit = service.verifier.check_axioms(merged["merged_source"], MODULE)
     assert audit.ok and audit.compiler_checked, audit.diagnostic
+
+
+@pytest.mark.parametrize("parent,bad_child,expected_binder", [
+    (
+        "∃ c : ℝ, 0 < c ∧ ∀ᶠ k : ℕ in Filter.atTop, c * (k : ℝ) ≤ (k : ℝ)",
+        "∀ c : ℝ, 0 < c → ∀ᶠ k : ℕ in Filter.atTop, c * (k : ℝ) ≤ (k : ℝ)",
+        "c : ℝ",
+    ),
+    (
+        "(\nletI := Classical.propDecidable;\nlet f (n : ℕ) : ℕ := n;\n"
+        "∀ p q : ℕ, 2 ≤ q → ∃ c : ℝ, 0 < c ∧ ∀ᶠ N : ℕ in Filter.atTop, c * (N : ℝ) ≤ (f N : ℝ)\n)",
+        "( letI := Classical.propDecidable; let f (n : ℕ) : ℕ := n; "
+        "∀ p q : ℕ, 2 ≤ q → ∀ c : ℝ, (0 < c) → ∀ᶠ N : ℕ in Filter.atTop, c * (N : ℝ) ≤ (f N : ℝ) )",
+        "c : ℝ",
+    ),
+    (
+        "( letI := Classical.propDecidable; ∃ C : ℕ, 1 ≤ C ∧ ∀ k : ℕ, 1 ≤ k → C * k ≥ k )",
+        "( letI := Classical.propDecidable; ∀ C : ℕ, (1 ≤ C ) → ∀ k : ℕ, 1 ≤ k → C * k ≥ k )",
+        "C : ℕ",
+    ),
+    (
+        "∃ g : ℕ → ℝ, Filter.Tendsto g Filter.atTop Filter.atTop ∧ ∀ A : Set ℕ, A.Nonempty → True",
+        "∀ (g : ℕ → ℝ), Filter.Tendsto g Filter.atTop Filter.atTop → ∀ A : Set ℕ, A.Nonempty → True",
+        "g : ℕ → ℝ",
+    ),
+    (
+        "∃ q : ℚ, 0 < q ∧ q + 1 < q ^ 2 ∧ ∀ k : ℕ, (q : ℝ) ^ k < (k : ℝ)",
+        "∀ q : ℚ, 0 < q → q + 1 < q ^ 2 → ∀ k : ℕ, (q : ℝ) ^ k < (k : ℝ)",
+        "q : ℚ",
+    ),
+    (
+        "∃ q : ℚ, 0 < q ∧ q + 1 < q ^ 2 ∧ ∀ k : ℕ, (q : ℝ) ^ k < (k : ℝ)",
+        "∀ q : ℚ, (0 < q ∧ q + 1 < q ^ 2) → ∀ k : ℕ, (q : ℝ) ^ k < (k : ℝ)",
+        "q : ℚ",
+    ),
+    (
+        "exists x : Nat, x > 0 /\\ x + 1 > 1",
+        "forall x : Nat, x > 0 -> x + 1 > 1",
+        "x : Nat",
+    ),
+    (
+        "∃ x : Nat, x = 0",
+        "∀ x : Nat, x = 0",
+        "x : Nat",
+    ),
+    (
+        "∃ a : Nat, ∃ b : Nat, a < b ∧ b < 10",
+        "∃ a : Nat, ∀ b : Nat, a < b → b < 10",
+        "b : Nat",
+    ),
+])
+def test_split_quantifier_flip_rejects_existential_strengthening(parent, bad_child, expected_binder):
+    children = [
+        dict(node_id="exists_part", statement="∃ c : ℝ, 0 < c"),
+        dict(node_id="property_part", statement=bad_child),
+    ]
+    with pytest.raises(ValueError) as error:
+        check_split_quantifier_flip("root", parent, children)
+    msg = str(error.value)
+    assert "existential-to-universal quantifier flip" in msg
+    assert "child property_part" in msg
+    assert expected_binder in msg
+
+
+@pytest.mark.parametrize("parent,children_stmts", [
+    # Legitimate stronger intermediate predicate bridge
+    (
+        "∃ c : ℝ, 0 < c ∧ ∀ᶠ k : ℕ in Filter.atTop, c * (k : ℝ) ≤ (k : ℝ)",
+        [
+            "∃ c : ℝ, 0 < c ∧ c ≤ 1 / 2",
+            "∀ c : ℝ, (0 < c ∧ c ≤ 1 / 2) → 0 < c ∧ ∀ᶠ k : ℕ in Filter.atTop, c * (k : ℝ) ≤ (k : ℝ)",
+        ],
+    ),
+    # Legitimate rational-to-real modus ponens lift
+    (
+        "∃ r : ℝ, (1 + Real.sqrt 5) / 2 < r ∧ ∀ᶠ k : ℕ in Filter.atTop, r ^ k < (k : ℝ)",
+        [
+            "(∃ q : ℚ, 0 < q ∧ q + 1 < q ^ 2 ∧ ∀ᶠ k : ℕ in Filter.atTop, (q : ℝ) ^ k < (k : ℝ)) → "
+            "(∃ r : ℝ, (1 + Real.sqrt 5) / 2 < r ∧ ∀ᶠ k : ℕ in Filter.atTop, r ^ k < (k : ℝ))",
+            "∃ q : ℚ, 0 < q ∧ q + 1 < q ^ 2 ∧ ∀ᶠ k : ℕ in Filter.atTop, (q : ℝ) ^ k < (k : ℝ)",
+        ],
+    ),
+    # Legitimate concrete witness split
+    (
+        "∃ c : ℝ, 0 < c ∧ ∀ n : ℕ, c ≤ (n : ℝ) + 1",
+        ["(0 : ℝ) < 1 / 2", "∀ n : ℕ, (1 / 2 : ℝ) ≤ (n : ℝ) + 1"],
+    ),
+    # Legitimate case split preserving existential quantifier
+    (
+        "∀ n : ℕ, 3 ≤ n → ∃ s : ℕ, s < n ∧ s = 0",
+        [
+            "∀ (P : ℕ → Prop), ((∀ n : ℕ, 3 ≤ n → n ≤ 4 → P n) ∧ (∀ n : ℕ, 5 ≤ n → P n)) → (∀ n : ℕ, 3 ≤ n → P n)",
+            "(∀ n : ℕ, 3 ≤ n → n ≤ 4 → ∃ s : ℕ, s < n ∧ s = 0) ∧ (∀ n : ℕ, 5 ≤ n → ∃ s : ℕ, s < n ∧ s = 0)",
+        ],
+    ),
+    # Filter quantifiers ∀ᶠ / ∃ᶠ are not ordinary ∀ / ∃ flips
+    (
+        "∃ᶠ n : ℕ in Filter.atTop, 0 < n ∧ n = n",
+        ["∀ᶠ n : ℕ in Filter.atTop, 0 < n → n = n"],
+    ),
+])
+def test_split_quantifier_flip_allows_sound_decompositions(parent, children_stmts):
+    children = [dict(node_id=f"c{i}", statement=s) for i, s in enumerate(children_stmts)]
+    check_split_quantifier_flip("root", parent, children)
+
+
+def test_service_rejects_quantifier_flip_across_all_split_entrypoints(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        parent = "∃ c : Nat, 0 < c ∧ c < 10"
+        bad_specs = [
+            {"node_id": "bad_exists", "statement": "∃ c : Nat, 0 < c"},
+            {"node_id": "bad_prop", "statement": "∀ c : Nat, 0 < c → c < 10"},
+        ]
+        glue = "by rcases bad_exists with ⟨c, hc⟩; exact ⟨c, hc, bad_prop c hc⟩"
+
+        # 1. create_task initial split
+        with pytest.raises(ValueError, match="existential-to-universal quantifier flip"):
+            service.create_task(
+                "Conjectures.Toy.Flip",
+                parent,
+                task_id="flip_init",
+                root_node_id="root_flip_init",
+                child_specs=bad_specs,
+                glue_proof=glue,
+            )
+
+        # 2. replan_node
+        start(service, parent)
+        with pytest.raises(ValueError, match="existential-to-universal quantifier flip"):
+            service.replan_node("root", child_specs=bad_specs, glue_proof=glue)
+
+        # 3. submit_skeleton
+        skeleton = (
+            "by\n"
+            "  have h_ex : ∃ c : Nat, 0 < c := sorry\n"
+            "  have h_prop : ∀ c : Nat, 0 < c → c < 10 := sorry\n"
+            "  rcases h_ex with ⟨c, hc⟩\n"
+            "  exact ⟨c, hc, h_prop c hc⟩"
+        )
+        with pytest.raises(ValueError, match="existential-to-universal quantifier flip"):
+            service.submit_skeleton("root", "strong", skeleton, lease_epoch=1, submission_id="flip-skel")

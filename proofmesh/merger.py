@@ -84,6 +84,243 @@ def check_split_universes(parent_id, statement, children):
         )
 
 
+_LET_PREFIX = re.compile(r"^(?:letI|let)(?![\w'])")
+_EXISTS_PREFIX = re.compile(r"^(?:∃(?![ᶠ!])|exists(?![\w']))")
+_FORALL_PREFIX = re.compile(r"^(?:∀(?!ᶠ)|forall(?![\w']))")
+_BINDER_BOUNDARY = re.compile(r"(?:∀ᶠ|∃ᶠ|∀|∃|λ|(?<![\w'])(?:forall|exists|fun)(?![\w']))")
+_ASCII_LOGIC_SUBS = (
+    (re.compile(r"->"), "→"),
+    (re.compile(r"/\\"), "∧"),
+    (re.compile(r"\\/"), "∨"),
+    (re.compile(r"<="), "≤"),
+    (re.compile(r">="), "≥"),
+    (re.compile(r"!="), "≠"),
+)
+
+
+def _normalize_logic_symbols(code):
+    for pattern, repl in _ASCII_LOGIC_SUBS:
+        code = pattern.sub(repl, code)
+    return code
+
+
+def _strip_outer_parens(text):
+    text = text.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        matched = True
+        for i, ch in enumerate(text):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0 and i != len(text) - 1:
+                    matched = False
+                    break
+        if not matched or depth != 0:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def _find_top_level_char(text, target):
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch == target:
+            return i
+    return -1
+
+
+def _strip_leading_lets(text):
+    text = _strip_outer_parens(text)
+    while _LET_PREFIX.match(text):
+        semi = _find_top_level_char(text, ";")
+        if semi < 0:
+            break
+        text = _strip_outer_parens(text[semi + 1:])
+    return text
+
+
+def _find_top_level_op(text, op):
+    """Find the leftmost top-level occurrence of `op` (`→` or `∧`) respecting Lean precedence."""
+    lower_ops = {"↔"} if op == "→" else {"↔", "→", "∨"}
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+            i += 1
+            continue
+        if ch in ")]}":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0:
+            if ch in lower_ops:
+                return -1
+            if ch == op:
+                return i
+            if i > 0 and _BINDER_BOUNDARY.match(text, i):
+                # Binders extend to the end of the enclosing block in Lean 4.
+                return -1
+        i += 1
+    return -1
+
+
+def _canonical_expr(text):
+    text = _strip_leading_lets(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s*([,;:()\[\]{}])\s*", r"\1", text)
+    text = re.sub(r"\s*([→↔∧∨≤≥≠<>])\s*", r" \1 ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _canonical_binder(binder):
+    return _canonical_expr(_strip_outer_parens(binder))
+
+
+def _split_binder_head(text, prefix_re):
+    match = prefix_re.match(text)
+    if not match:
+        return None
+    rest = text[match.end():].lstrip()
+    comma = _find_top_level_char(rest, ",")
+    if comma < 0:
+        return None
+    return rest[:comma].strip(), rest[comma + 1:].strip()
+
+
+def _split_positive_step(text):
+    """Peel one positive prefix step (`∀ b, ...` or `A → ...`), returning (kind, head, tail) or None."""
+    text = _strip_leading_lets(text)
+    if head := _split_binder_head(text, _FORALL_PREFIX):
+        return "forall", head[0], head[1]
+    if _EXISTS_PREFIX.match(text):
+        return None
+    arrow = _find_top_level_op(text, "→")
+    if arrow >= 0:
+        return "imp", text[:arrow].strip(), text[arrow + 1:].strip()
+    return None
+
+
+def _conjunction_splits(body):
+    """Return progressive (prefix_conjuncts, remaining_tail) pairs along top-level `∧`."""
+    parts = []
+    splits = []
+    cur = _strip_leading_lets(body)
+    while True:
+        amp = _find_top_level_op(cur, "∧")
+        if amp < 0:
+            break
+        left = cur[:amp].strip()
+        right = cur[amp + 1:].strip()
+        parts.append(_canonical_expr(left))
+        splits.append((tuple(parts), _canonical_expr(right)))
+        cur = _strip_leading_lets(right)
+    return splits
+
+
+def _flatten_conjuncts(expr):
+    parts = []
+    cur = _strip_leading_lets(expr)
+    while True:
+        amp = _find_top_level_op(cur, "∧")
+        if amp < 0:
+            parts.append(_canonical_expr(cur))
+            return parts
+        parts.append(_canonical_expr(cur[:amp]))
+        cur = _strip_leading_lets(cur[amp + 1:])
+
+
+def _matches_existential_flip(parent_expr, child_expr):
+    """Detect whether `child_expr` flips a positive `∃` in `parent_expr` into `∀` over the same body."""
+    p = _strip_leading_lets(parent_expr)
+    c = _strip_leading_lets(child_expr)
+    while True:
+        p_step = _split_positive_step(p)
+        if p_step is not None:
+            c_step = _split_positive_step(c)
+            if c_step is None or c_step[0] != p_step[0]:
+                return None
+            if p_step[0] == "forall":
+                if _canonical_binder(p_step[1]) != _canonical_binder(c_step[1]):
+                    return None
+            elif _canonical_expr(p_step[1]) != _canonical_expr(c_step[1]):
+                return None
+            p = _strip_leading_lets(p_step[2])
+            c = _strip_leading_lets(c_step[2])
+            continue
+
+        p_ex = _split_binder_head(p, _EXISTS_PREFIX)
+        if p_ex is None:
+            return None
+        p_binder, p_body = p_ex
+
+        # Allow matching outer existential binders to catch nested existential flips too.
+        c_ex = _split_binder_head(c, _EXISTS_PREFIX)
+        if c_ex is not None and _canonical_binder(c_ex[0]) == _canonical_binder(p_binder):
+            p = _strip_leading_lets(p_body)
+            c = _strip_leading_lets(c_ex[1])
+            continue
+
+        c_all = _split_binder_head(c, _FORALL_PREFIX)
+        if c_all is None or _canonical_binder(c_all[0]) != _canonical_binder(p_binder):
+            return None
+        c_body = _strip_leading_lets(c_all[1])
+
+        if _canonical_expr(c_body) == _canonical_expr(p_body):
+            return p_binder
+
+        splits = _conjunction_splits(p_body)
+        if not splits:
+            return None
+
+        guards = []
+        cur = c_body
+        while True:
+            arrow = _find_top_level_op(cur, "→")
+            if arrow < 0:
+                break
+            ante = cur[:arrow].strip()
+            tail = cur[arrow + 1:].strip()
+            guards.extend(_flatten_conjuncts(ante))
+            key = (tuple(guards), _canonical_expr(tail))
+            if key in splits:
+                return p_binder
+            cur = _strip_leading_lets(tail)
+        return None
+
+
+def check_split_quantifier_flip(parent_id, statement, children):
+    """Reject splits that strengthen a parent's positive `∃` into `∀` over the same body."""
+    parent_code = visible_source(statement, mask_literals=True)
+    if parent_code is None:
+        return
+    parent_code = _normalize_logic_symbols(parent_code)
+    for child in children:
+        label = f"hole {child['hole_name']}" if "hole_name" in child else f"child {child['node_id']}"
+        child_code = visible_source(child["statement"], mask_literals=True)
+        if child_code is None:
+            continue
+        flipped = _matches_existential_flip(parent_code, _normalize_logic_symbols(child_code))
+        if flipped is not None:
+            raise ValueError(
+                f"invalid existential-to-universal quantifier flip in {label} statement: "
+                f"parent {parent_id} quantifies `{flipped}` existentially (`∃`), but {label} "
+                "universally quantifies (`∀`) the same domain and conclusion. "
+                "Splitting `∃ x, D x ∧ Q x` into `∃ x, D x` and `∀ x, D x → Q x` produces an "
+                "unsound over-strengthened (typically false) subgoal even though Lean accepts the glue proof. "
+                "Keep `∃` in the core subgoal, construct a concrete witness, or introduce a stronger "
+                "intermediate predicate instead."
+            )
+
+
 def frozen_contract(name, expression):
     # Lean generalizes universe levels in declaration types. A hole appearing
     # only in an abbrev's body can instead cause an unresolved-universe error.
