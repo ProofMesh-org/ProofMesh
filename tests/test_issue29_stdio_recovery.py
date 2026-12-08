@@ -224,12 +224,22 @@ def test_http_maintenance_returns_lightweight_html_for_web_and_json_for_api_mcp(
                 assert len(body.encode("utf-8")) < 1024
                 assert "<script" not in body.lower() and "停机维护" in body
 
+            with pytest.raises(HTTPError) as exc:
+                urlopen(Request(base + "/status", headers={"Accept": "application/json, text/html;q=0.5"}))
+            assert exc.value.code == 503
+            assert exc.value.headers.get_content_type() == "text/html"
+            assert exc.value.read().decode("utf-8") == MAINTENANCE_HTML
+
             # 2) API / MCP / 非 HTML 客户端返回结构化 JSON 错误（即使 API 路径携带 Accept: text/html 也返回 JSON）
             for path, data, headers in (
                 ("/api/health", None, {"Accept": "text/html"}),
                 ("/api/cluster/live", None, {}),
                 ("/mcp", json.dumps(rpc("ping")).encode(), {"Content-Type": "application/json", "Accept": "text/html"}),
                 ("/", None, {"Accept": "application/json"}),
+                ("/status", None, {"Accept": "application/json, text/html;q=0"}),
+                ("/status", None, {"Accept": "application/json, text/html; q = 0"}),
+                ("/status", None, {"Accept": "text/html;q=0, */*;q=1"}),
+                ("/status", None, {"Accept": "application/x-text/html"}),
             ):
                 with pytest.raises(HTTPError) as exc:
                     urlopen(Request(base + path, data=data, headers=headers))

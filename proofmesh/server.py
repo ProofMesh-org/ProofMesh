@@ -101,7 +101,27 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if path == "/mcp" or path.startswith(("/api/", "/auth/github/session")):
             return False
-        return "text/html" in (self.headers.get("Accept") or "").lower()
+        # Only an explicitly accepted HTML media range opts into the browser page.
+        # In particular, a client may mention text/html with q=0 to reject it.
+        for media_range in (self.headers.get("Accept") or "").split(","):
+            media_type, *parameters = media_range.split(";")
+            if media_type.strip().lower() != "text/html":
+                continue
+            quality = 1.0
+            for parameter in parameters:
+                name, separator, value = parameter.strip().partition("=")
+                if name.strip().lower() == "q":
+                    if not separator:
+                        quality = 0.0
+                    else:
+                        try:
+                            quality = float(value.strip().strip('"'))
+                        except ValueError:
+                            quality = 0.0
+                    break
+            if 0.0 < quality <= 1.0:
+                return True
+        return False
 
     def parse_request(self):
         if not super().parse_request():

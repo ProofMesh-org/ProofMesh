@@ -516,7 +516,7 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 在 Host 本机运行 `proofmesh maintenance on --db /path/to/proofmesh.sqlite3`，其中路径与
 `proofmesh serve --db` 指向同一个数据库。随后到达的 HTTP 请求（含 MCP、API 和健康检查）
-直接收到 HTTP 503 与 `host_maintenance`。已进入处理流程的请求可继续完成。
+直接收到 HTTP 503。网页 GET 请求在 `Accept` 中明确接受 `text/html`（质量值 `q > 0`）时返回不依赖外链的静态 HTML 维护页；API、MCP、`/auth/github/session` 及其他请求返回 JSON，其中保留 `error: host_maintenance`。明确写有 `text/html;q=0` 的请求仍返回 JSON。已进入处理流程的请求可继续完成。
 维护开关保存在数据库旁的 `.maintenance` 后缀文件中，重启后仍然生效。
 恢复时运行 `proofmesh maintenance off --db /path/to/proofmesh.sqlite3`。
 远程 `proofmesh-mcp-stdio --url ...` 会把该状态返回为 JSON-RPC `-32012`，并在
