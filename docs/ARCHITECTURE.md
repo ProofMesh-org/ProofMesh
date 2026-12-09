@@ -376,6 +376,8 @@ content. Clearing it restores the full task list.
 - 当前 S/A 档模型报告策略受阻、超时、内存耗尽或缺少假设，且已有至少两个具名模型族失败。
 - 已有三条不同失败记录，或已有两条且该节点历次失败编译累计达到 900,000 毫秒。
 
+`STATEMENT_FALSE` 另有一条不要求编译摘要和不同模型族的路径：同一版本上有 `--statement-false-replan-members`（环境变量 `PROOFMESH_STATEMENT_FALSE_REPLAN_MEMBERS`，2–50，默认 2）个不同成员提交普通 `STATEMENT_FALSE` 报告时，节点转入 `NEEDS_REPLAN`，blocker 原因为 `N members reported STATEMENT_FALSE on version V`。按成员计数，同一成员重复报告只算一次；结构化计数反例不计入，仍由 Planner 通过 `review_count_counterexample` 复核。Planner 修正题面或用 `replan_node` 重开后版本递增，计数随之清零。
+
 对尚无最低档位的 chore，每次租约结束时报告 `LOCAL_STUCK`、`TACTIC_TIMEOUT` 或 `OOM_BLOWUP` 均计一次。同一版本累计两次且未触发 `NEEDS_REPLAN` 时，节点以 hard、最低 A 档重新入队，返回 `escalated_min_tier="A"`。
 
 若节点继续开放，当前 C/B/U 档模型报告策略受阻、超时或内存耗尽，且本版本至少两位不同成员留下两条不同失败记录，则 chore/normal 升为 hard。这一步允许仅凭成员报告提档。最低档位提高到 A，已有 S 档门槛时保留 S。偏好档位沿用原值。

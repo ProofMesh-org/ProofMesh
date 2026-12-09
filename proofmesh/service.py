@@ -1178,7 +1178,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
                  max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None,
                  exploration_by_default=False, auto_pause_failure_threshold=None, toolkit_catalog=None,
-                 toolkit_verifier_ready_observed=True, trusted_module_registry=None):
+                 toolkit_verifier_ready_observed=True, trusted_module_registry=None,
+                 statement_false_replan_members=None):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
                                if tier_overrides is None else tier_overrides)
         self.db = db
@@ -1204,6 +1205,20 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("auto-pause failure threshold must be an integer from 2 to 50")
         if not 2 <= self.auto_pause_failure_threshold <= 50:
             raise ValueError("auto-pause failure threshold must be an integer from 2 to 50")
+        # Plain STATEMENT_FALSE reports rarely carry a failed compile, so the compiler-evidence gate
+        # below never fires for them. Distinct members are counted instead of reports.
+        if statement_false_replan_members is None:
+            try:
+                self.statement_false_replan_members = int(
+                    os.getenv("PROOFMESH_STATEMENT_FALSE_REPLAN_MEMBERS", "2"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("STATEMENT_FALSE replan members must be an integer from 2 to 50") from exc
+        elif type(statement_false_replan_members) is int:
+            self.statement_false_replan_members = statement_false_replan_members
+        else:
+            raise ValueError("STATEMENT_FALSE replan members must be an integer from 2 to 50")
+        if not 2 <= self.statement_false_replan_members <= 50:
+            raise ValueError("STATEMENT_FALSE replan members must be an integer from 2 to 50")
         # An omitted verifier follows normal backend selection, so a service that creates tasks or
         # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
         # compile (read-only CLI readers, the demo) pass Verifier("mock") explicitly.
@@ -4569,6 +4584,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     GROUP BY failure_class,strategy_fingerprint,model_family,member_key
                 )""", (node_id, ver)).fetchone()
             failures, families, missing, members, checked_failures = stats
+            false_members = conn.execute("""SELECT count(DISTINCT member_key) FROM negative_cache
+                WHERE node_id=? AND version=? AND failure_class='STATEMENT_FALSE'
+                AND count_counterexample IS NULL AND member_key!=''""", (node_id, ver)).fetchone()[0]
             compile_ms = conn.execute("""SELECT coalesce(sum(CAST(duration_ms AS REAL)),0) FROM verifications
                                          WHERE node_id=? AND ok=0 AND counts_toward_job_outcome=1""", (node_id,)).fetchone()[0]
             tier = classify_model(node["model_id"], self.routing_tier_overrides)["tier"]
@@ -4588,6 +4606,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     reason = f"{failures} failures and {compile_ms:.0f} ms of failed compilation"
             if members < 2 or not checked_failures:
                 reason = None
+            if (not reason and failure_class == "STATEMENT_FALSE"
+                    and false_members >= self.statement_false_replan_members):
+                reason = f"{false_members} members reported STATEMENT_FALSE on version {ver}"
             status = "NEEDS_REPLAN" if reason else "OPEN"
             escalated = (not reason and stuck and members >= 2 and failures >= 2 and tier in ("C", "B", "U")
                          and node["difficulty"] in ("chore", "normal"))

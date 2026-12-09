@@ -67,7 +67,9 @@ def test_current_history_replan_sibling_and_filters(service):
     assert not service.list_failure_history("tree", version=99)["entries"]
     assert service.claim_node("B", "next", model_family="beta", model_id="gpt-5.4")["negative_cache"]
     status = service.report_failure("B", "next", "STATEMENT_FALSE", "independent attempt")
-    assert status["status"] == "OPEN" and not status["replan_triggered"]
+    # Two distinct members now suffice for STATEMENT_FALSE without compiler evidence (#220).
+    assert status["status"] == "NEEDS_REPLAN"
+    assert status["replan_reason"] == "2 members reported STATEMENT_FALSE on version 1"
 
 
 def test_scope_roles_and_validation(service):

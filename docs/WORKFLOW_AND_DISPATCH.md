@@ -117,7 +117,7 @@ proofmesh dispatch-trial --records trial.json \
 同一版本的失败报告会驱动两阶段路由与重规划：
 
 1. **Stage 1 自动提档**：节点继续开放时，当前 B/C/U 档成员报告 `LOCAL_STUCK`、`TACTIC_TIMEOUT` 或 `OOM_BLOWUP`，且同版本已有至少两位成员、两条去重后的失败记录，`normal` 或 `chore` 升为 `hard`。成员报告即可触发。Planner 设置的 `min_tier` 与 `preferred_tier` 会保留；原先没有 `min_tier` 时补为 A。无最低档位的 `chore` 还有一条例外：同版本两次租约以受阻报告结束即可提档，即使来自同一成员。
-2. **Stage 2 标记 `NEEDS_REPLAN`**：当同版本至少两位成员已报告失败且有可信编译失败摘要，并满足架构文档中的重拆条件（如两个不同模型族均报告命题为假）时，Host 自动将节点标为 `NEEDS_REPLAN` 并尝试在公告板写入原因。
+2. **Stage 2 标记 `NEEDS_REPLAN`**：当同版本至少两位成员已报告失败且有可信编译失败摘要，并满足架构文档中的重拆条件（如两个不同模型族均报告命题为假）时，Host 自动将节点标为 `NEEDS_REPLAN` 并尝试在公告板写入原因。同版本有两位（`--statement-false-replan-members` 可调）不同成员报告 `STATEMENT_FALSE` 时，不要求编译摘要也会转入 `NEEDS_REPLAN`，交由 Planner 复核题面。
 
 
 Prover 可通过 `propose_replan` 提交经 Lean L1 核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或房主在工作台或 CLI 审批（在管理页切换为 Planner 审批后，任务 Planner 可通过 MCP 审批；选择无需审批后，新提案校验成功即应用。已有待审提案继续保留，按当前权限处理）。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
