@@ -518,13 +518,32 @@ def _missing_import_module(result, source):
     return direct_import_missing_object(error, imports, in_body)
 
 
-def _inventory_has_root_package(capabilities, kind, module):
+def _inventory_field(kind):
     if kind == "L2":
-        field, mathlib_flag = "l2_modules", "selfcheck_l2_mathlib_available"
+        return "l2_modules"
+    if kind == "CERTIFICATE":
+        return "certificate_modules"
+    return "modules"
+
+
+def _worker_declares_module(capabilities, kind, module):
+    field = _inventory_field(kind)
+    inventory = capabilities.get(field)
+    if isinstance(inventory, list) and module in inventory:
+        return True
+    builds = capabilities.get(BUILD_FIELDS[field])
+    return isinstance(builds, list) and any(
+        isinstance(ref, str) and ref.partition("@")[0] == module for ref in builds)
+
+
+def _inventory_has_root_package(capabilities, kind, module):
+    field = _inventory_field(kind)
+    if kind == "L2":
+        mathlib_flag = "selfcheck_l2_mathlib_available"
     elif kind == "CERTIFICATE":
-        field, mathlib_flag = "certificate_modules", None
+        mathlib_flag = None
     else:
-        field, mathlib_flag = "modules", "mathlib_available"
+        mathlib_flag = "mathlib_available"
     inventory = capabilities.get(field)
     inventory = set(inventory) if isinstance(inventory, list) else set()
     if module in inventory:
@@ -545,13 +564,20 @@ def _reclassify_legacy_missing_import(conn, job, result, worker_id):
         return False
     worker = conn.execute("SELECT capabilities FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
     capabilities = json.loads(worker["capabilities"] or "{}") if worker else {}
+    if capabilities.get("root_package_check") is True or _worker_declares_module(capabilities, job["kind"], module):
+        return False
     if _inventory_has_root_package(capabilities, job["kind"], module):
         repeated = True
     elif "." in module:
         repeated = False
-        for attempt in conn.execute("""SELECT worker_id,env_result_json FROM verification_attempts
-                WHERE job_id=? AND execution_class='ENV_FAULT' AND env_result_json IS NOT NULL""", (job["job_id"],)):
+        for attempt in conn.execute("""SELECT a.worker_id,a.env_result_json,w.capabilities
+                FROM verification_attempts a LEFT JOIN verifier_workers w ON w.worker_id=a.worker_id
+                WHERE a.job_id=? AND a.execution_class='ENV_FAULT' AND a.env_result_json IS NOT NULL""", (job["job_id"],)):
             if attempt["worker_id"] == worker_id:
+                continue
+            previous_capabilities = json.loads(attempt["capabilities"] or "{}")
+            if (previous_capabilities.get("root_package_check") is True
+                    or _worker_declares_module(previous_capabilities, job["kind"], module)):
                 continue
             previous = VerifyResult(**json.loads(attempt["env_result_json"]))
             if _missing_import_module(previous, job["source"]) == module:

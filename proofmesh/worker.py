@@ -320,6 +320,7 @@ class VerifierWorker:
             memory_pressure = self._memory_pressure.status()
             capabilities["memory_pressure"] = memory_pressure
             capabilities["trusted_module_profiles"] = True
+            capabilities["root_package_check"] = True
         images = {}
         policy = AdmissionPolicy(self.baseline_policy) if self.baseline_policy else None
         l1_image = self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None
