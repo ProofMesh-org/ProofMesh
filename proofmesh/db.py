@@ -629,6 +629,8 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
                 defer_verification(conn, job_id, result)
                 return result
             reason = f"ENV_FAULT retry limit reached ({limit} attempts)"
+            result.retryable = False
+            result.suggested_action = reason
         status = "FAILED"
     else:
         result = VerifyResult.failure(backend, reason)

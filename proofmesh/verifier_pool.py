@@ -1381,6 +1381,23 @@ class RemoteVerifier(VerificationChecks):
             if self._closed:
                 return VerifyResult.failure(backend, "remote verifier closed")
             with self.db.transaction() as conn:
+                existing = None
+                if submission:
+                    existing = conn.execute("""SELECT job_id,expires_at,blocked_on,status,execution_class,result_json,
+                            CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.retryable') END AS retryable
+                        FROM verification_jobs
+                        WHERE submission_operation=? AND submission_member_id=? AND submission_agent_id=?
+                          AND node_id=? AND submission_lease_epoch=? AND submission_id=?
+                          AND submission_request_digest=?
+                        ORDER BY rowid DESC LIMIT 1""",
+                        (submission["operation"], submission["member_id"], submission["agent_id"],
+                         submission["node_id"], submission["lease_epoch"], submission["submission_id"],
+                         submission["request_digest"])).fetchone()
+                    if (existing and existing["status"] == "FAILED" and existing["execution_class"] == "ENV_FAULT"
+                            and existing["retryable"] == 0):
+                        return VerifyResult(**json.loads(existing["result_json"]))
+                    if existing and (existing["status"] == "EXPIRED" or existing["retryable"]):
+                        existing = None
                 requester = requester if draft else None
                 tier = "DRAFT" if draft else "AUTHORITATIVE"
                 now = time.time()
@@ -1465,20 +1482,6 @@ class RemoteVerifier(VerificationChecks):
                     _verification_task.get(), submission,
                 ]
                 request_key = sha256(json.dumps([*request_fields, job_tier], sort_keys=True).encode())
-                existing = None
-                if submission:
-                    existing = conn.execute("""SELECT job_id,expires_at,blocked_on,status,
-                            CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.retryable') END AS retryable
-                        FROM verification_jobs
-                        WHERE submission_operation=? AND submission_member_id=? AND submission_agent_id=?
-                          AND node_id=? AND submission_lease_epoch=? AND submission_id=?
-                          AND submission_request_digest=?
-                        ORDER BY rowid DESC LIMIT 1""",
-                        (submission["operation"], submission["member_id"], submission["agent_id"],
-                         submission["node_id"], submission["lease_epoch"], submission["submission_id"],
-                         submission["request_digest"])).fetchone()
-                    if existing and (existing["status"] == "EXPIRED" or existing["retryable"]):
-                        existing = None
                 if not existing:
                     # Older Hosts persisted the default-tier request without the tier field.
                     legacy_key = sha256(json.dumps(request_fields, sort_keys=True).encode()) if job_tier == "8g" else None
@@ -1595,7 +1598,9 @@ class RemoteVerifier(VerificationChecks):
                                "remote verification timed out (no verifier completed job in time)")
                         result = finish_verification_failure(conn, job_id, time.time(), backend, msg)
                         self._queue_notify_locked()
-                        return unavailable_capacity(result) if result.execution_class == "ENV_FAULT" else result
+                        if result.execution_class == "ENV_FAULT" and result.retryable:
+                            return unavailable_capacity(result)
+                        return result
                 if job["lease_expires_at"] is not None:
                     remaining = min(remaining, job["lease_expires_at"] - time.time())
                 if remaining <= 0 and self.db.reclaim_expired_verification_jobs(

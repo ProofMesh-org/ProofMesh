@@ -411,7 +411,8 @@ def test_mixed_legacy_and_new_replicas_share_cleaned_long_digest(db):
     assert not replicas[0]["lean_error_digest"].startswith(PREFIX)
 
 
-def test_env_fault_retries_defer_then_fail_with_async_submission(db, monkeypatch):
+@pytest.mark.parametrize("explicit", [True, False], ids=["submission-id", "legacy-request"])
+def test_env_fault_retries_defer_then_fail_with_async_submission(db, monkeypatch, explicit):
     monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
     assert env_fault_attempt_limit(3) == 3
     pool = RemoteVerifier(db, "mock")
@@ -419,36 +420,55 @@ def test_env_fault_retries_defer_then_fail_with_async_submission(db, monkeypatch
     service.create_task("Conjectures.Demo.EnvFaultCap", "True", task_id="envcap", root_node_id="root")
     lease = service.claim_node("root", "alice", model_id="gpt-5.4")
     service.verifier = pool
-    with db.transaction() as conn:
-        conn.execute("""INSERT INTO submission_attempts(operation,member_id,agent_id,node_id,lease_epoch,
-            submission_id,request_digest,state,created_at,updated_at)
-            VALUES('submit_proof','alice','alice','root',?,'first','digest','RUNNING',?,?)""",
-                     (lease["lease_epoch"], time.time(), time.time()))
-        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,created_at,
-            max_attempts,submission_operation,submission_member_id,submission_agent_id,node_id,submission_lease_epoch,
-            submission_id,submission_request_digest)
-            VALUES('capped','L1','mock',?,?,?,1,'submit_proof','alice','alice','root',?,'first','digest')""",
-                     (SOURCE, SIGNATURE, time.time(), lease["lease_epoch"]))
+    request = dict(node_id="root", agent_id="alice", proof_body="by trivial")
+    if explicit:
+        request.update(lease_epoch=lease["lease_epoch"], submission_id="first")
+    accepted = service.submit_proof(**request, wait_seconds=0)
+    assert accepted["pending"]
     fault = VerifyResult.failure("mock", "docker: Cannot connect to the Docker daemon")
 
     pool.record_heartbeat("first", trusted=True, backend="mock")
-    first = pool.claim_job("first", trusted=True, backend="mock")["job"]
+    first = pool.claim_job("first", trusted=True, backend="mock", wait_seconds=5)["job"]
+    assert first is not None
+    with db.transaction() as conn:
+        conn.execute("UPDATE verification_jobs SET max_attempts=1 WHERE job_id=?", (first["job_id"],))
+
     complete(pool, "first", first, fault)
+    deadline = time.monotonic() + 5
+    while (parked := service.get_verification_job(accepted["job_id"]))["pending"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert parked["result"]["verification_pending"] and parked["result"]["retryable"]
     with db.transaction(write=False) as conn:
         assert tuple(conn.execute("SELECT status FROM verification_jobs").fetchone()) == ("QUEUED",)
         assert tuple(conn.execute("SELECT state FROM submission_attempts").fetchone()) == ("QUEUED",)
 
     pool.record_heartbeat("second", trusted=True, backend="mock")
     second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    assert second["job_id"] == first["job_id"]
     complete(pool, "second", second, fault)
+
+    final = service.submit_proof(**request, wait_seconds=5)
+    assert final["execution_class"] == "ENV_FAULT" and final["retryable"] is False
+    assert final["suggested_action"] == "ENV_FAULT retry limit reached (2 attempts)"
+    assert final["diagnostic"] == fault.diagnostic and final["errors"] == fault.errors
+    assert not final.get("verification_pending")
+    assert service.submit_proof(**request, wait_seconds=5) == final
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["status"] == "FAILED" and polled["result"]["retryable"] is False
+    assert polled["result"]["suggested_action"] == final["suggested_action"]
+    assert service.submit_proof(**request, wait_seconds=0) == polled
     with db.transaction(write=False) as conn:
-        job = conn.execute("SELECT status,source,completed_at,execution_class,result_json FROM verification_jobs").fetchone()
-        submission = conn.execute("SELECT state FROM submission_attempts").fetchone()
+        jobs = conn.execute("SELECT job_id,status,source,completed_at,execution_class,result_json FROM verification_jobs").fetchall()
+        submission = conn.execute("SELECT state,error FROM submission_attempts").fetchone()
         attempts = conn.execute("SELECT execution_class FROM verification_attempts ORDER BY epoch").fetchall()
+        assert conn.execute("SELECT count(*) FROM public_verification_jobs").fetchone()[0] == 1
+    job, = jobs
+    assert job["job_id"] == first["job_id"]
     assert job["status"] == "FAILED" and job["source"] == "" and job["completed_at"] is not None
     assert job["execution_class"] == "ENV_FAULT"
-    assert json.loads(job["result_json"])["execution_class"] == "ENV_FAULT"
-    assert submission[0] == "FAILED"
+    assert json.loads(job["result_json"])["retryable"] is False
+    assert tuple(submission) == ("FAILED", final["suggested_action"])
     assert [row[0] for row in attempts] == ["ENV_FAULT", "ENV_FAULT"]
     assert pool.pool_status()["jobs"]["QUEUED"] == 0
 
@@ -503,4 +523,5 @@ def test_reclaim_terminates_deferred_jobs_at_env_fault_cap(db, monkeypatch, stat
     assert job["status"] == "FAILED" and job["source"] == "" and job["completed_at"] is not None
     assert job["execution_class"] == "ENV_FAULT"
     assert json.loads(job["result_json"])["execution_class"] == "ENV_FAULT"
+    assert json.loads(job["result_json"])["retryable"] is False
     assert submission[0] == "FAILED"

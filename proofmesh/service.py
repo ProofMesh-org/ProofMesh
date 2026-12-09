@@ -3711,15 +3711,17 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 WHERE operation=:operation AND member_id=:member_id AND agent_id=:agent_id
                 AND node_id=:node_id AND lease_epoch=:lease_epoch AND submission_id=:submission_id""",
                 vars(submission)).fetchone()
-            if not explicit and _resume_failed:
-                # Legacy callers can resume a parked remote check by resending
-                # the same proof on the same lease, even without a submission ID.
+            if not explicit:
+                # Legacy callers can recover a parked or capped check by resending
+                # the same proof on the same lease.
                 existing = conn.execute("""SELECT * FROM public_verification_jobs
                     WHERE operation=:operation AND member_id=:member_id AND agent_id=:agent_id
                       AND node_id=:node_id AND lease_epoch=:lease_epoch AND request_digest=:request_digest
                       AND authenticated_member IS :member AND instance_session IS :session
                       AND explicit_submission=0 AND status='FAILED'
-                      AND json_extract(result_json,'$.verification_pending')=1
+                      AND (json_extract(result_json,'$.verification_pending')=1 OR (
+                          json_extract(result_json,'$.execution_class')='ENV_FAULT'
+                          AND json_extract(result_json,'$.retryable')=0))
                     ORDER BY rowid DESC LIMIT 1""",
                     {**vars(submission), "member": member, "session": session}).fetchone()
                 if existing:
@@ -4171,6 +4173,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 checked_children = self._check_child_templates(node, children, dependencies)
         final_source = None
         response = asdict(result)
+        terminal_env_fault = result.execution_class == "ENV_FAULT" and not result.retryable
         if result.environment_unavailable:
             response["environment_unavailable"] = True
         if result.verification_pending:
@@ -4216,6 +4219,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     response["budget"] = session_budget(current, now)
                 if submission:
                     response["submission_id"] = submission.submission_id
+                    if terminal_env_fault:
+                        submission.save(conn, response, state="FAILED", error=result.suggested_action)
             elif draft or not result.ok:
                 record_activity(conn, current, now, result=result)
                 current["lease_expires_at"] = self._renewed_until(conn, current, now)
@@ -4286,7 +4291,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     response["submission_id"] = submission.submission_id
                     submission.save(conn, response, keep_id)
             if public_job:
-                if not result.verification_pending:
+                if not result.verification_pending and not terminal_env_fault:
                     submission.mark(conn, "DONE" if result.ok else "FAILED", "; ".join(result.errors))
                 if final_source and self.verifier.l2_image:
                     conn.execute("""UPDATE public_verification_jobs SET preflight_version=
