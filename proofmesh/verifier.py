@@ -47,6 +47,7 @@ _overlay_image = ContextVar("lean_overlay_image", default=None)
 
 
 _diagnostic_paths = ContextVar("lean_diagnostic_paths", default=None)
+_compile_evidence = ContextVar("lean_compile_evidence", default=None)
 
 
 @contextmanager
@@ -191,6 +192,48 @@ def dependency_object_failure(error, imports, in_body):
     return (bool(re.search(r"/(?:lib/lean|overlays/[0-9a-f]+)(?:/[^/]+)+\.olean$", path))
             or any(("/" + path).endswith("/" + module.replace(".", "/") + ".olean")
                    for module in imports.values()))
+
+
+def direct_import_missing_object(error, imports, in_body):
+    """Return the module only when Lean names an object for a direct source import."""
+    if not error or in_body or not error[2] or int(error[2]) not in imports:
+        return None
+    missing = MISSING_OBJECT.fullmatch(error[3])
+    if missing is None or missing[2] != imports[int(error[2])]:
+        return None
+    return missing[2]
+
+
+def missing_object_root(path, module):
+    """Map a missing module object to its top-level package object."""
+    normalized = path.replace("\\", "/").removesuffix(".private").removesuffix(".server")
+    marker = "/lib/lean/"
+    if marker not in normalized:
+        return None
+    library, _ = normalized.split(marker, 1)
+    root = module.partition(".")[0]
+    return f"{library}{marker}{root}.olean"
+
+
+def root_package_built(path, module, *, docker=False, image=None):
+    """Check the package root in the same filesystem namespace as the compiler."""
+    root = missing_object_root(path, module)
+    if root is None:
+        return False
+    if not docker:
+        return Path(root).is_file()
+    if not image:
+        return False
+    try:
+        checked = subprocess.run(
+            ["docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
+             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "1000:1000",
+             "--entrypoint", "sh", image, "-c", 'test -f "$1"', "proofmesh-root", root],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return checked.returncode == 0
 
 
 def apply_execution_class(result, *, force=False, source=None):
@@ -1077,6 +1120,7 @@ class Verifier(VerificationChecks):
         errors.extend(target_errors)
         static_rejection = bool(errors)
         compiled = False
+        compile_evidence = {}
         usage = None
         memory = None
         if not errors:
@@ -1087,6 +1131,13 @@ class Verifier(VerificationChecks):
             elif l2 and not self.l2_image:
                 errors.append("PROOFMESH_L2_IMAGE is required for Docker preflight")
             else:
+                def run_compile(*args, **kwargs):
+                    token = _compile_evidence.set(compile_evidence)
+                    try:
+                        return self._compile(*args, **kwargs)
+                    finally:
+                        _compile_evidence.reset(token)
+
                 try:
                     with self.compile_lock.slot(), self._compile_slots:
                         memory = sample_memory()
@@ -1102,11 +1153,11 @@ class Verifier(VerificationChecks):
                                                    community_imports=sorted(m for m in allowed_imports or ()
                                                                             if m.startswith("Conjectures.")))
                         if l2:
-                            errors, compiled, usage = self._compile(source, True, False, audit_target, deadline=deadline)
+                            errors, compiled, usage = run_compile(source, True, False, audit_target, deadline=deadline)
                         elif audit_target:
-                            errors, compiled, usage = self._compile(source, l2, False, audit_target)
+                            errors, compiled, usage = run_compile(source, l2, False, audit_target)
                         else:
-                            errors, compiled, usage = self._compile(source, l2, allow_sorry)
+                            errors, compiled, usage = run_compile(source, l2, allow_sorry)
                 except subprocess.CalledProcessError as exc:
                     errors.append("Toolkit preflight did not complete: " + (exc.stderr or exc.stdout or str(exc))[:4096])
                 except (OSError, subprocess.TimeoutExpired, VerificationCancelled) as exc:
@@ -1128,7 +1179,8 @@ class Verifier(VerificationChecks):
         return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
                             fact, round((time.monotonic() - start) * 1000), backend=backend, compiler_checked=compiled,
                             diagnostic="\n".join(errors)[:4096], **timings,
-                            resource_limits=resource_limits, execution_class="LEAN_DIAG" if static_rejection else None)
+                            resource_limits=resource_limits,
+                            execution_class="LEAN_DIAG" if static_rejection or compile_evidence.get("missing_import_root_built") else None)
 
     def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
                       certificates=(), max_heartbeats=400000, reviewed_source=False):
@@ -1387,7 +1439,18 @@ class Verifier(VerificationChecks):
                 if code in (124, 143):
                     return ["compiler process exceeded its sandbox time budget"], False, usage
                 error, imports, in_body = lean_error_context(diagnostic, source)
-                if error and not in_body and (
+                missing = MISSING_OBJECT.fullmatch(error[3]) if error and not in_body else None
+                direct_module = direct_import_missing_object(error, imports, in_body)
+                root_built = bool(
+                    missing and direct_module and root_package_built(
+                        missing[1], direct_module, docker=docker,
+                        image=(_overlay_image.get() or self.compilation_image(self.l2_image if l2 else self.l1_image))
+                        if docker else None,
+                    )
+                )
+                if root_built and (evidence := _compile_evidence.get()) is not None:
+                    evidence["missing_import_root_built"] = True
+                if error and not in_body and not root_built and (
                     MISSING_OBJECT.fullmatch(error[3]) and dependency_object_failure(error, imports, in_body)
                     or re.fullmatch(r"unknown module prefix '[^']+'", error[3])
                 ):

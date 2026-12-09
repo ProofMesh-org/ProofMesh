@@ -587,6 +587,19 @@ VERIFICATION_RETRY_BUDGET = "attempts - json_array_length(replica_members) < max
 DEFERRED_VERIFICATION = "expires_at IS NULL AND result_json IS NOT NULL"
 
 
+def env_fault_attempt_limit(max_attempts):
+    """Keep the legacy retry budget, but bound repeated environment faults."""
+    configured = int(os.getenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "6"))
+    if configured < 1:
+        raise ValueError("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS must be positive")
+    return max(configured, max_attempts)
+
+
+def env_fault_attempt_count(conn, job_id):
+    return conn.execute("""SELECT count(*) FROM verification_attempts
+        WHERE job_id=? AND execution_class='ENV_FAULT'""", (job_id,)).fetchone()[0]
+
+
 def defer_verification(conn, job_id, result):
     """Keep the input and lease epoch for a worker with usable capacity."""
     conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
@@ -607,8 +620,12 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
     if last:
         result = VerifyResult(**json.loads(last[0]))
         if result.execution_class == "ENV_FAULT":
-            defer_verification(conn, job_id, result)
-            return result
+            job = conn.execute("SELECT max_attempts FROM verification_jobs WHERE job_id=?", (job_id,)).fetchone()
+            limit = env_fault_attempt_limit(job["max_attempts"])
+            if env_fault_attempt_count(conn, job_id) < limit:
+                defer_verification(conn, job_id, result)
+                return result
+            reason = f"ENV_FAULT retry limit reached ({limit} attempts)"
         status = "FAILED"
     else:
         result = VerifyResult.failure(backend, reason)
