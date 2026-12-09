@@ -201,6 +201,8 @@ def direct_import_missing_object(error, imports, in_body):
     missing = MISSING_OBJECT.fullmatch(error[3])
     if missing is None or missing[2] != imports[int(error[2])]:
         return None
+    if missing[1].endswith((".olean.private", ".olean.server")):
+        return None
     return missing[2]
 
 

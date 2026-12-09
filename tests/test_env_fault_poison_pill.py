@@ -4,6 +4,7 @@ import json
 import time
 from contextlib import closing
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,7 +12,7 @@ from proofmesh import verifier
 from proofmesh.db import ProofMeshDB, env_fault_attempt_limit
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_pool import RemoteVerifier
+from proofmesh.verifier_pool import RemoteVerifier, _inventory_has_root_package
 
 
 SOURCE = "theorem proofMeshCheck : True := by trivial\n"
@@ -31,26 +32,26 @@ def db(tmp_path):
         yield board
 
 
-def missing_import_result(module=MODULE):
+def missing_import_result(module=MODULE, *, suffix=".olean", backend="lean", legacy=True, path_prefix="/project"):
     diagnostic = (
         "Proof.lean:1:0: error: object file "
-        f"'/project/.lake/packages/mathlib/.lake/build/lib/lean/{module.replace('.', '/')}.olean' "
+        f"'{path_prefix}/.lake/packages/mathlib/.lake/build/lib/lean/{module.replace('.', '/')}{suffix}' "
         f"of module {module} does not exist\n"
     )
-    result = VerifyResult.failure("lean", PREFIX + diagnostic)
+    result = VerifyResult.failure(backend, (PREFIX if legacy else "") + diagnostic)
     result.execution_class = "ENV_FAULT"
     result.retryable = True
     result.counts_toward_job_outcome = False
     return result
 
 
-def enqueue_lean(db, job_id="missing-import", *, max_attempts=1):
+def enqueue_lean(db, job_id="missing-import", *, max_attempts=1, kind="L1"):
     source = f"import {MODULE}\n" + SOURCE
     with db.transaction() as conn:
         conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
             allowed_imports,required_imports,requires_mathlib,created_at,max_attempts)
-            VALUES(?,'L1','lean',?,?,?,?,1,?,?)""",
-                     (job_id, source, SIGNATURE, json.dumps([MODULE]), "[]", time.time(), max_attempts))
+            VALUES(?,?,'lean',?,?,?,?,1,?,?)""",
+                     (job_id, kind, source, SIGNATURE, json.dumps([MODULE]), "[]", time.time(), max_attempts))
     return source
 
 
@@ -62,8 +63,9 @@ def heartbeat(pool, worker_id, *, mathlib=False):
     )
 
 
-def complete(pool, worker_id, job, result):
-    return pool.complete_job(job["job_id"], worker_id, job["lease_epoch"], asdict(result), trusted=True)
+def complete(pool, worker_id, job, result, *, member_id=None):
+    return pool.complete_job(job["job_id"], worker_id, job["lease_epoch"], asdict(result),
+                             trusted=True, member_id=member_id)
 
 
 @pytest.mark.parametrize("built", [False, True], ids=["root-missing", "root-built"])
@@ -96,6 +98,45 @@ def test_local_missing_direct_import_checks_root_package(tmp_path, monkeypatch, 
         assert result.retryable and result.diagnostic.startswith(PREFIX)
 
 
+@pytest.mark.parametrize("suffix", [".olean.private", ".olean.server"])
+def test_local_missing_companion_object_stays_env_fault(tmp_path, monkeypatch, suffix):
+    library = tmp_path / ".lake/packages/mathlib/.lake/build/lib/lean"
+    root = library / "Mathlib.olean"
+    root.parent.mkdir(parents=True)
+    root.write_bytes(b"fixture")
+    missing = library / MODULE.replace(".", "/")
+    missing = missing.parent / (missing.name + suffix)
+
+    def execute(cmd, *, output, **kwargs):
+        output.write(
+            f"{cmd[-1]}:1:0: error: object file '{missing}' of module {MODULE} does not exist\n".encode()
+        )
+        return 1, None
+
+    monkeypatch.setattr(verifier, "run_compiler", execute)
+    compiler = verifier.Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True)
+    result = compiler.verify(f"import {MODULE}\n" + SOURCE, SIGNATURE, allowed_imports={MODULE})
+
+    assert result.execution_class == "ENV_FAULT"
+    assert not result.compiler_checked and not result.counts_toward_job_outcome
+    assert result.retryable and result.diagnostic.startswith(PREFIX)
+
+
+@pytest.mark.parametrize(("returncode", "expected"), [(0, True), (1, False)])
+def test_docker_root_probe_uses_compile_image(monkeypatch, returncode, expected):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=returncode)
+
+    monkeypatch.setattr(verifier.subprocess, "run", run)
+    path = f"/project/.lake/packages/mathlib/.lake/build/lib/lean/{MODULE.replace('.', '/')}.olean"
+    assert verifier.root_package_built(path, MODULE, docker=True, image="compile-image") is expected
+    assert "compile-image" in commands[0]
+    assert "/project/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean" in commands[0]
+
+
 def test_host_reclassifies_legacy_missing_import_from_worker_inventory(db):
     pool = RemoteVerifier(db, "lean")
     heartbeat(pool, "legacy", mathlib=True)
@@ -118,6 +159,61 @@ def test_host_reclassifies_legacy_missing_import_from_worker_inventory(db):
     assert pool.pool_status()["jobs"]["QUEUED"] == 0
 
 
+@pytest.mark.parametrize("suffix", [".olean.private", ".olean.server"])
+def test_host_keeps_missing_companion_object_as_env_fault(db, suffix):
+    pool = RemoteVerifier(db, "lean")
+    heartbeat(pool, "legacy", mathlib=True)
+    enqueue_lean(db)
+    job = pool.claim_job("legacy", backend="lean", trusted=True)["job"]
+
+    complete(pool, "legacy", job, missing_import_result(suffix=suffix))
+
+    with db.transaction(write=False) as conn:
+        assert tuple(conn.execute("SELECT status,execution_class FROM verification_jobs").fetchone()) == ("QUEUED", "ENV_FAULT")
+        assert tuple(conn.execute("SELECT execution_class,counts_toward_job_outcome FROM verification_attempts").fetchone()) == (
+            "ENV_FAULT", 0)
+        assert conn.execute("SELECT env_streak FROM verifier_workers WHERE worker_id='legacy'").fetchone()[0] == 1
+
+
+def test_host_does_not_use_mathlib_revision_as_build_evidence(db):
+    pool = RemoteVerifier(db, "lean")
+    pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.12.0", capabilities={
+        "modules": ["Lib.Fixture"], "toolchain": "leanprover/lean4:v4.36.0", "mathlib_rev": "unbuilt-revision",
+    })
+    enqueue_lean(db)
+    job = pool.claim_job("legacy", backend="lean", trusted=True)["job"]
+
+    complete(pool, "legacy", job, missing_import_result())
+
+    with db.transaction(write=False) as conn:
+        assert tuple(conn.execute("SELECT status,execution_class FROM verification_jobs").fetchone()) == ("QUEUED", "ENV_FAULT")
+
+
+@pytest.mark.parametrize("l2_built", [False, True])
+def test_host_uses_l2_mathlib_evidence_for_l2_jobs(db, l2_built):
+    pool = RemoteVerifier(db, "lean")
+    pool.record_heartbeat("worker", trusted=True, backend="lean", worker_version="2.12.0", capabilities={
+        "kinds": ["L1", "L2"], "modules": ["Lib.Fixture"], "l2_modules": ["Lib.Fixture"],
+        "toolchain": "leanprover/lean4:v4.36.0", "mathlib_available": True,
+        "selfcheck_l2_mathlib_available": l2_built,
+    })
+    enqueue_lean(db, kind="L2")
+    job = pool.claim_job("worker", backend="lean", trusted=True, kinds=["L2"])["job"]
+
+    complete(pool, "worker", job, missing_import_result(backend="docker"))
+
+    with db.transaction(write=False) as conn:
+        status, execution_class = conn.execute("SELECT status,execution_class FROM verification_jobs").fetchone()
+    assert (status, execution_class) == (("DONE", "LEAN_DIAG") if l2_built else ("QUEUED", "ENV_FAULT"))
+
+
+def test_certificate_inventory_does_not_borrow_l1_mathlib_evidence():
+    capabilities = {"modules": ["Mathlib"], "mathlib_available": True, "certificate_modules": []}
+    assert not _inventory_has_root_package(capabilities, "CERTIFICATE", MODULE)
+    capabilities["certificate_modules"] = ["Mathlib"]
+    assert _inventory_has_root_package(capabilities, "CERTIFICATE", MODULE)
+
+
 def test_host_reclassifies_same_missing_import_reported_by_two_workers(db):
     pool = RemoteVerifier(db, "lean")
     heartbeat(pool, "first")
@@ -137,6 +233,41 @@ def test_host_reclassifies_same_missing_import_reported_by_two_workers(db):
             "SELECT worker_id,execution_class FROM verification_attempts ORDER BY epoch"
         )] == [("first", "ENV_FAULT"), ("second", "LEAN_DIAG")]
         assert conn.execute("SELECT env_streak FROM verifier_workers WHERE worker_id='second'").fetchone()[0] == 0
+
+
+def test_mixed_legacy_and_new_replicas_share_cleaned_long_digest(db):
+    pool = RemoteVerifier(db, "mock")
+    for worker_id, member_id, version in (("legacy", "alice", "2.12.0"), ("current", "bob", "2.14.0")):
+        pool.record_heartbeat(worker_id, member_id=member_id, trusted=True, backend="mock",
+                              worker_version=version, capabilities={"modules": ["Lib.Fixture"], "mathlib_available": True})
+    source = f"import {MODULE}\n" + SOURCE
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
+            allowed_imports,required_imports,requires_mathlib,created_at,required_replicas)
+            VALUES('long-replicas','L1','mock',?,?,?,?,1,?,2)""",
+                     (source, SIGNATURE, json.dumps([MODULE]), "[]", time.time()))
+    path_prefix = "/project/" + "long-build-prefix/" * 20
+    legacy = missing_import_result(backend="mock", path_prefix=path_prefix)
+    assert len(legacy.lean_error_digest) == 300
+    first = pool.claim_job("legacy", member_id="alice", trusted=True, backend="mock")["job"]
+    complete(pool, "legacy", first, legacy, member_id="alice")
+
+    current = missing_import_result(backend="mock", legacy=False, path_prefix=path_prefix)
+    current.compiler_checked = True
+    current.execution_class = "LEAN_DIAG"
+    current.retryable = False
+    current.counts_toward_job_outcome = True
+    second = pool.claim_job("current", member_id="bob", trusted=True, backend="mock")["job"]
+    complete(pool, "current", second, current, member_id="bob")
+
+    with db.transaction(write=False) as conn:
+        job = conn.execute("SELECT status,quorum_conflict,replicas FROM verification_jobs").fetchone()
+    replicas = json.loads(job["replicas"])
+    assert job["status"] == "DONE" and job["quorum_conflict"] == 0
+    assert len(replicas) == 2
+    assert replicas[0]["lean_error_digest"] == replicas[1]["lean_error_digest"]
+    assert len(replicas[0]["lean_error_digest"]) == 300
+    assert not replicas[0]["lean_error_digest"].startswith(PREFIX)
 
 
 def test_env_fault_retries_defer_then_fail_with_async_submission(db, monkeypatch):
@@ -179,3 +310,56 @@ def test_env_fault_retries_defer_then_fail_with_async_submission(db, monkeypatch
     assert submission[0] == "FAILED"
     assert [row[0] for row in attempts] == ["ENV_FAULT", "ENV_FAULT"]
     assert pool.pool_status()["jobs"]["QUEUED"] == 0
+
+
+@pytest.mark.parametrize("value", ["not-a-number", "0", "-2"])
+def test_invalid_env_fault_limit_uses_safe_default(monkeypatch, value):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", value)
+    assert env_fault_attempt_limit(3) == 6
+
+
+@pytest.mark.parametrize("status", ["QUEUED", "CLAIMED"])
+def test_reclaim_terminates_deferred_jobs_at_env_fault_cap(db, monkeypatch, status):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    now = time.time()
+    service = ProofMeshService(db, Verifier("mock"))
+    service.create_task("Conjectures.Demo.EnvFaultReclaim", "True", task_id="reclaim", root_node_id="root")
+    lease = service.claim_node("root", "alice", model_id="gpt-5.4")
+    fault = VerifyResult.failure("mock", "docker: Cannot connect to the Docker daemon")
+    fault.execution_class = "ENV_FAULT"
+    fault.retryable = True
+    fault.counts_toward_job_outcome = False
+    env_result = json.dumps(fault.receipt(provenance=True))
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO submission_attempts(operation,member_id,agent_id,node_id,lease_epoch,
+            submission_id,request_digest,state,created_at,updated_at)
+            VALUES('submit_proof','alice','alice','root',?,'first','digest','QUEUED',?,?)""",
+                     (lease["lease_epoch"], now, now))
+        attempts = 3 if status == "CLAIMED" else 2
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,created_at,
+            max_attempts,status,attempts,lease_epoch,lease_expires_at,started_at,expires_at,result_json,execution_class,
+            submission_operation,submission_member_id,submission_agent_id,node_id,submission_lease_epoch,
+            submission_id,submission_request_digest)
+            VALUES('reclaim-cap','L1','mock',?,?,?,1,?,?,?,?,?,NULL,?,'ENV_FAULT',
+                'submit_proof','alice','alice','root',?,'first','digest')""",
+                     (SOURCE, SIGNATURE, now, status, attempts, attempts,
+                      now - 1 if status == "CLAIMED" else None, now - 10,
+                      json.dumps(fault.receipt()), lease["lease_epoch"]))
+        for epoch in (1, 2):
+            conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,wait_seconds,retry,
+                finished_at,execution_class,retryable,counts_toward_job_outcome,env_result_json)
+                VALUES('reclaim-cap',?,?,0,1,?,'ENV_FAULT',1,0,?)""",
+                         (epoch, f"worker-{epoch}", now - 1, env_result))
+        if status == "CLAIMED":
+            conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,wait_seconds,retry)
+                VALUES('reclaim-cap',3,'worker-3',0,1)""")
+
+    assert db.reclaim_expired_verification_jobs(now + 1) == (2 if status == "CLAIMED" else 1)
+
+    with db.transaction(write=False) as conn:
+        job = conn.execute("SELECT status,source,completed_at,execution_class,result_json FROM verification_jobs").fetchone()
+        submission = conn.execute("SELECT state FROM submission_attempts").fetchone()
+    assert job["status"] == "FAILED" and job["source"] == "" and job["completed_at"] is not None
+    assert job["execution_class"] == "ENV_FAULT"
+    assert json.loads(job["result_json"])["execution_class"] == "ENV_FAULT"
+    assert submission[0] == "FAILED"

@@ -589,9 +589,12 @@ DEFERRED_VERIFICATION = "expires_at IS NULL AND result_json IS NOT NULL"
 
 def env_fault_attempt_limit(max_attempts):
     """Keep the legacy retry budget, but bound repeated environment faults."""
-    configured = int(os.getenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "6"))
+    try:
+        configured = int(os.getenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "6"))
+    except (TypeError, ValueError):
+        configured = 6
     if configured < 1:
-        raise ValueError("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS must be positive")
+        configured = 6
     return max(configured, max_attempts)
 
 
@@ -1070,6 +1073,13 @@ class ProofMeshDB:
                 FROM verification_jobs
                 WHERE (status='CLAIMED' AND lease_expires_at<=? AND NOT {can_retry})
                    OR (status='QUEUED' AND expires_at IS NOT NULL AND expires_at<=?)""", (now, now)).fetchall()
+            exhausted_ids = {job["job_id"] for job in exhausted}
+            for job in conn.execute(f"""SELECT job_id,kind,backend,status,max_attempts
+                    FROM verification_jobs WHERE status='QUEUED' AND {DEFERRED_VERIFICATION}"""):
+                if (job["job_id"] not in exhausted_ids
+                        and env_fault_attempt_count(conn, job["job_id"]) >= env_fault_attempt_limit(job["max_attempts"])):
+                    exhausted.append(job)
+                    exhausted_ids.add(job["job_id"])
             for job in exhausted:
                 backend = "docker" if job["kind"] == "L2" else job["backend"]
                 reason = ("verification job expired in queue" if job["status"] == "QUEUED"

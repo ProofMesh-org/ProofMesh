@@ -519,7 +519,12 @@ def _missing_import_module(result, source):
 
 
 def _inventory_has_root_package(capabilities, kind, module):
-    field = "l2_modules" if kind == "L2" else "modules"
+    if kind == "L2":
+        field, mathlib_flag = "l2_modules", "selfcheck_l2_mathlib_available"
+    elif kind == "CERTIFICATE":
+        field, mathlib_flag = "certificate_modules", None
+    else:
+        field, mathlib_flag = "modules", "mathlib_available"
     inventory = capabilities.get(field)
     inventory = set(inventory) if isinstance(inventory, list) else set()
     if module in inventory:
@@ -527,8 +532,8 @@ def _inventory_has_root_package(capabilities, kind, module):
     root = module.partition(".")[0]
     if module == root:
         return root in inventory
-    return root in inventory or (root == "Mathlib" and bool(
-        capabilities.get("mathlib_available") or capabilities.get("mathlib_rev")))
+    return root in inventory or (root == "Mathlib" and mathlib_flag is not None
+                                 and capabilities.get(mathlib_flag) is True)
 
 
 def _reclassify_legacy_missing_import(conn, job, result, worker_id):
@@ -559,7 +564,8 @@ def _reclassify_legacy_missing_import(conn, job, result, worker_id):
     prefix = "verifier dependency missing: "
     result.diagnostic = (result.diagnostic or "").removeprefix(prefix)
     result.errors = [error.removeprefix(prefix) for error in result.errors]
-    result.lean_error_digest = (result.lean_error_digest or "").removeprefix(prefix)
+    digest_source = "\n".join(result.errors) or result.diagnostic
+    result.lean_error_digest = " ".join(digest_source.split())[:300]
     result.compiler_checked = True
     result.execution_class = "LEAN_DIAG"
     result.retryable = False
