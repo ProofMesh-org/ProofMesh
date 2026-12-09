@@ -18,7 +18,6 @@ from urllib.parse import urlsplit
 from .attribution import normalize_model_id
 from .clients import normalize_url
 from .instances import MAX_INSTANCES
-from .rpc import PROVER_TOOLS
 
 POLL_SECONDS = 5
 API = "/api/me/agents"
@@ -72,6 +71,7 @@ def stdio_slot(url, token, slot):
 
 
 def client_command(program, client, model, url):
+    from .rpc import PROVER_TOOLS  # Lazy: the stdio slot path must not load the Host runtime.
     endpoint = normalize_url(url)
     tools = sorted(PROVER_TOOLS)
     if client == "codex":

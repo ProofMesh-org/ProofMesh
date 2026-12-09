@@ -12,11 +12,10 @@ from . import __version__
 from .attribution import HARNESS_NAMES, canonical_member
 from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_presence
 from .exploration import REPORT_CATEGORIES, handoff_only, research_session
+from .jsonrpc import HOST_UPGRADE_MESSAGE, error
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .service import DISPATCH_PAUSE_CATEGORIES, ProofMeshService, agent_identifier, authenticated_as
 from .signatures import MAX_RESULTS
-
-HOST_UPGRADE_MESSAGE = "Host upgrade in progress"
 
 DECOMPOSITION_GUIDANCE = (
     "Before decomposing, call get_decomposition_guide. Establish the mathematical route, "
@@ -377,10 +376,6 @@ def tools_fingerprint(role="planner", allow_agent_approve_replan=False, explorat
     definitions = [tool_definition(name) for name in sorted(tools_for_role(role, allow_agent_approve_replan, exploration, can_create_tasks))]
     encoded = json.dumps(definitions, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(encoded).hexdigest()[:16]
-
-
-def error(rpc_id, code, message):
-    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
 def record_tool_presence(service, member, role, roles, action):

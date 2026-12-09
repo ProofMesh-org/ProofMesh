@@ -7,10 +7,11 @@ import re
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import Request, HTTPRedirectHandler
+from urllib.request import Request
 
 from .db import ProofMeshDB
 from .http_transport import build_opener
+from .jsonrpc import NoRedirect
 from .service import MODULE, ProofMeshService, module_names, proposition, task_identifier
 from .verifier import Verifier
 
@@ -34,11 +35,6 @@ def public_gap(gap):
     return dict(task_id=task_identifier(gap["id"]), module_name=module,
                 frozen_statement=proposition(normalize_goldbach_statement(gap["statement"]), imports),
                 imports=imports)
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def main(argv=None):

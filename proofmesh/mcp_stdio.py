@@ -17,13 +17,9 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from .db import ProofMeshDB
 from .http_transport import build_opener
-from .host_drain import (MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, maintenance_marker)
-from .import_gap import NoRedirect
-from .rpc import HOST_UPGRADE_MESSAGE, dispatch, error
-from .service import ProofMeshService
-from .verifier import Verifier
+from .jsonrpc import (HOST_UPGRADE_MESSAGE, MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, NoRedirect,
+                      error)
 
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
                   "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration", "renew_exploration",
@@ -266,7 +262,10 @@ def main():
     leases = LeaseTracker()
     service = None
     db = None
-    maintenance = maintenance_marker(args.db) if args.db else None
+    maintenance = None
+    if args.db:
+        from .host_drain import maintenance_marker
+        maintenance = maintenance_marker(args.db)
     lifecycle = ExitStack()
 
     def terminate(signum, frame):
@@ -300,6 +299,9 @@ def main():
                     params = message.get("params") if isinstance(message, dict) else None
                     maintenance_blocked = maintenance is not None and maintenance.exists()
                     if args.db and not maintenance_blocked and db is None:
+                        from .db import ProofMeshDB
+                        from .service import ProofMeshService
+                        from .verifier import Verifier
                         db = ProofMeshDB(args.db)
                         service = ProofMeshService(db, Verifier(args.verifier_backend),
                                                    import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
@@ -323,6 +325,7 @@ def main():
                         budget_message = budget_exceeded_message(args, started, calls, "exploration" in name)
                         response = error(message["id"], -32010, budget_message) if "id" in message else None
                     elif service:
+                        from .rpc import dispatch
                         response = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
                     else:
                         response, meta = remote(args.url, args.token, message)
@@ -360,6 +363,7 @@ def main():
                     "submission_id": "auto-release-" + uuid.uuid4().hex[:16]}}}
             try:
                 if service:
+                    from .rpc import dispatch
                     reply = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
                 else:
                     reply, _ = remote(args.url, args.token, message, timeout=15)

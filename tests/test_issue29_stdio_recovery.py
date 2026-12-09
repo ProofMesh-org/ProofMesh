@@ -87,7 +87,7 @@ def test_local_stdio_maintenance_blocks_database_access(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["mcp_stdio", "--db", str(path), "--verifier-backend", "mock"])
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(source, encoding="utf-8"))
     monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(output, encoding="utf-8"))
-    monkeypatch.setattr(mcp_stdio, "ProofMeshDB", lambda _path: pytest.fail("maintenance opened the database"))
+    monkeypatch.setattr("proofmesh.db.ProofMeshDB", lambda _path: pytest.fail("maintenance opened the database"))
 
     mcp_stdio.main()
 

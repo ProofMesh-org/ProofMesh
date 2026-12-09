@@ -9,10 +9,9 @@ import threading
 import time
 
 from . import __version__
+from .jsonrpc import MAINTENANCE_ERROR, MAINTENANCE_MESSAGE
 
 
-MAINTENANCE_ERROR = "host_maintenance"
-MAINTENANCE_MESSAGE = "Host is under maintenance."
 MAINTENANCE_HTML = (
     "<!doctype html><html lang=zh-CN><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
