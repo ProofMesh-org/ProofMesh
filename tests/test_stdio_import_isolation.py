@@ -31,3 +31,11 @@ def test_importing_mcp_stdio_does_not_load_host_runtime():
 
     assert "proofmesh.mcp_stdio" in loaded
     assert loaded.isdisjoint(FORBIDDEN_MODULES), sorted(loaded & FORBIDDEN_MODULES)
+
+
+def test_client_archive_lists_every_package_module():
+    from proofmesh import client_download
+
+    package = Path(__file__).resolve().parents[1] / "proofmesh"
+    modules = {path.stem for path in package.glob("*.py")}
+    assert modules <= set(client_download.MODULES), sorted(modules - set(client_download.MODULES))
