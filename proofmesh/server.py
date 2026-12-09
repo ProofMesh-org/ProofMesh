@@ -19,24 +19,22 @@ from copy import copy
 from collections import Counter, deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from . import broadcasts
 from . import __version__
-from . import device_auth, github_auth, github_view
+from . import device_auth, github_auth
 from http.cookies import CookieError, SimpleCookie
 from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
 from .capacity import Capacity
-from .dashboard import render, render_join_guide
 from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
 from .instances import SESSION_PREFIX
 from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
                           research_session, transport_identity_check)
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
-from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_HTML, MAINTENANCE_MESSAGE, UpgradeControl,
+from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, UpgradeControl,
                          maintenance_marker, startup_phase)
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
@@ -127,33 +125,6 @@ class Handler(BaseHTTPRequestHandler):
             if self.request_slot is not None:
                 self.request_slot.release()
 
-    def _wants_maintenance_html(self, path):
-        if self.command != "GET":
-            return False
-        if path == "/mcp" or path.startswith(("/api/", "/auth/github/session")):
-            return False
-        # Only an explicitly accepted HTML media range opts into the browser page.
-        # In particular, a client may mention text/html with q=0 to reject it.
-        for media_range in (self.headers.get("Accept") or "").split(","):
-            media_type, *parameters = media_range.split(";")
-            if media_type.strip().lower() != "text/html":
-                continue
-            quality = 1.0
-            for parameter in parameters:
-                name, separator, value = parameter.strip().partition("=")
-                if name.strip().lower() == "q":
-                    if not separator:
-                        quality = 0.0
-                    else:
-                        try:
-                            quality = float(value.strip().strip('"'))
-                        except ValueError:
-                            quality = 0.0
-                    break
-            if 0.0 < quality <= 1.0:
-                return True
-        return False
-
     def parse_request(self):
         if not super().parse_request():
             return False
@@ -161,10 +132,7 @@ class Handler(BaseHTTPRequestHandler):
         marker = self.server.maintenance_marker
         if marker is not None and marker.exists():
             self.close_connection = True
-            if self._wants_maintenance_html(path):
-                self.reply(503, MAINTENANCE_HTML, html=True)
-            else:
-                self.reply(503, {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE})
+            self.reply(503, {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE})
             return False
         worker = ((self.command == "POST" and path.startswith("/api/verifiers/"))
                   or (self.command == "GET" and (path == "/api/verifiers/admission"
@@ -238,15 +206,15 @@ class Handler(BaseHTTPRequestHandler):
                 return True
         return False
 
-    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None, location=None):
+    def reply(self, status, value=None, *, mcp=False, retry=False, content_type=None, cookie=None, etag=None, location=None):
         self._response_started = True
         if isinstance(value, bytes):
             data = value
         elif value is None:
             data = b""
         else:
-            data = (value if html else json.dumps(value, ensure_ascii=False)).encode()
-        resolved_type = content_type or (("text/html" if html else "application/json") + "; charset=utf-8")
+            data = json.dumps(value, ensure_ascii=False).encode()
+        resolved_type = content_type or "application/json; charset=utf-8"
         compressible = resolved_type.startswith(("application/json", "text/"))
         compressed = False
         if (status != 304 and compressible and len(data) >= 1024
@@ -277,10 +245,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        if html:
-            avatar_policy = "img-src 'self' https://avatars.githubusercontent.com; " if urlsplit(self.path).path == "/auth/github/account" else ""
-            self.send_header("Content-Security-Policy", avatar_policy + "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-                             "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
         if mcp:
             self.send_header("X-ProofMesh-Version", __version__)
             self.send_header("X-ProofMesh-Tools-Hash", self.tool_hash())
@@ -547,10 +511,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "GitHub login is disabled"})
         if path == "/auth/github/session":
             return self.reply(200, self.github_session_status())
-        if path == "/auth/github/account":
-            if self._redirect_to_canonical_origin(path):
-                return
-            return self.reply(200, github_view.ACCOUNT, html=True)
         if path == "/auth/github/start":
             if self._redirect_to_canonical_origin(path):
                 return
@@ -600,60 +560,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route_get(self):
         path = urlsplit(self.path).path
-        if path in ("/install.sh", "/install.ps1", "/client.pyz", "/client.pyz.sha256"):
-            from . import client_download
-            if not self.server.github:
-                return self.reply(404, {"error": "configure GitHub login first"})
-            if path == "/client.pyz":
-                return self.reply(200, client_download.archive(), content_type="application/octet-stream")
-            if path == "/client.pyz.sha256":
-                return self.reply(200, (client_download.sha256() + "\n").encode(), content_type="text/plain")
-            try:
-                script = client_download.installer(path[1:], self.server.github.origin)
-            except ValueError as exc:
-                return self.reply(400, {"error": str(exc)})
-            return self.reply(200, script.encode(), content_type="text/plain")
-        if path.startswith("/auth/github/"):
+        if path in ("/auth/github/session", "/auth/github/start", "/auth/github/callback"):
             return self.github_login(path)
-        if path.startswith("/static/workbench/"):
-            name = path.removeprefix("/static/workbench/")
-            content_type = {
-                "markdown-it.min.js": "text/javascript",
-                "katex.min.js": "text/javascript",
-                "katex.min.css": "text/css",
-            }.get(name)
-            if re.fullmatch(r"fonts/KaTeX_[A-Za-z0-9-]+\.(woff2?|ttf)", name):
-                content_type = "font/" + name.rsplit(".", 1)[1]
-            if content_type:
-                asset = files(__package__).joinpath("static", "workbench", *name.split("/"))
-                if asset.is_file():
-                    return self.reply(200, asset.read_bytes(), content_type=content_type)
-            return self.reply(404, {"error": "unknown WorkBench asset"})
+        if path not in ("/metrics", "/mcp") and not path.startswith("/api/"):
+            return self.reply(404, {"error": "not found"})
         service = self.server.service
-        if path in ("/admin", "/join", "/join/form", "/", "/live", "/status"):
-            if path in ("/join", "/join/form") and self._redirect_to_canonical_origin(path):
-                return
-            remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
-            installer_origin = self.server.github.origin if self.server.github else None
-            if path == "/join":
-                return self.reply(200, render_join_guide(remote_verifier, installer_origin), html=True)
-            session = self.github_session_status()
-            options = dict(remote_verifier=remote_verifier, github=bool(self.server.github), installer_origin=installer_origin,
-                           tokenless_workbench=not self.server.private_api_requires_credentials(),
-                           github_username=session["login"], github_bound=session["bound"],
-                           admin_credential_configured=getattr(self.server, "admin_credential_configured", True))
-            # The public shell can display the signed-in username. Its API calls authorize team data.
-            if path in ("/admin", "/join/form"):
-                show_meta = path == "/join/form" and self.server.public_dashboard and service.metacognition_enabled
-                return self.reply(200, render(show_meta, **options), html=True)
-            public_shell = self.server.public_dashboard or not self.server.has_any_invites()
-            # A browser navigation cannot attach the Bearer header until the login UI has loaded.
-            if (not public_shell and not self.headers.get("Authorization")
-                    and "text/html" in self.headers.get("Accept", "")):
-                return self.reply(200, render(False, **options), html=True)
-            if (self.headers.get("Authorization") or not public_shell) and not self.allowed():
-                return
-            return self.reply(200, render(service.metacognition_enabled, **options), html=True)
+        if path == "/api/web/bootstrap":
+            return self.reply(200, {
+                "github_login": bool(self.server.github),
+                "public_dashboard": self.server.public_dashboard,
+                "tokenless_workbench": not self.server.private_api_requires_credentials(),
+                "remote_verifier": getattr(service.verifier, "mode", "local") == "remote",
+                "public_metacognition": bool(self.server.public_dashboard and service.metacognition_enabled),
+                "installer_origin": self.server.github.origin if self.server.github else None,
+                "admin_credential_configured": self.server.admin_credential_configured,
+            })
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
         if not self.allowed(public_live=public_live or path in ("/api/models/tiers", "/api/site-notices")):
@@ -806,7 +727,8 @@ class Handler(BaseHTTPRequestHandler):
                                     **({"allow_agent_approve_replan": True} if self.server.service.replan_approval != "host" else {}),
                                     **({"allow_planner_adopt": True} if service.exploration_approval != "host" else {}),
                                     **({"planner_configures_exploration": True} if service.exploration_access != "host" else {}),
-                                    "role": self.role, "roles": sorted(self.roles), "member_id": self.member_id})
+                                    "role": self.role, "roles": sorted(self.roles), "member_id": self.member_id,
+                                    **({"metacognition": True} if service.metacognition_enabled else {})})
         if path == "/api/leaderboard":
             return self.reply(200, service.get_leaderboard())
         if path == "/api/tasks":

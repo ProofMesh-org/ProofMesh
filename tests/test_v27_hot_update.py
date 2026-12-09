@@ -222,21 +222,6 @@ def test_cli_discovery_and_local_source(svc, monkeypatch, tmp_path, capsys):
     assert "requires" in capsys.readouterr().err
 
 
-def test_stdio_hot_tool_list(svc, monkeypatch):
-    hashes = iter(["a", "b", "b", "c", "c", "d"])
-    monkeypatch.setattr(server, "tools_fingerprint", lambda *args: next(hashes))
-    messages = [rpc("initialize"), rpc("ping"), rpc("ping"), rpc("tools/list"), rpc("ping"),
-                rpc("notifications/initialized", id=None)]
-    with team_server(svc) as base:
-        proxy = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp"],
-                               input="".join(json.dumps(msg) + "\n" for msg in messages), text=True,
-                               capture_output=True, timeout=10, check=True)
-    lines = [json.loads(line) for line in proxy.stdout.splitlines()]
-    note = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
-    assert [i for i, line in enumerate(lines) if line == note] == [2, 6]
-    assert ["result" in line for line in lines if line != note] == [True] * 5
-
-
 def test_public_cache(svc, monkeypatch):
     keys, tokens = roster(peer="prover")
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")

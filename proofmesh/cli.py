@@ -24,7 +24,6 @@ from urllib.request import Request
 from . import __version__, goldbach, import_gap, server, updater, worker
 from .http_transport import build_opener
 from .admission import IMAGE, digest, validate_host_url
-from . import clients as client_adapters
 from .dispatch_trial import analyze_trial
 from .dispatch_replay import replay_dispatch
 from .attribution import normalize_model_id
@@ -44,22 +43,6 @@ from .verifier_pool import pool_status
 
 def print_json(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
-
-
-def mcp_config_health(path):
-    """Check a JSON MCP client config; Go-based clients reject a leading UTF-8 BOM."""
-    path = path.expanduser()
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        return False, f"cannot read {path}: {exc}"
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return False, f"{path} starts with a UTF-8 BOM; save it as UTF-8 without BOM"
-    try:
-        json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        return False, f"{path} is not valid UTF-8 JSON: {exc}"
-    return True, f"{path} is UTF-8 JSON without BOM"
 
 
 def doctor(args):
@@ -118,9 +101,6 @@ def doctor(args):
     required.add("python")
     if "lean_project" in required:
         required.update(("pinned_4.36.0", "mathlib_cache"))
-    if args.mcp_config:
-        check("mcp_config", *mcp_config_health(args.mcp_config))
-        required.add("mcp_config")
     for name, source in sources.items():
         checks[name]["source"] = source
     ok = all(checks[name]["ok"] for name in required)
@@ -289,18 +269,12 @@ def notes(args):
     options = {key: getattr(args, key) for key in ("kind", "node_id", "content", "limit", "since_id")
                if getattr(args, key, None) is not None}
     post = args.action == "post"
-    if args.url:
-        path = "/api/tasks/" + quote(args.task_id, safe="") + "/notes"
-        if not post and options:
-            path += "?" + urlencode(options)
-        result = request_json(args, path, options if post else None)
-    else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
-        with closing(ProofMeshDB(args.db)) as db:
-            service = ProofMeshService(db, Verifier("mock"))
-            method = service.post_note if post else service.list_notes
-            result = method(args.task_id, **options)
+    if not args.db.is_file():
+        raise ValueError(f"database does not exist: {args.db}")
+    with closing(ProofMeshDB(args.db)) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        method = service.post_note if post else service.list_notes
+        result = method(args.task_id, **options)
     if args.json:
         print_json(result)
     else:
@@ -311,43 +285,35 @@ def notes(args):
 
 def proposals(args):
     listing = args.action == "list"
-    path = "/api/tasks/" + quote(args.task_id, safe="") + "/proposals"
     data = None
-    if listing:
-        if args.status:
-            path += "?" + urlencode({"status": args.status})
-    else:
+    if not listing:
         pid = args.proposal_id or args.identifier
         if not pid or (args.proposal_id and args.identifier):
             raise ValueError("specify one proposal ID")
-        path += "/" + quote(pid, safe="") + "/review"
         data = dict(decision=args.action, review_note=args.review_note,
                     small_case=args.small_case, counterexample=args.counterexample)
-    if args.url:
-        result = request_json(args, path, data)
-    else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
-        with closing(ProofMeshDB(args.db)) as db:
-            with db.transaction(write=False) as conn:
-                task = conn.execute("SELECT backend FROM tasks WHERE task_id=?", (args.task_id,)).fetchone()
-                if not task:
-                    raise ValueError("unknown task")
-                if not listing and not conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
-                                                    (args.task_id, pid)).fetchone():
-                    raise ValueError("unknown proposal for task")
-            if listing:
-                verifier = Verifier(task["backend"])
-            else:
-                unsafe = bool(getattr(args, "unsafe_host_l1", False))
-                verifier = Verifier(task["backend"], project_dir=getattr(args, "lean_project", None),
-                                    l1_sandbox=getattr(args, "l1_sandbox", None),
-                                    l1_image=getattr(args, "l1_image", None),
-                                    unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe,
-                                    allow_unsafe_host_env=False)
-            service = ProofMeshService(db, verifier)
-            result = (service.list_replan_proposals(args.task_id, args.status) if listing
-                      else service.review_replan_proposal(pid, **data))
+    if not args.db.is_file():
+        raise ValueError(f"database does not exist: {args.db}")
+    with closing(ProofMeshDB(args.db)) as db:
+        with db.transaction(write=False) as conn:
+            task = conn.execute("SELECT backend FROM tasks WHERE task_id=?", (args.task_id,)).fetchone()
+            if not task:
+                raise ValueError("unknown task")
+            if not listing and not conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
+                                                (args.task_id, pid)).fetchone():
+                raise ValueError("unknown proposal for task")
+        if listing:
+            verifier = Verifier(task["backend"])
+        else:
+            unsafe = bool(getattr(args, "unsafe_host_l1", False))
+            verifier = Verifier(task["backend"], project_dir=getattr(args, "lean_project", None),
+                                l1_sandbox=getattr(args, "l1_sandbox", None),
+                                l1_image=getattr(args, "l1_image", None),
+                                unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe,
+                                allow_unsafe_host_env=False)
+        service = ProofMeshService(db, verifier)
+        result = (service.list_replan_proposals(args.task_id, args.status) if listing
+                  else service.review_replan_proposal(pid, **data))
     if args.json:
         print_json(result)
     else:
@@ -459,37 +425,6 @@ def read_payload(args, resource=""):
     task = getattr(args, "task_id", None)
     if not resource and task is not None and getattr(args, "ready_only", False):
         raise ValueError("--ready-only applies only to the task catalogue; omit task_id")
-    if args.url:
-        paths = {"live": "/api/cluster/live", "verifiers": "/api/verifiers", "leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
-        path = paths.get(resource, "/api/tasks")
-        if task is not None:
-            path += "/" + quote(task, safe="")
-        if resource and task is not None:
-            path += "/" + resource
-        if resource == "dispatch-queue":
-            params = {"model_id": args.model_id, "limit": args.limit}
-            if getattr(args, "ready_only", False):
-                params["ready_only"] = "true"
-            path += "?" + urlencode(params)
-        elif not resource and task is None and getattr(args, "ready_only", False):
-            path += "?" + urlencode({"ready_only": "true"})
-        if resource == "metacognition":
-            path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
-        if resource == "reflect":
-            params = {"max_findings": getattr(args, "max_findings", 3)}
-            if getattr(args, "node_id", None):
-                params["node_id"] = args.node_id
-            if getattr(args, "has_human_lead", None) is not None:
-                params["has_human_lead"] = "true" if args.has_human_lead else "false"
-            path += "?" + urlencode(params)
-        if resource == "live" and not args.token:
-            try:
-                return request_json(args, path + "?public=0")
-            except HTTPError as exc:
-                if exc.code != 401:
-                    raise
-                exc.close()
-        return request_json(args, path)
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
     import_signature_index = getattr(args, "import_signature_index", None)
@@ -636,17 +571,9 @@ def live(args):
 
 
 def tiers(args):
-    endpoint = "/api/models/tiers"
     models = [normalize_model_id(model) for model in args.models]
-    if args.url:
-        if models:
-            result = [request_json(args, endpoint + "?" + urlencode({"model_id": model}))["classification"]
-                      for model in models]
-        else:
-            result = request_json(args, endpoint)
-    else:
-        overrides = load_tier_overrides(args.model_tiers_file or os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
-        result = [classify_model(model, overrides) for model in models] if models else tier_catalog_payload(overrides)
+    overrides = load_tier_overrides(args.model_tiers_file or os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
+    result = [classify_model(model, overrides) for model in models] if models else tier_catalog_payload(overrides)
     if args.json:
         print_json(result)
     elif models:
@@ -696,29 +623,23 @@ def dispatch_replay(args):
 def search_toolkit(args):
     options = dict(task_id=args.task_id, kind=args.kind, stage=args.stage,
                    only_importable=args.only_importable, limit=args.limit, offset=args.offset)
-    if args.url:
-        parameters = {"query": args.query}
-        parameters.update({key: value for key, value in options.items() if value is not None})
-        parameters["only_importable"] = "true" if args.only_importable else "false"
-        result = request_json(args, "/api/toolkit/search?" + urlencode(parameters))
+    if not args.db.is_file():
+        raise ValueError(f"database does not exist: {args.db}")
+    catalog = ToolkitCatalog(args.toolkit_catalog)
+    if not catalog.available:
+        result = catalog.unavailable(args.task_id)
     else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
-        catalog = ToolkitCatalog(args.toolkit_catalog)
-        if not catalog.available:
-            result = catalog.unavailable(args.task_id)
-        else:
-            task_id = None if args.task_id is None else task_identifier(string(args.task_id, "task_id", 512))
-            signatures = SignatureIndex(args.import_signature_index)
-            with closing(ProofMeshDB(args.db, read_only=True)) as db:
-                with db.transaction(write=False) as conn:
-                    task = load_task_scope(conn, task_id)
-                    result = catalog.search(
-                        args.query, task_id=task_id, kind=args.kind, stage=args.stage,
-                        only_importable=args.only_importable, limit=args.limit, offset=args.offset,
-                        annotate=lambda entry: annotate_entry(
-                            entry, task, signature_index_ready=lambda module: signature_index_ready(signatures, module)),
-                    )
+        task_id = None if args.task_id is None else task_identifier(string(args.task_id, "task_id", 512))
+        signatures = SignatureIndex(args.import_signature_index)
+        with closing(ProofMeshDB(args.db, read_only=True)) as db:
+            with db.transaction(write=False) as conn:
+                task = load_task_scope(conn, task_id)
+                result = catalog.search(
+                    args.query, task_id=task_id, kind=args.kind, stage=args.stage,
+                    only_importable=args.only_importable, limit=args.limit, offset=args.offset,
+                    annotate=lambda entry: annotate_entry(
+                        entry, task, signature_index_ready=lambda module: signature_index_ready(signatures, module)),
+                )
     if args.json:
         print_json(result)
     elif not result["available"]:
@@ -873,68 +794,6 @@ def audit_module_command(args):
     return 0
 
 
-def list_clients(args):
-    rows = [{"id": client.id, "label": client.label, "harness": client.harness_id,
-             "transport": client.transport, "config_path": client.config_path,
-             "scope": client.scope, "docs": client.docs}
-            for client in client_adapters.all_clients()]
-    if args.json:
-        print_json({"clients": rows})
-        return 0
-    id_width = max(len("ID"), *(len(row["id"]) for row in rows)) + 2
-    label_width = max(len("CLIENT"), *(len(row["label"]) for row in rows)) + 2
-    harness_width = max(len("HARNESS"), *(len(row["harness"]) for row in rows)) + 2
-    print(f"{'ID':<{id_width}}{'CLIENT':<{label_width}}{'HARNESS':<{harness_width}}{'MODE':<9}CONFIG")
-    for row in rows:
-        config = row["config_path"] + (f"（{row['scope']}）" if row["config_path"] else "")
-        print(f"{row['id']:<{id_width}}{row['label']:<{label_width}}{row['harness']:<{harness_width}}"
-              f"{row['transport']:<9}{config}")
-    if any(row["id"] != row["harness"] for row in rows):
-        print()
-        print("# HARNESS 是认领时 harness 参数应填的值，与 ID 不同处已按注册表映射")
-    return 0
-
-
-def connect(args):
-    client = client_adapters.find(args.client)
-    rendered = client_adapters.render(client, args.mode, url=args.url, token_env=args.token_env,
-                                      token_file=args.token_file)
-    payload = rendered["payload"]
-    if args.write:
-        if rendered["kind"] != "json" or isinstance(payload, str):
-            print(f"{client.id} does not use a JSON config file; --write supports JSON clients only",
-                  file=sys.stderr)
-            return 2
-        path = args.write.expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        try:
-            atomic_write(path, text, replace=args.force)
-        except FileExistsError:
-            print(f"{path} already exists; pass --force to overwrite it", file=sys.stderr)
-            return 2
-        print(path)
-        return 0
-    if args.json:
-        if rendered["kind"] == "argv":
-            print_json({"client": client.id, "kind": "command", "shell": args.shell, "command": payload})
-        else:
-            snippet = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2)
-            print_json({"client": client.id, "kind": rendered["kind"], "config_path": client.config_path,
-                        "scope": client.scope, "snippet": snippet})
-        return 0
-    if rendered["kind"] == "argv":
-        print(client_adapters.command_line(payload, args.shell))
-    else:
-        if client.config_path:
-            print(f"# {client.label}: 写入 {client_adapters.config_hint(client)}")
-        print(payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2))
-    if client.note:
-        print()
-        print(f"# {client.note}")
-    return 0
-
-
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -962,14 +821,6 @@ def main(argv=None):
     p.add_argument("state", choices=("on", "off", "status"))
     p.add_argument("--db", type=Path, default=Path("proofmesh.sqlite3"), help="running Host database path")
     p.set_defaults(run=set_maintenance)
-    from .provider import MAX_INSTANCES, provide
-    p = commands.add_parser("provide", help="run the independent Provers enabled in your dashboard")
-    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"), help="Host base URL")
-    p.add_argument("--client", choices=("codex", "claude-code"), required=True)
-    p.add_argument("--model", required=True, help="actual model ID to launch and report")
-    p.add_argument("--task", help="restrict these Provers to one task ID")
-    p.add_argument("--max-agents", type=int, default=MAX_INSTANCES, help="local process limit for this provider")
-    p.set_defaults(run=provide)
     p = commands.add_parser("dispatch-capture", help="capture available sessions and task work for offline replay")
     p.add_argument("--task-id", required=True)
     p.add_argument("--role", required=True, choices=("planner", "researcher", "prover", "verifier", "certificate"))
@@ -1017,10 +868,7 @@ def main(argv=None):
     p.set_defaults(run=upgrade)
     p = commands.add_parser("tiers", help="inspect the math capability rubric or classify models")
     p.add_argument("models", nargs="*")
-    source = p.add_mutually_exclusive_group()
-    source.add_argument("--url")
-    source.add_argument("--model-tiers-file", type=Path)
-    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--model-tiers-file", type=Path)
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=tiers)
     p = commands.add_parser("search-toolkit", help="search the optional offline toolkit and route-barrier catalogue")
@@ -1031,10 +879,7 @@ def main(argv=None):
     p.add_argument("--only-importable", action="store_true")
     p.add_argument("--limit", type=int, default=5)
     p.add_argument("--offset", type=int, default=0)
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--db", type=Path)
-    source.add_argument("--url")
-    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--db", type=Path, required=True)
     p.add_argument("--toolkit-catalog", type=Path, default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"))
     p.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
     p.add_argument("--json", action="store_true")
@@ -1042,28 +887,8 @@ def main(argv=None):
     p = commands.add_parser("doctor", help="inspect the verifier environment")
     add_local_options(p)
     p.add_argument("--write-config", type=Path)
-    p.add_argument("--mcp-config", type=Path,
-                   help="check a JSON MCP client config for a UTF-8 BOM or invalid JSON")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=doctor)
-    p = commands.add_parser("clients", help="list agent clients with documented MCP registration")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(run=list_clients)
-    p = commands.add_parser("connect", help="print the MCP registration snippet for one agent client")
-    p.add_argument("--client", required=True, help="client id from `proofmesh clients`")
-    p.add_argument("--url", default=os.getenv("PROOFMESH_URL") or client_adapters.DEFAULT_URL)
-    p.add_argument("--token-env", default=client_adapters.DEFAULT_TOKEN_ENV,
-                   help="environment variable holding the member token")
-    p.add_argument("--token-file", help="private file read by proofmesh-mcp-stdio in stdio mode")
-    p.add_argument("--mode", choices=client_adapters.MODES, help="override the preferred transport")
-    p.add_argument("--shell", choices=client_adapters.SHELLS,
-                   default="cmd" if sys.platform == "win32" else "posix",
-                   help="shell syntax for command output (default: this platform's shell)")
-    p.add_argument("--json", action="store_true")
-    p.add_argument("--write", type=Path, metavar="PATH",
-                   help="write a JSON client config to PATH as UTF-8 without BOM")
-    p.add_argument("--force", action="store_true", help="overwrite the --write target if it exists")
-    p.set_defaults(run=connect)
     p = commands.add_parser("init-tokens", help="generate private member credentials")
     p.add_argument("--planner")
     p.add_argument("--provers")
@@ -1080,10 +905,13 @@ def main(argv=None):
         operations = commands.add_parser(group).add_subparsers(dest="action", required=True)
         for action in actions:
             p = operations.add_parser(action)
-            source = p.add_mutually_exclusive_group(required=True)
-            source.add_argument("--db", type=Path)
-            source.add_argument("--url")
-            p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+            if group in ("invite", "tokens"):
+                source = p.add_mutually_exclusive_group(required=True)
+                source.add_argument("--db", type=Path)
+                source.add_argument("--url")
+                p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+            else:
+                p.add_argument("--db", type=Path, required=True)
             p.add_argument("--json", action="store_true")
             if group == "proposals":
                 p.add_argument("--task-id", required=True)
@@ -1148,10 +976,7 @@ def main(argv=None):
             p.add_argument("--import-signature-index", type=Path,
                            default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX") or None,
                            help="signature index for --db (default: PROOFMESH_IMPORT_SIGNATURE_INDEX)")
-        source = p.add_mutually_exclusive_group(required=True)
-        source.add_argument("--db", type=Path)
-        source.add_argument("--url", help="base URL of the ProofMesh server")
-        p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+        p.add_argument("--db", type=Path, required=True)
         if command == "export-merged":
             p.add_argument("--out", type=Path)
             p.add_argument("--check-axioms", action="store_true")

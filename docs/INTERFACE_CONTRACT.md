@@ -20,9 +20,12 @@
 | GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |
 | GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问 |
-| GET | `/client.pyz`、`/client.pyz.sha256` | 成员客户端包与校验和 |
+| GET | `/api/web/bootstrap` | 匿名首屏配置。布尔字段为 `github_login`、`public_dashboard`、`public_metacognition`、`tokenless_workbench`、`admin_credential_configured`、`remote_verifier`。`installer_origin` 为配置的规范来源或 null |
+| GET | `/auth/github/start`、`/auth/github/callback`、`/auth/github/session` | Host 提供 OAuth 跳转与会话。绑定账号使用同域 POST /auth/github/account |
 | POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
 | POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |
+
+同域网关将页面（包括 GET /auth/github/account）交给独立 Web；四个客户端安装与下载路径从同一外部发行目录提供。Host 直接访问页面和下载路径返回 404。私有功能与角色以受鉴权的 /api/health 及业务请求为准。
 
 ### 2.2 成员（登录后）
 | 方法 | 路径 |

@@ -308,15 +308,11 @@ def test_http_mcp_cli_and_console(svc, tmp_path, capsys):
         allowed = json.loads(http(base, "/mcp", request, planner)[1])["result"]
         assert json.loads(allowed["content"][0]["text"]) == board
         assert json.loads(http(base, "/mcp", request, prover)[1])["error"]["code"] == -32003
-        for source in (["--db", str(tmp_path / "board.db")], ["--url", base, "--token", prover]):
-            assert cli.main(["leaderboard", *source, "--json"]) == 0
-            assert json.loads(capsys.readouterr().out) == board
-            assert cli.main(["leaderboard", *source]) == 0
-            assert capsys.readouterr().out.rstrip() == board["leaderboard_markdown"]
-        page = http(base, "/")[1].decode()
-        assert all(label in page for label in ("本任务成员贡献", "全黑板成员贡献榜", "/api/leaderboard",
-                                               "探索 Token 与证明 Token 均由成员自报", "element('td', value)"))
-        assert member not in page and "innerHTML" not in page
+        source = ["--db", str(tmp_path / "board.db")]
+        assert cli.main(["leaderboard", *source, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == board
+        assert cli.main(["leaderboard", *source]) == 0
+        assert capsys.readouterr().out.rstrip() == board["leaderboard_markdown"]
     for tool in ("submit_proof", "submit_refinement", "save_checkpoint", "report_failure", "replan_node"):
         schema = tool_definition(tool)["inputSchema"]
         for key in ("tokens_used", "input_tokens", "output_tokens"):

@@ -15,7 +15,6 @@ from suite_helpers import case_context, mock_service
 from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh import __version__, cli
-from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
 from proofmesh.rpc import tools_fingerprint
@@ -349,15 +348,12 @@ def test_cli_api_and_console(service, tmp_path, capsys):
         assert exc.value.code == 401
         view = json.loads(http(base, "/api/dispatch/queue?model_id=gpt-5.4&required_tags=Mathlib&limit=1", token=key)[1])
         assert view["queue"][0]["owner_planner"] == "alice"
-        for source in (["--db", str(tmp_path / "board.db")], ["--url", base, "--token", key]):
-            assert cli.main(["dispatch-queue", *source, "--model-id", "gpt-5.4", "--json"]) == 0
-            assert json.loads(capsys.readouterr().out) == view
-            assert cli.main(["status", *source]) == 0
-            listing = capsys.readouterr().out
-            assert all(field in listing for field in ("owner=alice", "priority=10", "open=1", "leased=0"))
-    for expected in ("'/api/dispatch/queue'", "task.co_planners.includes(health.member_id)", "if (canManage)",
-                     "task.dispatch_enabled", "task.owner_planner", "调整优先级", "暂停派发"):
-        assert expected in PAGE
+        source = ["--db", str(tmp_path / "board.db")]
+        assert cli.main(["dispatch-queue", *source, "--model-id", "gpt-5.4", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == view
+        assert cli.main(["status", *source]) == 0
+        listing = capsys.readouterr().out
+        assert all(field in listing for field in ("owner=alice", "priority=10", "open=1", "leased=0"))
 
 
 def test_managed_rest_catalogue_combines_readiness_and_identity(service):

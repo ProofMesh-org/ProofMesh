@@ -253,9 +253,7 @@ def test_mcp_schema_http_and_cli_routes_are_available_to_all_roles(tmp_path, cap
                                                                "arguments": {"query": "barrier"}}),
                                     token=keys["prover"])[1])
             assert reply["result"]["isError"] is False
-            assert cli.main(["search-toolkit", "parity", "--url", base, "--token", keys["prover"],
-                             "--json"]) == 0
-            command_result = json.loads(capsys.readouterr().out)
+            command_result = json.loads(http(base, "/api/toolkit/search?query=parity", token=keys["prover"])[1])
             assert command_result["entries"][0]["id"] == "B01-parity-wall"
 
 

@@ -247,7 +247,7 @@ def test_lower_tier_skip_requires_a_real_eligible_hole(tmp_path):
 
 
 def test_registered_slot_capture_matches_claims_and_checkpoint_cooldown(tmp_path):
-    from proofmesh.provider import API, Connection
+    from test_v23_invites_and_hot_tokens import API, Connection
     from test_v03_planner_and_flex import success
 
     keys, tokens = roster(admin='admin', lead='planner')
@@ -287,7 +287,7 @@ def test_registered_slot_capture_matches_claims_and_checkpoint_cooldown(tmp_path
 
 def test_stale_or_revoked_issuer_excludes_only_affected_slot(tmp_path):
     from proofmesh.instances import HEARTBEAT_TTL
-    from proofmesh.provider import API, Connection
+    from test_v23_invites_and_hot_tokens import API, Connection
 
     keys, tokens = roster(admin='admin')
     with mock_service(tmp_path / 'board') as service, team_server(service, tokens) as base:

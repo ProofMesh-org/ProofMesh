@@ -13,7 +13,5 @@
 版本号与发布物逐环核对一致才算发版完成（#226 的教训：tag 内容落后于版本号，CLI 安装指引会指向不完整的代码）：
 
 1. `proofmesh/__init__.py` 的 `__version__` 与 `pyproject.toml` 的 `version` 在同一提交改为同一版本。
-2. tag `vX.Y.Z` 必须打在包含全部发布内容的提交上：`dashboard.CLI_INSTALL` 按 `__version__` 生成 `git+...@v{__version__}` 安装命令，tag 缺内容成员就会装到旧代码。
-3. README/docs 里手写的版本示例（`proofmesh upgrade --version ...`、`git+...@v...` 安装命令）不随 `__version__` 派生，发版时逐处核对。
-4. Host 经 `client_download.archive()` 服务 `/client.pyz` 与 `/client.pyz.sha256`，客户端归档是 Host 运行时代码的快照；发版前确认目标 Host 已部署待发布版本。
-5. 打 tag 后创建同名 GitHub Release 并置为 Latest：`proofmesh upgrade` 按 git tag 安装（`git+...@v{版本}`），Release 是通告面——Release 落后于 tag 时，浏览 releases 页的成员会误以为没有新版本。
+2. Host 与 Worker 的 tag 必须指向含全部引擎改动的提交。版本、安装源和 GitHub Release 对应同一提交。
+3. Web 与成员客户端独立发布。用匹配版本的外部制品验证 OAuth、安装入口和接口兼容性。

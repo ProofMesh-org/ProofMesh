@@ -68,15 +68,6 @@ def test_monitor_is_off_by_default():
         assert status == 200 and body["enabled"] is False
 
 
-def test_page_toggles_the_optional_block():
-    from proofmesh.dashboard import render
-
-    disabled, enabled = render(False), render(True)
-    assert "let PM_METACOGNITION = false;" in disabled
-    assert "let PM_METACOGNITION = true;" in enabled
-    assert "__PROOFMESH_METACOGNITION__" not in enabled
-
-
 def test_report_flags_missing_prediction_and_guidance(service):
     service.create_task(**task("tree"))
     report = service.get_metacognition_report("tree", detail="full")
@@ -280,17 +271,14 @@ def test_report_reuses_host_tier_overrides():
         assert report["nodes"][0]["claimed_tier"] == "A"
 
 
-def test_remote_cli_forwards_detail(service, capsys):
+def test_http_report_detail(service):
     service.create_task(**task("tree"))
     keys, tokens = roster(owner="planner")
     with team_server(service, tokens) as base:
-        for flags, expected_detail, expect_nodes in (
-                ([], "full", True),
-                (["--detail", "full"], "full", True),
-                (["--detail", "summary"], "summary", False)):
-            assert cli.main(["metacognition", "--url", base, "--token", keys["owner"], "tree",
-                             "--json", *flags]) == 0
-            report = json.loads(capsys.readouterr().out)
+        for query, expected_detail, expect_nodes in (
+                ("", "summary", False), ("?detail=full", "full", True), ("?detail=summary", "summary", False)):
+            code, report = request(base, "/api/tasks/tree/metacognition" + query, token=keys["owner"])
+            assert code == 200
             assert report["detail"] == expected_detail
             assert bool(report["nodes"]) is expect_nodes
 

@@ -21,10 +21,10 @@ proofmesh-host-upgrade = "proofmesh.host_upgrade:main"
 proofmesh-server = "proofmesh.server:main"
 proofmesh-goldbach-sync = "proofmesh.goldbach_sync:main"
 proofmesh-import-gap = "proofmesh.import_gap:main"
-proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
+proofmesh-engine-stdio = "proofmesh.mcp_stdio:main"
 
 [tool.setuptools.package-data]
-proofmesh = ["DECOMPOSITION_GUIDE.md", "export_signatures.lean", "dashboard.css", "installers/*.sh", "installers/*.ps1", "static/workbench/*", "static/workbench/fonts/*"]
+proofmesh = ["DECOMPOSITION_GUIDE.md", "export_signatures.lean"]
 
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]

@@ -10,8 +10,7 @@
 
 # If you also serve an IP or alias host alongside {$PROOFMESH_DOMAIN}, redirect it
 # to https://{$PROOFMESH_DOMAIN}{uri} here so browser sessions and __Host- cookies
-# stay on the canonical OAuth origin (the Host also redirects /join, /join/form and
-# /auth/github/{start,account} to PROOFMESH_ORIGIN as a defense-in-depth fallback).
+# stay on the canonical OAuth origin configured in PROOFMESH_ORIGIN.
 {$PROOFMESH_DOMAIN} {
     @polling path /api/cluster/live /api/verifiers
     encode @polling zstd gzip
@@ -36,5 +35,26 @@
     request_body {
         max_size 16777216
     }
-    reverse_proxy 127.0.0.1:8765
+    @engine path /api/* /mcp /metrics /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
+    handle @engine {
+        reverse_proxy 127.0.0.1:8765
+    }
+    @accountWrite {
+        path /auth/github/account
+        method POST
+    }
+    handle @accountWrite {
+        reverse_proxy 127.0.0.1:8765
+    }
+    # Stage all four artifacts from one Client release in this directory when
+    # device login is configured. Missing files return 404, including before rollout.
+    @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256
+    handle @client {
+        root * {$PROOFMESH_CLIENT_ROOT:/srv/proofmesh/client/current}
+        header Cache-Control "no-store"
+        file_server
+    }
+    handle {
+        reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}
+    }
 }

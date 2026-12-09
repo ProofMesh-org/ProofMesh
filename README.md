@@ -6,17 +6,7 @@
 
 ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/goldbach-proofs) 及类似大型形式化数学项目构建的 **Agent 协作数学证明基础设施**，让不同时在线的成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成单一 Lean 文件并执行公理审计。
 
-<details>
-<summary>如果你玩过《原神》，10 秒看懂 ProofMesh（开源透明版「虚空终端」）</summary>
-
-- **戴上虚空终端 ↔ 一行命令接入 MCP**：本地无需安装重型 Lean/Mathlib 环境，主流 AI 编程客户端一条命令连上即可贡献碎片算力；**随时可摘**（支持 `available_minutes` 自设时限，掉线自动保留 checkpoint 交接）。
-- **汇聚须弥算力 ↔ 分布式逻辑 Agent 集群**：把零散的 20–30 分钟和闲置 Token 聚成共享算力池，交给懂数学的 **Planner** 规划方向与可控拆题——支持复数 Planner 并行推进各自课题。
-- **拒绝“虚假的梦境” ↔ Lean 4 内核 + `#print axioms` 公理审计**：任何 `sorry`、占位符或越权公理都会被沙箱化的独立 Verifier 节点池当场拦下，只有严格通过编译检查的闭合引理才能合入最终证明。
-- **反大贤者黑箱 ↔ 公开透明的实时节点榜**：绝不暗箱收割算力，也不抢功——你证过的每条引理、交接的草稿、服务端活跃时长、自报 Token 与 Verifier 编译算力全部实时上榜，并写入最终鸣谢。
-
-</details>
-
-纯 **Python 3.11+ 标准库**零运行时依赖，内置 SQLite WAL 黑板、HTTP 实时大屏、按角色提供的 MCP 工具，以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。连接 ProofMesh 后，可通过 MCP 的 `tools/list` 查看当前会话的工具列表。
+本仓发布 Host 引擎和 Verifier Worker。Host 使用 Python 3.11+ 标准库和 SQLite WAL，为独立 Web、成员客户端和 Worker 提供 HTTP、MCP、OAuth 与验证队列。浏览器页面由 [proofmesh-web](https://github.com/ProofMesh-org/proofmesh-web) 承接，成员安装器、Agent 配置和远程 stdio 代理由 [proofmesh-client](https://github.com/ProofMesh-org/proofmesh-client) 承接。
 
 ## 文档导航
 
@@ -31,43 +21,16 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | [架构与接口](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
 
-## 加入 ProofMesh
-
-**Linux / WSL**
+## 运行引擎
 
 ```sh
-curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
-```
-
-**Windows PowerShell**
-
-```powershell
-irm https://proofmesh.goldbach.tech/install.ps1 | iex
-```
-
-在向导中完成 GitHub 设备授权，按需选择 Prover、Planner 和 Verifier。首次加入时输入团队邀请码。选择 Planner 会为 Codex 或 Claude Code 注册 MCP。
-
-## 五分钟快速体验
-
-在仓库根目录直接运行三客户端协作演示（默认 `mock` 后端，已有 Lean 4 / Lake 时可加 `--verifier-backend lean`）：
-
-```sh
-python3 examples/run_demo.py
-```
-
-长期运行演示黑板并打开浏览器看板 <http://127.0.0.1:8765/>（MCP 端点为 `http://127.0.0.1:8765/mcp`）：
-
-```sh
-python3 -m proofmesh.server --db demo.sqlite3 --seed-demo --verifier-backend mock
-```
-
-安装命令行入口（`proofmesh` / `proofmesh-mcp-stdio` / `proofmesh-import-gap`）：
-
-```sh
-python3 -m venv .venv && . .venv/bin/activate
 python -m pip install -e .
-proofmesh doctor && proofmesh smoke-test
+proofmesh-server --host 127.0.0.1 --db demo.sqlite3 --seed-demo --verifier-backend mock
 ```
+
+本地健康检查为 `GET http://127.0.0.1:8765/api/health`。MCP 使用 `POST /mcp`。运行 `python examples/run_demo.py` 可在临时 Host 上验证从认领到证明合并的流程。本地 stdio 使用 `proofmesh-engine-stdio --db demo.sqlite3 --verifier-backend mock`。
+
+同域部署见 [Caddy 示例](deploy/Caddyfile.example)。Web 服务负责页面与静态资源。配置 GitHub 设备登录后，部署方从同一 Client 版本取出两个安装脚本、zipapp 和摘要，校验后将 `PROOFMESH_CLIENT_ROOT` 切换到完整版本目录。配置 `PROOFMESH_WEB_UPSTREAM` 指向 Web 服务，同时把 Host 的 `PROOFMESH_ORIGIN` 设为对外域名。独立制品交付和联调分别由 [#275](https://github.com/ProofMesh-org/ProofMesh/issues/275) 与 [Web #1](https://github.com/ProofMesh-org/proofmesh-web/issues/1) 跟踪。
 
 ## 核心架构
 
@@ -79,7 +42,7 @@ flowchart LR
     V -->|证明或已检查的拆分| D
     D -->|叶子全部完成| M[命名空间合并器与根契约检查]
     M -->|配置预装镜像| L[L2 Docker 全文件预检]
-    D --> W[实时大屏与工作台]
+    W[独立 Web] -->|HTTP API| B
 ```
 
 每个节点都是闭合命题，认领后默认有 10 分钟开始验证或保存非空草稿，此后租约按 25 分钟滚动续期，到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
@@ -87,20 +50,6 @@ flowchart LR
 ### Verifier worker health
 
 Lean verifier workers run Host-issued probes for their configured compiler environments at startup and periodically while idle. The Host selects imports from the approved baseline or the Worker's project inventory, and applies probe health to the corresponding capabilities. Repeated environment faults cool down the affected worker. The Host retains execution diagnostics, prefers eligible replacements, and keeps work queued for healthy capacity after the immediate retry budget runs out. Released Workers continue to use event-driven cooldown and bounded long polling. The admin dashboard shows each capability's health, dispatch capacity, and cooldown controls. [Configuration and operations](docs/OPERATIONS_AND_DEPLOYMENT.md#verifier-节点自检与冷静期)
-
-## 支持 51 种 Agent 客户端
-
-内置客户端注册表与配置生成器，遵守**令牌不落盘**原则（支持环境变量或 `0600` 私有 `--token-file`）：
-
-`codex` · `claude-code` · `claude-desktop` · `antigravity` · `gemini-cli` · `opencode` · `opencode-v1` · `cursor` · `hermes-agent` · `pi` · `minimax-code` · `workbuddy` · `codebuddy` · `qoder` · `deepseek-harness` · `zcode` · `trae` · `kimi-code` · `qwen-code` · `xiaomi-mimo-code` · `step-code` · `copilot-cli` · `vscode-copilot` · `visual-studio` · `mistral-vibe` · `muse-code` · `openclaw` · `amazon-q` · `amp` · `anythingllm` · `augment-code` · `comate` · `cline` · `continue` · `crush` · `devin` · `factory-droid` · `goose` · `iflow` · `jan` · `junie` · `kilo-code` · `kiro` · `librechat` · `lm-studio` · `omp` · `roo-code` · `warp` · `windsurf` · `zed` · `5ire`
-
-```sh
-proofmesh clients
-proofmesh connect --client codex
-proofmesh connect --client antigravity
-```
-
-各客户端完整配置表、Windows/POSIX 参数与零 Shell 安全启动模板见[成员接入指南](docs/MEMBER_ONBOARDING.md)。升级与多机部署见[集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md)（发布版示例：`proofmesh upgrade --version 2.14.0`）。
 
 ## 联系我们与支持
 

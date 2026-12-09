@@ -287,10 +287,10 @@ def test_g6_connection_cap_security_headers_and_request_limits(svc):
             while not host.connections.acquire(blocking=False):
                 time.sleep(0.005)
             host.connections.release()
-            with urlopen(base + "/live", timeout=3) as response:
+            with urlopen(base + "/api/web/bootstrap", timeout=3) as response:
                 assert response.headers["X-Frame-Options"] == "DENY"
                 assert response.headers["Referrer-Policy"] == "no-referrer"
-                assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+                assert response.headers.get_content_type() == "application/json"
             while not host.connections.acquire(blocking=False):
                 time.sleep(0.005)
             host.connections.release()

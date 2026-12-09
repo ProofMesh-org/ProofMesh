@@ -353,21 +353,18 @@ def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
         assert "PENDING_REPLAN_PROPOSALS" in {a["code"] for a in live["alerts"]}
         assert all(key not in json.dumps(live) for key in [*keys.values(), static_secret])
         assert request(base, route + "?status=REJECTED", token=keys["peer"])[1]["proposals"] == []
-        url_option = ["--url", base, "--token", keys["owner"]]
-        for options in (db_option, url_option):
-            assert cli.main(["proposals", "list", *options, "--task-id", "tree", "--json"]) == 0
-            assert json.loads(capsys.readouterr().out)["proposals"][0]["proposal_id"] == pid
+        assert cli.main(["proposals", "list", *db_option, "--task-id", "tree", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["proposals"][0]["proposal_id"] == pid
         hook = tmp_path / "hook.py"
         hook.write_text("import os, pathlib\npathlib.Path(__file__).with_suffix('.json').write_text("
                         "os.environ['PROOFMESH_WATCH_EVENT_JSON'], encoding='utf-8')", encoding="utf-8")
         argv = [sys.executable, str(hook)]
         command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
-        for options in (db_option, url_option):
-            assert cli.main(["planner-watch", *options, "--once", "--json", "--on-event-cmd", command]) == 0
-            summary = json.loads(capsys.readouterr().out)
-            assert summary == json.loads(hook.with_suffix(".json").read_text(encoding="utf-8"))
-            assert summary["pending_replan_proposals"] == [dict(proposal_id=pid, task_id="tree", target_node_id="treeRoot")]
-        assert cli.main(["proposals", "reject", pid, "--url", base, "--token", keys["ops"], "--task-id", "tree", "--json"]) == 0
+        assert cli.main(["planner-watch", *db_option, "--once", "--json", "--on-event-cmd", command]) == 0
+        summary = json.loads(capsys.readouterr().out)
+        assert summary == json.loads(hook.with_suffix(".json").read_text(encoding="utf-8"))
+        assert summary["pending_replan_proposals"] == [dict(proposal_id=pid, task_id="tree", target_node_id="treeRoot")]
+        assert cli.main(["proposals", "reject", pid, *db_option, "--task-id", "tree", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "REJECTED"
         _, reply = request(base, route, data, keys["peer"])
         assert cli.main(["proposals", "approve", "--proposal-id", reply["proposal"]["proposal_id"], *db_option,

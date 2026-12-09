@@ -15,7 +15,6 @@ from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.attribution import infer_model_family, normalize_harness, normalize_model_id
 from proofmesh.db import ProofMeshDB
-from proofmesh.mcp_stdio import BUDGET_MESSAGE
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -336,34 +335,3 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
     assert not replies[-3]["result"]["isError"] and not replies[-2]["result"]["isError"]
     assert replies[-1]["error"]["code"] == -32602  # Dispatched to normal argument validation.
     assert row(service)["status"] == "OPEN"
-
-
-def test_remote_stdio_time_cap_after_claim(service):
-    with ProofMeshHTTPServer(("127.0.0.1", 0), service) as server:
-        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        worker.start()
-        try:
-            with subprocess.Popen(
-                [sys.executable, "-m", "proofmesh.mcp_stdio", "--url", f"http://127.0.0.1:{server.server_port}/mcp"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                env={**os.environ, "PROOFMESH_TOKEN": "", "PROOFMESH_MAX_MINUTES": "0.01", "PROOFMESH_MAX_CALLS": "10"},
-            ) as proc:
-                owner = dict(node_id="root", agent_id="a")
-                def request(name, **extra):
-                    return json.dumps(dict(jsonrpc="2.0", id=1, method="tools/call",
-                                           params=dict(name=name, arguments={**owner, **extra}))) + "\n"
-
-                proc.stdin.write(request("claim_node", model_id="gpt-5.4"))
-                proc.stdin.flush()
-                assert not json.loads(proc.stdout.readline())["result"]["isError"]
-                time.sleep(0.7)
-                blocked, released = proc.communicate(request("verify_draft", proof_body="by trivial") +
-                                                    request("report_failure", failure_class="LOCAL_STUCK",
-                                                            tried_approach="handoff"), timeout=5)[0].splitlines()
-                assert json.loads(blocked)["error"]["code"] == -32010
-                assert not json.loads(released)["result"]["isError"] and proc.returncode == 0
-            assert row(service)["status"] == "OPEN"
-            assert service.db.conn.execute("SELECT count(*) FROM verifications").fetchone()[0] == 0
-        finally:
-            server.shutdown()
-            worker.join()

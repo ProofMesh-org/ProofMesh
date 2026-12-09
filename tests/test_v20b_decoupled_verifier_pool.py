@@ -18,7 +18,6 @@ from urllib.error import HTTPError
 import pytest
 
 from proofmesh import cli, verifier_modules, worker as worker_module
-from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
@@ -1032,7 +1031,7 @@ def test_rbac(db):
     legacy = "pm_" + secrets.token_urlsafe()
     service = ProofMeshService(db, RemoteVerifier(db, "mock"))
     with team_server(service, tokens, token=legacy) as base:
-        for path in ("/", "/api/tasks", "/api/leaderboard", "/api/dispatch/queue", "/mcp"):
+        for path in ("/api/tasks", "/api/leaderboard", "/api/dispatch/queue", "/mcp"):
             rejected(403, http, base, path, None, keys["v"])
         rejected(403, http, base, "/mcp", rpc("tools/list"), keys["v"])
         assert json.loads(http(base, "/api/health", token=keys["v"])[1])["verifier_mode"] == "remote"
@@ -1081,13 +1080,12 @@ def test_cli_migration_and_dashboard(tmp_path, capsys):
                              "--backend", "mock", "--worker-id", "cli"]) == 0
             assert result.result(timeout=1).ok
             time.sleep(.03)
-            for source in (["--url", base, "--token", verifier_keys[0]], ["--db", str(path)]):
-                assert cli.main(["verifiers", *source, "--json"]) == 0
-                assert json.loads(capsys.readouterr().out) == pool.pool_status()
-                assert cli.main(["verifiers", *source]) == 0
-                listing = capsys.readouterr().out
-                assert "remote" in listing and "STALE" in listing and "DONE=1" in listing
-    assert "验证节点池 · Verifier Pool" in PAGE and "'/api/verifiers'" in PAGE
+            source = ["--db", str(path)]
+            assert cli.main(["verifiers", *source, "--json"]) == 0
+            assert json.loads(capsys.readouterr().out) == pool.pool_status()
+            assert cli.main(["verifiers", *source]) == 0
+            listing = capsys.readouterr().out
+            assert "remote" in listing and "STALE" in listing and "DONE=1" in listing
 
 
 def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):

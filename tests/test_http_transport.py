@@ -10,7 +10,7 @@ from urllib.request import Request
 
 import pytest
 
-from proofmesh import cli, mcp_stdio, server
+from proofmesh import cli, server
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import seed_demo
 from proofmesh.http_transport import ConnectionPool, build_opener, close_idle_connections
@@ -233,7 +233,7 @@ def test_keepalive_reuses_single_tcp_connection_and_decodes_gzip():
 
 
 def test_gzip_error_body_and_bounded_read_and_truncated_gzip():
-    err_body = gzip.compress(json.dumps({"error": mcp_stdio.HOST_UPGRADE_MESSAGE}).encode())
+    err_body = gzip.compress(json.dumps({"error": server.HOST_UPGRADE_MESSAGE}).encode())
     big_gz = gzip.compress(b"A" * 65536)
     truncated_gz = big_gz[:-12]
 
@@ -288,11 +288,10 @@ def test_gzip_error_body_and_bounded_read_and_truncated_gzip():
         with opener.open(Request(base + "/ok"), timeout=5) as resp:
             assert json.load(resp) == {"ok": True}
 
-        # Gzip-encoded 503 HTTPError is transparently decoded for mcp_stdio.remote().
-        reply, meta = mcp_stdio.remote(base + "/mcp", None, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, timeout=5)
-        assert meta["upgrade_refused"] is True
-        assert reply["error"]["code"] == -32011
-        assert reply["error"]["data"]["retry_after_seconds"] == 2
+        with pytest.raises(HTTPError) as refused:
+            opener.open(Request(base + "/mcp", data=b"{}"), timeout=5)
+        with refused.value as response:
+            assert json.load(response)["error"] == server.HOST_UPGRADE_MESSAGE
     finally:
         pool.close_all()
         close_idle_connections()

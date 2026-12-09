@@ -210,64 +210,6 @@ def test_final_handoff_finishes_before_stop(tmp_path, monkeypatch):
                 assert tuple(event) == ("handoff", "next step")
 
 
-def test_stdio_preserves_upgrade_retry_hint(tmp_path):
-    keys, tokens = roster(peer="prover")
-    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
-        service = ProofMeshService(db, Verifier("mock"))
-        with operating_host(service, tmp_path / "control", tokens) as base, control(tmp_path / "control") as command:
-            assert command("drain")["ready"]
-            messages = [rpc("ping", id=7), rpc("notifications/initialized", id=None), rpc("ping", id=8)]
-            process = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp"],
-                                     env={**os.environ, "PROOFMESH_TOKEN": keys["peer"]}, text=True,
-                                     input="".join(json.dumps(msg) + "\n" for msg in messages),
-                                     capture_output=True, check=True, timeout=10)
-            replies = [json.loads(line) for line in process.stdout.splitlines()]
-            assert [reply["id"] for reply in replies] == [7, 8]
-            for reply in replies:
-                assert reply["error"] == dict(code=-32011, message="Host upgrade in progress",
-                                              data={"http_status": 503, "retry_after_seconds": 2})
-
-
-def test_stdio_upgrade_refusal_preserves_last_submit_call(tmp_path):
-    keys, tokens = roster(owner="planner", peer="prover")
-    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
-        service = ProofMeshService(db, Verifier("mock"))
-        socket_path = tmp_path / "control"
-        with operating_host(service, socket_path, tokens) as base:
-            success(base, keys["owner"], "create_task", **task("toy"))
-            claim = success(base, keys["peer"], "claim_node", node_id="toyRoot", agent_id="peer", model_id="gpt-5.4")
-            arguments = dict(node_id="toyRoot", agent_id="peer", proof_body="by trivial",
-                             lease_epoch=claim["lease_epoch"], submission_id="retry-once")
-            submit = dict(name="submit_proof", arguments=arguments)
-            with subprocess.Popen([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp", "--max-calls", "1"],
-                                  env={**os.environ, "PROOFMESH_TOKEN": keys["peer"]},
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proxy:
-                with control(socket_path) as command:
-                    assert command("drain")["ready"]
-                    for msg in (rpc("tools/call", submit, id=1), rpc("ping", id=9)):
-                        proxy.stdin.write(json.dumps(msg) + "\n")
-                    proxy.stdin.flush()
-                    for expected_id in (1, 9):
-                        refused = json.loads(proxy.stdout.readline())
-                        assert refused["id"] == expected_id and refused["error"]["code"] == -32011
-                    with db.transaction(write=False) as conn:
-                        assert conn.execute("SELECT count(*) FROM submission_receipts").fetchone()[0] == 0
-                with control(socket_path) as command:
-                    assert command("status")["phase"] == "serving"
-                # The retry is the final submission (still allowed at the cap); a following
-                # work-starting call is the one that reports the exhausted local budget.
-                requests = [rpc("tools/call", submit, id=2),
-                            rpc("tools/call", {"name": "verify_draft",
-                                               "arguments": {"node_id": "toyRoot", "agent_id": "peer"}}, id=3)]
-                output, _ = proxy.communicate("".join(json.dumps(req) + "\n" for req in requests), timeout=5)
-                retried, capped = map(json.loads, output.splitlines())
-                assert "result" in retried and not retried["result"]["isError"], retried
-                assert capped["error"]["code"] == -32010
-                assert proxy.returncode == 0
-            with db.transaction(write=False) as conn:
-                assert conn.execute("SELECT count(*) FROM submission_receipts").fetchone()[0] == 1
-
-
 def test_committed_stop_survives_control_disconnect(tmp_path):
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
         service = ProofMeshService(db, Verifier("mock"))

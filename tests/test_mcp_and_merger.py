@@ -99,7 +99,6 @@ def http(base, path, data=None, token=None, origin=None):
 def test_http_mcp_and_rest(tmp_path):
     token = os.urandom(16).hex()
     with live(tmp_path, token) as (base, _):
-        assert b"ProofMesh" in http(base, "/")[1]
         for path, body in (("/mcp", rpc("ping")), ("/api/tasks/" + TASK, None)):
             with pytest.raises(HTTPError) as exc:
                 http(base, path, body)
@@ -156,85 +155,18 @@ def test_stdio_mcp(tmp_path):
                 rpc("tools/call", {"name": "claim_node", "arguments": {"node_id": "sub_1", "agent_id": "stdio", "model_id": "gpt-5.4"}}, id=3),
                 rpc("tools/call", {"name": "get_decomposition_guide"}, id=4)]
     with live(tmp_path, token) as (base, service):
-        for mode in ("local", "remote"):
-            args = ["--url", base + "/mcp", "--token", token] if mode == "remote" else [
-                "--db", str(tmp_path / "test.sqlite3"), "--verifier-backend", "mock"]
-            proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", *args], text=True, encoding="utf-8",
-                                  capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
-            replies = [json.loads(line) for line in proc.stdout.splitlines()]
-            assert [r["id"] for r in replies] == [1, 2, 3, 4]
-            assert "get_decomposition_guide" in replies[0]["result"]["instructions"]
-            assert_decomposition_guide(replies[3]["result"])
-            tools = replies[1]["result"]["tools"]
-            assert_tool_catalog(tools, DEFAULT_PLANNER_TOOLS)
-            assert {"delegate_exploration", "claim_exploration"}.isdisjoint(t["name"] for t in tools)
-            assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
-            service.force_release_node("sub_1")
-
-
-def test_stdio_reads_token_from_a_private_file(tmp_path, monkeypatch):
-    token = os.urandom(16).hex()
-    secret = tmp_path / "member-token"
-    secret.write_text(token + "\n", encoding="utf-8")
-    os.chmod(secret, 0o600)
-    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
-    messages = [rpc("initialize"), rpc("tools/list", id=2)]
-    with live(tmp_path, token) as (base, _):
-        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
-                               "--token-file", str(secret)], text=True, encoding="utf-8",
-                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
-                              check=True, timeout=10)
-    replies = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert [r["id"] for r in replies] == [1, 2]
-    missing = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
-                              "--token-file", str(tmp_path / "absent")],
-                             text=True, encoding="utf-8", capture_output=True, input="")
-    assert missing.returncode != 0 and "token file" in missing.stderr
-
-
-def test_stdio_honours_a_custom_token_variable(tmp_path, monkeypatch):
-    token = os.urandom(16).hex()
-    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
-    monkeypatch.setenv("MESH_TOKEN", token)
-    messages = [rpc("initialize"), rpc("tools/list", id=2)]
-    with live(tmp_path, token) as (base, _):
-        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
-                               "--token-env", "MESH_TOKEN"], text=True, encoding="utf-8",
-                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
-                              check=True, timeout=10)
-    replies = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert [r["id"] for r in replies] == [1, 2]
-    assert not [r for r in replies if "error" in r]
-    # A missing variable must fail closed instead of silently sending no token.
-    monkeypatch.delenv("MESH_TOKEN")
-    with live(tmp_path, token) as (base, _):
-        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
-                               "--token-env", "MESH_TOKEN"], text=True, encoding="utf-8",
-                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
-                              check=True, timeout=10)
-    replies = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert any("error" in r for r in replies)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits only")
-def test_stdio_rejects_a_group_readable_token_file(tmp_path, monkeypatch):
-    token = os.urandom(16).hex()
-    secret = tmp_path / "member-token"
-    secret.write_text(token + "\n", encoding="utf-8")
-    os.chmod(secret, 0o644)
-    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
-    messages = [rpc("initialize")]
-    with live(tmp_path, token) as (base, _):
-        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
-                               "--token-file", str(secret)], text=True, encoding="utf-8",
-                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n")
-        assert proc.returncode != 0 and "chmod 600" in proc.stderr
-        os.chmod(secret, 0o600)
-        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
-                               "--token-file", str(secret)], text=True, encoding="utf-8",
-                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n",
-                              check=True)
-    assert json.loads(proc.stdout.splitlines()[0])["id"] == 1
+        args = ["--db", str(tmp_path / "test.sqlite3"), "--verifier-backend", "mock"]
+        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", *args], text=True, encoding="utf-8",
+                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
+        replies = [json.loads(line) for line in proc.stdout.splitlines()]
+        assert [r["id"] for r in replies] == [1, 2, 3, 4]
+        assert "get_decomposition_guide" in replies[0]["result"]["instructions"]
+        assert_decomposition_guide(replies[3]["result"])
+        tools = replies[1]["result"]["tools"]
+        assert_tool_catalog(tools, DEFAULT_PLANNER_TOOLS)
+        assert {"delegate_exploration", "claim_exploration"}.isdisjoint(t["name"] for t in tools)
+        assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
+        service.force_release_node("sub_1")
 
 
 def test_stdio_survives_a_database_error(tmp_path):
@@ -259,7 +191,7 @@ def test_stdio_survives_a_database_error(tmp_path):
         assert proc.returncode == 0, stderr
     replies = [json.loads(line) for line in rest.splitlines()]
     assert [r["id"] for r in replies] == [2, 3]
-    assert replies[0]["error"] == {"code": -32603, "message": "Proxy request failed"}
+    assert replies[0]["error"] == {"code": -32603, "message": "Engine request failed"}
     assert "tools" in replies[1]["result"]
 
 
@@ -334,16 +266,6 @@ def test_import_gap_refuses_non_http_urls_and_failed_imports(tmp_path, monkeypat
     monkeypatch.setattr(import_gap, "build_opener", lambda *args: Opener(201))
     import_gap.main([str(lease), "--url", "https://example.invalid/api/tasks"])
     assert capsys.readouterr().out.strip() == "L-demo-toy"
-
-
-def test_stdio_rejects_an_invalid_token_variable():
-    proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", "http://127.0.0.1:1/mcp",
-                           "--token-env", "TO-KEN"], text=True, encoding="utf-8",
-                          capture_output=True, input="")
-    assert proc.returncode == 2 and "shell identifier" in proc.stderr
-    proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", "http://127.0.0.1:1/mcp",
-                           "--token-env", "令牌"], text=True, encoding="utf-8", capture_output=True, input="")
-    assert proc.returncode == 2
 
 
 def test_namespaces_hoist_imports_and_normalize():

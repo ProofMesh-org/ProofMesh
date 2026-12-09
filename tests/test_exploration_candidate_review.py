@@ -1,16 +1,11 @@
 """Ordinary candidate review, immutable revisions and exhausted exploration orders."""
 
-import json
-import os
-import subprocess
-import sys
 
 import pytest
 
 from proofmesh.service import authenticated_as
 from suite_helpers import mock_service
 from test_exploration import candidate, claim, orders, setup_task
-from test_mcp_and_merger import rpc
 from test_skeleton import real_service
 from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
@@ -148,38 +143,6 @@ def test_formal_grant_expiry_allows_explicit_new_order(tmp_path):
         new, = orders(svc, ["guide"], **options)
         assert new != wid
         assert claim(svc, "alice", new)["epoch"] == 1
-
-
-@pytest.mark.parametrize("limit", ["--max-calls", "--max-minutes"])
-def test_capped_planner_can_handoff_but_cannot_review(tmp_path, limit):
-    keys, tokens = roster(lead="planner", alice="prover")
-    with mock_service(tmp_path / "budget.db") as svc, team_server(svc, tokens) as base:
-        setup_task(svc)
-        review_work, handoff_work = orders(svc, ["Review candidate", "Prepare handoff"])
-        cid = candidate(svc, "alice", review_work, "child")
-        lease = success(base, keys["lead"], "claim_exploration", work_id=handoff_work, agent_id="lead", model_id="gpt-5.4")
-        review = dict(work_id=review_work, agent_id="lead", candidate_id=cid, review_note="Change direction")
-        handoff = dict(work_id=handoff_work, agent_id="lead", epoch=lease["epoch"],
-                       content="Finished this shift", category="handoff", tokens_used=7)
-        messages = [rpc("tools/call", dict(name="review_exploration_candidate", arguments=dict(review, action=action)))
-                    for action in ("return", "reject")]
-        for extra in ({"obstacle": "Issue"}, {"target_work": review_work}, {"source_event": cid}):
-            messages.append(rpc("tools/call", dict(name="publish_exploration", arguments={**handoff, **extra})))
-        messages.append(rpc("tools/call", dict(name="publish_exploration", arguments=handoff)))
-        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp", limit, "0"],
-                              env={**os.environ, "PROOFMESH_TOKEN": keys["lead"]},
-                              input="".join(json.dumps(msg) + "\n" for msg in messages), text=True,
-                              capture_output=True, check=True, timeout=10)
-        *blocked, delivered = map(json.loads, proc.stdout.splitlines())
-        assert [reply["error"]["code"] for reply in blocked] == [-32010] * (len(messages) - 1)
-        assert not delivered["result"]["isError"]
-        with authenticated_as("planner", "lead"):
-            pending, = inbox(svc)
-            assert pending["candidate_id"] == cid
-            history = svc.list_exploration(work_id=handoff_work)
-            event, = (e for e in history["events"] if e["kind"] == "handoff")
-            assert event["target_work"] is None and event["source_event"] is None
-            assert history["orders"][0]["tokens_used"] == 7
 
 
 @pytest.mark.parametrize("operations", [["adopt"], ["adopt", "route"]])

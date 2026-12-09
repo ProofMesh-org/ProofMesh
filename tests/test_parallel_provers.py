@@ -1,40 +1,17 @@
 """Exercise the dashboard contract, real HTTP claims, independent local processes, and stdio attachment."""
 
 import json
-import multiprocessing
-import os
-import subprocess
-import sys
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-import pytest
 
 from proofmesh.instances import HANDOFF_COOLDOWN, HEARTBEAT_TTL
-from proofmesh.provider import API, Connection, claim_next, client_command, run_slot, supervise
+from test_v23_invites_and_hot_tokens import API, Connection
 from suite_helpers import mock_service
 from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
 from test_v20a_multi_planner_dispatch import roster, task
 from test_v23_invites_and_hot_tokens import request
-
-
-def until(check, timeout=25):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check():
-            return
-        time.sleep(0.05)
-    raise AssertionError("timed out waiting for Prover lifecycle")
-
-
-def test_local_model_endpoint_stays_with_its_credential(monkeypatch):
-    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:9876/v1")
-    args = client_command(["codex"], "codex", "toy-model", "http://localhost:9877")
-    assert 'openai_base_url="http://localhost:9876/v1"' in args
-    assert 'mcp_servers.proofmesh.url="http://localhost:9877/mcp"' in args
 
 
 def test_member_slots_and_quota(tmp_path):
@@ -91,7 +68,8 @@ def test_provider_checkpoint_handoff_is_per_instance_and_node(tmp_path):
             first, peer = (owner.request(API + "/attach", {"slot": slot}) for slot in (1, 2))
 
             def next_node(instance):
-                return claim_next(Connection(base, instance["token"]), instance["agent_id"], "codex", "gpt-5.4", None)
+                result = success(base, instance["token"], "claim_next_node", model_id="gpt-5.4")
+                return result if result["dispatched"] else None
 
             def handoff(instance):
                 success(base, instance["token"], "save_checkpoint", node_id="FirstRoot", note="try induction", release=True)
@@ -110,28 +88,6 @@ def test_provider_checkpoint_handoff_is_per_instance_and_node(tmp_path):
                 conn.execute("UPDATE contribution_sessions SET ended_at=ended_at-? WHERE agent_id=? AND outcome='CHECKPOINT'",
                              (HANDOFF_COOLDOWN, peer["agent_id"]))
             assert next_node(peer)["node_id"] == "FirstRoot"
-
-
-def test_idle_slot_stops_successfully_and_can_restart(tmp_path):
-    keys, tokens = roster(owner="prover")
-    with mock_service(tmp_path / "idle.db") as svc, team_server(svc, tokens) as base:
-        owner = Connection(base, keys["owner"])
-        ctx = multiprocessing.get_context("spawn")
-        stop = ctx.Event()
-        for _ in range(2):
-            owner.request(API, {"count": 1})
-            worker = ctx.Process(target=run_slot, args=(owner, 1, [sys.executable], "codex", "gpt-5.4", None, stop, 0.05))
-            worker.start()
-            try:
-                until(lambda: owner.request(API)["agents"][0]["status"] == "idle")
-                owner.request(API, {"count": 0})
-                worker.join(5)
-                assert worker.exitcode == 0
-            finally:
-                if worker.is_alive():
-                    stop.set()
-                    worker.join(5)
-                worker.close()
 
 
 def test_stale_attachment_and_revocation(tmp_path):
@@ -155,65 +111,6 @@ def test_stale_attachment_and_revocation(tmp_path):
         assert request(base, API + "/heartbeat", {}, new["token"])[0] == 401
         with svc.db.transaction(write=False) as conn:
             assert conn.execute("SELECT status FROM nodes WHERE node_id='ToyRoot'").fetchone()[0] == "OPEN"
-
-
-@pytest.mark.parametrize("client", ["codex", "claude-code"])
-def test_provider_starts_real_independent_processes_and_drains(tmp_path, client, monkeypatch):
-    monkeypatch.setenv("PROOFMESH_MAX_ACTIVE_LEASES_PER_MEMBER", "5")
-    with mock_service(tmp_path / "provider.db") as svc:
-        keys, tokens = roster(ada="prover")
-        for i in range(5):
-            svc.create_task(**task("Demo" + str(i)))
-        with team_server(svc, tokens) as base:
-            owner = Connection(base, keys["ada"])
-            stop = multiprocessing.get_context("spawn").Event()
-            program = [sys.executable, str(Path(__file__).with_name("prover_client_fixture.py").resolve()), str(tmp_path)]
-            manager = threading.Thread(target=supervise, args=(owner, program, client, "gpt-5.4", None, 5, stop),
-                                       kwargs={"interval": 0.12})
-            manager.start()
-            try:
-                for count in (1, 3, 5):
-                    owner.request(API, {"count": count})
-                    until(lambda: len(list(tmp_path.glob("*.ready"))) == count)
-                traces = [json.loads(p.read_text(encoding="utf-8")) for p in tmp_path.glob("*.ready")]
-                for field in ("pid", "worker", "cwd"):
-                    assert len({trace[field] for trace in traces}) == 5
-                busy = owner.request(API)["agents"]
-                assert len({a["node_id"] for a in busy if a["status"] == "working"}) == 5
-                owner.request(API, {"stop": [2, 4]})
-                drained = owner.request(API, {"count": 1})
-                assert [a["slot"] for a in drained["agents"] if a["enabled"]] == [1]
-                assert all(a["status"] == "working" for a in drained["agents"])
-                (tmp_path / "finish").touch()
-                until(lambda: [a["status"] for a in owner.request(API)["agents"]] == ["idle"] + ["offline"] * 4)
-                with svc.db.transaction(write=False) as conn:
-                    assert {r[0] for r in conn.execute("SELECT contributor FROM nodes WHERE status='VERIFIED'")} == {
-                        a["agent_id"] for a in busy}
-                owner.request(API, {"count": 0})
-                until(lambda: all(a["status"] == "offline" for a in owner.request(API)["agents"]))
-            finally:
-                stop.set()
-                (tmp_path / "finish").touch()
-                manager.join(15)
-                assert not manager.is_alive()
-
-
-def test_attach_an_existing_stdio_client(tmp_path):
-    with mock_service(tmp_path / "stdio.db") as svc:
-        svc.create_task(**task("Single"))
-        keys, tokens = roster(member="prover")
-        with team_server(svc, tokens) as base:
-            calls = [("claim_next_node", {"model_id": "gpt-5.4"}), ("submit_proof", {"node_id": "SingleRoot", "proof_body": "by trivial"})]
-            data = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call",
-                                       "params": {"name": name, "arguments": args}}) + "\n"
-                           for i, (name, args) in enumerate(calls))
-            process = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp",
-                                      "--agent-slot", "1"], input=data, text=True, encoding="utf-8", capture_output=True,
-                                     check=True, timeout=15, env={**os.environ, "PROOFMESH_TOKEN": keys["member"]})
-            replies = [json.loads(line)["result"] for line in process.stdout.splitlines()]
-            assert len(replies) == 2 and all(not r["isError"] for r in replies)
-            row = Connection(base, keys["member"]).request(API)["agents"][0]
-            assert row["status"] == "offline" and row["last_seen_at"]
 
 
 def test_member_device_activity_and_access_revocation(tmp_path):

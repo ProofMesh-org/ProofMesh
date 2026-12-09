@@ -15,7 +15,6 @@ from urllib.request import Request, urlopen
 import pytest
 
 from proofmesh import __version__
-from proofmesh.dashboard import CLI_INSTALL
 from suite_helpers import case_context, mock_service
 
 from proofmesh import cli
@@ -47,6 +46,20 @@ def request(base, path, data=None, token=None, origin=None):
     except HTTPError as exc:
         with exc:
             return exc.code, json.load(exc)
+
+
+API = "/api/me/agents"
+
+
+class Connection:
+    def __init__(self, base, token):
+        self.base = base
+        self.token = token
+
+    def request(self, path, data=None):
+        status, result = request(self.base, path, data, self.token)
+        assert 200 <= status < 300, result
+        return result
 
 
 def redeem(base, code, member):
@@ -112,57 +125,6 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
         assert status == 201
         status, tools = request(base, "/mcp", rpc("tools/list"), result["token"])
         assert status == 200 and "create_task" in [t["name"] for t in tools["result"]["tools"]]
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_agent_can_follow_private_invite_without_javascript(service, remote):
-    from html import unescape
-    from urllib.parse import parse_qs, urlsplit
-
-    if remote:
-        service.verifier = RemoteVerifier(service.db, "mock")
-    invite = service.create_invite(max_uses=1)
-    with team_server(service, token=secrets.token_urlsafe(), public_dashboard=False) as base:
-        url = urlsplit(base + "/join#invite?code=" + invite["code"])
-        status, html = http(base, url.path)
-        assert status == 200 and invite["code"] not in html.decode()
-        instructions = unescape(html.decode()).split("<script>")[0]
-        for item in ("成员 ID", "实际使用的完整模型 ID", "GPT-6.2-Astra", "Researcher", "C/U",
-                     "submit_skeleton", "get_decomposition_guide", "U 档", REDEEM):
-            assert item in instructions
-        assert ("推荐同时勾选 Verifier" in instructions) == remote
-        for item in ("--only-own", "设为可信算力", "--no-only-own", "--admission shared", "当前可领取的作业范围", "有效准入会话"):
-            assert (item in instructions) == remote
-        for endpoint in (REDEEM, "/api/health", "/api/models/tiers", "/mcp"):
-            assert "{BASE}" + endpoint in instructions
-        if remote:
-            install = CLI_INSTALL
-            assert instructions.index(install) < instructions.index(REDEEM)
-            assert "{BASE}/api/verifiers" in instructions
-        for item in (".cursor/mcp.json", "proofmesh-mcp-stdio", "执行输出的注册命令", f"git@v{__version__}"):
-            assert item in instructions
-        assert instructions.index(REDEEM) < instructions.index("/api/models/tiers")
-        status, page = http(base, "/join/form")
-        assert status == 200
-        form = unescape(page.decode()).split('<form id="redeem-form"', 1)[1]
-        for check in ("Docker 引擎", "L1 镜像", "本机 lake", "bwrap", "systemd-run --user --scope", "同一枚令牌"):
-            assert (check in instructions.split(REDEEM, 1)[0]) == remote
-            assert (check in form.split('<button id="redeem-submit">', 1)[0]) == remote
-        for path in ("/live", "/api/cluster/live", "/api/health", "/api/models/tiers?model_id=gpt-6.2-astra"):
-            assert request(base, path)[0] == 401
-
-        code = parse_qs(url.fragment.split("?", 1)[1])["code"][0]
-        roles = ["prover", "verifier"] if remote else ["prover"]
-        status, issued = request(base, REDEEM, dict(code=code, member_id="reader", roles=roles))
-        assert status == 201
-        status, health = request(base, "/api/health", token=issued["token"])
-        assert status == 200 and health["member_id"] == "reader"
-        assert health["roles"] == (["draft_verifier", "prover"] if remote else ["prover"])
-        for model, tier in [("gpt-6.2-astra", "S"), ("deepseek-v4.1-flash", "C"), ("unlisted-model", "U")]:
-            status, catalog = request(base, "/api/models/tiers?model_id=" + model, token=issued["token"])
-            assert status == 200 and catalog["classification"]["tier"] == tier
-        status, tools = request(base, "/mcp", rpc("tools/list"), issued["token"])
-        assert status == 200 and tools["result"]["tools"]
 
 
 def test_simultaneous_single_use(service):
@@ -363,4 +325,3 @@ def test_static_token_map_requires_private_permissions(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="chmod 600"):
             static_token_map(path)
         assert static_token_map(None) == payload
-

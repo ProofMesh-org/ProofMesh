@@ -1,10 +1,7 @@
 """Alternative research routes, delegation isolation, and atomic adoption."""
 
 import json
-import os
 import sqlite3
-import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +10,6 @@ from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import clients
 from proofmesh.service import authenticated_as
 from suite_helpers import mock_service
 from test_mcp_and_merger import http, rpc
@@ -717,37 +713,6 @@ def test_exploration_activity_and_tokens_appear_in_contribution_reports(tmp_path
         members = {m["member"]: m for m in svc.get_leaderboard()["members"]}
         assert members["alice"]["self_reported_tokens"] == 12345
         assert members["bob"]["self_reported_tokens"] == 100
-
-
-def test_workbuddy_stdio_exploration_handoff_without_token_budget(tmp_path):
-    keys, tokens = roster(lead="planner", alice="prover", bob="prover")
-    with mock_service(tmp_path / "workbuddy.db") as svc, team_server(svc, tokens) as base:
-        setup_task(svc)
-        wid, = orders(svc, ["Try induction"], token_budget=10)
-        config = clients.render(clients.find("workbuddy"), url=base + "/mcp")["payload"]["mcpServers"]["proofmesh"]
-
-        def stdio_call(member, tool, **arguments):
-            message = rpc("tools/call", {"name": tool, "arguments": arguments})
-            proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", *config["args"]],
-                                  env={**os.environ, "PROOFMESH_TOKEN": keys[member]},
-                                  input=json.dumps(message) + "\n", text=True, capture_output=True,
-                                  check=True, timeout=10)
-            reply = json.loads(proc.stdout)["result"]
-            assert not reply["isError"], reply
-            return json.loads(reply["content"][0]["text"])
-
-        first = stdio_call("alice", "claim_exploration", work_id=wid, agent_id="alice:agent", token_budget=10, model_id="gpt-5.4")
-        progress = stdio_call("alice", "publish_exploration", work_id=wid, agent_id="alice:agent",
-                              epoch=first["epoch"], content="Base case verified", category="observation")
-        stdio_call("alice", "publish_exploration", work_id=wid, agent_id="alice:agent",
-                   epoch=first["epoch"], content="Continue with the inductive step", category="handoff",
-                   tokens_used=10000)
-        next_lease = stdio_call("bob", "claim_next_exploration", agent_id="bob:agent", task_id="toy", model_id="gpt-5.4")
-        assert next_lease["work_id"] == wid and next_lease["epoch"] == first["epoch"] + 1
-        timeline = stdio_call("bob", "list_exploration", work_id=wid)
-        assert timeline["orders"][0]["tokens_used"] == 10000
-        assert next(e for e in timeline["events"] if e["event_id"] == progress["event_id"])["tokens_used"] is None
-        assert any(e["kind"] == "handoff" and "inductive step" in e["content"] for e in timeline["events"])
 
 
 @pytest.mark.parametrize("adopter", ["authorized_researcher", "authorized_auto", "admin_console", "host_console", "planner_rest", "auto_policy"])

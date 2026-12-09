@@ -17,7 +17,7 @@ from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier, VerifyResult, apply_execution_class
 from proofmesh.verifier_pool import RemoteVerifier, verification_requester
-from test_mcp_and_merger import http, rpc
+from test_mcp_and_merger import rpc
 from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
 from test_v20a_multi_planner_dispatch import roster, task
@@ -65,7 +65,7 @@ def test_registry_and_invite_bootstrap(service):
         for path, body in [("/api/tasks", None), ("/api/tasks", task("closed")), ("/mcp", rpc("tools/list")),
                            ("/api/admin/invites", {})]:
             assert request(base, path, body)[0] == 401
-        assert http(base, "/live")[0] == 200
+        assert request(base, "/live")[0] == 404
         assert request(base, "/api/cluster/live")[0] == 200
         for reserved in ("OWNER", "helper"):
             assert redeem(base, invite["code"], reserved)[0] == 409

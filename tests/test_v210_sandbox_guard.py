@@ -1,20 +1,16 @@
 """Regression coverage for the 2.10 verifier and participant boundaries."""
 
 import os
-import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import cli, mcp_stdio, server, verifier, worker
+from proofmesh import cli, server, verifier, worker
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
 from proofmesh.merger import merge_task
@@ -128,7 +124,7 @@ def test_export_requires_explicit_host_opt_in(monkeypatch, capsys, tmp_path):
 
     monkeypatch.setattr(verifier.Verifier, "_compile", compile_source)
     target = tmp_path / "export.lean"
-    args = ["export-merged", "task", "--url", "http://localhost", "--check-axioms", "--out", str(target)]
+    args = ["export-merged", "task", "--db", str(tmp_path / "board"), "--check-axioms", "--out", str(target)]
     for mode in ([], ["--l1-sandbox", "none"]):
         assert cli.main(args + mode) == 1
         assert "--unsafe-host-l1" in capsys.readouterr().err
@@ -219,38 +215,3 @@ def test_create_task_enforces_local_sandbox_policy(tmp_path, monkeypatch):
         # A single-member board without credentials still compiles its own glue.
         assert service.create_task(MODULE, "True", task_id="solo", root_node_id="soloRoot",
                                    child_specs=children, glue_proof="by exact a")["status"] == "ACTIVE"
-
-
-def test_stdio_rejects_redirect_before_second_request():
-    requests = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            requests.append((self.path, self.headers.get("Authorization")))
-            # Drain the body so Windows can close the socket without resetting the response.
-            self.rfile.read(int(self.headers["Content-Length"]))
-            self.send_response(302)
-            self.send_header("Location", f"http://localhost:{self.server.server_port}/destination")
-            self.end_headers()
-
-        def do_GET(self):
-            requests.append((self.path, self.headers.get("Authorization")))
-            self.send_response(202)
-            self.end_headers()
-
-        def log_message(self, *args):
-            pass
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        thread.start()
-        try:
-            token = secrets.token_hex(8)
-            with pytest.raises(HTTPError) as exc:
-                mcp_stdio.remote(f"http://127.0.0.1:{server.server_port}/mcp", token, {})
-            assert exc.value.code == 302
-            exc.value.close()
-            assert requests == [("/mcp", "Bearer " + token)]
-        finally:
-            server.shutdown()
-            thread.join()

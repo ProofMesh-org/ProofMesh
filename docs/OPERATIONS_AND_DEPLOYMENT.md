@@ -1,5 +1,8 @@
 # 集群运维、安全边界与团队部署
 
+拆分部署使用 [Caddy 同域分流配置](../deploy/Caddyfile.example)。下文所述大屏、工作台、加入页和管理页由独立 Web 部署提供；安装脚本和归档来自 Client 发布目录。仅启动 Host 可直接使用 HTTP API、OAuth 和 MCP。成员侧命令以对应 Client 版本的说明为准。
+
+
 本文汇总 Host 实时大屏、两档自由组合邀请码、L1 沙箱安全边界、分布式验证池、客户端热升级、团队部署以及 Goldbach 协作边界。日常证明与调度工作流见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)，角色上手见[五分钟角色指南](ROLE_GUIDES.md)。
 
 ## GitHub 登录与旧 Token 迁移

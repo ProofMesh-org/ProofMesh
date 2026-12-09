@@ -5,7 +5,6 @@ from contextlib import closing
 
 import pytest
 
-from proofmesh.dashboard import PAGE, render
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
 from proofmesh.service import ProofMeshService
@@ -70,11 +69,3 @@ def test_backend_guard_uses_worker_records_without_a_host_row(tmp_path):
 
         with pytest.raises(ValueError, match="active verifier backend 'lean'"):
             service.create_task(**task("blocked"))
-
-
-def test_draft_verifier_scope_is_explained_in_invite_and_worker_views():
-    phrase = "只处理你的草稿；要帮助团队处理共享任务，请联系管理员设为可信算力"
-
-    assert phrase in render(remote_verifier=True)
-    assert PAGE.count(phrase) >= 2
-    assert "innerHTML" not in PAGE
