@@ -1658,3 +1658,305 @@ def test_deferred_detail_allows_receipt_polls_and_delist(tmp_path, monkeypatch, 
         assert poll_times == [1000, 1060, 1120, 1180]
         assert set(gw.read(state / "catalogue.json")) == {first, second}
         assert not svc.get_task_overview(first)["catalogue_paused"]
+
+
+def test_catalogue_endpoint_opt_in_activity_and_validation(tmp_path):
+    token = secrets.token_urlsafe()
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        leased_id = "L-demo-leased"
+        idle_id = "L-demo-idle"
+        svc.create_task(**gw.contract(dict(GAP, id=leased_id)), root_node_id="rootLeased", priority=25, tags=["team"])
+        svc.create_task(**gw.contract(dict(GAP, id=idle_id)), root_node_id="rootIdle", priority=70)
+        svc.claim_node("rootLeased", "member", model_id="gpt-5.4")
+
+        status, default_cat = request(base, gw.API + "/catalogue", token=token)
+        assert status == 200
+        assert default_cat[leased_id] == dict(
+            root="rootLeased", dispatch_enabled=True, catalogue_paused=False, tags=["team"], priority=25
+        )
+        assert "status" not in default_cat[leased_id]
+        assert "leased_nodes" not in default_cat[leased_id]
+
+        status, explicit_zero = request(base, gw.API + "/catalogue?include_activity=0", token=token)
+        assert status == 200
+        assert explicit_zero == default_cat
+
+        status, with_activity = request(base, gw.API + "/catalogue?include_activity=1", token=token)
+        assert status == 200
+        assert with_activity[leased_id]["status"] == "ACTIVE"
+        assert with_activity[leased_id]["leased_nodes"] == 1
+        assert with_activity[idle_id]["status"] == "ACTIVE"
+        assert with_activity[idle_id]["leased_nodes"] == 0
+
+        for bad_query in ("?include_activity=yes", "?include_activity=", "?extra=1", "?include_activity=1&extra=1"):
+            bad_status, _ = request(base, gw.API + "/catalogue" + bad_query, token=token)
+            assert bad_status == 400
+
+
+def test_sync_priority_statuses_pauses_proved_priority_and_leased_without_full_sync(tmp_path, monkeypatch, capsys):
+    token = secrets.token_urlsafe()
+    high_proved = "L-demo-high-proved"
+    leased_low = "L-demo-leased-low"
+    low_unleased = "L-demo-low-unleased"
+    disabled_high = "L-demo-disabled-high"
+    high_active = "L-demo-high-active"
+    all_ids = (high_proved, leased_low, low_unleased, disabled_high, high_active)
+
+    monkeypatch.setattr(gw, "official", lambda *a, **kw: pytest.fail("full sync official CLI must not run"))
+    monkeypatch.setattr(gw, "fetch_active_tasks", lambda *a, **kw: pytest.fail("full sync pagination must not run"))
+
+    fetched = []
+    responses = {
+        high_proved: dict(GAP, id=high_proved, status="proved", claims_closed=False),
+        leased_low: dict(GAP, id=leased_low, proved=True, claims_closed=False),
+        low_unleased: dict(GAP, id=low_unleased, proved=True, claims_closed=False),
+        disabled_high: dict(GAP, id=disabled_high, proved=True, claims_closed=False),
+        high_active: dict(GAP, id=high_active, proved=False, claims_closed=False),
+    }
+
+    def fake_public_json(problem, path):
+        assert problem == "erdos"
+        ident = path.split("lemma=")[1]
+        fetched.append(ident)
+        return dict(responses[ident])
+
+    monkeypatch.setattr(gw, "public_json", fake_public_json)
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.create_task(**gw.contract(dict(GAP, id=high_proved)), priority=80)
+        svc.create_task(**gw.contract(dict(GAP, id=leased_low)), root_node_id="rootLeasedLow", priority=10)
+        svc.claim_node("rootLeasedLow", "member", model_id="gpt-5.4")
+        svc.create_task(**gw.contract(dict(GAP, id=low_unleased)), priority=10)
+        svc.create_task(**gw.contract(dict(GAP, id=disabled_high)), priority=90, dispatch_enabled=False)
+        svc.create_task(**gw.contract(dict(GAP, id=high_active)), priority=70)
+
+        gw.save(tmp_path / "catalogue.json", {
+            ident: dict(problem="erdos", root="root", inactive=False, generated=False,
+                        gap=dict(GAP, id=ident, depth=0), claims_only_pause=False)
+            for ident in all_ids
+        })
+        args = SimpleNamespace(state=tmp_path, url=base, token=token)
+        assert gw.sync_priority_statuses(args) == 0
+        assert "Priority-checked 3 tasks, paused 2, resumed 0, skipped 0." in capsys.readouterr().out
+        assert fetched == [leased_low, high_proved, high_active]
+        assert svc.get_task_overview(high_proved)["catalogue_paused"]
+        assert svc.get_task_overview(leased_low)["catalogue_paused"]
+        assert not svc.get_task_overview(low_unleased)["catalogue_paused"]
+        assert not svc.get_task_overview(disabled_high)["catalogue_paused"]
+        assert not svc.get_task_overview(high_active)["catalogue_paused"]
+
+        cat = gw.read(tmp_path / "catalogue.json")
+        assert cat[high_proved]["inactive"] and not cat[high_proved]["priority_claims_pause"]
+        assert cat[leased_low]["inactive"] and not cat[leased_low]["priority_claims_pause"]
+        assert not cat[high_active]["inactive"]
+
+        # Subsequent cycle skips permanently proved tasks and only checks still-active priority tasks.
+        fetched.clear()
+        assert gw.sync_priority_statuses(args) == 0
+        assert fetched == [high_active]
+
+
+def test_sync_priority_statuses_claims_closed_pause_resume_and_full_sync_clock(tmp_path, monkeypatch):
+    token = secrets.token_urlsafe()
+    reopenable = "L-demo-reopenable"
+    delisted = "L-demo-delisted"
+    claims_closed = True
+
+    def fake_public_json(problem, path):
+        ident = path.split("lemma=")[1]
+        return dict(GAP, id=ident, claims_closed=claims_closed, proved=False)
+
+    monkeypatch.setattr(gw, "public_json", fake_public_json)
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.create_task(**gw.contract(dict(GAP, id=reopenable)), priority=80)
+        svc.create_task(**gw.contract(dict(GAP, id=delisted)), priority=90)
+        assert request(base, gw.API + "/catalogue/" + delisted, {"catalogue_paused": True}, token)[0] == 200
+
+        catalog_path = tmp_path / "catalogue.json"
+        gw.save(catalog_path, {
+            reopenable: dict(problem="goldbach", root="r1", inactive=False, generated=False,
+                             gap=dict(GAP, id=reopenable, depth=0), claims_only_pause=False),
+            delisted: dict(problem="goldbach", root="r2", inactive=True, generated=False,
+                           gap=dict(GAP, id=delisted, depth=0), claims_only_pause=True),
+        })
+        original_mtime = catalog_path.stat().st_mtime - 7200
+        os.utime(catalog_path, (original_mtime, original_mtime))
+
+        args = SimpleNamespace(state=tmp_path, url=base, token=token)
+        assert gw.sync_priority_statuses(args) == 0
+        assert svc.get_task_overview(reopenable)["catalogue_paused"]
+        assert svc.get_task_overview(delisted)["catalogue_paused"]
+        assert gw.read(tmp_path / "catalogue.json")[reopenable]["priority_claims_pause"]
+        # Original full-sync timestamp was preserved before catalogue.json was rewritten.
+        assert abs(gw.read(tmp_path / gw.FULL_SYNC_FILE) - original_mtime) < 1.0
+
+        # When upstream reopens claims, only priority_claims_pause tasks resume; delisted tasks stay paused.
+        claims_closed = False
+        assert gw.sync_priority_statuses(args) == 0
+        assert not svc.get_task_overview(reopenable)["catalogue_paused"]
+        assert svc.get_task_overview(delisted)["catalogue_paused"]
+        assert not gw.read(tmp_path / "catalogue.json")[reopenable]["priority_claims_pause"]
+
+
+def test_sync_priority_statuses_respects_limit_and_rotates_lru(tmp_path, monkeypatch):
+    token = secrets.token_urlsafe()
+    leased = "L-demo-rot-leased"
+    high_a = "L-demo-rot-a"
+    high_b = "L-demo-rot-b"
+    high_c = "L-demo-rot-c"
+    now = 1000
+    fetched = []
+
+    monkeypatch.setattr(gw, "time", SimpleNamespace(time=lambda: now, sleep=lambda _: None))
+    monkeypatch.setattr(gw, "public_json", lambda problem, path: (
+        fetched.append(path.split("lemma=")[1]) or dict(GAP, id=path.split("lemma=")[1], claims_closed=False)
+    ))
+
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.create_task(**gw.contract(dict(GAP, id=leased)), root_node_id="rootRotLeased", priority=10)
+        svc.claim_node("rootRotLeased", "member", model_id="gpt-5.4")
+        svc.create_task(**gw.contract(dict(GAP, id=high_a)), priority=90)
+        svc.create_task(**gw.contract(dict(GAP, id=high_b)), priority=80)
+        svc.create_task(**gw.contract(dict(GAP, id=high_c)), priority=70)
+
+        gw.save(tmp_path / "catalogue.json", {
+            ident: dict(problem="goldbach", root="r", inactive=False, generated=False,
+                        gap=dict(GAP, id=ident, depth=0), claims_only_pause=False)
+            for ident in (leased, high_a, high_b, high_c)
+        })
+        args = SimpleNamespace(state=tmp_path, url=base, token=token, priority_sync_limit=2)
+
+        assert gw.sync_priority_statuses(args) == 0
+        assert fetched == [leased, high_a]
+
+        fetched.clear()
+        now = 1300
+        assert gw.sync_priority_statuses(args) == 0
+        assert fetched == [leased, high_b]
+
+        fetched.clear()
+        now = 1600
+        assert gw.sync_priority_statuses(args) == 0
+        assert fetched == [leased, high_c]
+
+
+def test_sync_priority_statuses_handles_429_and_transient_errors(tmp_path, monkeypatch):
+    token = secrets.token_urlsafe()
+    first = "L-demo-rate-a"
+    second = "L-demo-rate-b"
+    bad_contract = "L-demo-rate-c"
+    now = 2000
+    calls = []
+
+    def fake_public_json(problem, path):
+        ident = path.split("lemma=")[1]
+        calls.append(ident)
+        if ident == first:
+            return dict(GAP, id=first, proved=True)
+        if ident == second:
+            raise gw.CatalogueDeferred(now + 90)
+        return dict(GAP, id=bad_contract, statement="theorem different : False := by sorry", claims_closed=True)
+
+    monkeypatch.setattr(gw, "time", SimpleNamespace(time=lambda: now, sleep=lambda _: None))
+    monkeypatch.setattr(gw, "public_json", fake_public_json)
+
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.create_task(**gw.contract(dict(GAP, id=first)), priority=90)
+        svc.create_task(**gw.contract(dict(GAP, id=second)), priority=80)
+        svc.create_task(**gw.contract(dict(GAP, id=bad_contract)), priority=70)
+
+        gw.save(tmp_path / "catalogue.json", {
+            ident: dict(problem="goldbach", root="r", inactive=False, generated=False,
+                        gap=dict(GAP, id=ident, depth=0), claims_only_pause=False)
+            for ident in (first, second, bad_contract)
+        })
+        args = SimpleNamespace(state=tmp_path, url=base, token=token)
+
+        with pytest.raises(gw.CatalogueDeferred) as caught:
+            gw.sync_priority_statuses(args)
+        assert caught.value.retry_at == 2090
+        assert gw.read(tmp_path / gw.PRIORITY_RETRY_FILE) == 2090
+        assert not (tmp_path / gw.SYNC_RETRY_FILE).exists()
+        # Work completed before the 429 was persisted.
+        assert svc.get_task_overview(first)["catalogue_paused"]
+        assert gw.read(tmp_path / "catalogue.json")[first]["inactive"]
+
+        # Subsequent priority sync before deadline defers without hitting upstream.
+        calls.clear()
+        now = 2050
+        with pytest.raises(gw.CatalogueDeferred):
+            gw.sync_priority_statuses(args)
+        assert calls == []
+
+        # After backoff expires, a contract mismatch is skipped safely without pausing the task.
+        now = 2100
+        monkeypatch.setattr(gw, "public_json", lambda problem, path: (
+            dict(GAP, id=second, claims_closed=False)
+            if path.endswith(second)
+            else dict(GAP, id=bad_contract, statement="theorem different : False := by sorry", claims_closed=True)
+        ))
+        assert gw.sync_priority_statuses(args) == 1
+        assert not svc.get_task_overview(second)["catalogue_paused"]
+        assert not svc.get_task_overview(bad_contract)["catalogue_paused"]
+
+
+def test_resolve_priority_sync_interval_defaults():
+    assert gw.resolve_priority_sync_interval(86400, None) == gw.DEFAULT_PRIORITY_SYNC_INTERVAL
+    assert gw.resolve_priority_sync_interval(0, None) == 0
+    assert gw.resolve_priority_sync_interval(0, 120) == 120
+    assert gw.resolve_priority_sync_interval(86400, 0) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="gateway CLI uses POSIX file locks")
+def test_run_loop_runs_lightweight_priority_sync_between_daily_full_syncs(tmp_path, monkeypatch, active_desks, official_repo):
+    desks = active_desks
+    target = desks.add("goldbach", "priority-target", 100)
+    desks.publish()
+    now = 1000
+    full_sync_times = []
+    priority_checks = []
+    proved_upstream = False
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+
+    real_sync = gw.sync
+    real_public_json = gw.public_json
+
+    def wrapped_sync(args):
+        full_sync_times.append(now)
+        return real_sync(args)
+
+    def fake_public_json(problem, path):
+        if path.startswith("/api/task?lemma="):
+            priority_checks.append(now)
+            return dict(GAP, id=target, status="proved" if proved_upstream else "open", claims_closed=False)
+        return real_public_json(problem, path)
+
+    class StopRun(Exception):
+        pass
+
+    token = secrets.token_urlsafe()
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        cli = ["--url", base, "--repo", str(official_repo), "--state", str(state)]
+
+        def between_cycles(seconds):
+            nonlocal now, proved_upstream
+            if now == 1000:
+                proved_upstream = True
+                now = 1300
+                return
+            if now == 1300:
+                assert svc.get_task_overview(target)["catalogue_paused"]
+                raise StopRun
+            raise StopRun
+
+        monkeypatch.setenv("PROOFMESH_TOKEN", token)
+        monkeypatch.setattr(gw, "sync", wrapped_sync)
+        monkeypatch.setattr(gw, "public_json", fake_public_json)
+        monkeypatch.setattr(gw, "time", SimpleNamespace(time=lambda: now, sleep=between_cycles))
+        monkeypatch.setattr(gw.Gateway, "cycle", lambda self: None)
+        with pytest.raises(StopRun):
+            gw.main(["run", *cli, "--sync-interval", "86400", "--priority-sync-interval", "300", "--interval", "300"])
+        assert full_sync_times == [1000]
+        assert priority_checks == [1300]
+        assert gw.main(["sync-priority", *cli]) == 0
+

@@ -722,15 +722,35 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "after must be a nonnegative event ID"})
             return self.reply(200, {"events": self.server.redact_public_metadata(events)})
         if path == "/api/admin/goldbach/catalogue":
+            try:
+                raw_query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                activity = raw_query.get("include_activity", [])
+                if raw_query and (set(raw_query) != {"include_activity"} or len(activity) != 1
+                                  or activity[0] not in ("0", "1")):
+                    raise ValueError("invalid Goldbach catalogue query")
+                include_activity = bool(activity and activity[0] == "1")
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
             with service.db.transaction(write=False) as conn:
-                rows = conn.execute("""SELECT t.task_id,n.node_id,t.dispatch_enabled,t.priority,t.tags FROM tasks t
-                    JOIN nodes n USING(task_id) WHERE t.task_id LIKE 'L-%' AND n.parent_node_id IS NULL""")
+                if include_activity:
+                    rows = conn.execute("""SELECT t.task_id,n.node_id,t.dispatch_enabled,t.priority,t.tags,t.status,
+                        (SELECT count(*) FROM nodes ln WHERE ln.task_id=t.task_id AND ln.status='LEASED'
+                         AND (ln.lease_expires_at IS NULL OR ln.lease_expires_at > ?)) AS leased_nodes
+                        FROM tasks t JOIN nodes n USING(task_id)
+                        WHERE t.task_id LIKE 'L-%' AND n.parent_node_id IS NULL""", (time.time(),))
+                else:
+                    rows = conn.execute("""SELECT t.task_id,n.node_id,t.dispatch_enabled,t.priority,t.tags FROM tasks t
+                        JOIN nodes n USING(task_id) WHERE t.task_id LIKE 'L-%' AND n.parent_node_id IS NULL""")
                 catalogue = {}
                 for row in rows:
                     tags = json.loads(row["tags"])
-                    catalogue[row["task_id"]] = dict(root=row["node_id"], dispatch_enabled=bool(row["dispatch_enabled"]),
-                                                     priority=row["priority"], catalogue_paused=CATALOGUE_PAUSE_TAG in tags,
-                                                     tags=[tag for tag in tags if tag != CATALOGUE_PAUSE_TAG])
+                    entry = dict(root=row["node_id"], dispatch_enabled=bool(row["dispatch_enabled"]),
+                                 priority=row["priority"], catalogue_paused=CATALOGUE_PAUSE_TAG in tags,
+                                 tags=[tag for tag in tags if tag != CATALOGUE_PAUSE_TAG])
+                    if include_activity:
+                        entry["status"] = row["status"]
+                        entry["leased_nodes"] = int(row["leased_nodes"])
+                    catalogue[row["task_id"]] = entry
             return self.reply(200, catalogue)
         if path == "/api/admin/goldbach":
             return self.reply(200, gateway_snapshot(self.server.admin_settings))

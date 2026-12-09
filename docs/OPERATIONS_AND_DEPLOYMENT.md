@@ -365,6 +365,9 @@ proofmesh goldbach-gateway delist-all --url "$PROOFMESH_URL" --repo "$GOLDBACH_C
 proofmesh goldbach-gateway sync --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE" \
   --problem goldbach --problem twin-primes --max-points 500 --non-cut-only --limit 20 --delist-existing
 
+# 仅对高优先级或存在在途租约的任务执行一次轻量主站状态核对（默认优先级 ≥ 60，每次最多 20 题）
+proofmesh goldbach-gateway sync-priority --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE"
+
 # 常驻网关用相同的筛选条件定期同步并处理提交
 proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE" \
   --problem goldbach --problem twin-primes --max-points 500 --non-cut-only --limit 20 --delist-existing
@@ -374,7 +377,7 @@ proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT
 
 首次发现不足 24 小时或分数 ≤ 500 的入选题使用优先级 60 和 `fresh` 标签，其他新建任务使用优先级 10。首次发现超过 48 小时且分数缺失或高于 1000 的入选题，网关移除已有的 `fresh` 标签并将优先级降至 10，保留人工标签。
 
-暂停新增题目期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`，继续对账 Host 已有任务。常驻网关首次启动时同步目录，之后默认每天刷新。使用 `--sync-interval 0` 可在初次同步后改为手动刷新。`delist-all`、显式 `sync` 与网关处理周期共享同一把文件锁。下次同步会重新启用入选题，部署时应同步更新常驻服务的筛选参数。
+暂停新增题目期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`，继续对账 Host 已有任务。常驻网关采用双层同步：首次启动时全量同步目录，之后默认每天刷新（`--sync-interval 86400`）；同时默认每 5 分钟（`--priority-sync-interval 300`）对 Host 上仍活跃且存在在途租约或优先级达到 `--priority-sync-min-priority`（默认 `60`）的重点任务执行一次轻量单题状态核对（每次最多 `--priority-sync-limit` 题，默认 `20`，优先核对在途租约任务并按最近未核对顺序轮转，不触发全量分页或 Git 拉取）。一旦主站标记某重点任务已证明或停止认领，网关会在数分钟内将其 `catalogue_paused` 置为暂停，避免 Prover 在已结题任务上继续消耗算力；若仅因临时 `claims_closed` 暂停且主站重新开放，轻量同步也会及时恢复派发。使用 `--sync-interval 0` 可在初次同步后改为手动全量刷新（此时轻量重点同步也默认关闭，如需单独开启可显式指定 `--priority-sync-interval`）；设置 `--priority-sync-interval 0` 可单独关闭轻量同步。`delist-all`、显式 `sync`、`sync-priority` 与网关处理周期共享同一把文件锁。下次同步会重新启用入选题，部署时应同步更新常驻服务的筛选参数。
 
 常驻部署可使用 [systemd 服务示例](../deploy/proofmesh-goldbach-gateway.service.example)，保持同一网关用户、GitHub CLI 配置目录和状态目录。在 Host 管理员面板填写 **Goldbach 提交账号**，再选择 **Goldbach 自动认领与提交**。
 

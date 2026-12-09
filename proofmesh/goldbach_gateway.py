@@ -37,6 +37,11 @@ POLL = {"submitting", "submitted", "checking", "kernel_verified"}
 CLOSED_STATUSES = ("proved", "resolved", "refutation", "answer_review")
 MAX_PUBLIC_RETRY_WAIT = 30
 SYNC_RETRY_FILE = "sync-retry-at.json"
+PRIORITY_RETRY_FILE = "priority-sync-retry-at.json"
+FULL_SYNC_FILE = "full-sync-at.json"
+DEFAULT_PRIORITY_SYNC_INTERVAL = 300
+DEFAULT_PRIORITY_SYNC_MIN_PRIORITY = 60
+DEFAULT_PRIORITY_SYNC_LIMIT = 20
 
 
 def _rmtree_readonly(func, target, exc):
@@ -339,12 +344,33 @@ def catalogue_items(args, existing, old, seen, now):
     return items
 
 
+def _is_closed_status(payload):
+    return any(payload.get(key) for key in CLOSED_STATUSES) or payload.get("status") in CLOSED_STATUSES
+
+
+def _active_retry_at(state, *names):
+    now = time.time()
+    deadlines = []
+    for name in names:
+        value = read(state / name)
+        if value is not None and now < value:
+            deadlines.append(value)
+    return max(deadlines) if deadlines else None
+
+
+def resolve_priority_sync_interval(sync_interval, priority_sync_interval):
+    if priority_sync_interval is not None:
+        return priority_sync_interval
+    return 0 if sync_interval == 0 else DEFAULT_PRIORITY_SYNC_INTERVAL
+
+
 def sync(args):
     """Reconcile published contracts and import the highest-ranked active tasks."""
     retry_path = args.state / SYNC_RETRY_FILE
     retry_at = read(retry_path)
-    if retry_at is not None and time.time() < retry_at:
-        raise CatalogueDeferred(retry_at)
+    active_retry = _active_retry_at(args.state, SYNC_RETRY_FILE, PRIORITY_RETRY_FILE)
+    if active_retry is not None:
+        raise CatalogueDeferred(active_retry)
     request_json(args, API)
     existing = request_json(args, API + "/catalogue")
     path = args.state / "catalogue.json"
@@ -392,7 +418,7 @@ def sync(args):
             depth = item.get("depth", gap.get("depth"))
             admitted = not generated or eligible_cut_depth(depth)
             claims_closed = item.get("claims_closed", gap.get("claims_closed", False))
-            finished = any(item.get(key) or gap.get(key) for key in CLOSED_STATUSES)
+            finished = _is_closed_status(item) or _is_closed_status(gap)
             inactive = not admitted or not record.listed or bool(claims_closed or finished)
             pick = pick and not inactive and not (non_cut_only and generated)
             if summary is None and not pick:
@@ -430,7 +456,8 @@ def sync(args):
                                         catalogue_revision=record.revision, revision=item.get("statement_sha256"),
                                         first_seen_at=record.first_seen_at, points=points, generated=generated,
                                         readiness=record.readiness, gap=cached_gap,
-                                        claims_only_pause=bool(claims_closed and not finished))
+                                        claims_only_pause=bool(claims_closed and not finished),
+                                        status_checked_at=now)
             else:
                 catalogue.pop(ident, None)
         except CatalogueDeferred as exc:
@@ -474,9 +501,111 @@ def sync(args):
             if entry:
                 catalogue[ident] = {**entry, "inactive": True, "claims_only_pause": False}
     save(path, catalogue)
-    if not skipped and retry_at is not None:
-        retry_path.unlink()
+    save(args.state / FULL_SYNC_FILE, time.time())
+    if not skipped:
+        if retry_at is not None:
+            retry_path.unlink(missing_ok=True)
+        (args.state / PRIORITY_RETRY_FILE).unlink(missing_ok=True)
     print(f"Selected {selected} active tasks, skipped {skipped}.")
+    return int(bool(skipped))
+
+
+def sync_priority_statuses(args):
+    """Refresh live upstream closed/proved status for high-priority or actively leased tasks."""
+    priority_retry_path = args.state / PRIORITY_RETRY_FILE
+    active_retry = _active_retry_at(args.state, SYNC_RETRY_FILE, PRIORITY_RETRY_FILE)
+    if active_retry is not None:
+        raise CatalogueDeferred(active_retry)
+    path = args.state / "catalogue.json"
+    catalogue = read(path)
+    if not catalogue:
+        print("Priority-checked 0 tasks, paused 0, resumed 0, skipped 0.")
+        return 0
+    request_json(args, API)
+    try:
+        existing = request_json(args, API + "/catalogue?include_activity=1")
+    except HTTPError as exc:
+        if exc.code != 400:
+            raise
+        existing = request_json(args, API + "/catalogue")
+    allowed_problems = set(args.problem) if getattr(args, "problem", None) else None
+    min_priority = getattr(args, "priority_sync_min_priority", DEFAULT_PRIORITY_SYNC_MIN_PRIORITY)
+    limit = getattr(args, "priority_sync_limit", DEFAULT_PRIORITY_SYNC_LIMIT)
+    candidates = []
+    for ident, summary in existing.items():
+        if not GAP.fullmatch(ident):
+            continue
+        entry = catalogue.get(ident)
+        if not entry or entry.get("refresh_failed") or not entry.get("problem"):
+            continue
+        if allowed_problems is not None and entry["problem"] not in allowed_problems:
+            continue
+        if summary.get("status", "ACTIVE") != "ACTIVE":
+            continue
+        leased_nodes = summary.get("leased_nodes", 0)
+        if not leased_nodes and (not summary.get("dispatch_enabled", True) or summary.get("priority", 0) < min_priority):
+            continue
+        if summary["catalogue_paused"] and not entry.get("priority_claims_pause"):
+            continue
+        candidates.append(ident)
+    candidates.sort(key=lambda ident: (
+        existing[ident].get("leased_nodes", 0) == 0,
+        catalogue[ident].get("status_checked_at", 0),
+        -existing[ident].get("priority", 0),
+        ident,
+    ))
+    full_sync_path = args.state / FULL_SYNC_FILE
+    if not full_sync_path.exists() and path.exists():
+        # Preserve the original full-sync timestamp before rewriting catalogue.json.
+        save(full_sync_path, path.stat().st_mtime)
+    now = time.time()
+    checked = paused = resumed = skipped = 0
+    for ident in candidates[:limit]:
+        summary = existing[ident]
+        entry = catalogue[ident]
+        try:
+            gap = public_json(entry["problem"], "/api/task?lemma=" + ident)
+            if not isinstance(gap, dict) or gap.get("id") != ident:
+                raise GatewayError("catalogue identity mismatch")
+            if (isinstance(entry.get("gap"), dict) and entry["gap"].get("statement")
+                    and entry["gap"].get("file") and gap.get("statement") and gap.get("file")):
+                gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+                if contract(entry["gap"]) != contract(gap):
+                    raise GatewayError("public detail differs from the cached contract")
+            claims_closed = bool(gap.get("claims_closed", False))
+            finished = _is_closed_status(gap)
+            should_pause = bool(claims_closed or finished)
+            if should_pause != summary["catalogue_paused"]:
+                request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": should_pause})
+                if should_pause:
+                    paused += 1
+                else:
+                    resumed += 1
+            updated = {**entry, "inactive": should_pause,
+                       "claims_only_pause": bool(claims_closed and not finished),
+                       "priority_claims_pause": bool(should_pause and claims_closed and not finished),
+                       "status_checked_at": now}
+            if isinstance(entry.get("gap"), dict):
+                updated["gap"] = {**entry["gap"], "claims_closed": claims_closed}
+            catalogue[ident] = updated
+            checked += 1
+        except CatalogueDeferred as exc:
+            save(priority_retry_path, exc.retry_at)
+            save(path, catalogue)
+            raise
+        except HTTPError as exc:
+            if exc.code not in (400, 404, 409, 422):
+                raise
+            print(f"{ident}: priority status check skipped (HTTP {exc.code})", file=sys.stderr)
+            skipped += 1
+        except (KeyError, ValueError) as exc:
+            diagnostic = str(exc) if isinstance(exc, GatewayError) else type(exc).__name__
+            print(f"{ident}: priority status check skipped ({diagnostic})", file=sys.stderr)
+            skipped += 1
+    save(path, catalogue)
+    if not skipped and read(priority_retry_path) is not None:
+        priority_retry_path.unlink(missing_ok=True)
+    print(f"Priority-checked {checked} tasks, paused {paused}, resumed {resumed}, skipped {skipped}.")
     return int(bool(skipped))
 
 
@@ -852,7 +981,7 @@ def delist_all(args):
 def main(argv=None):
     import fcntl  # The gateway runs on a dedicated POSIX machine.
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("sync", "run", "once", "retry", "delist-all"))
+    parser.add_argument("action", choices=("sync", "sync-priority", "run", "once", "retry", "delist-all"))
     parser.add_argument("--state", type=Path, required=True, help="private gateway directory outside all checkouts")
     parser.add_argument("--repo", type=Path, required=True, help="trusted official Goldbach main checkout")
     parser.add_argument("--url", required=True, help="ProofMesh Host URL")
@@ -860,6 +989,12 @@ def main(argv=None):
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--sync-interval", type=int, default=86400,
                         help="seconds between catalogue updates in run mode, 0 for explicit sync only")
+    parser.add_argument("--priority-sync-interval", type=int, default=None,
+                        help="seconds between lightweight upstream status checks for high-priority or actively leased tasks in run mode (default: 300, or 0 when --sync-interval is 0)")
+    parser.add_argument("--priority-sync-min-priority", type=int, default=DEFAULT_PRIORITY_SYNC_MIN_PRIORITY,
+                        help="minimum Host task priority eligible for lightweight status checks (default: 60)")
+    parser.add_argument("--priority-sync-limit", type=int, default=DEFAULT_PRIORITY_SYNC_LIMIT,
+                        help="maximum tasks checked per lightweight priority status cycle (default: 20)")
     parser.add_argument("--existing-only", action="store_true",
                         help="refresh catalogue entries for tasks already on the Host without importing new tasks")
     parser.add_argument("--problem", action="append", help="desk to sync (repeatable, default: all desks)")
@@ -870,6 +1005,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be non-negative")
+    if args.priority_sync_interval is not None and args.priority_sync_interval < 0:
+        parser.error("--priority-sync-interval must be non-negative")
+    if not 1 <= args.priority_sync_min_priority <= 100:
+        parser.error("--priority-sync-min-priority must be between 1 and 100")
+    if args.priority_sync_limit < 1:
+        parser.error("--priority-sync-limit must be positive")
     args.token = os.environ.get("PROOFMESH_TOKEN")
     validate_host_url(args.url, secure_for="Goldbach gateway")
     if not args.token or args.interval < 1 or args.sync_interval < 0:
@@ -890,6 +1031,8 @@ def main(argv=None):
             return delist_all(args)
         if args.action == "sync":
             return sync(args)
+        if args.action == "sync-priority":
+            return sync_priority_statuses(args)
         if args.action == "retry":
             gateway = Gateway(args)
             job = gateway.jobs.get(args.task)
@@ -899,23 +1042,47 @@ def main(argv=None):
             return 0
         retry_sync_at = 0
         retry_partial = False
+        priority_sync_interval = resolve_priority_sync_interval(args.sync_interval, args.priority_sync_interval)
+        next_priority_sync_at = 0
         catalog = args.state / "catalogue.json"
+        full_sync_path = args.state / FULL_SYNC_FILE
         retry_path = args.state / SYNC_RETRY_FILE
+        priority_retry_path = args.state / PRIORITY_RETRY_FILE
         while True:
             try:
+                now = time.time()
                 pending = read(retry_path) if args.action == "run" else None
-                if args.action == "run" and time.time() >= max(retry_sync_at, pending or 0) and (
+                priority_pending = read(priority_retry_path) if args.action == "run" else None
+                backoff_until = max(pending or 0, priority_pending or 0)
+                last_full_sync = read(full_sync_path)
+                if last_full_sync is None and catalog.exists():
+                    last_full_sync = catalog.stat().st_mtime
+                ran_full_sync = False
+                if args.action == "run" and now >= max(retry_sync_at, backoff_until) and (
                         pending is not None or retry_partial or not catalog.exists() or
-                        (args.sync_interval and time.time() - catalog.stat().st_mtime >= args.sync_interval)):
-                    retry_sync_at = time.time() + 300
+                        (args.sync_interval and last_full_sync is not None and now - last_full_sync >= args.sync_interval)):
+                    retry_sync_at = now + 300
+                    ran_full_sync = True
                     try:
                         retry_partial = bool(sync(args))
+                        if priority_sync_interval:
+                            next_priority_sync_at = time.time() + priority_sync_interval
                     except CatalogueDeferred as exc:
                         retry_sync_at = 0  # The persisted deadline governs the next attempt.
                         retry_partial = False
                         print(exc, file=sys.stderr)
                     except (URLError, TimeoutError, GatewayError):
                         print("Catalogue refresh failed; retry in five minutes.", file=sys.stderr)
+                if (args.action == "run" and not ran_full_sync and priority_sync_interval
+                        and catalog.exists() and now >= max(next_priority_sync_at, backoff_until)):
+                    next_priority_sync_at = now + priority_sync_interval
+                    try:
+                        sync_priority_statuses(args)
+                    except CatalogueDeferred as exc:
+                        next_priority_sync_at = exc.retry_at
+                        print(exc, file=sys.stderr)
+                    except (URLError, TimeoutError, GatewayError):
+                        print("Priority catalogue status check failed; retry on next cycle.", file=sys.stderr)
                 if catalog.exists() or args.action == "once":
                     Gateway(args).cycle()
             except (URLError, TimeoutError):
