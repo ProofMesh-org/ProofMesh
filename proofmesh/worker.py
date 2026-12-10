@@ -949,14 +949,13 @@ class VerifierWorker:
 
 
 def load_auto_admission(url, token, *, once=False):
-    from .cli import request_json
+    from .http_transport import request_json
 
-    args = argparse.Namespace(url=url, token=token)
     delay = 1
     retries = 0
     while True:
         try:
-            return request_json(args, "/api/verifiers/admission")
+            return request_json(url, token, "/api/verifiers/admission")
         except HTTPError as exc:
             exc.close()
             if exc.code != 503:
@@ -978,7 +977,7 @@ def load_auto_admission(url, token, *, once=False):
 
 @contextmanager
 def local_worker_id(path, member_id):
-    from .cli import atomic_write
+    from .local_config import atomic_write
 
     path = path.expanduser().resolve()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

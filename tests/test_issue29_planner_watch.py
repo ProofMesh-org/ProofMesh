@@ -40,3 +40,12 @@ def test_planner_watch_wakes_on_new_versions_and_proposals(monkeypatch, capsys, 
         assert events == [([1], ["p1"]), ([2], []), ([], ["p2"]), ([2], [])]
     else:
         assert len(wakeups) == 6 and wakeups[0] == wakeups[1] == wakeups[2]
+
+
+def test_planner_watch_splits_command_with_args(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "read_payload", lambda args: [dict(task_id="t", needs_replan_nodes=1, pending_replan_proposals=0)]
+                        if not getattr(args, "task_id", None) else dict(nodes=[dict(node_id="root", version=1, status="NEEDS_REPLAN")], pending_proposals=[]))
+    monkeypatch.setattr(cli.subprocess, "run", lambda command, *, env, check: seen.append(command))
+    assert cli.main(["planner-watch", "--db", ":memory:", "--once", "--on-event-cmd", "python hook.py --flag"]) == 0
+    assert seen == [["python", "hook.py", "--flag"]]

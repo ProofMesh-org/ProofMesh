@@ -704,7 +704,8 @@ def _assert_child_stopped(pid):
                     # An unreaped orphan zombie has terminated and uses no CPU.
                     if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()[0] == "Z":
                         return
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
+                    # procfs may return ESRCH if the process exits during the read.
                     return
             time.sleep(0.02)
         pytest.fail("compiler child still running")

@@ -4,6 +4,7 @@ import atexit
 import email.message
 import http.client
 import io
+import json
 import select
 import socket
 import threading
@@ -12,6 +13,7 @@ import urllib.request
 import zlib
 from collections import deque
 from urllib.error import URLError
+from urllib.parse import urlsplit
 
 IDLE_TIMEOUT = 45.0
 MAX_IDLE_PER_HOST = 8
@@ -476,3 +478,41 @@ def build_opener(*handlers, pool=None):
         _ProxyGzipHandler(),
         *handlers,
     )
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http_error_detail(exc):
+    """Extract a server-provided JSON error message from an HTTPError and close the stream."""
+    try:
+        payload = json.load(exc)
+    except (ValueError, OSError, TypeError):
+        payload = None
+    finally:
+        exc.close()
+    if isinstance(payload, dict):
+        for key in ("error", "message", "detail"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def request_json(url, token, path, data=None, *, opener_factory=build_opener, timeout=30):
+    if urlsplit(url).scheme not in {"http", "https"}:
+        raise ValueError("expected an HTTP(S) server URL")
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    body = None
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(data).encode("utf-8")
+    request = urllib.request.Request(url.rstrip("/") + path, data=body, headers=headers)
+    with opener_factory(NoRedirect).open(request, timeout=timeout) as response:
+        try:
+            return json.load(response)
+        except (UnicodeDecodeError, ValueError) as exc:
+            status = getattr(response, "status", getattr(response, "code", "unknown"))
+            raise ValueError(f"invalid JSON response from {path} (HTTP {status})") from exc

@@ -18,28 +18,13 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request
+from urllib.parse import quote, urlencode
 
-from . import __version__, goldbach, import_gap, server, updater, worker
-from .http_transport import build_opener
-from .admission import IMAGE, digest, validate_host_url
-from . import clients as client_adapters
-from .dispatch_trial import analyze_trial
-from .dispatch_replay import replay_dispatch
-from .attribution import normalize_model_id
-from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
-from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB
-from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
-                           is_lean_project, load_verifier_config, resolve_local_paths)
-from .invites import VERIFIER_ROLES, string
-from .service import ProofMeshService, member_identifier, task_identifier
-from .signatures import SignatureIndex, signature_index_ready
-from .module_registry import audit_and_publish
-from .smoke import run_smoke
-from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
-from .verifier import Verifier
-from .verifier_pool import pool_status
+from . import __version__
+from .http_transport import build_opener, http_error_detail, request_json as _http_request_json
+from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_l1_options, add_local_options,
+                           atomic_write, build_lean_env, find_lake_in_dir, is_lean_project,
+                           load_verifier_config, resolve_local_paths)
 
 
 def print_json(value):
@@ -141,27 +126,17 @@ def doctor(args):
     return 0 if ok else 1
 
 
-def atomic_write(path, content, *, replace=True):
-    # mkstemp creates a private file. Publish only after writing and closing it.
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            # os.fchmod is POSIX-only: on Windows the attribute does not exist at all,
-            # which made every CLI path raise AttributeError. mkstemp already hands back
-            # a 0600 file on POSIX, and Windows has no descriptor-level mode to set, so
-            # only tighten where the call exists.
-            if hasattr(os, "fchmod"):
-                os.fchmod(out.fileno(), 0o600)
-            out.write(content)
-        if replace:
-            os.replace(temp, path)
-        else:
-            os.link(temp, path)  # Atomic no-clobber, including concurrent invocations.
-    finally:
-        Path(temp).unlink(missing_ok=True)
+def _open_db(args, *, read_only=False, require_existing=True):
+    from .db import ProofMeshDB
+
+    if require_existing and not args.db.is_file():
+        raise ValueError(f"database does not exist: {args.db}")
+    return closing(ProofMeshDB(args.db, read_only=read_only))
 
 
 def init_tokens(args):
+    from .invites import VERIFIER_ROLES
+    from .service import member_identifier
     members = {}
     for role, names in (("planner", args.planner), ("prover", args.provers), ("admin", args.admins),
                         ("verifier", args.verifiers), ("trusted_verifier", args.trusted_verifiers),
@@ -196,19 +171,13 @@ def init_tokens(args):
 
 
 def request_json(args, path, data=None):
-    if urlsplit(args.url).scheme not in {"http", "https"}:
-        raise ValueError("expected an HTTP(S) server URL")
-    headers = {"Authorization": "Bearer " + args.token} if args.token else {}
-    body = None
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-        body = json.dumps(data).encode("utf-8")
-    request = Request(args.url.rstrip("/") + path, data=body, headers=headers)
-    with build_opener(import_gap.NoRedirect).open(request, timeout=30) as response:
-        return json.load(response)
+    return _http_request_json(args.url, args.token, path, data=data, opener_factory=build_opener)
 
 
 def task_certificate(args):
+    from . import goldbach
+    from .admission import digest, validate_host_url
+
     validate_host_url(args.url, secure_for="certificate access")
     path = "/api/tasks/" + quote(args.task_id, safe="") + "/certificate"
     if args.retry:
@@ -239,6 +208,9 @@ def task_certificate(args):
 
 
 def verifier_check(args):
+    from .admission import IMAGE
+    from .verifier import Verifier
+
     if not IMAGE.fullmatch(args.image):
         raise ValueError("expected a verifier image pinned by SHA-256")
     signature = args.signature
@@ -253,6 +225,8 @@ def verifier_check(args):
 
 
 def upgrade(args):
+    from . import updater
+
     if args.url is None and args.version is None and args.source is None:
         raise ValueError("upgrade requires --url, --version, or --source")
     target = args.version
@@ -295,9 +269,10 @@ def notes(args):
             path += "?" + urlencode(options)
         result = request_json(args, path, options if post else None)
     else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
-        with closing(ProofMeshDB(args.db)) as db:
+        from .service import ProofMeshService
+        from .verifier import Verifier
+
+        with _open_db(args) as db:
             service = ProofMeshService(db, Verifier("mock"))
             method = service.post_note if post else service.list_notes
             result = method(args.task_id, **options)
@@ -326,9 +301,10 @@ def proposals(args):
     if args.url:
         result = request_json(args, path, data)
     else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
-        with closing(ProofMeshDB(args.db)) as db:
+        from .service import ProofMeshService
+        from .verifier import Verifier
+
+        with _open_db(args) as db:
             with db.transaction(write=False) as conn:
                 task = conn.execute("SELECT backend FROM tasks WHERE task_id=?", (args.task_id,)).fetchone()
                 if not task:
@@ -343,6 +319,7 @@ def proposals(args):
                 verifier = Verifier(task["backend"], project_dir=getattr(args, "lean_project", None),
                                     l1_sandbox=getattr(args, "l1_sandbox", None),
                                     l1_image=getattr(args, "l1_image", None),
+                                    l1_memory_limit=getattr(args, "l1_memory_limit", None),
                                     unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe,
                                     allow_unsafe_host_env=False)
             service = ProofMeshService(db, verifier)
@@ -359,8 +336,8 @@ def planner_watch(args):
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise ValueError("interval must be positive")
     command = args.on_event_cmd
-    if command and os.name != "nt":
-        command = shlex.split(command)
+    if command:
+        command = shlex.split(command, posix=(os.name != "nt"))
     previous = set()
     while True:
         current = set()
@@ -427,7 +404,12 @@ def manage_credentials(args):
                 invite_path = "/live#invite?code=" + quote(result["code"], safe="") + "&scope=" + quote(args.role, safe="")
             result["url"] = args.url.rstrip("/") + invite_path
     else:
-        with closing(ProofMeshDB(args.db)) as db:
+        from .service import ProofMeshService
+        from .verifier import Verifier
+
+        # The first invite on a fresh Host is bootstrapped directly from --db, so a missing
+        # database file is created here instead of being rejected (see docs/ARCHITECTURE.md).
+        with _open_db(args, require_existing=False) as db:
             service = ProofMeshService(db, Verifier("mock"))
             if args.action == "create":
                 result = service.create_invite(**data)
@@ -490,10 +472,12 @@ def read_payload(args, resource=""):
                     raise
                 exc.close()
         return request_json(args, path)
-    if not args.db.is_file():
-        raise ValueError(f"database does not exist: {args.db}")
+    from .service import ProofMeshService
+    from .verifier import Verifier
+    from .verifier_pool import pool_status
+
     import_signature_index = getattr(args, "import_signature_index", None)
-    with closing(ProofMeshDB(args.db)) as db:
+    with _open_db(args) as db:
         if resource == "verifiers":
             with db.transaction(write=False) as conn:
                 host = conn.execute("SELECT mode,backend,worker_stale_seconds FROM verifier_host").fetchone()
@@ -588,9 +572,12 @@ def export_merged(args):
     if not source:
         raise ValueError(merged["merge_error"] or f"{args.task_id} has no merged proof ({merged['status']})")
     if args.check_axioms:
+        from .verifier import Verifier
+
+        unsafe = bool(args.unsafe_host_l1)
         verifier = Verifier("lean", project_dir=args.lean_project, l1_sandbox=args.l1_sandbox,
-                            l1_image=args.l1_image, unsafe_host_l1=args.unsafe_host_l1,
-                            require_l1_sandbox=not args.unsafe_host_l1, allow_unsafe_host_env=False)
+                            l1_image=args.l1_image, l1_memory_limit=getattr(args, "l1_memory_limit", None),
+                            unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe, allow_unsafe_host_env=False)
         print(f"L1 sandbox: {verifier.active_sandbox}", file=sys.stderr)
         result = verifier.check_axioms(source, merged["module_name"], allowed_imports=merged["allowed_imports"])
         if not result.ok:
@@ -636,6 +623,9 @@ def live(args):
 
 
 def tiers(args):
+    from .attribution import normalize_model_id
+    from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
+
     endpoint = "/api/models/tiers"
     models = [normalize_model_id(model) for model in args.models]
     if args.url:
@@ -676,6 +666,8 @@ def dispatch_queue(args):
 
 
 def dispatch_capture(args):
+    from .admission import validate_host_url
+
     validate_host_url(args.url, secure_for="dispatch pilot capture")
     sessions = json.loads(args.sessions.read_text(encoding="utf-8"))
     print_json(request_json(args, "/api/admin/dispatch/capture",
@@ -688,6 +680,8 @@ def dispatch_replay(args):
         captures = [json.loads(path.read_text(encoding="utf-8")) for path in args.capture]
         print_json(replay(captures, args.task_id, args.budget))
         return
+    from .dispatch_replay import replay_dispatch
+
     snapshot = json.loads(args.snapshot.read_text(encoding="utf-8"))
     result = replay_dispatch(snapshot, args.task_id, args.budget)
     print_json(result)
@@ -702,15 +696,18 @@ def search_toolkit(args):
         parameters["only_importable"] = "true" if args.only_importable else "false"
         result = request_json(args, "/api/toolkit/search?" + urlencode(parameters))
     else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
-        catalog = ToolkitCatalog(args.toolkit_catalog)
-        if not catalog.available:
-            result = catalog.unavailable(args.task_id)
-        else:
-            task_id = None if args.task_id is None else task_identifier(string(args.task_id, "task_id", 512))
-            signatures = SignatureIndex(args.import_signature_index)
-            with closing(ProofMeshDB(args.db, read_only=True)) as db:
+        from .invites import string
+        from .service import task_identifier
+        from .signatures import SignatureIndex, signature_index_ready
+        from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
+
+        with _open_db(args, read_only=True) as db:
+            catalog = ToolkitCatalog(args.toolkit_catalog)
+            if not catalog.available:
+                result = catalog.unavailable(args.task_id)
+            else:
+                task_id = None if args.task_id is None else task_identifier(string(args.task_id, "task_id", 512))
+                signatures = SignatureIndex(args.import_signature_index)
                 with db.transaction(write=False) as conn:
                     task = load_task_scope(conn, task_id)
                     result = catalog.search(
@@ -732,6 +729,8 @@ def search_toolkit(args):
 
 
 def dispatch_trial(args):
+    from .dispatch_trial import analyze_trial
+
     records = json.loads(args.records.read_text(encoding="utf-8"))
     captures = [json.loads(path.read_text(encoding="utf-8")) for path in args.capture]
     print_json(analyze_trial(records, captures))
@@ -850,6 +849,8 @@ def smoke_test(args):
         print(f"FAIL {args.backend} {time.monotonic() - start:.2f}s  lake is not on PATH")
         return 1
     try:
+        from .smoke import run_smoke
+
         run_smoke(args.backend, args.lean_project)
     except Exception as exc:
         print(f"FAIL {args.backend} {time.monotonic() - start:.2f}s  {' '.join(str(exc).split())}")
@@ -860,6 +861,8 @@ def smoke_test(args):
 
 def audit_module_command(args):
     """Run the operator-only trusted module admission pipeline."""
+    from .module_registry import audit_and_publish
+
     result = audit_and_publish(args.module, project=args.project, baseline_id=args.baseline_id,
                                profile=args.profile, registry=args.registry,
                                artifact_dir=args.artifact_dir, lake=args.lake)
@@ -874,6 +877,8 @@ def audit_module_command(args):
 
 
 def list_clients(args):
+    from . import clients as client_adapters
+
     rows = [{"id": client.id, "label": client.label, "harness": client.harness_id,
              "transport": client.transport, "config_path": client.config_path,
              "scope": client.scope, "docs": client.docs}
@@ -896,6 +901,8 @@ def list_clients(args):
 
 
 def connect(args):
+    from . import clients as client_adapters
+
     client = client_adapters.find(args.client)
     rendered = client_adapters.render(client, args.mode, url=args.url, token_env=args.token_env,
                                       token_file=args.token_file)
@@ -935,34 +942,126 @@ def connect(args):
     return 0
 
 
-def main(argv=None):
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] == "verifier-worker":
-        return worker.main(argv[1:])
-    if argv and argv[0] == "serve":
-        return server.main(argv[1:])
-    if argv and argv[0] == "goldbach-gateway":
-        from .goldbach_gateway import main as gateway_main
-        return gateway_main(argv[1:])
-    if argv and argv[0] == "import-gap":
-        return import_gap.main(argv[1:])
-    if argv and argv[0] == "benchmark":
-        from . import benchmark
-        return benchmark.main(argv[1:])
+def _add_source_options(parser, *, required=True):
+    source = parser.add_mutually_exclusive_group(required=required)
+    source.add_argument("--db", type=Path)
+    source.add_argument("--url", help="base URL of the ProofMesh server")
+    parser.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    return source
+
+
+def _register_board_groups(commands):
+    from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES
+
+    for group, actions in (("invite", ("create", "list", "revoke")), ("tokens", ("list", "revoke", "trust", "untrust")),
+                           ("notes", ("list", "post")), ("proposals", ("list", "approve", "reject"))):
+        operations = commands.add_parser(group).add_subparsers(dest="action", required=True)
+        for action in actions:
+            p = operations.add_parser(action)
+            _add_source_options(p)
+            p.add_argument("--json", action="store_true")
+            if group == "proposals":
+                p.add_argument("--task-id", required=True)
+                if action == "list":
+                    p.add_argument("--status", choices=REPLAN_PROPOSAL_STATUSES)
+                else:
+                    p.add_argument("identifier", nargs="?")
+                    p.add_argument("--proposal-id")
+                    p.add_argument("--review-note", default="", help="reason for accepting or rejecting the evidence")
+                    p.add_argument("--small-case", default="", help="independent check of newly proposed statements")
+                    p.add_argument("--counterexample", default="", help="counterexample supporting rejection")
+                    p.add_argument("--lean-project", type=Path)
+                    add_l1_options(p)
+                p.set_defaults(run=proposals)
+                continue
+            if group == "notes":
+                p.add_argument("--task-id", required=True)
+                p.add_argument("--kind", choices=NOTE_KINDS)
+                p.add_argument("--node-id")
+                if action == "post":
+                    p.add_argument("--content", required=True)
+                else:
+                    p.add_argument("--limit", type=int)
+                    p.add_argument("--since-id", type=int)
+                p.set_defaults(run=notes)
+                continue
+            if action == "create":
+                p.add_argument("--role", choices=("prover", "planner"), default="prover")
+                p.add_argument("--max-uses", type=int, default=1)
+                p.add_argument("--expires-hours", type=float, default=48)
+                p.add_argument("--note", default="")
+            elif action in ("revoke", "trust", "untrust"):
+                p.add_argument("identifier", metavar="invite_id" if group == "invite" else "token_id")
+            p.set_defaults(run=manage_credentials)
+
+
+def _register_query_commands(commands):
+    for command, handler in (("status", status), ("export-merged", export_merged),
+                             ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
+                             ("dispatch-queue", dispatch_queue), ("live", live), ("planner-watch", planner_watch),
+                             ("metacognition", metacognition), ("reflect", reflect),
+                             ("red-team", red_team)):
+        p = commands.add_parser(command)
+        if command == "planner-watch":
+            p.add_argument("--task-id")
+            p.add_argument("--interval", type=float, default=15)
+            p.add_argument("--once", action="store_true")
+            p.add_argument("--changes-only", action="store_true",
+                           help="report newly blocked node versions and newly pending proposals on each poll")
+            p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
+        elif command == "status":
+            p.add_argument("task_id", nargs="?")
+            p.add_argument("--ready-only", action="store_true",
+                           help="show only tasks whose imports, signature index, and dependencies are ready")
+        elif command == "dispatch-queue":
+            p.add_argument("--model-id", default="unknown", help="preview dispatch for this model")
+            p.add_argument("--limit", type=int, default=50, help="number of eligible nodes to capture")
+            p.add_argument("--ready-only", action="store_true",
+                           help="show only candidates whose imports, signature index, and dependencies are ready")
+        elif command not in ("leaderboard", "verifiers", "live"):
+            p.add_argument("task_id")
+        if command in ("status", "dispatch-queue"):
+            p.add_argument("--import-signature-index", type=Path,
+                           default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX") or None,
+                           help="signature index for --db (default: PROOFMESH_IMPORT_SIGNATURE_INDEX)")
+        _add_source_options(p)
+        if command == "export-merged":
+            p.add_argument("--out", type=Path)
+            p.add_argument("--check-axioms", action="store_true")
+            add_l1_options(p)
+            p.add_argument("--lean-project", type=Path)
+        else:
+            p.add_argument("--json", action="store_true")
+        if command == "metacognition":
+            p.add_argument("--detail", choices=("summary", "full"), default="full",
+                           help="summary returns the aggregate view, full adds per-node evidence")
+        if command == "reflect":
+            p.add_argument("--node-id", help="optional target node ID; omit for task-wide route reflection")
+            p.add_argument("--max-findings", type=int, default=3,
+                           help="maximum number of prioritized risk items to return (1-10)")
+            lead_group = p.add_mutually_exclusive_group()
+            lead_group.add_argument("--human-lead", dest="has_human_lead", action="store_true", default=None,
+                                    help="explicitly mark a human lead as route-switch decision authority")
+            lead_group.add_argument("--autonomous", dest="has_human_lead", action="store_false",
+                                    help="explicitly mark autonomous planner agent as route-switch decision authority")
+        p.set_defaults(run=handler)
+
+
+def _build_parser():
+    from . import clients as client_adapters
+    from .host_drain import set_maintenance
+    from .provider import MAX_INSTANCES, provide
+
     parser = argparse.ArgumentParser(prog="proofmesh", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
-    from .host_drain import set_maintenance
     p = commands.add_parser("maintenance", help="toggle or inspect emergency maintenance for a local Host")
     p.add_argument("state", choices=("on", "off", "status"))
     p.add_argument("--db", type=Path, default=Path("proofmesh.sqlite3"), help="running Host database path")
     p.set_defaults(run=set_maintenance)
-    from .provider import MAX_INSTANCES, provide
     p = commands.add_parser("provide", help="run the independent Provers enabled in your dashboard")
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"), help="Host base URL")
     p.add_argument("--client", choices=("codex", "claude-code"), required=True)
@@ -1031,10 +1130,7 @@ def main(argv=None):
     p.add_argument("--only-importable", action="store_true")
     p.add_argument("--limit", type=int, default=5)
     p.add_argument("--offset", type=int, default=0)
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--db", type=Path)
-    source.add_argument("--url")
-    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    _add_source_options(p)
     p.add_argument("--toolkit-catalog", type=Path, default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"))
     p.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
     p.add_argument("--json", action="store_true")
@@ -1075,105 +1171,8 @@ def main(argv=None):
     p.add_argument("--force", action="store_true")
     p.add_argument("--print-secrets", action="store_true")
     p.set_defaults(run=init_tokens)
-    for group, actions in (("invite", ("create", "list", "revoke")), ("tokens", ("list", "revoke", "trust", "untrust")),
-                           ("notes", ("list", "post")), ("proposals", ("list", "approve", "reject"))):
-        operations = commands.add_parser(group).add_subparsers(dest="action", required=True)
-        for action in actions:
-            p = operations.add_parser(action)
-            source = p.add_mutually_exclusive_group(required=True)
-            source.add_argument("--db", type=Path)
-            source.add_argument("--url")
-            p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
-            p.add_argument("--json", action="store_true")
-            if group == "proposals":
-                p.add_argument("--task-id", required=True)
-                if action == "list":
-                    p.add_argument("--status", choices=REPLAN_PROPOSAL_STATUSES)
-                else:
-                    p.add_argument("identifier", nargs="?")
-                    p.add_argument("--proposal-id")
-                    p.add_argument("--review-note", default="", help="reason for accepting or rejecting the evidence")
-                    p.add_argument("--small-case", default="", help="independent check of newly proposed statements")
-                    p.add_argument("--counterexample", default="", help="counterexample supporting rejection")
-                    p.add_argument("--lean-project", type=Path)
-                    p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
-                    p.add_argument("--l1-image")
-                    p.add_argument("--unsafe-host-l1", action="store_true")
-                p.set_defaults(run=proposals)
-                continue
-            if group == "notes":
-                p.add_argument("--task-id", required=True)
-                p.add_argument("--kind", choices=NOTE_KINDS)
-                p.add_argument("--node-id")
-                if action == "post":
-                    p.add_argument("--content", required=True)
-                else:
-                    p.add_argument("--limit", type=int)
-                    p.add_argument("--since-id", type=int)
-                p.set_defaults(run=notes)
-                continue
-            if action == "create":
-                p.add_argument("--role", choices=("prover", "planner"), default="prover")
-                p.add_argument("--max-uses", type=int, default=1)
-                p.add_argument("--expires-hours", type=float, default=48)
-                p.add_argument("--note", default="")
-            elif action in ("revoke", "trust", "untrust"):
-                p.add_argument("identifier", metavar="invite_id" if group == "invite" else "token_id")
-            p.set_defaults(run=manage_credentials)
-    for command, handler in (("status", status), ("export-merged", export_merged),
-                             ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
-                             ("dispatch-queue", dispatch_queue), ("live", live), ("planner-watch", planner_watch),
-                              ("metacognition", metacognition), ("reflect", reflect),
-                              ("red-team", red_team)):
-        p = commands.add_parser(command)
-        if command == "planner-watch":
-            p.add_argument("--task-id")
-            p.add_argument("--interval", type=float, default=15)
-            p.add_argument("--once", action="store_true")
-            p.add_argument("--changes-only", action="store_true",
-                           help="report newly blocked node versions and newly pending proposals on each poll")
-            p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
-        elif command == "status":
-            p.add_argument("task_id", nargs="?")
-            p.add_argument("--ready-only", action="store_true",
-                           help="show only tasks whose imports, signature index, and dependencies are ready")
-        elif command == "dispatch-queue":
-            p.add_argument("--model-id", default="unknown", help="preview dispatch for this model")
-            p.add_argument("--limit", type=int, default=50, help="number of eligible nodes to capture")
-            p.add_argument("--ready-only", action="store_true",
-                           help="show only candidates whose imports, signature index, and dependencies are ready")
-        elif command not in ("leaderboard", "verifiers", "live"):
-            p.add_argument("task_id", nargs="?" if command == "status" else None)
-        if command in ("status", "dispatch-queue"):
-            p.add_argument("--import-signature-index", type=Path,
-                           default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX") or None,
-                           help="signature index for --db (default: PROOFMESH_IMPORT_SIGNATURE_INDEX)")
-        source = p.add_mutually_exclusive_group(required=True)
-        source.add_argument("--db", type=Path)
-        source.add_argument("--url", help="base URL of the ProofMesh server")
-        p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
-        if command == "export-merged":
-            p.add_argument("--out", type=Path)
-            p.add_argument("--check-axioms", action="store_true")
-            p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
-            p.add_argument("--l1-image")
-            p.add_argument("--unsafe-host-l1", action="store_true")
-            p.add_argument("--lean-project", type=Path)
-        else:
-            p.add_argument("--json", action="store_true")
-        if command == "metacognition":
-            p.add_argument("--detail", choices=("summary", "full"), default="full",
-                           help="summary returns the aggregate view, full adds per-node evidence")
-        if command == "reflect":
-            p.add_argument("--node-id", help="optional target node ID; omit for task-wide route reflection")
-            p.add_argument("--max-findings", type=int, default=3,
-                           help="maximum number of prioritized risk items to return (1-10)")
-            lead_group = p.add_mutually_exclusive_group()
-            lead_group.add_argument("--human-lead", dest="has_human_lead", action="store_true", default=None,
-                                    help="explicitly mark a human lead as route-switch decision authority")
-            lead_group.add_argument("--autonomous", dest="has_human_lead", action="store_false",
-                                    help="explicitly mark autonomous planner agent as route-switch decision authority")
-        p.set_defaults(run=handler)
+    _register_board_groups(commands)
+    _register_query_commands(commands)
     p = commands.add_parser("smoke-test", help="exercise MCP, verification and merge on a temporary server")
     p.add_argument("--backend", choices=("mock", "lean"), default="mock")
     p.add_argument("--lean-project", type=Path)
@@ -1188,9 +1187,36 @@ def main(argv=None):
     p.add_argument("--lake", default="lake")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=audit_module_command)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "verifier-worker":
+        from . import worker
+        return worker.main(argv[1:])
+    if argv and argv[0] == "serve":
+        from . import server
+        return server.main(argv[1:])
+    if argv and argv[0] == "goldbach-gateway":
+        from .goldbach_gateway import main as gateway_main
+        return gateway_main(argv[1:])
+    if argv and argv[0] == "import-gap":
+        from . import import_gap
+        return import_gap.main(argv[1:])
+    if argv and argv[0] == "benchmark":
+        from . import benchmark
+        return benchmark.main(argv[1:])
+    args = _build_parser().parse_args(argv)
     try:
         return args.run(args) or 0
+    except HTTPError as exc:
+        detail = http_error_detail(exc)
+        message = f"HTTP {exc.code}: {detail}" if detail else str(exc)
+        print(f"proofmesh: {message}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
         print(f"proofmesh: {exc}", file=sys.stderr)
         return 1

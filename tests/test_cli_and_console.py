@@ -657,3 +657,53 @@ def test_forwarded_entry_points(tmp_path, capsys):
     cmd = [sys.executable, "-m", "proofmesh.cli", "credits", "absent", "--db", str(tmp_path / "missing")]
     run = subprocess.run(cmd, text=True, capture_output=True)
     assert run.returncode == 1 and "does not exist" in run.stderr and not os.path.exists(cmd[-1])
+
+
+def test_cli_lazy_imports_heavy_modules():
+    probe = (
+        "import sys, proofmesh.cli; "
+        "loaded = [m for m in ('proofmesh.server', 'proofmesh.worker', 'proofmesh.verifier', 'proofmesh.service') if m in sys.modules]; "
+        "assert not loaded, loaded"
+    )
+    run = subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True)
+    assert run.returncode == 0, run.stderr
+
+
+def test_cli_reports_http_error_detail_and_invalid_json(monkeypatch, capsys):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    def raise_http_json(*_args, **_kwargs):
+        raise HTTPError("https://mesh.example/api/tasks", 400, "Bad Request", {}, BytesIO(b'{"error":"bad task id"}'))
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(cli, "request_json", raise_http_json)
+        assert cli.main(["status", "--url", "https://mesh.example"]) == 1
+        err = capsys.readouterr().err
+        assert "HTTP 400: bad task id" in err
+
+    class _FakeOpener:
+        def open(self, *_args, **_kwargs):
+            resp = BytesIO(b"<html>502 Bad Gateway</html>")
+            resp.status = 502
+            return resp
+
+    from proofmesh.http_transport import request_json as transport_request_json
+    with pytest.raises(ValueError, match="invalid JSON response.*HTTP 502"):
+        transport_request_json("https://mesh.example", None, "/api/health", opener_factory=lambda *_: _FakeOpener())
+
+
+def test_cli_export_merged_accepts_l1_memory_limit(tmp_path, blackboard):
+    blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
+    blackboard.submit_proof("fact", "alice", "by trivial")
+    blackboard.replan_node("step", proof_body="by trivial")
+    assert cli.main(["export-merged", "first", "--db", str(tmp_path / "board.db"),
+                     "--l1-memory-limit", "2g", "--no-unsafe-host-l1"]) == 0
+
+
+def test_cli_invite_create_bootstraps_missing_db(tmp_path, capsys):
+    target = tmp_path / "fresh.db"
+    assert not target.exists()
+    assert cli.main(["invite", "create", "--db", str(target), "--role", "planner", "--json"]) == 0
+    assert target.is_file()
+    assert json.loads(capsys.readouterr().out)["roles"] == ["planner"]

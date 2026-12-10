@@ -30,8 +30,8 @@ class Connection:
     token: str = field(repr=False)
 
     def request(self, path, data=None):
-        from .cli import request_json
-        return request_json(self, path, data)
+        from .http_transport import request_json
+        return request_json(self.url, self.token, path, data)
 
 
 @contextmanager

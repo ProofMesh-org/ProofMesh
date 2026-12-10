@@ -24,7 +24,8 @@ from .admission import WORKER, validate_host_url
 from .agent_config import availability, journal_dir, journal_entries, legacy_uninstall, merge_registration, rollback
 from .agent_discovery import Agent, discover
 from .clients import find
-from .cli import atomic_write, main as cli_main
+from .cli import main as cli_main
+from .local_config import atomic_write
 from .device_auth import VERIFIER_DEVICES, available_roles, enrollment_token
 from .provider import Connection
 from .verifier_modules import IMAGE_ID, local_image_id

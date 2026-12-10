@@ -17,11 +17,11 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from .admission import digest, validate_host_url
-from .http_transport import build_opener
-from .cli import atomic_write, request_json
+from .http_transport import NoRedirect, build_opener, request_json as _http_request_json
+from .local_config import atomic_write
 from .goldbach import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_host import GAP
-from .import_gap import NoRedirect, public_gap
+from .import_gap import public_gap
 from .invites import clean_peer_text
 
 UPSTREAM = "https://github.com/CGandGameEngineLearner/goldbach-proofs.git"
@@ -42,6 +42,10 @@ FULL_SYNC_FILE = "full-sync-at.json"
 DEFAULT_PRIORITY_SYNC_INTERVAL = 300
 DEFAULT_PRIORITY_SYNC_MIN_PRIORITY = 60
 DEFAULT_PRIORITY_SYNC_LIMIT = 20
+
+
+def request_json(args, path, data=None):
+    return _http_request_json(args.url, args.token, path, data=data, opener_factory=build_opener)
 
 
 def _rmtree_readonly(func, target, exc):
