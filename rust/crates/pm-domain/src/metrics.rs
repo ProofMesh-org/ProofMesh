@@ -502,14 +502,14 @@ mod tests {
         let body = render_prometheus_metrics(&db, Some(&pool), Some(&runtime));
         assert!(body.contains("# HELP proofmesh_verification_jobs "));
         assert!(body.contains("# TYPE proofmesh_verification_jobs gauge"));
-        assert!(body.contains(
-            "proofmesh_verification_jobs{memory_tier=\"8g\",status=\"DONE\"} 5\n"
-        ));
+        assert!(
+            body.contains("proofmesh_verification_jobs{memory_tier=\"8g\",status=\"DONE\"} 5\n")
+        );
         assert!(body.contains("proofmesh_verification_wait_seconds_sum 1.25\n"));
         assert!(body.contains("proofmesh_verification_wait_seconds_count 5\n"));
-        assert!(body.contains(
-            "proofmesh_verification_errors_total{error_code=\"RESOURCE_LIMIT\"} 3\n"
-        ));
+        assert!(
+            body.contains("proofmesh_verification_errors_total{error_code=\"RESOURCE_LIMIT\"} 3\n")
+        );
         assert!(body.contains("proofmesh_verification_cache_total{outcome=\"hit\"} 7\n"));
         assert!(body.contains("proofmesh_shared_sampling_total 2\n"));
         assert_eq!(body.matches("proofmesh_shared_sampling_total 2").count(), 1);

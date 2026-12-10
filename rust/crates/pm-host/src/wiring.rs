@@ -608,5 +608,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
 
 #[cfg(test)]
 pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
-    build_host_runtime(config).await.map(|runtime| runtime.router)
+    build_host_runtime(config)
+        .await
+        .map(|runtime| runtime.router)
 }

@@ -101,8 +101,8 @@ async fn read_json_object(
     let bytes = axum::body::to_bytes(request.into_body(), max_bytes)
         .await
         .map_err(|_| ApiError::payload_too_large("request too large"))?;
-    let parsed: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| ApiError::bad_request("invalid JSON body"))?;
+    let parsed: Value =
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("invalid JSON body"))?;
     let Value::Object(map) = parsed else {
         return Err(ApiError::bad_request("expected JSON object"));
     };

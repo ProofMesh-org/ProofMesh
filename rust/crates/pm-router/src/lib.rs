@@ -1158,8 +1158,10 @@ mod tests {
     #[async_trait::async_trait]
     impl MetricsService for StubMetrics {
         async fn render_metrics(&self, _now: f64) -> Result<String, DomainError> {
-            Ok("# TYPE proofmesh_verification_jobs gauge\nproofmesh_verification_jobs 0\n"
-                .to_string())
+            Ok(
+                "# TYPE proofmesh_verification_jobs gauge\nproofmesh_verification_jobs 0\n"
+                    .to_string(),
+            )
         }
     }
 

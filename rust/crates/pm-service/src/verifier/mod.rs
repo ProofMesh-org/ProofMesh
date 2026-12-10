@@ -313,7 +313,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .get_worker(worker_id, now)
             .await
             .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::NotFound(format!("worker {worker_id} is not registered")))?;
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("worker {worker_id} is not registered"))
+            })?;
         check_worker_ownership(caller, &worker)?;
         self.repo
             .heartbeat_verification_job(&HeartbeatJobRequest {
@@ -544,7 +546,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .get_worker(worker_id, now)
             .await
             .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::NotFound(format!("worker {worker_id} is not registered")))?;
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("worker {worker_id} is not registered"))
+            })?;
         check_worker_ownership(caller, &worker)?;
         self.repo
             .heartbeat_certificate_job(&HeartbeatJobRequest {
@@ -650,7 +654,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .get_worker(worker_id, now)
             .await
             .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::NotFound(format!("worker {worker_id} is not registered")))?;
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("worker {worker_id} is not registered"))
+            })?;
         check_worker_ownership(caller, &worker)?;
         self.repo
             .heartbeat_module_build_job(&HeartbeatJobRequest {
