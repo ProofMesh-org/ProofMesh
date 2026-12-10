@@ -213,7 +213,10 @@ def test_heavy_merge_joins_and_reads_by_digest():
     assert '"${image}@${amd64_digest}" "${image}@${arm64_digest}"' in script
     assert 'imagetools inspect "${image}@${manifest_digest}"' in script
     assert "heavy-amd64-${key}" not in script and "heavy-arm64-${key}" not in script
-    assert ".containerimage.digest" in script
+    # ``--metadata-file`` emits flat dotted keys, so jq must use the bracket form;
+    # the nested-object form silently yields null and ``-e`` then fails.
+    assert 'jq -er \'.["containerimage.digest"]\' merged-metadata.json' in script
+    assert "jq -er '.containerimage.digest'" not in script
     # The digest surfaced to the manifest job is the merged list digest.
     assert 'echo "digest=$manifest_digest"' in script
 

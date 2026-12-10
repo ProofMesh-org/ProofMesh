@@ -460,7 +460,9 @@ jobs:
           # Merge the immutable references, never mutable per-arch tags.
           docker buildx imagetools create --metadata-file merged-metadata.json -t "$ref" \
             "${image}@${amd64_digest}" "${image}@${arm64_digest}"
-          manifest_digest=$(jq -er '.containerimage.digest' merged-metadata.json) \
+          # ``--metadata-file`` writes flat keys whose names contain dots, so the
+          # nested-object form ``.containerimage.digest`` always yields null.
+          manifest_digest=$(jq -er '.["containerimage.digest"]' merged-metadata.json) \
             || { echo "the merge returned no manifest digest" >&2; exit 1; }
           echo "$manifest_digest" | grep -Eq '^sha256:[0-9a-f]{64}$' \
             || { echo "the merge returned an invalid manifest digest: $manifest_digest" >&2; exit 1; }
