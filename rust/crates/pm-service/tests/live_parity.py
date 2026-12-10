@@ -69,6 +69,12 @@ def seed(svc, db):
         conn.execute("""INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,tokens_used,created_at)
             SELECT work_id,operator,'research-only:1',1,'observation','example',13,? FROM explorations
             WHERE operator='research-only'""", (NOW,))
+        attributed = conn.execute("""SELECT EXISTS(SELECT FROM pg_attribute
+            WHERE attrelid='exploration_events'::regclass AND attname='model_id' AND NOT attisdropped)""").fetchone()[0]
+        if attributed:
+            conn.execute("""UPDATE exploration_events SET model_id='research-model', harness='claude-code'
+                WHERE operator='research-only' AND kind='observation'""")
+        return attributed
 
 
 def compare(expected, actual, audience):
@@ -95,13 +101,16 @@ def compare(expected, actual, audience):
 with temporary_schema(prefix="pm_parity") as (dsn, schema), closing(ProofMeshDB(dsn, schema=schema)) as db:
     svc = ProofMeshService(db, Verifier("mock"))
     with patch('time.time', return_value=float(NOW)):
-        seed(svc, db)
+        attributed = seed(svc, db)
         expected = {audience: svc.get_cluster_live(public=audience == 'public', host_started_at=NOW - 30)
                     for audience in ('public', 'private')}
     private = expected['private']
     assert private['online']['role_counts']['researcher'] == 2
     assert private['tokens']['self_reported_total'] == 53 + EXTRA_INPUT_TOKENS
     assert private['tokens']['self_reported_exploration'] == 13
+    model = 'research-model' if attributed else 'unknown'
+    assert any(row['model_id'] == model and row['research_self_reported_tokens'] == 13
+               for row in private['leaderboards']['models'])
     assert private['outcomes']['assisted_handoffs'] == 1
     assert private['recent_activity']['recent_completions'][0]['member_key'] == 'bob'
     assert private['recent_activity']['recent_notes'][0]['content'] == 'private task note'

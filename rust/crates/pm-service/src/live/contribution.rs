@@ -199,8 +199,17 @@ pub(super) fn aggregate(
         }
     }
     for e in input.events.iter().filter(|e| research_kind(&e.kind)) {
-        let (person, model, harness) =
-            groups.record(canonical_member(&e.operator), "unknown", "unknown");
+        let (person, model, harness) = groups.record(
+            canonical_member(&e.operator),
+            e.model_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown"),
+            e.harness
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown"),
+        );
         for group in [&mut person.counts, model, harness] {
             group.research_events += 1;
             add_tokens(&mut group.research_tokens, e.tokens_used)?;
@@ -397,6 +406,7 @@ mod tests {
             operator: "Bo:research".into(),
             kind: "candidate".into(),
             tokens_used: 300000,
+            ..Default::default()
         };
         let ignored = ContributionEvent {
             kind: "published".into(),
@@ -435,6 +445,52 @@ mod tests {
         assert_eq!(other["research_self_reported_tokens"], 300000);
     }
     #[test]
+    fn exploration_events_credit_member_model_and_harness() {
+        let raw = ContributionInputs {
+            events: vec![
+                ContributionEvent {
+                    operator: "Ada:slot".into(),
+                    kind: "candidate".into(),
+                    model_id: Some("Model".into()),
+                    harness: Some("codex".into()),
+                    tokens_used: 13,
+                },
+                ContributionEvent {
+                    operator: "Bo".into(),
+                    kind: "claimed".into(),
+                    tokens_used: 7,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let r = report(&raw);
+        let boards = &r.leaderboards;
+        for (index, member, model, harness, tokens) in [
+            (0, "Ada", "Model", "codex", 13),
+            (1, "Bo", "unknown", "unknown", 7),
+        ] {
+            let person = &boards["members"][index];
+            assert_eq!(person["member"], member);
+            assert_eq!(person["models"], json!([model]));
+            assert_eq!(person["harnesses"], json!([harness]));
+            let model_row = &boards["models"][index];
+            assert_eq!(model_row["model_id"], model.to_lowercase());
+            let harness_row = &boards["harnesses"][index];
+            assert_eq!(
+                harness_row["harness"],
+                if index == 0 { "codex" } else { "other" }
+            );
+            for row in [person, model_row, harness_row] {
+                assert_eq!(row["research_events"], 1);
+                assert_eq!(row["research_self_reported_tokens"], tokens);
+                assert_eq!(row["self_reported_tokens"], tokens);
+            }
+        }
+        assert_eq!(r.tokens["self_reported_exploration"], 20);
+        assert_eq!(r.tokens["self_reported_total"], 20);
+    }
+    #[test]
     fn wide_token_counts_survive_grouping_and_json_encoding() {
         let amount = (1u128 << 64) + 7;
         let raw = ContributionInputs {
@@ -453,6 +509,7 @@ mod tests {
                 operator: "Ada".into(),
                 kind: "claimed".into(),
                 tokens_used: 2,
+                ..Default::default()
             }],
         };
         let r = report(&raw);
@@ -480,6 +537,7 @@ mod tests {
                 operator: name.into(),
                 kind: "claimed".into(),
                 tokens_used: 0,
+                ..Default::default()
             });
         }
         let r = report(&raw);
