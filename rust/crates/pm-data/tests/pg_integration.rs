@@ -1,6 +1,10 @@
 //! Set PROOFMESH_DATABASE_URL to run against a disposable schema on PostgreSQL 16.
 mod common;
-use pm_data::{DataError, PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository};
+#[path = "common/live_snapshot.rs"]
+mod live_snapshot;
+use pm_data::{
+    ClusterRepository, DataError, PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository,
+};
 use sqlx::Row;
 use std::{
     env,
@@ -33,8 +37,11 @@ async fn seed(pool: &PgPoolHandle) {
             VALUES ('Ada','prover','["prover"]','cli','model',90,'heartbeat'),('old','prover','[]','cli','model',89,'old')"#,
         "INSERT INTO verifier_workers(worker_id,trusted,member_id,backend,worker_version,max_concurrency,active_jobs,
             last_heartbeat_at,memory_tier,available_memory_bytes,jobs_completed,jobs_failed,
-            jobs_failed_env,jobs_failed_resource,jobs_failed_transport,total_compile_ms,cooldown_until)
-            VALUES ('worker',1,'Ada','lean','v1',2,1,92,'16g',5000000000,5,1,2,1,0,1234,88)",
+            jobs_failed_env,jobs_failed_resource,jobs_failed_transport,total_compile_ms,cooldown_until,
+            cooldown_reason,cooldown_note,selfcheck_due_at,selfcheck_at,selfcheck_result,selfcheck_challenge)
+            VALUES ('worker',1,'Ada','lean','v1',2,1,92,'16g',5000000000,5,1,2,1,0,1234,88,'MANUAL','note',120,90,'{}','{}')",
+        "INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,expires_at)
+            VALUES ('worker-grant','Ada','worker','heavy','test',120)",
         "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,peak_rss_mb,lean_error_digest,verifiable_fact,compiler_checked)
             VALUES ('done',2,'L1','lean',1,1,41,128.5,'ok','verified',1)",
         "INSERT INTO contribution_sessions(task_id,node_id,lease_epoch,agent_id,member_key,model_id,harness,started_at,last_activity_at,ended_at,active_seconds,reported_total_tokens,outcome)
@@ -86,6 +93,24 @@ async fn exercise(config: PgPoolConfig) {
     seed(&pool).await;
     let repo = PgRepositories::new(pool.clone());
     common::check(&repo).await;
+    live_snapshot::consistent_across_write(&pool).await;
+
+    // Legacy reads must still complete when projection-only tables are unavailable.
+    let mut projection_lock = pool.begin_read_write().await.unwrap();
+    sqlx::query("LOCK TABLE verification_attempts, module_build_jobs, negative_cache IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *projection_lock)
+        .await
+        .unwrap();
+    let legacy = repo.cluster_live_snapshot(100., 10.).await.unwrap();
+    projection_lock.rollback().await.unwrap();
+    assert_eq!(legacy.tasks.len(), 1);
+    assert_eq!(legacy.usage.proof_tokens, 1500);
+    assert_eq!(legacy.contributions, Default::default());
+    assert_eq!(legacy.capacity, Default::default());
+    assert_eq!(legacy.telemetry, Default::default());
+    assert!(legacy.recent_notes.is_empty());
+    assert!(legacy.task_nodes.is_empty());
+    assert!(legacy.task_failures.is_empty());
 
     let mut tx = pool.begin_read_only().await.unwrap();
     let stored: String = sqlx::query("SELECT status FROM nodes WHERE node_id=$1")

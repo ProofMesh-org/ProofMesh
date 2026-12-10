@@ -86,6 +86,40 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         ]
     );
     let snapshot = repo.cluster_live_snapshot(100., 10.).await.unwrap();
+    let public = repo.live_projection(100., 10., false).await.unwrap();
+    let private = repo.live_projection(100., 10., true).await.unwrap();
+    assert!(public.task_failures.is_empty());
+    assert_eq!(
+        private.task_failures["t"],
+        repo.task_failure_history("t", 100.).await.unwrap()
+    );
+    assert_eq!(public.task_nodes, private.task_nodes);
+    assert_eq!(
+        private.task_nodes["t"],
+        repo.list_task_nodes("t", 100.).await.unwrap()
+    );
+    let worker = &private.capacity.workers["worker"];
+    assert!(worker.advanced);
+    assert_eq!(worker.cooldown_reason.as_deref(), Some("MANUAL"));
+    assert_eq!(worker.cooldown_note.as_deref(), Some("note"));
+    assert_eq!(worker.selfcheck_due_at, Some(120.));
+    assert_eq!(worker.selfcheck_at, Some(90.));
+    assert_eq!(worker.selfcheck_result.as_deref(), Some("{}"));
+    assert_eq!(worker.selfcheck_challenge.as_deref(), Some("{}"));
+    assert_eq!(
+        public.capacity.workers["worker"],
+        WorkerDispatchRecord {
+            cooldown_reason: None,
+            cooldown_note: None,
+            selfcheck_due_at: None,
+            selfcheck_at: None,
+            selfcheck_result: None,
+            selfcheck_challenge: None,
+            ..worker.clone()
+        }
+    );
+    assert!(snapshot.capacity.workers.is_empty());
+    assert!(snapshot.task_nodes.is_empty() && snapshot.task_failures.is_empty());
     assert_eq!(snapshot.tasks, vec![summary]);
     assert_eq!(
         snapshot.totals,
