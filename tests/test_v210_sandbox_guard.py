@@ -179,7 +179,7 @@ def test_host_ignores_unsafe_host_environment(monkeypatch):
         verifier.Verifier("lean", l1_sandbox="none", require_l1_sandbox=True, allow_unsafe_host_env=False)
     # ...and server.py really does opt out at the Host construction site.
     source = Path(server.__file__).read_text(encoding="utf-8")
-    call = source.split("verifier = Verifier(args.verifier_backend", 1)[1].split("service = ProofMeshService", 1)[0]
+    call = source.split("verifier = local_verifier(args.verifier_backend", 1)[1].split("service = ProofMeshService", 1)[0]
     assert "allow_unsafe_host_env=False" in call
 
 
