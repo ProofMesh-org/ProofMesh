@@ -112,10 +112,12 @@ mod tests {
     }
 }
 
+mod account;
 mod proof;
 mod queue;
 mod records;
 mod verifier;
+pub use account::*;
 pub use proof::*;
 pub use queue::*;
 pub use records::*;

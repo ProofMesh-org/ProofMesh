@@ -7,11 +7,16 @@
 //! submission and replan state machines, and MCP writes remain in the Python Host
 //! via pm-host fallback until Phase 2.
 
+pub mod account;
 pub mod auth;
 pub mod live;
 pub mod mcp;
 pub mod verifier;
 pub mod workbench;
+pub use account::{
+    AdminControlService, GitHubAccountService, InviteTokenService, ProverInstanceService,
+    SchemaMigrationService,
+};
 pub use auth::AuthService;
 pub use live::LiveService;
 pub use mcp::McpService;
