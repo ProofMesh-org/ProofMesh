@@ -18,6 +18,53 @@ pub use mcp::McpService;
 pub use verifier::VerifierService;
 pub use workbench::WorkbenchService;
 
+use async_trait::async_trait;
+use auth::{AuthContext, Credentials, ReadRoute};
+use pm_domain::{DomainError, RuntimeInfo, TaskQuery};
+use serde_json::Value;
+
+/// Framework-neutral read boundary consumed by the Phase 1 HTTP router.
+///
+/// This keeps `pm-router` independent of repository traits and `pm-data` while
+/// allowing the Host composition root to pass a fully wired registry.
+#[async_trait]
+pub trait PhaseOneReadService: Send + Sync {
+    async fn authorize(
+        &self,
+        bearer: Option<&str>,
+        route: ReadRoute,
+        now: f64,
+    ) -> Result<AuthContext, DomainError>;
+    async fn health_for(&self, auth: &AuthContext) -> Result<Value, DomainError>;
+    fn runtime(&self) -> Result<RuntimeInfo, DomainError>;
+    async fn cluster_live(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        public: bool,
+        host_started_at: Option<f64>,
+        online_window_seconds: f64,
+    ) -> Result<live::LiveSnapshot, DomainError>;
+    fn model_tiers_for(
+        &self,
+        auth: &AuthContext,
+        model_id: Option<&str>,
+    ) -> Result<Value, DomainError>;
+    async fn site_notices(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        after_id: Option<&str>,
+        unread: Option<&str>,
+    ) -> Result<Value, DomainError>;
+    async fn list_tasks(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: TaskQuery,
+    ) -> Result<Vec<Value>, DomainError>;
+}
+
 /// Composition for the Phase 1 read services. Production uses separate system metadata.
 pub struct ServiceRegistry<R, S> {
     pub auth: AuthService<R>,
@@ -48,8 +95,76 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         }
     }
 }
+
+#[async_trait]
+impl<R, S> PhaseOneReadService for ServiceRegistry<R, S>
+where
+    R: Clone + pm_data::AuthRepository + pm_data::TaskRepository + pm_data::ClusterRepository,
+    S: pm_data::SystemRepository + Send + Sync,
+{
+    async fn authorize(
+        &self,
+        bearer: Option<&str>,
+        route: ReadRoute,
+        now: f64,
+    ) -> Result<AuthContext, DomainError> {
+        let credentials = bearer.map_or(Credentials::Anonymous, Credentials::Bearer);
+        self.auth.authorize(credentials, route, now).await
+    }
+
+    async fn health_for(&self, auth: &AuthContext) -> Result<serde_json::Value, DomainError> {
+        self.live.health_for(auth).await
+    }
+
+    fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
+        self.live.runtime()
+    }
+
+    async fn cluster_live(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        public: bool,
+        host_started_at: Option<f64>,
+        online_window_seconds: f64,
+    ) -> Result<live::LiveSnapshot, DomainError> {
+        self.live
+            .cluster_live(auth, now, public, host_started_at, online_window_seconds)
+            .await
+    }
+
+    fn model_tiers_for(
+        &self,
+        auth: &AuthContext,
+        model_id: Option<&str>,
+    ) -> Result<serde_json::Value, DomainError> {
+        self.live.model_tiers_for(auth, model_id)
+    }
+
+    async fn site_notices(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        after_id: Option<&str>,
+        unread: Option<&str>,
+    ) -> Result<serde_json::Value, DomainError> {
+        self.live
+            .notice_page(auth, now, true, after_id, unread)
+            .await
+    }
+
+    async fn list_tasks(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: TaskQuery,
+    ) -> Result<Vec<serde_json::Value>, DomainError> {
+        self.workbench.list_tasks(auth, now, query).await
+    }
+}
+
 use pm_data::SystemRepository;
-use pm_domain::{DomainError, HealthStatus, RuntimeInfo};
+use pm_domain::HealthStatus;
 
 /// Control-plane service boundary consumed by `pm-router`.
 pub trait HostService: Send + Sync {
@@ -78,6 +193,63 @@ impl<R: SystemRepository> HostService for DefaultHostService<R> {
 
     fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.repo.runtime_info().map_err(|err| err.into_domain())
+    }
+}
+
+#[async_trait]
+impl<R: SystemRepository> PhaseOneReadService for DefaultHostService<R> {
+    async fn authorize(
+        &self,
+        _: Option<&str>,
+        _: ReadRoute,
+        _: f64,
+    ) -> Result<AuthContext, DomainError> {
+        Err(DomainError::Unauthorized("bearer token required".into()))
+    }
+    async fn health_for(&self, _: &AuthContext) -> Result<Value, DomainError> {
+        let health = self.health();
+        serde_json::to_value(health).map_err(|e| DomainError::Internal(e.to_string()))
+    }
+    fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
+        HostService::runtime(self)
+    }
+    async fn cluster_live(
+        &self,
+        _: &AuthContext,
+        _: f64,
+        _: bool,
+        _: Option<f64>,
+        _: f64,
+    ) -> Result<live::LiveSnapshot, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "cluster live service is not configured".into(),
+        ))
+    }
+    fn model_tiers_for(&self, _: &AuthContext, _: Option<&str>) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "model tier service is not configured".into(),
+        ))
+    }
+    async fn site_notices(
+        &self,
+        _: &AuthContext,
+        _: f64,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "site notice service is not configured".into(),
+        ))
+    }
+    async fn list_tasks(
+        &self,
+        _: &AuthContext,
+        _: f64,
+        _: TaskQuery,
+    ) -> Result<Vec<Value>, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "task catalogue service is not configured".into(),
+        ))
     }
 }
 
