@@ -2069,6 +2069,9 @@ def main(argv=None):
         return parsed
 
     args = read_options()
+    previous_term = None
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        previous_term = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     tokens = load_credentials(args, parser)
     tokens, local_worker_credential = prepare_local_worker_token(args, tokens)
     local_token_file = local_worker_credential["token_file"] if local_worker_credential else None
@@ -2166,6 +2169,8 @@ def main(argv=None):
     finally:
         if previous_handler is not None:
             signal.signal(signal.SIGHUP, previous_handler)
+        if previous_term is not None:
+            signal.signal(signal.SIGTERM, previous_term)
         if "local_worker" in locals() and local_worker is not None:
             local_worker.stop()
             monitor = getattr(local_worker, "monitor_thread", None)
