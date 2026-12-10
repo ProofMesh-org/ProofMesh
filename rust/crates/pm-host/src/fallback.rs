@@ -257,6 +257,7 @@ fn connection_drop_list(headers: &HeaderMap) -> BTreeSet<String> {
     names
 }
 
+#[cfg(test)]
 fn forwardable_request_header(name: &HeaderName) -> bool {
     forwardable_request_header_except(name, &BTreeSet::new())
 }
@@ -269,6 +270,7 @@ fn forwardable_request_header_except(name: &HeaderName, drop: &BTreeSet<String>)
 }
 
 /// `HeaderValue` already rejects CR/LF, so only framing headers need filtering.
+#[cfg(test)]
 fn forwardable_response_header(name: &HeaderName) -> bool {
     forwardable_response_header_except(name, &BTreeSet::new())
 }

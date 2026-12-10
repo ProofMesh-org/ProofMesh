@@ -670,14 +670,20 @@ mod tests {
         let app = build_router(state_with(&[RouteGroup::ClusterLive]));
 
         // A prover without `?public=0` must still receive the private view.
-        let (status, _, body) =
-            call(app.clone(), request_with_token("/api/cluster/live", "member")).await;
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/cluster/live", "member"),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["public"], false);
 
         // Verifier-only members get the redacted snapshot, like Python.
-        let (status, _, body) =
-            call(app.clone(), request_with_token("/api/cluster/live", "verifier")).await;
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/cluster/live", "verifier"),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["public"], true);
 
