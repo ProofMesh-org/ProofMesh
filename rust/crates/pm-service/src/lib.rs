@@ -21,6 +21,15 @@ pub struct ServiceRegistry<R, S> {
     pub workbench: WorkbenchService<R>,
 }
 impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceRegistry<R, S> {
+    pub fn with_import_evidence(
+        mut self,
+        evidence: std::sync::Arc<dyn workbench::ImportEvidence>,
+    ) -> Self {
+        self.workbench.evidence = evidence.clone();
+        self.live.evidence = evidence;
+        self
+    }
+
     pub fn new(
         repo: R,
         system: S,

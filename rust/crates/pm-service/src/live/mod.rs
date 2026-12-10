@@ -12,6 +12,7 @@ pub use snapshot::{snapshot_etag, LiveSnapshot};
 use tiers::{tier_catalog_payload, TierConfig};
 
 pub struct LiveService<R, S> {
+    pub(crate) evidence: std::sync::Arc<dyn crate::workbench::ImportEvidence>,
     repo: R,
     system: DefaultHostService<S>,
     tiers: TierConfig,
@@ -31,6 +32,7 @@ impl<R, S> LiveService<R, S> {
             .collect();
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         Self {
+            evidence: std::sync::Arc::new(crate::workbench::BaseImportsOnly),
             repo,
             system: DefaultHostService::new(system),
             tier_summary: tiers::summary(&tiers.tier_overrides),
@@ -168,7 +170,9 @@ impl<R: ClusterRepository + TaskRepository, S: SystemRepository> LiveService<R, 
             .map_err(DataError::into_domain)?;
         let mut tasks = Vec::with_capacity(raw.tasks.len());
         for task in &raw.tasks {
-            let entry = crate::workbench::summary(&self.repo, task.clone(), now).await?;
+            let entry =
+                crate::workbench::summary(&self.repo, task.clone(), now, self.evidence.as_ref())
+                    .await?;
             let t = &entry.task;
             let row = json!({
                 "task_id":t.task_id, "module_name":t.module_name, "status":t.status,

@@ -6,7 +6,8 @@ use pm_domain::{
     TaskSummaryRecord,
 };
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 const PAUSED_TAG: &str = "goldbach:catalogue-paused";
 
@@ -31,9 +32,73 @@ fn base_import(name: &str) -> bool {
         || name.starts_with("New.")
 }
 
-/// Phase 1 repositories expose dependency states and imports. Extension-module
-/// readiness requires the Python verifier inventory and signature index.
-fn solvability(task: &TaskSummaryRecord, nodes: &[NodeSummaryRecord]) -> TaskSolvability {
+/// The Host supplies its current verifier coverage and task-specific signature index.
+/// Evaluate the complete import set together: two different workers may each carry
+/// a module without either worker being able to elaborate the node.
+#[derive(Clone, Copy)]
+pub struct ImportReadiness {
+    pub environment_ready: bool,
+    pub signature_index_ready: bool,
+}
+
+pub trait ImportEvidence: Send + Sync {
+    fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness;
+}
+
+/// A snapshot resolved by the host for one task's pinned versions and overlays.
+/// `local_compiler` selects the local compiler. Each remote entry describes one eligible
+/// worker; their inventories must never be unioned to satisfy a single import set.
+#[derive(Default)]
+pub struct TaskImportCoverage {
+    pub local_compiler: bool,
+    pub worker_modules: Vec<BTreeSet<String>>,
+    pub indexed_modules: BTreeSet<String>,
+}
+
+impl ImportEvidence for HashMap<String, TaskImportCoverage> {
+    fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
+        let Some(coverage) = self.get(&task.task_id) else {
+            return BaseImportsOnly.check(task, imports);
+        };
+        let extensions: Vec<_> = imports
+            .iter()
+            .copied()
+            .filter(|m| !base_import(m))
+            .collect();
+        ImportReadiness {
+            environment_ready: coverage.local_compiler
+                || coverage
+                    .worker_modules
+                    .iter()
+                    .any(|worker| imports.iter().all(|m| worker.contains(*m))),
+            signature_index_ready: extensions.iter().all(|m| {
+                coverage.indexed_modules.contains(*m)
+                    || (*m == "ResearchSupport.GRH"
+                        && coverage
+                            .indexed_modules
+                            .iter()
+                            .any(|name| name.starts_with("ResearchSupport.GRHSource.")))
+            }),
+        }
+    }
+}
+
+pub(crate) struct BaseImportsOnly;
+impl ImportEvidence for BaseImportsOnly {
+    fn check(&self, _: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
+        let base_only = imports.iter().all(|name| base_import(name));
+        ImportReadiness {
+            environment_ready: base_only,
+            signature_index_ready: base_only,
+        }
+    }
+}
+
+fn solvability(
+    task: &TaskSummaryRecord,
+    nodes: &[NodeSummaryRecord],
+    evidence: &dyn ImportEvidence,
+) -> TaskSolvability {
     let completed = task.open_nodes == 0
         && matches!(
             task.status.as_str(),
@@ -47,6 +112,7 @@ fn solvability(task: &TaskSummaryRecord, nodes: &[NodeSummaryRecord]) -> TaskSol
         .collect();
     let mut ready_nodes = 0;
     let mut any_imports = false;
+    let mut any_index = false;
     let mut any_deps = false;
     if task.open_nodes > 0 {
         for node in nodes
@@ -58,7 +124,7 @@ fn solvability(task: &TaskSummaryRecord, nodes: &[NodeSummaryRecord]) -> TaskSol
                     .get(id)
                     .is_some_and(|dep| matches!(dep.status.as_str(), "VERIFIED" | "DECOMPOSED"))
             });
-            let imports_ready = node
+            let imports = node
                 .imports
                 .iter()
                 .chain(
@@ -67,10 +133,15 @@ fn solvability(task: &TaskSummaryRecord, nodes: &[NodeSummaryRecord]) -> TaskSol
                         .filter_map(|id| by_id.get(id))
                         .flat_map(|dep| &dep.imports),
                 )
-                .all(|name| base_import(name));
-            any_imports |= imports_ready;
+                .map(String::as_str)
+                .collect();
+            let coverage = evidence.check(task, &imports);
+            any_imports |= coverage.environment_ready;
+            any_index |= coverage.signature_index_ready;
             any_deps |= deps_ready;
-            ready_nodes += i64::from(deps_ready && imports_ready);
+            ready_nodes += i64::from(
+                deps_ready && coverage.environment_ready && coverage.signature_index_ready,
+            );
         }
     }
     let ready = completed || ready_nodes > 0;
@@ -82,7 +153,7 @@ fn solvability(task: &TaskSummaryRecord, nodes: &[NodeSummaryRecord]) -> TaskSol
             } else {
                 "imports_unavailable"
             },
-            if any_imports {
+            if any_index {
                 "signature_index_ready"
             } else {
                 "signature_index_unavailable"
@@ -100,7 +171,7 @@ fn solvability(task: &TaskSummaryRecord, nodes: &[NodeSummaryRecord]) -> TaskSol
         ready_open_nodes: ready_nodes,
         dependencies_ready: any_deps,
         environment_ready: any_imports,
-        signature_index_ready: any_imports,
+        signature_index_ready: any_index,
         tags: tags.into_iter().map(str::to_owned).collect(),
     }
 }
@@ -109,6 +180,7 @@ pub(crate) async fn summary<R: TaskRepository>(
     repo: &R,
     mut task: TaskSummaryRecord,
     now: f64,
+    evidence: &dyn ImportEvidence,
 ) -> Result<TaskCatalogueEntry, DomainError> {
     let nodes = if task.open_nodes > 0 {
         repo.list_task_nodes(&task.task_id, now)
@@ -117,7 +189,7 @@ pub(crate) async fn summary<R: TaskRepository>(
     } else {
         vec![]
     };
-    let solvability = solvability(&task, &nodes);
+    let solvability = solvability(&task, &nodes, evidence);
     let catalogue_paused = task.tags.iter().any(|tag| tag == PAUSED_TAG);
     task.tags.retain(|tag| tag != PAUSED_TAG);
     Ok(TaskCatalogueEntry {
@@ -129,11 +201,15 @@ pub(crate) async fn summary<R: TaskRepository>(
 }
 
 pub struct WorkbenchService<R> {
+    pub(crate) evidence: Arc<dyn ImportEvidence>,
     repo: R,
 }
 impl<R: TaskRepository> WorkbenchService<R> {
     pub fn new(repo: R) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            evidence: Arc::new(BaseImportsOnly),
+        }
     }
     pub async fn list_tasks(
         &self,
@@ -159,7 +235,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
             .await
             .map_err(DataError::into_domain)?
         {
-            let entry = summary(&self.repo, t, now).await?;
+            let entry = summary(&self.repo, t, now, self.evidence.as_ref()).await?;
             if !query.ready_only || entry.solvability.ready_open_nodes > 0 {
                 tasks.push(json!(entry));
             }
@@ -215,5 +291,57 @@ impl<R: TaskRepository> WorkbenchService<R> {
             view["merge_error"] = json!(t.merge_error);
         }
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_requires_both_worker_coverage_and_signatures() {
+        struct Evidence(ImportReadiness);
+        impl ImportEvidence for Evidence {
+            fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
+                assert_eq!(task.task_id, "example");
+                assert_eq!(*imports, BTreeSet::from(["Custom.A", "Custom.B"]));
+                self.0
+            }
+        }
+        let task = TaskSummaryRecord {
+            task_id: "example".into(),
+            open_nodes: 1,
+            ..Default::default()
+        };
+        let nodes = [
+            NodeSummaryRecord {
+                node_id: "leaf".into(),
+                status: "OPEN".into(),
+                imports: vec!["Custom.A".into()],
+                depends_on: vec!["dep".into()],
+                ..Default::default()
+            },
+            NodeSummaryRecord {
+                node_id: "dep".into(),
+                status: "VERIFIED".into(),
+                imports: vec!["Custom.B".into()],
+                ..Default::default()
+            },
+        ];
+        for mounted in [false, true] {
+            for indexed in [false, true] {
+                let summary = solvability(
+                    &task,
+                    &nodes,
+                    &Evidence(ImportReadiness {
+                        environment_ready: mounted,
+                        signature_index_ready: indexed,
+                    }),
+                );
+                assert_eq!(summary.ready, mounted && indexed);
+                assert_eq!(summary.environment_ready, mounted);
+                assert_eq!(summary.signature_index_ready, indexed);
+            }
+        }
     }
 }

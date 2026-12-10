@@ -43,7 +43,7 @@ pub(super) fn project<R, S: SystemRepository>(
     for lease in &raw.active_leases {
         if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
             let member = owner.split(':').next().unwrap_or(owner).trim();
-            let p=provers.entry(member.into()).or_insert_with(||json!({"member":member,"last_seen_at":null,"last_action":lease.last_action,"model_id":lease.model_id,"harness":lease.harness,"leased_nodes":0}));
+            let p=provers.entry(member.into()).or_insert_with(||json!({"member":member,"last_seen_at":lease.last_seen_at,"last_action":lease.last_action,"model_id":lease.model_id,"harness":lease.harness,"leased_nodes":0}));
             p["leased_nodes"] = json!(p["leased_nodes"].as_i64().unwrap_or(0) + 1);
         }
     }
@@ -70,15 +70,30 @@ pub(super) fn project<R, S: SystemRepository>(
             serde_json::from_str(&w.capabilities_json)
                 .map_err(|_| DomainError::Internal("invalid worker capabilities".into()))?
         };
+        let attempts: i64 = [
+            w.jobs_completed,
+            w.jobs_failed,
+            w.jobs_failed_env,
+            w.jobs_failed_resource,
+            w.jobs_failed_transport,
+        ]
+        .into_iter()
+        .map(i64::from)
+        .sum();
+        let average = if attempts == 0 {
+            0.0
+        } else {
+            (10.0 * w.total_compile_ms as f64 / attempts as f64).round_ties_even() / 10.0
+        };
         let mut row = json!({
             "worker_id":w.worker_id, "member_id":w.member_id, "trusted":w.trusted, "backend":w.backend,
             "status":if active { "ONLINE" } else { "STALE" }, "worker_version":w.worker_version,
             "active_jobs":w.active_jobs, "max_concurrency":w.max_concurrency,
             "jobs_completed":w.jobs_completed, "jobs_failed":w.jobs_failed,
-            "jobs_failed_env":null, "jobs_failed_resource":null, "jobs_failed_transport":null,
-            "avg_compile_ms":null, "total_compile_seconds":null,
+            "jobs_failed_env":w.jobs_failed_env, "jobs_failed_resource":w.jobs_failed_resource, "jobs_failed_transport":w.jobs_failed_transport,
+            "avg_compile_ms":average, "total_compile_seconds":w.total_compile_ms as f64 / 1000.0,
             "update_available":caps["protocol_version"].is_null() && older_version(&w.worker_version,&runtime.version),
-            "only_own":caps["only_own"].as_bool().unwrap_or(false),
+            "only_own":!w.trusted || caps["only_own"].as_bool().unwrap_or(false),
         });
         if !public {
             row["cooldown_until"] = json!(w.cooldown_until);
@@ -105,13 +120,34 @@ pub(super) fn project<R, S: SystemRepository>(
             w["worker_id"].as_str().unwrap_or("").to_owned(),
         )
     });
-    // Pool queue and contribution telemetry are absent from the Phase 1 read model.
+    let jobs: BTreeMap<_, _> = [
+        "QUEUED",
+        "CLAIMED",
+        "DONE",
+        "FAILED",
+        "FAILED_ENV",
+        "FAILED_RESOURCE",
+        "FAILED_TRANSPORT",
+        "EXPIRED",
+    ]
+    .into_iter()
+    .map(|status| {
+        (
+            status,
+            raw.usage.job_counts.get(status).copied().unwrap_or(0),
+        )
+    })
+    .collect();
+    let wait_ms = raw
+        .usage
+        .oldest_queued_at
+        .map(|t| ((now - t) * 10000.0).round_ties_even() / 10.0);
     let mut verifiers = json!({
         "online_workers":online,"total_workers":workers.len(),"busy_slots":busy,"total_slots":slots,
         "verifier_mode":runtime.verifier_mode,"backend":runtime.backend,"workers":workers,
-        "jobs":null,"capacity":null,"capacity_alerts":null,"attempt_classes":null,
+        "jobs":jobs,"capacity":null,"capacity_alerts":null,"attempt_classes":null,
         "module_builds":null,"quorum_conflicts":null,"queue_metrics":null,
-        "queued":{"count":null,"max_wait_ms":null},
+        "queued":{"count":jobs["QUEUED"],"max_wait_ms":wait_ms},
         "queue_wait_ms":{"p50":null,"p95":null,"max":null},
         "worker_attempt_ms":{"samples":null,"p50":null,"p95":null},
     });
@@ -129,7 +165,7 @@ pub(super) fn project<R, S: SystemRepository>(
         "needs_replan_nodes":raw.tasks.iter().map(|t|t.needs_replan_nodes).sum::<i64>(),
         "paused_count":raw.tasks.iter().map(|t|t.paused_count).sum::<i64>(),
         "accepted_decompositions":null,"verified_lines":null,"assisted_handoffs":null,
-        "useful_replan_triggers":null,"pending_replan_proposals":null,
+        "useful_replan_triggers":null,"pending_replan_proposals":raw.tasks.iter().map(|t|t.pending_replan_proposals).sum::<i64>(),
     });
     let completions: Vec<_> = raw
         .recent_completions
@@ -138,7 +174,7 @@ pub(super) fn project<R, S: SystemRepository>(
             let mut row = json!({
                 "node_id":c.node_id, "task_id":c.task_id, "outcome":c.outcome,
                 "model_id":c.model_id, "harness":c.harness, "ended_at":c.ended_at,
-                "active_seconds":c.active_seconds, "reported_total_tokens":null,
+                "active_seconds":c.active_seconds, "reported_total_tokens":c.reported_total_tokens,
             });
             if !public {
                 row["member_key"] = json!(c.member_key);
@@ -199,11 +235,11 @@ pub(super) fn project<R, S: SystemRepository>(
     Ok(json!({
         "model_tiers_summary":svc.tier_summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
         "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts, "tasks_summary":tasks,
-        "tokens":{"self_reported_total":null,"self_reported_exploration":null,"self_reported_input":null,"self_reported_output":null},
+        "tokens":{"self_reported_total": raw.usage.proof_tokens.checked_add(raw.usage.exploration_tokens).ok_or_else(|| DomainError::Internal("token total out of range".into()))?,"self_reported_exploration":raw.usage.exploration_tokens,"self_reported_input":raw.usage.input_tokens,"self_reported_output":raw.usage.output_tokens},
         "leaderboards":{"members":null,"models":null,"harnesses":null,"scoring_formula":null,"verifiers":workers},
         "recent_activity":{
             "recent_verifications":recent,"recent_completions":completions,
-            "recent_notes":null,"recent_notes_count":null,
+            "recent_notes":if public {json!([])} else {Value::Null},"recent_notes_count":raw.usage.notes_count,
         },
     }))
 }
