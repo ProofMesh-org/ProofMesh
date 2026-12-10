@@ -1,8 +1,11 @@
 //! Phase 1 read-only host repositories and Phase 2 `SKIP LOCKED` verifier queues.
 mod auth;
+mod capacity;
 mod cluster;
+mod contribution;
 mod rows;
 mod tasks;
+mod telemetry;
 mod verifier_jobs;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
 pub use auth::AuthRepository;

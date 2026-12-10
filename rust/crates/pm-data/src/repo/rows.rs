@@ -4,6 +4,13 @@ use sqlx::{postgres::PgRow, Row};
 pub(super) trait DecodeRow: Sized {
     fn decode(row: &PgRow) -> Result<Self, DataError>;
 }
+/// PostgreSQL NUMERIC token totals can exceed BIGINT after several reports.
+/// The SELECT casts the exact integer to text for lossless decoding with sqlx.
+pub(super) fn token_count(row: &PgRow, column: &str) -> Result<u128, DataError> {
+    row.try_get::<&str, _>(column)?
+        .parse()
+        .map_err(|_| DataError::Decode(format!("invalid token count in {column}")))
+}
 fn strings(row: &PgRow, column: &str) -> Result<Vec<String>, DataError> {
     serde_json::from_str(row.try_get(column)?)
         .map_err(|e| DataError::Decode(format!("{column}: {e}")))
@@ -131,7 +138,7 @@ impl DecodeRow for RecentCompletionRecord {
             harness: row.try_get("harness")?,
             ended_at: row.try_get("ended_at")?,
             active_seconds: row.try_get("active_seconds")?,
-            reported_total_tokens: row.try_get("reported_total_tokens")?,
+            reported_total_tokens: token_count(row, "reported_total_tokens")?,
         })
     }
 }

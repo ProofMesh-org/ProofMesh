@@ -139,3 +139,11 @@ mod record_tests {
 
 mod workbench;
 pub use workbench::{TaskCatalogueEntry, TaskQuery, TaskSolvability};
+
+mod telemetry;
+pub use telemetry::*;
+
+mod contribution;
+pub use contribution::*;
+mod capacity;
+pub use capacity::*;
