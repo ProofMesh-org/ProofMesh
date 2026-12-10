@@ -167,12 +167,65 @@ def test_release_tags_are_content_addressed_and_builds_use_the_sampled_revision(
     assert "${{ needs.context.outputs.build_key }}" in heavy_ref["run"]
     merge = next(step for step in document["jobs"]["heavy-merge"]["steps"] if step.get("id") == "merge")
     assert "${{ needs.context.outputs.build_key }}" in merge["run"]
-    # build_key must hash every input that changes the image bytes.
+    # build_key must hash every input that changes the image bytes, including the
+    # build definition itself (two ProofMesh refs can ship different Dockerfiles).
     read = next(step for step in document["jobs"]["context"]["steps"] if step.get("id") == "read")
     for token in ("context_subdir", "community_targets", "baseline_kind",
                   "runtime_tier", "prewarmed_modules"):
         assert token in read["run"], token
+    assert "dockerfile_sha256" in read["run"]
+    assert 'sha256sum "${SERVER_DIR}/deploy/Dockerfile.verifier"' in read["run"]
+    assert "build_key=$(printf" in read["run"] and '"$dockerfile_sha256"' in read["run"]
     assert "build_key=$build_key" in read["run"]
+    assert "dockerfile_sha256=$dockerfile_sha256" in read["run"]
+    # The job summary records it so a hand-off can be traced to one recipe.
+    assert "| dockerfile_sha256 |" in read["run"]
+
+
+def test_heavy_merge_joins_and_reads_by_digest():
+    yaml = pytest.importorskip("yaml")
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    heavy_steps = document["jobs"]["heavy"]["steps"]
+    build = next(step for step in heavy_steps
+                 if step.get("uses", "").startswith("docker/build-push-action")
+                 and step.get("id") == "build")
+    assert build["with"]["push"] == "${{ inputs.publish }}"
+    record = next(step for step in heavy_steps
+                  if "immutable digest" in step.get("name", ""))
+    assert "${{ steps.build.outputs.digest }}" in record["run"]
+    assert "'^sha256:[0-9a-f]{64}$'" in record["run"]
+    upload = next(step for step in heavy_steps
+                  if step.get("uses", "").startswith("actions/upload-artifact"))
+    assert upload["with"]["name"] == "heavy-digest-${{ matrix.arch }}"
+    assert upload["with"]["if-no-files-found"] == "error"
+    merge_steps = document["jobs"]["heavy-merge"]["steps"]
+    download = next(step for step in merge_steps
+                    if step.get("uses", "").startswith("actions/download-artifact"))
+    assert download["with"]["pattern"] == "heavy-digest-*"
+    assert download["with"]["merge-multiple"] is True
+    merge = next(step for step in merge_steps if step.get("id") == "merge")
+    script = merge["run"]
+    # Digests come from the artifacts and are format-checked before use.
+    assert "digest-${arch}.txt" in script and "'^sha256:[0-9a-f]{64}$'" in script
+    assert "missing per-architecture digest artifact" in script
+    # Merge and read-back both use @sha256 references, never mutable per-arch tags.
+    assert 'imagetools create --metadata-file merged-metadata.json -t "$ref"' in script
+    assert '"${image}@${amd64_digest}" "${image}@${arm64_digest}"' in script
+    assert 'imagetools inspect "${image}@${manifest_digest}"' in script
+    assert "heavy-amd64-${key}" not in script and "heavy-arm64-${key}" not in script
+    assert ".containerimage.digest" in script
+    # The digest surfaced to the manifest job is the merged list digest.
+    assert 'echo "digest=$manifest_digest"' in script
+
+
+def test_manifest_summary_records_the_build_definition(tmp_path):
+    out, _ = emit(tmp_path, "--probe", "project=Mathlib",
+                  "--dockerfile-sha256", MANIFEST_SHA)
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    assert f"| dockerfile sha256 | `{MANIFEST_SHA}` |" in summary
+    _, done = emit(tmp_path, "--probe", "project=Mathlib",
+                   "--dockerfile-sha256", "not-a-digest", expect=2)
+    assert "invalid Dockerfile sha256" in done.stderr
 
 
 def test_project_checkouts_never_persist_credentials():
@@ -246,7 +299,9 @@ def test_pipeline_rejects_a_toolchain_the_image_does_not_ship(tmp_path):
 
     ok, outputs = run_case("leanprover/lean4:v4.36.0")
     assert ok.returncode == 0, ok.stderr
-    assert "build_key=" in outputs.read_text(encoding="utf-8")
+    written = outputs.read_text(encoding="utf-8")
+    assert "build_key=" in written
+    assert "dockerfile_sha256=" in written
     mismatch, _ = run_case("leanprover/lean4:v4.40.0")
     assert mismatch.returncode != 0
     assert "deploy/Dockerfile.verifier builds v4.36.0" in mismatch.stderr

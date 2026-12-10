@@ -107,6 +107,7 @@ jobs:
       toolchain_version: ${{ steps.read.outputs.toolchain_version }}
       lake_manifest_sha256: ${{ steps.read.outputs.lake_manifest_sha256 }}
       owner: ${{ steps.read.outputs.owner }}
+      dockerfile_sha256: ${{ steps.read.outputs.dockerfile_sha256 }}
       build_key: ${{ steps.read.outputs.build_key }}
     steps:
       - uses: actions/checkout@v4
@@ -147,10 +148,13 @@ jobs:
             echo "to release v${version}: update ARG LEAN_VERSION, LEAN_SHA256 and LEAN_ARM64_SHA256 in deploy/Dockerfile.verifier, then re-run." >&2
             exit 1
           fi
-          # Every input that changes the image bytes goes into the tag, so two runs for
-          # the same commit but different targets can never overwrite or merge into
-          # each other's manifest list.
-          build_key=$(printf '%s\n' "$revision" "${{ inputs.context_subdir }}" \
+          # Every input that changes the image bytes goes into the tag, including the
+          # build definition itself: two ProofMesh refs may ship different Dockerfiles
+          # while the external project stays on the same commit.
+          dockerfile_sha256=$(sha256sum "${SERVER_DIR}/deploy/Dockerfile.verifier" | cut -d' ' -f1)
+          [[ "$dockerfile_sha256" =~ ^[a-f0-9]{64}$ ]] \
+            || { echo "cannot fingerprint deploy/Dockerfile.verifier" >&2; exit 1; }
+          build_key=$(printf '%s\n' "$revision" "$dockerfile_sha256" "${{ inputs.context_subdir }}" \
             "${{ inputs.community_targets }}" "${{ inputs.baseline_kind }}" \
             "${{ inputs.runtime_tier }}" "${{ inputs.prewarmed_modules }}" \
             | sha256sum | cut -c1-8)
@@ -162,6 +166,7 @@ jobs:
             echo "toolchain_version=$version"
             echo "lake_manifest_sha256=$manifest"
             echo "owner=$owner"
+            echo "dockerfile_sha256=$dockerfile_sha256"
             echo "build_key=$build_key"
           } >> "$GITHUB_OUTPUT"
           {
@@ -174,6 +179,7 @@ jobs:
             echo "| project_revision | \`$revision\` |"
             echo "| lean_toolchain | \`$toolchain\` |"
             echo "| lake_manifest_sha256 | \`$manifest\` |"
+            echo "| dockerfile_sha256 | \`$dockerfile_sha256\` |"
             echo "| build_key | \`$build_key\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -383,6 +389,29 @@ jobs:
           cache-to: type=gha,mode=max,scope=heavy-${{ matrix.arch }}
           provenance: true
           sbom: true
+      # Hand the immutable per-architecture digest to heavy-merge as an artifact:
+      # merging must never join whatever happens to sit behind a mutable tag.
+      - name: Record this architecture's immutable digest
+        if: inputs.publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="${{ steps.build.outputs.digest }}"
+          echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' \
+            || { echo "the build returned an invalid digest: $digest" >&2; exit 1; }
+          printf '%s\n' "$digest" > "digest-${{ matrix.arch }}.txt"
+          {
+            echo "### heavy ${{ matrix.arch }} published"
+            echo ""
+            echo "\`${{ steps.heavyref.outputs.ref }}\` @ \`${digest}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: inputs.publish
+        with:
+          name: heavy-digest-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 7
 
   heavy-merge:
     name: Join the heavy manifest list
@@ -401,7 +430,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create the manifest list
+      - uses: actions/download-artifact@v4
+        if: inputs.publish
+        with:
+          pattern: heavy-digest-*
+          path: digests
+          merge-multiple: true
+      - name: Create the manifest list from immutable digests
         id: merge
         if: inputs.publish
         shell: bash
@@ -411,14 +446,30 @@ jobs:
           version="${{ needs.context.outputs.toolchain_version }}"
           key="${{ needs.context.outputs.build_key }}"
           ref="${image}:lean4-${version}-heavy-${key}"
-          docker buildx imagetools create -t "$ref" \
-            "${image}:lean4-${version}-heavy-amd64-${key}" \
-            "${image}:lean4-${version}-heavy-arm64-${key}"
-          docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' \
+          read_digest() {
+            arch="$1"
+            file="digests/digest-${arch}.txt"
+            [ -f "$file" ] || { echo "missing per-architecture digest artifact for $arch" >&2; exit 1; }
+            digest=$(tr -d '[:space:]' < "$file")
+            echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' \
+              || { echo "invalid $arch digest from its artifact: $digest" >&2; exit 1; }
+            printf '%s' "$digest"
+          }
+          amd64_digest=$(read_digest amd64)
+          arm64_digest=$(read_digest arm64)
+          # Merge the immutable references, never mutable per-arch tags.
+          docker buildx imagetools create --metadata-file merged-metadata.json -t "$ref" \
+            "${image}@${amd64_digest}" "${image}@${arm64_digest}"
+          manifest_digest=$(jq -er '.containerimage.digest' merged-metadata.json) \
+            || { echo "the merge returned no manifest digest" >&2; exit 1; }
+          echo "$manifest_digest" | grep -Eq '^sha256:[0-9a-f]{64}$' \
+            || { echo "the merge returned an invalid manifest digest: $manifest_digest" >&2; exit 1; }
+          # Read the joined list back by digest, so a concurrent publish cannot swap
+          # the content underneath this run.
+          docker buildx imagetools inspect "${image}@${manifest_digest}" --format '{{json .Manifest}}' \
             | jq -r '.manifests[] | select(.platform.os == "linux") | "\(.platform.architecture)=\(.digest)"' \
             > per-arch.txt
           cat per-arch.txt
-          manifest_digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
           {
             echo "ref=$ref"
             echo "digest=$manifest_digest"
@@ -455,6 +506,7 @@ jobs:
           TOOLCHAIN: ${{ needs.context.outputs.lean_toolchain }}
           MANIFEST_SHA: ${{ needs.context.outputs.lake_manifest_sha256 }}
           REVISION: ${{ needs.context.outputs.project_revision }}
+          DOCKERFILE_SHA: ${{ needs.context.outputs.dockerfile_sha256 }}
           OWNER: ${{ needs.context.outputs.owner }}
           IMAGE_NAME: ${{ inputs.image_name }}
           # Immutable references only: the generator rejects tags, and a tag can be
@@ -482,6 +534,7 @@ jobs:
           args=(--out-dir dist/image
                 --lean-toolchain "$TOOLCHAIN"
                 --lake-manifest-sha256 "$MANIFEST_SHA"
+                --dockerfile-sha256 "$DOCKERFILE_SHA"
                 --baseline-kind "$BASELINE_KIND"
                 --session-seconds "$SESSION_SECONDS")
           # Declare a profile only for the image this runtime actually selects:

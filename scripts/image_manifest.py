@@ -173,6 +173,9 @@ def build(args):
     """Validate every input, then return the three documents."""
     toolchain = _match(args.lean_toolchain, TOOLCHAIN, "lean toolchain")
     lake_manifest = _sha256_arg(args.lake_manifest_sha256, "lake-manifest.json sha256")
+    dockerfile = None
+    if args.dockerfile_sha256:
+        dockerfile = _sha256_arg(args.dockerfile_sha256, "Dockerfile sha256")
     if args.baseline_kind == "project":
         baseline = {
             "project_revision": _match(args.project_revision, COMMIT, "project revision"),
@@ -248,6 +251,8 @@ def build(args):
     else:
         summary.append(f"| goldbach commit | `{baseline['goldbach_commit']}` |")
     summary.append(f"| lake manifest sha256 | `{lake_manifest}` |")
+    if dockerfile:
+        summary.append(f"| dockerfile sha256 | `{dockerfile}` |")
     if probes:
         rendered = ", ".join(f"`{name}`=[{', '.join(modules)}]" for name, modules in sorted(probes.items()))
         summary.append(f"| probes | {rendered} |")
@@ -293,6 +298,9 @@ def main(argv=None):
                         help="lean-toolchain file content, e.g. leanprover/lean4:v4.36.0")
     parser.add_argument("--lake-manifest-sha256", required=True,
                         help="sha256 of the build context's lake-manifest.json")
+    parser.add_argument("--dockerfile-sha256",
+                        help="sha256 of the build definition (deploy/Dockerfile.verifier); "
+                             "recorded in the summary so a hand-off can be traced to one image recipe")
     parser.add_argument("--baseline-kind", choices=("project", "goldbach"), default="project")
     parser.add_argument("--project-revision", help="40-hex commit of the Lean project checkout")
     parser.add_argument("--goldbach-commit", help="40-hex commit of the Goldbach checkout")
