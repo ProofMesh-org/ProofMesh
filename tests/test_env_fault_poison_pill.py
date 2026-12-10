@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from proofmesh import verifier
-from proofmesh.db import ProofMeshDB, env_fault_attempt_limit
+from proofmesh.db import ProofMeshDB, env_fault_attempt_limit, finish_verification_failure
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
 from proofmesh.verifier_pool import RemoteVerifier, _inventory_has_root_package, _worker_declares_module
@@ -525,3 +525,182 @@ def test_reclaim_terminates_deferred_jobs_at_env_fault_cap(db, monkeypatch, stat
     assert json.loads(job["result_json"])["execution_class"] == "ENV_FAULT"
     assert json.loads(job["result_json"])["retryable"] is False
     assert submission[0] == "FAILED"
+
+
+THREAD_FAULT = ("compiler process exited with code 134: libc++abi: terminating due to uncaught "
+                "exception of type lean::exception: failed to create thread: Resource temporarily unavailable")
+
+
+def park_on_worker_fault(service, pool, accepted):
+    """Complete one worker attempt with a retryable environment fault."""
+    pool.record_heartbeat("first", trusted=True, backend="mock")
+    first = pool.claim_job("first", trusted=True, backend="mock", wait_seconds=5)["job"]
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE verification_jobs SET max_attempts=1 WHERE job_id=?", (first["job_id"],))
+    complete(pool, "first", first, VerifyResult.failure("mock", THREAD_FAULT))
+    deadline = time.monotonic() + 5
+    while (parked := service.get_verification_job(accepted["job_id"]))["pending"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert parked["result"]["verification_pending"] and parked["result"]["retryable"]
+    return parked, first
+
+
+def new_env_fault_pool(db, *, task_id="envsync"):
+    pool = RemoteVerifier(db, "mock")
+    service = ProofMeshService(db, Verifier("mock"))
+    service.create_task(f"Conjectures.Demo.{task_id.title()}", "True", task_id=task_id, root_node_id="root")
+    lease = service.claim_node("root", "alice", model_id="gpt-5.4")
+    service.verifier = pool
+    request = dict(node_id="root", agent_id="alice", proof_body="by trivial",
+                   lease_epoch=lease["lease_epoch"], submission_id="sub")
+    return service, pool, request, service.submit_proof(**request, wait_seconds=0)
+
+
+def test_get_verification_job_reports_terminal_env_fault_without_resubmit(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db)
+    park_on_worker_fault(service, pool, accepted)
+
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult.failure("mock", THREAD_FAULT))
+
+    # Polling alone must surface the worker verdict: no resubmission involved.
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["status"] == "FAILED" and polled["pending"] is False
+    assert polled["result"]["execution_class"] == "ENV_FAULT"
+    assert polled["result"]["retryable"] is False
+    assert not polled["result"].get("verification_pending")
+    assert not polled["result"].get("environment_unavailable")
+    assert polled["result"]["suggested_action"] == "ENV_FAULT retry limit reached (2 attempts)"
+    with db.transaction(write=False) as conn:
+        submission = conn.execute("SELECT state,error FROM submission_attempts").fetchone()
+    assert tuple(submission) == ("FAILED", "ENV_FAULT retry limit reached (2 attempts)")
+
+
+def test_polling_a_worker_completion_asks_for_resubmission(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, request, accepted = new_env_fault_pool(db, task_id="envdone")
+    park_on_worker_fault(service, pool, accepted)
+
+    # The verifier comes back and finishes the input after the Host stopped waiting.
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult(ok=True, guard_ok=True, errors=[], lean_error_digest="",
+                                                  verifiable_fact="", duration_ms=1, peak_rss_mb=None,
+                                                  backend="mock", compiler_checked=False))
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM verification_jobs").fetchone()[0] == "DONE"
+
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["pending"] is False
+    assert not polled["result"].get("verification_pending")
+    assert polled["result"]["retryable"] is True
+    assert "resubmit" in polled["result"]["suggested_action"]
+
+    # Resubmitting replays the stored verdict instead of dispatching a new attempt.
+    resumed = service.submit_proof(**request, wait_seconds=5)
+    assert resumed["ok"] is True
+    assert service.get_verification_job(accepted["job_id"])["status"] == "DONE"
+
+
+def test_polling_a_settled_job_is_safe_on_read_only_connections(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db, task_id="envreadonly")
+    park_on_worker_fault(service, pool, accepted)
+    # Settle the worker job so a writable connection would synchronize the receipt.
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult.failure("mock", THREAD_FAULT))
+
+    with closing(ProofMeshDB(db.dsn, read_only=True, must_exist=True, schema=db.schema)) as readonly:
+        read_only_job = ProofMeshService(readonly, Verifier("mock")).get_verification_job(accepted["job_id"])
+        # Reporting commands reuse the service layer over a read-only connection.
+        assert read_only_job["status"] == "FAILED" and read_only_job["result"]["verification_pending"]
+        synced = service.get_verification_job(accepted["job_id"])
+        assert not synced["result"].get("verification_pending")
+    # The read-only snapshot is untouched by the writable connection's synchronization.
+    assert read_only_job["result"]["verification_pending"]
+
+
+def test_retryable_terminal_result_keeps_the_submission_resumable(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "6")
+    service, pool, request, accepted = new_env_fault_pool(db, task_id="envresume")
+    _, first = park_on_worker_fault(service, pool, accepted)
+
+    # The worker job then dies on memory: no larger tier is covered, so it ends
+    # FAILED + RESOURCE_LIMIT with retryable=true.
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult.failure("mock", "killed by cgroup: out of memory"))
+
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["pending"] is False
+    assert polled["result"]["execution_class"] == "RESOURCE_LIMIT"
+    assert polled["result"]["retryable"] is True
+    assert not polled["result"].get("verification_pending")
+    # The parked receipt cannot keep the previous attempt's execution evidence.
+    assert polled["result"]["errors"][0] == "RESOURCE_LIMIT: OOM escalation unavailable (retry budget exhausted)"
+    assert polled["result"]["suggested_action"] == "Provision a larger trusted verifier or increase the retry budget."
+
+    # A receipt that advertises retryable must leave the original submission resumable.
+    service.submit_proof(**request, wait_seconds=0.3)
+    resumed = pool.claim_job("third", trusted=True, backend="mock", wait_seconds=5)["job"]
+    assert resumed is not None and resumed["job_id"] != first["job_id"]
+    complete(pool, "third", resumed, VerifyResult.failure("mock", THREAD_FAULT))
+
+
+def test_sync_keeps_fallbacks_when_the_worker_verdict_omits_fields(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db, task_id="envfallback")
+    park_on_worker_fault(service, pool, accepted)
+    # Older partial verdicts carry neither an execution class nor an action string.
+    with db.transaction() as conn:
+        conn.execute("""UPDATE verification_jobs SET status='FAILED',execution_class='RESOURCE_LIMIT',
+            result_json=? WHERE status='QUEUED'""",
+            (json.dumps({"ok": False, "execution_class": None, "suggested_action": ""}),))
+
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["result"]["execution_class"] == "RESOURCE_LIMIT"
+    assert polled["result"]["suggested_action"] == "Verification failed after exhausting retries."
+    assert polled["result"]["retryable"] is False
+
+
+def test_latest_worker_job_prefers_the_newest_attempt(db):
+    service = ProofMeshService(db, Verifier("mock"))
+    public = dict(operation="submit_proof", member_id="alice", agent_id="alice", node_id="root",
+                  lease_epoch=1, submission_id="sub", request_digest="digest")
+    with db.transaction() as conn:
+        for job_id, status in (("older", "DONE"), ("newer", "FAILED")):
+            conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
+                created_at,status,result_json,execution_class,submission_operation,submission_member_id,
+                submission_agent_id,node_id,submission_lease_epoch,submission_id,submission_request_digest)
+                VALUES(?,'L1','mock',?,?,?,?,?,'ENV_FAULT','submit_proof','alice','alice','root',1,'sub','digest')""",
+                (job_id, SOURCE, SIGNATURE, time.time(), status, json.dumps({"status": status})))
+        newest = service._latest_worker_job(conn, public)
+    assert newest["status"] == "FAILED"
+
+
+def test_env_fault_cap_clears_worker_supplied_pending_flags(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "1")
+    now = time.time()
+    fault = VerifyResult.failure("mock", "docker: Cannot connect to the Docker daemon")
+    fault.execution_class = "ENV_FAULT"
+    fault.retryable = True
+    fault.counts_toward_job_outcome = False
+    # A worker may still report these Host-only fields; the cap must not forward them.
+    fault.verification_pending = True
+    fault.environment_unavailable = True
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
+            created_at,max_attempts,status,attempts,lease_epoch)
+            VALUES('cap-flags','L1','mock',?,?,?,1,'CLAIMED',1,1)""", (SOURCE, SIGNATURE, now))
+        conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,wait_seconds,retry,finished_at,
+            execution_class,retryable,counts_toward_job_outcome,env_result_json)
+            VALUES('cap-flags',1,'worker',0,1,?,'ENV_FAULT',1,0,?)""",
+            (now, json.dumps(fault.receipt(provenance=True))))
+        result = finish_verification_failure(conn, "cap-flags", now, "mock", "attempts exhausted")
+    assert result.execution_class == "ENV_FAULT" and result.retryable is False
+    assert result.verification_pending is False and result.environment_unavailable is False
+    assert result.suggested_action == "ENV_FAULT retry limit reached (1 attempts)"

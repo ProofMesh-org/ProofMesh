@@ -271,6 +271,11 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
                 return result
             reason = f"ENV_FAULT retry limit reached ({limit} attempts)"
             result.retryable = False
+            # Defense in depth: a worker must not be able to park a terminal receipt.
+            # The Host-side copy in service._sync_terminal_verification_job is what
+            # actually clears these for receipts written by older attempts.
+            result.verification_pending = False
+            result.environment_unavailable = False
             result.suggested_action = reason
         status = "FAILED"
     else:

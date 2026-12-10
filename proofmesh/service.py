@@ -3907,10 +3907,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 self._authorize_verification_job(existing)
                 if existing["request_digest"] != submission.request_digest:
                     raise ValueError("SUBMISSION_CONFLICT: submission_id already used with different arguments")
-                row = existing
+                row = self._sync_terminal_verification_job(conn, existing)
                 if _resume_failed and row["status"] == "FAILED" and not row["exception_type"]:
                     result = json.loads(row["result_json"])
-                    if result.get("verification_pending") or result.get("execution_class") == "TRANSPORT":
+                    if (result.get("verification_pending") or result.get("retryable")
+                            or result.get("execution_class") == "TRANSPORT"):
                         self._owned(conn, node_id, agent_id, lease_epoch)
                         submission.start(conn)
                         row = conn.execute("""UPDATE public_verification_jobs SET status='QUEUED',
@@ -3962,12 +3963,107 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     lease_epoch=row["lease_epoch"], submission_id=row["submission_id"],
                     result=public_verification_result(result) if result is not None else None)
 
+    @staticmethod
+    def _awaiting_worker(row):
+        """A failed public job whose receipt still parks the caller on a worker retry."""
+        if row["status"] != "FAILED" or not row["result_json"]:
+            return False
+        return bool(json.loads(row["result_json"]).get("verification_pending"))
+
+    @staticmethod
+    def _latest_worker_job(conn, row):
+        """The newest worker job behind a public job, including its stored verdict."""
+        return conn.execute("""SELECT status,execution_class,result_json FROM verification_jobs
+            WHERE submission_operation=? AND submission_member_id=? AND submission_agent_id=?
+              AND node_id=? AND submission_lease_epoch=? AND submission_id=?
+              AND submission_request_digest=?
+            ORDER BY seq DESC LIMIT 1""",
+            (row["operation"], row["member_id"], row["agent_id"], row["node_id"],
+             row["lease_epoch"], row["submission_id"], row["request_digest"])).fetchone()
+
+    @classmethod
+    def _worker_job_settled(cls, conn, row):
+        """Whether the worker job behind a parked receipt has stopped moving."""
+        vjob = cls._latest_worker_job(conn, row)
+        return (vjob is not None and vjob["status"] in ("DONE", "FAILED", "EXPIRED")
+                and bool(vjob["result_json"]))
+
+    @classmethod
+    def _sync_terminal_verification_job(cls, conn, row):
+        """Copy the worker job's terminal receipt onto a public job parked on ENV_FAULT.
+
+        A deferred worker fault parks the public receipt with ``verification_pending``.
+        Once the worker job settles (ENV_FAULT cap, RESOURCE_LIMIT, TRANSPORT, or a
+        verdict the parked Host never collected), polling and resubmission must report
+        that outcome instead of promising a worker that will never come back.
+        """
+        if not cls._awaiting_worker(row):
+            return row
+        vjob = cls._latest_worker_job(conn, row)
+        if vjob is None or vjob["status"] not in ("DONE", "FAILED", "EXPIRED") or not vjob["result_json"]:
+            return row
+        verdict = json.loads(vjob["result_json"])
+        result = json.loads(row["result_json"])
+        result.pop("verification_pending", None)
+        result.pop("environment_unavailable", None)
+        result["ok"] = False
+        if vjob["status"] == "DONE":
+            # The worker did finish, but only the Host commit path writes the node and
+            # the parked payload was dropped. The caller has to resubmit to collect it.
+            result["retryable"] = True
+            result["counts_toward_job_outcome"] = False
+            result["suggested_action"] = (
+                "Verification passed on a verifier worker after this receipt stopped waiting; "
+                "resubmit the same proof to commit the result."
+                if verdict.get("ok") else
+                "Verification finished on a verifier worker after this receipt stopped waiting; "
+                "resubmit the same proof to collect the verdict."
+            )
+        else:
+            result["execution_class"] = verdict.get("execution_class") or vjob["execution_class"]
+            result["retryable"] = bool(verdict.get("retryable", False))
+            result["counts_toward_job_outcome"] = bool(verdict.get("counts_toward_job_outcome", False))
+            result["suggested_action"] = (
+                verdict.get("suggested_action") or "Verification failed after exhausting retries."
+            )
+            # Execution evidence must describe the attempt that actually ended, not the
+            # parked one. Fields resolved above are excluded so this loop cannot undo a
+            # fallback with an empty worker value.
+            for key in ("resource_limits", "peak_rss_mb", "duration_ms", "queue_wait_ms",
+                        "container_startup_ms", "lean_compile_ms", "failure_stage", "failure_source",
+                        "compiler_checked", "verifiable_fact", "backend", "cache_hit"):
+                if key in verdict:
+                    result[key] = verdict[key]
+            for key in ("errors", "diagnostic", "lean_error_digest"):
+                if key in verdict:
+                    result[key] = verdict[key]
+        # A concurrent resubmission may have requeued the same public job between the
+        # read above and this write; only replace the receipt we actually inspected.
+        synced = conn.execute("""UPDATE public_verification_jobs SET result_json=?
+            WHERE job_id=? AND status='FAILED' AND result_json=?""",
+            (json.dumps(result), row["job_id"], row["result_json"])).rowcount
+        if not synced:
+            return required(conn, "SELECT * FROM public_verification_jobs WHERE job_id=?", row["job_id"])
+        Submission(
+            row["operation"], row["member_id"], row["agent_id"], row["node_id"],
+            row["lease_epoch"], row["submission_id"], row["request_digest"],
+        ).mark(conn, "FAILED", result["suggested_action"])
+        return required(conn, "SELECT * FROM public_verification_jobs WHERE job_id=?", row["job_id"])
+
     def get_verification_job(self, job_id):
         with self.db.transaction(write=False) as conn:
             row = required(conn, "SELECT * FROM public_verification_jobs WHERE job_id=?", job_id)
             self._authorize_verification_job(row)
+            settled = not self.db.read_only and self._awaiting_worker(row) and self._worker_job_settled(conn, row)
         if row["status"] in ("QUEUED", "RUNNING"):
             self.resume_verification_jobs()
+        elif settled:
+            # Members poll this endpoint often; only take the write lock once the worker
+            # job has actually stopped, not on every poll of a still-queued job.
+            with self.db.transaction() as conn:
+                current = required(conn, "SELECT * FROM public_verification_jobs WHERE job_id=?", job_id)
+                self._authorize_verification_job(current)
+                row = self._sync_terminal_verification_job(conn, current)
         return self._verification_job_payload(row)
 
     def resume_verification_jobs(self):
