@@ -115,11 +115,24 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install pytest "psycopg[binary]" "pyyaml>=6.0"
       - name: Install the pinned Lean toolchain
+        env:
+          # Pinned so the job does not depend on whatever elan happens to be in the
+          # runner image; bump deliberately.
+          ELAN_VERSION: v4.5.0
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y elan
-          elan toolchain install leanprover/lean4:v4.36.0
-          "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" --version
+          # `sudo apt-get install -y elan` used to provide this, but elan is not in
+          # the Ubuntu archive: on runners without it the job died in ~30s with
+          # "E: Unable to locate package elan" (the `dev` branch failed that way on
+          # 2026-12-10).  Install the official, pinned release instead — no sudo,
+          # no dependency on the image's package list.
+          curl -sSfL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          # Assert the exact toolchain, not just that some lean exists.
+          "$HOME/.elan/bin/lean" --version | tee "$RUNNER_TEMP/lean-version.txt"
+          grep -q "4\.36\.0" "$RUNNER_TEMP/lean-version.txt"
       - name: Compile skeletons and research candidates and audit merged proofs
         env:
           PROOFMESH_REQUIRE_TEST_LEAN: '1'
