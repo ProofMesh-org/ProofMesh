@@ -15,6 +15,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import signal
 import threading
 import time
 import uuid
@@ -163,6 +164,7 @@ class VerifierWorker:
         self.kinds = ["L1", "AXIOMS"] + (["L2"] if self.verifier.l2_image else [])
         self.stop_event = threading.Event()
         self._threads = []
+        self._lease_events = set()
         self._active = 0
         self._in_flight = 0  # Includes long polls that may still return a leased job.
         self._lock = threading.Condition()
@@ -804,6 +806,7 @@ class VerifierWorker:
 
         with self._lock:
             self._active += 1
+            self._lease_events.add(lease_lost)
         keeper.start()
         try:
             if build_job:
@@ -829,6 +832,7 @@ class VerifierWorker:
             keeper.join()
             with self._lock:
                 self._active -= 1
+                self._lease_events.discard(lease_lost)
 
     def _module_build_result(self, job):
         try:
@@ -938,10 +942,16 @@ class VerifierWorker:
             thread.start()
         return self
 
-    def stop(self):
+    def request_stop(self):
+        """Ask in-flight leases and compile threads to stop before joining."""
         with self._lock:
             self.stop_event.set()
+            for lease_lost in self._lease_events:
+                lease_lost.set()
             self._lock.notify_all()
+
+    def stop(self):
+        self.request_stop()
         for thread in self._threads:
             thread.join()
         self._threads.clear()
@@ -1165,11 +1175,17 @@ def main(argv=None):
                 else:
                     raise ValueError("Host kept changing the approved verifier image before the Worker could claim a job")
             else:
+                previous_term = None
+                if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+                    previous_term = signal.signal(signal.SIGTERM, lambda *_: worker.request_stop())
                 try:
                     with worker:
                         worker.stop_event.wait()
                 except KeyboardInterrupt:
                     pass
+                finally:
+                    if previous_term is not None:
+                        signal.signal(signal.SIGTERM, previous_term)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     return 0
