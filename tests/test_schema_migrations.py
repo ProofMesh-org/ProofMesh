@@ -1,11 +1,17 @@
 """Ordered schema migrations: recording, idempotency and upgrade paths."""
 
 from contextlib import closing
+import os
+import subprocess
+import sys
 
+import psycopg
 import pytest
 
-from proofmesh import migrations
+from proofmesh import cli, migrations
 from proofmesh.db import ProofMeshDB
+from proofmesh.service import ProofMeshService
+from proofmesh.verifier import Verifier
 
 
 def versions(db):
@@ -20,7 +26,74 @@ def columns(conn, table):
 
 
 def exists(conn, table):
-    return conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None
+    """Look the object up in this schema only: a sibling schema must not satisfy it.
+
+    An unqualified ``to_regclass('github_requests')`` resolves through ``search_path``
+    and therefore finds ``public.github_requests`` while this schema has no such
+    table at all, which silently turns absence assertions into no-ops.
+    """
+    return conn.execute(
+        "SELECT to_regclass(current_schema() || '.' || %s)", (table,)).fetchone()[0] is not None
+
+
+#: Objects owned by the migration bookkeeping itself, excluded from catalog guards.
+_BOOKKEEPING = (migrations.MIGRATION_TABLE,)
+
+
+def catalog(conn):
+    """Snapshot one schema's structure, normalised so two schemas compare equal."""
+    schema = conn.execute("SELECT current_schema()").fetchone()[0]
+
+    def clean(value):
+        return value.replace(schema, "$schema") if isinstance(value, str) else value
+
+    def keep(name):
+        return name not in _BOOKKEEPING
+
+    def rows(sql):
+        return [
+            tuple(clean(value) if isinstance(value, str) else value for value in row)
+            for row in conn.execute(sql).fetchall()]
+
+    return {
+        "relations": {row for row in rows(
+            "SELECT c.relname, c.relkind FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = current_schema() AND c.relkind IN ('r','p','S','v','m')") if keep(row[0])},
+        "columns": {row for row in rows(
+            "SELECT table_name, column_name, data_type, is_nullable, column_default "
+            "FROM information_schema.columns WHERE table_schema = current_schema()") if keep(row[0])},
+        # pg_constraint, not information_schema: the latter synthesises OID-named
+        # NOT NULL constraints that differ between two schemas of the same shape.
+        "constraints": {row for row in rows(
+            "SELECT r.relname, k.conname, k.contype, pg_get_constraintdef(k.oid) "
+            "FROM pg_constraint k JOIN pg_class r ON r.oid = k.conrelid "
+            "JOIN pg_namespace n ON n.oid = r.relnamespace "
+            "WHERE n.nspname = current_schema() AND k.contype IN ('p','u','f','c','x')")
+            if keep(row[0])},
+        "indexes": {row for row in rows(
+            "SELECT tablename, indexname, indexdef FROM pg_indexes "
+            "WHERE schemaname = current_schema()") if keep(row[0])},
+        "triggers": {row for row in rows(
+            "SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) FROM pg_trigger t "
+            "JOIN pg_class c ON c.oid = t.tgrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = current_schema() AND NOT t.tgisinternal") if keep(row[0])},
+        "functions": {row for row in rows(
+            "SELECT p.proname, pg_get_function_identity_arguments(p.oid) FROM pg_proc p "
+            "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema()")},
+    }
+
+
+def catalog_of(db):
+    with db.transaction(write=False) as conn:
+        return catalog(conn)
+
+
+def catalog_difference(first, second):
+    """Return the entries two catalogs disagree on, as readable strings per kind."""
+    return {kind: sorted(map(repr, first[kind] ^ second[kind]))
+            for kind in first if first[kind] != second[kind]}
 
 
 def test_bootstrap_records_the_baseline_and_restarts_cleanly(tmp_path):
@@ -233,3 +306,317 @@ def test_validation_rejects_empty_and_duplicate_definitions():
         migrations.validate_migrations((migrations.Migration(True, "bool", sql="SELECT 1"),))
     with pytest.raises(ValueError):
         migrations.validate_migrations((migrations.Migration(0, "zero", sql="SELECT 1"),))
+    with pytest.raises(TypeError):
+        migrations.validate_migrations((migrations.Migration(1, "none", sql=None),))
+
+
+# --- read-only CLI paths never migrate -------------------------------------
+
+VICTIM = "pm_readonly_cli_victim"
+
+
+def board_with_victim(path):
+    """A migrated board plus a probe table that a pending migration would drop."""
+    from pg_test_helpers import open_test_pg
+
+    with open_test_pg(path) as conn:
+        conn.execute(f"CREATE TABLE {VICTIM}(a INTEGER)")
+    with closing(ProofMeshDB(path)) as db:
+        ProofMeshService(db, Verifier("mock")).create_task(
+            "Conjectures.Demo.ReadOnly", "True", task_id="probe")
+
+
+READ_ONLY_CALLS = (
+    ("status", lambda db: ["status", *db, "--json"]),
+    ("status-task", lambda db: ["status", "probe", *db, "--json"]),
+    ("leaderboard", lambda db: ["leaderboard", *db, "--json"]),
+    ("credits", lambda db: ["credits", "probe", *db, "--json"]),
+    ("verifiers", lambda db: ["verifiers", *db, "--json"]),
+    ("dispatch-queue", lambda db: ["dispatch-queue", *db, "--json"]),
+    ("live", lambda db: ["live", *db, "--json"]),
+    ("proposals-list", lambda db: ["proposals", "list", "--task-id", "probe", *db, "--json"]),
+    ("notes-list", lambda db: ["notes", "list", "--task-id", "probe", *db, "--json"]),
+    ("invite-list", lambda db: ["invite", "list", *db, "--json"]),
+    ("tokens-list", lambda db: ["tokens", "list", *db, "--json"]),
+    ("maintenance-status", lambda db: ["maintenance", "status", *db]),
+)
+
+
+@pytest.mark.parametrize(("name", "build"), READ_ONLY_CALLS, ids=[c[0] for c in READ_ONLY_CALLS])
+def test_read_only_commands_never_apply_pending_migrations(tmp_path, monkeypatch, capsys, name, build):
+    """A read-only reporting command must not run a pending DROP TABLE migration."""
+    path = tmp_path / f"{name}.db"
+    board_with_victim(path)
+    db_arg = ["--db", str(path)]
+    monkeypatch.setattr(migrations, "MIGRATIONS", (
+        migrations.Migration(1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
+    assert cli.main(build(db_arg)) == 0
+    capsys.readouterr()
+    with closing(ProofMeshDB(path, read_only=True)) as db:
+        with db.transaction(write=False) as conn:
+            assert exists(conn, VICTIM), "a read-only command applied a destructive migration"
+            assert migrations.applied_versions(conn) == (0,)
+
+
+def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "board.db"
+    board_with_victim(path)
+    db_arg = ["--db", str(path)]
+    monkeypatch.setattr(migrations, "MIGRATIONS", (
+        migrations.Migration(1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
+    # export-merged reads the board and only refuses because nothing is merged yet,
+    # which proves it reached the database instead of failing on a write attempt.
+    assert cli.main(["export-merged", "probe", *db_arg]) == 1
+    assert "no merged proof" in capsys.readouterr().err
+    with closing(ProofMeshDB(path, read_only=True)) as db:
+        with db.transaction(write=False) as conn:
+            assert exists(conn, VICTIM)
+            assert migrations.applied_versions(conn) == (0,)
+    # A command that writes the board migrates as before.
+    assert cli.main(["maintenance", "off", *db_arg]) == 0
+    with closing(ProofMeshDB(path, read_only=True)) as db:
+        with db.transaction(write=False) as conn:
+            assert not exists(conn, VICTIM)
+            assert migrations.applied_versions(conn) == (0, 1)
+
+
+def test_exists_ignores_a_same_named_table_in_a_visible_sibling_schema(tmp_path):
+    """Regression for the unqualified to_regclass lookup that hid leakage."""
+    from pg_test_helpers import open_test_pg
+
+    target = tmp_path / "target.db"
+    with closing(ProofMeshDB(target)):
+        pass
+    with open_test_pg(tmp_path / "decoy.db") as conn:
+        conn.execute("CREATE TABLE pm_decoy(a INTEGER)")
+        decoy_schema = conn.execute("SELECT current_schema()").fetchone()[0]
+    with closing(ProofMeshDB(target, read_only=True)) as db:
+        with db.transaction(write=False) as conn:
+            schema = conn.execute("SELECT current_schema()").fetchone()[0]
+            # search_path reaches the sibling schema, so an unqualified lookup finds it
+            conn.execute(f'SET LOCAL search_path TO "{schema}", "{decoy_schema}"')
+            assert conn.execute("SELECT to_regclass('pm_decoy')").fetchone()[0] is not None
+            # the schema-qualified helper does not
+            assert not exists(conn, "pm_decoy")
+
+
+# --- applied migrations are immutable --------------------------------------
+
+
+def test_renaming_an_applied_migration_fails_the_start(tmp_path, monkeypatch):
+    path = tmp_path / "renamed.db"
+    original = migrations.Migration(
+        1, "create-probe", sql="CREATE TABLE IF NOT EXISTS pm_rename_drift(a INTEGER)")
+    monkeypatch.setattr(migrations, "MIGRATIONS", (original,))
+    with closing(ProofMeshDB(path)):
+        pass
+    monkeypatch.setattr(migrations, "MIGRATIONS", (
+        migrations.Migration(1, "renamed-probe",
+                             sql="CREATE TABLE IF NOT EXISTS pm_rename_drift(a INTEGER)"),))
+    with pytest.raises(migrations.MigrationDriftError) as failed:
+        with closing(ProofMeshDB(path)):
+            pass
+    message = str(failed.value)
+    assert "version 1" in message
+    assert "create-probe" in message and "renamed-probe" in message
+    assert original.checksum() in message
+    assert "must never be edited or renamed" in message
+    # The refusal changed nothing: the recorded definition is still the original.
+    with closing(ProofMeshDB(path, read_only=True)) as db:
+        with db.transaction(write=False) as conn:
+            assert migrations.recorded_migrations(conn)[1] == ("create-probe", original.checksum())
+
+
+def test_editing_an_applied_migration_sql_fails_the_start(tmp_path, monkeypatch):
+    path = tmp_path / "edited.db"
+    first = migrations.Migration(1, "add-column",
+                                sql="ALTER TABLE IF EXISTS tasks ADD COLUMN IF NOT EXISTS legacy_x INTEGER")
+    monkeypatch.setattr(migrations, "MIGRATIONS", (first,))
+    with closing(ProofMeshDB(path)):
+        pass
+    unchanged_name = migrations.Migration(
+        1, "add-column", sql="ALTER TABLE IF EXISTS tasks ADD COLUMN IF NOT EXISTS legacy_y INTEGER")
+    monkeypatch.setattr(migrations, "MIGRATIONS", (unchanged_name,))
+    with pytest.raises(migrations.MigrationDriftError) as failed:
+        with closing(ProofMeshDB(path)):
+            pass
+    assert first.checksum() in str(failed.value)
+    assert unchanged_name.checksum() in str(failed.value)
+
+
+def test_appending_a_new_version_records_each_checksum(tmp_path, monkeypatch):
+    path = tmp_path / "append.db"
+    first = migrations.Migration(1, "one", sql="CREATE TABLE IF NOT EXISTS pm_ck_one(a INTEGER)")
+    monkeypatch.setattr(migrations, "MIGRATIONS", (first,))
+    with closing(ProofMeshDB(path)):
+        pass
+    second = migrations.Migration(2, "two", sql="CREATE TABLE IF NOT EXISTS pm_ck_two(a INTEGER)")
+    monkeypatch.setattr(migrations, "MIGRATIONS", (first, second))
+    with closing(ProofMeshDB(path)) as db:
+        with db.transaction(write=False) as conn:
+            assert exists(conn, "pm_ck_two")
+            assert migrations.recorded_migrations(conn) == {
+                0: (migrations.BASELINE_NAME, ""),
+                1: ("one", first.checksum()),
+                2: ("two", second.checksum()),
+            }
+    # A third start is a clean no-op.
+    with closing(ProofMeshDB(path)) as db:
+        assert versions(db) == (0, 1, 2)
+
+
+def test_a_recorded_version_without_a_checksum_starts_and_is_upgraded(tmp_path, monkeypatch):
+    """Rows written before checksum tracking are unknown, not drift."""
+    from pg_test_helpers import open_test_pg
+
+    path = tmp_path / "legacy-row.db"
+    runs = []
+    migration = migrations.Migration(
+        1, "probe", sql="CREATE TABLE IF NOT EXISTS pm_legacy_row(a INTEGER)",
+        apply=lambda conn: runs.append(1))
+    monkeypatch.setattr(migrations, "MIGRATIONS", (migration,))
+    with closing(ProofMeshDB(path)):
+        pass
+    with open_test_pg(path) as conn:
+        conn.execute(f"UPDATE {migrations.MIGRATION_TABLE} SET checksum='' WHERE version=1")
+    with closing(ProofMeshDB(path)) as db:
+        with db.transaction(write=False) as conn:
+            assert migrations.recorded_migrations(conn)[1] == ("probe", migration.checksum())
+    assert runs == [1]  # upgraded in place, never re-run
+
+
+def test_a_version_table_created_before_checksums_gains_the_column(tmp_path, monkeypatch):
+    from pg_test_helpers import open_test_pg
+
+    path = tmp_path / "old-table.db"
+    with open_test_pg(path) as conn:
+        conn.execute(f"""CREATE TABLE {migrations.MIGRATION_TABLE} (
+            version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at DOUBLE PRECISION NOT NULL)""")
+        conn.execute(f"INSERT INTO {migrations.MIGRATION_TABLE} VALUES(0,'base-ddl',0)")
+    added = migrations.Migration(
+        1, "after-upgrade", sql="CREATE TABLE IF NOT EXISTS pm_after_upgrade(a INTEGER)")
+    monkeypatch.setattr(migrations, "MIGRATIONS", (added,))
+    with closing(ProofMeshDB(path)) as db:
+        with db.transaction(write=False) as conn:
+            assert "checksum" in columns(conn, migrations.MIGRATION_TABLE)
+            assert exists(conn, "pm_after_upgrade")
+            assert migrations.recorded_migrations(conn)[1] == ("after-upgrade", added.checksum())
+
+
+# --- a fresh schema must not change when migrations replay ------------------
+
+RESURRECTED_DDL = "CREATE TABLE IF NOT EXISTS pm_resurrected(a INTEGER);"
+
+
+def test_migrations_are_a_noop_on_a_fresh_schema(tmp_path, monkeypatch):
+    """The base DDL is the current shape: replaying migrations adds and drops nothing.
+
+    A migration that is not a no-op here is one the next start can undo, because the
+    base DDL rebuilds what it dropped while the recorded version keeps it from
+    running again.
+    """
+    real = migrations.MIGRATIONS
+    monkeypatch.setattr(migrations, "MIGRATIONS", ())
+    with closing(ProofMeshDB(tmp_path / "unmigrated.db")) as db:
+        unmigrated = catalog_of(db)
+    monkeypatch.setattr(migrations, "MIGRATIONS", real)
+    with closing(ProofMeshDB(tmp_path / "migrated.db")) as db:
+        replay = catalog_of(db)
+    assert catalog_difference(replay, unmigrated) == {}
+
+
+def test_the_noop_guard_catches_a_migration_the_base_ddl_undoes(tmp_path, monkeypatch):
+    """Counter-example: the guard goes red when the base DDL resurrects a dropped table."""
+    from proofmesh import db as db_module
+
+    monkeypatch.setattr(db_module, "SCHEMA", db_module.SCHEMA + RESURRECTED_DDL)
+    drop = migrations.Migration(1, "drop-pm-resurrected", sql="DROP TABLE IF EXISTS pm_resurrected")
+    monkeypatch.setattr(migrations, "MIGRATIONS", (drop,))
+    migrated = tmp_path / "resurrected.db"
+    with closing(ProofMeshDB(migrated)) as db:
+        first_start = catalog_of(db)
+        with db.transaction(write=False) as conn:
+            assert not exists(conn, "pm_resurrected")
+    monkeypatch.setattr(migrations, "MIGRATIONS", ())
+    with closing(ProofMeshDB(tmp_path / "plain.db")) as db:
+        unmigrated = catalog_of(db)
+        with db.transaction(write=False) as conn:
+            assert exists(conn, "pm_resurrected")
+    difference = catalog_difference(first_start, unmigrated)
+    assert "pm_resurrected" in "\n".join(difference["relations"])
+    # And the second start really does bring the dropped table back.
+    monkeypatch.setattr(migrations, "MIGRATIONS", (drop,))
+    with closing(ProofMeshDB(migrated)) as db:
+        with db.transaction(write=False) as conn:
+            assert exists(conn, "pm_resurrected")
+            assert migrations.applied_versions(conn) == (0, 1)
+
+
+# --- failure and concurrency semantics -------------------------------------
+
+
+def test_a_failing_sql_statement_rolls_back_the_whole_bootstrap(tmp_path, monkeypatch):
+    path = tmp_path / "sql-failure.db"
+    monkeypatch.setattr(migrations, "MIGRATIONS", (migrations.Migration(
+        1, "half-sql",
+        sql="CREATE TABLE pm_half_sql(a INTEGER); SELECT * FROM pm_absent_relation;"),))
+    with pytest.raises(psycopg.errors.UndefinedTable):
+        with closing(ProofMeshDB(path)):
+            pass
+    from pg_test_helpers import open_test_pg
+    with open_test_pg(path) as conn:
+        assert not exists(conn, "pm_half_sql")
+        # The baseline row rolled back with the rest of the bootstrap transaction.
+        assert not exists(conn, migrations.MIGRATION_TABLE)
+    # Fixing the migration lets the same database start and record it once.
+    monkeypatch.setattr(migrations, "MIGRATIONS", (migrations.Migration(
+        1, "half-sql-fixed", sql="CREATE TABLE IF NOT EXISTS pm_half_sql(a INTEGER)"),))
+    with closing(ProofMeshDB(path)) as db:
+        assert versions(db) == (0, 1)
+
+
+CONCURRENT_CHILD = """
+import sys
+
+from proofmesh import migrations
+from proofmesh.db import ProofMeshDB
+
+
+def slow(conn):
+    conn.execute("INSERT INTO pm_concurrent_runs(n) VALUES(1)")
+    conn.execute("SELECT pg_sleep(0.4)")
+
+
+migrations.MIGRATIONS = (
+    migrations.Migration(1, "concurrent-create",
+                         sql="CREATE TABLE IF NOT EXISTS pm_concurrent_runs(n INTEGER)",
+                         apply=slow),
+)
+db = ProofMeshDB(schema=sys.argv[1])
+db.close()
+"""
+
+
+def test_two_processes_starting_together_record_a_migration_once(tmp_path):
+    """The schema advisory lock serializes rivals: the body runs once, nobody fails."""
+    from pg_test_helpers import open_test_pg, schema_for_path, test_database_url
+
+    path = tmp_path / "concurrent.db"
+    schema = schema_for_path(path)
+    with open_test_pg(path):
+        pass  # both children must find the same schema
+    env = {**os.environ, "PROOFMESH_DATABASE_URL": test_database_url(),
+           "PROOFMESH_DB_SCHEMA": schema}
+    children = [subprocess.Popen([sys.executable, "-c", CONCURRENT_CHILD, schema], env=env,
+                                 cwd=os.getcwd(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True) for _ in range(2)]
+    for child in children:
+        stdout, stderr = child.communicate(timeout=60)
+        assert child.returncode == 0, stderr
+        assert stdout == "" and stderr == ""
+    with open_test_pg(path) as conn:
+        rows = [tuple(row) for row in conn.execute(
+            f"SELECT version,name FROM {migrations.MIGRATION_TABLE} ORDER BY version")]
+        assert rows == [(0, "base-ddl"), (1, "concurrent-create")]
+        assert conn.execute("SELECT count(*) FROM pm_concurrent_runs").fetchone()[0] == 1
+
