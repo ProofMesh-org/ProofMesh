@@ -24,7 +24,10 @@ pub use extract::{
 pub use fallback::{proxy, FallbackHandler};
 pub use middleware::RouterTelemetry;
 pub use routes::endpoint_directory;
-pub use service::{MetricsService, ReadService, VerifierControlService};
+pub use service::{
+    McpAuthOutcome, McpControlService, MetricsService, PlannerControlService, ReadService,
+    VerifierControlService,
+};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -64,11 +67,13 @@ pub enum RouteGroup {
     Tasks,
     Metrics,
     Verifiers,
+    Mcp,
+    Planner,
 }
 
 impl RouteGroup {
     /// Phase 1 read-only route groups enabled by default when `PROOFMESH_RUST_ROUTES`
-    /// is unset. Phase 2 write routes (`Verifiers`) stay opt-in for single-writer cutover.
+    /// is unset. Phase 2-4 write routes stay opt-in for staged cutover.
     pub const PHASE_ONE: [Self; 6] = [
         Self::Health,
         Self::Runtime,
@@ -78,8 +83,9 @@ impl RouteGroup {
         Self::Tasks,
     ];
 
-    /// Every route group wired in this build (Phase 1 reads + Phase 2 `/metrics` & verifiers).
-    pub const ALL: [Self; 8] = [
+    /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
+    /// verifiers, Phase 3 `/mcp` & verification jobs, and Phase 4 Planner writes).
+    pub const ALL: [Self; 10] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -88,6 +94,8 @@ impl RouteGroup {
         Self::Tasks,
         Self::Metrics,
         Self::Verifiers,
+        Self::Mcp,
+        Self::Planner,
     ];
 
     /// Primary path owned by this route group.
@@ -101,6 +109,8 @@ impl RouteGroup {
             Self::Tasks => "/api/tasks",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
+            Self::Mcp => "/mcp",
+            Self::Planner => "/api/tasks",
         }
     }
 
@@ -116,6 +126,8 @@ impl RouteGroup {
             Self::Tasks => "tasks",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
+            Self::Mcp => "mcp",
+            Self::Planner => "planner",
         }
     }
 
@@ -130,6 +142,8 @@ impl RouteGroup {
             "tasks" => Ok(Self::Tasks),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
+            "mcp" => Ok(Self::Mcp),
+            "planner" => Ok(Self::Planner),
             other => Err(format!("unknown route group {other:?}")),
         }
     }
@@ -153,7 +167,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 8] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 10] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
@@ -161,6 +175,8 @@ pub struct AppState {
     service: Arc<dyn ReadService>,
     metrics: Option<Arc<dyn MetricsService>>,
     verifier: Option<Arc<dyn VerifierControlService>>,
+    mcp: Option<Arc<dyn McpControlService>>,
+    planner: Option<Arc<dyn PlannerControlService>>,
     telemetry: Arc<RouterTelemetry>,
     fallback: Option<Arc<dyn FallbackHandler>>,
     routes: BTreeSet<RouteGroup>,
@@ -177,6 +193,8 @@ impl AppState {
             service,
             metrics: None,
             verifier: None,
+            mcp: None,
+            planner: None,
             telemetry: Arc::new(RouterTelemetry::new()),
             fallback: None,
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),
@@ -200,6 +218,18 @@ impl AppState {
         verifier: Option<Arc<dyn VerifierControlService>>,
     ) -> Self {
         self.verifier = verifier;
+        self
+    }
+
+    /// Wires the Phase 3 MCP JSON-RPC 2.0 and verification-job service.
+    pub fn with_mcp_service(mut self, mcp: Option<Arc<dyn McpControlService>>) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    /// Wires the Phase 4 Planner write control-plane service.
+    pub fn with_planner_service(mut self, planner: Option<Arc<dyn PlannerControlService>>) -> Self {
+        self.planner = planner;
         self
     }
 
@@ -267,6 +297,14 @@ impl AppState {
         self.verifier.as_deref()
     }
 
+    pub fn mcp(&self) -> Option<&dyn McpControlService> {
+        self.mcp.as_deref()
+    }
+
+    pub fn planner(&self) -> Option<&dyn PlannerControlService> {
+        self.planner.as_deref()
+    }
+
     pub fn telemetry(&self) -> &RouterTelemetry {
         self.telemetry.as_ref()
     }
@@ -293,15 +331,35 @@ impl AppState {
     /// Mirrors the routing in [`build_router`]: only registered methods/paths
     /// reach a native Rust handler; every other method or route falls back.
     pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
-        if (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
-            && self
-                .routes
-                .iter()
-                .any(|group| *group != RouteGroup::Verifiers && group.path() == path)
-        {
+        let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+        if is_read {
+            if self.routes.iter().any(|group| {
+                !matches!(
+                    group,
+                    RouteGroup::Verifiers | RouteGroup::Mcp | RouteGroup::Planner
+                ) && group.path() == path
+            }) {
+                return true;
+            }
+            if self.routes.contains(&RouteGroup::SiteNotices) && path == "/api/notices" {
+                return true;
+            }
+            if self.routes.contains(&RouteGroup::Tasks)
+                && is_single_segment_suffix(path, "/api/tasks/")
+            {
+                return true;
+            }
+        }
+        if self.routes.contains(&RouteGroup::Verifiers) && is_verifier_native_route(method, path) {
             return true;
         }
-        self.routes.contains(&RouteGroup::Verifiers) && is_verifier_native_route(method, path)
+        if self.routes.contains(&RouteGroup::Mcp) && is_mcp_native_route(method, path) {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::Planner) && is_planner_native_route(method, path) {
+            return true;
+        }
+        false
     }
 
     pub fn runtime_flags(&self) -> &RuntimeFlags {
@@ -337,6 +395,13 @@ macro_rules! read_route {
     };
 }
 
+fn is_single_segment_suffix(path: &str, prefix: &str) -> bool {
+    let Some(seg) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    !seg.is_empty() && !seg.contains('/')
+}
+
 fn is_single_segment_action(path: &str, prefix: &str) -> bool {
     let Some(rest) = path.strip_prefix(prefix) else {
         return false;
@@ -345,6 +410,41 @@ fn is_single_segment_action(path: &str, prefix: &str) -> bool {
         return false;
     };
     !id.is_empty() && !id.contains('/') && matches!(action, "heartbeat" | "complete")
+}
+
+fn is_mcp_native_route(method: &axum::http::Method, path: &str) -> bool {
+    let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+    if path == "/mcp" {
+        return is_read || method == axum::http::Method::POST;
+    }
+    if method == axum::http::Method::POST && path == "/api/verification-jobs" {
+        return true;
+    }
+    is_read && is_single_segment_suffix(path, "/api/verification-jobs/")
+}
+
+fn is_planner_native_route(method: &axum::http::Method, path: &str) -> bool {
+    if method != axum::http::Method::POST {
+        return false;
+    }
+    if matches!(path, "/api/tasks" | "/api/admin/goldbach/catalogue")
+        || is_single_segment_suffix(path, "/api/admin/goldbach/catalogue/")
+    {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/tasks/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        [task_id, "policy"] => !task_id.is_empty(),
+        [task_id, "nodes", node_id, action] => {
+            !task_id.is_empty()
+                && !node_id.is_empty()
+                && matches!(*action, "guidance" | "routing" | "release")
+        }
+        _ => false,
+    }
 }
 
 fn is_verifier_native_route(method: &axum::http::Method, path: &str) -> bool {
@@ -401,6 +501,40 @@ macro_rules! post_route_with_path {
     };
 }
 
+macro_rules! read_route_with_path {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  path: axum::extract::Path<String>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::GET
+                    || request.method() == axum::http::Method::HEAD
+                {
+                    $handler(state, path, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
+macro_rules! post_route_with_pair {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  path: axum::extract::Path<(String, String)>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::POST {
+                    $handler(state, path, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
 /// Builds the router for the configured route set.
 pub fn build_router(state: AppState) -> Router {
     let routes = state.routes().clone();
@@ -430,15 +564,41 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
     if routes.contains(&RouteGroup::SiteNotices) {
-        app = app.route(
-            RouteGroup::SiteNotices.path(),
-            read_route!(routes::live::site_notices),
-        );
+        app = app
+            .route(
+                RouteGroup::SiteNotices.path(),
+                read_route!(routes::live::site_notices),
+            )
+            .route("/api/notices", read_route!(routes::live::agent_notices));
     }
-    if routes.contains(&RouteGroup::Tasks) {
+    let has_tasks_read = routes.contains(&RouteGroup::Tasks);
+    let has_planner = routes.contains(&RouteGroup::Planner);
+    if has_tasks_read && has_planner {
         app = app.route(
-            RouteGroup::Tasks.path(),
-            read_route!(routes::tasks::handler),
+            "/api/tasks",
+            any(
+                |state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
+                    if request.method() == axum::http::Method::GET
+                        || request.method() == axum::http::Method::HEAD
+                    {
+                        routes::tasks::handler(state, request).await
+                    } else if request.method() == axum::http::Method::POST {
+                        routes::planner::create_task(state, request).await
+                    } else {
+                        crate::fallback::proxy(state, request).await
+                    }
+                },
+            ),
+        );
+    } else if has_tasks_read {
+        app = app.route("/api/tasks", read_route!(routes::tasks::handler));
+    } else if has_planner {
+        app = app.route("/api/tasks", post_route!(routes::planner::create_task));
+    }
+    if has_tasks_read {
+        app = app.route(
+            "/api/tasks/{task_id}",
+            read_route_with_path!(routes::tasks::overview),
         );
     }
     if routes.contains(&RouteGroup::Metrics) {
@@ -496,6 +656,45 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/verifiers/health-events",
                 read_route!(routes::verifiers::list_health_events),
+            );
+    }
+    if routes.contains(&RouteGroup::Mcp) {
+        app = app
+            .route("/mcp", any(routes::mcp::mcp_handler))
+            .route(
+                "/api/verification-jobs",
+                post_route!(routes::mcp::enqueue_verification_job),
+            )
+            .route(
+                "/api/verification-jobs/{job_id}",
+                read_route_with_path!(routes::mcp::get_verification_job),
+            );
+    }
+    if has_planner {
+        app = app
+            .route(
+                "/api/tasks/{task_id}/policy",
+                post_route_with_path!(routes::planner::update_task_policy),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/guidance",
+                post_route_with_pair!(routes::planner::set_node_guidance),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/routing",
+                post_route_with_pair!(routes::planner::set_node_routing),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/release",
+                post_route_with_pair!(routes::planner::force_release_node),
+            )
+            .route(
+                "/api/admin/goldbach/catalogue",
+                post_route!(routes::planner::catalogue_create),
+            )
+            .route(
+                "/api/admin/goldbach/catalogue/{task_id}",
+                post_route_with_path!(routes::planner::catalogue_policy),
             );
     }
 
@@ -629,6 +828,24 @@ mod tests {
             }
         }
 
+        async fn agent_notices(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            after_id: Option<&str>,
+            unread: Option<&str>,
+        ) -> Result<Value, DomainError> {
+            match unread.unwrap_or("0") {
+                "1" | "0" => Ok(json!({
+                    "notices": [],
+                    "next_cursor": 0,
+                    "after_id": after_id,
+                    "audience": "agent"
+                })),
+                _ => Err(DomainError::BadRequest("unread must be 0 or 1".into())),
+            }
+        }
+
         async fn list_tasks(
             &self,
             _auth: &AuthContext,
@@ -642,6 +859,23 @@ mod tests {
                 "open_nodes": 1,
                 "ready_only": query.ready_only,
             })])
+        }
+
+        async fn task_overview(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            task_id: &str,
+        ) -> Result<Value, DomainError> {
+            if task_id == "missing" {
+                return Err(DomainError::NotFound(task_id.to_string()));
+            }
+            Ok(json!({
+                "task_id": task_id,
+                "module_name": "Conjectures.Test.Demo",
+                "status": "ACTIVE",
+                "nodes": [],
+            }))
         }
     }
 
@@ -748,7 +982,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             headers.get(header::CONTENT_TYPE).unwrap(),
-            "application/json"
+            "application/json; charset=utf-8"
         );
         assert_eq!(
             headers.get(header::CACHE_CONTROL).unwrap(),
@@ -1001,7 +1235,10 @@ mod tests {
     async fn every_wired_group_is_registered_by_build_router() {
         let app = build_router(state_with(&RouteGroup::ALL));
         for group in WIRED_GROUPS {
-            let req = if group == RouteGroup::Verifiers {
+            let req = if matches!(
+                group,
+                RouteGroup::Verifiers | RouteGroup::Mcp | RouteGroup::Planner
+            ) {
                 Request::builder()
                     .method("POST")
                     .uri(group.path())
@@ -1072,6 +1309,8 @@ mod tests {
             (RouteGroup::SiteNotices, "site_notices"),
             (RouteGroup::Tasks, "tasks"),
             (RouteGroup::Metrics, "metrics"),
+            (RouteGroup::Mcp, "mcp"),
+            (RouteGroup::Planner, "tasks"),
         ];
         for (group, key) in expected {
             assert_eq!(
@@ -1107,10 +1346,43 @@ mod tests {
                 group.as_str()
             );
             assert!(full.serves_natively(&axum::http::Method::HEAD, group.path()));
-            assert!(!full.serves_natively(&axum::http::Method::POST, group.path()));
+            if group == RouteGroup::Tasks {
+                assert!(full.serves_natively(&axum::http::Method::POST, group.path()));
+            } else {
+                assert!(!full.serves_natively(&axum::http::Method::POST, group.path()));
+            }
         }
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/notices"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/notes"));
         assert!(full.serves_natively(&axum::http::Method::GET, "/metrics"));
         assert!(!full.serves_natively(&axum::http::Method::POST, "/metrics"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/mcp"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/mcp"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/verification-jobs"));
+        assert!(full.serves_natively(
+            &axum::http::Method::GET,
+            "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/policy"));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/tasks/T-1/nodes/n-1/guidance"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/tasks/T-1/nodes/n-1/routing"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/tasks/T-1/nodes/n-1/release"
+        ));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/nodes/n-1/replan"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach/catalogue"));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/admin/goldbach/catalogue/L-test"
+        ));
 
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));
@@ -1143,8 +1415,13 @@ mod tests {
         ));
         // Admission stays on Python fallback until migrated.
         assert!(!full.serves_natively(&axum::http::Method::POST, "/api/verifiers/admission"));
-        assert!(!full.serves_natively(&axum::http::Method::GET, "/mcp"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/unknown"));
+
+        // Phase-one default leaves POST /api/tasks and /mcp on fallback.
+        let phase_one = state();
+        assert!(!phase_one.serves_natively(&axum::http::Method::POST, "/api/tasks"));
+        assert!(!phase_one.serves_natively(&axum::http::Method::POST, "/mcp"));
+        assert!(!phase_one.serves_natively(&axum::http::Method::GET, "/mcp"));
 
         // Dropping a route hands its path to the proxy.
         let narrowed = state().with_routes([RouteGroup::Health].into_iter().collect());
@@ -1571,5 +1848,583 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::IM_A_TEAPOT);
         assert_eq!(header_text(&headers, "x-upstream"), "python");
+    }
+
+    struct EchoFallback;
+
+    #[async_trait::async_trait]
+    impl FallbackHandler for EchoFallback {
+        async fn forward(&self, request: Request<Body>) -> Response {
+            let path = request.uri().path().to_string();
+            let auth = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = request
+                .into_body()
+                .collect()
+                .await
+                .expect("echo body")
+                .to_bytes();
+            let payload = json!({
+                "upstream": "python",
+                "path": path,
+                "auth": auth,
+                "body": String::from_utf8_lossy(&body),
+            });
+            Response::builder()
+                .status(StatusCode::IM_A_TEAPOT)
+                .header("x-upstream", "python")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("echo response")
+        }
+    }
+
+    struct StubMcp;
+
+    #[async_trait::async_trait]
+    impl McpControlService for StubMcp {
+        async fn authenticate_mcp(
+            &self,
+            credentials: Credentials<'_>,
+            _now: f64,
+        ) -> Result<McpAuthOutcome, DomainError> {
+            match credentials {
+                Credentials::Bearer("member") => Ok(McpAuthOutcome::Session(
+                    pm_service::mcp::McpSession::from_auth(context(Some("Ada"), "prover")),
+                )),
+                Credentials::Bearer("pm_inst_slot1") => {
+                    let mut ctx = context(Some("Ada"), "prover");
+                    ctx.instance_enabled = Some(true);
+                    ctx.agent_id = Some("Ada:1".to_string());
+                    let mut session = pm_service::mcp::McpSession::from_auth(ctx);
+                    session.instance_session = Some("inst_hash_1".to_string());
+                    Ok(McpAuthOutcome::Session(session))
+                }
+                Credentials::Bearer(tok) if tok.starts_with("pmx_") => {
+                    Ok(McpAuthOutcome::FallbackResearchDelegation)
+                }
+                Credentials::Bearer("verifier") => Err(DomainError::Forbidden(
+                    "verifier role restricted to worker endpoints".into(),
+                )),
+                _ => Err(DomainError::Unauthorized("bearer token required".into())),
+            }
+        }
+
+        async fn authenticate_verification_job(
+            &self,
+            credentials: Credentials<'_>,
+            now: f64,
+        ) -> Result<pm_service::mcp::McpSession, DomainError> {
+            match self.authenticate_mcp(credentials, now).await? {
+                McpAuthOutcome::Session(session) => Ok(session),
+                McpAuthOutcome::FallbackResearchDelegation => Err(DomainError::Forbidden(
+                    "research credential restricted to MCP".into(),
+                )),
+            }
+        }
+
+        async fn dispatch_mcp(
+            &self,
+            _session: &pm_service::mcp::McpSession,
+            message: &Value,
+            _now: f64,
+        ) -> pm_service::mcp::McpOutcome {
+            if message.get("id").is_none() {
+                return pm_service::mcp::McpOutcome::NotificationAccepted;
+            }
+            if message.get("method").and_then(Value::as_str) == Some("tools/call")
+                && message.pointer("/params/name").and_then(Value::as_str)
+                    == Some("list_exploration")
+            {
+                return pm_service::mcp::McpOutcome::FallbackPython {
+                    tool_name: "list_exploration".to_string(),
+                };
+            }
+            pm_service::mcp::McpOutcome::Reply(json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"ok": true, "native": true},
+            }))
+        }
+
+        async fn enqueue_verification_job(
+            &self,
+            _session: &pm_service::mcp::McpSession,
+            args: &Value,
+            _now: f64,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "job_id": "vj_0123456789abcdef0123456789abcdef",
+                "status": "QUEUED",
+                "pending": true,
+                "operation": args["operation"],
+            }))
+        }
+
+        async fn get_verification_job(
+            &self,
+            _session: &pm_service::mcp::McpSession,
+            job_id: &str,
+            _now: f64,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "job_id": job_id,
+                "status": "QUEUED",
+                "pending": true,
+            }))
+        }
+    }
+
+    struct StubPlanner;
+
+    #[async_trait::async_trait]
+    impl PlannerControlService for StubPlanner {
+        fn default_backend(&self) -> &str {
+            "lean"
+        }
+
+        async fn authenticate(
+            &self,
+            credentials: Credentials<'_>,
+            _now: f64,
+        ) -> Result<AuthContext, DomainError> {
+            match credentials {
+                Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
+                Credentials::Bearer("planner") => Ok(context(None, "planner")),
+                Credentials::Bearer("named-planner") => Ok(context(Some("PlanA"), "planner")),
+                Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
+                _ => Err(DomainError::Unauthorized("bearer token required".into())),
+            }
+        }
+
+        async fn create_task(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            input: pm_domain::CreateTaskInput,
+        ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+            Ok(pm_domain::TaskPolicyMetadata {
+                task_id: input.task_id,
+                module_name: input.module_name,
+                status: "ACTIVE".to_string(),
+                backend: input.backend,
+                owner_planner: input.owner_planner,
+                co_planners: input.co_planners,
+                priority: input.priority,
+                tags: input.tags,
+                dispatch_enabled: input.dispatch_enabled,
+            })
+        }
+
+        async fn update_task_policy(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            input: pm_domain::UpdateTaskPolicyInput,
+        ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+            let mut tags = input.tags.unwrap_or_default();
+            if input.catalogue_paused == Some(true) {
+                tags.push(pm_domain::CATALOGUE_PAUSE_TAG.to_string());
+            }
+            Ok(pm_domain::TaskPolicyMetadata {
+                task_id: input.task_id,
+                module_name: "Conjectures.Test.Demo".to_string(),
+                status: "ACTIVE".to_string(),
+                backend: "lean".to_string(),
+                owner_planner: input.owner_planner.flatten(),
+                co_planners: input.co_planners.unwrap_or_default(),
+                priority: input.priority.unwrap_or(10),
+                tags,
+                dispatch_enabled: input.dispatch_enabled.unwrap_or(true),
+            })
+        }
+
+        async fn verify_node_in_task(
+            &self,
+            task_id: &str,
+            node_id: &str,
+        ) -> Result<(), DomainError> {
+            if task_id == "T-1" && node_id == "N-1" {
+                Ok(())
+            } else {
+                Err(DomainError::NotFound(node_id.to_string()))
+            }
+        }
+
+        async fn set_node_guidance(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            node_id: &str,
+            guidance: &str,
+        ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
+            Ok(pm_domain::SetNodeGuidanceResult {
+                node_id: node_id.to_string(),
+                planner_guidance: guidance.to_string(),
+            })
+        }
+
+        async fn set_node_routing(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            input: pm_domain::SetNodeRoutingInput,
+        ) -> Result<pm_domain::SetNodeRoutingResult, DomainError> {
+            Ok(pm_domain::SetNodeRoutingResult {
+                node_id: input.node_id,
+                difficulty: input.difficulty.unwrap_or_else(|| "normal".to_string()),
+                min_tier: input.min_tier.flatten(),
+                preferred_tier: input.preferred_tier.flatten(),
+            })
+        }
+
+        async fn force_release_node(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            node_id: &str,
+            reason: &str,
+            _now: f64,
+        ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
+            Ok(pm_domain::ForceReleaseNodeResult {
+                node_id: node_id.to_string(),
+                status: "OPEN".to_string(),
+                released: true,
+                reason: reason.to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_route_serves_native_replays_fallback_and_handles_verification_jobs() {
+        let app = build_router(
+            state_with(&RouteGroup::ALL)
+                .with_mcp_service(Some(Arc::new(StubMcp)))
+                .with_fallback(Some(Arc::new(EchoFallback))),
+        );
+
+        // GET /mcp -> 405 Method Not Allowed with Allow: POST.
+        let (status, headers, _) = call(app.clone(), request("/mcp")).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(header_text(&headers, "allow"), "POST");
+
+        // Anonymous POST /mcp -> 401; verifier -> 403.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/mcp",
+                None,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/mcp",
+                Some("verifier"),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Native JSON-RPC reply & notification acceptance.
+        let (status, headers, body) = call(
+            app.clone(),
+            post_json(
+                "/mcp",
+                Some("pm_inst_slot1"),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "x-proofmesh-version"), HOST_VERSION);
+        assert_eq!(json(&body)["result"]["native"], true);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/mcp",
+                Some("member"),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(body.is_empty());
+
+        // Per-tool FallbackPython replays the exact buffered JSON body to Python.
+        let cold_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "list_exploration", "arguments": {"task_id": "T-1"}}
+        });
+        let (status, _, body) = call(
+            app.clone(),
+            post_json("/mcp", Some("member"), cold_req.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed = json(&body);
+        assert_eq!(echoed["path"], "/mcp");
+        assert_eq!(echoed["auth"], "Bearer member");
+        assert_eq!(
+            serde_json::from_str::<Value>(echoed["body"].as_str().expect("body")).expect("json"),
+            cold_req
+        );
+
+        // `pmx_*` research delegation bypasses straight to Python fallback with body intact.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json("/mcp", Some("pmx_secret_scope"), cold_req.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(json(&body)["auth"], "Bearer pmx_secret_scope");
+
+        // Invalid JSON on POST /mcp returns JSON-RPC -32700 Parse error.
+        let bad_json = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer member")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not-json"))
+            .expect("req");
+        let (status, _, body) = call(app.clone(), bad_json).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"]["code"], -32700);
+
+        // REST verification-jobs enqueue (202 + Location) & poll (200), invalid id (404).
+        let (status, headers, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verification-jobs",
+                Some("pm_inst_slot1"),
+                json!({"operation": "verify_draft", "node_id": "N-1", "proof_body": "trivial"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            header_text(&headers, "location"),
+            "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(json(&body)["status"], "QUEUED");
+
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token(
+                "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef",
+                "pm_inst_slot1",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["job_id"], "vj_0123456789abcdef0123456789abcdef");
+
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/verification-jobs/not-a-valid-id", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // `pmx_*` is forbidden on REST verification-jobs.
+        let (status, _, _) = call(
+            app,
+            post_json(
+                "/api/verification-jobs",
+                Some("pmx_secret_scope"),
+                json!({"operation": "verify_draft"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
+        let app = build_router(
+            state_with(&RouteGroup::ALL)
+                .with_planner_service(Some(Arc::new(StubPlanner)))
+                .with_fallback(Some(Arc::new(EchoFallback))),
+        );
+
+        // GET /api/notices & GET /api/tasks/{task_id} served natively.
+        let (status, _, body) =
+            call(app.clone(), request_with_token("/api/notices", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["audience"], "agent");
+
+        let (status, _, body) =
+            call(app.clone(), request_with_token("/api/tasks/T-1", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["task_id"], "T-1");
+
+        // GET /api/tasks and POST /api/tasks coexist cleanly on the same path.
+        let (status, _, _) = call(app.clone(), request_with_token("/api/tasks", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks",
+                Some("member"),
+                json!({"module_name": "Conjectures.Test.Demo", "frozen_statement": "theorem t : True"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks",
+                Some("planner"),
+                json!({
+                    "task_id": "T-new",
+                    "module_name": "Conjectures.Test.Demo",
+                    "frozen_statement": "theorem t : True"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(json(&body)["task_id"], "T-new");
+
+        // Decomposed task creation with `child_specs` replays to Python fallback.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks",
+                Some("planner"),
+                json!({
+                    "module_name": "Conjectures.Test.Demo",
+                    "frozen_statement": "theorem t : True",
+                    "child_specs": [{"node_id": "c1", "statement": "theorem c1 : True"}],
+                    "glue_proof": "exact c1"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(json(&body)["path"], "/api/tasks");
+
+        // Task policy update strips internal pause tag & sets `catalogue_paused`.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/policy",
+                Some("planner"),
+                json!({"priority": 42, "tags": ["goldbach"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["priority"], 42);
+        assert_eq!(json(&body)["catalogue_paused"], false);
+
+        // Policy update with `exploration_enabled` replays to Python fallback.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/policy",
+                Some("planner"),
+                json!({"exploration_enabled": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // Node mutations enforce task ownership (404 on wrong task_id, 200 on match).
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/WRONG/nodes/N-1/guidance",
+                Some("planner"),
+                json!({"guidance": "try simp"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/nodes/N-1/guidance",
+                Some("planner"),
+                json!({"guidance": "try simp"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["planner_guidance"], "try simp");
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/nodes/N-1/routing",
+                Some("planner"),
+                json!({"difficulty": "hard", "min_tier": "A", "preferred_tier": ""}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["difficulty"], "hard");
+        assert_eq!(json(&body)["min_tier"], "A");
+        assert!(json(&body)["preferred_tier"].is_null());
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/nodes/N-1/release",
+                Some("planner"),
+                json!({"reason": "stuck"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["released"], true);
+
+        // Goldbach catalogue endpoints admit admin AND Host token ("planner", None), reject named planner.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/catalogue/L-test",
+                Some("named-planner"),
+                json!({"catalogue_paused": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/catalogue/L-test",
+                Some("planner"),
+                json!({"catalogue_paused": true, "priority": 5}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["catalogue_paused"], true);
+        assert_eq!(json(&body)["tags"], json!([]));
+
+        // Non-Goldbach task ID returns 404 on catalogue policy route.
+        let (status, _, _) = call(
+            app,
+            post_json(
+                "/api/admin/goldbach/catalogue/not-a-gap",
+                Some("admin"),
+                json!({"catalogue_paused": false}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

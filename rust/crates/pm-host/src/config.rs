@@ -30,6 +30,7 @@ pub(crate) const DEFAULT_RECLAIM_INTERVAL_SECS: u64 = 5;
 pub(crate) const DEFAULT_QUEUE_POLL_MS: u64 = 1000;
 pub(crate) const DEFAULT_WORKER_STALE_SECS: u64 = 90;
 pub(crate) const DEFAULT_JOB_LEASE_TTL_SECS: u64 = 60;
+pub(crate) const DEFAULT_MCP_LEASE_TTL_SECS: u64 = 1800;
 
 /// A static member credential declared on the command line/environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +81,10 @@ pub struct HostConfig {
     pub background_tasks: bool,
     pub worker_stale_window: Duration,
     pub job_lease_ttl: Duration,
+    pub mcp_fallback_all: bool,
+    pub mcp_lease_ttl: Duration,
+    pub max_active_leases_per_member: Option<i64>,
+    pub planner_can_create_tasks: bool,
 }
 
 impl HostConfig {
@@ -316,6 +321,57 @@ impl HostConfig {
             }
             None => DEFAULT_JOB_LEASE_TTL_SECS,
         };
+        let mcp_fallback_all = flag(&lookup, "PROOFMESH_RUST_MCP_FALLBACK_ALL");
+        let mcp_lease_ttl_secs = match lookup("PROOFMESH_RUST_MCP_LEASE_TTL_SECS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_MCP_LEASE_TTL_SECS {raw:?}: {error}")
+                })?;
+                if !(60..=86_400).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_MCP_LEASE_TTL_SECS {raw:?} must be between 60 and 86400"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_MCP_LEASE_TTL_SECS,
+        };
+        let max_active_leases_per_member =
+            match lookup("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                Some(raw) => {
+                    let value = raw.parse::<i64>().map_err(|error| {
+                        format!(
+                            "invalid PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER {raw:?}: {error}"
+                        )
+                    })?;
+                    if value <= 0 {
+                        return Err(
+                        "PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER must be a positive integer"
+                            .into(),
+                    );
+                    }
+                    Some(value)
+                }
+                None => None,
+            };
+        let planner_can_create_tasks = match lookup("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS")
+            .map(|value| value.trim().to_lowercase())
+        {
+            None => true,
+            Some(value) => match value.as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    return Err(format!(
+                        "invalid PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS {value:?}; \
+                         expected 1/0, true/false, yes/no or on/off"
+                    ))
+                }
+            },
+        };
         let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
@@ -391,6 +447,10 @@ impl HostConfig {
             background_tasks,
             worker_stale_window: Duration::from_secs(worker_stale_secs),
             job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
+            mcp_fallback_all,
+            mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
+            max_active_leases_per_member,
+            planner_can_create_tasks,
         })
     }
 }

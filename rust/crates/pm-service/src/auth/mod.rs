@@ -79,6 +79,35 @@ impl AuthContext {
             roles: self.roles.iter().cloned().collect(),
         }
     }
+    /// True when the caller is a named admin or the authenticated Host token
+    /// `("planner", None)`, matching `proofmesh/server.py:504`.
+    pub fn is_host_admin(&self) -> bool {
+        self.primary_role.as_deref() == Some("admin")
+            || (self.primary_role.as_deref() == Some("planner") && self.member_id.is_none())
+    }
+    /// Derives a [`pm_domain::PlannerActor`] for Planner write routes, enforcing
+    /// authentication, non-instance scope, and `planner`/`admin` role.
+    pub fn to_planner_actor(&self) -> Result<pm_domain::PlannerActor, DomainError> {
+        if !self.authenticated() {
+            return Err(unauthorized());
+        }
+        if self.instance_enabled.is_some() {
+            return Err(DomainError::Forbidden(
+                "instance credential is limited to its Prover session".into(),
+            ));
+        }
+        let Some(role) = self
+            .primary_role
+            .as_deref()
+            .filter(|r| matches!(*r, "planner" | "admin"))
+        else {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        };
+        Ok(pm_domain::PlannerActor {
+            role: role.to_string(),
+            member_id: self.member_id.clone(),
+        })
+    }
     pub fn authorize(&self, route: ReadRoute) -> Result<(), DomainError> {
         if route == ReadRoute::Metrics {
             if !self.authenticated() {
@@ -120,6 +149,11 @@ fn unauthorized() -> DomainError {
 }
 fn digest(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
+}
+/// Computes the canonical lowercase hex SHA-256 digest of a bearer credential
+/// (matching `proofmesh/invites.py::digest`).
+pub fn sha256_bearer(secret: &str) -> String {
+    digest(secret)
 }
 
 fn identity(member: Option<String>, grants: &[String]) -> Result<AuthContext, DomainError> {
@@ -340,6 +374,39 @@ impl<R: AuthRepository> AuthService<R> {
             result => result?,
         };
         ctx.authorize(route)?;
+        Ok(ctx)
+    }
+
+    /// Returns true when `secret` is a dynamic research-delegation token (`pmx_*`)
+    /// that is not configured as a static host/member credential.
+    pub fn is_research_delegation(&self, secret: &str) -> bool {
+        if !secret.starts_with("pmx_") {
+            return false;
+        }
+        let hash = digest(secret);
+        !self.members.contains_key(&hash) && self.host_hash.as_deref() != Some(hash.as_str())
+    }
+
+    /// Resolve a credential for MCP (`POST /mcp`) and verification-job endpoints
+    /// (`POST /api/verification-jobs`, `GET /api/verification-jobs/{id}`).
+    ///
+    /// Unlike [`Self::authenticate_strict`], Prover instance credentials
+    /// (`pm_inst_*` / `pm_agent_*`) are permitted, while anonymous callers receive
+    /// `401` and verifier-only tokens receive `403`.
+    pub async fn authenticate_mcp(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<AuthContext, DomainError> {
+        let ctx = self.resolve_identity(credentials, now).await?;
+        if !ctx.authenticated() {
+            return Err(unauthorized());
+        }
+        if ctx.verifier_only() {
+            return Err(DomainError::Forbidden(
+                "verifier role restricted to worker endpoints".into(),
+            ));
+        }
         Ok(ctx)
     }
 

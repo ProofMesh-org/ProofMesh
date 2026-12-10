@@ -523,6 +523,150 @@ fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
 }
 
 impl<R: NodeWriteRepository> McpService<R> {
+    /// Enqueue a verification job through the HTTP REST endpoint
+    /// (`POST /api/verification-jobs`), sharing exact validation and authorization
+    /// with the MCP `verify_draft` / `submit_proof` tools.
+    pub async fn enqueue_verification_job_http(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        if session.is_verifier_role() {
+            return Err(DomainError::Forbidden(
+                "verifier role restricted to worker endpoints".into(),
+            ));
+        }
+        let Some(obj) = args.as_object() else {
+            return Err(DomainError::BadRequest(
+                "invalid verification job arguments".into(),
+            ));
+        };
+        const ALLOWED_KEYS: &[&str] = &[
+            "operation",
+            "node_id",
+            "agent_id",
+            "proof_body",
+            "helpers",
+            "lease_epoch",
+            "submission_id",
+            "tokens_used",
+            "input_tokens",
+            "output_tokens",
+            "imports",
+        ];
+        if obj.keys().any(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
+            return Err(DomainError::BadRequest(
+                "invalid verification job arguments".into(),
+            ));
+        }
+        let operation = obj
+            .get("operation")
+            .and_then(Value::as_str)
+            .filter(|op| matches!(*op, "verify_draft" | "submit_proof"))
+            .ok_or_else(|| {
+                DomainError::BadRequest("operation must be verify_draft or submit_proof".into())
+            })?;
+        self.execute_verification_enqueue(session, operation, args, now)
+            .await
+            .map_err(native_error_to_domain)
+    }
+
+    /// Fetch a verification job through the HTTP REST endpoint
+    /// (`GET /api/verification-jobs/{job_id}`).
+    pub async fn get_verification_job_http(
+        &self,
+        session: &McpSession,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        if session.is_verifier_role() {
+            return Err(DomainError::Forbidden(
+                "verifier role restricted to worker endpoints".into(),
+            ));
+        }
+        let job = self
+            .repo
+            .get_verification_job(job_id, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
+        authorize_verification_job(session, &job)
+            .map_err(|(_, msg)| DomainError::Forbidden(msg))?;
+        Ok(verification_job_payload(&job))
+    }
+
+    async fn execute_verification_enqueue(
+        &self,
+        session: &McpSession,
+        operation: &str,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        let node_id = required_str(args, "node_id")?;
+        let proof_body = required_str(args, "proof_body")?;
+        let helpers = optional_str(args, "helpers").unwrap_or("");
+        check_scoped_fragment(proof_body, "proof_body", false)?;
+        check_scoped_fragment(helpers, "helpers", true)?;
+        let imports_supplied = args.get("imports").is_some_and(|v| !v.is_null());
+        let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
+        let agent_id = resolve_agent_id(session, args)?;
+        let member_id = session
+            .auth
+            .member_id
+            .clone()
+            .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+        let lease_epoch = optional_i32(args, "lease_epoch")?;
+        let submission_id = optional_str(args, "submission_id").map(str::to_string);
+        validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
+        let explicit_submission = lease_epoch.is_some();
+
+        let input_tokens = optional_i64(args, "input_tokens")?;
+        let output_tokens = optional_i64(args, "output_tokens")?;
+        let tokens_used = optional_i64(args, "tokens_used")?;
+        if operation == "verify_draft"
+            && (input_tokens.is_some() || output_tokens.is_some() || tokens_used.is_some())
+        {
+            return Err(DomainError::BadRequest("token counts require submit_proof".into()).into());
+        }
+
+        let mut payload = json!({
+            "proof_body": proof_body,
+            "helpers": helpers,
+        });
+        if imports_supplied {
+            payload["imports"] = json!(imports);
+        }
+        if operation == "submit_proof" {
+            let (inp, outp, tot) = validate_token_usage(tokens_used, input_tokens, output_tokens)?;
+            payload["tokens"] = json!([inp, outp, tot]);
+        }
+
+        let request_digest = submission_payload_digest(&payload);
+        let job = self
+            .repo
+            .enqueue_verification_job(&EnqueueVerificationJobRequest {
+                operation: operation.to_string(),
+                node_id: node_id.to_string(),
+                agent_id,
+                member_id,
+                authenticated_member: session.auth.member_id.clone(),
+                instance_session: session.instance_session.clone(),
+                caller_role: session.auth.primary_role.clone(),
+                lease_epoch,
+                submission_id,
+                explicit_submission,
+                request_digest,
+                request_json: payload.to_string(),
+                lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                now,
+            })
+            .await
+            .map_err(DataError::into_domain)?;
+        authorize_verification_job(session, &job)?;
+        Ok(verification_job_payload(&job))
+    }
+
     /// Dispatch a single JSON-RPC 2.0 MCP message.
     pub async fn dispatch(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome {
         let Some(obj) = message.as_object() else {
@@ -970,72 +1114,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                 Ok(json!(outcome))
             }
             "verify_draft" | "submit_proof" => {
-                let node_id = required_str(args, "node_id")?;
-                let proof_body = required_str(args, "proof_body")?;
-                let helpers = optional_str(args, "helpers").unwrap_or("");
-                check_scoped_fragment(proof_body, "proof_body", false)?;
-                check_scoped_fragment(helpers, "helpers", true)?;
-                let imports_supplied = args.get("imports").is_some_and(|v| !v.is_null());
-                let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
-                let agent_id = resolve_agent_id(session, args)?;
-                let member_id = session
-                    .auth
-                    .member_id
-                    .clone()
-                    .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-                let lease_epoch = optional_i32(args, "lease_epoch")?;
-                let submission_id = optional_str(args, "submission_id").map(str::to_string);
-                validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
-                let explicit_submission = lease_epoch.is_some();
-
-                let input_tokens = optional_i64(args, "input_tokens")?;
-                let output_tokens = optional_i64(args, "output_tokens")?;
-                let tokens_used = optional_i64(args, "tokens_used")?;
-                if tool_name == "verify_draft"
-                    && (input_tokens.is_some() || output_tokens.is_some() || tokens_used.is_some())
-                {
-                    return Err(DomainError::BadRequest(
-                        "token counts require submit_proof".into(),
-                    )
-                    .into());
-                }
-
-                let mut payload = json!({
-                    "proof_body": proof_body,
-                    "helpers": helpers,
-                });
-                if imports_supplied {
-                    payload["imports"] = json!(imports);
-                }
-                if tool_name == "submit_proof" {
-                    let (inp, outp, tot) =
-                        validate_token_usage(tokens_used, input_tokens, output_tokens)?;
-                    payload["tokens"] = json!([inp, outp, tot]);
-                }
-
-                let request_digest = submission_payload_digest(&payload);
-                let job = self
-                    .repo
-                    .enqueue_verification_job(&EnqueueVerificationJobRequest {
-                        operation: tool_name.to_string(),
-                        node_id: node_id.to_string(),
-                        agent_id,
-                        member_id,
-                        authenticated_member: session.auth.member_id.clone(),
-                        instance_session: session.instance_session.clone(),
-                        caller_role: session.auth.primary_role.clone(),
-                        lease_epoch,
-                        submission_id,
-                        explicit_submission,
-                        request_digest,
-                        request_json: payload.to_string(),
-                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                        now,
-                    })
+                self.execute_verification_enqueue(session, tool_name, args, now)
                     .await
-                    .map_err(DataError::into_domain)?;
-                authorize_verification_job(session, &job)?;
-                Ok(verification_job_payload(&job))
             }
             "get_verification_job" => {
                 let job_id = required_str(args, "job_id")?;
@@ -1344,6 +1424,14 @@ impl<R: NodeWriteRepository> McpService<R> {
 enum NativeToolError {
     Rpc(i64, String),
     Domain(DomainError),
+}
+
+fn native_error_to_domain(err: NativeToolError) -> DomainError {
+    match err {
+        NativeToolError::Domain(d) => d,
+        NativeToolError::Rpc(-32003, msg) => DomainError::Forbidden(msg),
+        NativeToolError::Rpc(_, msg) => DomainError::BadRequest(msg),
+    }
 }
 
 impl From<DomainError> for NativeToolError {

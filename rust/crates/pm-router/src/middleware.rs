@@ -62,11 +62,15 @@ pub async fn request_context(
         .unwrap_or_else(generate_request_id);
     let started = Instant::now();
 
-    // Phase 1 read handlers keep the short deadline; the fallback proxy uses
-    // its own (possibly unbounded) deadline so long `/mcp` calls are not cut
-    // off mid-flight.
+    // Native handlers keep the short deadline; forwarded requests and `POST /mcp`
+    // (which may transparently fall back to Python for cold/analytical tools or
+    // `pmx_*` delegation) use the fallback deadline so long calls are not cut off
+    // mid-flight.
     let native = state.serves_natively(request.method(), &path);
-    let deadline = if native {
+    let may_proxy_long = state.fallback().is_some()
+        && request.method() == axum::http::Method::POST
+        && path == "/mcp";
+    let deadline = if native && !may_proxy_long {
         Some(state.timeout())
     } else {
         state.fallback_timeout()

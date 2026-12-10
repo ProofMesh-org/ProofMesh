@@ -383,6 +383,11 @@ impl PlannerWriteRepository for MockPlannerRepo {
         })
     }
 
+    async fn node_task_id(&self, node_id: &str) -> Result<Option<String>, DomainError> {
+        let state = self.state.read().expect("mock planner lock");
+        Ok(state.nodes.get(node_id).map(|n| n.task_id.clone()))
+    }
+
     async fn reject_replan_proposal(
         &self,
         actor: &PlannerActor,

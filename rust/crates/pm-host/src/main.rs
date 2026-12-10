@@ -136,6 +136,10 @@ mod tests {
             background_tasks: false,
             worker_stale_window: Duration::from_secs(90),
             job_lease_ttl: Duration::from_secs(60),
+            mcp_fallback_all: false,
+            mcp_lease_ttl: Duration::from_secs(1800),
+            max_active_leases_per_member: None,
+            planner_can_create_tasks: true,
         }
     }
 
@@ -1184,5 +1188,280 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), tasks.shutdown())
             .await
             .expect("background reclaimer should shut down cleanly");
+    }
+
+    #[tokio::test]
+    async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
+        use axum::http::header;
+        use pm_data::mock::nodes::{MockProofNode, MockProofTask};
+        use pm_data::MockNodeWriteRepo;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{
+            build_router, AppState, FallbackHandler, McpControlService, PlannerControlService,
+        };
+        use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::mcp::McpConfig;
+        use pm_service::{McpService, PlannerWriteService};
+
+        struct UpstreamEcho;
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for UpstreamEcho {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                let path = req.uri().path().to_string();
+                let bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("upstream body")
+                    .to_bytes();
+                Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-upstream", "python")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "path": path,
+                            "body": String::from_utf8_lossy(&bytes),
+                        })
+                        .to_string(),
+                    ))
+                    .expect("upstream echo")
+            }
+        }
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-ada".to_string(),
+            StaticMember {
+                member_id: "Ada".to_string(),
+                roles: vec!["prover".to_string()],
+            },
+        );
+        cfg.members.insert(
+            "tok-plan".to_string(),
+            StaticMember {
+                member_id: "PlanA".to_string(),
+                roles: vec!["planner".to_string()],
+            },
+        );
+
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        let auth_svc = Arc::new(AuthService::new(auth_repo, cfg));
+
+        let node_repo = MockNodeWriteRepo::new();
+        node_repo.seed(|st| {
+            st.tasks.insert(
+                "task-1".to_string(),
+                MockProofTask {
+                    task_id: "task-1".to_string(),
+                    ..Default::default()
+                },
+            );
+            st.nodes.insert(
+                "node-1".to_string(),
+                MockProofNode {
+                    node_id: "node-1".to_string(),
+                    task_id: "task-1".to_string(),
+                    statement: "theorem t : True".to_string(),
+                    status: "OPEN".to_string(),
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        let mcp_svc = Arc::new(McpService::new(node_repo, McpConfig::default()));
+        let host_mcp: Arc<dyn McpControlService> =
+            Arc::new(HostMcpService::new(auth_svc.clone(), mcp_svc, true));
+
+        let planner_repo = MockPlannerRepo::new();
+        let planner_svc = Arc::new(PlannerWriteService::new(planner_repo));
+        let host_planner: Arc<dyn PlannerControlService> =
+            Arc::new(HostPlannerService::new(auth_svc, planner_svc, "lean"));
+
+        let read_service: Arc<dyn ReadService> = mock_registry_service(
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        );
+
+        let app = build_router(
+            AppState::new(read_service)
+                .with_mcp_service(Some(host_mcp))
+                .with_planner_service(Some(host_planner))
+                .with_fallback(Some(Arc::new(UpstreamEcho)))
+                .with_routes(RouteGroup::ALL.into_iter().collect()),
+        );
+
+        // 1. Native MCP claim_node -> post_note -> list_notes -> verify_draft -> REST poll.
+        let claim_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "claim_node",
+                        "arguments": {"node_id": "node-1", "agent_id": "Ada:0"}
+                    }
+                })
+                .to_string(),
+            ))
+            .expect("claim req");
+        let (status, _, body) = call(app.clone(), claim_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let claim_rpc: serde_json::Value = serde_json::from_slice(&body).expect("rpc json");
+        assert_eq!(claim_rpc["result"]["isError"], false);
+        let claim_payload: serde_json::Value = serde_json::from_str(
+            claim_rpc["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("claim payload");
+        assert_eq!(claim_payload["node_id"], "node-1");
+        assert_eq!(claim_payload["lease_epoch"], 1);
+
+        // 2. REST POST /api/verification-jobs -> 202 + Location -> GET /api/verification-jobs/{id}.
+        let enqueue_req = Request::builder()
+            .method("POST")
+            .uri("/api/verification-jobs")
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "operation": "verify_draft",
+                    "node_id": "node-1",
+                    "agent_id": "Ada:0",
+                    "proof_body": "trivial"
+                })
+                .to_string(),
+            ))
+            .expect("enqueue req");
+        let (status, headers, body) = call(app.clone(), enqueue_req).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: serde_json::Value = serde_json::from_slice(&body).expect("job json");
+        let job_id = job["job_id"].as_str().expect("job_id");
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("/api/verification-jobs/{job_id}").as_str())
+        );
+
+        let poll_req = Request::builder()
+            .method("GET")
+            .uri(format!("/api/verification-jobs/{job_id}"))
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .body(Body::empty())
+            .expect("poll req");
+        let (status, _, body) = call(app.clone(), poll_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let polled: serde_json::Value = serde_json::from_slice(&body).expect("polled json");
+        assert_eq!(polled["job_id"], job_id);
+        assert_eq!(polled["status"], "QUEUED");
+
+        // 3. Cold-domain MCP tool (`list_exploration`) replays body to Python upstream.
+        let cold_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "list_exploration", "arguments": {"task_id": "task-1"}}
+                })
+                .to_string(),
+            ))
+            .expect("cold req");
+        let (status, headers, body) = call(app.clone(), cold_req).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers.get("x-upstream").and_then(|v| v.to_str().ok()),
+            Some("python")
+        );
+        let upstream_echo: serde_json::Value = serde_json::from_slice(&body).expect("echo json");
+        assert!(upstream_echo["body"]
+            .as_str()
+            .expect("body")
+            .contains("list_exploration"));
+
+        // 4. Planner create_task -> update_task_policy -> set_node_guidance & routing.
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .header(header::AUTHORIZATION, "Bearer tok-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "task_id": "T-e2e",
+                    "root_node_id": "N-e2e",
+                    "module_name": "Conjectures.Test.E2E",
+                    "frozen_statement": "theorem e2e : True",
+                    "priority": 25
+                })
+                .to_string(),
+            ))
+            .expect("create req");
+        let (status, _, body) = call(app.clone(), create_req).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created: serde_json::Value = serde_json::from_slice(&body).expect("created json");
+        assert_eq!(created["task_id"], "T-e2e");
+        assert_eq!(created["owner_planner"], "PlanA");
+
+        let policy_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks/T-e2e/policy")
+            .header(header::AUTHORIZATION, "Bearer tok-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"priority": 50, "tags": ["smoke"]}).to_string(),
+            ))
+            .expect("policy req");
+        let (status, _, body) = call(app.clone(), policy_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let policy_json: serde_json::Value = serde_json::from_slice(&body).expect("policy json");
+        assert_eq!(policy_json["priority"], 50);
+        assert_eq!(policy_json["tags"], serde_json::json!(["smoke"]));
+
+        let guidance_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks/T-e2e/nodes/N-e2e/guidance")
+            .header(header::AUTHORIZATION, "Bearer tok-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"guidance": "use trivial"}).to_string(),
+            ))
+            .expect("guidance req");
+        let (status, _, body) = call(app.clone(), guidance_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let guidance_json: serde_json::Value =
+            serde_json::from_slice(&body).expect("guidance json");
+        assert_eq!(guidance_json["planner_guidance"], "use trivial");
+
+        // Wrong task_id on node route -> 404.
+        let wrong_task_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks/T-other/nodes/N-e2e/guidance")
+            .header(header::AUTHORIZATION, "Bearer tok-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"guidance": "nope"}).to_string(),
+            ))
+            .expect("wrong task req");
+        let (status, _, _) = call(app, wrong_task_req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

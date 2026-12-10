@@ -5,7 +5,9 @@
 
 pub mod health;
 pub mod live;
+pub mod mcp;
 pub mod metrics;
+pub mod planner;
 pub mod runtime;
 pub mod tasks;
 pub mod verifiers;
@@ -70,7 +72,7 @@ pub(crate) fn json_response(payload: &Value) -> Response {
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
+        HeaderValue::from_static("application/json; charset=utf-8"),
     );
     response
         .headers_mut()
@@ -96,7 +98,7 @@ pub(crate) fn conditional_response(payload: &Value, etag: &str, headers: &Header
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
+        HeaderValue::from_static("application/json; charset=utf-8"),
     );
     insert_validator_headers(&mut response, etag);
     response

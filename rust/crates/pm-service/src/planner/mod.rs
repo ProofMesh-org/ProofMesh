@@ -208,6 +208,15 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
 // 2. Planner write service (service.py Planner control-plane mutations)
 // ---------------------------------------------------------------------------
 
+/// Generate a CSPRNG-backed entity identifier (`"{prefix}_{32-hex}"`) matching
+/// Python `f"{prefix}_{uuid.uuid4().hex}"`.
+pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| DomainError::Internal(format!("random id generation failed: {e}")))?;
+    Ok(format!("{prefix}_{}", hex::encode(bytes)))
+}
+
 #[derive(Clone)]
 pub struct PlannerWriteService<R> {
     repo: R,
@@ -371,6 +380,19 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             owner_planner,
         };
         self.repo.update_task_policy(&params).await
+    }
+
+    /// Verify that `node_id` exists and belongs to `task_id`, matching
+    /// `proofmesh/server.py:1362-1364` (`404` when missing or mismatched).
+    pub async fn verify_node_in_task(
+        &self,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<(), DomainError> {
+        match self.repo.node_task_id(node_id).await? {
+            Some(actual) if actual == task_id => Ok(()),
+            _ => Err(DomainError::NotFound(node_id.to_string())),
+        }
     }
 
     pub async fn set_node_guidance(

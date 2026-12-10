@@ -9,25 +9,30 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::Router;
 use pm_data::{
-    queue_channel_for_schema, AuthRepository, LeaseReclaimer, MetricsRepository, PgPoolConfig,
-    PgPoolHandle, PgRepositories, PgSystemRepository, VerifierQueueRepository,
-    VerifierWorkerRepository,
+    queue_channel_for_schema, AuthRepository, LeaseReclaimer, MetricsRepository,
+    NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository,
+    PlannerWriteRepository, VerifierQueueRepository, VerifierWorkerRepository,
 };
 use pm_domain::{
     ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
     ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
-    CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest, DomainError,
-    HealthPolicyConfig, RuntimeInfo, SetWorkerCooldownInput, TaskQuery, WorkerCaller,
+    CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
+    CreateTaskInput, DomainError, ForceReleaseNodeResult, HealthPolicyConfig, PlannerActor,
+    RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult,
+    SetWorkerCooldownInput, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller,
     WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
 };
 use pm_router::{
-    build_router, now_seconds, AppState, FallbackHandler, MetricsService, ReadService,
-    RouterTelemetry, RuntimeFlags, VerifierControlService,
+    build_router, now_seconds, AppState, FallbackHandler, McpAuthOutcome, McpControlService,
+    MetricsService, PlannerControlService, ReadService, RouterTelemetry, RuntimeFlags,
+    VerifierControlService,
 };
-use pm_service::auth::{AuthContext, AuthService, Credentials, ReadRoute};
+use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
-use pm_service::{ServiceRegistry, VerifierService};
+use pm_service::mcp::catalog::McpRoutingPolicy;
+use pm_service::mcp::{McpConfig, McpOutcome, McpSession};
+use pm_service::{McpService, PlannerWriteService, ServiceRegistry, VerifierService};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
@@ -176,6 +181,19 @@ where
             .await
     }
 
+    async fn agent_notices(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        after_id: Option<&str>,
+        unread: Option<&str>,
+    ) -> Result<Value, DomainError> {
+        self.registry
+            .live
+            .notice_page(auth, now, false, after_id, unread)
+            .await
+    }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,
@@ -183,6 +201,18 @@ where
         query: TaskQuery,
     ) -> Result<Vec<Value>, DomainError> {
         self.registry.workbench.list_tasks(auth, now, query).await
+    }
+
+    async fn task_overview(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        task_id: &str,
+    ) -> Result<Value, DomainError> {
+        self.registry
+            .workbench
+            .get_task_overview(auth, now, task_id)
+            .await
     }
 }
 
@@ -396,6 +426,195 @@ where
     }
 }
 
+/// Composition adapter exposing `AuthService` + `McpService` across the router's
+/// [`McpControlService`] boundary.
+pub struct HostMcpService<A, N> {
+    auth: Arc<AuthService<A>>,
+    mcp: Arc<McpService<N>>,
+    planner_can_create_tasks: bool,
+}
+
+impl<A, N> HostMcpService<A, N> {
+    pub fn new(
+        auth: Arc<AuthService<A>>,
+        mcp: Arc<McpService<N>>,
+        planner_can_create_tasks: bool,
+    ) -> Self {
+        Self {
+            auth,
+            mcp,
+            planner_can_create_tasks,
+        }
+    }
+
+    fn build_session(&self, auth: AuthContext, bearer: Option<&str>) -> McpSession {
+        let mut session = McpSession::from_auth(auth);
+        session.planner_can_create_tasks = self.planner_can_create_tasks;
+        if session.is_instance() {
+            if let Some(secret) = bearer {
+                session.instance_session = Some(sha256_bearer(secret));
+            }
+        }
+        session
+    }
+}
+
+#[async_trait]
+impl<A, N> McpControlService for HostMcpService<A, N>
+where
+    A: AuthRepository + Send + Sync + 'static,
+    N: NodeWriteRepository + Send + Sync + 'static,
+{
+    async fn authenticate_mcp(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<McpAuthOutcome, DomainError> {
+        let bearer = match credentials {
+            Credentials::Bearer(secret) => Some(secret),
+            Credentials::Anonymous => None,
+        };
+        if let Some(secret) = bearer {
+            if self.auth.is_research_delegation(secret) {
+                return Ok(McpAuthOutcome::FallbackResearchDelegation);
+            }
+        }
+        let ctx = self.auth.authenticate_mcp(credentials, now).await?;
+        Ok(McpAuthOutcome::Session(self.build_session(ctx, bearer)))
+    }
+
+    async fn authenticate_verification_job(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<McpSession, DomainError> {
+        let bearer = match credentials {
+            Credentials::Bearer(secret) => Some(secret),
+            Credentials::Anonymous => None,
+        };
+        let ctx = self.auth.authenticate_mcp(credentials, now).await?;
+        Ok(self.build_session(ctx, bearer))
+    }
+
+    async fn dispatch_mcp(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome {
+        self.mcp.dispatch(session, message, now).await
+    }
+
+    async fn enqueue_verification_job(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        self.mcp
+            .enqueue_verification_job_http(session, args, now)
+            .await
+    }
+
+    async fn get_verification_job(
+        &self,
+        session: &McpSession,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        self.mcp
+            .get_verification_job_http(session, job_id, now)
+            .await
+    }
+}
+
+/// Composition adapter exposing `AuthService` + `PlannerWriteService` across the
+/// router's [`PlannerControlService`] boundary.
+pub struct HostPlannerService<A, P> {
+    auth: Arc<AuthService<A>>,
+    planner: Arc<PlannerWriteService<P>>,
+    backend: String,
+}
+
+impl<A, P> HostPlannerService<A, P> {
+    pub fn new(
+        auth: Arc<AuthService<A>>,
+        planner: Arc<PlannerWriteService<P>>,
+        backend: impl Into<String>,
+    ) -> Self {
+        Self {
+            auth,
+            planner,
+            backend: backend.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl<A, P> PlannerControlService for HostPlannerService<A, P>
+where
+    A: AuthRepository + Send + Sync + 'static,
+    P: PlannerWriteRepository + Send + Sync + 'static,
+{
+    fn default_backend(&self) -> &str {
+        &self.backend
+    }
+
+    async fn authenticate(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<AuthContext, DomainError> {
+        self.auth.authenticate_strict(credentials, now).await
+    }
+
+    async fn create_task(
+        &self,
+        actor: &PlannerActor,
+        input: CreateTaskInput,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        self.planner.create_task(actor, input).await
+    }
+
+    async fn update_task_policy(
+        &self,
+        actor: &PlannerActor,
+        input: UpdateTaskPolicyInput,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        self.planner.update_task_policy(actor, input).await
+    }
+
+    async fn verify_node_in_task(&self, task_id: &str, node_id: &str) -> Result<(), DomainError> {
+        self.planner.verify_node_in_task(task_id, node_id).await
+    }
+
+    async fn set_node_guidance(
+        &self,
+        actor: &PlannerActor,
+        node_id: &str,
+        guidance: &str,
+    ) -> Result<SetNodeGuidanceResult, DomainError> {
+        self.planner
+            .set_node_guidance(actor, node_id, guidance)
+            .await
+    }
+
+    async fn set_node_routing(
+        &self,
+        actor: &PlannerActor,
+        input: SetNodeRoutingInput,
+    ) -> Result<SetNodeRoutingResult, DomainError> {
+        self.planner.set_node_routing(actor, input).await
+    }
+
+    async fn force_release_node(
+        &self,
+        actor: &PlannerActor,
+        node_id: &str,
+        reason: &str,
+        now: f64,
+    ) -> Result<ForceReleaseNodeResult, DomainError> {
+        self.planner
+            .force_release_node(actor, node_id, reason, now)
+            .await
+    }
+}
+
 /// Fail-closed service used when the host is started without PostgreSQL.
 pub struct UnwiredReadService;
 
@@ -451,12 +670,31 @@ impl ReadService for UnwiredReadService {
         Err(unwired())
     }
 
+    async fn agent_notices(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _after_id: Option<&str>,
+        _unread: Option<&str>,
+    ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
     async fn list_tasks(
         &self,
         _auth: &AuthContext,
         _now: f64,
         _query: TaskQuery,
     ) -> Result<Vec<Value>, DomainError> {
+        Err(unwired())
+    }
+
+    async fn task_overview(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _task_id: &str,
+    ) -> Result<Value, DomainError> {
         Err(unwired())
     }
 }
@@ -482,6 +720,8 @@ struct WiredServices {
     read: Arc<dyn ReadService>,
     metrics: Option<Arc<dyn MetricsService>>,
     verifier: Option<Arc<dyn VerifierControlService>>,
+    mcp: Option<Arc<dyn McpControlService>>,
+    planner: Option<Arc<dyn PlannerControlService>>,
     background: BackgroundTasks,
 }
 
@@ -565,19 +805,49 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                 config.backend.clone(),
                 policy,
             ));
-            let auth_svc = Arc::new(AuthService::new(repositories, tokens));
+            let auth_svc = Arc::new(AuthService::new(repositories.clone(), tokens));
             let control = Arc::new(HostVerifierService::new(
-                auth_svc,
+                auth_svc.clone(),
                 verifier_svc,
                 host_telemetry,
                 queue_wakeup,
             ));
             let metrics: Arc<dyn MetricsService> = control.clone();
             let verifier: Arc<dyn VerifierControlService> = control;
+
+            let mcp_config = McpConfig {
+                default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
+                max_active_leases_per_member: config.max_active_leases_per_member,
+                routing: if config.mcp_fallback_all {
+                    McpRoutingPolicy::fallback_all()
+                } else {
+                    McpRoutingPolicy::default()
+                },
+                ..McpConfig::default()
+            };
+            let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
+            let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
+                auth_svc.clone(),
+                mcp_svc,
+                config.planner_can_create_tasks,
+            ));
+
+            let planner_svc = Arc::new(
+                PlannerWriteService::new(repositories)
+                    .with_planner_can_create_tasks(config.planner_can_create_tasks),
+            );
+            let planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
+                auth_svc,
+                planner_svc,
+                config.backend.clone(),
+            ));
+
             WiredServices {
                 read,
                 metrics: Some(metrics),
                 verifier: Some(verifier),
+                mcp: Some(mcp),
+                planner: Some(planner),
                 background,
             }
         }
@@ -585,6 +855,8 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
             read: Arc::new(UnwiredReadService),
             metrics: None,
             verifier: None,
+            mcp: None,
+            planner: None,
             background: BackgroundTasks::empty(),
         },
         None => {
@@ -597,6 +869,8 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
     let state = AppState::new(wired.read)
         .with_metrics_service(wired.metrics)
         .with_verifier_service(wired.verifier)
+        .with_mcp_service(wired.mcp)
+        .with_planner_service(wired.planner)
         .with_telemetry(router_telemetry)
         .with_fallback(fallback)
         .with_routes(config.routes.clone())
