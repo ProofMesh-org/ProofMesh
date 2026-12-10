@@ -139,12 +139,27 @@ def expected(*, config=None, env=None):
     return TOOLCHAIN, "default", problem
 
 
-def toolchain_dir(home=None):
-    """Directory elan installs the pinned toolchain into."""
+def elan_dir_name(spelling=None):
+    """elan's mangled directory name for a toolchain (default: the pinned release).
+
+    A deployment that pins another release through the config field or the
+    environment variable installs it under its own elan directory, so discovery
+    has to derive that directory from the *expected* toolchain instead of always
+    looking at the pinned one; otherwise a Host would run the default ``lake``
+    while the doctor checked a different toolchain.
+    """
+    canonical = TOOLCHAIN if spelling is None else normalize(spelling)
+    if canonical is None:
+        canonical = TOOLCHAIN
+    return f"{LEAN_PACKAGE.replace('/', '--')}---v{version(canonical) or VERSION}"
+
+
+def toolchain_dir(home=None, spelling=None):
+    """Directory elan installs a toolchain into (default: the pinned release)."""
     root = Path.home() if home is None else Path(home)
-    return root / ".elan" / "toolchains" / ELAN_TOOLCHAIN_DIR
+    return root / ".elan" / "toolchains" / elan_dir_name(spelling)
 
 
-def pinned_bin_dir(home=None):
-    """``bin`` directory of the pinned elan toolchain."""
-    return toolchain_dir(home) / "bin"
+def pinned_bin_dir(home=None, spelling=None):
+    """``bin`` directory of a pinned elan toolchain (default: the release pin)."""
+    return toolchain_dir(home, spelling) / "bin"

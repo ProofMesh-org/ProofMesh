@@ -198,6 +198,13 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
     select("lean_bin", lean_bin, "PROOFMESH_LEAN_BIN")
     select("toolkit_dir", toolkit_dir, "PROOFMESH_TOOLKIT_DIR")
     if auto_discover:
+        # One resolved expectation drives every automatic choice below: ranking the
+        # candidate projects *and* picking the elan bin directory. Using the pinned
+        # default for the bin while the doctor checks an override would make the
+        # Host compile with one toolchain and report against another.
+        effective_toolchain = expected_toolchain
+        if effective_toolchain is None:
+            effective_toolchain = toolchain.expected(env=env)[0]
         trees = [parent / name for parent in (home, cwd.parent) for name in ("goldbach", "goldbach-proofs")]
         if paths["goldbach_repo"] is None:
             paths["goldbach_repo"] = next((d for d in (cwd, cwd.parent, *trees)
@@ -207,9 +214,7 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
             # against (config > env > default); ``resolve_local_paths`` passes the
             # value the doctor reports so discovery and the compiler cannot
             # disagree about which project is usable.
-            ranking_pin = expected_toolchain
-            if ranking_pin is None:
-                ranking_pin = toolchain.expected(env=env)[0]
+            ranking_pin = effective_toolchain
             candidates = [cwd, cwd / "lean", *(tree / "lean" for tree in trees)]
             if paths["goldbach_repo"]:
                 candidates.insert(0, paths["goldbach_repo"] / "lean")
@@ -220,7 +225,7 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
             candidates = (d / "goldbach-grh-circle-toolkit" for d in (home, cwd.parent, cwd))
             paths["toolkit_dir"] = next((d for d in candidates if (d / TOOLKIT_MARKERS[0]).is_file()), None)
         if paths["lean_bin"] is None:
-            pinned = toolchain.pinned_bin_dir(home)
+            pinned = toolchain.pinned_bin_dir(home, effective_toolchain)
             if find_lake_in_dir(pinned):
                 paths["lean_bin"] = pinned
             else:

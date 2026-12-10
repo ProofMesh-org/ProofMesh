@@ -206,3 +206,46 @@ def test_discovery_selects_the_pinned_project_not_the_cached_one(tmp_path):
     (cwd / "lean" / "lean-toolchain").write_text(f"leanprover/lean4:v{toolchain.VERSION}\n", encoding="utf-8")
     resolved = local_config.discover_local_verifier_env(cwd=cwd, home=tmp_path / "home", env={})
     assert resolved["lean_project"].resolve() == (cwd / "lean").resolve()
+
+
+def test_elan_directory_follows_the_expected_toolchain(tmp_path):
+    # An override installs under its own elan directory; deriving only the pinned
+    # one made discovery choose the default ``lake`` while the doctor checked the
+    # override.
+    assert toolchain.elan_dir_name() == toolchain.ELAN_TOOLCHAIN_DIR
+    assert toolchain.elan_dir_name("leanprover/lean4:v4.40.0") == "leanprover--lean4---v4.40.0"
+    # An unparseable spelling must fall back to the pin instead of inventing a path.
+    assert toolchain.elan_dir_name("not a toolchain") == toolchain.ELAN_TOOLCHAIN_DIR
+    override = tmp_path / ".elan" / "toolchains" / "leanprover--lean4---v4.40.0" / "bin"
+    assert toolchain.pinned_bin_dir(tmp_path, "leanprover/lean4:v4.40.0") == override
+    assert toolchain.pinned_bin_dir(tmp_path) == tmp_path / ".elan" / "toolchains" / toolchain.ELAN_TOOLCHAIN_DIR / "bin"
+
+
+def _install_toolchain(home, version):
+    binary = home / ".elan" / "toolchains" / f"leanprover--lean4---v{version}" / "bin" / "lake"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    binary.chmod(0o755)
+    return binary.parent
+
+
+def test_discovery_uses_the_bin_directory_of_the_expected_toolchain(tmp_path):
+    """The same resolved pin must pick the compiler directory, not only the project."""
+    home = tmp_path / "home"
+    pinned_bin = _install_toolchain(home, toolchain.VERSION)
+    override_bin = _install_toolchain(home, "4.40.0")
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+
+    default = local_config.discover_local_verifier_env(cwd=cwd, home=home, env={})
+    assert default["lean_bin"].resolve() == pinned_bin.resolve()
+
+    via_argument = local_config.discover_local_verifier_env(
+        cwd=cwd, home=home, env={}, expected_toolchain="leanprover/lean4:v4.40.0")
+    assert via_argument["lean_bin"].resolve() == override_bin.resolve()
+
+    # The environment override has to reach the compiler choice as well.
+    via_environment = local_config.discover_local_verifier_env(
+        cwd=cwd, home=home, env={toolchain.OVERRIDE_ENV: "leanprover/lean4:v4.40.0"})
+    assert via_environment["lean_bin"].resolve() == override_bin.resolve()
+
