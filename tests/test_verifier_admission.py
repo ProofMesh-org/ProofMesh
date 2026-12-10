@@ -13,7 +13,7 @@ from urllib.error import URLError
 
 import pytest
 
-from proofmesh import cli, goldbach, verifier as compiler, verifier_environment, worker as worker_module
+from proofmesh import cli, goldbach, http_transport, verifier as compiler, verifier_environment, worker as worker_module
 from proofmesh.admission import AdmissionPolicy, PROBES, digest
 from proofmesh.capacity import MemorySample
 from proofmesh.db import ProofMeshDB
@@ -324,16 +324,17 @@ def test_invited_auto_worker_retries_host_connection_limit(pool, tmp_path, monke
 
 def test_invited_auto_worker_starts_after_connection_refusal(pool, tmp_path, monkeypatch, docker_image):
     keys, tokens = roster(bob="draft_verifier")
-    request_json = cli.request_json
+    request_json = http_transport.request_json
     delays = []
     failures = iter((ConnectionRefusedError(), TimeoutError()))
 
-    def request(args, path):
+    def request(url, token, path):
+        assert path == "/api/verifiers/admission"
         if (error := next(failures, None)) is not None:
             raise URLError(error)
-        return request_json(args, path)
+        return request_json(url, token, path)
 
-    monkeypatch.setattr(cli, "request_json", request)
+    monkeypatch.setattr(http_transport, "request_json", request)
     monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=delays.append))
     monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys(PROBES, True))
     monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])

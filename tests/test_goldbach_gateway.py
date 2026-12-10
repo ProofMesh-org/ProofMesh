@@ -6,6 +6,7 @@ import os
 import secrets
 import subprocess
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -26,6 +27,26 @@ GAP = dict(id="L-demo-even", module="Conjectures.Demo.Even", file="lean/Conjectu
 
 def git(repo, *args):
     return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+
+def mock_catalogue_fetch(monkeypatch, fetch):
+    build_opener = gw.build_opener
+
+    def build_test_opener(*handlers):
+        opener = build_opener(*handlers)
+
+        def open_request(request, timeout):
+            url = request if isinstance(request, str) else request.get_full_url()
+            if url.startswith(gw.SITE + "/"):
+                return fetch(url, timeout)
+            host = urlsplit(url).hostname
+            assert host == "127.0.0.1", f"unexpected HTTP request to host {host!r}"
+            return opener.open(request, timeout=timeout)
+
+        return SimpleNamespace(open=open_request)
+
+    # Catalogue responses are synthetic. Host requests still go to the test server.
+    monkeypatch.setattr(gw, "build_opener", build_test_opener)
 
 
 def test_admin_policy_and_permissions(tmp_path):
@@ -965,7 +986,7 @@ def test_generated_gap_reopens_after_catalogue_metadata_changes(tmp_path, monkey
         return io.BytesIO(json.dumps(gap).encode())
 
     monkeypatch.setattr(gw, "official", official)
-    monkeypatch.setattr(gw, "build_opener", lambda *args: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as base:
         args.url = base
         svc.create_task(**gw.contract(gap))
@@ -993,7 +1014,7 @@ def test_existing_only_sync_recovers_generated_gap_and_tracks_claim_status(tmp_p
         fetches.append(url)
         return io.BytesIO(json.dumps(gap).encode())
 
-    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as base:
         args.url = base
         svc.create_task(**gw.contract(gap))
@@ -1058,7 +1079,7 @@ def test_depth_filter_applies_to_imports_existing_tasks_and_old_gateway_state(
     def fetch(url, timeout):
         return io.BytesIO(json.dumps(details[url.split("lemma=")[1]]).encode())
 
-    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe(), existing_only=existing_only)
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as base:
         args.url = base
@@ -1108,7 +1129,7 @@ def test_existing_only_preserves_unverified_host_task(
             raise gw.HTTPError(url, 404, "not found", {}, None)
         return io.BytesIO(json.dumps(gap).encode())
 
-    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe(), existing_only=True)
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as base:
         args.url = base
@@ -1136,7 +1157,7 @@ def test_detail_outage_does_not_block_other_reopened_gaps(tmp_path, monkeypatch,
             raise gw.HTTPError(url, 503, "unavailable", {}, None)
         return io.BytesIO(json.dumps(dict(GAP, id=key, claims_closed=closed)).encode())
 
-    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe())
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as args.url:
         for ident in (first, second):
@@ -1339,7 +1360,7 @@ def test_active_tasks_paginates_and_rejects_incomplete_pages(monkeypatch):
         offset = int(url.rsplit("=", 1)[1])
         return io.BytesIO(json.dumps(dict(tasks=rows[offset:offset+100], available=101)).encode())
 
-    monkeypatch.setattr(gw, "build_opener", lambda handler: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     assert gw.fetch_active_tasks("another") == rows
     assert calls == [gw.SITE + "/problems/another/api/tasks?limit=100&offset=" + str(i) for i in (0, 100, 0, 100)]
     rows.pop()
@@ -1534,7 +1555,7 @@ def test_detail_retries_429_at_most_three_times(tmp_path, monkeypatch, succeed):
         raise gw.HTTPError(url, 429, "busy", headers[index], None)
 
     monkeypatch.setattr(gw, "time", SimpleNamespace(sleep=sleeps.append, time=lambda: 2))
-    monkeypatch.setattr(gw, "build_opener", lambda handler: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     item = dict(id=GAP["id"], generated=True, statement_sha256="fixture")
     if succeed:
         assert gw.catalogue_gap("goldbach", item, None, "revision", tmp_path) == GAP
@@ -1560,7 +1581,7 @@ def test_retry_after_defers_beyond_lock_wait_budget(monkeypatch, headers, waits,
         raise gw.HTTPError(url, 429, "busy", {"Retry-After": next(responses)}, None)
 
     monkeypatch.setattr(gw, "time", SimpleNamespace(sleep=sleeps.append, time=lambda: 100 + sum(sleeps)))
-    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     with pytest.raises(gw.CatalogueDeferred) as caught:
         gw.public_json("goldbach", "/api/tasks")
     assert caught.value.retry_at == retry_at
@@ -1578,7 +1599,7 @@ def test_exhausted_page_retries_persist_even_before_first_import(tmp_path, activ
         raise gw.HTTPError(url, 429, "busy", {"Retry-After": "2"}, None)
 
     monkeypatch.setattr(gw, "fetch_active_tasks", lambda problem: public_json(problem, "/api/tasks"))
-    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    mock_catalogue_fetch(monkeypatch, fetch)
     monkeypatch.setattr(gw, "time", SimpleNamespace(sleep=lambda _: None, time=lambda: now))
     args = SimpleNamespace(state=tmp_path, repo=official_repo, token=secrets.token_urlsafe())
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as args.url:
@@ -1640,7 +1661,7 @@ def test_deferred_detail_allows_receipt_polls_and_delist(tmp_path, monkeypatch, 
         monkeypatch.setenv("PROOFMESH_TOKEN", token)
         # Use the real public_json retry path beneath the synthetic desk fixture.
         monkeypatch.setattr(gw, "public_json", public_json)
-        monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+        mock_catalogue_fetch(monkeypatch, fetch)
         monkeypatch.setattr(gw, "time", SimpleNamespace(time=lambda: now, sleep=between_cycles))
         monkeypatch.setattr(gw, "account_env", lambda *_: {})
         monkeypatch.setattr(gw.Gateway, "reconcile", lambda *_: poll_times.append(now))
