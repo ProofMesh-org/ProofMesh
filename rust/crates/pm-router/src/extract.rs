@@ -2,9 +2,15 @@
 //!
 //! The router only parses credentials; validating them is the service layer's job.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use axum::http::{header, uri::Uri, HeaderMap};
+use pm_service::auth::Credentials;
 
 use crate::error::ApiError;
+
+/// GitHub web-session cookie name, mirroring `proofmesh/github_auth.py`.
+pub const SESSION_COOKIE: &str = "__Host-proofmesh_session";
 
 /// Extracts a `Authorization: Bearer <token>` credential.
 pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -30,6 +36,95 @@ pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// Reads the GitHub web session cookie, which the Python Host also accepts as a bearer.
+pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    let value = cookie_value(headers, SESSION_COOKIE)?;
+    valid_session_cookie(value).then_some(value)
+}
+
+fn valid_session_cookie(value: &str) -> bool {
+    value.strip_prefix("pm_web_").is_some_and(|rest| {
+        rest.len() == 43
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
+/// Resolves the request credential exactly like the Python Host: header first,
+/// then the web session cookie.
+pub fn credentials(headers: &HeaderMap) -> Credentials<'_> {
+    if let Some(token) = bearer_token(headers) {
+        return Credentials::Bearer(token);
+    }
+    match session_cookie(headers) {
+        Some(cookie) => Credentials::Bearer(cookie),
+        None => Credentials::Anonymous,
+    }
+}
+
+/// Current Unix time in seconds, matching the Python Host's `time.time()`.
+pub fn now_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or_default()
+}
+
+/// Decodes the query string into ordered key/value pairs.
+///
+/// Values are percent-decoded; a malformed escape answers `400` instead of
+/// being silently dropped.
+pub fn parse_pairs(uri: &Uri) -> Result<Vec<(String, String)>, ApiError> {
+    let mut pairs = Vec::new();
+    let Some(query) = uri.query() else {
+        return Ok(pairs);
+    };
+    for part in query.split('&').filter(|part| !part.is_empty()) {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        let key =
+            percent_decode(key).ok_or_else(|| ApiError::bad_request("invalid_query_parameter"))?;
+        let value = percent_decode(value)
+            .ok_or_else(|| ApiError::bad_request("invalid_query_parameter"))?;
+        pairs.push((key, value));
+    }
+    Ok(pairs)
+}
+
+/// Returns the last value for `key`, mirroring Python's `query.get(key, ["x"])[-1]`.
+pub fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let hex = bytes.get(index + 1..index + 3)?;
+                let text = std::str::from_utf8(hex).ok()?;
+                out.push(u8::from_str_radix(text, 16).ok()?);
+                index += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Reads the `If-None-Match` conditional-request validator.
@@ -101,13 +196,89 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("theme=dark; __Host-proofmesh=session-value; lang=zh"),
+            HeaderValue::from_static("theme=dark; __Host-proofmesh_session=session-value; lang=zh"),
         );
         assert_eq!(
-            cookie_value(&headers, "__Host-proofmesh"),
+            cookie_value(&headers, "__Host-proofmesh_session"),
             Some("session-value")
         );
         assert_eq!(cookie_value(&headers, "missing"), None);
+    }
+
+    #[test]
+    fn session_cookies_require_the_python_shaped_value() {
+        let mut headers = HeaderMap::new();
+        let secret = format!("pm_web_{}", "a".repeat(43));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("__Host-proofmesh_session={secret}")).expect("cookie"),
+        );
+        assert_eq!(session_cookie(&headers), Some(secret.as_str()));
+        assert!(matches!(credentials(&headers), Credentials::Bearer(_)));
+
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-proofmesh_session=pm_web_short"),
+        );
+        assert_eq!(session_cookie(&headers), None);
+
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-proofmesh_session=pm_web_bad value"),
+        );
+        assert_eq!(session_cookie(&headers), None);
+    }
+
+    #[test]
+    fn an_authorization_header_wins_over_the_session_cookie() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer header-token"),
+        );
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-proofmesh_session=pm_web_cookie"),
+        );
+        assert!(matches!(
+            credentials(&headers),
+            Credentials::Bearer("header-token")
+        ));
+
+        assert!(matches!(
+            credentials(&HeaderMap::new()),
+            Credentials::Anonymous
+        ));
+    }
+
+    #[test]
+    fn query_strings_are_decoded_and_malformed_escapes_are_rejected() {
+        let uri: Uri = "/api/tasks?ready_only=true&model_id=a%2Bb+c"
+            .parse()
+            .expect("uri");
+        let pairs = parse_pairs(&uri).expect("pairs");
+        assert_eq!(
+            pairs,
+            vec![
+                ("ready_only".to_string(), "true".to_string()),
+                ("model_id".to_string(), "a+b c".to_string()),
+            ]
+        );
+        assert_eq!(query_value(&pairs, "ready_only"), Some("true"));
+        assert_eq!(query_value(&pairs, "missing"), None);
+
+        let broken: Uri = "/api/tasks?x=%zz".parse().expect("uri");
+        assert!(parse_pairs(&broken).is_err());
+
+        let none: Uri = "/api/tasks".parse().expect("uri");
+        assert!(parse_pairs(&none).expect("pairs").is_empty());
+    }
+
+    #[test]
+    fn the_last_query_value_wins_like_python() {
+        let uri: Uri = "/api/cluster/live?public=0&public=1".parse().expect("uri");
+        let pairs = parse_pairs(&uri).expect("pairs");
+        assert_eq!(query_value(&pairs, "public"), Some("1"));
     }
 
     #[test]
@@ -144,5 +315,11 @@ mod tests {
         let strong = etag.trim_start_matches("W/").to_string();
         assert!(etag_matches(Some(&strong), &etag));
         assert!(etag_matches(Some(&format!("{strong}, W/\"nope\"")), &etag));
+    }
+
+    #[test]
+    fn now_seconds_matches_the_unix_epoch() {
+        let now = now_seconds();
+        assert!(now > 1_700_000_000.0, "unexpected clock: {now}");
     }
 }

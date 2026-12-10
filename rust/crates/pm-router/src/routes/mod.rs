@@ -1,20 +1,21 @@
-//! Phase 1 handlers the Rust Host takes over from the Python `server.py`.
+//! Phase 1 route handlers the Rust Host takes over from the Python `server.py`.
 //!
 //! Each handler answers from the service layer only; it never touches storage
 //! or the upstream Host directly.
 
+pub mod health;
+pub mod live;
+pub mod runtime;
+pub mod tasks;
+
 use std::sync::OnceLock;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use pm_domain::RuntimeInfo;
 use serde_json::{json, Value};
 
-use crate::error::ApiError;
-use crate::extract::{etag_matches, if_none_match, weak_etag};
-use crate::{AppState, RuntimeFlags};
+use crate::extract::{etag_matches, if_none_match};
 
 /// Complete public endpoint directory, mirrored from `proofmesh/server.py`.
 ///
@@ -53,79 +54,70 @@ pub fn endpoint_directory() -> &'static Value {
     })
 }
 
-/// Builds the `GET /api/runtime` payload with every field the Python Host
-/// exposes, so a takeover does not drop keys the web client reads.
-pub fn runtime_payload(runtime: RuntimeInfo, flags: RuntimeFlags) -> Value {
-    json!({
-        "service": runtime.service,
-        "version": runtime.version,
-        "api_mode": runtime.api_mode,
-        "database_backend": runtime.database_backend,
-        "backend": runtime.backend,
-        "verifier_mode": runtime.verifier_mode,
-        "metacognition": flags.metacognition,
-        "public_dashboard": runtime.public_dashboard,
-        "auth_required": runtime.auth_required,
-        "github_login": runtime.github_login,
-        "client_artifacts_hosted": flags.client_artifacts_hosted,
-        "endpoints": endpoint_directory(),
-    })
-}
-
-/// `GET /api/runtime`, with a deterministic `ETag` and `304` support.
-pub async fn runtime(State(state): State<AppState>, request: Request) -> Response {
-    let runtime = match state.host().runtime() {
-        Ok(runtime) => runtime,
-        Err(error) => return ApiError::from(error).into_response(),
-    };
-    let payload = runtime_payload(runtime, *state.runtime_flags());
-    let body = match serde_json::to_vec(&payload) {
+/// Serializes `payload` into a JSON body with the Python Host's cache policy.
+pub(crate) fn json_response(payload: &Value) -> Response {
+    let body = match serde_json::to_vec(payload) {
         Ok(body) => body,
         Err(error) => {
-            return ApiError::internal("serialize_payload")
+            return crate::error::ApiError::internal("serialize_payload")
                 .with_message(error.to_string())
                 .into_response()
         }
     };
-    let etag = weak_etag(&body);
-    if etag_matches(if_none_match(request.headers()), &etag) {
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = StatusCode::NOT_MODIFIED;
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        if let Ok(value) = HeaderValue::from_str(&etag) {
-            response.headers_mut().insert(header::ETAG, value);
-        }
-        return response;
-    }
-    let etag = HeaderValue::from_str(&etag).ok();
-    response_with_body(StatusCode::OK, body, etag)
-}
-
-/// Answers routes declared as taken over without a wired handler.
-pub async fn not_implemented(request: Request) -> Response {
-    let path = request.uri().path();
-    ApiError::not_implemented("route_group_not_wired")
-        .with_message(format!(
-            "{path} is declared taken over but no service handler is wired yet"
-        ))
-        .into_response()
-}
-
-fn response_with_body(status: StatusCode, body: Vec<u8>, etag: Option<HeaderValue>) -> Response {
     let mut response = Response::new(Body::from(body));
-    *response.status_mut() = status;
+    *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    // `no-cache` keeps the ETag usable for revalidation, unlike `no-store`.
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Some(etag) = etag {
-        response.headers_mut().insert(header::ETAG, etag);
-    }
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// Serializes `payload` with a validator and answers `304` on a matching
+/// `If-None-Match`, mirroring `reply_snapshot` in the Python Host.
+pub(crate) fn conditional_response(payload: &Value, etag: &str, headers: &HeaderMap) -> Response {
+    if etag_matches(if_none_match(headers), etag) {
+        return not_modified(etag);
+    }
+    let body = match serde_json::to_vec(payload) {
+        Ok(body) => body,
+        Err(error) => {
+            return crate::error::ApiError::internal("serialize_payload")
+                .with_message(error.to_string())
+                .into_response()
+        }
+    };
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    insert_validator_headers(&mut response, etag);
+    response
+}
+
+fn not_modified(etag: &str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    insert_validator_headers(&mut response, etag);
+    response
+}
+
+fn insert_validator_headers(response: &mut Response, etag: &str) {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        response.headers_mut().insert(header::ETAG, value);
+    }
+    // Anonymous and authenticated readers see different snapshots.
+    response.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Authorization, Cookie"),
+    );
 }

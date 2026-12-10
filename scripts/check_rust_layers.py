@@ -60,6 +60,7 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "sqlx",
         "tokio-postgres",
         "deadpool-postgres",
+        "reqwest",
     },
     # pm-bench is a standalone black-box load/parity tool crate (#317): it only
     # speaks HTTP to a running Host; internal layers and DB drivers are off-limits.
@@ -194,6 +195,7 @@ def run_self_test() -> int:
         # Negative cases: Cargo.toml violations
         cases = [
             ("pm-router", 'pm-data = { path = "../pm-data" }', "pm-router/Cargo.toml forbids dependency 'pm-data'"),
+            ("pm-router", 'reqwest = "0.12"', "pm-router/Cargo.toml forbids dependency 'reqwest'"),
             ("pm-service", 'axum = "0.8"', "pm-service/Cargo.toml forbids dependency 'axum'"),
             ("pm-service", 'sqlx = "0.8"', "pm-service/Cargo.toml forbids dependency 'sqlx'"),
             ("pm-data", 'axum = "0.8"', "pm-data/Cargo.toml forbids dependency 'axum'"),
@@ -216,7 +218,7 @@ def run_self_test() -> int:
         errs = check_workspace(ws_src)
         assert any("pm_data" in e for e in errs), f"expected pm_data import violation, got {errs}"
 
-    print("check_rust_layers.py --self-test: OK (1 positive + 6 negative boundary checks passed)")
+    print("check_rust_layers.py --self-test: OK (1 positive + 7 negative boundary checks passed)")
     return 0
 
 

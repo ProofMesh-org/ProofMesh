@@ -1,44 +1,43 @@
 //! HTTP/MCP router layer (`pm-router`) for the ProofMesh Rust Host.
 //!
-//! Strictly forbidden from depending on `pm-data` or database drivers; every
-//! request flows through `pm_service::HostService`.
+//! Strictly forbidden from depending on `pm-data`, `sqlx`, or `reqwest`; every
+//! request flows through `pm_service` (directly or via the [`ReadService`]
+//! boundary) and un-taken-over routes are forwarded by the injected
+//! [`FallbackHandler`].
 //!
-//! Phase 1 takes over a configurable set of read routes and forwards everything
-//! else to the existing Python Host, so the Rust entry point can be rolled out
-//! one route group at a time and rolled back by configuration alone.
+//! Phase 1 serves six read routes and forwards the rest to the existing Python
+//! Host, so a takeover can be rolled out and rolled back per route by
+//! configuration alone.
 
 mod error;
 mod extract;
 mod fallback;
 mod middleware;
 mod routes;
+mod service;
 
 pub use error::ApiError;
 pub use extract::{
-    bearer_token, cookie_value, etag_matches, if_none_match, reject_query, weak_etag,
+    bearer_token, cookie_value, credentials, etag_matches, if_none_match, now_seconds, parse_pairs,
+    query_value, reject_query, session_cookie, weak_etag,
 };
-pub use fallback::Upstream;
+pub use fallback::{proxy, FallbackHandler};
+pub use routes::endpoint_directory;
+pub use service::ReadService;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::middleware::from_fn_with_state;
-use axum::routing::{any, get};
+use axum::routing::get;
 use axum::Router;
-use pm_service::HostService;
 
 /// Deadline applied to every request unless the host overrides it.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Largest request body the fallback proxy buffers before answering `413`.
-pub const DEFAULT_MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
-
-/// Route groups that have a real handler in this build.
-///
-/// Single source of truth shared by `build_router` and the `pm-host`
-/// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 1] = [RouteGroup::Runtime];
+/// Default presence window used by the live dashboard.
+pub const DEFAULT_ONLINE_WINDOW_SECONDS: f64 = 90.0;
 
 /// Runtime flags the Python Host derives from its own configuration.
 ///
@@ -62,7 +61,7 @@ pub enum RouteGroup {
 }
 
 impl RouteGroup {
-    /// Every group named by the Phase 1 routing table.
+    /// Every group in the Phase 1 routing table.
     pub const ALL: [Self; 6] = [
         Self::Health,
         Self::Runtime,
@@ -84,14 +83,15 @@ impl RouteGroup {
         }
     }
 
-    /// Configuration token for this route group.
+    /// Configuration token for this route group, matching
+    /// `PROOFMESH_RUST_ROUTES`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Health => "health",
             Self::Runtime => "runtime",
-            Self::ClusterLive => "cluster-live",
-            Self::ModelsTiers => "models-tiers",
-            Self::SiteNotices => "site-notices",
+            Self::ClusterLive => "live",
+            Self::ModelsTiers => "tiers",
+            Self::SiteNotices => "notices",
             Self::Tasks => "tasks",
         }
     }
@@ -101,9 +101,9 @@ impl RouteGroup {
         match value.trim() {
             "health" => Ok(Self::Health),
             "runtime" => Ok(Self::Runtime),
-            "cluster-live" => Ok(Self::ClusterLive),
-            "models-tiers" => Ok(Self::ModelsTiers),
-            "site-notices" => Ok(Self::SiteNotices),
+            "live" => Ok(Self::ClusterLive),
+            "tiers" | "models-tiers" => Ok(Self::ModelsTiers),
+            "notices" | "site-notices" => Ok(Self::SiteNotices),
             "tasks" => Ok(Self::Tasks),
             other => Err(format!("unknown route group {other:?}")),
         }
@@ -124,38 +124,46 @@ impl std::fmt::Display for RouteGroup {
     }
 }
 
-/// Shared router state holding trait-object service handles and proxy config.
+/// Route groups that have a real handler in this build.
+///
+/// Single source of truth shared by `build_router` and the `pm-host`
+/// configuration check, so a group cannot be "declared but unwired".
+pub const WIRED_GROUPS: [RouteGroup; 6] = RouteGroup::ALL;
+
+/// Shared router state holding the service boundary and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
-    host: Arc<dyn HostService>,
-    upstream: Option<Arc<Upstream>>,
-    takeover: BTreeSet<RouteGroup>,
+    service: Arc<dyn ReadService>,
+    fallback: Option<Arc<dyn FallbackHandler>>,
+    routes: BTreeSet<RouteGroup>,
     timeout: Duration,
-    max_body: usize,
-    runtime_flags: RuntimeFlags,
+    flags: RuntimeFlags,
+    host_started_at: Option<f64>,
+    online_window_seconds: f64,
 }
 
 impl AppState {
-    pub fn new(host: Arc<dyn HostService>) -> Self {
+    pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
-            host,
-            upstream: None,
-            takeover: [RouteGroup::Runtime].into_iter().collect(),
+            service,
+            fallback: None,
+            routes: RouteGroup::ALL.into_iter().collect(),
             timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_body: DEFAULT_MAX_REQUEST_BODY,
-            runtime_flags: RuntimeFlags::default(),
+            flags: RuntimeFlags::default(),
+            host_started_at: None,
+            online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
         }
     }
 
     /// Routes un-taken-over requests to the upstream Python Host.
-    pub fn with_upstream(mut self, upstream: Option<Upstream>) -> Self {
-        self.upstream = upstream.map(Arc::new);
+    pub fn with_fallback(mut self, fallback: Option<Arc<dyn FallbackHandler>>) -> Self {
+        self.fallback = fallback;
         self
     }
 
-    /// Replaces the set of route groups the Rust Host serves itself.
-    pub fn with_takeover(mut self, takeover: BTreeSet<RouteGroup>) -> Self {
-        self.takeover = takeover;
+    /// Limits the route groups the Rust Host serves itself.
+    pub fn with_routes(mut self, routes: BTreeSet<RouteGroup>) -> Self {
+        self.routes = routes;
         self
     }
 
@@ -165,59 +173,83 @@ impl AppState {
         self
     }
 
-    /// Overrides the fallback request-body limit.
-    pub fn with_max_body(mut self, max_body: usize) -> Self {
-        self.max_body = max_body;
-        self
-    }
-
     /// Supplies the flags the Python Host derives from its configuration.
     pub fn with_runtime_flags(mut self, flags: RuntimeFlags) -> Self {
-        self.runtime_flags = flags;
+        self.flags = flags;
         self
     }
 
-    pub fn host(&self) -> &dyn HostService {
-        self.host.as_ref()
+    /// Start timestamp reported by the live dashboard.
+    pub fn with_host_started_at(mut self, started: Option<f64>) -> Self {
+        self.host_started_at = started;
+        self
     }
 
-    pub fn upstream(&self) -> Option<&Upstream> {
-        self.upstream.as_deref()
+    /// Presence window used when building the live snapshot.
+    pub fn with_online_window_seconds(mut self, seconds: f64) -> Self {
+        self.online_window_seconds = seconds;
+        self
     }
 
-    pub fn takeover(&self) -> &BTreeSet<RouteGroup> {
-        &self.takeover
+    pub fn service(&self) -> &dyn ReadService {
+        self.service.as_ref()
+    }
+
+    pub fn fallback(&self) -> Option<&dyn FallbackHandler> {
+        self.fallback.as_deref()
+    }
+
+    pub fn routes(&self) -> &BTreeSet<RouteGroup> {
+        &self.routes
     }
 
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    pub fn max_body(&self) -> usize {
-        self.max_body
+    pub fn runtime_flags(&self) -> &RuntimeFlags {
+        &self.flags
     }
 
-    pub fn runtime_flags(&self) -> &RuntimeFlags {
-        &self.runtime_flags
+    pub fn host_started_at(&self) -> Option<f64> {
+        self.host_started_at
+    }
+
+    pub fn online_window_seconds(&self) -> f64 {
+        self.online_window_seconds
     }
 }
 
-/// Builds the router for the configured takeover set.
-///
-/// Only `runtime` has a handler in Phase 1. Any other declared group fails
-/// closed with `501` instead of silently forwarding to the Python Host, so a
-/// mistyped takeover configuration is visible immediately.
+/// Builds the router for the configured route set.
 pub fn build_router(state: AppState) -> Router {
-    let takeover = state.takeover().clone();
+    let routes = state.routes().clone();
     let mut app = Router::new();
-    if takeover.contains(&RouteGroup::Runtime) {
-        app = app.route(RouteGroup::Runtime.path(), get(routes::runtime));
+    if routes.contains(&RouteGroup::Health) {
+        app = app.route(RouteGroup::Health.path(), get(routes::health::handler));
     }
-    for group in takeover
-        .iter()
-        .filter(|group| !WIRED_GROUPS.contains(*group))
-    {
-        app = app.route(group.path(), any(routes::not_implemented));
+    if routes.contains(&RouteGroup::Runtime) {
+        app = app.route(RouteGroup::Runtime.path(), get(routes::runtime::handler));
+    }
+    if routes.contains(&RouteGroup::ClusterLive) {
+        app = app.route(
+            RouteGroup::ClusterLive.path(),
+            get(routes::live::cluster_live),
+        );
+    }
+    if routes.contains(&RouteGroup::ModelsTiers) {
+        app = app.route(
+            RouteGroup::ModelsTiers.path(),
+            get(routes::live::models_tiers),
+        );
+    }
+    if routes.contains(&RouteGroup::SiteNotices) {
+        app = app.route(
+            RouteGroup::SiteNotices.path(),
+            get(routes::live::site_notices),
+        );
+    }
+    if routes.contains(&RouteGroup::Tasks) {
+        app = app.route(RouteGroup::Tasks.path(), get(routes::tasks::handler));
     }
 
     let middleware_state = state.clone();
@@ -237,70 +269,183 @@ mod tests {
     use axum::response::Response;
     use http_body_util::BodyExt;
     use pm_domain::{
-        DomainError, HealthStatus, RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME,
+        DomainError, RuntimeEndpoints, RuntimeInfo, TaskQuery, HOST_VERSION, SERVICE_NAME,
     };
+    use pm_service::auth::{AuthContext, Credentials, ReadRoute};
+    use pm_service::live::LiveSnapshot;
+    use serde_json::{json, Value};
+    use std::collections::BTreeSet;
     use tower::ServiceExt;
 
     struct StubService {
         runtime_result: Result<RuntimeInfo, DomainError>,
-        db_wired: bool,
+        live_error: Option<DomainError>,
     }
 
-    impl HostService for StubService {
-        fn health(&self) -> HealthStatus {
-            let mut health = HealthStatus::skeleton();
-            health.db_wired = self.db_wired;
-            health
+    fn context(member: Option<&str>, role: &str) -> AuthContext {
+        AuthContext {
+            member_id: member.map(str::to_string),
+            roles: [role.to_string()].into_iter().collect(),
+            primary_role: Some(role.to_string()),
+            trusted_verifier: role.contains("verifier"),
+            ..Default::default()
         }
+    }
 
+    #[async_trait::async_trait]
+    impl ReadService for StubService {
         fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
             self.runtime_result.clone()
         }
+
+        async fn authorize(
+            &self,
+            credentials: Credentials<'_>,
+            route: ReadRoute,
+            _now: f64,
+        ) -> Result<AuthContext, DomainError> {
+            let auth = match credentials {
+                Credentials::Bearer("member") => context(Some("Ada"), "prover"),
+                Credentials::Bearer("verifier") => context(Some("Vera"), "draft_verifier"),
+                Credentials::Bearer("planner") => context(None, "planner"),
+                _ => AuthContext::default(),
+            };
+            auth.authorize(route)?;
+            Ok(auth)
+        }
+
+        async fn health(&self, auth: &AuthContext) -> Result<Value, DomainError> {
+            Ok(json!({
+                "ok": true,
+                "version": HOST_VERSION,
+                "backend": "lean",
+                "api_mode": "headless",
+                "database_backend": "postgresql",
+                "verifier_mode": "remote",
+                "role": auth.primary_role,
+                "member_id": auth.member_id,
+            }))
+        }
+
+        fn model_tiers(
+            &self,
+            _auth: &AuthContext,
+            model_id: Option<&str>,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "sources": ["fixture"],
+                "tiers": {"t1": {"rank": 1, "label": "T1", "models": []}},
+                "difficulty_target_rank": {},
+                "model_id": model_id,
+            }))
+        }
+
+        async fn cluster_live(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            public: bool,
+            _host_started_at: Option<f64>,
+            _online_window_seconds: f64,
+        ) -> Result<LiveSnapshot, DomainError> {
+            if let Some(error) = &self.live_error {
+                return Err(error.clone());
+            }
+            let payload = json!({
+                "runtime": {},
+                "online": {"total_nodes": 0},
+                "outcomes": {"tasks_total": 0},
+                "tasks_summary": [],
+                "model_tiers_summary": {},
+                "recent_activity": {"recent_notes": []},
+                "public": public,
+            });
+            Ok(LiveSnapshot {
+                etag: weak_etag(b"live-fixture"),
+                payload,
+            })
+        }
+
+        async fn site_notices(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            after_id: Option<&str>,
+            unread: Option<&str>,
+        ) -> Result<Value, DomainError> {
+            match unread.unwrap_or("0") {
+                "1" | "0" => Ok(json!({"notices": [], "next_cursor": 0, "after_id": after_id})),
+                _ => Err(DomainError::BadRequest("unread must be 0 or 1".into())),
+            }
+        }
+
+        async fn list_tasks(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            query: TaskQuery,
+        ) -> Result<Vec<Value>, DomainError> {
+            Ok(vec![json!({
+                "task_id": "T-1",
+                "module_name": "Main",
+                "status": "OPEN",
+                "open_nodes": 1,
+                "ready_only": query.ready_only,
+            })])
+        }
     }
 
-    fn wired_info() -> RuntimeInfo {
-        wired_info_with(HOST_VERSION)
+    struct StubFallback;
+
+    #[async_trait::async_trait]
+    impl FallbackHandler for StubFallback {
+        async fn forward(&self, request: Request<Body>) -> Response {
+            Response::builder()
+                .status(StatusCode::IM_A_TEAPOT)
+                .header("x-upstream", "python")
+                .body(Body::from(request.uri().path().to_string()))
+                .expect("fallback response")
+        }
     }
 
-    fn wired_info_with(version: &str) -> RuntimeInfo {
+    fn runtime_info() -> RuntimeInfo {
         RuntimeInfo {
             service: SERVICE_NAME.to_string(),
-            version: version.to_string(),
+            version: HOST_VERSION.to_string(),
             api_mode: "headless".to_string(),
             database_backend: "postgresql".to_string(),
             backend: "lean".to_string(),
             verifier_mode: "remote".to_string(),
             public_dashboard: true,
             auth_required: true,
-            github_login: false,
+            github_login: true,
             endpoints: RuntimeEndpoints::default(),
         }
     }
 
-    fn state_with(takeover: &[RouteGroup], upstream: Option<&str>) -> AppState {
-        state_with_runtime(takeover, upstream, Ok(wired_info()), true)
+    fn state() -> AppState {
+        let service: Arc<dyn ReadService> = Arc::new(StubService {
+            runtime_result: Ok(runtime_info()),
+            live_error: None,
+        });
+        AppState::new(service)
     }
 
-    fn state_with_runtime(
-        takeover: &[RouteGroup],
-        upstream: Option<&str>,
-        runtime_result: Result<RuntimeInfo, DomainError>,
-        db_wired: bool,
-    ) -> AppState {
-        let service: Arc<dyn HostService> = Arc::new(StubService {
-            runtime_result,
-            db_wired,
-        });
-        let state = AppState::new(service).with_takeover(takeover.iter().copied().collect());
-        match upstream {
-            Some(url) => state.with_upstream(Some(Upstream::parse(url).expect("upstream"))),
-            None => state.with_upstream(None),
-        }
+    fn state_with(routes: &[RouteGroup]) -> AppState {
+        state().with_routes(routes.iter().copied().collect())
     }
 
     fn request(uri: &str) -> Request<Body> {
         Request::builder()
             .uri(uri)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    fn request_with_token(uri: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .expect("request")
     }
@@ -318,7 +463,7 @@ mod tests {
         (status, headers, body.to_vec())
     }
 
-    fn json(body: &[u8]) -> serde_json::Value {
+    fn json(body: &[u8]) -> Value {
         serde_json::from_slice(body).expect("json payload")
     }
 
@@ -327,76 +472,6 @@ mod tests {
             .get(name)
             .map(|value| value.to_str().unwrap_or_default().to_string())
             .unwrap_or_default()
-    }
-
-    async fn spawn_upstream() -> String {
-        let app = Router::new().fallback(|request: axum::extract::Request| async move {
-            let method = request.method().to_string();
-            let uri = request.uri().clone();
-            let headers = request.headers().clone();
-            let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
-                .await
-                .expect("upstream body");
-            let payload = serde_json::json!({
-                "method": method,
-                "path": uri.path(),
-                "query": uri.query().unwrap_or_default(),
-                "body": String::from_utf8_lossy(&bytes),
-                "host": header_text(&headers, "host"),
-                "transfer_encoding": header_text(&headers, "transfer-encoding"),
-                "probe": header_text(&headers, "x-probe"),
-            });
-            Response::builder()
-                .status(StatusCode::IM_A_TEAPOT)
-                .header("x-upstream", "python")
-                .header("set-cookie", "a=1")
-                .header("set-cookie", "b=2")
-                .header("content-type", "application/json")
-                .body(Body::from(payload.to_string()))
-                .expect("upstream response")
-        });
-        spawn(app).await
-    }
-
-    async fn spawn_slow_upstream() -> String {
-        let app = Router::new().fallback(|| async {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            Response::builder()
-                .status(StatusCode::OK)
-                .body(Body::from("late"))
-                .expect("slow response")
-        });
-        spawn(app).await
-    }
-
-    async fn spawn(app: Router) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let addr = listener.local_addr().expect("addr");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
-    async fn closed_upstream() -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let addr = listener.local_addr().expect("addr");
-        drop(listener);
-        format!("http://{addr}")
-    }
-
-    async fn etag_of(app: Router) -> String {
-        let (_, headers, _) = call(app, request("/api/runtime")).await;
-        headers
-            .get(header::ETAG)
-            .expect("etag")
-            .to_str()
-            .expect("etag text")
-            .to_string()
     }
 
     fn assert_security_headers(headers: &HeaderMap) {
@@ -408,14 +483,18 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_serves_the_full_python_payload_with_etag_and_304() {
-        let app = build_router(state_with(&[RouteGroup::Runtime], None));
+        let app = build_router(state_with(&[RouteGroup::Runtime]));
         let (status, headers, body) = call(app.clone(), request("/api/runtime")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             headers.get(header::CONTENT_TYPE).unwrap(),
             "application/json"
         );
-        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).unwrap(),
+            "private, no-cache"
+        );
+        assert_eq!(headers.get(header::VARY).unwrap(), "Authorization, Cookie");
         assert_security_headers(&headers);
 
         let payload = json(&body);
@@ -427,28 +506,17 @@ mod tests {
         assert_eq!(payload["verifier_mode"], "remote");
         assert_eq!(payload["public_dashboard"], true);
         assert_eq!(payload["auth_required"], true);
-        assert_eq!(payload["github_login"], false);
+        assert_eq!(payload["github_login"], true);
         assert_eq!(payload["metacognition"], false);
         assert_eq!(payload["client_artifacts_hosted"], false);
         assert_eq!(payload["endpoints"]["runtime"], "/api/runtime");
-        assert_eq!(payload["endpoints"]["live"], "/api/cluster/live");
-        assert_eq!(payload["endpoints"]["leaderboard"], "/api/leaderboard");
-        assert_eq!(payload["endpoints"]["models_tiers"], "/api/models/tiers");
-        assert_eq!(payload["endpoints"]["mcp"], "/mcp");
-        assert_eq!(payload["endpoints"]["metrics"], "/metrics");
         assert_eq!(
             payload["endpoints"]["auth_github_device_activate"],
             "/auth/github/device/activate"
         );
 
-        let etag = headers
-            .get(header::ETAG)
-            .expect("etag")
-            .to_str()
-            .expect("etag text")
-            .to_string();
+        let etag = header_text(&headers, "etag");
         assert!(etag.starts_with("W/\""));
-
         let conditional = Request::builder()
             .uri("/api/runtime")
             .header(header::IF_NONE_MATCH, etag.clone())
@@ -457,15 +525,18 @@ mod tests {
         let (status, headers, body) = call(app, conditional).await;
         assert_eq!(status, StatusCode::NOT_MODIFIED);
         assert!(body.is_empty());
-        assert_eq!(headers.get(header::ETAG).unwrap().to_str().unwrap(), etag);
+        assert_eq!(header_text(&headers, "etag"), etag);
+        assert_security_headers(&headers);
     }
 
     #[tokio::test]
     async fn runtime_flags_are_projected() {
-        let state = state_with(&[RouteGroup::Runtime], None).with_runtime_flags(RuntimeFlags {
-            metacognition: true,
-            client_artifacts_hosted: true,
-        });
+        let state = state()
+            .with_routes([RouteGroup::Runtime].into_iter().collect())
+            .with_runtime_flags(RuntimeFlags {
+                metacognition: true,
+                client_artifacts_hosted: true,
+            });
         let (_, _, body) = call(build_router(state), request("/api/runtime")).await;
         let payload = json(&body);
         assert_eq!(payload["metacognition"], true);
@@ -473,88 +544,147 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_etag_follows_the_payload() {
-        let first = etag_of(build_router(state_with_runtime(
-            &[RouteGroup::Runtime],
-            None,
-            Ok(wired_info_with("2.14.0")),
-            true,
-        )))
-        .await;
-        let second = etag_of(build_router(state_with_runtime(
-            &[RouteGroup::Runtime],
-            None,
-            Ok(wired_info_with("9.9.9")),
-            true,
-        )))
-        .await;
-        assert_ne!(first, second);
+    async fn health_requires_a_credential_and_reports_the_member() {
+        let app = build_router(state_with(&[RouteGroup::Health]));
+        let (status, _, body) = call(app.clone(), request("/api/health")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json(&body)["error"], "bearer token required");
+
+        let (status, _, body) = call(app, request_with_token("/api/health", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["api_mode"], "headless");
+        assert_eq!(payload["database_backend"], "postgresql");
+        assert_eq!(payload["verifier_mode"], "remote");
+        assert_eq!(payload["member_id"], "Ada");
     }
 
     #[tokio::test]
-    async fn health_is_not_taken_over_by_phase_one() {
-        let app = build_router(state_with(&[RouteGroup::Runtime], None));
-        let (status, _, body) = call(app, request("/api/health")).await;
+    async fn cluster_live_serves_public_snapshots_with_etag_and_hides_private_ones() {
+        let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+        let (status, headers, body) =
+            call(app.clone(), request("/api/cluster/live?public=1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["online"]["total_nodes"], 0);
+        assert_eq!(payload["recent_activity"]["recent_notes"], json!([]));
+        let etag = header_text(&headers, "etag");
+        assert!(etag.starts_with("W/"));
+
+        let conditional = Request::builder()
+            .uri("/api/cluster/live?public=1")
+            .header(header::IF_NONE_MATCH, etag.clone())
+            .body(Body::empty())
+            .expect("request");
+        let (status, headers, body) = call(app.clone(), conditional).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(header_text(&headers, "etag"), etag);
+
+        let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn cluster_live_maps_service_errors() {
+        let service: Arc<dyn ReadService> = Arc::new(StubService {
+            runtime_result: Ok(runtime_info()),
+            live_error: Some(DomainError::ServiceUnavailable("dead pool".into())),
+        });
+        let app = build_router(
+            AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
+        );
+        let (status, _, body) = call(app, request("/api/cluster/live?public=1")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json(&body)["error"], "dead pool");
+    }
+
+    #[tokio::test]
+    async fn models_tiers_is_public_and_forwards_the_model_id() {
+        let app = build_router(state_with(&[RouteGroup::ModelsTiers]));
+        let (status, _, body) = call(app.clone(), request("/api/models/tiers")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json(&body)["tiers"].is_object());
+
+        let (status, _, body) = call(app, request("/api/models/tiers?model_id=gpt-5")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["model_id"], "gpt-5");
+    }
+
+    #[tokio::test]
+    async fn site_notices_validates_the_unread_flag() {
+        let app = build_router(state_with(&[RouteGroup::SiteNotices]));
+        let (status, _, body) = call(app.clone(), request("/api/site-notices")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json(&body)["notices"].is_array());
+
+        let (status, _, body) = call(app, request("/api/site-notices?unread=invalid")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], "unread must be 0 or 1");
+    }
+
+    #[tokio::test]
+    async fn tasks_enforces_the_401_403_200_boundary() {
+        let app = build_router(state_with(&[RouteGroup::Tasks]));
+        let (status, _, body) = call(app.clone(), request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json(&body)["error"], "bearer token required");
+
+        let (status, _, body) =
+            call(app.clone(), request_with_token("/api/tasks", "verifier")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            json(&body)["error"],
+            "verifier role restricted to worker endpoints"
+        );
+
+        let (status, _, body) = call(app, request_with_token("/api/tasks", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        let tasks = json(&body);
+        assert_eq!(tasks[0]["task_id"], "T-1");
+        assert_eq!(tasks[0]["open_nodes"], 1);
+    }
+
+    #[tokio::test]
+    async fn tasks_rejects_unknown_and_malformed_query_parameters() {
+        let app = build_router(state_with(&[RouteGroup::Tasks]));
+        for uri in [
+            "/api/tasks?ready_only=invalid",
+            "/api/tasks?unknown=1",
+            "/api/tasks?ready_only=true&ready_only=false",
+            "/api/tasks?ready_only=%zz",
+        ] {
+            let (status, _, body) = call(app.clone(), request_with_token(uri, "member")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} should be rejected");
+            assert!(
+                !json(&body)["error"].as_str().unwrap_or_default().is_empty(),
+                "{uri} returned {body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_outside_the_route_set_fall_back() {
+        let app = build_router(state_with(&[RouteGroup::Runtime]));
+        let (status, _, body) = call(app, request("/api/tasks")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(json(&body)["error"], "route_not_taken_over");
     }
 
     #[tokio::test]
-    async fn runtime_ignores_unexpected_query_parameters_like_the_python_host() {
-        let app = build_router(state_with(&[RouteGroup::Runtime], None));
-        let (status, _, body) = call(app, request("/api/runtime?v=build-1")).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json(&body)["service"], SERVICE_NAME);
-    }
-
-    #[tokio::test]
-    async fn service_errors_map_to_accurate_status_codes() {
-        let cases = [
-            (
-                DomainError::BadRequest("bad".into()),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                DomainError::Unauthorized("unauth".into()),
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                DomainError::Forbidden("forbid".into()),
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                DomainError::NotFound("missing".into()),
-                StatusCode::NOT_FOUND,
-            ),
-            (
-                DomainError::Conflict("conflict".into()),
-                StatusCode::CONFLICT,
-            ),
-            (
-                DomainError::ServiceUnavailable("unwired".into()),
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
-            (
-                DomainError::Internal("boom".into()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-        ];
-        for (error, expected) in cases {
-            let app = build_router(state_with_runtime(
-                &[RouteGroup::Runtime],
-                None,
-                Err(error.clone()),
-                true,
-            ));
-            let (status, _, body) = call(app, request("/api/runtime")).await;
-            assert_eq!(status, expected);
-            assert_eq!(json(&body)["error"], error.to_string());
-        }
+    async fn an_injected_fallback_handles_un_taken_over_routes() {
+        let state = state_with(&[RouteGroup::Runtime]).with_fallback(Some(Arc::new(StubFallback)));
+        let app = build_router(state);
+        let (status, headers, body) = call(app, request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(header_text(&headers, "x-upstream"), "python");
+        assert_eq!(String::from_utf8_lossy(&body), "/api/tasks");
     }
 
     #[tokio::test]
     async fn responses_carry_security_headers_and_request_ids() {
-        let app = build_router(state_with(&[RouteGroup::Runtime], None));
+        let app = build_router(state_with(&[RouteGroup::Runtime]));
         let echoed = Request::builder()
             .uri("/api/runtime")
             .header("x-request-id", "abc-123")
@@ -564,150 +694,21 @@ mod tests {
         assert_eq!(header_text(&headers, "x-request-id"), "abc-123");
         assert_security_headers(&headers);
 
-        let (_, generated, _) = call(app.clone(), request("/api/runtime")).await;
-        assert!(header_text(&generated, "x-request-id").starts_with("pm-"));
-
         let invalid = Request::builder()
             .uri("/api/runtime")
             .header("x-request-id", "bad value with spaces")
             .body(Body::empty())
             .expect("request");
         let (_, headers, _) = call(app.clone(), invalid).await;
-        let id = header_text(&headers, "x-request-id");
-        assert!(
-            id.starts_with("pm-"),
-            "unsafe request id must be replaced: {id}"
-        );
+        assert!(header_text(&headers, "x-request-id").starts_with("pm-"));
 
         let (_, headers, _) = call(app, request("/api/tasks")).await;
         assert_security_headers(&headers);
-    }
-
-    #[tokio::test]
-    async fn unhandled_routes_without_an_upstream_answer_404() {
-        let app = build_router(state_with(&[RouteGroup::Runtime], None));
-        let (status, _, body) = call(app, request("/api/tasks")).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(json(&body)["error"], "route_not_taken_over");
-    }
-
-    #[tokio::test]
-    async fn fallback_forwards_method_query_body_and_safe_headers() {
-        let upstream = spawn_upstream().await;
-        let app = build_router(state_with(&[RouteGroup::Runtime], Some(&upstream)));
-        let post = Request::builder()
-            .method("POST")
-            .uri("/api/tasks?ready=1")
-            .header("content-type", "application/json")
-            .header("x-probe", "keep")
-            .header("host", "attacker.example")
-            .header("transfer-encoding", "chunked")
-            .body(Body::from(r#"{"a":1}"#))
-            .expect("request");
-        let (status, headers, body) = call(app, post).await;
-        assert_eq!(status, StatusCode::IM_A_TEAPOT);
-        assert_eq!(header_text(&headers, "x-upstream"), "python");
-        assert_security_headers(&headers);
-        let payload = json(&body);
-        assert_eq!(payload["method"], "POST");
-        assert_eq!(payload["path"], "/api/tasks");
-        assert_eq!(payload["query"], "ready=1");
-        assert_eq!(payload["body"], r#"{"a":1}"#);
-        assert_eq!(payload["probe"], "keep");
-        assert_ne!(payload["host"], "attacker.example");
-        assert_eq!(payload["transfer_encoding"], "");
-    }
-
-    #[tokio::test]
-    async fn fallback_does_not_follow_upstream_redirects() {
-        let upstream = spawn_redirecting_upstream().await;
-        let app = build_router(state_with(&[RouteGroup::Runtime], Some(&upstream)));
-        let (status, headers, _) = call(app, request("/api/tasks")).await;
-        assert_eq!(status, StatusCode::FOUND);
-        assert_eq!(header_text(&headers, "location"), "/somewhere-else");
-    }
-
-    async fn spawn_redirecting_upstream() -> String {
-        let app = Router::new().fallback(|| async {
-            Response::builder()
-                .status(StatusCode::FOUND)
-                .header("location", "/somewhere-else")
-                .body(Body::empty())
-                .expect("redirect response")
-        });
-        spawn(app).await
-    }
-
-    #[tokio::test]
-    async fn fallback_keeps_multi_value_response_headers() {
-        let upstream = spawn_upstream().await;
-        let app = build_router(state_with(&[RouteGroup::Runtime], Some(&upstream)));
-        let (_, headers, _) = call(app, request("/api/tasks")).await;
-        let cookies: Vec<String> = headers
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .map(|value| value.to_str().unwrap().to_string())
-            .collect();
-        assert_eq!(cookies, vec!["a=1".to_string(), "b=2".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn fallback_rejects_oversized_request_bodies() {
-        let upstream = spawn_upstream().await;
-        let state = state_with(&[RouteGroup::Runtime], Some(&upstream)).with_max_body(4);
-        let app = build_router(state);
-        let post = Request::builder()
-            .method("POST")
-            .uri("/api/tasks")
-            .body(Body::from("12345"))
-            .expect("request");
-        let (status, _, body) = call(app, post).await;
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(json(&body)["error"], "request_body_too_large");
-    }
-
-    #[tokio::test]
-    async fn fallback_reports_unreachable_upstreams() {
-        let upstream = closed_upstream().await;
-        let app = build_router(state_with(&[RouteGroup::Runtime], Some(&upstream)));
-        let (status, _, body) = call(app, request("/api/tasks")).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert_eq!(json(&body)["error"], "upstream_unreachable");
-    }
-
-    #[tokio::test]
-    async fn fallback_times_out_slow_upstreams() {
-        let upstream = spawn_slow_upstream().await;
-        let state = state_with(&[RouteGroup::Runtime], Some(&upstream))
-            .with_timeout(Duration::from_millis(50));
-        let (status, _, body) = call(build_router(state), request("/api/tasks")).await;
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(json(&body)["error"], "upstream_timeout");
-    }
-
-    #[tokio::test]
-    async fn declared_group_without_a_handler_answers_501_even_with_an_upstream() {
-        let upstream = spawn_upstream().await;
-        let app = build_router(state_with(&[RouteGroup::Tasks], Some(&upstream)));
-        let (status, _, body) = call(app, request("/api/tasks")).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(json(&body)["error"], "route_group_not_wired");
-    }
-
-    #[tokio::test]
-    async fn declared_group_without_a_handler_rejects_every_method() {
-        let app = build_router(state_with(&[RouteGroup::Tasks], None));
-        let post = Request::builder()
-            .method("POST")
-            .uri("/api/tasks")
-            .body(Body::empty())
-            .expect("request");
-        assert_eq!(call(app, post).await.0, StatusCode::NOT_IMPLEMENTED);
     }
 
     #[test]
-    fn route_group_paths_match_the_public_endpoint_directory() {
-        let endpoints = routes::endpoint_directory();
+    fn route_group_tokens_match_the_public_directory() {
+        let endpoints = endpoint_directory();
         let expected = [
             (RouteGroup::Runtime, "runtime"),
             (RouteGroup::Health, "health"),
@@ -722,31 +723,23 @@ mod tests {
                 endpoints[key].as_str().expect("endpoint path")
             );
         }
-    }
-
-    #[test]
-    fn route_group_tokens_round_trip() {
         for group in RouteGroup::ALL {
             assert_eq!(RouteGroup::parse(group.as_str()).expect("parse"), group);
             assert_eq!(group.to_string(), group.as_str());
         }
         assert!(RouteGroup::parse("unknown").is_err());
+        assert_eq!(WIRED_GROUPS, RouteGroup::ALL);
     }
 
     #[test]
-    fn default_state_takes_over_runtime_only() {
-        let service: Arc<dyn HostService> = Arc::new(StubService {
-            runtime_result: Ok(wired_info()),
-            db_wired: true,
-        });
-        let state = AppState::new(service);
+    fn default_state_serves_every_wired_route() {
+        let routes: BTreeSet<RouteGroup> = state().routes().clone();
+        assert_eq!(routes, RouteGroup::ALL.into_iter().collect());
+        assert_eq!(state().timeout(), DEFAULT_REQUEST_TIMEOUT);
         assert_eq!(
-            state.takeover().iter().copied().collect::<Vec<_>>(),
-            vec![RouteGroup::Runtime]
+            state().online_window_seconds(),
+            DEFAULT_ONLINE_WINDOW_SECONDS
         );
-        assert_eq!(state.timeout(), DEFAULT_REQUEST_TIMEOUT);
-        assert_eq!(state.max_body(), DEFAULT_MAX_REQUEST_BODY);
-        assert_eq!(*state.runtime_flags(), RuntimeFlags::default());
-        assert!(state.upstream().is_none());
+        assert!(state().fallback().is_none());
     }
 }

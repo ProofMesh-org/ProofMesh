@@ -1,0 +1,287 @@
+//! Transparent upstream proxy to the Python Host.
+//!
+//! `pm-host` is the only crate allowed to depend on an HTTP client; `pm-router`
+//! only sees the [`FallbackHandler`] boundary.
+//!
+//! Requests and responses keep their method, query string, status code and
+//! body; hop-by-hop headers are dropped and redirects are not followed so 3xx
+//! semantics survive the extra hop.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::{to_bytes, Body};
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use pm_router::{ApiError, FallbackHandler};
+
+/// Largest request body forwarded, aligned with `deploy/Caddyfile.example`.
+pub const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
+
+const HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Upstream Python Host the router forwards un-migrated routes to.
+#[derive(Debug, Clone)]
+pub struct Upstream {
+    base: reqwest::Url,
+    client: reqwest::Client,
+}
+
+impl Upstream {
+    /// Parses an upstream base URL and builds the forwarding client.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let base = Self::validate(raw)?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            // No client-wide deadline: the router middleware owns the single
+            // request deadline, and streaming responses must not be truncated.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("failed to build upstream client: {error}"))?;
+        Ok(Self { base, client })
+    }
+
+    /// Validates an upstream base URL without building a client.
+    ///
+    /// The returned URL always ends with `/` so relative paths append to the
+    /// configured prefix instead of replacing its last segment.
+    pub fn validate(raw: &str) -> Result<reqwest::Url, String> {
+        let mut base =
+            reqwest::Url::parse(raw).map_err(|error| format!("invalid upstream URL: {error}"))?;
+        if !matches!(base.scheme(), "http" | "https") {
+            return Err("upstream URL must use http or https".into());
+        }
+        if base.host_str().is_none() {
+            return Err("upstream URL must include a host".into());
+        }
+        if !base.username().is_empty() || base.password().is_some() {
+            return Err("upstream URL must not embed credentials".into());
+        }
+        if base.query().is_some() || base.fragment().is_some() {
+            return Err("upstream URL must not include a query or fragment".into());
+        }
+        if !base.path().ends_with('/') {
+            base.set_path(&format!("{}/", base.path()));
+        }
+        Ok(base)
+    }
+
+    /// Resolves an incoming path/query onto the upstream base URL.
+    ///
+    /// `..` segments are rejected so a crafted request cannot escape the
+    /// configured prefix.
+    pub fn target(&self, path_and_query: &str) -> Result<reqwest::Url, String> {
+        let relative = path_and_query.trim_start_matches('/');
+        if relative.split('/').any(|segment| segment == "..") {
+            return Err("upstream path must not contain '..' segments".into());
+        }
+        self.base
+            .join(relative)
+            .map_err(|error| format!("invalid upstream path {relative:?}: {error}"))
+    }
+}
+
+/// [`FallbackHandler`] implementation backed by the Python Host.
+pub struct ProxyFallback {
+    upstream: Upstream,
+}
+
+impl ProxyFallback {
+    pub fn new(upstream: Upstream) -> Self {
+        Self { upstream }
+    }
+}
+
+#[async_trait]
+impl FallbackHandler for ProxyFallback {
+    async fn forward(&self, request: Request) -> Response {
+        forward(&self.upstream, request).await
+    }
+}
+
+async fn forward(upstream: &Upstream, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    let target = match upstream.target(path_and_query) {
+        Ok(url) => url,
+        Err(error) => {
+            return ApiError::bad_request("upstream_target_invalid")
+                .with_message(error)
+                .into_response()
+        }
+    };
+
+    let bytes = match to_bytes(body, MAX_REQUEST_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => return ApiError::payload_too_large("request_body_too_large").into_response(),
+    };
+
+    let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
+        Ok(method) => method,
+        Err(_) => return ApiError::bad_request("invalid_method").into_response(),
+    };
+
+    let mut headers = HeaderMap::new();
+    for (name, value) in parts.headers.iter() {
+        if forwardable_request_header(name) {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+
+    let mut builder = upstream.client.request(method, target).headers(headers);
+    let has_body_method = parts.method == Method::POST
+        || parts.method == Method::PUT
+        || parts.method == Method::PATCH;
+    if !bytes.is_empty() || has_body_method {
+        builder = builder.body(bytes.to_vec());
+    }
+
+    let response = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return ApiError::bad_gateway("upstream_unreachable")
+                .with_message(error.to_string())
+                .into_response()
+        }
+    };
+
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut out_headers = HeaderMap::new();
+    for (name, value) in response.headers().iter() {
+        if forwardable_response_header(name) {
+            out_headers.append(name.clone(), value.clone());
+        }
+    }
+
+    // Stream the body instead of buffering: `/mcp` and other long responses
+    // must pass through without an arbitrary size cap or a truncated stream.
+    let mut forwarded = Response::new(Body::from_stream(response.bytes_stream()));
+    *forwarded.status_mut() = status;
+    *forwarded.headers_mut() = out_headers;
+    forwarded
+}
+
+fn forwardable_request_header(name: &HeaderName) -> bool {
+    let name = name.as_str();
+    !HOP_BY_HOP.contains(&name) && !matches!(name, "host" | "content-length" | "expect")
+}
+
+/// `HeaderValue` already rejects CR/LF, so only framing headers need filtering.
+fn forwardable_response_header(name: &HeaderName) -> bool {
+    let name = name.as_str();
+    !HOP_BY_HOP.contains(&name) && name != "content-length"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_urls_are_validated() {
+        let rejected = [
+            "ftp://example.test",
+            "http://user:pass@example.test",
+            "http://example.test?x=1",
+            "http://example.test/#frag",
+            "not a url",
+            "",
+        ];
+        for raw in rejected {
+            assert!(
+                Upstream::validate(raw).is_err(),
+                "{raw:?} should be rejected"
+            );
+        }
+        assert!(Upstream::validate("http://127.0.0.1:8080").is_ok());
+        assert!(Upstream::validate("https://example.test/base").is_ok());
+    }
+
+    #[test]
+    fn base_paths_are_normalized_to_a_directory() {
+        let base = Upstream::validate("http://127.0.0.1:8080/base").expect("base");
+        assert_eq!(base.as_str(), "http://127.0.0.1:8080/base/");
+        let root = Upstream::validate("http://127.0.0.1:8080").expect("root");
+        assert_eq!(root.as_str(), "http://127.0.0.1:8080/");
+    }
+
+    #[test]
+    fn targets_keep_the_base_path_and_query() {
+        let upstream = Upstream::parse("http://127.0.0.1:8080/base").expect("upstream");
+        assert_eq!(
+            upstream
+                .target("/api/tasks?ready=1")
+                .expect("target")
+                .as_str(),
+            "http://127.0.0.1:8080/base/api/tasks?ready=1"
+        );
+    }
+
+    #[test]
+    fn targets_reject_parent_directory_escapes() {
+        let upstream = Upstream::parse("http://127.0.0.1:8080/base").expect("upstream");
+        assert!(upstream.target("/../admin").is_err());
+        assert!(upstream.target("/api/../../admin").is_err());
+        assert!(upstream.target("/api/./tasks").is_ok());
+    }
+
+    #[test]
+    fn every_hop_by_hop_header_is_dropped() {
+        for header in HOP_BY_HOP {
+            let name = HeaderName::from_static(header);
+            assert!(
+                !forwardable_request_header(&name),
+                "request header {header} must not be forwarded"
+            );
+            assert!(
+                !forwardable_response_header(&name),
+                "response header {header} must not be forwarded"
+            );
+        }
+        for header in ["host", "content-length", "expect"] {
+            let name = HeaderName::from_static(header);
+            assert!(!forwardable_request_header(&name));
+        }
+        for header in [
+            "authorization",
+            "cookie",
+            "accept",
+            "if-none-match",
+            "content-type",
+            "x-forwarded-for",
+        ] {
+            let name = HeaderName::from_static(header);
+            assert!(
+                forwardable_request_header(&name),
+                "{header} should be forwarded"
+            );
+        }
+    }
+
+    #[test]
+    fn response_framing_headers_are_dropped_but_cookies_are_kept() {
+        let content_length = HeaderName::from_static("content-length");
+        assert!(!forwardable_response_header(&content_length));
+        let set_cookie = HeaderName::from_static("set-cookie");
+        assert!(forwardable_response_header(&set_cookie));
+        let etag = HeaderName::from_static("etag");
+        assert!(forwardable_response_header(&etag));
+        let location = HeaderName::from_static("location");
+        assert!(forwardable_response_header(&location));
+    }
+}
