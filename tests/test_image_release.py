@@ -23,6 +23,7 @@ import sys
 
 import pytest
 
+from proofmesh import admission
 from proofmesh.admission import AdmissionPolicy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,6 +95,8 @@ def test_profiles_stay_readable_but_no_longer_authorize(tmp_path, capsys):
     """DEP-1: the published hand-off keeps loading; the tier and probes decide coverage."""
     out, _ = emit(tmp_path, "--probe", "project=Mathlib",
                   "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
+    # The warning is emitted once per process; other tests may have consumed it.
+    admission._WARNED.discard("policy:image_profiles")
     policy = AdmissionPolicy(out / "admission-policy.json")
     assert "image_profiles" in capsys.readouterr().err
     assert not hasattr(policy, "image_profiles")
