@@ -814,6 +814,15 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
                 ..Default::default()
             },
         );
+        s.nodes.insert(
+            "n_inst".into(),
+            MockProofNode {
+                node_id: "n_inst".into(),
+                task_id: "t1".into(),
+                statement: "True".into(),
+                ..Default::default()
+            },
+        );
     });
     let opt_in = McpConfig {
         routing: McpRoutingPolicy::new(
@@ -886,4 +895,83 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
         .await,
     );
     assert_eq!(bad_hole_dep["result"]["isError"], true);
+
+    // 5. Explicit `"imports": []` MUST change request_digest vs omitted `imports`
+    //    (matching `proofmesh/service.py:3874`), and cross-session replay MUST return -32003.
+    let draft_no_imp = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "verify_draft",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "imp-digest-1",
+                    "proof_body": "by trivial"
+                }
+            }}),
+            now + 3.0,
+        )
+        .await,
+    ));
+    assert_eq!(draft_no_imp["status"], "QUEUED");
+
+    let draft_empty_imp = unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "verify_draft",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "imp-digest-1",
+                    "proof_body": "by trivial",
+                    "imports": []
+                }
+            }}),
+            now + 4.0,
+        )
+        .await,
+    );
+    assert_eq!(draft_empty_imp["result"]["isError"], true);
+
+    let mut inst_auth = auth_for("ada", "prover");
+    inst_auth.agent_id = Some("ada:inst".into());
+    inst_auth.instance_enabled = Some(true);
+    let mut inst_a = McpSession::from_auth(inst_auth.clone());
+    inst_a.instance_session = Some("sess-a".into());
+    let mut inst_b = McpSession::from_auth(inst_auth);
+    inst_b.instance_session = Some("sess-b".into());
+
+    let inst_claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &inst_a,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_inst", "agent_id": "ada:inst"}
+            }}),
+            now + 5.0,
+        )
+        .await,
+    ));
+    let inst_epoch = inst_claim["lease_epoch"].as_i64().unwrap();
+    let inst_call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+        "name": "verify_draft",
+        "arguments": {
+            "node_id": "n_inst",
+            "agent_id": "ada:inst",
+            "lease_epoch": inst_epoch,
+            "submission_id": "inst-sub-1",
+            "proof_body": "by trivial"
+        }
+    }});
+    let inst_ok = tool_json(&unwrap_reply(
+        svc.dispatch(&inst_a, &inst_call, now + 6.0).await,
+    ));
+    assert_eq!(inst_ok["status"], "QUEUED");
+
+    let cross_session = unwrap_reply(svc.dispatch(&inst_b, &inst_call, now + 7.0).await);
+    assert_eq!(cross_session["error"]["code"], -32003);
 }

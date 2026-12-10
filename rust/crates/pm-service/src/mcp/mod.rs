@@ -915,6 +915,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let helpers = optional_str(args, "helpers").unwrap_or("");
                 check_scoped_fragment(proof_body, "proof_body", false)?;
                 check_scoped_fragment(helpers, "helpers", true)?;
+                let imports_supplied = args.get("imports").is_some_and(|v| !v.is_null());
                 let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
                 let agent_id = resolve_agent_id(session, args)?;
                 let member_id = session
@@ -943,7 +944,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                     "proof_body": proof_body,
                     "helpers": helpers,
                 });
-                if !imports.is_empty() {
+                if imports_supplied {
                     payload["imports"] = json!(imports);
                 }
                 if tool_name == "submit_proof" {
@@ -972,6 +973,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                     })
                     .await
                     .map_err(DataError::into_domain)?;
+                authorize_verification_job(session, &job)?;
                 Ok(verification_job_payload(&job))
             }
             "get_verification_job" => {
