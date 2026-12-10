@@ -26,10 +26,11 @@ from .updater import is_newer_version, parse_semver
 from .db import (DEFERRED_VERIFICATION, VERIFICATION_RETRY_BUDGET, ProofMeshDB, env_fault_attempt_count,
                  env_fault_attempt_limit, finish_verification_failure)
 from .submissions import mark_job_submission
-from .verifier import (EXECUTION_CLASSES, FAILURE_ORIGINS, NO_VERIFIER_CAPACITY, RESULT_EXECUTION_FIELDS, RESULT_FAILURE_FIELDS,
-                       RESULT_TIMING_FIELDS, VerificationChecks,
-                       VerifyResult, apply_execution_class, configured_timeout, direct_import_missing_object,
-                       lean_error_context, prepare_source, resolve_audit_target)
+from .timeouts import configured_timeout
+from .verifier_contract import (EXECUTION_CLASSES, FAILURE_ORIGINS, NO_VERIFIER_CAPACITY, RESULT_EXECUTION_FIELDS,
+                                RESULT_FAILURE_FIELDS, RESULT_TIMING_FIELDS, VerificationChecks,
+                                VerifyResult, apply_execution_class, direct_import_missing_object,
+                                lean_error_context, prepare_source, resolve_audit_target)
 from .verifier_health import (COOLDOWN_FLOOR_SECONDS, HealthPolicy, assess_completions, assess_identity_churn,
                               capability_status, cooldown_deadline, dispatch_health, dispatch_probe_path, health_status,
                               instance_claim_denial,

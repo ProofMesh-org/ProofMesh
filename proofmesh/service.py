@@ -53,7 +53,9 @@ from .verifier_health import COOLDOWN_FIELDS
 from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays,
                             verification_priority, verification_requester, verification_submission,
                             verification_task, verification_trusted_versions)
-from .verifier import NO_VERIFIER_CAPACITY, Verifier, apply_execution_class, capture_diagnostic_paths, configured_timeout
+from .timeouts import configured_timeout
+from .verifier import Verifier
+from .verifier_contract import NO_VERIFIER_CAPACITY, apply_execution_class, capture_diagnostic_paths
 
 VERIFICATION_RUNNERS = 4
 VERIFICATION_RUNNER_TTL = 5

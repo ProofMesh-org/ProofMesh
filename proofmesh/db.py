@@ -21,7 +21,8 @@ from .schema import SCHEMA
 # Re-exported for cli, rpc and service, which import the status tuple from this module.
 from .schema.collaboration import REPLAN_PROPOSAL_STATUSES
 from .submissions import mark_job_submission
-from .verifier import VerifyResult, apply_execution_class, configured_timeout
+from .timeouts import configured_timeout
+from .verifier_contract import VerifyResult, apply_execution_class
 from .verifier_health import log_event, record_event
 
 
