@@ -162,8 +162,8 @@ def event(conn, row, agent, kind, content="", *, target=None, source=None, decis
                             (member,)).fetchone()
 
     def attributed(explicit, field):
-        return next((v for v in (explicit, claim and claim[field], presence and presence[field])
-                     if v is not None and v != "unknown"), "unknown")
+        return next((v.strip() for v in (explicit, claim and claim[field], presence and presence[field])
+                     if isinstance(v, str) and v.strip() and v.strip().lower() != "unknown"), "unknown")
 
     model = normalize_model_id(attributed(model_id, "model_id"))
     client = normalize_harness(attributed(harness, "harness"))

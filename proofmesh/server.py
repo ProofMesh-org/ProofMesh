@@ -448,14 +448,8 @@ class Handler(BaseHTTPRequestHandler):
                     with self.server.service.db.transaction(write=False) as conn:
                         matched = device_auth.device_identity(conn, digest(secret))
                     self.github_session = matched is not None
-                elif legacy_open and live_read:
-                    with self.server.service.db.transaction(write=False) as conn:
-                        matched = github_auth.legacy_identity(conn, {}, digest(secret))
-                    if matched and "verifier" in matched[1]:
-                        roles = (matched[1] - {"verifier"}) | {"draft_verifier"}
-                        matched = (*member_roles({"roles": list(roles)}), matched[2])
                 elif legacy_open:
-                    matched = self.server.service.authenticate_dynamic_token(secret)
+                    matched = self.server.service.authenticate_dynamic_token(secret, touch=not live_read)
                 if matched is not None and ("trusted_verifier" in matched[1] or self.github_session and "admin" in matched[1]):
                     self.trusted_verifier = True
                 if matched is None and supplied.startswith(("Bearer " + SESSION_PREFIX).encode()):
@@ -1565,7 +1559,7 @@ class HostRuntime:
                 self._public_live_data = (json.dumps(redacted, ensure_ascii=False).encode(),
                                           snapshot_etag(redacted, live=True, public=True))
                 ttl = self.public_live_cache_seconds
-                if snapshot["online"]["provers"]["active_leased_nodes"]:
+                if (snapshot.get("online") or {}).get("provers", {}).get("active_leased_nodes"):
                     with self.service.db.transaction(write=False) as conn:
                         expiry = conn.execute("""SELECT MIN(lease_expires_at) FROM nodes
                             WHERE status='LEASED' AND lease_expires_at>?""",
@@ -1585,6 +1579,8 @@ class HostRuntime:
 
 
 def reclaim_expired_if_idle(db):
+    if db.read_only:
+        return
     # Reclamation signals the verifier condition. Acquire its reentrant lock
     # before the database lock, as other local writers do.
     with db.lock, db.transaction(lock="none") as conn:

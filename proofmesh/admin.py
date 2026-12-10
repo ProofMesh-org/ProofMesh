@@ -312,7 +312,7 @@ class AdminSettings:
         key, value, expected = data["key"], data["value"], data["expected"]
         version = data.get("expected_version")
         if version is not None and (type(version) is not int or version < 0):
-            raise ValueError("invalid settings version")
+            raise ValueError("无效的配置版本号")
         if key == "goldbach_focus":
             result = goldbach_policy.update(self.service.db, expected, value, expected_version=version)
             logging.getLogger(__name__).info("Admin %s updated Goldbach focus", self.server.redact_public_metadata(actor))
@@ -326,6 +326,7 @@ class AdminSettings:
         if value is not None:
             value = self.validate(key, value)
         with self.lock:
+            self.refresh()
             if (version is not None and version != self.version) or not self.same_value(key, self.current(key), expected):
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")
             effective = self.apply_override(key, value)
@@ -339,18 +340,22 @@ class AdminSettings:
         key = "advanced_worker_overrides"
         if key not in self.owners:
             raise ValueError("验证器准入未启用")
-        if set(data) != {"key", "member_id", "worker_id", "expected", "value"}:
+        if set(data) - {"expected_version"} != {"key", "member_id", "worker_id", "expected", "value"}:
             raise ValueError("需要成员 ID、Worker ID、原授权和目标授权")
         member, worker, expected, value = (data[field] for field in ("member_id", "worker_id", "expected", "value"))
+        version = data.get("expected_version")
+        if version is not None and (type(version) is not int or version < 0):
+            raise ValueError("无效的配置版本号")
         if (not isinstance(member, str) or not MEMBER.fullmatch(member)
                 or not isinstance(worker, str) or not WORKER.fullmatch(worker)
                 or type(expected) is not bool or type(value) is not bool):
             raise ValueError("无效的高级 Verifier 授权")
         with self.lock:
+            self.refresh()
             policy = self.service.verifier.policy()
             if not policy.goldbach:
                 raise ValueError("高级 Verifier 授权需要 Goldbach 准入策略")
-            if (worker in policy.advanced.get(member, ())) != expected:
+            if (version is not None and version != self.version) or (worker in policy.advanced.get(member, ())) != expected:
                 raise StaleSetting("授权已由其他管理员更新，请重新载入后再保存")
             self.apply_override(key, {**self.current(key), f"{member}:{worker}": value})
             who, pair = self.server.redact_public_metadata([actor, f"{member}:{worker}"])
@@ -378,8 +383,12 @@ class AdminSettings:
         if self.path is not None:
             write_private_json(self.path, changes)
         else:
-            with self.service.db.transaction() as conn:
-                goldbach_policy.save_setting(conn, "admin", self.version, changes)
+            try:
+                with self.service.db.transaction() as conn:
+                    goldbach_policy.save_setting(conn, "admin", self.version, changes)
+            except StaleSetting:
+                self.refresh()
+                raise
             self.version += 1
         effective = changes.get(key, self.startup[key])
         self.apply(key, effective)
