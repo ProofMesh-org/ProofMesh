@@ -1124,7 +1124,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 c_mut.claimed_by = Some(req.agent_id.clone());
                 c_mut.lease_expires_at = Some(exp);
                 c_mut.initial_activity_deadline_at = init_dl;
-                Some(Self::to_claimed_lease(c_mut))
+                Some(Self::to_claimed(c_mut))
             } else {
                 None
             };
