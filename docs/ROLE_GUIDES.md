@@ -188,7 +188,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 `doctor`、`verifier-worker` 与本地模式的 `serve` 共用配置。可用 `--config` 或 `PROOFMESH_VERIFIER_CONFIG` 指定文件。默认只查找 `~/.config/proofmesh/verifier.json`。POSIX 系统上的配置文件及其父目录须禁止组和其他用户写入。路径设置依次取自命令行、配置文件、环境变量和自动发现；配置中的相对路径以该文件所在目录为基准。自动发现识别常见的 Goldbach 和 toolkit 检出、Lean 4.36.0 工具链与现成的 Mathlib 缓存。用 `--no-auto-discover` 关闭目录探测。
 
-`doctor --write-config` 新建权限为 0600 的文件，仅保存环境路径、已配置的 L2 镜像和 `"token_env": "PROOFMESH_TOKEN"`。可在文件里补充 `url`、`worker_id`、`backend`、`only_own`、`max_concurrency` 和超时设置。若已设置 Host 基址环境变量 `PROOFMESH_URL`，启动 Worker 时可以省略 `--url`。含明文 `token` 的配置必须只对文件所有者开放。
+`doctor --write-config` 新建权限为 0600 的文件，仅保存环境路径、已配置的 L2 镜像和 `"token_env": "PROOFMESH_TOKEN"`。可在文件里补充 `url`、`worker_id`、`backend`、`only_own`、`max_concurrency` 和超时设置（`backend: "mock"` 仅供开发与 CI，生产 Worker 不设该字段）。若已设置 Host 基址环境变量 `PROOFMESH_URL`，启动 Worker 时可以省略 `--url`。含明文 `token` 的配置必须只对文件所有者开放。
 
 ### 用 Host 邀请成员
 

@@ -205,7 +205,7 @@ proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
 proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --only-own
 ```
 
-- `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_memory_limit`、`tier`、`sandbox_external` 等字段（CLI 参数优先于配置文件）。
+- `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_memory_limit`、`tier`、`sandbox_external` 等字段（CLI 参数优先于配置文件）。其中的 `backend: "mock"` 仅供开发与 CI，生产 Worker 不应写入该字段（不设即为 Lean）。
 
 ### Verifier 节点自检与冷静期
 
@@ -453,6 +453,14 @@ proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 ```
 
 Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/zhu-chen/ProofMesh.git` 安装对应的 `vX.Y.Z` 标签，也可用 `--source` / `--update-source` 指定可信来源。Worker 自动升级默认关闭；开启后会等待在途认领、编译和回传全部完成后再升级并重启，失败则冷却后恢复领单。
+
+### 破坏性改名迁移（BRK-5 / BRK-6）
+
+本次改名为破坏性变更，旧名不迁移也不保留别名，升级前须逐项替换：
+
+- 管理员设置键：`allow_agent_approve_replan` → `planner_can_approve_replan`。管理设置文件里残留旧键会让 Host 启动失败（`ValueError: 未知配置项`），须先改键再重启。
+- 环境变量：`PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN` → `PROOFMESH_PLANNER_CAN_APPROVE_REPLAN`。旧变量被静默忽略，审批会回落为 Host 审批。
+- CLI：`--allow-agent-approve-replan` → `--planner-can-approve-replan`；`--backend mock` → `--dev-mock`；`--backend lean` 已删除。外部 unit（`verifier-worker`、`goldbach-sync`）里残留旧参数会让进程以退出码 2 结束，须整段删掉该参数。
 
 ## Rust pm-host 灰度占位（未启用）
 
