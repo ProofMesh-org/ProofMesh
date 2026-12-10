@@ -478,6 +478,13 @@ pub(crate) fn pool_config(config: &HostConfig, dsn: &str) -> PgPoolConfig {
     pool
 }
 
+struct WiredServices {
+    read: Arc<dyn ReadService>,
+    metrics: Option<Arc<dyn MetricsService>>,
+    verifier: Option<Arc<dyn VerifierControlService>>,
+    background: BackgroundTasks,
+}
+
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` + `PgQueueNotifier`).
 pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, String> {
@@ -489,12 +496,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
     };
     let router_telemetry = Arc::new(RouterTelemetry::new());
 
-    let (read_service, metrics_service, verifier_service, background): (
-        Arc<dyn ReadService>,
-        Option<Arc<dyn MetricsService>>,
-        Option<Arc<dyn VerifierControlService>>,
-        BackgroundTasks,
-    ) = match &config.database_url {
+    let wired = match &config.database_url {
         Some(dsn) => {
             let pool = PgPoolHandle::connect(&pool_config(config, dsn))
                 .await
@@ -572,14 +574,19 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
             ));
             let metrics: Arc<dyn MetricsService> = control.clone();
             let verifier: Arc<dyn VerifierControlService> = control;
-            (read, Some(metrics), Some(verifier), background)
+            WiredServices {
+                read,
+                metrics: Some(metrics),
+                verifier: Some(verifier),
+                background,
+            }
         }
-        None if config.allow_unwired => (
-            Arc::new(UnwiredReadService),
-            None,
-            None,
-            BackgroundTasks::empty(),
-        ),
+        None if config.allow_unwired => WiredServices {
+            read: Arc::new(UnwiredReadService),
+            metrics: None,
+            verifier: None,
+            background: BackgroundTasks::empty(),
+        },
         None => {
             return Err(
                 "PROOFMESH_DATABASE_URL is required unless PROOFMESH_RUST_ALLOW_UNWIRED=1".into(),
@@ -587,9 +594,9 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
         }
     };
 
-    let state = AppState::new(read_service)
-        .with_metrics_service(metrics_service)
-        .with_verifier_service(verifier_service)
+    let state = AppState::new(wired.read)
+        .with_metrics_service(wired.metrics)
+        .with_verifier_service(wired.verifier)
         .with_telemetry(router_telemetry)
         .with_fallback(fallback)
         .with_routes(config.routes.clone())
@@ -602,7 +609,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
         .with_host_started_at(Some(now_seconds()));
     Ok(HostRuntime {
         router: build_router(state),
-        background,
+        background: wired.background,
     })
 }
 

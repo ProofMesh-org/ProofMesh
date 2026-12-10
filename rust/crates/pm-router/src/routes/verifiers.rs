@@ -44,11 +44,11 @@ fn require_verifier_service(state: &AppState) -> Result<&dyn VerifierControlServ
         .ok_or_else(|| ApiError::service_unavailable("verifier_service_not_wired"))
 }
 
-async fn authenticate_verifier(
-    state: &AppState,
+async fn authenticate_verifier<'a>(
+    state: &'a AppState,
     headers: &HeaderMap,
     now: f64,
-) -> Result<(&dyn VerifierControlService, WorkerCaller), ApiError> {
+) -> Result<(&'a dyn VerifierControlService, WorkerCaller), ApiError> {
     let service = require_verifier_service(state)?;
     let auth = service
         .authenticate(credentials(headers), now)
@@ -61,11 +61,11 @@ async fn authenticate_verifier(
     Ok((service, caller))
 }
 
-async fn authenticate_admin(
-    state: &AppState,
+async fn authenticate_admin<'a>(
+    state: &'a AppState,
     headers: &HeaderMap,
     now: f64,
-) -> Result<(&dyn VerifierControlService, WorkerCaller), ApiError> {
+) -> Result<(&'a dyn VerifierControlService, WorkerCaller), ApiError> {
     let service = require_verifier_service(state)?;
     let auth = service
         .authenticate(credentials(headers), now)
