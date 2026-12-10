@@ -825,9 +825,10 @@ impl<R: NodeWriteRepository> McpService<R> {
                 if tool_name == "verify_draft"
                     && (input_tokens.is_some() || output_tokens.is_some() || tokens_used.is_some())
                 {
-                    return Err(
-                        DomainError::BadRequest("token counts require submit_proof".into()).into(),
-                    );
+                    return Err(DomainError::BadRequest(
+                        "token counts require submit_proof".into(),
+                    )
+                    .into());
                 }
 
                 let mut payload = json!({
@@ -840,7 +841,9 @@ impl<R: NodeWriteRepository> McpService<R> {
                 if tool_name == "submit_proof" {
                     let inp = input_tokens.unwrap_or(0).max(0);
                     let outp = output_tokens.unwrap_or(0).max(0);
-                    let tot = tokens_used.unwrap_or_else(|| inp.saturating_add(outp)).max(0);
+                    let tot = tokens_used
+                        .unwrap_or_else(|| inp.saturating_add(outp))
+                        .max(0);
                     payload["tokens"] = json!([inp, outp, tot]);
                 }
 

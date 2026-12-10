@@ -109,8 +109,7 @@ pub fn visible_lean_source(source: &str) -> Result<String, DomainError> {
             "unbalanced comment in skeleton".into(),
         ));
     }
-    String::from_utf8(out)
-        .map_err(|_| DomainError::BadRequest("invalid UTF-8 in skeleton".into()))
+    String::from_utf8(out).map_err(|_| DomainError::BadRequest("invalid UTF-8 in skeleton".into()))
 }
 
 fn match_keyword_at(text: &str, pos: usize, kw: &str) -> bool {
@@ -275,9 +274,7 @@ pub fn expand_skeleton(
             "skeleton_proof must be a non-empty bounded Lean term".into(),
         ));
     }
-    if skeleton_proof.contains('"')
-        || skeleton_proof.contains('«')
-        || skeleton_proof.contains('»')
+    if skeleton_proof.contains('"') || skeleton_proof.contains('«') || skeleton_proof.contains('»')
     {
         return Err(DomainError::BadRequest(
             "strings and quoted identifiers are forbidden in a skeleton".into(),

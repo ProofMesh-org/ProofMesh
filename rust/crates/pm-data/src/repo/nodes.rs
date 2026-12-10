@@ -1324,8 +1324,9 @@ impl NodeWriteRepository for PgRepositories {
                 submission_id: sub_id,
             };
             if let Some(cached_json) = check_receipt_replay(&mut tx, &receipt_key, digest).await? {
-                let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
-                    .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
+                let mut replayed: CommitVerifiedProofOutcome =
+                    serde_json::from_str(&cached_json)
+                        .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
                 replayed.replayed = true;
                 tx.commit().await?;
                 return Ok(replayed);
@@ -1487,8 +1488,9 @@ impl NodeWriteRepository for PgRepositories {
                 submission_id: sub_id,
             };
             if let Some(cached_json) = check_receipt_replay(&mut tx, &receipt_key, digest).await? {
-                let mut replayed: CommitDecompositionOutcome = serde_json::from_str(&cached_json)
-                    .map_err(|e| DataError::Decode(format!("corrupt decomp receipt: {e}")))?;
+                let mut replayed: CommitDecompositionOutcome =
+                    serde_json::from_str(&cached_json)
+                        .map_err(|e| DataError::Decode(format!("corrupt decomp receipt: {e}")))?;
                 replayed.replayed = true;
                 tx.commit().await?;
                 return Ok(replayed);
