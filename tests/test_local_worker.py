@@ -147,3 +147,33 @@ def test_concurrent_stop_is_safe(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda _: supervisor.stop(timeout=1), range(2)))
     assert not supervisor.running
+
+
+def test_stop_on_non_posix_timeout_uses_terminate_then_kill(tmp_path, monkeypatch):
+    config = LocalWorkerConfig(url="http://127.0.0.1:1", token_file=_token(tmp_path), worker_id="w")
+    supervisor = LocalWorkerSupervisor(config)
+
+    class FakeProcess:
+        pid = 123
+        returncode = -9
+        calls = []
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.calls.append("terminate")
+
+        def kill(self):
+            self.calls.append("kill")
+
+        def wait(self, timeout=None):
+            if "terminate" in self.calls and "kill" not in self.calls:
+                raise subprocess.TimeoutExpired("worker", timeout)
+            return self.returncode
+
+    process = FakeProcess()
+    supervisor._process = process
+    monkeypatch.setattr("proofmesh.local_worker.os.name", "nt")
+    assert supervisor.stop(timeout=0.01) == -9
+    assert process.calls == ["terminate", "kill"]
