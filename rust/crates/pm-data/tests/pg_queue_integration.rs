@@ -78,7 +78,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             .await
             .unwrap();
         }
-        for i in 0..160 {
+        for i in 0..160_i32 {
             let jid = format!("vj_{i:04}");
             sqlx::query(
                 "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at, priority, task_id, node_id)
@@ -86,7 +86,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             )
             .bind(&jid)
             .bind(100.0 + i as f64 * 0.01)
-            .bind((i % 5) as i32)
+            .bind(i % 5)
             .execute(&mut *tx)
             .await
             .unwrap();
