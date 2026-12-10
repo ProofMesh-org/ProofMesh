@@ -15,6 +15,15 @@ pub trait ClusterRepository: Send + Sync {
         &self,
         now: f64,
         online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.live_projection(now, online_window_seconds, false)
+            .await
+    }
+    async fn live_projection(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        private: bool,
     ) -> Result<ClusterLiveRaw, DataError>;
 }
 
@@ -69,13 +78,14 @@ impl ClusterRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
-    async fn cluster_live_snapshot(
+    async fn live_projection(
         &self,
         now: f64,
         online_window_seconds: f64,
+        private: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds).await?;
+        let value = snapshot(&mut tx, now, online_window_seconds, private).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -99,13 +109,22 @@ async fn snapshot(
     db: &mut PgConnection,
     now: f64,
     window: f64,
+    private: bool,
 ) -> Result<ClusterLiveRaw, DataError> {
     let researchers = sqlx::query_scalar(ACTIVE_RESEARCHERS)
         .bind(now)
         .fetch_all(&mut *db)
         .await?;
     Ok(ClusterLiveRaw {
+        telemetry: super::telemetry::load(db).await?,
+        recent_notes: if private {
+            super::telemetry::notes(db).await?
+        } else {
+            Vec::new()
+        },
         researchers,
+        capacity: super::capacity::fetch(db, now, private).await?,
+        contributions: super::contribution::load(db).await?,
         usage: usage(db, now).await?,
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
@@ -122,10 +141,10 @@ async fn snapshot(
 async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> {
     use sqlx::Row;
     let tokens = sqlx::query(
-        "SELECT COALESCE(sum(reported_total_tokens),0)::bigint AS proof,
-        COALESCE(sum(reported_input_tokens),0)::bigint AS input,
-        COALESCE(sum(reported_output_tokens),0)::bigint AS output,
-        (SELECT COALESCE(sum(tokens_used),0)::bigint FROM exploration_events WHERE kind IN
+        "SELECT COALESCE(sum(reported_total_tokens),0)::text AS proof,
+        COALESCE(sum(reported_input_tokens),0)::text AS input,
+        COALESCE(sum(reported_output_tokens),0)::text AS output,
+        (SELECT COALESCE(sum(tokens_used),0)::text FROM exploration_events WHERE kind IN
          ('conjecture','observation','question','checkpoint','blocked','complete','handoff',
           'claimed','candidate','draft_check','lean_verified')) AS exploration,
         (SELECT count(*) FROM task_notes) AS notes FROM contribution_sessions",
@@ -133,10 +152,10 @@ async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> 
     .fetch_one(&mut *db)
     .await?;
     let mut result = LiveUsage {
-        proof_tokens: tokens.try_get("proof")?,
-        exploration_tokens: tokens.try_get("exploration")?,
-        input_tokens: tokens.try_get("input")?,
-        output_tokens: tokens.try_get("output")?,
+        proof_tokens: rows::token_count(&tokens, "proof")?,
+        exploration_tokens: rows::token_count(&tokens, "exploration")?,
+        input_tokens: rows::token_count(&tokens, "input")?,
+        output_tokens: rows::token_count(&tokens, "output")?,
         notes_count: tokens.try_get("notes")?,
         ..Default::default()
     };
@@ -260,7 +279,7 @@ LIMIT 12";
 
 const RECENT_COMPLETIONS: &str = "
 SELECT node_id, task_id, member_key, outcome, model_id, harness, ended_at, active_seconds,
-    reported_total_tokens::bigint AS reported_total_tokens
+    reported_total_tokens::text AS reported_total_tokens
 FROM contribution_sessions
 WHERE outcome IN ('VERIFIED','DECOMPOSED')
 ORDER BY ended_at DESC, session_id DESC

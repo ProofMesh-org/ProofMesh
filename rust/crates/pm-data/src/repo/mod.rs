@@ -1,9 +1,12 @@
 //! Phase 1 exposes read-only host data. Verifier job claiming (SKIP LOCKED)
 //! and administrative writes belong to Phase 2.
 mod auth;
+mod capacity;
 mod cluster;
+mod contribution;
 mod rows;
 mod tasks;
+mod telemetry;
 use crate::{DataError, PgPoolHandle, SystemRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;

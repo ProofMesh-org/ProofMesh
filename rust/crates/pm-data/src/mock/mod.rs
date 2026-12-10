@@ -12,6 +12,10 @@ use std::{
 
 #[derive(Default)]
 pub struct MockState {
+    pub capacity: LiveCapacityRaw,
+    pub contributions: ContributionInputs,
+    pub telemetry: QueueTelemetry,
+    pub notes: Vec<TaskNote>,
     pub researchers: BTreeSet<String>,
     pub usage: LiveUsage,
     pub tasks: Vec<TaskRecord>,
@@ -244,6 +248,10 @@ impl MockState {
         });
         recent_completions.truncate(10);
         ClusterLiveRaw {
+            capacity: self.capacity.clone(),
+            contributions: self.contributions.clone(),
+            telemetry: self.telemetry.clone(),
+            recent_notes: Vec::new(),
             researchers: self.researchers.iter().cloned().collect(),
             usage: self.usage.clone(),
             maintenance: self.maintenance.clone(),
@@ -330,12 +338,25 @@ impl ClusterRepository for MockRepo {
             notices
         })
     }
-    async fn cluster_live_snapshot(
+    async fn live_projection(
         &self,
         now: f64,
         online_window_seconds: f64,
+        private: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
-        self.read(|s| s.snapshot(now, online_window_seconds))
+        self.read(|s| {
+            let mut raw = s.snapshot(now, online_window_seconds);
+            if !private {
+                raw.capacity.build_details.clear();
+            }
+            if private {
+                raw.recent_notes = s.notes.clone();
+                raw.recent_notes
+                    .sort_by_key(|n| std::cmp::Reverse(n.note_id));
+                raw.recent_notes.truncate(20);
+            }
+            raw
+        })
     }
 }
 #[async_trait]
