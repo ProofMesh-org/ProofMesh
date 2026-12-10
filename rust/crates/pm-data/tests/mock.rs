@@ -149,6 +149,19 @@ async fn mock_read_contract() {
                 last_action: if id == 1 { "heartbeat" } else { "old" }.into(),
             });
         }
+        s.capacity.workers.insert(
+            "worker".into(),
+            WorkerDispatchRecord {
+                advanced: true,
+                cooldown_reason: Some("MANUAL".into()),
+                cooldown_note: Some("note".into()),
+                selfcheck_due_at: Some(120.),
+                selfcheck_at: Some(90.),
+                selfcheck_result: Some("{}".into()),
+                selfcheck_challenge: Some("{}".into()),
+                ..Default::default()
+            },
+        );
         s.verifiers.push(VerifierWorkerRecord {
             worker_id: "worker".into(),
             trusted: true,
