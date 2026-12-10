@@ -257,7 +257,7 @@ def test_worker_claims_and_completes_a_module_build(monkeypatch, tmp_path):
 
 def test_verified_build_layer_used_for_subsequent_builds_and_checks(monkeypatch):
     import subprocess
-    from proofmesh import verifier_environment, verifier_modules
+    from proofmesh import verifier_environment, verifier_inventory
     from proofmesh.verifier import Verifier
 
     verifier = Verifier('mock')
@@ -271,7 +271,7 @@ def test_verified_build_layer_used_for_subsequent_builds_and_checks(monkeypatch)
     monkeypatch.setattr(verifier_environment, 'verify_image_baseline', lambda *args: None)
     monkeypatch.setattr(subprocess, 'check_output', output)
     monkeypatch.setattr(subprocess, 'run', lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0))
-    monkeypatch.setattr(verifier_modules, 'image_inventory', lambda image: {'modules': ['Lib.Example']})
+    monkeypatch.setattr(verifier_inventory, 'image_inventory', lambda image: {'modules': ['Lib.Example']})
     verifier.build_module('Lib.Example', IMAGE, BASELINE)
     create = calls[0]
     assert create[create.index('--user')+1] == '1000:1000'
