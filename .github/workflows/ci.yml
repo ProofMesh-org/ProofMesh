@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   # A shared group also replaces pending runs. Give every main run its own group.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.run_id) || '' }}
@@ -86,8 +89,6 @@ jobs:
       - run: python -m proofmesh.cli smoke-test --backend mock
 
   skeleton-lean:
-    permissions:
-      contents: read
     runs-on: ubuntu-latest
     services:
       postgres:
