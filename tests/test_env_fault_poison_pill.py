@@ -450,7 +450,7 @@ def test_env_fault_retries_defer_then_fail_with_async_submission(db, monkeypatch
 
     final = service.submit_proof(**request, wait_seconds=5)
     assert final["execution_class"] == "ENV_FAULT" and final["retryable"] is False
-    assert final["suggested_action"] == "ENV_FAULT retry limit reached (2 attempts)"
+    assert final["suggested_action"] == ENV_FAULT_CAP_ACTION
     assert final["diagnostic"] == fault.diagnostic and final["errors"] == fault.errors
     assert not final.get("verification_pending")
     assert service.submit_proof(**request, wait_seconds=5) == final
@@ -529,6 +529,8 @@ def test_reclaim_terminates_deferred_jobs_at_env_fault_cap(db, monkeypatch, stat
 
 THREAD_FAULT = ("compiler process exited with code 134: libc++abi: terminating due to uncaught "
                 "exception of type lean::exception: failed to create thread: Resource temporarily unavailable")
+ENV_FAULT_CAP_ACTION = ("ENV_FAULT retry limit reached (2 attempts); "
+                        "resubmit with a new submission_id or claim the node again")
 
 
 def park_on_worker_fault(service, pool, accepted):
@@ -573,10 +575,10 @@ def test_get_verification_job_reports_terminal_env_fault_without_resubmit(db, mo
     assert polled["result"]["retryable"] is False
     assert not polled["result"].get("verification_pending")
     assert not polled["result"].get("environment_unavailable")
-    assert polled["result"]["suggested_action"] == "ENV_FAULT retry limit reached (2 attempts)"
+    assert polled["result"]["suggested_action"] == ENV_FAULT_CAP_ACTION
     with db.transaction(write=False) as conn:
         submission = conn.execute("SELECT state,error FROM submission_attempts").fetchone()
-    assert tuple(submission) == ("FAILED", "ENV_FAULT retry limit reached (2 attempts)")
+    assert tuple(submission) == ("FAILED", ENV_FAULT_CAP_ACTION)
 
 
 def test_polling_a_worker_completion_asks_for_resubmission(db, monkeypatch):
@@ -615,13 +617,13 @@ def test_polling_a_settled_job_is_safe_on_read_only_connections(db, monkeypatch)
     complete(pool, "second", second, VerifyResult.failure("mock", THREAD_FAULT))
 
     with closing(ProofMeshDB(db.dsn, read_only=True, must_exist=True, schema=db.schema)) as readonly:
+        # Reporting commands reuse the service layer over a read-only connection; the
+        # parked receipt comes back untouched because a read-only connection must not
+        # attempt the synchronization at all (doing so raises on write).
         read_only_job = ProofMeshService(readonly, Verifier("mock")).get_verification_job(accepted["job_id"])
-        # Reporting commands reuse the service layer over a read-only connection.
         assert read_only_job["status"] == "FAILED" and read_only_job["result"]["verification_pending"]
         synced = service.get_verification_job(accepted["job_id"])
         assert not synced["result"].get("verification_pending")
-    # The read-only snapshot is untouched by the writable connection's synchronization.
-    assert read_only_job["result"]["verification_pending"]
 
 
 def test_retryable_terminal_result_keeps_the_submission_resumable(db, monkeypatch):
@@ -643,12 +645,72 @@ def test_retryable_terminal_result_keeps_the_submission_resumable(db, monkeypatc
     # The parked receipt cannot keep the previous attempt's execution evidence.
     assert polled["result"]["errors"][0] == "RESOURCE_LIMIT: OOM escalation unavailable (retry budget exhausted)"
     assert polled["result"]["suggested_action"] == "Provision a larger trusted verifier or increase the retry budget."
+    # The parked attempt's failure attribution must not survive the synchronization.
+    assert not polled["result"].get("failure_stage")
 
     # A receipt that advertises retryable must leave the original submission resumable.
     service.submit_proof(**request, wait_seconds=0.3)
     resumed = pool.claim_job("third", trusted=True, backend="mock", wait_seconds=5)["job"]
     assert resumed is not None and resumed["job_id"] != first["job_id"]
     complete(pool, "third", resumed, VerifyResult.failure("mock", THREAD_FAULT))
+
+
+def test_async_resubmission_requeues_a_retryable_terminal(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "6")
+    service, pool, request, accepted = new_env_fault_pool(db, task_id="envasync")
+    _, first = park_on_worker_fault(service, pool, accepted)
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult.failure("mock", "killed by cgroup: out of memory"))
+    assert service.get_verification_job(accepted["job_id"])["result"]["retryable"] is True
+
+    # Asynchronous callers (HTTP POST carries no wait_seconds) must requeue as well.
+    resubmitted = service.submit_proof(**request, wait_seconds=0)
+    assert resubmitted["pending"] is True
+    claimed = pool.claim_job("third", trusted=True, backend="mock", wait_seconds=5)
+    assert claimed["job"] is not None and claimed["job"]["job_id"] != first["job_id"]
+
+
+def test_expired_worker_job_syncs_transport_terminal(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db, task_id="envexpire")
+    park_on_worker_fault(service, pool, accepted)
+    expired = VerifyResult.failure("mock", "retry from a current lease with a new submission id")
+    expired.execution_class = "TRANSPORT"
+    expired.retryable = True
+    expired.counts_toward_job_outcome = False
+    with db.transaction() as conn:
+        conn.execute("""UPDATE verification_jobs SET status='EXPIRED',execution_class='TRANSPORT',
+            result_json=? WHERE status='QUEUED'""", (json.dumps(expired.receipt()),))
+
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["pending"] is False
+    assert polled["result"]["execution_class"] == "TRANSPORT"
+    assert polled["result"]["retryable"] is True
+    assert polled["result"]["error_code"] == "TRANSPORT_TIMEOUT"
+    assert not polled["result"].get("verification_pending")
+
+
+def test_polling_a_worker_diagnostic_keeps_the_verdict_evidence(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db, task_id="envlean")
+    park_on_worker_fault(service, pool, accepted)
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult(ok=False, guard_ok=True, errors=["error: boom"],
+                                                  lean_error_digest="boom", verifiable_fact="P 0",
+                                                  duration_ms=1, peak_rss_mb=64, backend="mock",
+                                                  compiler_checked=True, diagnostic="boom"))
+
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["pending"] is False
+    assert polled["result"]["ok"] is False
+    assert "finished" in polled["result"]["suggested_action"]
+    # Evidence comes from the attempt that produced the verdict, not the parked one.
+    assert polled["result"]["errors"] == ["error: boom"]
+    assert polled["result"]["compiler_checked"] is True
+    assert polled["result"]["peak_rss_mb"] == 64
+    assert not polled["result"].get("failure_stage")
 
 
 def test_sync_keeps_fallbacks_when_the_worker_verdict_omits_fields(db, monkeypatch):
@@ -672,12 +734,15 @@ def test_latest_worker_job_prefers_the_newest_attempt(db):
     public = dict(operation="submit_proof", member_id="alice", agent_id="alice", node_id="root",
                   lease_epoch=1, submission_id="sub", request_digest="digest")
     with db.transaction() as conn:
-        for job_id, status in (("older", "DONE"), ("newer", "FAILED")):
+        # The distractor is inserted last (largest seq) so a matching bug picks it up.
+        for job_id, status, digest in (("older", "DONE", "digest"),
+                                       ("newer", "FAILED", "digest"),
+                                       ("other", "EXPIRED", "other")):
             conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
                 created_at,status,result_json,execution_class,submission_operation,submission_member_id,
                 submission_agent_id,node_id,submission_lease_epoch,submission_id,submission_request_digest)
-                VALUES(?,'L1','mock',?,?,?,?,?,'ENV_FAULT','submit_proof','alice','alice','root',1,'sub','digest')""",
-                (job_id, SOURCE, SIGNATURE, time.time(), status, json.dumps({"status": status})))
+                VALUES(?,'L1','mock',?,?,?,?,?,'ENV_FAULT','submit_proof','alice','alice','root',1,'sub',?)""",
+                (job_id, SOURCE, SIGNATURE, time.time(), status, json.dumps({"status": status}), digest))
         newest = service._latest_worker_job(conn, public)
     assert newest["status"] == "FAILED"
 
@@ -703,4 +768,5 @@ def test_env_fault_cap_clears_worker_supplied_pending_flags(db, monkeypatch):
         result = finish_verification_failure(conn, "cap-flags", now, "mock", "attempts exhausted")
     assert result.execution_class == "ENV_FAULT" and result.retryable is False
     assert result.verification_pending is False and result.environment_unavailable is False
-    assert result.suggested_action == "ENV_FAULT retry limit reached (1 attempts)"
+    assert result.suggested_action == ("ENV_FAULT retry limit reached (1 attempts); "
+                                       "resubmit with a new submission_id or claim the node again")

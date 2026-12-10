@@ -212,7 +212,7 @@ Lean Worker 在首次领单前完成 Host 发放的探针轮次，后续在空�
 
 环境故障耗尽即时重试预算时，作业继续排队，调用方收到 `ENV_FAULT` 和等待验证容量的提示。原作业由兼容的新机器，或有有效恢复信号的原机器接手。容量界面显示 `ENV_FAULT_RETRY_DEFERRED`。作业恢复后可重试原领题或提交请求。证明状态仍由服务层按当前版本与租约写回，环境诊断不计入作业判定、成员失败或负缓存。
 
-环境故障达到 `max(PROOFMESH_MAX_ENV_FAULT_ATTEMPTS, 作业的 max_attempts)` 上限时作业以 `FAILED` 终止。可写连接上的 `get_verification_job` 或同一 submission 的重提交会把已停下的 worker 终态同步进公开回执：失败类终态清除 `verification_pending` 与 `environment_unavailable` 并照抄执行轴字段；worker 在 Host 放弃等待之后才跑完时，回执改为要求重新提交以落地结果。只读连接不做同步，回执可能滞后。`retryable` 表示同一请求值得再试；租约失效类故障仍需重新领题。
+环境故障达到 `max(PROOFMESH_MAX_ENV_FAULT_ATTEMPTS, 底层作业的 max_attempts)` 上限时底层 worker 作业以 `FAILED` 终止；`public_verification_jobs` 的回执在 Host 停止等待时就已经是 `FAILED`。可写连接上的 `get_verification_job` 或同一 submission 的重提交会把已停下的 worker 终态同步进公开回执：失败类终态清除 `verification_pending` 与 `environment_unavailable`、丢弃上一次尝试的 `failure_stage`，并照抄本次执行的证据字段；worker 在 Host 放弃等待之后才跑完时，回执按判定结果提示重新提交以落地结果，同步同时把 `submission_attempts` 置为 `FAILED`。只读连接（`cli` 的报告命令）不做同步，回执可能滞后。回执仍可重试（`verification_pending`、`retryable` 或 `TRANSPORT`）时，同一 submission 的重提交——包括不带 `wait_seconds` 的异步入口——会重新入队；租约已失效时重提交会要求重新领题，或改用新的 `submission_id`。
 
 | Host 启动环境变量 | 默认值 | 说明 |
 | --- | --- | --- |

@@ -270,7 +270,8 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
             if env_fault_attempt_count(conn, job_id) < limit:
                 defer_verification(conn, job_id, result)
                 return result
-            reason = f"ENV_FAULT retry limit reached ({limit} attempts)"
+            reason = (f"ENV_FAULT retry limit reached ({limit} attempts); "
+                      "resubmit with a new submission_id or claim the node again")
             result.retryable = False
             # Defense in depth: a worker must not be able to park a terminal receipt.
             # The Host-side copy in service._sync_terminal_verification_job is what
