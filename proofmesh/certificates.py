@@ -231,8 +231,9 @@ class CertificateQueue:
             expire_certificate_jobs(conn, now)
             job = conn.execute("SELECT status FROM certificate_jobs WHERE task_id=?", (task_id,)).fetchone()
             policy = self.pool.policy()
-            if not policy.goldbach:
-                raise ValueError("certificate export requires a Goldbach verifier policy")
+            # The queue only exists when admission is configured, and a heavy Worker
+            # has to pass the certificate probe before it may claim one. There is no
+            # separate Goldbach policy gate any more.
             if job and (job["status"] == "CLAIMED" or job["status"] == "READY"):
                 raise FileExistsError("certificate is already running or ready")
             if job is None:

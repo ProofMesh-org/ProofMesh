@@ -146,14 +146,13 @@ class AdmissionPolicy:
         self.ttl = data.get("session_seconds", 3600)
         if type(self.ttl) is not int or not 60 <= self.ttl <= 86400:
             raise ValueError("session_seconds must be between 60 and 86400")
-        # Transitional attributes: the queue and certificate layer still read
-        # these while the execution layer moves to tier/probe coverage.
+        # Transitional attributes: the certificate layer still reads this version
+        # while the execution layer moves to tier/probe coverage.  The image
+        # whitelist and the per-Worker advanced overrides are inert metadata.
         self.version = fingerprint(data)
         self.images = frozenset()
         self.revoked = frozenset()
         self.worker_bindings = {}
-        self.advanced = {}
-        self.goldbach = False
 
     def describe(self, member_id, worker_id=None):
         return dict(baseline=self.baseline, baseline_id=self.baseline_id,
