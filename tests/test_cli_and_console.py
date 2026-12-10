@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from proofmesh import __version__, cli
+from proofmesh import __version__, cli, toolchain
 from proofmesh.db import ProofMeshDB
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.rpc import tools_fingerprint
@@ -49,9 +49,36 @@ def test_doctor_explicit_paths_and_optional_tools(tmp_path, monkeypatch, capsys)
             "--toolkit-dir", str(tmp_path)]
     assert cli.main(args) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["ok"] and report["checks"]["pinned_4.36.0"]["ok"]
+    assert report["ok"]
+    assert report["expected"] == {"toolchain": toolchain.TOOLCHAIN, "source": "default"}
+    item = report["checks"]["lean_toolchain"]
+    assert item["ok"] and item["expected"] == toolchain.TOOLCHAIN and item["source"] == "default"
+    assert item["actual"] == toolchain.VERSION
     version = "4.36.01"
     assert cli.main(args) == 1
+    changed = json.loads(capsys.readouterr().out)["checks"]["lean_toolchain"]
+    assert not changed["ok"] and changed["actual"] == "4.36.01"
+
+
+def test_doctor_default_output_is_short_and_verbose_expands(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.shutil, "which", lambda *args, **kwargs: None)
+    monkeypatch.setenv("PROOFMESH_LEAN_PROJECT", str(tmp_path))
+    assert cli.main(["doctor", "--no-auto-discover"]) == 0
+    default = capsys.readouterr().out.strip().splitlines()
+    assert len(default) <= cli.DOCTOR_DEFAULT_LINES
+    assert cli.main(["doctor", "--no-auto-discover", "--verbose"]) == 0
+    verbose = capsys.readouterr().out.strip().splitlines()
+    assert len(verbose) > len(default)
+
+
+def test_doctor_default_output_lists_failures_within_the_budget(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.shutil, "which", lambda *args, **kwargs: None)
+    assert cli.main(["doctor", "--no-auto-discover", "--lean-project", str(tmp_path),
+                     "--goldbach-repo", str(tmp_path), "--toolkit-dir", str(tmp_path)]) == 1
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) <= cli.DOCTOR_DEFAULT_LINES
+    assert any(line.startswith("FAIL") for line in lines)
+    assert any("另有" in line for line in lines)
 
 
 def test_init_tokens_private_atomic_rotation(tmp_path, capsys):

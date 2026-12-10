@@ -6,7 +6,7 @@ import pytest
 
 from proofmesh.service import record
 from proofmesh.verifier import VerifyResult
-from lean_probe import lean_bin_dir, toolchain_tool
+from lean_probe import lean_bin_dir, require_lean_toolchain, toolchain_tool
 from pg_test_helpers import cleanup_active, install_harness
 
 install_harness()
@@ -40,11 +40,12 @@ def checked_failure():
 @pytest.fixture(scope="session")
 def lean_project(tmp_path_factory):
     """Build the tiny imported library once with the same toolchain used to check it."""
-    toolchain = lean_bin_dir()
-    lake = toolchain_tool("lake", toolchain)
+    require_lean_toolchain()
+    bin_dir = lean_bin_dir()
+    lake = toolchain_tool("lake", bin_dir)
     if lake is None:
-        pytest.skip("requires Lean 4.36.0 and Lake")
-    search_path = os.pathsep.join((str(toolchain), os.environ["PATH"]))
+        pytest.skip("requires a usable Lean toolchain and Lake")
+    search_path = os.pathsep.join((str(bin_dir), os.environ["PATH"]))
     project = tmp_path_factory.mktemp("lean-fixture")
     (project / "lakefile.toml").write_text(
         'name = "fixtures"\n[[lean_lib]]\nname = "Fixture"\nroots = ["Fixture", "Audit"]\n', encoding="utf-8"

@@ -4,7 +4,6 @@ import argparse
 import json
 import math
 import os
-import re
 import secrets
 import shlex
 import shutil
@@ -19,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from . import __version__, import_gap, server, updater, worker
+from . import __version__, import_gap, server, toolchain, updater, worker
 from .http_transport import build_opener
 from .admission import IMAGE, validate_host_url
 from .dispatch_trial import analyze_trial
@@ -44,15 +43,33 @@ def print_json(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+DOCTOR_DEFAULT_LINES = 10
+
+
+def _check_status(name, item, required):
+    if item["ok"]:
+        return "OK"
+    return "FAIL" if name in required else "WARN"
+
+
+def _check_line(name, item, required):
+    status = _check_status(name, item, required)
+    # The toolchain check carries its source inside the detail line already.
+    source = "" if "expected" in item else (f" [{item['source']}]" if "source" in item else "")
+    return f"{status:4}  {name:16}{source}  {' '.join(item['detail'].splitlines())}"
+
+
 def doctor(args):
     config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
     paths = resolve_local_paths(args, config)
     sources = paths["sources"]
     checks = {}
 
-    def check(name, ok, detail):
-        checks[name] = {"ok": bool(ok), "detail": str(detail)}
+    def check(name, ok, detail, **extra):
+        checks[name] = {"ok": bool(ok), "detail": str(detail), **extra}
 
+    expected_toolchain, expectation_source, expectation_problem = toolchain.expected(config=config)
+    expected_version = toolchain.version(expected_toolchain)
     check("python", sys.version_info >= (3, 11), sys.version.split()[0])
     project = paths["lean_project"]
     lean_bin = paths["lean_bin"]
@@ -76,8 +93,12 @@ def doctor(args):
         except (OSError, subprocess.TimeoutExpired) as exc:
             version = str(exc)
     check("lean_version", compiled, version)
-    pinned = compiled and re.search(r"\bversion 4\.36\.0(?=[, )]|$)", version)
-    check("pinned_4.36.0", pinned, "Lean 4.36.0")
+    actual_version = toolchain.version_in(version)
+    detail = f"expected {expected_toolchain} [{expectation_source}], actual {actual_version or version}"
+    if expectation_problem:
+        detail = f"{detail}; {expectation_problem}"
+    check("lean_toolchain", compiled and actual_version == expected_version, detail,
+          expected=expected_toolchain, actual=actual_version or version, source=expectation_source)
     cache = paths["mathlib_cache"]
     check("mathlib_cache", cache, cache or "Mathlib.olean not found")
     check("lean_project", project and is_lean_project(project), project or "not configured")
@@ -99,24 +120,48 @@ def doctor(args):
     required = {key for key in config_paths if args.write_config or sources[key] in ("cli", "config")}
     required.add("python")
     if "lean_project" in required:
-        required.update(("pinned_4.36.0", "mathlib_cache"))
+        required.update(("lean_toolchain", "mathlib_cache"))
     for name, source in sources.items():
-        checks[name]["source"] = source
+        if name in checks:
+            checks[name]["source"] = source
     ok = all(checks[name]["ok"] for name in required)
     if ok and args.write_config:
         template = {**config_paths, "token_env": "PROOFMESH_TOKEN"}
+        if toolchain.CONFIG_KEY in config:
+            template[toolchain.CONFIG_KEY] = config[toolchain.CONFIG_KEY]
         if image:
             template["l2_image"] = image
         path = args.write_config.expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, json.dumps(template, indent=2) + "\n", replace=False)
     if args.json:
-        print_json({"ok": ok, "checks": checks})
-    else:
+        print_json({"ok": ok,
+                    "expected": {"toolchain": expected_toolchain, "source": expectation_source},
+                    "checks": checks})
+        return 0 if ok else 1
+    if args.verbose:
         for name, item in checks.items():
-            status = "OK" if item["ok"] else ("FAIL" if name in required else "WARN")
-            source = f" [{item['source']}]" if "source" in item else ""
-            print(f"{status:4}  {name:16}{source}  {' '.join(item['detail'].splitlines())}")
+            print(_check_line(name, item, required))
+        return 0 if ok else 1
+    # Default output stays short: the expectation, then only what failed.
+    print(f"proofmesh doctor  期望工具链 {expected_toolchain} [{expectation_source}]")
+    if expectation_problem:
+        print(f"WARN  {expectation_problem}")
+    failed = [name for name, item in checks.items() if not item["ok"]]
+    # Required checks decide the exit code, so they must survive the line budget
+    # before optional warnings do.
+    failed.sort(key=lambda name: name not in required)
+    budget = DOCTOR_DEFAULT_LINES - 2 - (1 if expectation_problem else 0)
+    if len(failed) > budget:
+        # One line is spent on "there is more", so show one fewer failure.
+        shown, hidden = failed[:budget - 1], len(failed) - (budget - 1)
+    else:
+        shown, hidden = failed, 0
+    for name in shown:
+        print(_check_line(name, checks[name], required))
+    if hidden:
+        print(f"…另有 {hidden} 项未通过（--verbose 查看）")
+    print(f"{len(checks) - len(failed)} 项通过；--verbose 看全部明细，--json 输出结构化结果")
     return 0 if ok else 1
 
 
@@ -844,6 +889,7 @@ def main(argv=None):
     p = commands.add_parser("doctor", help="inspect the verifier environment")
     add_local_options(p)
     p.add_argument("--write-config", type=Path)
+    p.add_argument("--verbose", action="store_true", help="print every check instead of only failures")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=doctor)
     p = commands.add_parser("init-tokens", help="generate private member credentials")

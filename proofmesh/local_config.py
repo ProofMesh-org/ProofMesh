@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import toolchain
+
 
 DEFAULT_CONFIG_PATHS = [Path.home() / ".config/proofmesh/verifier.json"]
 CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
@@ -19,7 +21,8 @@ TOOLKIT_MARKERS = ("scripts/check_guards.py",)
 PRIVATE_CONFIG_KEYS = {"token", "unsafe_host_l1"}
 CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir",
                "l1_sandbox", "l1_image", "l1_memory_limit", "unsafe_host_l1", "l2_image",
-               "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own", "selfcheck_interval"}
+               "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval",
+               "only_own", "selfcheck_interval", toolchain.CONFIG_KEY}
 
 
 def write_private_json(path, changes):
@@ -123,6 +126,8 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
         alias = config.pop("project_dir")
         if config.setdefault("lean_project", alias) != alias:
             raise ValueError("conflicting lean_project and project_dir")
+    if toolchain.CONFIG_KEY in config and toolchain.normalize(config[toolchain.CONFIG_KEY]) is None:
+        raise ValueError("invalid verifier lean_toolchain")
     for key in PATH_KEYS:
         if key in config:
             config[key] = str((path.parent / Path(config[key]).expanduser()).resolve())
@@ -153,9 +158,9 @@ def find_lake_in_dir(directory):
 
 
 def _project_rank(project):
-    toolchain = project / "lean-toolchain"
+    """Rank candidate Lean projects for local discovery."""
     try:
-        pinned = bool(re.fullmatch(r"(?:leanprover/lean4:)?v?4\.36\.0", toolchain.read_text().strip()))
+        pinned = toolchain.matches((project / "lean-toolchain").read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
         pinned = False
     return (bool(mathlib_cache(project)), pinned)
@@ -197,7 +202,7 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
             candidates = (d / "goldbach-grh-circle-toolkit" for d in (home, cwd.parent, cwd))
             paths["toolkit_dir"] = next((d for d in candidates if (d / TOOLKIT_MARKERS[0]).is_file()), None)
         if paths["lean_bin"] is None:
-            pinned = home / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+            pinned = toolchain.pinned_bin_dir(home)
             if find_lake_in_dir(pinned):
                 paths["lean_bin"] = pinned
             else:

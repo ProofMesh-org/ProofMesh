@@ -278,8 +278,9 @@ def test_doctor_config_and_worker_roundtrip(service, layout, tmp_path, capsys, m
     path = tmp_path / "nested/verifier.json"
     secret = "pm_" + secrets.token_urlsafe()
     monkeypatch.setenv("PROOFMESH_TOKEN", secret)
-    assert cli.main(["doctor", "--write-config", str(path)]) == 0
+    assert cli.main(["doctor", "--verbose", "--write-config", str(path)]) == 0
     output = capsys.readouterr().out
+    # Source tags (including auto-discovery) are part of the verbose contract.
     assert "[auto]" in output and secret not in output
     if sys.platform != "win32":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
