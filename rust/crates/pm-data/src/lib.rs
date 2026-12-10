@@ -5,13 +5,19 @@
 
 use pm_domain::RuntimeInfo;
 
+pub mod bench;
 pub mod error;
 pub mod mock;
+pub mod notify;
 pub mod pool;
+pub mod reclaim;
 pub mod repo;
+pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
-pub use mock::MockRepo;
+pub use mock::{MockQueueRepo, MockRepo};
+pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
 pub use pool::{PgPoolConfig, PgPoolHandle};
+pub use reclaim::LeaseReclaimer;
 pub use repo::*;
 
 /// Synchronous host wiring and runtime metadata used by the service layer.

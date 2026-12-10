@@ -1,24 +1,33 @@
-//! Phase 1 exposes read-only host data. Verifier job claiming (SKIP LOCKED)
-//! and administrative writes belong to Phase 2.
+//! Phase 1 read-only host repositories and Phase 2 `SKIP LOCKED` verifier queues.
 mod auth;
 mod cluster;
 mod rows;
 mod tasks;
-use crate::{DataError, PgPoolHandle, SystemRepository};
+mod verifier_jobs;
+use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
 use pm_domain::*;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use tasks::TaskRepository;
+pub use verifier_jobs::VerifierQueueRepository;
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {
-    pool: PgPoolHandle,
+    pub(crate) pool: PgPoolHandle,
+    pub(crate) notify_channel: String,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
+        }
+    }
+    pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
+        self.notify_channel = channel.into();
+        self
     }
 }
 

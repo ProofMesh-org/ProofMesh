@@ -112,7 +112,9 @@ mod tests {
     }
 }
 
+mod queue;
 mod records;
+pub use queue::*;
 pub use records::*;
 
 #[cfg(test)]
