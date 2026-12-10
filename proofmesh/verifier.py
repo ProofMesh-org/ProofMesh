@@ -22,6 +22,7 @@ from .capacity import Capacity, CompileLock, sample_memory
 from .guard import (_IMPORT_LINE_RE, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
                     signature_present, visible_source)
 from .local_config import build_lean_env, find_lake_in_dir
+from .timeouts import configured_timeout
 
 RESULT_TIMING_FIELDS = ("queue_wait_ms", "container_startup_ms", "lean_compile_ms")
 RESULT_EXECUTION_FIELDS = (
@@ -976,15 +977,6 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                 job.close()
 
 
-def configured_timeout(value, name, fallback):
-    if value is None:
-        try:
-            value = int(os.environ.get("PROOFMESH_" + name.upper(), fallback))
-        except ValueError as exc:
-            raise ValueError(f"{name} must be a positive integer") from exc
-    if type(value) is not int or value < 1:
-        raise ValueError(f"{name} must be a positive integer")
-    return value
 
 
 class VerificationChecks:

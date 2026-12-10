@@ -16,6 +16,7 @@ from pathlib import Path
 from . import broadcasts, metrics
 from . import __version__
 from .admission import AdmissionPolicy, SHA256, WORKER
+from .errors import LeaseConflict
 from .worker_protocol import JOB_CLASSES, worker_identity
 from .certificates import CertificateQueue
 from .module_registry import TrustedModuleRegistry
@@ -171,10 +172,6 @@ def verification_priority(priority):
         yield
     finally:
         _priority.reset(token)
-
-
-class LeaseConflict(ValueError):
-    pass
 
 
 def unavailable_capacity(result):

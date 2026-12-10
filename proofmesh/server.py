@@ -42,9 +42,10 @@ from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_optio
 from . import metrics
 from .model_tiers import load_tier_overrides
 from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fingerprint
+from .errors import LeaseConflict
+from .executor import is_remote, local_verifier, remote_verifier
 from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, TaskTagsChanged, authenticated_as, member_identifier
-from .verifier import Verifier, configured_timeout
-from .verifier_pool import LeaseConflict, RemoteVerifier
+from .timeouts import configured_timeout
 
 
 def snapshot_etag(snapshot, *, live=False, public=False):
@@ -721,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/modules/"):
             if not self.trusted_verifier and self.roles.isdisjoint(VERIFIER_ROLES):
                 return self.reply(403, {"error": "verifier role required"})
-            if not isinstance(service.verifier, RemoteVerifier):
+            if not is_remote(service.verifier):
                 return self.reply(404, {"error": "not found"})
             try:
                 return self.reply(200, service.verifier.module_source(path.removeprefix("/api/modules/")))
@@ -737,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
                                                  else self.server.reload_status)
             return self.reply(200, report)
         if path == "/api/admin/verifiers/health-events":
-            if not isinstance(service.verifier, RemoteVerifier):
+            if not is_remote(service.verifier):
                 return self.reply(400, {"error": "remote verifier mode required"})
             try:
                 after = query.get("after", [None])
@@ -800,7 +801,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/verifiers/admission":
             if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
                 return self.reply(403, {"error": "member-scoped verifier token required"})
-            if not isinstance(service.verifier, RemoteVerifier):
+            if not is_remote(service.verifier):
                 return self.reply(400, {"error": "remote verifier mode required"})
             try:
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
@@ -1197,14 +1198,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.admin_settings.gateway_report = self.server.redact_public_metadata(gateway_report(data))
                 return self.reply(200, {"ok": True})
             if worker_legacy:
-                if not isinstance(service.verifier, RemoteVerifier):
+                if not is_remote(service.verifier):
                     return self.reply(400, {"error": "remote verifier mode required"})
                 if not isinstance(data, dict) or data.keys() != {"worker_id", "reason"}:
                     raise ValueError("expected worker_id and reason")
                 data["reason"] = self.server.redact_public_metadata(data["reason"])
                 return self.reply(200, service.verifier.allow_legacy_worker(**data, actor=self.member_id or "host"))
             if worker_cooldown:
-                if not isinstance(service.verifier, RemoteVerifier):
+                if not is_remote(service.verifier):
                     return self.reply(400, {"error": "remote verifier mode required"})
                 required = {"worker_id", "duration_seconds", "reason"}
                 if not isinstance(data, dict) or not required <= data.keys() <= required | {"scope"}:
@@ -1243,7 +1244,7 @@ class Handler(BaseHTTPRequestHandler):
                 result["url"] = "/join#invite?code=" + quote(result["code"], safe="") + "&scope=" + quote(result["role"], safe="")
                 return self.reply(201, result)
             if publish_module:
-                if not isinstance(service.verifier, RemoteVerifier):
+                if not is_remote(service.verifier):
                     raise ValueError("publishing overlay modules requires a remote Lean verifier")
                 if (not isinstance(data, dict)
                         or not {"task_id", "toolchain"} <= data.keys() <= {"task_id", "toolchain", "mathlib_rev"}):
@@ -1851,7 +1852,7 @@ def build_service(args, db, parser, tokens):
     timeouts = {key: getattr(args, key) if getattr(args, key) is not None else config.get(key)
                 for key in ("l1_timeout", "l2_timeout")}
     if args.verifier_mode == "remote":
-        verifier = RemoteVerifier(db, args.verifier_backend or "lean", job_lease_ttl=args.job_lease_ttl,
+        verifier = remote_verifier(db, args.verifier_backend or "lean", job_lease_ttl=args.job_lease_ttl,
                                   worker_stale_seconds=args.worker_stale_seconds,
                                   max_in_flight_jobs_per_member=args.max_inflight_jobs_per_member,
                                   l2_enabled=args.remote_l2, affinity_grace_seconds=args.affinity_grace,
@@ -1865,7 +1866,7 @@ def build_service(args, db, parser, tokens):
             issued = conn.execute("SELECT EXISTS(SELECT 1 FROM member_tokens) OR EXISTS(SELECT 1 FROM invite_codes) OR EXISTS(SELECT 1 FROM github_policy)").fetchone()[0]
         multi_member = bool(github_auth.App.configured(getattr(args, "origin", None)) or args.token or tokens or args.public_dashboard or issued
                             or args.host not in ("localhost", "127.0.0.1", "::1"))
-        verifier = Verifier(args.verifier_backend or config.get("backend"), max_concurrency=concurrency,
+        verifier = local_verifier(args.verifier_backend or config.get("backend"), max_concurrency=concurrency,
                             require_l1_sandbox=multi_member,
                             unsafe_host_l1=bool(args.unsafe_host_l1 if args.unsafe_host_l1 is not None
                                                 else config.get("unsafe_host_l1")),
