@@ -427,10 +427,12 @@ async fn exercise_db_load(dsn: &str) {
         .await
         .unwrap();
     let sentinel_schema = format!("pm_bench_keep_{}", std::process::id());
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{sentinel_schema}\" CASCADE"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    sqlx::query(&format!(
+        "DROP SCHEMA IF EXISTS \"{sentinel_schema}\" CASCADE"
+    ))
+    .execute(admin.pool())
+    .await
+    .unwrap();
     sqlx::query(&format!("CREATE SCHEMA \"{sentinel_schema}\""))
         .execute(admin.pool())
         .await
@@ -464,10 +466,12 @@ async fn exercise_db_load(dsn: &str) {
     .await
     .unwrap();
     assert_eq!(preserved, 42);
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{sentinel_schema}\" CASCADE"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    sqlx::query(&format!(
+        "DROP SCHEMA IF EXISTS \"{sentinel_schema}\" CASCADE"
+    ))
+    .execute(admin.pool())
+    .await
+    .unwrap();
 
     // Fresh pm_bench_* schema runs all 4 concurrent workloads and cleans up automatically.
     let mut cfg = DbLoadConfig::new(dsn);
@@ -479,7 +483,11 @@ async fn exercise_db_load(dsn: &str) {
     assert_eq!(report.workloads.len(), 4);
     for w in &report.workloads {
         assert_eq!(w.ops, 40, "workload {} ops mismatch", w.name);
-        assert_eq!(w.errors, 0, "workload {} errors: {:?}", w.name, w.error_breakdown);
+        assert_eq!(
+            w.errors, 0,
+            "workload {} errors: {:?}",
+            w.name, w.error_breakdown
+        );
         assert!(w.qps > 0.0);
         eprintln!(
             "db-load {:12} ops={} qps={:.1} p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms",

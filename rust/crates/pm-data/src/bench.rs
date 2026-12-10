@@ -48,12 +48,19 @@ impl DbLoadWorkload {
             "submit" => Ok(Self::Submit),
             "heartbeat" => Ok(Self::Heartbeat),
             "cluster" | "cluster_live" => Ok(Self::ClusterLive),
-            other => Err(DataError::Query(format!("unknown db-load workload: {other}"))),
+            other => Err(DataError::Query(format!(
+                "unknown db-load workload: {other}"
+            ))),
         }
     }
 
     pub fn all() -> Vec<Self> {
-        vec![Self::Claim, Self::Submit, Self::Heartbeat, Self::ClusterLive]
+        vec![
+            Self::Claim,
+            Self::Submit,
+            Self::Heartbeat,
+            Self::ClusterLive,
+        ]
     }
 }
 
@@ -108,7 +115,11 @@ pub fn generate_bench_schema_name() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{BENCH_SCHEMA_PREFIX}{}_{}", std::process::id(), nanos % 1_000_000_000_000)
+    format!(
+        "{BENCH_SCHEMA_PREFIX}{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000_000
+    )
 }
 
 pub fn compute_percentiles(samples_ms: &mut [f64]) -> (f64, f64, f64, f64) {

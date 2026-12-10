@@ -23,10 +23,8 @@ pub trait VerifierQueueRepository: Send + Sync {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError>;
 
-    async fn heartbeat_verification_job(
-        &self,
-        req: &HeartbeatJobRequest,
-    ) -> Result<f64, DataError>;
+    async fn heartbeat_verification_job(&self, req: &HeartbeatJobRequest)
+        -> Result<f64, DataError>;
 
     async fn complete_verification_job(
         &self,
@@ -50,10 +48,8 @@ pub trait VerifierQueueRepository: Send + Sync {
         req: &ClaimModuleBuildJobRequest,
     ) -> Result<Option<ClaimedModuleBuildJob>, DataError>;
 
-    async fn heartbeat_module_build_job(
-        &self,
-        req: &HeartbeatJobRequest,
-    ) -> Result<f64, DataError>;
+    async fn heartbeat_module_build_job(&self, req: &HeartbeatJobRequest)
+        -> Result<f64, DataError>;
 
     async fn complete_module_build_job(
         &self,
@@ -167,15 +163,17 @@ impl VerifierQueueRepository for PgRepositories {
     ) -> Result<(), DataError> {
         let mut tx = self.pool.begin_read_write().await?;
         let started_at: Option<Option<f64>> = match req.terminal_status {
-            VerificationTerminalStatus::Requeue => sqlx::query_scalar(REQUEUE_VERIFICATION_JOB)
-                .bind(&req.result_json)
-                .bind(&req.execution_class)
-                .bind(&req.job_id)
-                .bind(&req.worker_id)
-                .bind(req.lease_epoch)
-                .bind(req.now)
-                .fetch_optional(&mut *tx)
-                .await?,
+            VerificationTerminalStatus::Requeue => {
+                sqlx::query_scalar(REQUEUE_VERIFICATION_JOB)
+                    .bind(&req.result_json)
+                    .bind(&req.execution_class)
+                    .bind(&req.job_id)
+                    .bind(&req.worker_id)
+                    .bind(req.lease_epoch)
+                    .bind(req.now)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
             VerificationTerminalStatus::Done | VerificationTerminalStatus::Failed => {
                 let status = match req.terminal_status {
                     VerificationTerminalStatus::Done => "DONE",
@@ -431,13 +429,12 @@ impl VerifierQueueRepository for PgRepositories {
     }
 
     async fn touch_worker_heartbeat(&self, worker_id: &str, now: f64) -> Result<(), DataError> {
-        let result = sqlx::query(
-            "UPDATE verifier_workers SET last_heartbeat_at = $1 WHERE worker_id = $2",
-        )
-        .bind(now)
-        .bind(worker_id)
-        .execute(self.pool.pool())
-        .await?;
+        let result =
+            sqlx::query("UPDATE verifier_workers SET last_heartbeat_at = $1 WHERE worker_id = $2")
+                .bind(now)
+                .bind(worker_id)
+                .execute(self.pool.pool())
+                .await?;
         if result.rows_affected() == 0 {
             return Err(DataError::NotFound(format!("worker {worker_id}")));
         }

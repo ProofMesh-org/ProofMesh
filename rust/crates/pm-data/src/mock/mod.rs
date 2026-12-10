@@ -1,15 +1,15 @@
 //! Seed fixtures atomically with `MockRepo::seed`. Credential map keys are hashes,
 //! and contribution sessions are stored in insertion order.
 pub mod queue;
-pub use queue::{
-    MockCertificateJob, MockModuleBuildJob, MockNodeLease, MockQueueRepo, MockQueueState,
-    MockVerificationJob, MockWorkerSlot,
-};
 use crate::{
     repo::schedule, AuthRepository, ClusterRepository, DataError, SystemRepository, TaskRepository,
 };
 use async_trait::async_trait;
 use pm_domain::*;
+pub use queue::{
+    MockCertificateJob, MockModuleBuildJob, MockNodeLease, MockQueueRepo, MockQueueState,
+    MockVerificationJob, MockWorkerSlot,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, RwLock},
