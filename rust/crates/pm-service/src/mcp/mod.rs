@@ -927,11 +927,11 @@ impl<R: NodeWriteRepository> McpService<R> {
                         )
                         .into());
                     };
-                    let hole_names: BTreeMap<&str, usize> = expanded
+                    let hole_names: BTreeMap<String, usize> = expanded
                         .children
                         .iter()
                         .enumerate()
-                        .filter_map(|(idx, c)| c.hole_name.as_deref().map(|h| (h, idx)))
+                        .filter_map(|(idx, c)| c.hole_name.clone().map(|h| (h, idx)))
                         .collect();
                     for (hole, dep_list) in deps_map {
                         let Some(&idx) = hole_names.get(hole.as_str()) else {
