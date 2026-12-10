@@ -324,16 +324,16 @@ def test_invited_auto_worker_retries_host_connection_limit(pool, tmp_path, monke
 
 def test_invited_auto_worker_starts_after_connection_refusal(pool, tmp_path, monkeypatch, docker_image):
     keys, tokens = roster(bob="draft_verifier")
-    request_json = cli.request_json
+    request_json = worker_module.request_host_json
     delays = []
     failures = iter((ConnectionRefusedError(), TimeoutError()))
 
-    def request(args, path):
+    def request(url, token, path):
         if (error := next(failures, None)) is not None:
             raise URLError(error)
-        return request_json(args, path)
+        return request_json(url, token, path)
 
-    monkeypatch.setattr(cli, "request_json", request)
+    monkeypatch.setattr(worker_module, "request_host_json", request)
     monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=delays.append))
     monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys(PROBES, True))
     monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])

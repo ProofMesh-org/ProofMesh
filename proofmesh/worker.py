@@ -31,7 +31,7 @@ from .http_transport import build_opener
 from .admission import AdmissionPolicy, validate_host_url
 from .capacity import MemoryPressure, sample_memory
 from .local_config import DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
-from .import_gap import NoRedirect
+from .redirect import NoRedirect
 from . import goldbach
 from .verifier_environment import probe_custom_environment, verify_image_baseline
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
@@ -41,7 +41,8 @@ from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, 
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
 from .verifier_modules import (BUILD_FIELDS, BUILD_REF, IMAGE_ID_FIELDS, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, image_inventory, inventory_pages,
                                local_image_id, project_inventory)
-from .verifier_pool import JOB_CLASSES, worker_identity
+from .worker_protocol import JOB_CLASSES, worker_identity
+from .worker_version import WORKER_PROTOCOL, WORKER_VERSION
 
 
 LOG = logging.getLogger(__name__)
@@ -387,6 +388,9 @@ class VerifierWorker:
         capabilities["overlay_profiles"] = profiles
         if profiles:
             capabilities["cached_overlays"] = cached_overlays(self.overlay_cache)
+        capabilities["protocol_version"] = WORKER_PROTOCOL
+        capabilities["worker_build_version"] = WORKER_VERSION
+        capabilities["self_update"] = bool(self.auto_update)
         # Reserve room for the largest valid active count before taking the final snapshot.
         payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
                        active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities,
@@ -948,15 +952,35 @@ class VerifierWorker:
         self.stop()
 
 
-def load_auto_admission(url, token, *, once=False):
-    from .cli import request_json
+def atomic_write(path, content, *, replace=True):
+    import tempfile
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), 0o600)
+            stream.write(content)
+        if replace:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
-    args = argparse.Namespace(url=url, token=token)
+
+def request_host_json(url, token, path):
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    request = Request(url.rstrip("/") + path, headers=headers)
+    with build_opener(NoRedirect).open(request, timeout=30) as response:
+        return json.load(response)
+
+
+def load_auto_admission(url, token, *, once=False):
     delay = 1
     retries = 0
     while True:
         try:
-            return request_json(args, "/api/verifiers/admission")
+            return request_host_json(url, token, "/api/verifiers/admission")
         except HTTPError as exc:
             exc.close()
             if exc.code != 503:
@@ -978,8 +1002,6 @@ def load_auto_admission(url, token, *, once=False):
 
 @contextmanager
 def local_worker_id(path, member_id):
-    from .cli import atomic_write
-
     path = path.expanduser().resolve()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.with_name(path.name + ".lock").open("a+b") as lock:
@@ -1005,6 +1027,20 @@ def local_worker_id(path, member_id):
         yield f"{member_id}-{instance}"
 
 
+def read_token_file(path):
+    path = Path(path).expanduser()
+    try:
+        with path.open("rb") as stream:
+            if os.name != "nt" and os.fstat(stream.fileno()).st_mode & 0o077:
+                raise ValueError(f"worker token file is group/world accessible; run chmod 600 {path}")
+            value = stream.read().decode("utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"cannot read worker token file: {exc}") from exc
+    if not value:
+        raise ValueError("worker token file is empty")
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
     add_local_options(parser)
@@ -1013,6 +1049,7 @@ def main(argv=None):
     parser.add_argument("--worker-id")
     parser.add_argument("--instance-file", type=Path, help="persistent local identity for one auto Worker instance")
     parser.add_argument("--token")
+    parser.add_argument("--token-file", type=Path, help="private file containing the verifier device token")
     parser.add_argument("--backend", choices=("lean", "mock"))
     parser.add_argument("--only-own", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--admission", choices=("auto", "shared", "advanced"),
@@ -1036,8 +1073,11 @@ def main(argv=None):
     parser.add_argument("--auto-update", action="store_true")
     parser.add_argument("--update-source", help="trusted local directory or HTTPS git repository")
     parser.add_argument("--update-cooldown", type=float, default=300)
+    parser.add_argument("--version", action="version", version=WORKER_VERSION)
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
+    if args.auto_update and Path(sys.argv[0]).suffix == ".pyz":
+        parser.error("worker.pyz cannot self-update; use proofmesh-client worker update")
     try:
         config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
         paths = resolve_local_paths(args, config)
@@ -1054,7 +1094,9 @@ def main(argv=None):
         if not url:
             raise ValueError("set --url, verifier config url, or PROOFMESH_URL")
         token = args.token if args.token is not None else config.get("token")
-        if token is None:
+        if args.token_file is not None:
+            token = read_token_file(args.token_file)
+        elif token is None:
             token = os.getenv(config.get("token_env", "PROOFMESH_TOKEN"))
         with ExitStack() as instance:
             auto_select_image = False

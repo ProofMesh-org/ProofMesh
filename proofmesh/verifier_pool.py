@@ -16,6 +16,7 @@ from pathlib import Path
 from . import broadcasts, metrics
 from . import __version__
 from .admission import AdmissionPolicy, SHA256, WORKER
+from .worker_protocol import JOB_CLASSES, worker_identity
 from .certificates import CertificateQueue
 from .module_registry import TrustedModuleRegistry
 from .queue_backend import ConditionQueueNotifier, SqliteQueueStore
@@ -40,7 +41,6 @@ from .verifier_modules import (BUILD_FIELDS, BUILD_REF, INVENTORY_FIELDS, IMAGE_
 
 
 KINDS = ("L1", "L2", "AXIOMS")
-JOB_CLASSES = ("SHORT", "LONG")
 MEMORY_TIERS = ("8g", "16g", "32g")
 MEMORY_TIER_RANK = {tier: index + 1 for index, tier in enumerate(MEMORY_TIERS)}
 
@@ -205,13 +205,6 @@ def verdict_key(result):
 
 class JobAdmissionRejected(ValueError):
     """The Host rejected a verification request before creating a queue entry."""
-
-
-def worker_identity(worker_id, backend):
-    if not isinstance(worker_id, str) or not WORKER.fullmatch(worker_id):
-        raise ValueError("invalid worker_id")
-    if backend not in ("mock", "lean"):
-        raise ValueError("backend must be lean or mock")
 
 
 def worker_kinds(backend, version, declared):
