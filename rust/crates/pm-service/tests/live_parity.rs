@@ -60,6 +60,8 @@ async fn live_fields_match_python() {
         .payload;
     for path in [
         "/tokens",
+        "/online/total_nodes",
+        "/online/role_counts",
         "/online/verifiers/jobs",
         "/online/verifiers/queued",
         "/recent_activity/recent_notes_count",

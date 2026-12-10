@@ -759,3 +759,34 @@ async fn dependency_and_pause_state_limit_ready_open_nodes() {
         .unwrap();
     assert_eq!(after[0]["solvability"]["ready_open_nodes"], 1);
 }
+
+#[tokio::test]
+async fn health_and_notice_query_contract() {
+    let db = repo();
+    let svc = LiveService::new(db.clone(), db.clone(), &config(), Default::default());
+    let anonymous = AuthContext::default();
+    let reader = member("prover", "Ada");
+    assert!(matches!(
+        svc.health_for(&anonymous).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    let health = svc.health_for(&reader).await.unwrap();
+    assert_eq!(health["api_mode"], "headless");
+    assert_eq!(health["database_backend"], "postgresql");
+    db.fail_next(DataError::PoolTimeout("busy".into()));
+    assert!(matches!(
+        svc.health_for(&reader).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    for (after, unread) in [(Some("-1"), None), (None, Some("invalid"))] {
+        assert!(matches!(
+            svc.notice_page(&anonymous, 100., true, after, unread).await,
+            Err(DomainError::BadRequest(_))
+        ));
+    }
+    let page = svc
+        .notice_page(&reader, 100., true, Some("42"), Some("1"))
+        .await
+        .unwrap();
+    assert_eq!(page, json!({"notices":[],"next_cursor":42}));
+}

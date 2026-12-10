@@ -104,6 +104,37 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
                 "invalid audience for notice feed".into(),
             ));
         }
+        self.notice_page(auth, now, site_only, None, None).await
+    }
+
+    pub async fn notice_page(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        site_only: bool,
+        after_id: Option<&str>,
+        unread: Option<&str>,
+    ) -> Result<Value, DomainError> {
+        self.authorize(
+            auth,
+            if site_only {
+                ReadRoute::SiteNotices
+            } else {
+                ReadRoute::Notices
+            },
+        )?;
+        let unread_only = match unread.unwrap_or("0") {
+            "1" => true,
+            "0" => false,
+            _ => return Err(DomainError::BadRequest("unread must be 0 or 1".into())),
+        };
+        let cursor = after_id
+            .unwrap_or("0")
+            .parse::<i64>()
+            .ok()
+            .filter(|v| *v >= 0)
+            .ok_or_else(|| DomainError::BadRequest("invalid cursor".into()))?;
+        let audience = if site_only { "human" } else { "agent" };
         let mut entries = self
             .repo
             .notice_feed(
@@ -111,14 +142,15 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
                 &pm_domain::NoticeFeedQuery {
                     audience: audience.into(),
                     public_only: !auth.authenticated(),
-                    latest: site_only,
+                    latest: site_only && after_id.is_none(),
+                    after_id: cursor,
+                    unread_only,
                     member: auth.member_id.clone(),
-                    ..Default::default()
                 },
             )
             .await
             .map_err(DataError::into_domain)?;
-        let cursor = entries.iter().map(|n| n.id).max().unwrap_or(0);
+        let cursor = entries.iter().map(|n| n.id).max().unwrap_or(cursor);
         if !site_only {
             entries.sort_by_key(|n| n.id)
         }
@@ -146,6 +178,18 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
     }
 }
 impl<R: ClusterRepository + TaskRepository, S: SystemRepository> LiveService<R, S> {
+    /// Authenticated health response for the Phase 1 adapter. A dead pool is a service error.
+    pub async fn health_for(&self, auth: &AuthContext) -> Result<Value, DomainError> {
+        self.authorize(auth, ReadRoute::Health)?;
+        self.repo
+            .health_check()
+            .await
+            .map_err(DataError::into_domain)?;
+        let r = self.runtime()?;
+        Ok(
+            json!({"ok":true, "version":r.version, "api_mode":r.api_mode, "database_backend":r.database_backend, "backend":r.backend,"verifier_mode":r.verifier_mode,"roles":auth.roles,"role":auth.primary_role,"member_id":auth.member_id}),
+        )
+    }
     pub async fn cluster_live(
         &self,
         auth: &AuthContext,

@@ -54,7 +54,12 @@ pub(super) fn project<R, S: SystemRepository>(
         )["tier"]
             .clone();
     }
-    let prover_count = provers.keys().filter(|m| !planner_ids.contains(*m)).count();
+    let researchers: BTreeSet<_> = raw.researchers.iter().cloned().collect();
+    let planner_count = planner_ids.difference(&researchers).count();
+    let prover_count = provers
+        .keys()
+        .filter(|m| !planner_ids.contains(*m) && !researchers.contains(*m))
+        .count();
     let mut workers = vec![];
     let (mut online, mut busy, mut slots) = (0, 0i64, 0i64);
     for w in &raw.verifiers {
@@ -223,8 +228,8 @@ pub(super) fn project<R, S: SystemRepository>(
         "verify_runs_total":runs,"verify_runs_passed":passed,"verify_pass_rate_pct":rate,
     });
     let online = json!({
-        "window_seconds":seconds,"total_nodes":planner_ids.len()+prover_count+online,
-        "role_counts":{"planner":planner_ids.len(),"prover":prover_count,"verifier":online,"researcher":0},
+        "window_seconds":seconds,"total_nodes":planner_count+prover_count+researchers.len()+online,
+        "role_counts":{"planner":planner_count,"prover":prover_count,"verifier":online,"researcher":researchers.len()},
         "planners":{"count":planners.len(),"members":planners},
         "provers":{
             "count":provers.len(),"members":provers.into_values().collect::<Vec<_>>(),
