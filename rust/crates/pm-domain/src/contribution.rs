@@ -45,6 +45,8 @@ pub struct ContributionSession {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContributionEvent {
+    pub model_id: Option<String>,
+    pub harness: Option<String>,
     pub operator: String,
     pub kind: String,
     pub tokens_used: u128,
