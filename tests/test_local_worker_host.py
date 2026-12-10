@@ -35,6 +35,7 @@ def test_merge_local_worker_credential_survives_reload():
     credential = {"token": "local", "identity": {"member_id": "local-worker", "role": "draft_verifier"},
                   "token_file": None}
     assert server.merge_local_worker_credential({"external": {}}, credential)["local"] == credential["identity"]
+    assert server.merge_local_worker_credential(None, None) is None
 
 
 def test_local_worker_url_handles_wildcard_and_ipv6():

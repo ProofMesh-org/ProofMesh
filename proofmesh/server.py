@@ -1845,9 +1845,10 @@ def _local_worker_id():
 
 
 def merge_local_worker_credential(tokens, credential):
+    if credential is None:
+        return tokens
     merged = dict(tokens or {})
-    if credential is not None:
-        merged[credential["token"]] = credential["identity"]
+    merged[credential["token"]] = credential["identity"]
     return merged
 
 
