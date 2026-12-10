@@ -301,7 +301,11 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
     assert_eq!(out1.execution_class, Some(ExecutionClass::EnvFault));
     assert!(out1.retryable);
     assert!(!out1.counts_toward_job_outcome);
-    let w_after_1 = repo.get_worker("w-flaky", now + 5.0).await.unwrap().unwrap();
+    let w_after_1 = repo
+        .get_worker("w-flaky", now + 5.0)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(w_after_1.jobs_failed_env, 1);
     assert_eq!(w_after_1.env_streak, 1);
     assert!(w_after_1.cooldown_until.is_none());
@@ -343,7 +347,10 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
         .unwrap();
     assert_eq!(w_cooled.cooldown_until, Some(now + 70.0));
     assert_eq!(w_cooled.cooldown_level, 1);
-    assert_eq!(w_cooled.cooldown_reason.as_deref(), Some("ENV_FAULT_STREAK"));
+    assert_eq!(
+        w_cooled.cooldown_reason.as_deref(),
+        Some("ENV_FAULT_STREAK")
+    );
 
     // While in cooldown, worker cannot claim new jobs.
     assert!(svc

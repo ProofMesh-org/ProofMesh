@@ -74,10 +74,7 @@ impl MockVerifierRepo {
         }
     }
 
-    fn hydrate_member_cooldown(
-        state: &MockVerifierWorkerState,
-        record: &mut WorkerControlRecord,
-    ) {
+    fn hydrate_member_cooldown(state: &MockVerifierWorkerState, record: &mut WorkerControlRecord) {
         record.member_cooldown_until = record
             .member_id
             .as_ref()
@@ -311,10 +308,9 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                             "member cooldown requires a member-scoped worker".into(),
                         ));
                     };
-                    state.member_cooldowns.insert(
-                        member_id,
-                        (cmd.until, cmd.until.map(|_| "MANUAL".into())),
-                    );
+                    state
+                        .member_cooldowns
+                        .insert(member_id, (cmd.until, cmd.until.map(|_| "MANUAL".into())));
                 }
             }
             state.next_event_id += 1;
@@ -338,7 +334,13 @@ impl VerifierWorkerRepository for MockVerifierRepo {
         self.with_workers(|state| {
             let take = limit.max(0) as usize;
             let mut events: Vec<_> = match after_id {
-                None => state.health_events.iter().rev().take(take).cloned().collect(),
+                None => state
+                    .health_events
+                    .iter()
+                    .rev()
+                    .take(take)
+                    .cloned()
+                    .collect(),
                 Some(cursor) => state
                     .health_events
                     .iter()
@@ -364,7 +366,10 @@ impl VerifierQueueRepository for MockVerifierRepo {
         self.queue.claim_verification_job(req).await
     }
 
-    async fn heartbeat_verification_job(&self, req: &HeartbeatJobRequest) -> Result<f64, DataError> {
+    async fn heartbeat_verification_job(
+        &self,
+        req: &HeartbeatJobRequest,
+    ) -> Result<f64, DataError> {
         self.queue.heartbeat_verification_job(req).await
     }
 
@@ -400,7 +405,10 @@ impl VerifierQueueRepository for MockVerifierRepo {
         self.queue.claim_module_build_job(req).await
     }
 
-    async fn heartbeat_module_build_job(&self, req: &HeartbeatJobRequest) -> Result<f64, DataError> {
+    async fn heartbeat_module_build_job(
+        &self,
+        req: &HeartbeatJobRequest,
+    ) -> Result<f64, DataError> {
         self.queue.heartbeat_module_build_job(req).await
     }
 

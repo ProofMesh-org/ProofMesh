@@ -11,11 +11,11 @@ pub use queue::{
     MockCertificateJob, MockModuleBuildJob, MockNodeLease, MockQueueRepo, MockQueueState,
     MockVerificationJob, MockWorkerSlot,
 };
-pub use verifier_workers::{MockVerifierRepo, MockVerifierWorkerState};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, RwLock},
 };
+pub use verifier_workers::{MockVerifierRepo, MockVerifierWorkerState};
 
 #[derive(Default)]
 pub struct MockState {

@@ -357,9 +357,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 terminal_status,
                 result_json,
                 completion_digest: input.report.completion_digest.clone(),
-                execution_class: classified
-                    .execution_class
-                    .map(|c| c.as_str().to_string()),
+                execution_class: classified.execution_class.map(|c| c.as_str().to_string()),
                 retryable: Some(classified.retryable),
                 counts_toward_job_outcome: Some(classified.counts_toward_job_outcome),
                 now,
@@ -413,8 +411,11 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         if input.baseline_id.trim().is_empty() {
             return Err(DomainError::BadRequest("baseline_id is required".into()));
         }
-        let ttl =
-            validate_lease_ttl(input.lease_ttl_seconds.unwrap_or(self.policy.certificate_lease_ttl))?;
+        let ttl = validate_lease_ttl(
+            input
+                .lease_ttl_seconds
+                .unwrap_or(self.policy.certificate_lease_ttl),
+        )?;
 
         let worker = self
             .repo
@@ -527,8 +528,11 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 "trusted module builder required".into(),
             ));
         }
-        let ttl =
-            validate_lease_ttl(input.lease_ttl_seconds.unwrap_or(self.policy.build_lease_ttl))?;
+        let ttl = validate_lease_ttl(
+            input
+                .lease_ttl_seconds
+                .unwrap_or(self.policy.build_lease_ttl),
+        )?;
 
         let worker = self
             .repo

@@ -147,8 +147,8 @@ pub fn classify_verify_result(report: &VerifyResultReport) -> ClassifiedOutcome 
             retryable: true,
             counts_toward_job_outcome: false,
             confirmed_oom,
-            suggested_action:
-                "Retry on a larger verifier tier, or split and simplify the proof.".into(),
+            suggested_action: "Retry on a larger verifier tier, or split and simplify the proof."
+                .into(),
         };
     }
 
@@ -199,7 +199,7 @@ pub fn classify_verify_result(report: &VerifyResultReport) -> ClassifiedOutcome 
         retryable: true,
         counts_toward_job_outcome: false,
         confirmed_oom: false,
-        suggested_action:
-            "Retry on another verifier worker; this attempt is an environment fault.".into(),
+        suggested_action: "Retry on another verifier worker; this attempt is an environment fault."
+            .into(),
     }
 }

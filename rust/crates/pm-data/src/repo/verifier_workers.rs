@@ -230,12 +230,11 @@ impl VerifierWorkerRepository for PgRepositories {
         job_id: &str,
     ) -> Result<Option<(i32, i32)>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let row = sqlx::query(
-            "SELECT attempts, max_attempts FROM verification_jobs WHERE job_id = $1",
-        )
-        .bind(job_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row =
+            sqlx::query("SELECT attempts, max_attempts FROM verification_jobs WHERE job_id = $1")
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await?;
         tx.commit().await?;
         row.map(|r| Ok((r.try_get("attempts")?, r.try_get("max_attempts")?)))
             .transpose()
