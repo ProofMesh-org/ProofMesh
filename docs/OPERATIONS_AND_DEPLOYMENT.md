@@ -453,6 +453,12 @@ proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 
 Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/zhu-chen/ProofMesh.git` 安装对应的 `vX.Y.Z` 标签，也可用 `--source` / `--update-source` 指定可信来源。Worker 自动升级默认关闭；开启后会等待在途认领、编译和回传全部完成后再升级并重启，失败则冷却后恢复领单。
 
+## Rust pm-host 灰度占位（未启用）
+
+[pm-host.service.example](../deploy/pm-host.service.example) 与 [pm-host.env.example](../deploy/pm-host.env.example) 为后续 Rust `pm-host` 灰度预留的部署模板占位；[Caddyfile.example](../deploy/Caddyfile.example) 中标出了对应的双上游切换位置注释。
+
+当前 `dev` 上的 `pm-host` 仍为 Phase 0 骨架，预发与生产继续直连 Python Host（`127.0.0.1:8765`）。实际安装路径、环境变量、鉴权/超时对齐及切换回退步骤，待 `#316` 合入并完成 `#317` 双跑验收（见[验收 runbook](317-parity-runbook.md)）后按最终实现补全。
+
 ## 团队部署与 Goldbach 协作边界
 
 - systemd、Caddy 与 L2 Docker 镜像模板位于 [deploy/](../deploy/)；反代场景下建议配置 `--trust-proxy-hops` 并先配置凭据再暴露公网端口。

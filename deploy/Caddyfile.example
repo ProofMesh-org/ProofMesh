@@ -36,8 +36,11 @@
         max_size 16777216
     }
     route {
-        # Scrape metrics on the Host listener from the same machine.
+        # Scrape metrics on the Python Host listener (127.0.0.1:8765/metrics) from the same machine.
         respond /metrics 404
+        # Gray rollout with Rust pm-host (#316): replace 127.0.0.1:8765 with 127.0.0.1:8788
+        # in the three Engine upstream blocks below (`@engine`, `/auth/github/account`, `@client`),
+        # and revert to 127.0.0.1:8765 to roll back. Never leave both reverse_proxy lines active.
         @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
         handle @engine {
             reverse_proxy 127.0.0.1:8765
