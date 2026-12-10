@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import broadcasts
+from . import broadcasts, migrations
 from .attribution import canonical_member
 from .pg import (
     PG_HELPER_FUNCTIONS,
@@ -355,6 +355,13 @@ class ProofMeshDB:
     def _bootstrap_schema(self, *, recover_submissions=False):
         with self.transaction(write=True) as conn:
             conn.executescript(PG_HELPER_FUNCTIONS + SCHEMA + broadcasts.SCHEMA + TRIGGERS)
+            # Ordered migrations for databases created by an older build; a fresh
+            # schema already has the current DDL and survives them untouched.
+            applied_migrations = migrations.apply_pending(conn)
+            if applied_migrations:
+                # A migration may have reshaped a table a trigger references, so
+                # refresh the trigger definitions against the final shape.
+                conn.executescript(TRIGGERS)
             conn.execute("""INSERT INTO verifier_worker_owners(worker_id,member_id)
                 SELECT worker_id,member_id FROM verifier_workers ON CONFLICT DO NOTHING""")
             conn.execute("""UPDATE replan_proposals SET status='SUPERSEDED'
