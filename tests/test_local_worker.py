@@ -177,3 +177,8 @@ def test_stop_on_non_posix_timeout_uses_terminate_then_kill(tmp_path, monkeypatc
     monkeypatch.setattr("proofmesh.local_worker.os.name", "nt")
     assert supervisor.stop(timeout=0.01) == -9
     assert process.calls == ["terminate", "kill"]
+
+
+def test_config_rejects_plain_http_non_loopback(tmp_path):
+    with pytest.raises(ValueError, match="loopback"):
+        LocalWorkerConfig(url="http://10.0.0.5:1", token_file=_token(tmp_path), worker_id="w").validate()

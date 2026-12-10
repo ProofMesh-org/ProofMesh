@@ -39,6 +39,8 @@ class LocalWorkerConfig:
         if (parts.scheme not in ("http", "https") or not parts.hostname
                 or parts.username is not None or parts.password is not None):
             raise ValueError("local worker URL must be an absolute http(s) URL without credentials")
+        if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("plain http local worker URL must be loopback; use https for non-loopback hosts")
         if not WORKER_ID_RE.fullmatch(self.worker_id):
             raise ValueError("invalid local worker id")
         if self.backend not in ("lean", "mock"):

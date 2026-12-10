@@ -1074,7 +1074,7 @@ def running_zipapp():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
+    parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__, allow_abbrev=False)
     add_local_options(parser)
     add_l1_options(parser)
     parser.add_argument("--url")
