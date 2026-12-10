@@ -58,9 +58,17 @@ CREATE INDEX IF NOT EXISTS verifier_inventory_expiry ON verifier_inventory_parts
 """,
     """CREATE TABLE IF NOT EXISTS verifier_admissions (
     token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL, worker_id TEXT NOT NULL,
-    tier TEXT NOT NULL CHECK(tier IN ('shared','advanced')), baseline_id TEXT NOT NULL, image TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK(tier IN ('basic','heavy')), baseline_id TEXT NOT NULL,
     expires_at DOUBLE PRECISION NOT NULL
 );
+""",
+    """CREATE TABLE IF NOT EXISTS verifier_admission_challenges (
+    challenge_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, member_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL, baseline_id TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK(tier IN ('basic','heavy')), probe TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL, consumed_at DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS verifier_admission_challenge_expiry ON verifier_admission_challenges(expires_at);
 """,
     """CREATE TABLE IF NOT EXISTS verification_result_cache (
     baseline_id TEXT NOT NULL, canonical_lean_options TEXT NOT NULL, source_sha256 TEXT NOT NULL,

@@ -1658,3 +1658,44 @@ def test_deferred_detail_allows_receipt_polls_and_delist(tmp_path, monkeypatch, 
         assert poll_times == [1000, 1060, 1120, 1180]
         assert set(gw.read(state / "catalogue.json")) == {first, second}
         assert not svc.get_task_overview(first)["catalogue_paused"]
+
+
+def test_certificate_retry_needs_the_admission_queue_not_a_goldbach_policy(tmp_path):
+    """P2-1: ``CertificateQueue.retry()`` used to raise on every deployment.
+
+    It gated on ``AdmissionPolicy.goldbach``, which is always false now. The queue
+    only exists when admission is configured and a heavy Worker has to pass the
+    certificate probe before claiming, so that is the gate to rely on.
+    """
+    from contextlib import closing
+
+    from proofmesh.db import ProofMeshDB
+    from proofmesh.verifier_pool import RemoteVerifier
+
+    policy = tmp_path / "admission.json"
+    policy.write_text(json.dumps({
+        "baseline": {"project_revision": "c" * 40, "lean_toolchain": "leanprover/lean4:v4.36.0",
+                     "lake_manifest_sha256": "d" * 64},
+        "probes": {"project": ["Mathlib"]},
+    }), encoding="utf-8")
+    source = "theorem demo : True := by trivial\n"
+    with closing(ProofMeshDB(tmp_path / "board")) as db:
+        pool = RemoteVerifier(db, "lean", admission_policy=policy)
+        assert not hasattr(pool.policy(), "goldbach")
+        with db.transaction() as conn:
+            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
+                            merged_source,merge_version,allowed_imports)
+                            VALUES('toy','Conjectures.Demo.Even','True','[]','lean',?,1,'[]')""", (source,))
+            conn.execute("""INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,
+                            baseline_json,created_at,overlay_modules,required_imports,overlay_profile,
+                            required_profile,required_modules)
+                            VALUES('toy',1,?,?,'{}',0,'[]','[]',NULL,NULL,'[]')""",
+                         (gw.digest(source.encode()), pool.policy().baseline_id))
+        # Re-planning an existing job no longer needs a Goldbach policy.
+        assert pool.certificates.retry("toy", role="admin", member_id=None) == {
+            "task_id": "toy", "status": "QUEUED"}
+        # A running or finished certificate is still not re-planned.
+        with db.transaction() as conn:
+            conn.execute("UPDATE certificate_jobs SET status='READY' WHERE task_id='toy'")
+        with pytest.raises(FileExistsError):
+            pool.certificates.retry("toy", role="admin", member_id=None)

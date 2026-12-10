@@ -34,21 +34,15 @@ on:
         description: goldbach builds the official targets; project builds a generic Lake project
         type: choice
         options: [goldbach, project]
-        default: goldbach
+        default: project
       community_targets:
         description: Space-separated Conjectures.* modules to bake into the image
         default: ''
       prewarmed_modules:
-        description: Comma-separated MODULE@sha256 entries describing the heavy profile
-        default: ''
-      worker_bindings:
-        description: >-
-          Semicolon-separated WORKER_ID=MEMBER_ID@IMAGE (optional |L2_IMAGE) entries.
-          Without a binding the Host degrades every Worker to profile=basic, modules=[]
-          even when the heavy tier is published.
+        description: Comma-separated MODULE@sha256 entries describing the heavy build context
         default: ''
       probes:
-        description: Semicolon-separated probes (name=Import[,Import]); used for project baselines
+        description: Semicolon-separated admission probes (name=Import[,Import]); at least one is required
         default: project=Mathlib
       session_seconds:
         description: Admission session lifetime advertised in the policy
@@ -520,8 +514,6 @@ jobs:
           RUNTIME_TIER: ${{ inputs.runtime_tier }}
           BASELINE_KIND: ${{ inputs.baseline_kind }}
           PROBES: ${{ inputs.probes }}
-          PREWARMED: ${{ inputs.prewarmed_modules }}
-          WORKER_BINDINGS: ${{ inputs.worker_bindings }}
           SESSION_SECONDS: ${{ inputs.session_seconds }}
         run: |
           set -euo pipefail
@@ -538,38 +530,23 @@ jobs:
                 --lake-manifest-sha256 "$MANIFEST_SHA"
                 --dockerfile-sha256 "$DOCKERFILE_SHA"
                 --baseline-kind "$BASELINE_KIND"
+                --runtime-tier "$RUNTIME_TIER"
                 --session-seconds "$SESSION_SECONDS")
-          # Declare a profile only for the image this runtime actually selects:
-          # a profile whose target is not an approved image is rejected.
+          # The digest is hand-off metadata now: the Worker runs inside the image, so
+          # no reference reaches its argv and the policy declares no image list.
           if [ "$RUNTIME_TIER" = "heavy" ]; then
             test -n "$heavy_ref" || { echo "heavy tier selected but no heavy digest" >&2; exit 1; }
-            args+=(--l1 "$heavy_ref" --l2 "$heavy_ref" --image-profile "$heavy_ref=heavy")
+            args+=(--l1 "$heavy_ref" --l2 "$heavy_ref")
             per_arch="$HEAVY_PER_ARCH"
           else
-            args+=(--l1 "$basic_ref" --image-profile "$basic_ref=basic")
+            args+=(--l1 "$basic_ref")
             per_arch="$BASIC_PER_ARCH"
           fi
-          if [ "$BASELINE_KIND" = "goldbach" ]; then
-            args+=(--goldbach-commit "$REVISION")
-          else
-            args+=(--project-revision "$REVISION")
-            IFS=';' read -ra probes <<< "$PROBES"
-            for probe in "${probes[@]}"; do
-              [ -n "$probe" ] && args+=(--probe "$probe")
-            done
-          fi
-          if [ -n "$PREWARMED" ]; then
-            IFS=',' read -ra modules <<< "$PREWARMED"
-            for module in "${modules[@]}"; do
-              [ -n "$module" ] && args+=(--prewarmed "$module")
-            done
-          fi
-          if [ -n "$WORKER_BINDINGS" ]; then
-            IFS=';' read -ra bindings <<< "$WORKER_BINDINGS"
-            for binding in "${bindings[@]}"; do
-              [ -n "$binding" ] && args+=(--worker-binding "$binding")
-            done
-          fi
+          args+=(--project-revision "$REVISION")
+          IFS=';' read -ra probes <<< "$PROBES"
+          for probe in "${probes[@]}"; do
+            [ -n "$probe" ] && args+=(--probe "$probe")
+          done
           while IFS= read -r line; do
             [ -n "$line" ] && args+=(--digest "$line")
           done <<< "$per_arch"

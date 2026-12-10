@@ -6,6 +6,7 @@ members = [
     "crates/pm-service",
     "crates/pm-router",
     "crates/pm-host",
+    "crates/pm-bench",
 ]
 
 [workspace.package]

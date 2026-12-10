@@ -267,7 +267,7 @@ def test_status_export_and_credits(tmp_path, blackboard, capsys, monkeypatch):
         return SimpleNamespace(ok=ok, lean_error_digest="failed audit")
     monkeypatch.setattr(Verifier, "check_axioms", audit)
     checked = [*export, "--out", str(path), "--check-axioms", "--lean-project", str(tmp_path),
-               "--l1-sandbox", "none", "--unsafe-host-l1"]
+               "--l1-sandbox", "none", "--sandbox-external"]
     assert cli.main(checked) == 1 and path.read_text() == "previous"
     ok = True
     assert cli.main(checked) == 0 and path.read_text() == proof
@@ -416,3 +416,78 @@ def test_forwarded_entry_points(tmp_path, capsys):
     cmd = [sys.executable, "-m", "proofmesh.cli", "credits", "absent", "--db", dsn]
     run = subprocess.run(cmd, text=True, capture_output=True, env=env)
     assert run.returncode == 1 and "does not exist" in run.stderr and not _schema_exists(dsn, env["PROOFMESH_DB_SCHEMA"])
+
+
+def test_verifier_check_uses_the_l1_sandbox_unless_explicitly_external(tmp_path, monkeypatch, capsys):
+    """P2-3: the check must not silently compile as a host process.
+
+    The image is the deployment environment now, so the check has no container; but
+    it keeps the L1 sandbox by default and only runs Lean on the host when the
+    operator passes ``--sandbox-external``.
+    """
+    source = tmp_path / "Check.lean"
+    source.write_text("theorem t : True := by trivial\n", encoding="utf-8")
+    captured = {}
+
+    class FakeVerifier:
+        def __init__(self, backend=None, **kwargs):
+            captured.update(backend=backend, **kwargs)
+
+        def verify(self, *args, **kwargs):
+            captured["verified"] = True
+            return SimpleNamespace(ok=True, compiler_checked=True, diagnostic="")
+
+    monkeypatch.setattr(cli, "Verifier", FakeVerifier)
+    image = "ghcr.io/example/verifier@sha256:" + "a" * 64
+    base = dict(source=source, image=image, draft=True, signature=None, target_module=None, allow_import=[])
+
+    # Default: same sandbox policy as a Worker compile, no explicit opt-out.
+    assert cli.verifier_check(SimpleNamespace(**base, sandbox_external=False)) == 0
+    assert captured["backend"] == "lean"
+    assert "l1_image" not in captured
+    assert captured["unsafe_host_l1"] is False and captured["require_l1_sandbox"] is True
+    assert captured["verified"] is True
+    err = capsys.readouterr().err
+    assert "--image is inert metadata" in err and "--sandbox-external" not in err
+
+    # In-place host compile is an explicit, announced choice.
+    captured.clear()
+    assert cli.verifier_check(SimpleNamespace(**{**base, "image": None}, sandbox_external=True)) == 0
+    assert captured["unsafe_host_l1"] is True and captured["require_l1_sandbox"] is False
+    err = capsys.readouterr().err
+    assert "--sandbox-external" in err and "host process" in err
+    assert "inert metadata" not in err
+
+
+def test_verifier_check_help_documents_the_in_place_risk(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["verifier-check", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--sandbox-external" in help_text
+    assert "host process" in help_text and "in place" in help_text
+
+
+def test_verifier_check_fails_loudly_without_a_sandbox(tmp_path, monkeypatch, capsys):
+    """No bwrap/scope is a refusal with the escape hatch named, never a silent host compile."""
+    source = tmp_path / "Check.lean"
+    source.write_text("theorem t : True := by trivial\n", encoding="utf-8")
+
+    class NoSandbox:
+        def __init__(self, *args, **kwargs):
+            raise ValueError("L1 bwrap requires systemd-run --user --scope with memory, PID and CPU limits")
+
+    monkeypatch.setattr(cli, "Verifier", NoSandbox)
+    assert cli.main(["verifier-check", str(source), "--draft"]) == 1
+    err = capsys.readouterr().err
+    assert "systemd-run" in err and "--sandbox-external" in err
+
+    class NoBwrap:
+        def __init__(self, *args, **kwargs):
+            raise ValueError("unsandboxed L1 requires --sandbox-external")
+
+    monkeypatch.setattr(cli, "Verifier", NoBwrap)
+    assert cli.main(["verifier-check", str(source), "--draft"]) == 1
+    err = capsys.readouterr().err
+    # The message that already names the flag is not padded with a duplicate hint.
+    assert err.count("--sandbox-external") == 1

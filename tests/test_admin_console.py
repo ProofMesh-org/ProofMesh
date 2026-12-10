@@ -465,3 +465,45 @@ def test_member_policy_file_and_update_share_normalization(tmp_path):
                                                 "member_tier_overrides"), keys["lead"])
         assert result[0] == 200
         assert request(base, "/api/dispatch/queue?model_id=step-5", token=keys["bob"])[1]["caller_tier"] == "B"
+
+
+def test_certificate_queue_and_submit_format_follow_admission_not_a_goldbach_flag(tmp_path):
+    """P2-1: the console must gate KProof on the live certificate queue.
+
+    The flag it used to read (``AdmissionPolicy.goldbach``) was removed, so the
+    "admission + certificate queue enabled -> KProof selectable" path has to come
+    from the queue itself; the per-Worker "advanced authorization" entry is gone
+    because the member ``trusted_verifier`` role plus the tier probes decide it.
+    """
+    from contextlib import closing
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from proofmesh.admin import AdminSettings
+    from proofmesh.db import ProofMeshDB
+    from proofmesh.service import ProofMeshService
+
+    policy = tmp_path / "admission.json"
+    policy.write_text(json.dumps({
+        "baseline": {"project_revision": "c" * 40, "lean_toolchain": "leanprover/lean4:v4.36.0",
+                     "lake_manifest_sha256": "d" * 64},
+        "probes": {"project": ["Mathlib"]},
+        "session_seconds": 3600,
+    }), encoding="utf-8")
+    with closing(ProofMeshDB(tmp_path / "board")) as db:
+        pool = RemoteVerifier(db, "lean", admission_policy=policy)
+        service = ProofMeshService(db, pool)
+        server = SimpleNamespace(public_live_cache_seconds=0, max_connections=64,
+                                 _public_live_lock=Lock(), _public_live_expires=0)
+        settings = AdminSettings(server, service)
+        assert "advanced_worker_overrides" not in settings.owners
+        assert settings.certificates_enabled is True
+        # No Goldbach flag anywhere: the queue being live is the whole gate.
+        assert settings.validate("goldbach_submit_format", "kproof") == "kproof"
+        with pytest.raises(ValueError, match="无效配置项"):
+            settings.update({"key": "advanced_worker_overrides", "value": True, "expected": False}, "admin")
+
+        pool.certificates = None
+        assert settings.certificates_enabled is False
+        with pytest.raises(ValueError, match="KProof"):
+            settings.validate("goldbach_submit_format", "kproof")

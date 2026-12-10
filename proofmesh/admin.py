@@ -9,7 +9,6 @@ from threading import Lock
 
 from .verifier_health import COOLDOWN_FIELDS
 from . import goldbach_policy
-from .admission import MEMBER, WORKER
 from .local_config import StaleSetting, write_private_json
 from .model_tiers import validate_tier_overrides, validate_member_tier_overrides
 
@@ -45,7 +44,6 @@ CONTROLS = {
     "goldbach_account": ("Goldbach 提交账号", "网关上已授权的 GitHub 用户名。留空暂停自动操作。", None, None, str),
     "goldbach_claim_mode": ("Goldbach 自动认领与提交", "仅对网关已导入的主站题目生效。提交需通过整题核验。", None, None, str),
     "goldbach_submit_format": ("Goldbach 提交格式", "要求 KProof 时等待当前合并版本的证书。", None, None, str),
-    "advanced_worker_overrides": ("高级 Verifier 授权", "", None, None, dict),
     "planner_priority_cap": ("Planner 优先级上限", "新建任务和调整优先级时生效", 1, 100, int),
     "max_active_leases_per_member": ("每位成员的活跃租约上限", "限制新认领，已有租约继续有效", 1, 256, int),
     "affinity_grace_seconds": ("本机验证优先窗口（秒）", "提交新草稿时为成员自己的 Worker 保留的时间", 0, 300, float),
@@ -69,18 +67,9 @@ def validate_value(key, value):
             raise ValueError("审批方式应为 host、planner 或 none")
         return
     if kind is dict:
-        if key == "advanced_worker_overrides":
-            if not isinstance(value, dict) or any(
-                not isinstance(pair, str) or not MEMBER.fullmatch(pair.partition(":")[0])
-                or not WORKER.fullmatch(pair.partition(":")[2]) or type(enabled) is not bool
-                for pair, enabled in value.items()
-            ):
-                raise ValueError("无效的高级 Verifier 授权")
-        elif key == "member_tier_overrides":
+        if key == "member_tier_overrides":
             return validate_member_tier_overrides(value)
-        else:
-            return validate_tier_overrides(value)
-        return
+        return validate_tier_overrides(value)
     if kind is bool:
         if type(value) is not bool:
             raise ValueError("请输入布尔值")
@@ -107,8 +96,6 @@ class AdminSettings:
         if service.verifier.mode == "remote":
             self.owners["job_lease_ttl"] = service.verifier
             self.owners.update(affinity_grace_seconds=service.verifier, max_in_flight_jobs_per_member=service.verifier)
-            if service.verifier.admission_policy:
-                self.owners["advanced_worker_overrides"] = service.verifier
         self.goldbach_account = ""
         self.goldbach_claim_mode = "disabled"
         self.goldbach_submit_format = "source"
@@ -140,15 +127,23 @@ class AdminSettings:
 
     @property
     def certificates_enabled(self):
+        """Is the certificate queue live in this deployment?
+
+        The queue exists exactly when the remote verifier is configured with an
+        admission policy, and a heavy Worker may only claim a certificate after
+        passing the Host's CERTIFICATE probe. There is no separate Goldbach policy
+        flag to consult.
+        """
         verifier = self.service.verifier
         if getattr(verifier, "certificates", None) is None:
             return False
         if not getattr(verifier, "admission_policy", None):
             return True
         try:
-            return verifier.policy().goldbach
+            verifier.policy()
         except ValueError:
             return False
+        return True
 
     def validate(self, key, value):
         normalized = validate_value(key, value)
@@ -199,7 +194,6 @@ class AdminSettings:
                 "goldbach_focus": focus,
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
-                "advanced_worker_authorization": certificates_enabled and "advanced_worker_overrides" in self.owners,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
                                   text=kind is str,
                                   choices=APPROVAL_CHOICES if key in APPROVAL_KEYS else choices.get(key),
@@ -208,7 +202,7 @@ class AdminSettings:
                                   value=self.current(key), startup=self.startup[key],
                                   overridden=key in self.overrides)
                              for key, (label, help_text, lower, upper, kind) in CONTROLS.items()
-                             if key in self.owners and key != "advanced_worker_overrides"],
+                             if key in self.owners],
                 "deployment": self.deployment(),
             }
 
@@ -226,10 +220,6 @@ class AdminSettings:
                 {key: worker[key] for key in fields}
                 for worker in live["leaderboards"]["verifiers"]
             ]
-            if self.service.verifier.admission_policy:
-                status = self.service.verifier.advanced_worker_status()
-                for worker in metrics["workers"]:
-                    worker.update(status.get(worker["worker_id"], {}))
         else:
             metrics["local_concurrency"] = self.service.verifier.max_concurrency
         return {"gateway": self.gateway_report, "config": self.snapshot(), "live": self.server.redact_public_metadata(metrics)}
@@ -284,8 +274,6 @@ class AdminSettings:
         return rows
 
     def update(self, data, actor):
-        if isinstance(data, dict) and data.get("key") == "advanced_worker_overrides":
-            return self.update_worker_authorization(data, actor)
         if not isinstance(data, dict) or set(data) != {"key", "value", "expected"}:
             raise ValueError("需要配置项、目标值与读取时的值")
         key, value, expected = data["key"], data["value"], data["expected"]
@@ -310,28 +298,6 @@ class AdminSettings:
             logging.getLogger(__name__).info("Admin %s set %s from %s to %s",
                                              self.server.redact_public_metadata(actor), key, previous, applied)
             return {"key": key, "value": effective}
-
-    def update_worker_authorization(self, data, actor):
-        key = "advanced_worker_overrides"
-        if key not in self.owners:
-            raise ValueError("验证器准入未启用")
-        if set(data) != {"key", "member_id", "worker_id", "expected", "value"}:
-            raise ValueError("需要成员 ID、Worker ID、原授权和目标授权")
-        member, worker, expected, value = (data[field] for field in ("member_id", "worker_id", "expected", "value"))
-        if (not isinstance(member, str) or not MEMBER.fullmatch(member)
-                or not isinstance(worker, str) or not WORKER.fullmatch(worker)
-                or type(expected) is not bool or type(value) is not bool):
-            raise ValueError("无效的高级 Verifier 授权")
-        with self.lock:
-            policy = self.service.verifier.policy()
-            if not policy.goldbach:
-                raise ValueError("高级 Verifier 授权需要 Goldbach 准入策略")
-            if (worker in policy.advanced.get(member, ())) != expected:
-                raise StaleSetting("授权已由其他管理员更新，请重新载入后再保存")
-            self.apply_override(key, {**self.current(key), f"{member}:{worker}": value})
-            who, pair = self.server.redact_public_metadata([actor, f"{member}:{worker}"])
-            logging.getLogger(__name__).info("Admin %s set advanced authorization for %s to %s", who, pair, value)
-        return {"key": key, "member_id": member, "worker_id": worker, "value": value}
 
     @staticmethod
     def same_value(key, left, right):

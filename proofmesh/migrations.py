@@ -74,9 +74,14 @@ was before the attempt. The caller may retry after fixing the migration. The tra
 off is that one long-running migration holds the schema lock for its whole
 duration; split very large data rewrites into several ordered migrations instead.
 
-Rolling back to an older build is tolerated: versions recorded above the highest
-entry of this build are skipped, never reverted, so a downgrade starts up and
-leaves the database for the newer build to finish.
+A downgrade *starts up*: versions recorded above the highest entry of this build
+are skipped, never reverted, so an older binary can still open the database. That
+is not a schema rollback. A migration that drops or renames a column makes the
+older binary fail at runtime on the statements that still reference it (for
+example the admission ``INSERT`` that wrote ``verifier_admissions.image``), and
+nothing here detects or reverses that. Treat destructive migrations as one-way:
+either keep the old column for one release or require a database restore to roll
+back, and note it in the release.
 """
 
 from __future__ import annotations
@@ -174,6 +179,27 @@ CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
     WHERE status='CLAIMED';
 """,
     ),
+#: The admission contract reshaping: the verifier admission tiers became
+#: basic/heavy (the image digest column went away with the image whitelist),
+#: and admission moved to one-time Host-issued challenges.
+    Migration(2, "verifier-admission-tiers", sql="""
+        ALTER TABLE IF EXISTS verifier_admissions DROP CONSTRAINT IF EXISTS verifier_admissions_tier_check;
+        UPDATE verifier_admissions SET tier='basic' WHERE tier='shared';
+        UPDATE verifier_admissions SET tier='heavy' WHERE tier='advanced';
+        ALTER TABLE IF EXISTS verifier_admissions DROP COLUMN IF EXISTS image;
+        ALTER TABLE IF EXISTS verifier_admissions
+            ADD CONSTRAINT verifier_admissions_tier_check CHECK (tier IN ('basic','heavy'));
+    """),
+    Migration(3, "verifier-admission-challenges", sql="""
+        CREATE TABLE IF NOT EXISTS verifier_admission_challenges (
+            challenge_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, member_id TEXT NOT NULL,
+            worker_id TEXT NOT NULL, baseline_id TEXT NOT NULL,
+            tier TEXT NOT NULL CHECK(tier IN ('basic','heavy')), probe TEXT NOT NULL,
+            expires_at DOUBLE PRECISION NOT NULL, consumed_at DOUBLE PRECISION
+        );
+        CREATE INDEX IF NOT EXISTS verifier_admission_challenge_expiry
+            ON verifier_admission_challenges(expires_at);
+    """),
 )
 
 

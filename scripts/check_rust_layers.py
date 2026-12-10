@@ -61,6 +61,20 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "tokio-postgres",
         "deadpool-postgres",
     },
+    # pm-bench is a standalone black-box load/parity tool crate (#317): it only
+    # speaks HTTP to a running Host; internal layers and DB drivers are off-limits.
+    "pm-bench": {
+        "pm-domain",
+        "pm-data",
+        "pm-service",
+        "pm-router",
+        "pm-host",
+        "axum",
+        "tower",
+        "sqlx",
+        "tokio-postgres",
+        "deadpool-postgres",
+    },
 }
 
 REQUIRED_CRATES = ("pm-domain", "pm-data", "pm-service", "pm-router", "pm-host")

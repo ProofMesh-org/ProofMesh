@@ -115,7 +115,7 @@ def test_helper_rpc_checkpoint_and_import_policy(monkeypatch):
         merged = svc.get_merged_proof("test")
         assert merged["status"] == "MERGED" and merged["merged_source"].count("@[local simp]") == 2
         result = svc.run_preflight("test")
-        assert result["guard_ok"] and "PROOFMESH_L2_IMAGE" in result["diagnostic"]
+        assert result["guard_ok"] and "lake" in result["diagnostic"].lower()
 
 
 def test_migrate_populated_database_twice(tmp_path):

@@ -112,10 +112,14 @@ mod tests {
     }
 }
 
+mod proof;
 mod queue;
 mod records;
+mod verifier;
+pub use proof::*;
 pub use queue::*;
 pub use records::*;
+pub use verifier::*;
 
 #[cfg(test)]
 mod record_tests {

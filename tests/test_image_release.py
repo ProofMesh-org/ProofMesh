@@ -5,7 +5,8 @@ Covers the two release scripts and the workflow that drives them:
 * ``scripts/image_manifest.py`` must agree with the Host on ``baseline_id``, so a
   Worker admitted with the generated policy matches the digests baked into it;
 * ``runtime.json`` must remain usable by ``scripts/build_worker.py --runtime-json``,
-  which is how the Worker bundle picks up image digests;
+  which is how the Worker bundle picks up ``--backend lean --tier <basic|heavy>``
+  (the image digests stay metadata and never reach the argv);
 * ``scripts/check_verifier_image.py`` must keep the Dockerfile's static hardening
   properties and fail when they regress;
 * ``.github/workflows/images.yml`` must stay syntactically valid and internally
@@ -61,9 +62,11 @@ def test_policy_baseline_matches_the_host(tmp_path):
 
 
 def test_runtime_json_shape_is_what_the_worker_bundle_consumes(tmp_path):
-    out, _ = emit(tmp_path, "--l2", L2, "--probe", "project=Mathlib")
+    out, _ = emit(tmp_path, "--l2", L2, "--probe", "project=Mathlib", "--runtime-tier", "heavy")
     runtime = json.loads((out / "runtime.json").read_text(encoding="utf-8"))
-    assert runtime["backend"] == "docker"
+    # The Worker runs inside the image: the bundle carries the backend and the tier,
+    # and the digests stay hand-off metadata (they never reach the argv again).
+    assert runtime["backend"] == "lean" and runtime["tier"] == "heavy"
     assert runtime["lean_toolchain"] == "leanprover/lean4:v4.36.0"
     assert runtime["images"]["l1"] == L1 and runtime["images"]["l2"] == L2
 
@@ -74,60 +77,61 @@ def test_runtime_json_shape_is_what_the_worker_bundle_consumes(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     manifest = json.loads((bundle_dir / "worker-bundle.json").read_text(encoding="utf-8"))
     assert manifest["runtime"] == runtime
-    assert L1 in manifest["argv"] and L2 in manifest["argv"]
+    # DEP-1: the digests stay metadata; the Worker image is the deployment
+    # environment, so no image ever reaches the argv again.
+    assert L1 not in manifest["argv"] and L2 not in manifest["argv"]
+    assert manifest["argv"][-4:] == ["--backend", "lean", "--tier", "heavy"]
 
 
 def test_output_is_deterministic(tmp_path):
-    args = (tmp_path, "--probe", "project=Mathlib",
-            "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
+    args = (tmp_path, "--probe", "project=Mathlib", "--runtime-tier", "heavy")
     first, _ = emit(*args)
     second, _ = emit(*args)
     for name in ("runtime.json", "admission-policy.json", "summary.md"):
         assert (first / name).read_bytes() == (second / name).read_bytes()
 
 
-def test_profiles_land_in_the_policy(tmp_path):
-    out, _ = emit(tmp_path, "--probe", "project=Mathlib",
-                  "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
-    policy = AdmissionPolicy(out / "admission-policy.json")
-    assert policy.image_profiles[L1]["profile"] == "heavy"
-    assert policy.image_profiles[L1]["prewarmed_modules"] == (f"Mathlib.Core@{MANIFEST_SHA}",)
+def test_policy_carries_only_the_fields_the_host_honours(tmp_path):
+    """The hand-off no longer emits the removed whitelist/profiles/bindings fields."""
+    out, _ = emit(tmp_path, "--probe", "project=Mathlib", "--l2", L2)
+    policy = json.loads((out / "admission-policy.json").read_text(encoding="utf-8"))
+    assert set(policy) == {"baseline", "probes", "session_seconds"}
+    loaded = AdmissionPolicy(out / "admission-policy.json")
+    assert loaded.baseline["project_revision"] == COMMIT
+    assert loaded.probes == {"project": ["Mathlib"]}
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    assert "worker_bindings" not in summary and "image_profile" not in summary
+    assert "未提供 `--worker-binding`" not in summary
 
 
 @pytest.mark.parametrize("extra, message", [
     (("--probe", "project=Mathlib", "--l2", "ghcr.io/x/y@sha256:abc"), "invalid l2 image"),
     (("--probe", "project=Mathlib", "--digest", f"riscv64=sha256:{SHA}"), "unsupported arch"),
-    ((), "project baselines need at least one --probe"),
+    ((), "baselines need at least one --probe"),
     (("--probe", "project=Mathlib", "--session-seconds", "999999"), "session_seconds"),
-    (("--probe", "project=Mathlib",
-      "--image-profile", f"ghcr.io/other/img@sha256:{MANIFEST_SHA}=heavy"), "not one of the approved"),
-    (("--probe", "project=Mathlib", "--prewarmed", f"Mathlib@{MANIFEST_SHA}"), "profiled as heavy"),
     (("--probe", "project=Mathlib", "--probe", "project=Mathlib"), "duplicate probe"),
-    (("--baseline-kind", "goldbach", "--goldbach-commit", COMMIT, "--probe", "project=Mathlib"),
-     "must not declare probes"),
+    (("--baseline-kind", "goldbach",), "baselines need at least one --probe"),
+    (("--probe", "project=Mathlib", "--image-profile", f"{L1}=heavy"), "unrecognized arguments"),
+    (("--probe", "project=Mathlib", "--worker-binding", f"w1=alice@{L1}"), "unrecognized arguments"),
 ])
 def test_invalid_inputs_exit_non_zero(tmp_path, extra, message):
     _, done = emit(tmp_path, *extra, expect=2)
     assert message in done.stderr
 
 
-def test_goldbach_baseline_has_no_probes(tmp_path):
-    out, _ = emit(tmp_path, "--baseline-kind", "goldbach", "--goldbach-commit", COMMIT)
-    policy = AdmissionPolicy(out / "admission-policy.json")
-    assert "probes" not in json.loads((out / "admission-policy.json").read_text(encoding="utf-8"))
-    assert policy.goldbach is True
+def test_goldbach_flavor_emits_the_project_policy_the_host_accepts(tmp_path):
+    """The official-targets build is a project checkout now.
 
-
-def test_goldbach_policy_with_profiles_matches_the_host(tmp_path):
-    """A Goldbach policy carries no probes key, so the Host hashes the baseline alone."""
-    out, _ = emit(tmp_path, "--baseline-kind", "goldbach", "--goldbach-commit", COMMIT,
-                  "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
+    The generator used to emit a `goldbach_commit` baseline without probes, which
+    the merged `AdmissionPolicy` rejects outright; the flavor now produces the same
+    `project_revision` + `probes` policy and stays loadable.
+    """
+    out, _ = emit(tmp_path, "--baseline-kind", "goldbach", "--probe", "project=Mathlib")
     policy = AdmissionPolicy(out / "admission-policy.json")
-    runtime = json.loads((out / "runtime.json").read_text(encoding="utf-8"))
-    assert policy.goldbach is True
-    assert runtime["baseline_id"] == policy.baseline_id
-    assert policy.image_profiles[L1]["baseline_id"] == policy.baseline_id
-    assert policy.image_profiles[L1]["profile"] == "heavy"
+    assert policy.baseline["project_revision"] == COMMIT
+    assert policy.probes == {"project": ["Mathlib"]}
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    assert "| baseline kind | `goldbach` |" in summary and "goldbach_commit" not in summary
 
 
 def test_manifest_job_references_digests_never_tags():
@@ -140,9 +144,13 @@ def test_manifest_job_references_digests_never_tags():
     assert "BASIC_DIGEST" in env and "HEAVY_DIGEST" in env
     assert "BASIC_REF" not in env and "HEAVY_REF" not in env
     assert "@${BASIC_DIGEST}" in step["run"]
-    # Only the selected tier contributes a profile: an unapproved target is rejected.
-    assert '--image-profile "$heavy_ref=heavy"' in step["run"]
-    assert '--image-profile "$basic_ref=basic"' in step["run"]
+    # The policy declares no image list or profiles any more: only the selected
+    # runtime image is recorded, as hand-off metadata.
+    assert '--image-profile' not in step["run"] and '--worker-binding' not in step["run"]
+    assert '--runtime-tier "$RUNTIME_TIER"' in step["run"]
+    assert 'args+=(--l1 "$heavy_ref" --l2 "$heavy_ref")' in step["run"]
+    assert 'args+=(--l1 "$basic_ref")' in step["run"]
+    assert '--project-revision "$REVISION"' in step["run"]
 
 
 def test_release_tags_are_content_addressed_and_builds_use_the_sampled_revision():
@@ -309,48 +317,6 @@ def test_pipeline_rejects_a_toolchain_the_image_does_not_ship(tmp_path):
     assert mismatch.returncode != 0
     assert "deploy/Dockerfile.verifier builds v4.36.0" in mismatch.stderr
     assert "ARG LEAN_VERSION" in mismatch.stderr
-
-
-def test_worker_binding_authorizes_the_heavy_tier(tmp_path):
-    """Without a binding the Host degrades to basic even for a published heavy image."""
-    out, _ = emit(tmp_path, "--probe", "project=Mathlib",
-                  "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
-    plain = AdmissionPolicy(out / "admission-policy.json")
-    capabilities = {"modules_image": L1, "modules_baseline_id": plain.baseline_id,
-                    "module_builds": [f"Mathlib.Core@{MANIFEST_SHA}"], "modules": ["Mathlib.Core"]}
-    degraded = plain.authorized_environment("w1", "alice", capabilities)
-    assert degraded["profile"] == "basic" and degraded["modules"] == []
-    assert "退化为 basic" in (out / "summary.md").read_text(encoding="utf-8")
-
-    bound_out = tmp_path / "bound"
-    args = [sys.executable, str(MANIFEST), "--out-dir", str(bound_out),
-            "--lean-toolchain", "leanprover/lean4:v4.36.0",
-            "--lake-manifest-sha256", MANIFEST_SHA, "--project-revision", COMMIT,
-            "--l1", L1, "--probe", "project=Mathlib",
-            "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}",
-            "--worker-binding", f"w1=alice@{L1}"]
-    done = subprocess.run(args, capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0, done.stderr
-    bound = AdmissionPolicy(bound_out / "admission-policy.json")
-    authorized = bound.authorized_environment("w1", "alice", capabilities)
-    assert authorized is not None
-    assert authorized["profile"] == "heavy"
-    assert authorized["modules"] == [f"Mathlib.Core@{MANIFEST_SHA}"]
-    assert authorized["image"] == L1
-    # A different member may not borrow the binding.
-    assert bound.authorized_environment("w1", "bob", capabilities) is None
-
-
-@pytest.mark.parametrize("extra, message", [
-    (("--worker-binding", f"w1=alice@ghcr.io/other/img@sha256:{SHA}"), "not one of the approved"),
-    (("--worker-binding", f"bad worker=alice@{L1}"), "invalid worker id"),
-    (("--worker-binding", f"w1=@{L1}"), "invalid member id"),
-    (("--worker-binding", f"w1=alice@{L1}", "--worker-binding", f"w1=bob@{L1}"), "duplicate worker binding"),
-])
-def test_invalid_worker_bindings_exit_non_zero(tmp_path, extra, message):
-    _, done = emit(tmp_path, "--probe", "project=Mathlib", *extra, expect=2)
-    assert message in done.stderr
-
 
 
 def test_checker_accepts_the_shipped_dockerfile():

@@ -127,31 +127,38 @@ def test_local_missing_companion_object_stays_env_fault(tmp_path, monkeypatch, s
     assert result.retryable and result.diagnostic.startswith(PREFIX)
 
 
-@pytest.mark.parametrize(("returncode", "expected"), [(0, True), (1, False)])
-def test_docker_root_probe_uses_compile_image(monkeypatch, returncode, expected):
-    commands = []
+def test_root_probe_reads_the_local_package_root(tmp_path, monkeypatch):
+    """The compiler runs in this process, so the probe is a local file check.
 
-    def run(command, **kwargs):
-        commands.append(command)
-        return SimpleNamespace(returncode=returncode)
+    The sibling container that used to answer this probe is gone with the image
+    whitelist; nothing may shell out to docker any more.
+    """
+    library = tmp_path / ".lake/packages/mathlib/.lake/build/lib/lean"
+    library.mkdir(parents=True)
+    (library / "Mathlib.olean").touch()
+    path = str(library / (MODULE.replace(".", "/") + ".olean"))
 
-    monkeypatch.setattr(verifier.subprocess, "run", run)
-    path = f"/project/.lake/packages/mathlib/.lake/build/lib/lean/{MODULE.replace('.', '/')}.olean"
-    assert verifier.root_package_built(path, MODULE, docker=True, image="compile-image") is expected
-    assert "compile-image" in commands[0]
-    assert "/project/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean" in commands[0]
+    def fail(*args, **kwargs):
+        raise AssertionError("the root probe must not start a container")
+    monkeypatch.setattr(verifier.subprocess, "run", fail)
+    assert verifier.root_package_built(path, MODULE) is True
+    (library / "Mathlib.olean").unlink()
+    assert verifier.root_package_built(path, MODULE) is False
 
 
-def test_worker_advertises_root_package_check(monkeypatch):
+def test_worker_no_longer_advertises_root_package_check(monkeypatch):
+    """DEL-17: the always-true capability constants were removed from the heartbeat."""
     payloads = []
     monkeypatch.setattr(VerifierWorker, "_post", lambda self, path, payload, **kwargs: payloads.append(payload) or {})
-    monkeypatch.setattr("proofmesh.worker.project_inventory", lambda *args, **kwargs: {})
+    monkeypatch.setattr("proofmesh.worker.local_inventory", lambda *args, **kwargs: {})
     worker = VerifierWorker("http://127.0.0.1:1", backend="lean", l1_sandbox="none",
-                            unsafe_host_l1=True, selfcheck_interval=0)
+                            sandbox_external=True, selfcheck_interval=0)
 
     worker._send_heartbeat()
 
-    assert payloads[0]["capabilities"]["root_package_check"] is True
+    capabilities = payloads[0]["capabilities"]
+    assert "root_package_check" not in capabilities
+    assert "trusted_module_profiles" not in capabilities
 
 
 def test_host_reclassifies_legacy_missing_import_from_worker_inventory(db):

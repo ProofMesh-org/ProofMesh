@@ -1,4 +1,6 @@
 # Build with a clean, public-dependency-only Lake project as the context.
+# The Worker runs inside this image and compiles in-process, so the image is the
+# sandbox: no sibling `docker run`, and PROOFMESH_LEAN_PROJECT points at /project.
 FROM debian:bookworm-slim AS basic
 ARG LEAN_VERSION=4.36.0
 ARG TARGETARCH
@@ -26,6 +28,9 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
 ENV PATH=/opt/lean/bin:$PATH LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 RUN useradd -m -u 1000 verifier && install -d -o verifier -g verifier /project
 WORKDIR /project
+# In-place execution reads the pinned project from PROOFMESH_LEAN_PROJECT and keeps
+# module builds / overlay artifacts writable for the unprivileged worker user.
+ENV PROOFMESH_LEAN_PROJECT=/project
 COPY --chown=1000:1000 . .
 USER verifier
 RUN test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" \

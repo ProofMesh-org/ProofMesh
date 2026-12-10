@@ -118,16 +118,28 @@ def write_zip(modules, version, protocol):
 
 
 def runtime_argv(runtime):
-    """Turn runtime.images into the Worker CLI args without hard-coding digests."""
-    images = runtime.get("images") if isinstance(runtime, dict) else None
-    l1 = images.get("l1") if isinstance(images, dict) else None
-    if not l1:
-        return list(DEFAULT_ARGV)
-    argv = [*DEFAULT_ARGV, "--backend", "lean", "--l1-sandbox", "docker",
-            "--l1-image", str(l1), "--admission", "shared"]
-    l2 = images.get("l2")
-    if l2:
-        argv += ["--l2-image", str(l2)]
+    """Turn runtime metadata into the Worker CLI args.
+
+    The verifier image is now the execution environment: the bundle never puts
+    image digests (or the old docker sandbox flags) into its argv.  A
+    ``runtime.json`` may still describe the deployment; its ``backend`` and
+    ``tier`` become Worker flags, while ``runtime.images`` stays metadata in
+    worker-bundle.json for the Host to record and check the baseline against.
+    """
+    runtime = runtime if isinstance(runtime, dict) else {}
+    argv = list(DEFAULT_ARGV)
+    backend = runtime.get("backend")
+    if backend in ("lean", "mock"):
+        argv += ["--backend", backend]
+    elif backend == "docker" or runtime.get("images"):
+        # Docker was the sibling-container execution mode; the Worker inside the
+        # image still speaks the Lean backend.
+        argv += ["--backend", "lean"]
+    tier = runtime.get("tier")
+    if tier is not None:
+        if tier not in ("basic", "heavy"):
+            raise ValueError("runtime tier must be basic or heavy")
+        argv += ["--tier", str(tier)]
     return argv
 
 
@@ -136,7 +148,7 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, default=ROOT / "dist/worker")
     parser.add_argument("--worker-version")
     parser.add_argument("--runtime-json", type=Path,
-                        help="optional JSON with backend/toolchain/images; injects --l1-image/--l2-image")
+                        help="optional JSON with backend/tier; runtime.images stays bundle metadata and is never argv")
     parser.add_argument("--argv-json", type=Path,
                         help="optional JSON array overriding the Worker argv template")
     args = parser.parse_args(argv)
@@ -163,7 +175,10 @@ def main(argv=None):
                 or any(not isinstance(item, str) for item in worker_argv)):
             parser.error("--argv-json must be a non-empty JSON array of strings")
     elif runtime is not None:
-        worker_argv = runtime_argv(runtime)
+        try:
+            worker_argv = runtime_argv(runtime)
+        except ValueError as exc:
+            parser.error(str(exc))
     else:
         worker_argv = list(DEFAULT_ARGV)
     data = write_zip(modules, version, protocol)
