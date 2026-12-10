@@ -8,6 +8,8 @@ on:
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
       - 'proofmesh/broadcasts.py'
+      - 'proofmesh/db.py'
+      - 'proofmesh/pg.py'
       - 'proofmesh/migrations.py'
   pull_request:
     paths:
@@ -16,6 +18,8 @@ on:
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
       - 'proofmesh/broadcasts.py'
+      - 'proofmesh/db.py'
+      - 'proofmesh/pg.py'
       - 'proofmesh/migrations.py'
   workflow_dispatch:
 

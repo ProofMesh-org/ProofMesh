@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import broadcasts, goldbach_policy, migrations
-from .attribution import canonical_member
 from .pg import (
     PG_HELPER_FUNCTIONS,
     PGConnection,
@@ -18,12 +17,51 @@ from .pg import (
     validate_schema_name,
 )
 from .schema import SCHEMA
-# Re-exported for cli, rpc and service, which import the status tuple from this module.
+# Re-exported for callers importing the status tuple from this module.
 from .schema.collaboration import REPLAN_PROPOSAL_STATUSES
-from .submissions import mark_job_submission
 from .timeouts import configured_timeout
 from .verifier_contract import VerifyResult, apply_execution_class
 from .verifier_health import log_event, record_event
+
+
+def canonical_member(agent_id: str) -> str:
+    return agent_id.split(":", 1)[0].strip()
+
+
+def _mark_job_submission(conn, job_id, state, error=""):
+    """Update an in-flight submission for a particular worker job."""
+    conn.execute("""UPDATE submission_attempts SET state=?,error=?,updated_at=?
+        WHERE state IN ('QUEUED','RUNNING')
+          AND (operation,member_id,agent_id,node_id,lease_epoch,submission_id,request_digest) =
+            (SELECT submission_operation,submission_member_id,submission_agent_id,node_id,
+                    submission_lease_epoch,submission_id,submission_request_digest
+             FROM verification_jobs WHERE job_id=?)""", (state, error[:512], time.time(), job_id))
+
+
+_GATEWAY_ORDER_SQL = """(EXISTS (SELECT 1 FROM exploration_events origin WHERE origin.work_id=w.work_id
+    AND origin.kind='goldbach_issued') OR
+    (w.planner_agent='goldbach-gateway:auto' AND w.delegated_by!='goldbach-gateway'))"""
+_ORDER_TASK_AVAILABLE_SQL = f"""(t.status='ACTIVE' OR
+    (t.status='GOLDBACH_STANDBY' AND NOT {_GATEWAY_ORDER_SQL}))"""
+
+
+def _reclaim_expired_explorations(conn, now=None):
+    """Persist cleanup for leases and targets that can no longer execute."""
+    now = time.time() if now is None else now
+    stale_target = """EXISTS (SELECT 1 FROM nodes n WHERE n.node_id=w.node_id
+        AND (n.version!=w.version OR n.status IN ('VERIFIED','PRUNED')))"""
+    unavailable_task = f"""NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id=w.task_id
+        AND {_ORDER_TASK_AVAILABLE_SQL})"""
+    grant_expired = """w.operations!='[]' AND w.created_at+60*w.minutes<=:now"""
+    lease_expired = """w.status='LEASED' AND COALESCE(w.expires_at,0)<=:now"""
+    return conn.execute(f"""UPDATE explorations AS w SET status=CASE
+        WHEN {stale_target} OR {unavailable_task} THEN 'SUPERSEDED'
+        WHEN w.status IN ('OPEN','LEASED','BUDGET_EXHAUSTED') AND {grant_expired} THEN 'GRANT_EXPIRED'
+        WHEN {lease_expired} THEN 'OPEN'
+        ELSE w.status END
+        WHERE w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
+          AND ({stale_target} OR {unavailable_task} OR {grant_expired} OR {lease_expired})""",
+        {"now": now}).rowcount
 
 
 # A worker that loses this many leases in a row is paused briefly before claiming again.
@@ -251,7 +289,7 @@ def defer_verification(conn, job_id, result):
         worker_admission=NULL,claim_id=NULL,started_at=NULL,lease_expires_at=NULL,affinity_until=NULL,expires_at=NULL,
         execution_class='ENV_FAULT',result_json=%s WHERE job_id=%s""",
         (json.dumps(result.receipt()), job_id))
-    mark_job_submission(conn, job_id, "QUEUED")
+    _mark_job_submission(conn, job_id, "QUEUED")
 
 
 def finish_verification_failure(conn, job_id, now, backend, reason, *, completion_digest=None):
@@ -290,7 +328,7 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
     conn.execute("""UPDATE verification_jobs SET status=%s,source='',completed_at=%s,result_json=%s,
         completion_digest=%s,execution_class=%s WHERE job_id=%s""",
         (status, now, json.dumps(result.receipt()), completion_digest, result.execution_class, job_id))
-    mark_job_submission(conn, job_id, "FAILED", reason)
+    _mark_job_submission(conn, job_id, "FAILED", reason)
     return result
 
 
@@ -483,8 +521,7 @@ class ProofMeshDB:
         with self.transaction() as conn:
             now = time.time() if now is None else now
             broadcasts.apply_grace(conn, now)
-            from .exploration import reclaim_expired_explorations
-            expired_explorations = reclaim_expired_explorations(conn, now)
+            expired_explorations = _reclaim_expired_explorations(conn, now)
             expired = conn.execute("""
                 SELECT node_id, lease_epoch, claimed_by,
                        CASE WHEN lease_expires_at = initial_activity_deadline_at
@@ -566,7 +603,7 @@ class ProofMeshDB:
                              (max(0, now - job["started_at"]) if job["started_at"] is not None else None,
                               job["job_id"], job["attempts"]))
                 if job["can_retry"]:
-                    mark_job_submission(conn, job["job_id"], "QUEUED")
+                    _mark_job_submission(conn, job["job_id"], "QUEUED")
             conn.execute("""UPDATE verification_attempts SET expired=1,finished_at=%s,execution_class='TRANSPORT',
                 retryable=1,counts_toward_job_outcome=0
                 WHERE (job_id,epoch) IN (SELECT job_id,lease_epoch FROM verification_jobs

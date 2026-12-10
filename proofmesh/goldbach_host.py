@@ -15,10 +15,9 @@ from enum import Enum
 from urllib.error import HTTPError, URLError
 
 from . import goldbach_policy
-from .admin import GITHUB_LOGIN
+from .goldbach_runtime import CATALOGUE_PAUSE_TAG, GITHUB_LOGIN
+from .goldbach_runtime import GOLDBACH_GAP_ID as GAP
 from .local_config import StaleSetting
-from .service import CATALOGUE_PAUSE_TAG
-from .service import GOLDBACH_GAP_ID as GAP
 
 GATEWAY_STATES = {
     "claiming",

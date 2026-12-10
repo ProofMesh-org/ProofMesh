@@ -16,7 +16,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 </details>
 
-本仓发布 Host 引擎和 Verifier Worker。Host 使用 Python 3.11+、PostgreSQL 与 `psycopg` 3，为独立 Web、成员客户端和 Worker 提供 HTTP、MCP、OAuth 与验证队列。浏览器页面由 [proofmesh-web](https://github.com/ProofMesh-org/proofmesh-web) 承接，成员安装器、Agent 配置和远程 stdio 代理由 [proofmesh-client](https://github.com/ProofMesh-org/ProofMesh-client) 承接。
+本仓发布核心控制面与验证运行时：控制面采用 Rust (`rust/crates/pm-host`) + PostgreSQL 16，Python 侧仅保留独立 Verifier Worker (`worker.pyz`)、PostgreSQL 16 Schema/迁移引导与 Goldbach 外联同步网关。浏览器页面由 [proofmesh-web](https://github.com/ProofMesh-org/proofmesh-web) 承接，成员安装器、Agent 配置和远程 stdio 代理由 [proofmesh-client](https://github.com/ProofMesh-org/ProofMesh-client) 承接。
 
 ## 文档导航
 
@@ -35,13 +35,19 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 ## 运行引擎
 
 ```sh
-python -m pip install -e .
-# 指向已创建的演示数据库；账号需要建 schema 和表的权限
+# 1. 初始化 PostgreSQL 16 Schema（需建 schema 和表的权限）
 export PROOFMESH_DATABASE_URL=postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
-proofmesh-server --host 127.0.0.1 --seed-demo --verifier-backend mock
+python -m pip install -e .
+proofmesh db-init
+
+# 2. 启动 Rust Host 控制面
+cargo run --manifest-path rust/Cargo.toml -p pm-host
+
+# 3. 构建独立 Verifier Worker 制品
+python scripts/build_worker.py --out dist/worker
 ```
 
-本地健康检查为 `GET http://127.0.0.1:8765/api/health`。MCP 使用 `POST /mcp`。运行 `python examples/run_demo.py` 可在临时 Host 上验证从认领到证明合并的流程。
+本地健康检查为 `GET http://127.0.0.1:8765/api/health`，MCP 使用 `POST /mcp`。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
 
 同域部署时，将 `PROOFMESH_WEB_UPSTREAM` 指向独立 Web 服务。需要成员安装入口时，将同一 Client 发布版的两个安装脚本、zipapp 与摘要放在同一目录，通过 Host 的 `--client-artifacts-dir` 提供。GitHub 登录的 `PROOFMESH_ORIGIN` 使用团队对外 HTTPS 来源。参见 [Caddy 配置](deploy/Caddyfile.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
 

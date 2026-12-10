@@ -24,7 +24,6 @@ from urllib.error import HTTPError, URLError
 
 from . import goldbach_policy
 from .admission import digest, validate_host_url
-from .cli import atomic_write, request_json
 from .db import ProofMeshDB
 from .goldbach import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_host import (
@@ -41,9 +40,9 @@ from .goldbach_host import (
     make_idempotency_key,
     validate_gateway_transition,
 )
+from .goldbach_runtime import atomic_write, clean_peer_text, request_json
 from .http_transport import build_opener
 from .import_gap import NoRedirect, public_gap
-from .invites import clean_peer_text
 from .local_config import StaleSetting
 
 UPSTREAM = "https://github.com/CGandGameEngineLearner/goldbach-proofs.git"

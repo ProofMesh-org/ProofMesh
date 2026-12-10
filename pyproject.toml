@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "proofmesh"
 version = "2.14.0"
-description = "ProofMesh Host engine and verifier worker for collaborative Lean 4 theorem proving"
+description = "ProofMesh Rust Host control plane, verifier worker, PG schema bootstrap, and Goldbach sync"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -17,19 +17,12 @@ dev = ["pytest>=8.0", "pyyaml>=6.0"]
 
 [project.scripts]
 proofmesh = "proofmesh.cli:main"
-proofmesh-host-upgrade = "proofmesh.host_upgrade:main"
-proofmesh-server = "proofmesh.server:main"
 proofmesh-goldbach-sync = "proofmesh.goldbach_sync:main"
 proofmesh-import-gap = "proofmesh.import_gap:main"
-
-[tool.setuptools.package-data]
-proofmesh = ["DECOMPOSITION_GUIDE.md", "export_signatures.lean"]
 
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]
 
 [tool.pytest.ini_options]
-markers = ["uses_real_service: uses the real_service fixture to compile with Lean and Lake"]
 testpaths = ["tests"]
 pythonpath = ["."]
-

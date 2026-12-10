@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
-from . import exploration, goldbach_policy
+from . import goldbach_policy, goldbach_runtime as exploration
 from .db import ProofMeshDB
 from .goldbach_host import (
     GoldbachOutboxStore,
@@ -27,21 +27,22 @@ from .goldbach_host import (
     list_priority_sync_tasks,
     make_idempotency_key,
 )
-from .http_transport import build_opener
-from .import_gap import NoRedirect, normalize_goldbach_statement, public_gap
-from .invites import member_identifier
-from .pg import DBError
-from .service import (
+from .goldbach_runtime import (
+    GoldbachSyncRuntime,
     InvalidFrozenTemplate,
-    ProofMeshService,
     authenticated_as,
     insert_task,
     latest_host_blocker,
+    member_identifier,
     modules,
     root_template,
     task_identifier,
+    verification_overlays,
+    verification_priority,
 )
-from .verifier_pool import verification_overlays, verification_priority
+from .http_transport import build_opener
+from .import_gap import NoRedirect, normalize_goldbach_statement, public_gap
+from .pg import DBError
 
 DIRECTIONS = (
     "Identify a useful intermediate lemma for this frozen goal and check its Lean signature. Share evidence with the Prover.",
@@ -1002,7 +1003,7 @@ def main(argv=None):
     with closing(ProofMeshDB(args.db)) as db:
         from .executor import local_verifier
 
-        service = ProofMeshService(db, local_verifier(args.backend))
+        service = GoldbachSyncRuntime(db, local_verifier(args.backend))
         while True:
             try:
                 config = json.loads(args.config.read_text())

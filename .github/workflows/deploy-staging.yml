@@ -31,6 +31,7 @@ jobs:
           --health-retries=10
     env:
       PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
+      PROOFMESH_REQUIRE_PG_TEST: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,11 +40,13 @@ jobs:
       - name: Install runtime dependencies
         run: |
           ldconfig -p | grep -q libpq || (sudo apt-get update && sudo apt-get install -y --no-install-recommends libpq5)
-          python -m pip install "psycopg>=3.2"
-      - name: Run smoke test
-        run: python -m proofmesh.cli smoke-test --backend mock
-      - name: Run demo walkthrough
-        run: python examples/run_demo.py --verifier-backend mock
+          python -m pip install pytest "psycopg>=3.2"
+      - name: Run core contract and schema checks
+        run: pytest -q
+      - name: Build worker artifact and verify Rust layer boundaries
+        run: |
+          python scripts/build_worker.py --out "$RUNNER_TEMP/worker-staging"
+          python scripts/check_rust_layers.py
 
   deploy:
     needs: verify
