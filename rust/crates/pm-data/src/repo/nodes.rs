@@ -81,7 +81,8 @@ fn decode_json_vec(raw: &str) -> Result<Vec<String>, DataError> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str(raw).map_err(|e| DataError::Decode(format!("invalid JSON string list: {e}")))
+    serde_json::from_str(raw)
+        .map_err(|e| DataError::Decode(format!("invalid JSON string list: {e}")))
 }
 
 fn decode_claimed_lease(row: &PgRow) -> Result<ClaimedNodeLease, DataError> {
@@ -238,14 +239,16 @@ impl NodeWriteRepository for PgRepositories {
             || dispatch_enabled == 0
             || task_tags.iter().any(|t| t == PAUSED_TAG)
         {
-            return Err(DataError::Conflict("task dispatch is disabled or paused".into()));
+            return Err(DataError::Conflict(
+                "task dispatch is disabled or paused".into(),
+            ));
         }
         if dispatch_paused != 0 {
             return Err(DataError::Conflict("node dispatch is paused".into()));
         }
 
-        let expired_lease = node_status == "LEASED"
-            && lease_expires_at.is_some_and(|exp| exp <= req.now);
+        let expired_lease =
+            node_status == "LEASED" && lease_expires_at.is_some_and(|exp| exp <= req.now);
         if node_status != "OPEN" && !expired_lease {
             return Err(DataError::Conflict(format!(
                 "node {} is not claimable (status={})",
@@ -322,8 +325,12 @@ impl NodeWriteRepository for PgRepositories {
             .execute(&mut *tx)
             .await?;
 
-        emit_notify(&mut tx, &self.notify_channel, &format!("node_claimed:{}", lease.node_id))
-            .await?;
+        emit_notify(
+            &mut tx,
+            &self.notify_channel,
+            &format!("node_claimed:{}", lease.node_id),
+        )
+        .await?;
         tx.commit().await?;
         Ok(lease)
     }
@@ -388,8 +395,12 @@ impl NodeWriteRepository for PgRepositories {
             .execute(&mut *tx)
             .await?;
 
-        emit_notify(&mut tx, &self.notify_channel, &format!("node_claimed:{}", lease.node_id))
-            .await?;
+        emit_notify(
+            &mut tx,
+            &self.notify_channel,
+            &format!("node_claimed:{}", lease.node_id),
+        )
+        .await?;
         tx.commit().await?;
         Ok(Some(lease))
     }
@@ -675,7 +686,10 @@ impl NodeWriteRepository for PgRepositories {
                 .await?;
         }
 
-        let total_tokens = req.input_tokens.max(0).saturating_add(req.output_tokens.max(0));
+        let total_tokens = req
+            .input_tokens
+            .max(0)
+            .saturating_add(req.output_tokens.max(0));
         if req.release {
             sqlx::query(CLOSE_SESSION_ON_CHECKPOINT_RELEASE)
                 .bind(req.now)
@@ -896,11 +910,10 @@ impl NodeWriteRepository for PgRepositories {
 
     async fn post_note(&self, req: &PostNoteRequest) -> Result<TaskNoteRecord, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let task_exists: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM tasks WHERE task_id = $1")
-                .bind(&req.task_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let task_exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE task_id = $1")
+            .bind(&req.task_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         if task_exists.is_none() {
             return Err(DataError::NotFound(format!("task {}", req.task_id)));
         }

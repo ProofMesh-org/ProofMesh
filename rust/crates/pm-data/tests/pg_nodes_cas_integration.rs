@@ -240,17 +240,21 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         request_digest: Some("digest_aaa".into()),
         now: now + 20.0,
     };
-    let cp1 = repo.save_checkpoint(&cp_req).await.expect("first checkpoint");
+    let cp1 = repo
+        .save_checkpoint(&cp_req)
+        .await
+        .expect("first checkpoint");
     assert!(cp1.released);
     assert!(!cp1.replayed);
     assert_eq!(cp1.status, "OPEN");
 
     // Verify PG trigger `clear_participant_budget` automatically nulled `initial_activity_deadline_at`.
-    let init_after: Option<f64> =
-        sqlx::query_scalar("SELECT initial_activity_deadline_at FROM nodes WHERE node_id = 'race_node'")
-            .fetch_one(pool.pool())
-            .await
-            .expect("query budget column");
+    let init_after: Option<f64> = sqlx::query_scalar(
+        "SELECT initial_activity_deadline_at FROM nodes WHERE node_id = 'race_node'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .expect("query budget column");
     assert!(
         init_after.is_none(),
         "clear_participant_budget trigger must null initial_activity_deadline_at on release"

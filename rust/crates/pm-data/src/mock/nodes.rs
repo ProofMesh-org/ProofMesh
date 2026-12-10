@@ -191,7 +191,9 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 .ok_or_else(|| DataError::NotFound(format!("task {}", node.task_id)))?;
 
             if !Self::schedule_permits(state, &task.task_id) {
-                return Err(DataError::Conflict("dispatch restricted by schedule".into()));
+                return Err(DataError::Conflict(
+                    "dispatch restricted by schedule".into(),
+                ));
             }
             if task.status != "ACTIVE"
                 || !task.dispatch_enabled
@@ -202,8 +204,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             if node.dispatch_paused {
                 return Err(DataError::Conflict("node dispatch paused".into()));
             }
-            let expired = node.status == "LEASED"
-                && node.lease_expires_at.is_some_and(|e| e <= req.now);
+            let expired =
+                node.status == "LEASED" && node.lease_expires_at.is_some_and(|e| e <= req.now);
             if node.status != "OPEN" && !expired {
                 return Err(DataError::Conflict("node already leased or closed".into()));
             }
@@ -269,7 +271,11 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 }
                 candidates.push((task.priority, node.seq, node.node_id.clone()));
             }
-            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
             let Some((_, _, chosen_id)) = candidates.first().cloned() else {
                 return Ok(None);
             };

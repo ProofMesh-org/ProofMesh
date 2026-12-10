@@ -206,7 +206,10 @@ fn resolve_agent_id(session: &McpSession, args: &Value) -> Result<String, (i64, 
                 return Err((-32602, "agent_id must be a string".into()));
             };
             if supplied_str != inst_agent {
-                return Err((-32003, "agent_id does not match this Prover instance".into()));
+                return Err((
+                    -32003,
+                    "agent_id does not match this Prover instance".into(),
+                ));
             }
         }
         return Ok(inst_agent.clone());
@@ -223,7 +226,10 @@ fn resolve_agent_id(session: &McpSession, args: &Value) -> Result<String, (i64, 
     if let Some(ref member_id) = session.auth.member_id {
         let prefix = format!("{member_id}:");
         if agent != member_id && !agent.starts_with(&prefix) {
-            return Err((-32003, "agent_id does not belong to authenticated member".into()));
+            return Err((
+                -32003,
+                "agent_id does not belong to authenticated member".into(),
+            ));
         }
     }
     Ok(agent.to_string())
@@ -355,7 +361,11 @@ impl<R: NodeWriteRepository> McpService<R> {
 
         // Strict RBAC / delegation boundaries matching `proofmesh/rpc.py:444-462`.
         if session.is_instance() && !is_prover_tool(tool_name) {
-            return rpc_error(rpc_id, -32003, "instance credential restricted to Prover tools");
+            return rpc_error(
+                rpc_id,
+                -32003,
+                "instance credential restricted to Prover tools",
+            );
         }
         if session.handoff_only {
             let valid_handoff = tool_name == "list_exploration"
@@ -375,12 +385,20 @@ impl<R: NodeWriteRepository> McpService<R> {
                 && (!is_scoped_research_tool(tool_name)
                     || args.get("work_id").and_then(Value::as_i64) != Some(work_id))
             {
-                return rpc_error(rpc_id, -32003, "delegated credential restricted to its work item");
+                return rpc_error(
+                    rpc_id,
+                    -32003,
+                    "delegated credential restricted to its work item",
+                );
             }
             if tool_name == "apply_exploration_candidate"
                 && matches!(args.get("epoch"), None | Some(Value::Null))
             {
-                return rpc_error(rpc_id, -32003, "delegated execution requires its lease epoch");
+                return rpc_error(
+                    rpc_id,
+                    -32003,
+                    "delegated execution requires its lease epoch",
+                );
             }
         }
         let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
@@ -405,7 +423,10 @@ impl<R: NodeWriteRepository> McpService<R> {
             };
         }
 
-        match self.execute_native_tool(session, tool_name, &args, now).await {
+        match self
+            .execute_native_tool(session, tool_name, &args, now)
+            .await
+        {
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
             Err(NativeToolError::Domain(err)) => tool_error(rpc_id, err.to_string()),
@@ -601,10 +622,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                 }
                 let lease_epoch = optional_i32(args, "lease_epoch")?;
                 let expected_version = optional_i32(args, "version")?;
-                let release = args
-                    .get("release")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let release = args.get("release").and_then(Value::as_bool).unwrap_or(true);
                 let submission_id = optional_str(args, "submission_id").map(str::to_string);
                 let request_digest = submission_id
                     .as_ref()
@@ -628,16 +646,12 @@ impl<R: NodeWriteRepository> McpService<R> {
                         lean_error_digest: optional_str(args, "lean_error_digest")
                             .unwrap_or("")
                             .into(),
-                        verifiable_fact: optional_str(args, "verifiable_fact")
-                            .unwrap_or("")
-                            .into(),
+                        verifiable_fact: optional_str(args, "verifiable_fact").unwrap_or("").into(),
                         recommended_action: optional_str(args, "recommended_action")
                             .unwrap_or("")
                             .into(),
                         compiler_fact: optional_str(args, "compiler_fact").unwrap_or("").into(),
-                        compiler_digest: optional_str(args, "compiler_digest")
-                            .unwrap_or("")
-                            .into(),
+                        compiler_digest: optional_str(args, "compiler_digest").unwrap_or("").into(),
                         release,
                         submission_id,
                         request_digest,
@@ -651,7 +665,9 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let task_id = required_str(args, "task_id")?;
                 let content = required_str(args, "content")?;
                 if content.len() > 4096 {
-                    return Err(DomainError::BadRequest("note content exceeds 4096 bytes".into()).into());
+                    return Err(
+                        DomainError::BadRequest("note content exceeds 4096 bytes".into()).into(),
+                    );
                 }
                 let kind = optional_str(args, "kind").unwrap_or("proof_idea");
                 if !NOTE_KINDS.contains(&kind) {

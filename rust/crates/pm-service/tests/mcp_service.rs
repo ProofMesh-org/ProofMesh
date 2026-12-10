@@ -332,11 +332,15 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
             "submission_id": "cp-sub-1"
         }
     }});
-    let cp1 = tool_json(&unwrap_reply(svc.dispatch(&prover, &cp_call, now + 20.0).await));
+    let cp1 = tool_json(&unwrap_reply(
+        svc.dispatch(&prover, &cp_call, now + 20.0).await,
+    ));
     assert_eq!(cp1["released"], true);
     assert_eq!(cp1["replayed"], false);
 
-    let cp2 = tool_json(&unwrap_reply(svc.dispatch(&prover, &cp_call, now + 25.0).await));
+    let cp2 = tool_json(&unwrap_reply(
+        svc.dispatch(&prover, &cp_call, now + 25.0).await,
+    ));
     assert_eq!(cp2["replayed"], true);
     assert_eq!(cp2["lease_epoch"], 1);
 
