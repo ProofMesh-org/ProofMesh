@@ -116,6 +116,6 @@ LEFT JOIN github_members m USING(github_id)
 WHERE d.token_hash = $1";
 
 const PROVER_INSTANCE: &str = "
-SELECT member_id, slot, agent_id, issuer_hash, last_seen_at
+SELECT member_id, slot, agent_id, enabled, issuer_hash, last_seen_at
 FROM prover_instances
-WHERE session_hash = $1 AND enabled = 1";
+WHERE session_hash = $1";

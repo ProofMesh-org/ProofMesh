@@ -29,8 +29,7 @@ pub struct MockState {
     pub github_members: Vec<GitHubMemberRecord>,
     pub github_sessions: BTreeMap<String, GitHubSessionRecord>,
     pub github_devices: BTreeMap<String, GitHubDeviceRecord>,
-    /// Instance and enabled flag.
-    pub prover_instances: BTreeMap<String, (ProverInstanceRecord, bool)>,
+    pub prover_instances: BTreeMap<String, ProverInstanceRecord>,
     fault: Option<DataError>,
 }
 
@@ -379,11 +378,6 @@ impl AuthRepository for MockRepo {
         &self,
         session_hash: &str,
     ) -> Result<Option<ProverInstanceRecord>, DataError> {
-        self.read(|s| {
-            s.prover_instances
-                .get(session_hash)
-                .filter(|(_, enabled)| *enabled)
-                .map(|(r, _)| r.clone())
-        })
+        self.read(|s| s.prover_instances.get(session_hash).cloned())
     }
 }

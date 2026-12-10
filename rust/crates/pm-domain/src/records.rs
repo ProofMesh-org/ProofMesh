@@ -88,8 +88,8 @@ pub struct RecentVerificationRecord {
     pub ok: bool,
     pub guard_ok: bool,
     pub duration_ms: i64,
-    /// Unix seconds, or zero when the storage schema has no run timestamp.
-    pub created_at: f64,
+    /// Unix seconds when available; `None` because the canonical `verifications` table has no timestamp column.
+    pub created_at: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -230,6 +230,7 @@ pub struct ProverInstanceRecord {
     pub member_id: String,
     pub slot: i32,
     pub agent_id: String,
+    pub enabled: bool,
     pub issuer_hash: Option<String>,
     pub last_seen_at: Option<f64>,
 }

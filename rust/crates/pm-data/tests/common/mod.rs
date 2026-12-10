@@ -150,7 +150,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             ok: true,
             guard_ok: true,
             duration_ms: 41,
-            created_at: 0.
+            created_at: None
         }]
     );
     assert_eq!(
@@ -257,9 +257,20 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             member_id: "Ada".into(),
             slot: 1,
             agent_id: "Ada:1".into(),
+            enabled: true,
             issuer_hash: Some("device".into()),
             last_seen_at: Some(90.)
         })
     );
-    assert!(repo.prover_instance("disabled").await.unwrap().is_none());
+    assert_eq!(
+        repo.prover_instance("disabled").await.unwrap(),
+        Some(ProverInstanceRecord {
+            member_id: "Ada".into(),
+            slot: 2,
+            agent_id: "Ada:2".into(),
+            enabled: false,
+            issuer_hash: Some("device".into()),
+            last_seen_at: Some(89.)
+        })
+    );
 }

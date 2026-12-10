@@ -147,7 +147,7 @@ ORDER BY worker_id";
 
 const RECENT_VERIFICATIONS: &str = "
 SELECT v.run_id, v.node_id, n.task_id, v.tier, v.backend, v.ok, v.guard_ok, v.duration_ms,
-    0::float8 AS created_at
+    NULL::float8 AS created_at
 FROM verifications v JOIN nodes n USING(node_id)
 ORDER BY v.run_id DESC
 LIMIT 12";

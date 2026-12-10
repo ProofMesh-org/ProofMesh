@@ -259,6 +259,7 @@ impl DecodeRow for ProverInstanceRecord {
             member_id: row.try_get("member_id")?,
             slot: row.try_get("slot")?,
             agent_id: row.try_get("agent_id")?,
+            enabled: row.try_get::<i32, _>("enabled")? != 0,
             issuer_hash: row.try_get("issuer_hash")?,
             last_seen_at: row.try_get("last_seen_at")?,
         })

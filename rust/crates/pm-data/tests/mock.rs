@@ -158,7 +158,7 @@ async fn mock_read_contract() {
             ok: true,
             guard_ok: true,
             duration_ms: 41,
-            created_at: 0.,
+            created_at: None,
         });
         for (node, outcome, end, last, active) in [
             ("done", "VERIFIED", Some(88.), 88., 6.),
@@ -259,17 +259,28 @@ async fn mock_read_contract() {
                 member: None,
             },
         );
-        let instance = ProverInstanceRecord {
-            member_id: "Ada".into(),
-            slot: 1,
-            agent_id: "Ada:1".into(),
-            issuer_hash: Some("device".into()),
-            last_seen_at: Some(90.),
-        };
-        s.prover_instances
-            .insert("instance".into(), (instance.clone(), true));
-        s.prover_instances
-            .insert("disabled".into(), (instance, false));
+        s.prover_instances.insert(
+            "instance".into(),
+            ProverInstanceRecord {
+                member_id: "Ada".into(),
+                slot: 1,
+                agent_id: "Ada:1".into(),
+                enabled: true,
+                issuer_hash: Some("device".into()),
+                last_seen_at: Some(90.),
+            },
+        );
+        s.prover_instances.insert(
+            "disabled".into(),
+            ProverInstanceRecord {
+                member_id: "Ada".into(),
+                slot: 2,
+                agent_id: "Ada:2".into(),
+                enabled: false,
+                issuer_hash: Some("device".into()),
+                last_seen_at: Some(89.),
+            },
+        );
     });
     common::check(&repo).await;
 }
