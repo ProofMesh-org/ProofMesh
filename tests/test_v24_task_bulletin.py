@@ -178,23 +178,20 @@ def test_validation_and_atomic_capacity(service, tmp_path):
     assert service.post_note("other", "independent")["ok"]
 
 
-def test_cli_local_and_http(service, tmp_path, capsys, monkeypatch):
-    keys, tokens = roster(bob="prover")
-    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
-    with team_server(service, tokens) as base:
-        for source, author in ((["--db", str(tmp_path / "notes.db")], "planner"), (["--url", base], "bob")):
-            opts = [*source, "--task-id", "tree", "--kind", "blocker", "--node-id", "tree0", "--json"]
-            assert cli.main(["notes", "post", *opts, "--content", "需要引理"]) == 0
-            note = json.loads(capsys.readouterr().out)["note"]
-            assert note["author_member"] == author and note["content"] == "需要引理"
-            assert cli.main(["notes", "list", *opts, "--limit", "1", "--since-id", str(note["note_id"] - 1)]) == 0
-            assert unpack_notes(json.loads(capsys.readouterr().out)) == [note]
-        static = secrets.token_hex(24)
-        monkeypatch.setenv("PROOFMESH_TOKENS", json.dumps({static: {"role": "prover", "member_id": "x"}}))
-        assert cli.main(["notes", "post", "--db", str(tmp_path / "notes.db"),
-                         "--task-id", "tree", "--content", static]) == 1
-        error = capsys.readouterr().err
-        assert "credential" in error and static not in error
+def test_cli_local_notes(service, tmp_path, capsys, monkeypatch):
+    source = ["--db", str(tmp_path / "notes.db")]
+    opts = [*source, "--task-id", "tree", "--kind", "blocker", "--node-id", "tree0", "--json"]
+    assert cli.main(["notes", "post", *opts, "--content", "需要引理"]) == 0
+    note = json.loads(capsys.readouterr().out)["note"]
+    assert note["author_member"] == "planner" and note["content"] == "需要引理"
+    assert cli.main(["notes", "list", *opts, "--limit", "1", "--since-id", str(note["note_id"] - 1)]) == 0
+    assert unpack_notes(json.loads(capsys.readouterr().out)) == [note]
+    static = secrets.token_hex(24)
+    monkeypatch.setenv("PROOFMESH_TOKENS", json.dumps({static: {"role": "prover", "member_id": "x"}}))
+    assert cli.main(["notes", "post", "--db", str(tmp_path / "notes.db"),
+                     "--task-id", "tree", "--content", static]) == 1
+    error = capsys.readouterr().err
+    assert "credential" in error and static not in error
 
 
 def test_migration_preserves_task_notes_and_presence(tmp_path):

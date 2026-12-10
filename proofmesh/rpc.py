@@ -1,4 +1,4 @@
-"""Shared stateless JSON-RPC dispatcher for HTTP and stdio."""
+"""Shared stateless JSON-RPC dispatcher for Host MCP over HTTP."""
 
 import hashlib
 import inspect

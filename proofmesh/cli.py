@@ -1,7 +1,6 @@
 """Operator commands for a local or HTTP ProofMesh blackboard."""
 
 import argparse
-import base64
 import json
 import math
 import os
@@ -17,12 +16,12 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from . import __version__, goldbach, import_gap, server, updater, worker
+from . import __version__, import_gap, server, updater, worker
 from .http_transport import build_opener
-from .admission import IMAGE, digest, validate_host_url
+from .admission import IMAGE, validate_host_url
 from .dispatch_trial import analyze_trial
 from .dispatch_replay import replay_dispatch
 from .attribution import normalize_model_id
@@ -188,36 +187,6 @@ def request_json(args, path, data=None):
         return json.load(response)
 
 
-def task_certificate(args):
-    validate_host_url(args.url, secure_for="certificate access")
-    path = "/api/tasks/" + quote(args.task_id, safe="") + "/certificate"
-    if args.retry:
-        print_json(request_json(args, path + "/retry", {}))
-        return
-    result = request_json(args, path + ("?download=1" if args.out_dir else ""))
-    if args.out_dir and result["status"] == "READY":
-        source = result.pop("lean").encode("utf-8")
-        proof = base64.b64decode(result.pop("kproof"), validate=True)
-        statement = result.pop("statement")
-        if (digest(source) != result["source_sha256"] or digest(proof) != result["kproof_sha256"]
-                or not proof.startswith(goldbach.KPROOF_MAGIC)):
-            raise ValueError("certificate bundle digest or format mismatch")
-        destination = args.out_dir
-        if destination.exists() or destination.is_symlink():
-            raise FileExistsError("certificate output directory already exists")
-        with tempfile.TemporaryDirectory(prefix=".proofmesh-", dir=destination.parent) as temporary:
-            bundle = Path(temporary) / "bundle"
-            bundle.mkdir(mode=0o700)
-            (bundle / "proof.lean").write_bytes(source)
-            (bundle / "proof.kproof").write_bytes(proof)
-            (bundle / "statement.txt").write_bytes(statement.encode("utf-8"))
-            (bundle / "manifest.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            bundle.rename(destination)
-        result["out_dir"] = str(destination)
-    print_json(result)
-    return int(args.out_dir is not None and result["status"] != "READY")
-
-
 def verifier_check(args):
     if not IMAGE.fullmatch(args.image):
         raise ValueError("expected a verifier image pinned by SHA-256")
@@ -269,16 +238,10 @@ def notes(args):
     options = {key: getattr(args, key) for key in ("kind", "node_id", "content", "limit", "since_id")
                if getattr(args, key, None) is not None}
     post = args.action == "post"
-    if args.url:
-        path = "/api/tasks/" + quote(args.task_id, safe="") + "/notes"
-        if not post and options:
-            path += "?" + urlencode(options)
-        result = request_json(args, path, options if post else None)
-    else:
-        with closing(ProofMeshDB(args.db, must_exist=True)) as db:
-            service = ProofMeshService(db, Verifier("mock"))
-            method = service.post_note if post else service.list_notes
-            result = method(args.task_id, **options)
+    with closing(ProofMeshDB(args.db, must_exist=True)) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        method = service.post_note if post else service.list_notes
+        result = method(args.task_id, **options)
     if args.json:
         print_json(result)
     else:
@@ -289,41 +252,33 @@ def notes(args):
 
 def proposals(args):
     listing = args.action == "list"
-    path = "/api/tasks/" + quote(args.task_id, safe="") + "/proposals"
     data = None
-    if listing:
-        if args.status:
-            path += "?" + urlencode({"status": args.status})
-    else:
+    if not listing:
         pid = args.proposal_id or args.identifier
         if not pid or (args.proposal_id and args.identifier):
             raise ValueError("specify one proposal ID")
-        path += "/" + quote(pid, safe="") + "/review"
         data = dict(decision=args.action, review_note=args.review_note,
                     small_case=args.small_case, counterexample=args.counterexample)
-    if args.url:
-        result = request_json(args, path, data)
-    else:
-        with closing(ProofMeshDB(args.db, must_exist=True)) as db:
-            with db.transaction(write=False) as conn:
-                task = conn.execute("SELECT backend FROM tasks WHERE task_id=?", (args.task_id,)).fetchone()
-                if not task:
-                    raise ValueError("unknown task")
-                if not listing and not conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
-                                                    (args.task_id, pid)).fetchone():
-                    raise ValueError("unknown proposal for task")
-            if listing:
-                verifier = Verifier(task["backend"])
-            else:
-                unsafe = bool(getattr(args, "unsafe_host_l1", False))
-                verifier = Verifier(task["backend"], project_dir=getattr(args, "lean_project", None),
-                                    l1_sandbox=getattr(args, "l1_sandbox", None),
-                                    l1_image=getattr(args, "l1_image", None),
-                                    unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe,
-                                    allow_unsafe_host_env=False)
-            service = ProofMeshService(db, verifier)
-            result = (service.list_replan_proposals(args.task_id, args.status) if listing
-                      else service.review_replan_proposal(pid, **data))
+    with closing(ProofMeshDB(args.db, must_exist=True)) as db:
+        with db.transaction(write=False) as conn:
+            task = conn.execute("SELECT backend FROM tasks WHERE task_id=?", (args.task_id,)).fetchone()
+            if not task:
+                raise ValueError("unknown task")
+            if not listing and not conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
+                                                (args.task_id, pid)).fetchone():
+                raise ValueError("unknown proposal for task")
+        if listing:
+            verifier = Verifier(task["backend"])
+        else:
+            unsafe = bool(getattr(args, "unsafe_host_l1", False))
+            verifier = Verifier(task["backend"], project_dir=getattr(args, "lean_project", None),
+                                l1_sandbox=getattr(args, "l1_sandbox", None),
+                                l1_image=getattr(args, "l1_image", None),
+                                unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe,
+                                allow_unsafe_host_env=False)
+        service = ProofMeshService(db, verifier)
+        result = (service.list_replan_proposals(args.task_id, args.status) if listing
+                  else service.review_replan_proposal(pid, **data))
     if args.json:
         print_json(result)
     else:
@@ -435,37 +390,6 @@ def read_payload(args, resource=""):
     task = getattr(args, "task_id", None)
     if not resource and task is not None and getattr(args, "ready_only", False):
         raise ValueError("--ready-only applies only to the task catalogue; omit task_id")
-    if args.url:
-        paths = {"live": "/api/cluster/live", "verifiers": "/api/verifiers", "leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
-        path = paths.get(resource, "/api/tasks")
-        if task is not None:
-            path += "/" + quote(task, safe="")
-        if resource and task is not None:
-            path += "/" + resource
-        if resource == "dispatch-queue":
-            params = {"model_id": args.model_id, "limit": args.limit}
-            if getattr(args, "ready_only", False):
-                params["ready_only"] = "true"
-            path += "?" + urlencode(params)
-        elif not resource and task is None and getattr(args, "ready_only", False):
-            path += "?" + urlencode({"ready_only": "true"})
-        if resource == "metacognition":
-            path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
-        if resource == "reflect":
-            params = {"max_findings": getattr(args, "max_findings", 3)}
-            if getattr(args, "node_id", None):
-                params["node_id"] = args.node_id
-            if getattr(args, "has_human_lead", None) is not None:
-                params["has_human_lead"] = "true" if args.has_human_lead else "false"
-            path += "?" + urlencode(params)
-        if resource == "live" and not args.token:
-            try:
-                return request_json(args, path + "?public=0")
-            except HTTPError as exc:
-                if exc.code != 401:
-                    raise
-                exc.close()
-        return request_json(args, path)
     import_signature_index = getattr(args, "import_signature_index", None)
     with closing(ProofMeshDB(args.db, must_exist=True)) as db:
         if resource == "verifiers":
@@ -610,17 +534,9 @@ def live(args):
 
 
 def tiers(args):
-    endpoint = "/api/models/tiers"
     models = [normalize_model_id(model) for model in args.models]
-    if args.url:
-        if models:
-            result = [request_json(args, endpoint + "?" + urlencode({"model_id": model}))["classification"]
-                      for model in models]
-        else:
-            result = request_json(args, endpoint)
-    else:
-        overrides = load_tier_overrides(args.model_tiers_file or os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
-        result = [classify_model(model, overrides) for model in models] if models else tier_catalog_payload(overrides)
+    overrides = load_tier_overrides(args.model_tiers_file or os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
+    result = [classify_model(model, overrides) for model in models] if models else tier_catalog_payload(overrides)
     if args.json:
         print_json(result)
     elif models:
@@ -670,27 +586,21 @@ def dispatch_replay(args):
 def search_toolkit(args):
     options = dict(task_id=args.task_id, kind=args.kind, stage=args.stage,
                    only_importable=args.only_importable, limit=args.limit, offset=args.offset)
-    if args.url:
-        parameters = {"query": args.query}
-        parameters.update({key: value for key, value in options.items() if value is not None})
-        parameters["only_importable"] = "true" if args.only_importable else "false"
-        result = request_json(args, "/api/toolkit/search?" + urlencode(parameters))
+    catalog = ToolkitCatalog(args.toolkit_catalog)
+    if not catalog.available:
+        result = catalog.unavailable(args.task_id)
     else:
-        catalog = ToolkitCatalog(args.toolkit_catalog)
-        if not catalog.available:
-            result = catalog.unavailable(args.task_id)
-        else:
-            task_id = None if args.task_id is None else task_identifier(string(args.task_id, "task_id", 512))
-            signatures = SignatureIndex(args.import_signature_index)
-            with closing(ProofMeshDB(args.db, read_only=True)) as db:
-                with db.transaction(write=False) as conn:
-                    task = load_task_scope(conn, task_id)
-                    result = catalog.search(
-                        args.query, task_id=task_id, kind=args.kind, stage=args.stage,
-                        only_importable=args.only_importable, limit=args.limit, offset=args.offset,
-                        annotate=lambda entry: annotate_entry(
-                            entry, task, signature_index_ready=lambda module: signature_index_ready(signatures, module)),
-                    )
+        task_id = None if args.task_id is None else task_identifier(string(args.task_id, "task_id", 512))
+        signatures = SignatureIndex(args.import_signature_index)
+        with closing(ProofMeshDB(args.db, read_only=True)) as db:
+            with db.transaction(write=False) as conn:
+                task = load_task_scope(conn, task_id)
+                result = catalog.search(
+                    args.query, task_id=task_id, kind=args.kind, stage=args.stage,
+                    only_importable=args.only_importable, limit=args.limit, offset=args.offset,
+                    annotate=lambda entry: annotate_entry(
+                        entry, task, signature_index_ready=lambda module: signature_index_ready(signatures, module)),
+                )
     if args.json:
         print_json(result)
     elif not result["available"]:
@@ -896,14 +806,6 @@ def main(argv=None):
     p.add_argument("--capture", type=Path, action="append", default=[],
                    help="repeat for every dispatch-capture file referenced by the trial")
     p.set_defaults(run=dispatch_trial)
-    p = commands.add_parser("certificate", help="inspect, retrieve or retry a task's KProof export")
-    p.add_argument("task_id")
-    p.add_argument("--url", required=True)
-    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
-    delivery = p.add_mutually_exclusive_group()
-    delivery.add_argument("--out-dir", type=Path)
-    delivery.add_argument("--retry", action="store_true")
-    p.set_defaults(run=task_certificate)
     p = commands.add_parser("verifier-check", help="check Lean source using the same Docker compiler as a verifier")
     p.add_argument("source", type=Path)
     p.add_argument("--image", required=True)
@@ -923,10 +825,7 @@ def main(argv=None):
     p.set_defaults(run=upgrade)
     p = commands.add_parser("tiers", help="inspect the math capability rubric or classify models")
     p.add_argument("models", nargs="*")
-    source = p.add_mutually_exclusive_group()
-    source.add_argument("--url")
-    source.add_argument("--model-tiers-file", type=Path)
-    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--model-tiers-file", type=Path)
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=tiers)
     p = commands.add_parser("search-toolkit", help="search the optional offline toolkit and route-barrier catalogue")
@@ -937,10 +836,7 @@ def main(argv=None):
     p.add_argument("--only-importable", action="store_true")
     p.add_argument("--limit", type=int, default=5)
     p.add_argument("--offset", type=int, default=0)
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--database-url", "--db", dest="db", help="PostgreSQL connection URL")
-    source.add_argument("--url")
-    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--database-url", "--db", dest="db", required=True, help="PostgreSQL connection URL")
     p.add_argument("--toolkit-catalog", type=Path, default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"))
     p.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
     p.add_argument("--json", action="store_true")
@@ -966,10 +862,13 @@ def main(argv=None):
         operations = commands.add_parser(group).add_subparsers(dest="action", required=True)
         for action in actions:
             p = operations.add_parser(action)
-            source = p.add_mutually_exclusive_group(required=True)
-            source.add_argument("--database-url", "--db", dest="db", help="PostgreSQL connection URL")
-            source.add_argument("--url")
-            p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+            if group in ("invite", "tokens"):
+                source = p.add_mutually_exclusive_group(required=True)
+                source.add_argument("--database-url", "--db", dest="db", help="PostgreSQL connection URL")
+                source.add_argument("--url")
+                p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+            else:
+                p.add_argument("--database-url", "--db", dest="db", required=True, help="PostgreSQL connection URL")
             p.add_argument("--json", action="store_true")
             if group == "proposals":
                 p.add_argument("--task-id", required=True)
@@ -1034,10 +933,7 @@ def main(argv=None):
             p.add_argument("--import-signature-index", type=Path,
                            default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX") or None,
                            help="signature index for --db (default: PROOFMESH_IMPORT_SIGNATURE_INDEX)")
-        source = p.add_mutually_exclusive_group(required=True)
-        source.add_argument("--database-url", "--db", dest="db", help="PostgreSQL connection URL")
-        source.add_argument("--url", help="base URL of the ProofMesh server")
-        p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+        p.add_argument("--database-url", "--db", dest="db", required=True, help="PostgreSQL connection URL")
         if command == "export-merged":
             p.add_argument("--out", type=Path)
             p.add_argument("--check-axioms", action="store_true")

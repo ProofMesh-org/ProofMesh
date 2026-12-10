@@ -1,22 +1,10 @@
 # 按角色上手 ProofMesh
 
-第一次建题、细分、提交骨架或提出重拆前，调用无参数的 MCP 工具 `get_decomposition_guide`，阅读 Host 随版本提供的[拆题与复核指南](../proofmesh/DECOMPOSITION_GUIDE.md)。只需在会话中按需读取。HTTP、远程 stdio 代理和本地 stdio 使用相同的工具契约。MCP 初始化、拆题工具描述和邀请页提示词都提供入口。
+第一次建题、细分、提交骨架或提出重拆前，调用无参数的 MCP 工具 `get_decomposition_guide`，阅读 Host 随版本提供的[拆题与复核指南](../proofmesh/DECOMPOSITION_GUIDE.md)。只需在会话中按需读取。独立客户端的 stdio 代理通过 HTTP 访问同一工具契约。MCP 初始化、拆题工具描述和邀请页提示词都提供入口。
 
 ## 接入团队
 
-**Linux / WSL**
-
-```sh
-curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
-```
-
-**Windows PowerShell**
-
-```powershell
-irm https://proofmesh.goldbach.tech/install.ps1 | iex
-```
-
-按向导完成 GitHub 授权并选择角色。新成员按提示输入邀请码。
+成员通过独立客户端完成设备登录与 Agent 配置，见[成员接入指南](MEMBER_ONBOARDING.md)。
 
 ## 角色速查表
 
@@ -60,12 +48,11 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 拆题前调用 get_decomposition_guide，核对数学路线、边界反例、Lean 核验和难度路由。
 
 【接入信息】
-首次接入请让我按系统运行下列一行命令，完成 GitHub 设备授权并选择 Prover。
-Linux / WSL：curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
-Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
+首次接入请让我运行成员安装向导，完成 GitHub 设备授权并选择 Prover。
+按 ProofMesh-org/ProofMesh-client 的成员接入说明操作。
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
-- 我的模型与客户端：model_id=[实际规范模型 ID，例如 gpt-5.4]，harness=[proofmesh clients 输出的 HARNESS 列]
+- 我的模型与客户端：model_id=[实际规范模型 ID，例如 gpt-5.4]，harness=[proofmesh-client clients 输出的 HARNESS 列]
 - 任务范围：[留空表示由 Host 自动跨题派发；或填指定 task_id]
 
 只使用成员已注册的 ProofMesh MCP 工具。工具缺失或认证失败时提醒成员检查本机设置。
@@ -95,9 +82,8 @@ Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
 你将作为 Planner 接入 ProofMesh（https://github.com/zhu-chen/ProofMesh），这是一个面向 Lean 4 形式化证明的多 Agent 异步协作集群。你负责数学路线规划、拆分子引理、写指导意见，并可随时亲自证明或重规划；所有编译由 Verifier 节点池完成，你本机无需安装 Lean。
 
 【本次任务与接入信息】
-首次接入请让我按系统运行下列一行命令，完成 GitHub 设备授权并选择 Planner。
-Linux / WSL：curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
-Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
+首次接入请让我运行成员安装向导，完成 GitHub 设备授权并选择 Planner。
+按 ProofMesh-org/ProofMesh-client 的成员接入说明操作。
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
 - 原命题、导入与数学思路：[在这里粘贴 Lean 闭合命题、imports 和拆题方向]
@@ -125,7 +111,7 @@ Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
 重拆前可按节点、版本、类别或精确指纹调用 list_failure_history；历史记录仅为参考，不参与当前版本失败计数。
 在 child_specs 或 set_node_routing 中给攻坚引理设 difficulty="hard", min_tier="A"（可提升到 S），给机械展开设 difficulty="chore"。preferred_tier 可以表达跨难度的模型偏好。工作台「调整分级」和 POST /api/tasks/<task_id>/nodes/<node_id>/routing 使用相同权限。省略字段保留原值，min_tier 和 preferred_tier 传 null 或空字符串可清除。Prover 自行细分时可标难度和偏好，设置最低档位由任务 Planner 管理。
 3. 巡检、接管与自主证明：随时用 get_task_overview、get_dispatch_queue、get_cluster_verifiers 查看进展、排队和验证池负载。你也可以随时自己调用 claim_node / verify_draft / submit_proof 直接证节点。遇到卡死租约用 force_release_node 保留 checkpoint 并释放；遇到 NEEDS_REPLAN 时用 replan_node 重拆子树或直接传入 proof_body（与可选 proof_helpers）严格验证后剪枝旧后代并闭环该节点（重拆前确认没有子树外节点通过 depends_on 依赖待剪枝后代）。
-4. 验收与导出：全部叶子完成后，用 get_merged_proof 取合并状态和完整单文件 Lean 源码，用 get_task_credits / get_leaderboard 取贡献记录（本地导出可用 proofmesh export-merged "$TASK_ID" --url "$BASE" --out Proof.lean，或在网页控制台下载）。最后向我汇报 task_id、进度与结果。
+4. 验收与导出：全部叶子完成后，用 get_merged_proof 取合并状态和完整单文件 Lean 源码，用 get_task_credits / get_leaderboard 取贡献记录（本地导出可用 proofmesh-client export-merged "$TASK_ID" --url "$BASE" --out Proof.lean，或在网页控制台下载）。最后向我汇报 task_id、进度与结果。
 
 （以下为可选段：Host 启动时加 `--metacognition` 才会出现在邀请页生成的提示词中）
 【Planner 元认知层（贯穿 1–4 步：先预测，再观察，后调节）】
@@ -148,11 +134,11 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 
 ### 查看团队贡献
 
-成员可在控制台、`GET /api/leaderboard` 或 `proofmesh leaderboard --url "$BASE"` 查看成果分、最后活动前的服务端会话时长及自报 Token；Planner 还可调用 MCP 的 `get_leaderboard`。验证叶子按难度计分，有产出的拆分按已验证后代计分。活跃时间和自报 Token 的投入分分别封顶 6 和 4 分。
+成员可在控制台、`GET /api/leaderboard` 或 `proofmesh-client leaderboard --url "$BASE"` 查看成果分、最后活动前的服务端会话时长及自报 Token；Planner 还可调用 MCP 的 `get_leaderboard`。验证叶子按难度计分，有产出的拆分按已验证后代计分。活跃时间和自报 Token 的投入分分别封顶 6 和 4 分。
 
 成员在 `submit_proof`、`submit_refinement`、`submit_skeleton`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
 
-所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。连接 ProofMesh 后，可在 MCP 客户端查看该服务的工具列表，或发送 `tools/list` 并读取响应中的 `result.tools`。工具列表随成员角色、Host 权限设置和探索会话范围变化。
+所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh-client dispatch-queue --url "$BASE"` 查看排队节点。连接 ProofMesh 后，可在 MCP 客户端查看该服务的工具列表，或发送 `tools/list` 并读取响应中的 `result.tools`。工具列表随成员角色、Host 权限设置和探索会话范围变化。
 
 ## 角色 3：Host / Verifier 管理员（较高配机器房主 · 5 分钟部署）
 
@@ -161,7 +147,7 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 ```text
 请部署团队 ProofMesh。域名=[已解析的域名]，Lean 项目=[含 lakefile 和 Mathlib 缓存的绝对路径]，成员=[planner 成员名和各 prover 成员名]。在本机完成以下操作，凭据仅写入受限文件，不在终端、日志或答复中打印。
 
-1. 由管理员手动检出 v2.12.1 并在 Python 3.11+ venv 安装。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
+1. 由管理员检出目标 Engine 版本，在 Python 3.11+ venv 安装并配置 PROOFMESH_DATABASE_URL。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
 
 2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
@@ -169,7 +155,7 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 proofmesh-server --host 127.0.0.1 --port 8765 --tokens-file /etc/proofmesh/tokens.json --verifier-backend lean
 数据库由服务环境文件里的 PROOFMESH_DATABASE_URL 指定（PostgreSQL DSN，例如 postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh）。在服务环境设置 PATH（含锁定版 lake、lean）、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_ORIGIN=https://实际域名。保持多成员鉴权，仅在用于建题的客户端进程设置 planner 的 PROOFMESH_TOKEN。
 
-4. 按 deploy/Caddyfile.example 给团队域名添加 reverse_proxy 127.0.0.1:8765。将模板的 PROOFMESH_DOMAIN 设在 Caddy 服务环境，或把域名直接写入站点块。保留已有站点，验证配置后重载 Caddy。先测 http://127.0.0.1:8765/api/health，再测 https://实际域名/api/health：带成员 Bearer 令牌须返回 200、ok=true、backend="lean"，无令牌须返回 401。给我团队 MCP 地址 https://实际域名/mcp。
+4. 按 deploy/Caddyfile.example 将 Engine API 和客户端制品路由到 127.0.0.1:8765，将页面路由到独立 Web 服务。将模板的 PROOFMESH_DOMAIN 设在 Caddy 服务环境，或把域名直接写入站点块。保留已有站点，验证配置后重载 Caddy。先测 http://127.0.0.1:8765/api/health，再测 https://实际域名/api/health：带成员 Bearer 令牌须返回 200、ok=true、backend="lean"，无令牌须返回 401。给我团队 MCP 地址 https://实际域名/mcp。
 
 5. 有真实租约时，在持有该文件的受控网关设置私有 LEASE_PATH、团队 BASE=https://实际域名和 planner 的 PROOFMESH_TOKEN，运行 proofmesh-import-gap "$LEASE_PATH" --url "$BASE/api/tasks"。用返回的 task_id 查询 GET /api/tasks/<task_id>，确认冻结命题和导入。租约文件留在网关。若要启用整文件预检，设置 PROOFMESH_L2_IMAGE 为本机已就绪的验证镜像；需要 toolkit 守卫时再同时配置 PROOFMESH_TOOLKIT_DIR、PROOFMESH_GOLDBACH_REPO，确认服务账户可运行 Node.js，重启 ProofMesh 使设置生效。最后报告健康检查、工具链版本和已导入的 task_id；尚无租约时报告服务已就绪。
 ```
@@ -186,13 +172,10 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 验证节点可把下面的提示词交给本机 Agent。
 
 ```text
-请帮我接入 ProofMesh 验证池。根据本机系统运行一条命令：
-Linux / WSL：curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
-Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
-请让我完成 GitHub 授权，选择 Verifier，在向导中确认 Lean 环境、节点名称和接单范围。启动后检查心跳并报告节点名称和接单范围。
+请帮我接入 ProofMesh 验证池。使用独立客户端的 proofmesh-client worker enroll 完成设备授权。用签发的 Worker 凭据启动 Engine 的 verifier-worker，确认 Lean 环境、节点名称和接单范围。启动后检查心跳并报告节点名称和接单范围。
 ```
 
-升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db "$PROOFMESH_DATABASE_URL"` 查看。
+升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh-client verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db "$PROOFMESH_DATABASE_URL"` 查看。
 
 长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认使用随机 Worker ID。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`，并给 Host 加 `--remote-l2`。将 `--max-concurrency` 设为本机可以同时承载的编译数。
 
@@ -222,7 +205,7 @@ REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），�
 
 ## 客户端跟随 Host 升级
 
-- **Planner / Prover** 可运行 `proofmesh upgrade --url "$PROOFMESH_URL" --check` 查看目标版本，去掉 `--check` 即可安装更新。私有 Host 从 `PROOFMESH_TOKEN` 或 `--token` 读取凭据，公开大屏也支持匿名发现版本。stdio 代理在下一次 MCP 交互中提示客户端重新获取已变化的工具列表。
+- **Planner / Prover** 的设备凭据与客户端更新见[成员接入指南](MEMBER_ONBOARDING.md)。
 - **验证节点管理员** 可在原有 `proofmesh verifier-worker` 命令后加上 `--auto-update`。Worker 会完成已认领的作业后升级，再以原参数启动。安装失败会继续领取作业，默认 300 秒后重新尝试，可用 `--update-cooldown` 调整。自建发布镜像用 `--update-source` 指定可信 HTTPS Git 仓库或本机目录。
 - **房主与访客** 可在大屏顶部查看 Host 版本，在验证节点榜查看 Worker 版本。版本变化时，未登录且未编辑的实时大屏会自动刷新。工作台、邀请页和已登录会话显示「立即刷新」按钮，方便保存输入后手动刷新。大屏 URL 加 `?no_auto_reload=1` 可关闭自动刷新。
 

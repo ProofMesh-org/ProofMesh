@@ -368,7 +368,7 @@ def public_solvability(value):
     return result
 
 
-# Local service and stdio callers are trusted. HTTP credentials are scoped to a single call.
+# Local service callers are trusted. HTTP credentials are scoped to a single call.
 _identity = ContextVar("proofmesh_identity", default=("planner", None, ()))
 _agent_nonce = ContextVar("proofmesh_agent_nonce", default=None)
 _instance_session = ContextVar("proofmesh_instance_session", default=None)
@@ -1382,7 +1382,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             if member_roles(identity)[0] in ("planner", "admin")}
         if planners is None and not conn.execute(
                 "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
-            return  # A named local/stdio identity has no HTTP membership registry.
+            return  # A named local identity has no HTTP membership registry.
         if conn.execute("""SELECT 1 FROM github_members,pm_json_each(roles)
                 WHERE LOWER(member_id)=LOWER(?) AND value IN ('planner','admin')""", (owner,)).fetchone():
             return
@@ -3989,7 +3989,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 runner.start()
 
     def stop_verification_jobs(self):
-        # Daemon runners may be compiling when stdio or the server exits. Their
+        # Daemon runners may be compiling when the server exits. Their
         # persisted claims expire and can be recovered by the next process.
         with self.db.lock:
             self._verification_stopping = True

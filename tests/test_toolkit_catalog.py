@@ -1,8 +1,6 @@
 """Offline toolkit catalogue validation, deterministic search and cross-task annotations."""
 
 import json
-import hashlib
-import os
 import subprocess
 import sys
 from contextlib import closing
@@ -235,7 +233,7 @@ def test_unconfigured_catalog_is_nonfatal(tmp_path):
         assert "--toolkit-catalog" in result["hint"]
 
 
-def test_mcp_schema_http_and_cli_routes_are_available_to_all_roles(tmp_path, capsys):
+def test_mcp_schema_and_http_search_for_prover(tmp_path):
     path = write_catalog(tmp_path)
     keys, tokens = roster(owner="planner", prover="prover")
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
@@ -247,15 +245,14 @@ def test_mcp_schema_http_and_cli_routes_are_available_to_all_roles(tmp_path, cap
         assert schema["only_importable"]["type"] == "boolean"
         with team_server(service, tokens) as base:
             status, body = http(base, "/api/toolkit/search?query=parity&limit=2", token=keys["prover"])
-            assert status == 200 and json.loads(body)["available"] is True
+            result = json.loads(body)
+            assert status == 200 and result["available"] is True
+            assert result["entries"][0]["id"] == "B01-parity-wall"
             reply = json.loads(http(base, "/mcp", rpc("tools/call", {"name": "search_toolkit_catalog",
                                                                "arguments": {"query": "barrier"}}),
                                     token=keys["prover"])[1])
             assert reply["result"]["isError"] is False
-            assert cli.main(["search-toolkit", "parity", "--url", base, "--token", keys["prover"],
-                             "--json"]) == 0
-            command_result = json.loads(capsys.readouterr().out)
-            assert command_result["entries"][0]["id"] == "B01-parity-wall"
+
 
 
 def test_builder_is_deterministic_and_runtime_compatible(tmp_path):

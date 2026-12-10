@@ -18,7 +18,7 @@ Python 3.11+ 标准库是唯一运行时依赖。`pytest` 和 `pytest-xdist` 仅
 
 - `type` 可用 `feat` / `fix` / `docs` / `test` / `ci` / `refactor`。
 - 常用 `scope` 有 `service` / `rpc` / `verifier` / `guard` / `merger` / `gateway` /
-  `dashboard` / `cli` / `stdio` / `reflector` / `docs`。
+  `host` / `cli` / `worker` / `reflector` / `docs`。
 - 简短说明尽量使用中文（技术术语除外）
 
 ### 关联 Issue
@@ -52,5 +52,5 @@ python3 -m proofmesh.cli smoke-test --backend mock
 ## 工单与验证材料
 
 工单、截图、日志和测试夹具只使用公开玩具题。
-真实未核验源码、编译日志、SQLite 黑板、KProof、官方租约与凭据留在团队私有环境。
+真实未核验源码、编译日志、团队数据库、KProof、官方租约与凭据留在团队私有环境。
 涉及平台权限、租约或提交方式的变化，应先与唯一网关管理员核对。

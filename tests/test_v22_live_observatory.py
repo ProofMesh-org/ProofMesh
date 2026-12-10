@@ -16,6 +16,7 @@ from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
 from test_mcp_and_merger import http, rpc
+from test_v23_invites_and_hot_tokens import request
 from test_v02_ops import team_server
 from test_v03_planner_and_flex import success
 from test_v20a_multi_planner_dispatch import roster, task
@@ -173,33 +174,30 @@ def test_routes_and_cli(svc, tmp_path, capsys):
             with pytest.raises(HTTPError) as missing:
                 http(base, removed)
             assert missing.value.code == 404
-        for source in (["--db", str(tmp_path / "live.db")], ["--url", base, "--token", keys["ops"]]):
-            assert cli.main(["live", *source, "--json"]) == 0
-            data = json.loads(capsys.readouterr().out)
-            assert data["online"]["verifiers"]["verifier_mode"] == "remote"
-            assert data["runtime"]["verify_pass_rate_pct"] == 0
-            assert cli.main(["live", *source]) == 0 and "ProofMesh Live" in capsys.readouterr().out
+        source = ["--db", str(tmp_path / "live.db")]
+        assert cli.main(["live", *source, "--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["online"]["verifiers"]["verifier_mode"] == "remote"
+        assert data["runtime"]["verify_pass_rate_pct"] == 0
+        assert cli.main(["live", *source]) == 0 and "ProofMesh Live" in capsys.readouterr().out
 
 
-def test_tokenless_loopback_cli_keeps_private_live_projection(svc, capsys, monkeypatch):
-    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+def test_tokenless_loopback_keeps_private_live_projection(svc):
     svc.create_task(**task("private", tags=["cli-diagnostic"]))
     with team_server(svc) as base:
-        assert cli.main(["live", "--url", base, "--json"]) == 0
-    snapshot_data = json.loads(capsys.readouterr().out)
+        code, snapshot_data = request(base, "/api/cluster/live?public=0")
+        assert code == 200
     assert snapshot_data["tasks_summary"][0]["tags"] == ["cli-diagnostic"]
 
 
-def test_tokenless_cli_obeys_team_dashboard_setting(svc, capsys, monkeypatch):
-    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+def test_tokenless_snapshot_obeys_team_dashboard_setting(svc):
     _, tokens = roster(ops="admin")
     svc.create_task(**task("private", tags=["cli-diagnostic"]))
     with team_server(svc, tokens, public_dashboard=True) as base:
-        assert cli.main(["live", "--url", base, "--json"]) == 0
-        assert json.loads(capsys.readouterr().out)["tasks_summary"][0]["tags"] == []
+        code, data = request(base, "/api/cluster/live")
+        assert code == 200 and data["tasks_summary"][0]["tags"] == []
     with team_server(svc, tokens, public_dashboard=False) as base:
-        assert cli.main(["live", "--url", base, "--json"]) != 0
-        assert "401" in capsys.readouterr().err
+        assert request(base, "/api/cluster/live")[0] == 401
 
 
 def test_prover_activity_and_recent_limits(svc):

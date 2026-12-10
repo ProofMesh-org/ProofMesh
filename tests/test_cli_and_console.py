@@ -1,9 +1,7 @@
 """Operator commands, task-scoped telemetry and role-aware console contract."""
 
 import json
-import os
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -11,11 +9,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
@@ -210,99 +206,71 @@ def test_snapshot_etags(blackboard, monkeypatch):
             assert status == 200 and headers["ETag"] != etag and body
 
 
-@pytest.mark.parametrize("mode", ["db", "url"])
-def test_status_export_and_credits(tmp_path, blackboard, capsys, mode, monkeypatch):
-    from contextlib import nullcontext
-
-    with live(blackboard) if mode == "url" else nullcontext() as remote:
-        if remote:
-            base, tokens = remote
-            source = ["--url", base, "--token", tokens["prover"]]
-            assert cli.main(["status", "--url", base, "--token", ""]) == 1
-            assert "401" in capsys.readouterr().err
-        else:
-            source = ["--db", str(tmp_path / "board.db")]
-        assert cli.main(["status", *source, "--json"]) == 0
-        assert [t["task_id"] for t in json.loads(capsys.readouterr().out)] == ["first", "other"]
-        assert cli.main(["status", "missing", *source]) == 1
-        blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
-        with blackboard.db.transaction() as conn:
-            conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='step'")
-        assert cli.main(["status", "first", *source, "--json"]) == 0
-        summary = json.loads(capsys.readouterr().out)
-        assert summary["node_counts"]["LEASED"] == 1 and summary["needs_replan"] == ["step"]
-        assert summary["status"] == "ACTIVE" and summary["depends_on"] == {"step": ["fact"]}
-        [lease] = summary["active_leases"]
-        assert lease["holder"] == "alice" and lease["node_id"] == "fact" and lease["remaining_seconds"] > 0
-        assert cli.main(["status", "first", *source]) == 0
-        out = capsys.readouterr().out
-        assert "NEEDS_REPLAN step" in out and "step depends_on fact" in out
-        path = tmp_path / "Proof.lean"
-        path.write_text("previous")
-        export_source = ["--url", base, "--token", tokens["planner"]] if remote else source
-        if remote:
-            assert cli.main(["export-merged", "first", *source, "--out", str(path)]) == 1
-            assert "403" in capsys.readouterr().err
-        export = ["export-merged", "first", *export_source]
-        assert cli.main([*export, "--out", str(path)]) == 1 and path.read_text() == "previous"
-        assert "no merged proof" in capsys.readouterr().err
-        blackboard.submit_proof("fact", "alice", "by trivial")
-        blackboard.replan_node("step", proof_body="by trivial")
-        proof = blackboard.get_merged_proof("first")["merged_source"]
-        assert cli.main(export) == 0 and capsys.readouterr().out == proof
-        ok = False
-        def audit(self, source, theorem, *, allowed_imports):
-            assert self.backend == "lean" and self.project_dir == tmp_path
-            assert theorem == "Conjectures.Demo.Status" and source == proof
-            assert allowed_imports == ["ResearchSupport.GRH"]
-            return SimpleNamespace(ok=ok, lean_error_digest="failed audit")
-        monkeypatch.setattr(Verifier, "check_axioms", audit)
-        checked = [*export, "--out", str(path), "--check-axioms", "--lean-project", str(tmp_path),
-                   "--l1-sandbox", "none", "--unsafe-host-l1"]
-        assert cli.main(checked) == 1 and path.read_text() == "previous"
-        ok = True
-        assert cli.main(checked) == 0 and path.read_text() == proof
-        assert cli.main(["credits", "first", *source, "--json"]) == 0
-        payload = json.loads(capsys.readouterr().out)
-        assert "alice" in payload["attribution_markdown"]
-        assert cli.main(["credits", "first", *source]) == 0
-        assert capsys.readouterr().out.rstrip() == payload["attribution_markdown"]
+def test_status_export_and_credits(tmp_path, blackboard, capsys, monkeypatch):
+    source = ["--db", str(tmp_path / "board.db")]
+    assert cli.main(["status", *source, "--json"]) == 0
+    assert [t["task_id"] for t in json.loads(capsys.readouterr().out)] == ["first", "other"]
+    assert cli.main(["status", "missing", *source]) == 1
+    blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
+    with blackboard.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='step'")
+    assert cli.main(["status", "first", *source, "--json"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["node_counts"]["LEASED"] == 1 and summary["needs_replan"] == ["step"]
+    assert summary["status"] == "ACTIVE" and summary["depends_on"] == {"step": ["fact"]}
+    [lease] = summary["active_leases"]
+    assert lease["holder"] == "alice" and lease["node_id"] == "fact" and lease["remaining_seconds"] > 0
+    assert cli.main(["status", "first", *source]) == 0
+    out = capsys.readouterr().out
+    assert "NEEDS_REPLAN step" in out and "step depends_on fact" in out
+    path = tmp_path / "Proof.lean"
+    path.write_text("previous")
+    export = ["export-merged", "first", *source]
+    assert cli.main([*export, "--out", str(path)]) == 1 and path.read_text() == "previous"
+    assert "no merged proof" in capsys.readouterr().err
+    blackboard.submit_proof("fact", "alice", "by trivial")
+    blackboard.replan_node("step", proof_body="by trivial")
+    proof = blackboard.get_merged_proof("first")["merged_source"]
+    assert cli.main(export) == 0 and capsys.readouterr().out == proof
+    ok = False
+    def audit(self, source, theorem, *, allowed_imports):
+        assert self.backend == "lean" and self.project_dir == tmp_path
+        assert theorem == "Conjectures.Demo.Status" and source == proof
+        assert allowed_imports == ["ResearchSupport.GRH"]
+        return SimpleNamespace(ok=ok, lean_error_digest="failed audit")
+    monkeypatch.setattr(Verifier, "check_axioms", audit)
+    checked = [*export, "--out", str(path), "--check-axioms", "--lean-project", str(tmp_path),
+               "--l1-sandbox", "none", "--unsafe-host-l1"]
+    assert cli.main(checked) == 1 and path.read_text() == "previous"
+    ok = True
+    assert cli.main(checked) == 0 and path.read_text() == proof
+    assert cli.main(["credits", "first", *source, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "alice" in payload["attribution_markdown"]
+    assert cli.main(["credits", "first", *source]) == 0
+    assert capsys.readouterr().out.rstrip() == payload["attribution_markdown"]
 
 
 @pytest.mark.parametrize("command", ["status", "dispatch-queue"])
-@pytest.mark.parametrize("source", ["url", "db"])
-def test_cli_ready_only_reaches_catalogue_and_queue(tmp_path, blackboard, capsys, monkeypatch, command, source):
+def test_cli_ready_only_reaches_catalogue_and_queue(tmp_path, blackboard, capsys, monkeypatch, command):
     observed = {}
-    if source == "url":
-        def request(args, path):
-            observed["path"] = path
-            if command == "dispatch-queue":
-                return {"backend": "mock", "paused_count": 0, "queue": []}
+    source_args = ["--db", str(tmp_path / "board.db")]
+    if command == "status":
+        def list_tasks(self, *, ready_only=False, managed_only=False):
+            observed["ready_only"] = ready_only
             return []
 
-        monkeypatch.setattr(cli, "request_json", request)
-        source_args = ["--url", "https://proofmesh.example"]
+        monkeypatch.setattr(ProofMeshService, "list_tasks", list_tasks)
     else:
-        source_args = ["--db", str(tmp_path / "board.db")]
-        if command == "status":
-            def list_tasks(self, *, ready_only=False, managed_only=False):
-                observed["ready_only"] = ready_only
-                return []
+        def get_dispatch_queue(self, *, model_id="unknown", limit=50, ready_only=False):
+            observed["ready_only"] = ready_only
+            return {"backend": "mock", "paused_count": 0, "queue": []}
 
-            monkeypatch.setattr(ProofMeshService, "list_tasks", list_tasks)
-        else:
-            def get_dispatch_queue(self, *, model_id="unknown", limit=50, ready_only=False):
-                observed["ready_only"] = ready_only
-                return {"backend": "mock", "paused_count": 0, "queue": []}
-
-            monkeypatch.setattr(ProofMeshService, "get_dispatch_queue", get_dispatch_queue)
+        monkeypatch.setattr(ProofMeshService, "get_dispatch_queue", get_dispatch_queue)
 
     assert cli.main([command, *source_args, "--ready-only", "--json"]) == 0
     capsys.readouterr()
-    if source == "url":
-        assert parse_qs(urlsplit(observed["path"]).query)["ready_only"] == ["true"]
-    else:
-        assert observed["ready_only"] is True
+    assert observed["ready_only"] is True
 
 
 def test_cli_status_ready_only_rejects_single_task_id(tmp_path, capsys):
@@ -342,7 +310,12 @@ def test_cli_readiness_uses_local_or_host_signature_index(tmp_path, capsys, monk
         assert ready_tasks([*local, "--import-signature-index", str(index)]) == {"indexed", "standalone"}
 
         with live(service) as (base, tokens):
-            assert ready_tasks([*args, "--url", base, "--token", tokens["prover"]]) == {"indexed", "standalone"}
+            path = "/api/tasks?ready_only=true" if command == ["status"] else "/api/dispatch/queue?model_id=gpt-5.4&ready_only=true"
+            request = Request(base + path, headers={"Authorization": "Bearer " + tokens["prover"]})
+            with urlopen(request, timeout=5) as response:
+                payload = json.load(response)
+            rows = payload["queue"] if isinstance(payload, dict) else payload
+            assert {row["task_id"] for row in rows} == {"indexed", "standalone"}
 
 
 def test_health_roles_and_recent_task_scoped_runs(blackboard):

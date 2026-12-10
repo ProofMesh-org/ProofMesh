@@ -51,9 +51,7 @@ def patch_locked(monkeypatch):
 
 
 def test_mcp_tool_call_maps_db_busy_to_503(tmp_path, monkeypatch):
-    # The stdio proxy keeps its own error mapping (pinned by
-    # test_mcp_and_merger.test_stdio_survives_a_database_error); on the HTTP
-    # surface a locked database must come back as a mapped 503, not a dead connection.
+    # The HTTP transport maps database contention to a retryable response.
     with locked_server(tmp_path, tokens={"member-token": {"role": "prover", "member_id": "w1"}}) as (base, _):
         patch_locked(monkeypatch)
         with pytest.raises(urllib.error.HTTPError) as exc:

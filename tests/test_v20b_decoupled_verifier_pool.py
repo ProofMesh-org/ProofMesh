@@ -1073,12 +1073,12 @@ def test_cli_migration_and_dashboard(tmp_path, capsys):
                              "--backend", "mock", "--worker-id", "cli"]) == 0
             assert result.result(timeout=1).ok
             time.sleep(.03)
-            for source in (["--url", base, "--token", verifier_keys[0]], ["--db", str(path)]):
-                assert cli.main(["verifiers", *source, "--json"]) == 0
-                assert json.loads(capsys.readouterr().out) == pool.pool_status()
-                assert cli.main(["verifiers", *source]) == 0
-                listing = capsys.readouterr().out
-                assert "remote" in listing and "STALE" in listing and "DONE=1" in listing
+            source = ["--db", str(path)]
+            assert cli.main(["verifiers", *source, "--json"]) == 0
+            assert json.loads(capsys.readouterr().out) == pool.pool_status()
+            assert cli.main(["verifiers", *source]) == 0
+            listing = capsys.readouterr().out
+            assert "remote" in listing and "STALE" in listing and "DONE=1" in listing
 
 
 def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):

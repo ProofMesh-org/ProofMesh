@@ -10,8 +10,7 @@
 
 # If you also serve an IP or alias host alongside {$PROOFMESH_DOMAIN}, redirect it
 # to https://{$PROOFMESH_DOMAIN}{uri} here so browser sessions and __Host- cookies
-# stay on the canonical OAuth origin (the Host also redirects /join, /join/form and
-# /auth/github/{start,account} to PROOFMESH_ORIGIN as a defense-in-depth fallback).
+# stay on the canonical OAuth origin configured in PROOFMESH_ORIGIN.
 {$PROOFMESH_DOMAIN} {
     @polling path /api/cluster/live /api/verifiers
     encode @polling zstd gzip
@@ -36,5 +35,32 @@
     request_body {
         max_size 16777216
     }
-    reverse_proxy 127.0.0.1:8765
+    route {
+        @engine path /api/* /mcp /metrics /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
+        handle @engine {
+            reverse_proxy 127.0.0.1:8765
+        }
+        # Browsers navigating to the account page receive the Web application.
+        # API clients receive the Host JSON representation; account writes reach the Host.
+        @accountPage {
+            path /auth/github/account
+            method GET
+            header Accept *text/html*
+        }
+        handle @accountPage {
+            reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}
+        }
+        handle /auth/github/account {
+            reverse_proxy 127.0.0.1:8765
+        }
+        # Configure --client-artifacts-dir on the Host so /api/runtime advertises
+        # this release and installer templates receive the configured OAuth origin.
+        @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256
+        handle @client {
+            reverse_proxy 127.0.0.1:8765
+        }
+        handle {
+            reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}
+        }
+    }
 }

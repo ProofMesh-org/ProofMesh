@@ -288,8 +288,8 @@ def test_transport_roles_public_tiers_and_live(service, monkeypatch, capsys):
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     with team_server(service, tokens) as base:
         assert request(base, tiers)[1]["classification"]["tier"] == "C"
-        assert cli.main(["tiers", "o3", "deepseek-flash", "--url", base, "--json"]) == 0
-        assert [r["tier"] for r in json.loads(capsys.readouterr().out)] == ["U", "C"]
+        assert [request(base, "/api/models/tiers?model_id=" + model)[1]["classification"]["tier"]
+                for model in ("o3", "deepseek-flash")] == ["U", "C"]
         _, live = request(base, "/api/cluster/live")
         assert live["online"]["provers"]["members"][0]["model_tier"] == "B"
         assert live["leaderboards"]["models"][0]["model_tier"] == "B"

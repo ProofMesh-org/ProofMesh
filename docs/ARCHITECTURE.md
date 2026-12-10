@@ -2,7 +2,7 @@
 
 ## 存储和事务
 
-每道任务是一棵可递归细分的有向无环树。每个子节点有唯一父节点，节点标识在整个黑板上唯一，并可直接作为 Lean 局部假设名。SQLite 开启 WAL 和外键。认领与提交使用 `BEGIN IMMEDIATE` 串行化写入。耗时编译在事务外执行，写回时重新检查原租约及其轮次。
+每道任务是一棵可递归细分的有向无环树。每个子节点有唯一父节点，节点标识在整个黑板上唯一，并可直接作为 Lean 局部假设名。PostgreSQL 事务通过 advisory lock 协调并发写入。耗时编译在事务外执行，写回时重新检查原租约及其轮次。
 
 | 表 | 持久化内容 |
 | --- | --- |
@@ -30,7 +30,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 本机工作进程或 stdio 客户端向 `POST /api/me/agents/attach` 提交 `{"slot":1}`。同一个启用编号只允许一个在线连接，冲突返回 409。得到的短期令牌固定到该实例的 Prover MCP 身份，只可用于 `POST /mcp` 和本实例的 `POST /api/me/agents/heartbeat`、`POST /api/me/agents/disconnect`（两者均发送 `{}`）。心跳返回 `stop`、`enabled`、`node_id`。超过 60 秒的会话失效；再次挂载时释放旧租约，沿用实例 ID，保留保存过的草稿。吊销成员令牌同时使实例凭据失效。
 
-实例身份、目标启停和最近心跳保存在 SQLite。调度器在同一个领题事务内检查实例启用、会话及单实例单租约，再执行已有的成员总配额检查。停用后仍可写回在途结果。贡献榜和集群成员计数继续按成员聚合。
+实例身份、目标启停和最近心跳保存在 PostgreSQL。调度器在同一个领题事务内检查实例启用、会话及单实例单租约，再执行已有的成员总配额检查。停用后仍可写回在途结果。贡献榜和集群成员计数继续按成员聚合。
 
 ### 异步提交的协议边界
 
@@ -38,7 +38,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 **断线恢复。**客户端在首次请求前生成并保存 `submission_id`，重发时沿用。以操作、成员及其 Agent、父节点、轮次和提交 ID 为键，将请求内容摘要、已创建的孔名映射、自留节点及当时的子租约轮次，与拆分结果在同一事务提交。相同键与内容命中回执时跳过 Lean 和贡献计数；不同内容返回冲突。恢复模板前重新读取当前持有者、轮次和到期时间，子租约已结束时仅返回当前状态。两次并发重试在写回事务内再次查回执，使一次提交最多产生一次状态变化。
 
-`rpc.py` 向 HTTP 和 stdio 暴露同一份参数契约，`skeleton.py` 只负责识别孔和生成胶水，`service.py` 负责租约与写回，`db.py` 负责持久化。四个入口共用回执表和轮次校验。`submit_skeleton` 必须携带两个字段。`submit_proof`、`submit_refinement` 和 `save_checkpoint(release=true)` 支持客户端同时传入 `lease_epoch` 和 `submission_id`，只传一个会被拒绝。两个参数均省略时兼容旧客户端，Host 仍检查编译期间是否换租，但无法识别在重新认领后才到达的旧请求，也不会生成可重取的成功回执。普通保留租约的 checkpoint 沿用原接口。
+`rpc.py` 定义 HTTP MCP 及远程 stdio 代理使用的角色工具契约，`skeleton.py` 只负责识别孔和生成胶水，`service.py` 负责租约与写回，`db.py` 负责持久化。四个入口共用回执表和轮次校验。`submit_skeleton` 必须携带两个字段。`submit_proof`、`submit_refinement` 和 `save_checkpoint(release=true)` 支持客户端同时传入 `lease_epoch` 和 `submission_id`，只传一个会被拒绝。两个参数均省略时兼容旧客户端，Host 仍检查编译期间是否换租，但无法识别在重新认领后才到达的旧请求，也不会生成可重取的成功回执。普通保留租约的 checkpoint 沿用原接口。
 
 回执记录成功的节点状态转换。编译中换租会丢弃迟到结果；提交成功后重发原请求，即使 Host 已重启或节点已被领走，也只读取原回执。并发副本可能同时进入编译，但只会提交一次、记账一次。最终叶的回执记录 L1 提交成功，整题拼装与 L2 预检结果通过 `get_merged_proof` 查看。
 
@@ -110,7 +110,7 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 
 失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_HYPOTHESIS`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
 
-`list_failure_history` 与任务公告使用相同的参与者读取权限和任务/节点范围验证，不提供跨任务查询。返回当前和旧版本保留记录（含 PRUNED 节点），不做策略去重；按记录 ID 降序，默认 20 条、最多 50 条，`next_before_id` 非空时将其作为下一页的 `before_id`。ID 是数据库记录标识，不是时间戳或持久游标；并发写入、去重、容量淘汰以及 SQLite ID 重用使分页不是快照。只读取仍保留的记录。
+`list_failure_history` 与任务公告使用相同的参与者读取权限和任务/节点范围验证，不提供跨任务查询。返回当前和旧版本保留记录（含 PRUNED 节点），不做策略去重；按记录 ID 降序，默认 20 条、最多 50 条，`next_before_id` 非空时将其作为下一页的 `before_id`。ID 是数据库记录标识，不是时间戳或持久游标；并发写入、去重和容量淘汰使分页不是快照。只读取仍保留的记录。
 
 所有返回文本线索沿用 `spotlight_untrusted` 和 `peer_policy`；精确匹配使用存储的原始指纹（不含输出的边界标记），类别和指纹均为自报标签。`version` 是来源版本，`current_version` 仅用于区分来源是否仍为当前版本；不返回命题签名，因为缓存没有保存历史完整签名。每条返回的文本线索按字段截断，`truncated_fields` 列出被截断字段。编译证据与自报内容分别投影，空编译字段表示没有保留诊断，不是证明。`reference_only=true`：不得将任何历史记录当成数学反例、当前版本投票或自动封禁依据。该工具只读数学业务数据，不更新任务、节点、租约、失败记录、验证记录或贡献会话，不改变派发或失败升级，不增加认领上下文。认证、动态令牌使用时间和成员在线状态按现有 MCP 规则正常登记。任务 ID 输入最多 512 字节、指纹最多 96 字符。
 
@@ -123,20 +123,9 @@ lake env lean --run /path/to/ProofMesh/proofmesh/export_signatures.lean "$(git r
 proofmesh serve --import-signature-index signatures.json
 ```
 
-导出器记录指定模块公开的 theorem、def 和 abbrev 的名称、类型及传递依赖的公理名。`axioms: []` 表示无公理依赖。若依赖列表含私有名、内部名或路径分隔符，或超出索引容量限制，导出器省略整个 `axioms` 字段。它跳过私有、内部声明以及类型中带私有引用或字符串字面量的声明。JSON 中的 `revision` 标记这次构建的依赖基线；多仓库部署可传标识整组锁定依赖的版本号。Host 在启动时载入一份索引，也可通过 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 指定。本地 stdio 的 `--db` 模式读取同一环境变量；`--url` 模式使用远端 Host 的索引。切换基线时重新导出并随 Host 配置一起更新。
+导出器记录指定模块公开的 theorem、def 和 abbrev 的名称、类型及传递依赖的公理名。`axioms: []` 表示无公理依赖。若依赖列表含私有名、内部名或路径分隔符，或超出索引容量限制，导出器省略整个 `axioms` 字段。它跳过私有、内部声明以及类型中带私有引用或字符串字面量的声明。JSON 中的 `revision` 标记这次构建的依赖基线；多仓库部署可传标识整组锁定依赖的版本号。Host 在启动时载入一份索引，也可通过 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 指定。切换基线时重新导出并随 Host 配置一起更新。
 
 查询只取任务数据库中冻结的 `allowed_imports` 与登记模块的交集，排除目标模块；当 `allowed_imports` 含 `Mathlib` 时，Goldbach 基线中已用 Lean 完整证明的 `Main`、`Statements`、`Lib.*`、`New.*`（标准公理内，无额外公理）也在查询作用域内；当含 `ResearchSupport.GRH` 时，`ResearchSupport.GRHSource.*` 亦同。已有任务使用同一读取路径。未配置索引时，汇总查询返回空列表及空版本。每页 MCP 文本上限为 8192 个 UTF-8 字节；单条记录连同分页字段超出一页时保留名称，返回 `type: null` 和 `type_omitted: "byte_limit"`。分页时沿用相同的任务和模块过滤条件；Host 的索引版本变更后从第一页重新读取。
-
-## 客户端接入
-
-`proofmesh/clients.py` 是客户端注册表的唯一来源：`proofmesh clients`、`proofmesh connect`、公开邀请页和接入文档都由它渲染。新增客户端时只改注册表并补一条测试，不要在页面或文档里另写分支。
-
-注册表的不变量：
-
-- **令牌不落盘**。只有客户端文档确认能在 HTTP 头里展开环境变量时才生成远程条目，否则生成 `proofmesh-mcp-stdio` 本地代理；代理从 `PROOFMESH_TOKEN` 读取令牌（`--token-env` 可改变量名），或用 `--token-file` 指向 0600 私有文件。默认只输出发布版已支持的参数，`--token-env`（自定义变量名）与 `--token-file` 仅在显式请求时追加。
-- **`harness` 必须是 `attribution.HARNESS_NAMES` 中的名字**，可以与客户端 id 不同（VS Code Copilot 上报 `github-copilot`，Copilot CLI 上报 `github-copilot-cli`）；认领时填错会被服务端以 400 拒绝。
-- **只收录有官方文档依据的客户端**；文档未核实的字段不生成，改用 stdio 代理，并在 `note` 里写明原因。
-- 每个客户端都保留 stdio 回退，因为 stdio 是 MCP 客户端唯一普遍支持的传输。
 
 ## 任务公告
 
@@ -167,7 +156,7 @@ Host 先回收过期租约，再在同一写事务里选题并认领。候选节
 Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `PROOFMESH_MODEL_TIERS_FILE` 加载 UTF-8 JSON，例如 `{"lab-prover":"A","lab-flash-*":"C"}`。键匹配规范模型名，精确覆盖优先，然后按文件顺序匹配通配符 `*` 和 `?`，最后使用内置目录和模型族规则。覆盖键只做大小写、下划线、厂商前缀和别名规范化，不剥离 `-low` / `-medium` / `-high` / `-xhigh` / `-max` 等 effort 后缀，所以 `deepseek-*-max` 只作用于该变体而不会扩大到整个 `deepseek-*`；键要写成规范名或规范名上的通配。模型族规则整体锚定：S 与 A 只匹配目录内的精确名字；B 与 C 额外接受该家族自己的版本段与真实厂商后缀（例如 `claude-opus-5-1`、`gemini-3-pro-exp`，都不会超过该家族目录条目的档位），并允许可选 `-preview`。既不在目录里、也不符合这些形状的未知变体（例如 `gpt-6.2-astra-mini`、`claude-opus-5-5-turbo`）一律归 `U`，不会继承更强模型的档位。覆盖键必须写成规范名：带 effort 后缀的精确键永远匹配不到（`model_id` 规范化会剥离该后缀），因此会被直接拒绝而不是静默失效。显式文件优先于环境变量。`GET /api/models/tiers?model_id=lab-prover` 返回当前 Host 的分级。公开大屏开启时访客也可读取。
 邀请页首次加载和成员身份变化后会读取 `GET /api/models/tiers` 刷新模型候选；服务端按当前认证成员合并全局覆盖与该成员的精确覆盖，其他成员的覆盖不会下发。邀请页保留手动输入的模型 ID，并提供显式“刷新目录”按钮；刷新失败不清空当前输入或默认候选。候选目录只用于提示，实际接入仍以调用方提交的完整 `model_id` 和 Host 端分级为准。
 
-任何已认证成员可用 `GET /api/dispatch/queue` 查看同一算法生成的队列快照。可带 `model_id`、`model_family`、重复的 `required_tags`、`limit` 和布尔型 `ready_only` 查询参数。CLI 使用 `proofmesh dispatch-queue --url "$BASE" --json`；`--ready-only` 会同时透传至在线 Host 和本地数据库服务。`proofmesh status --ready-only` 只列出导入、签名索引和依赖均就绪的任务目录项；指定单个 `task_id` 时不能使用此选项。任务目录、任务概览和派单候选包含 `solvability` 与 `solvability_tags`：模块列表标记 `mounted` 与 `signature_index_ready`，失败摘要仅含分类、计数和已知缺失前置，不含协作者提交的失败正文。公开集群快照继续省略失败摘要与阻塞诊断。就绪过滤只保留当前有可派发叶子的项目；默认队列仍将已就绪叶子排在未就绪叶子之前。本地 `--db` 模式使用可派发任务的唯一后端；库中混用后端时使用本机默认 verifier，在线队列以 Host 为准。
+任何已认证成员可用 `GET /api/dispatch/queue` 查看同一算法生成的队列快照。可带 `model_id`、`model_family`、重复的 `required_tags`、`limit` 和布尔型 `ready_only` 查询参数。CLI 使用 `proofmesh-client dispatch-queue --url "$BASE" --json`；`--ready-only` 按 Host 的签名索引和验证环境筛选就绪任务。`proofmesh status --ready-only` 只列出导入、签名索引和依赖均就绪的任务目录项；指定单个 `task_id` 时不能使用此选项。任务目录、任务概览和派单候选包含 `solvability` 与 `solvability_tags`：模块列表标记 `mounted` 与 `signature_index_ready`，失败摘要仅含分类、计数和已知缺失前置，不含协作者提交的失败正文。公开集群快照继续省略失败摘要与阻塞诊断。就绪过滤只保留当前有可派发叶子的项目；默认队列仍将已就绪叶子排在未就绪叶子之前。本地 `--db` 模式使用可派发任务的唯一后端；库中混用后端时使用本机默认 verifier，在线队列以 Host 为准。
 
 本地 `proofmesh status --db` 和 `proofmesh dispatch-queue --db` 可通过 `--import-signature-index` 或环境变量 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 载入签名索引，用于判断扩展模块是否已登记。命令行选项优先。使用 `--url` 时，就绪状态由远端 Host 根据其配置判定。
 
@@ -227,7 +216,7 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 - `POST /api/tasks` 接受 `module_name, frozen_statement`，可选 `task_id, root_node_id, imports, shared_prelude` 及成对出现的 `child_specs, glue_proof`。
 - `GET /api/tasks/<id>` 返回节点、租约及失败记录。`GET /api/tasks/<id>/merged` 返回 `status, backend, merged_source, merge_error`。
 - Planner 可通过 `POST /api/tasks/<task_id>/nodes/<node_id>/guidance` 传入 `guidance`，或通过同一路径下的 `release` 传入可选 `reason` 回收租约。
-- `GET /api/leaderboard` 允许 Prover 和 Planner 读取全榜。CLI 使用 `proofmesh leaderboard --url "$BASE"` 或 `--db "$PROOFMESH_DATABASE_URL"`，可加 `--json`。
+- `GET /api/leaderboard` 允许 Prover 和 Planner 读取全榜。CLI 使用 `proofmesh-client leaderboard --url "$BASE"` 或本地 `proofmesh leaderboard --db "$PROOFMESH_DATABASE_URL"`，可加 `--json`。
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
 - 邀请码兑换最多签发 `draft_verifier`。`trusted_verifier` 只能由管理员通过 `POST /api/admin/tokens/<token_id>/trust` 或 `proofmesh tokens trust` 显式授予；已入库的 `trusted_verifier` 令牌继续有效。
 - `--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指向的令牌文件在 POSIX 上必须为私有（group/world 可访问会被拒绝并提示 `chmod 600`）；Windows 没有 POSIX 权限位，故跳过该检查。`PROOFMESH_TOKENS` 环境变量不做文件权限校验。容器部署需自行保证挂载后的权限位：Kubernetes Secret 卷默认 `0644`、Docker Swarm secret 默认 `0444`，都会被拒绝，需改用 `defaultMode`/`mode` 或改传 `PROOFMESH_TOKENS`。
@@ -283,7 +272,7 @@ and `Sort _` continue through Lean's type checks.
 proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out members.json
 ```
 
-成员只通过 HTTP 或远端 stdio 代理连接，数据库和本地 stdio 留给管理员。
+成员只通过 HTTP 或远端 stdio 代理连接，数据库由管理员维护。
 
 较高配 Linux 节点使用部署模板时，将固定版本的 Lake 项目和公开依赖作为独立 Docker 构建上下文，排除 .git、凭据和私有证明。以仓库根目录为当前目录执行：
 
@@ -316,13 +305,13 @@ inheritance remain with #136/#166 and are not claimed as implemented here.
 
 ## Host 与验证节点的边界
 
-`--verifier-mode local` 沿用内嵌验证器。`--verifier-mode remote`（或 `PROOFMESH_VERIFIER_MODE=remote`）保留任务原有的 `lean` 或 `mock` 后端。Host 先检查源码、冻结签名和审计目标，通过后把 L1、L2 或 AXIOMS 请求写入 SQLite。等待结果期间释放数据库锁。单个活动 Host 的条件变量唤醒等待结果的请求和长轮询的 Worker。
+`--verifier-mode local` 沿用内嵌验证器。`--verifier-mode remote`（或 `PROOFMESH_VERIFIER_MODE=remote`）保留任务原有的 `lean` 或 `mock` 后端。Host 先检查源码、冻结签名和审计目标，通过后把 L1、L2 或 AXIOMS 请求写入 PostgreSQL。等待结果期间释放数据库锁。单个活动 Host 的条件变量唤醒等待结果的请求和长轮询的 Worker。
 
 远程 Host 仅在 `--config` 或 `PROOFMESH_VERIFIER_CONFIG` 显式指定文件时读取验证配置，二者同时设置时以 `--config` 为准。远程模式使用其中的 `l1_timeout`、`l2_timeout`（秒），对应的命令行超时参数优先。
 
 `proofmesh verifier-worker` 在较高配 Linux 节点上通过出站 HTTPS 连接 Host。每个槽位领取匹配后端和检查种类的任务，优先领取本人的作业，同级按入队顺序处理。作业租约默认 60 秒，可用 `--job-lease-ttl` 调整。Worker 在编译期间续租，Host 在到期后允许其他 Worker 接管。每次认领递增 epoch，回传结果时同时核对 worker_id、成员身份、epoch 和有效期。默认第三次认领到期后作业转为 EXPIRED。外层 L1/L2 限时包含等待可用节点的时间。成功接收结果记为 DONE，证明是否通过保存在结果中。回传的 `duration_ms` 以 Host 自身观测到的认领至完成时长与配置编译超时中的较小值为上限，因此节点无法自报超过实际持锁时长的耗时；节点仍可通过延长持锁时间抬高该指标，真正的隔离取决于节点管理员。
 
-Worker 注册与认领分别使用 `POST /api/verifiers/heartbeat` 和 `POST /api/verifiers/jobs/claim`。续租与完成使用 `POST /api/verifiers/jobs/<job_id>/heartbeat` 和 `.../complete`。这些写操作向 verifier、admin 和兼容单令牌身份开放。纯 verifier 令牌仅可读取健康状态和池状态，并执行 Worker 操作。Host 信任持有这些凭据的节点提供的编译结果。所有已认证成员可读 `GET /api/verifiers`，或运行 `proofmesh verifiers --url "$BASE"`。默认超过 90 秒未更新心跳显示 STALE。
+Worker 注册与认领分别使用 `POST /api/verifiers/heartbeat` 和 `POST /api/verifiers/jobs/claim`。续租与完成使用 `POST /api/verifiers/jobs/<job_id>/heartbeat` 和 `.../complete`。这些写操作向 verifier、admin 和兼容单令牌身份开放。纯 verifier 令牌仅可读取健康状态和池状态，并执行 Worker 操作。Host 信任持有这些凭据的节点提供的编译结果。所有已认证成员可读 `GET /api/verifiers`，或运行 `proofmesh-client verifiers --url "$BASE"`。默认超过 90 秒未更新心跳显示 STALE。
 
 Host 在认领的同一写事务中，用该 `worker_id` 持有的 CLAIMED 作业数检查注册的 `max_concurrency`，容量计入该身份的全部后端和检查种类。心跳上报的 `active_jobs` 用于负载展示，延迟心跳不能释放仍有效的作业租约。未注册容量时默认一个槽位。满载时立即认领返回空作业，长轮询则等待完成通知、租约到期或轮询截止。
 
@@ -354,7 +343,7 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 ### Host 实时观测
 
-`GET /api/cluster/live` 先回收过期租约，再在同一 SQLite 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
+`GET /api/cluster/live` 先回收过期租约，再在同一 PostgreSQL 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
 
 在线成员面板的模型及客户端取自 `member_presence`。普通 MCP 活动刷新在线时间并保留上次已知模型；`get_model_tiers` 仅查询目录。具名成员和 Prover 实例在 MCP 初始化时收到提示，应在会话开始或模型切换时调用 `report_presence` 更新实际身份；工单专用的探索凭据仍仅可访问该工单。上报值属于成员自报元数据，不作为模型实际身份的服务端证明。
 
@@ -365,20 +354,11 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 `proofmesh invite create/list/revoke` 和 `proofmesh tokens list/revoke` 支持 `--db` 或 `--url`。HTTP 管理入口位于 `/api/admin/invites`、`/api/admin/tokens`，接受已认证的 Admin 和无成员名的兼容单令牌 Planner。没有管理凭据的本地开发 Host 可通过 CLI 的 `--db` 创建首枚邀请。HTTP 令牌列表包含 Host 加载的静态身份；直读数据库时只列动态身份。控制台通过片段 `/join#invite?code=…` 预填邀请码，随后从地址栏移除该片段参数。
 
-`POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。兑换请求上限 4096 字节，每个来源 IP 每 60 秒最多尝试 20 次。回环反代可用 `--trust-proxy-hops 1` 选择转发链最右地址，默认使用直连地址。Host 最多并发 128 个连接，套接字超时 30 秒。SQLite 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
+`POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。兑换请求上限 4096 字节，每个来源 IP 每 60 秒最多尝试 20 次。回环反代可用 `--trust-proxy-hops 1` 选择转发链最右地址，默认使用直连地址。Host 最多并发 128 个连接，套接字超时 30 秒。PostgreSQL 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
 
 每次请求先核对静态凭据，再查未吊销的动态令牌。作废邀请保留已签发身份，吊销个人令牌在下一次请求生效。首次签发动态令牌后，吊销最后一枚也会保留鉴权要求。房主可用本地数据库重新签发邀请。
 
 合并文件在导入和共享前置声明后定义私有命题 `proofMeshRootFrozenContract`。所有节点拼装完成后，Lean 用根定理常量检查该冻结类型。服务在写入证明、辅助声明和草稿前检查片段作用域及系统保留名。
-
-### Public task navigation and actionable replan alerts
-
-On a Host that requires authentication, anonymous task-card buttons explicitly require login. Entering a workbench route
-without credentials renders the login prompt before protected health/pool calls;
-the task hash remains in place for token authentication. NEEDS_REPLAN alerts in
-both consoles open the task list filtered by the existing public
-`needs_replan_nodes` count. The filter adds no public node identifiers or proof
-content. Clearing it restores the full task list.
 
 ## 失败升级与局部重拆
 
@@ -398,11 +378,11 @@ content. Clearing it restores the full task list.
 
 `replan_proposals` 保存提案的目标版本和提交时的模型档位。创建提案和审批采纳分别执行 L1，mock 无法签发编译成功结果。审批在同一写事务内确认 PENDING、应用证明树变更、写入选定决策并给提案作者记录 DECOMPOSED 会话。免审批重拆仍受成员提交频率限制，待审配额只约束进入待审队列的提案。若后续重拆使 L2 预检失效，首次批准的回执保留，并返回 `preflight.status=SUPERSEDED` 和对应的合并版本。迁移已有数据库时，原有节点的重拆计数从零开始。
 
-## 版本发现与客户端升级
+## 版本发现与 Worker 升级
 
 Host 在健康检查、MCP 响应头和大屏快照中公布自身版本。验证节点用心跳上报最多 40 字节的 `worker_version`。旧记录迁移为 `unknown`，只有双方版本都能解析为三段式数字、且 Host 更新时才标记可升级。大屏列出需要升级的在线节点。
 
-Worker 的认领入口和待升级标记共用一把锁。收到新版本后，已发出的长轮询仍可取得作业，Worker 会完成编译、续租和结果回传。所有在途认领退出后才运行 pip，并在临时目录启动新的 Python 进程核对安装版本。成功后停止槽位线程，POSIX 使用 execv 替换进程，Windows 以原参数启动新进程并退出。安装来源由客户端确定，远程仓库始终固定到对应的发布标签。
+Worker 的认领入口和待升级标记共用一把锁。收到新版本后，已发出的长轮询仍可取得作业，Worker 会完成编译、续租和结果回传。所有在途认领退出后才运行 pip，并在临时目录启动新的 Python 进程核对安装版本。成功后停止槽位线程，POSIX 使用 execv 替换进程，Windows 以原参数启动新进程并退出。安装来源由 Worker 运维人员确定，远程仓库始终固定到对应的发布标签。
 
 安装子进程最多等待 600 秒，安装后的版本检查最多等待 30 秒；诊断输出通过临时文件而非输出管道捕获，超时后立即返回且不依赖后代进程关闭句柄。超时沿用升级失败处理，返回错误信息，Worker 清除待升级标记并进入冷却期，恢复认领。该等待上限也适用于手动升级命令。
 
@@ -471,19 +451,18 @@ payload with the same strict validator used by the Host before atomically
 replacing the output file. This applies the schema, byte limits, duplicate-ID
 checks, and local-path checks at build time. Embedded absolute paths use the
 shared `signatures` path predicate;
-repository-relative document paths remain allowed. Local `proofmesh-mcp-stdio --db`
-accepts the same file through `--toolkit-catalog` or the environment setting. The
+repository-relative document paths remain allowed. The
 Host never fetches the source repository or reads toolkit files after startup.
-Local CLI database search opens SQLite with `mode=ro` and never creates or migrates
-tables. Local CLI and stdio database mode cannot observe online Worker coverage, so
-their catalogue results report `verifier_ready=false` with
+Local CLI database search uses a read-only PostgreSQL connection and never creates or migrates
+tables. The local CLI cannot observe online Worker coverage, so
+its catalogue results report `verifier_ready=false` with
 `verifier_ready_observed=false` and never claim `direct_import`; use the HTTP/MCP
 Host query for current coverage.
 
 Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
 kind=None, stage=None, only_importable=False, limit=5, offset=0)`. The REST
 equivalent is `GET /api/toolkit/search` and the CLI equivalent is
-`proofmesh search-toolkit QUERY --url URL` or `--db "$PROOFMESH_DATABASE_URL" --toolkit-catalog PATH`.
+`proofmesh-client search-toolkit QUERY --url URL` or `proofmesh search-toolkit QUERY --db "$PROOFMESH_DATABASE_URL" --toolkit-catalog PATH`.
 Search is deterministic and local, combines exact IDs and symbols with module,
 stage, tag, title, and bilingual summary matches, and keeps every page within 8192
 JSON bytes. `next_offset` continues pagination.

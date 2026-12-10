@@ -2,7 +2,7 @@
 
 > 本文登记 Engine 仓对 Web / 成员客户端 / Verifier Worker 暴露的接口基线，供三仓拆分
 > （proofmesh-web / proofmesh-client / Engine）后各端独立验证字段语义。
-> 归属总议题 #271、本契约 #273（PM-SPLIT-2）。基线提交：main 706419e。
+> 归属总议题 #271、本契约 #273（PM-SPLIT-2）。本页记录 dev 的无头 Host 契约。
 
 ## 1. 鉴权层级与分发
 
@@ -21,7 +21,7 @@
 | GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |
 | GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问 |
-| GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 可选静态客户端制品口（仅配置 `--client-artifacts-dir` 时提供，未配置返回 JSON 404） |
+| GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 独立 Client 发布的制品；`GET /api/runtime` 的 `client_artifacts_hosted` 字段指示是否配置目录（仅配置 `--client-artifacts-dir` 时提供，未配置返回 JSON 404） |
 | OPTIONS | `*` | 可选 CORS 预检（仅配置 `--cors-origin` / `PROOFMESH_CORS_ORIGIN` 且来源匹配时返回 204） |
 | POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
 | POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |

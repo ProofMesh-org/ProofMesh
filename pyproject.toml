@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "proofmesh"
 version = "2.14.0"
-description = "Microservice-style Logical Agent Cluster for collaborative Lean 4 theorem proving (designed for Goldbach Research)"
+description = "ProofMesh Host engine and verifier worker for collaborative Lean 4 theorem proving"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

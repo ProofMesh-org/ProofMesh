@@ -1,16 +1,12 @@
 """Regression coverage for the 2.10 verifier and participant boundaries."""
 
 import os
-import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import HTTPError
 
 import pytest
 
@@ -128,7 +124,7 @@ def test_export_requires_explicit_host_opt_in(monkeypatch, capsys, tmp_path):
 
     monkeypatch.setattr(verifier.Verifier, "_compile", compile_source)
     target = tmp_path / "export.lean"
-    args = ["export-merged", "task", "--url", "http://localhost", "--check-axioms", "--out", str(target)]
+    args = ["export-merged", "task", "--db", str(tmp_path / "board"), "--check-axioms", "--out", str(target)]
     for mode in ([], ["--l1-sandbox", "none"]):
         assert cli.main(args + mode) == 1
         assert "--unsafe-host-l1" in capsys.readouterr().err

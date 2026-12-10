@@ -640,16 +640,6 @@ def test_advanced_worker_rejects_sessions_too_short_for_export(advanced_worker, 
     assert posts == ([] if advertised_lifetime == 900 else ["heartbeat", "admission"])
 
 
-@pytest.mark.parametrize("options", [[], ["--retry"], ["--out-dir", "private-proof"]])
-def test_certificate_rejects_remote_http_before_opening_transport(monkeypatch, capsys, options):
-    def open_transport(*args, **kwargs):
-        pytest.fail("remote HTTP must be rejected before opening the transport")
-
-    monkeypatch.setattr(cli, "build_opener", open_transport)
-    assert cli.main(["certificate", "toy", "--url", "http://host.example", "--token", "test-token", *options]) == 1
-    assert "certificate access requires an HTTPS Host or local loopback" in capsys.readouterr().err
-
-
 def test_admitted_draft_failover_keeps_source_and_rejects_previous_lease(pool):
     sessions = {}
     for worker in ("first", "second"):
@@ -875,7 +865,7 @@ def test_merged_certificate_queues_with_unused_audited_import(pool, tmp_path, mo
         assert tuple(job) == ("QUEUED", pool.policy().baseline_id, "[]", None, "[]")
 
 
-def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool, tmp_path, monkeypatch):
+def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool):
     pool.result_cache_entries = 0  # This test exercises delivery retries, not content-cache hits.
     keys, tokens = roster(owner="planner", outsider="planner", exporter="draft_verifier", helper="draft_verifier",
                           prover="prover")
@@ -959,12 +949,10 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
                  dict(final_lease, result={**result, "source_sha256": first["source_sha256"]}), keys["exporter"])
         assert _json(base, route + "toy/complete", keys["exporter"], dict(final_lease, result=result))["ok"]
         assert "kproof" not in _json(base, delivery, keys["owner"])
-        output = tmp_path / "private"
-        monkeypatch.setenv("PROOFMESH_TOKEN", keys["owner"])
-        assert cli.main(["certificate", "toy", "--url", base, "--out-dir", str(output)]) == 0
-        assert (output / "proof.kproof").read_bytes() == artifact
-        assert (output / "proof.lean").read_bytes() == recovered["source"].encode()
-        assert json.loads((output / "manifest.json").read_text())["source_sha256"] == second["source_sha256"]
+        bundle = _json(base, delivery + "?download=1", keys["owner"])
+        assert base64.b64decode(bundle["kproof"]) == artifact
+        assert bundle["lean"] == recovered["source"]
+        assert bundle["source_sha256"] == second["source_sha256"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="container certificate command uses POSIX shell")

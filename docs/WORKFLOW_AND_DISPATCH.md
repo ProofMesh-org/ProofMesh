@@ -9,7 +9,7 @@
 若多名成员同时填同一个证明里的 `sorry`，后续成员往往需要还原前面成员留下的局部变量和 tactic 状态。ProofMesh 把每个交接点固定为带完整命题和导入约束的闭合引理：
 
 - 证明者可提交完整证明。S、A 档模型可用 `submit_refinement` 将已认领的目标拆成 2–4 个闭合子引理，提交经 Lean 检查的胶水证明后交给团队继续。B 档模型可用 `propose_replan` 提交拆分提案。
-- 默认在认领后 10 分钟内开始验证或保存非空草稿，此后按 25 分钟滚动续租；租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 SQLite 中。
+- 默认在认领后 10 分钟内开始验证或保存非空草稿，此后按 25 分钟滚动续租；租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 PostgreSQL 中。
 - 建题时可用 `shared_prelude` 定义所有节点共用的前置概念或引理，证明中用 `ProofMesh.Shared.<名称>` 引用。
 - 子题规格中写 `"depends_on": ["sub_1"]` 即可在证明中直接引用 `sub_1` 作为局部假设；两个节点可并行认领，合并器按拓扑顺序输出。
 
@@ -17,7 +17,7 @@
 
 具名 Planner 建题后成为该任务的 `owner_planner`，可通过 `update_task_policy` 添加已注册的 `co_planners`、调整 `priority`（1–100）或暂停自动派发；Admin 可管理全黑板并转移负责人。
 
-Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
+Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh-client dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
 
 `paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`get_task_overview`、`get_task_summary` 和 `proofmesh status` 返回整个任务的计数，集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。
 
@@ -36,7 +36,7 @@ Host 以 **FrontierMath v2 Tiers 1-3（Epoch AI，2026-11-27）**、**MathArena�
 ```sh
 proofmesh tiers                                      # 查看完整目录与参考来源
 proofmesh tiers gpt-6.2-sol deepseek-v4-pro --json     # 查询指定模型归档
-proofmesh tiers --url "$BASE"                        # 查询运行中的 Host 目录与覆盖规则
+proofmesh-client tiers --url "$BASE"                        # 查询运行中的 Host 目录与覆盖规则
 ```
 
 - Planner 可在 `child_specs` 中用 `{"difficulty":"hard","min_tier":"A"}` 标记攻坚节点，或在工作台点击「调整分级」；机械展开可标为 `chore`。
@@ -48,7 +48,7 @@ proofmesh tiers --url "$BASE"                        # 查询运行中的 Host �
 可保存某一模型在派单时刻的**可领取队列**，在不写数据库、不领取节点的情况下，比较 Host 当前顺序与一个“先处理能解锁更多依赖的节点”顺序。两种顺序只使用同一批已通过模型门槛、骨架孔范围和 Lean 环境筛选的节点；回放结果不能证明另一种策略会更快完成证明。
 
 ```sh
-proofmesh dispatch-queue --url "$BASE" --token "$TOKEN" --model-id gpt-5.4 --limit 1000 --json > queue.json
+proofmesh-client dispatch-queue --url "$BASE" --token "$TOKEN" --model-id gpt-5.4 --limit 1000 --json > queue.json
 proofmesh dispatch-replay --snapshot queue.json --task-id my-task --budget 2
 ```
 
@@ -66,7 +66,7 @@ proofmesh dispatch-capture --url "$BASE" --task-id my-task --role verifier --ses
 proofmesh dispatch-replay --task-id my-task --budget 3 --capture first.json --capture second.json --capture third.json
 ```
 
-每次采集在一个 SQLite 读事务中执行。参与许可来自 Host，只有管理员或已认证的 Host 令牌可调用 `POST /api/admin/dispatch/capture`。文件中保存排序信号和工单 ID。真实认领仍需持有相应凭据并通过认领时的检查。
+每次采集在一个 PostgreSQL 读事务中执行。参与许可来自 Host，只有管理员或已认证的 Host 令牌可调用 `POST /api/admin/dispatch/capture`。文件中保存排序信号和工单 ID。真实认领仍需持有相应凭据并通过认领时的检查。
 
 | `--role` | 候选与推荐依据 |
 | --- | --- |
@@ -123,9 +123,9 @@ proofmesh dispatch-trial --records trial.json \
 Prover 可通过 `propose_replan` 提交经 Lean L1 核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或房主在工作台或 CLI 审批（在管理页切换为 Planner 审批后，任务 Planner 可通过 MCP 审批；选择无需审批后，新提案校验成功即应用。已有待审提案继续保留，按当前权限处理）。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
 
 ```sh
-proofmesh planner-watch --url "$BASE" --once --json
-proofmesh proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json
-proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
+proofmesh-client planner-watch --url "$BASE" --once --json
+proofmesh-client proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json
+proofmesh-client proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
   --small-case "$CHECK_INPUT_AND_RESULT" --review-note "$DISPOSITION"
 ```
 
@@ -147,8 +147,8 @@ proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
 成员可在任务工作台、MCP 或 CLI 发布 Mathlib 引理（`mathlib_tip`）、证明思路（`proof_idea`）、阻塞（`blocker`）或问题（`question`），并可关联具体节点：
 
 ```sh
-proofmesh notes post --url "$PROOFMESH_URL" --task-id "$TASK_ID" --kind question --content "两个子节点是否都需要自然数假设？"
-proofmesh notes list --url "$PROOFMESH_URL" --task-id "$TASK_ID" --since-id 0 --limit 10 --json
+proofmesh-client notes post --url "$PROOFMESH_URL" --task-id "$TASK_ID" --kind question --content "两个子节点是否都需要自然数假设？"
+proofmesh-client notes list --url "$PROOFMESH_URL" --task-id "$TASK_ID" --since-id 0 --limit 10 --json
 ```
 
 - 只有 Admin 及本任务的 `owner_planner` / `co_planners` 可发布 `planner_broadcast` 与权威公告（`authoritative`）；其他成员（包括非本任务 Planner）发布的笔记一律标为 `untrusted_peer`。
@@ -160,9 +160,9 @@ proofmesh notes list --url "$PROOFMESH_URL" --task-id "$TASK_ID" --since-id 0 --
 任务合并后，Planner / Admin 可通过工作台、MCP `get_merged_proof` 或 CLI 导出经过公理审计的最终证明文件：
 
 ```sh
-proofmesh status --url "$BASE"
-proofmesh export-merged "$TASK_ID" --url "$BASE" --check-axioms --out Proof.lean
-proofmesh leaderboard --url "$BASE"
+proofmesh-client status --url "$BASE"
+proofmesh-client export-merged "$TASK_ID" --url "$BASE" --out Proof.lean
+proofmesh-client leaderboard --url "$BASE"
 ```
 
 - 控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子（按难度计分）、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的鸣谢 Markdown。

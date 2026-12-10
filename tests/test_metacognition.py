@@ -271,17 +271,14 @@ def test_report_reuses_host_tier_overrides():
         assert report["nodes"][0]["claimed_tier"] == "A"
 
 
-def test_remote_cli_forwards_detail(service, capsys):
+def test_http_report_detail(service):
     service.create_task(**task("tree"))
     keys, tokens = roster(owner="planner")
     with team_server(service, tokens) as base:
-        for flags, expected_detail, expect_nodes in (
-                ([], "full", True),
-                (["--detail", "full"], "full", True),
-                (["--detail", "summary"], "summary", False)):
-            assert cli.main(["metacognition", "--url", base, "--token", keys["owner"], "tree",
-                             "--json", *flags]) == 0
-            report = json.loads(capsys.readouterr().out)
+        for query, expected_detail, expect_nodes in (
+                ("", "summary", False), ("?detail=full", "full", True), ("?detail=summary", "summary", False)):
+            code, report = request(base, "/api/tasks/tree/metacognition" + query, token=keys["owner"])
+            assert code == 200
             assert report["detail"] == expected_detail
             assert bool(report["nodes"]) is expect_nodes
 

@@ -307,11 +307,11 @@ def test_http_mcp_cli_and_console(svc, tmp_path, capsys):
         allowed = json.loads(http(base, "/mcp", request, planner)[1])["result"]
         assert json.loads(allowed["content"][0]["text"]) == board
         assert json.loads(http(base, "/mcp", request, prover)[1])["error"]["code"] == -32003
-        for source in (["--db", str(tmp_path / "board.db")], ["--url", base, "--token", prover]):
-            assert cli.main(["leaderboard", *source, "--json"]) == 0
-            assert json.loads(capsys.readouterr().out) == board
-            assert cli.main(["leaderboard", *source]) == 0
-            assert capsys.readouterr().out.rstrip() == board["leaderboard_markdown"]
+        source = ["--db", str(tmp_path / "board.db")]
+        assert cli.main(["leaderboard", *source, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == board
+        assert cli.main(["leaderboard", *source]) == 0
+        assert capsys.readouterr().out.rstrip() == board["leaderboard_markdown"]
         discovery = json.loads(http(base, "/")[1])
         assert discovery["api_mode"] == "headless"
         assert discovery["endpoints"]["leaderboard"] == "/api/leaderboard"
