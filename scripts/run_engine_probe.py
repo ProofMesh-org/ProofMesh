@@ -26,7 +26,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import seed_demo
+from proofmesh.smoke import seed_demo
 from proofmesh.pg import temporary_schema
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
