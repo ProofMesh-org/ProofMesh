@@ -43,6 +43,8 @@ def seed(svc, db):
             jobs_completed,jobs_failed_env,total_compile_ms,capabilities,worker_version,max_concurrency)
             VALUES ('parity-worker','worker-owner',1,'mock',?,2,1,1500,?,'0.1.0',2)""",
             (NOW, json.dumps(dict(kinds=["L1"], modules=["Private.Module"], cached_overlays=["private-overlay"]))))
+        conn.execute("""INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, expires_at)
+            VALUES ('fixture-grant','worker-owner','parity-worker','heavy','fixture-baseline',?)""", (NOW + 60,))
         conn.execute("""INSERT INTO verifier_workers(worker_id,backend,last_heartbeat_at,manual_cooldown_until,
             cooldown_note,selfcheck_interval,selfcheck_at,selfcheck_due_at,selfcheck_state,selfcheck_result)
             VALUES ('cooldown-worker','mock',?,?,'private cooldown note',60,?,?,?,?)""",
@@ -106,6 +108,7 @@ with temporary_schema(prefix="pm_parity") as (dsn, schema), closing(ProofMeshDB(
     assert private['online']['verifiers']['queue_wait_ms']['p95'] == 2000
     assert private['online']['verifiers']['worker_attempt_ms']['p50'] == 3000
     assert private['online']['verifiers']['build_details'][0]['diagnostic'] == 'private build log'
+    assert private['online']['verifiers']['capacity']['CERTIFICATE']['free_slots'] == 2
     workers = private['leaderboards']['verifiers']
     assert workers[0]['cached_overlays'] == ['private-overlay']
     assert workers[1]['health_status'] == 'COOLDOWN'

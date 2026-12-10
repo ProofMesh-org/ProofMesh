@@ -307,12 +307,11 @@ fn solvability(
     }
 }
 
-pub(crate) async fn summary<R: TaskRepository>(
+async fn catalogue_entry<R: TaskRepository>(
     repo: &R,
-    mut task: TaskSummaryRecord,
+    task: TaskSummaryRecord,
     now: f64,
     evidence: &dyn ImportEvidence,
-    private: bool,
 ) -> Result<TaskCatalogueEntry, DomainError> {
     let nodes = if task.open_nodes > 0 {
         repo.list_task_nodes(&task.task_id, now)
@@ -321,24 +320,28 @@ pub(crate) async fn summary<R: TaskRepository>(
     } else {
         vec![]
     };
-    let failures = if private {
-        Some(
-            repo.task_failure_history(&task.task_id, now)
-                .await
-                .map_err(DataError::into_domain)?,
-        )
-    } else {
-        None
-    };
-    let solvability = solvability(&task, &nodes, evidence, failures.as_deref());
+    let failures = repo
+        .task_failure_history(&task.task_id, now)
+        .await
+        .map_err(DataError::into_domain)?;
+    Ok(summary(task, &nodes, evidence, Some(&failures)))
+}
+
+pub(crate) fn summary(
+    mut task: TaskSummaryRecord,
+    nodes: &[NodeSummaryRecord],
+    evidence: &dyn ImportEvidence,
+    private_failures: Option<&[TaskFailureClassRecord]>,
+) -> TaskCatalogueEntry {
+    let solvability = solvability(&task, nodes, evidence, private_failures);
     let catalogue_paused = task.tags.iter().any(|tag| tag == PAUSED_TAG);
     task.tags.retain(|tag| tag != PAUSED_TAG);
-    Ok(TaskCatalogueEntry {
+    TaskCatalogueEntry {
         task,
         catalogue_paused,
         solvability_tags: solvability.tags.clone(),
         solvability,
-    })
+    }
 }
 
 pub struct WorkbenchService<R> {
@@ -376,7 +379,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
             .await
             .map_err(DataError::into_domain)?
         {
-            let entry = summary(&self.repo, t, now, self.evidence.as_ref(), true).await?;
+            let entry = catalogue_entry(&self.repo, t, now, self.evidence.as_ref()).await?;
             if !query.ready_only || entry.solvability.ready_open_nodes > 0 {
                 tasks.push(json!(entry));
             }

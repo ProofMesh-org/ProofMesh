@@ -475,6 +475,40 @@ async fn notice_feeds_apply_route_audience_privacy_and_time() {
     assert_eq!(agents["schedule"]["mode"], "normal");
 }
 #[tokio::test]
+async fn live_task_solvability_requires_only_the_cluster_snapshot() {
+    // Erase TaskRepository from the service's type so per-task reads cannot compile.
+    fn cluster_only(db: MockRepo) -> impl pm_data::ClusterRepository {
+        db
+    }
+    let db = repo();
+    db.seed(|s| {
+        s.tasks.push(task("demo", "ACTIVE"));
+        let leaf = node("demo", "leaf", "OPEN");
+        s.failure_history.push(pm_data::mock::MockFailure {
+            id: 17,
+            node_id: leaf.node_id.clone(),
+            version: leaf.version,
+            failure_class: "MISSING_HYPOTHESIS".into(),
+        });
+        s.nodes.push(leaf);
+    });
+    let svc = LiveService::new(cluster_only(db.clone()), db, &config(), Default::default());
+    for public in [true, false] {
+        let live = svc
+            .cluster_live(&member("planner", "Bo"), 100., public, None, 10.)
+            .await
+            .unwrap();
+        let solvability = &live.payload["tasks_summary"][0]["solvability"];
+        assert_eq!(solvability["ready_open_nodes"], 1);
+        if public {
+            assert!(solvability.get("failure_history").is_none());
+        } else {
+            assert_eq!(solvability["failure_history"]["latest_failure_id"], 17);
+        }
+    }
+}
+
+#[tokio::test]
 async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() {
     let db = repo();
     db.seed(|s| {
