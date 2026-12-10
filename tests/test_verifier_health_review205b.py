@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from proofmesh import toolchain
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import VerifyResult
@@ -26,14 +27,17 @@ from test_verifier_health_review205 import LEAN_HEARTBEAT, clock, legacy_worker_
 
 @pytest.fixture
 def lean_project(tmp_path):
-    bin_dir = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+    # The pinned elan directory is derived from proofmesh.toolchain so a version
+    # bump cannot leave this fixture pointing at an old release and skipping.
+    bin_dir = toolchain.pinned_bin_dir(Path.home())
     if not (bin_dir / "lake").is_file():
+        message = f"pinned Lean {toolchain.TOOLCHAIN} is required; {bin_dir} has no lake"
         if os.environ.get("PROOFMESH_REQUIRE_TEST_LEAN") == "1":
-            pytest.fail("Lean 4.36.0 is required")
-        pytest.skip("Lean 4.36.0 is required")
+            pytest.fail(message)
+        pytest.skip(message)
     project = tmp_path / "project"
     project.mkdir()
-    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    (project / "lean-toolchain").write_text(toolchain.TOOLCHAIN + "\n", encoding="utf-8")
     (project / "lakefile.toml").write_text('name = "fixture"\n', encoding="utf-8")
     return project, bin_dir
 
@@ -223,7 +227,7 @@ def test_toolchain_alias_uses_the_running_lean_version(db, lean_project):
     with team_server(ProofMeshService(db, pool), tokens) as url:
         worker = worker_for(url, keys["alice"], lean_project)
         assert worker.run_once()
-        assert state(pool, "machine")["last_selfcheck"]["checks"]["L1"]["lean_version"] == "4.36.0"
+        assert state(pool, "machine")["last_selfcheck"]["checks"]["L1"]["lean_version"] == toolchain.VERSION
 
 
 def test_invalid_pinned_version_does_not_consume_probe(db):

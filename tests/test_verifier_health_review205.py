@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from proofmesh import verifier
+from proofmesh import toolchain, verifier
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
@@ -33,7 +33,7 @@ from test_verifier_health import (ENV_FAULT, IMAGE_ID, OK, SIGNATURE, SOURCE, WO
 
 ROOT = Path(__file__).resolve().parents[1]
 LEAN_HEARTBEAT = dict(backend="lean", trusted=True, worker_version="2.12.0",
-                      capabilities={"modules": ["Lib.Fixture"], "toolchain": "leanprover/lean4:v4.36.0"})
+                      capabilities={"modules": ["Lib.Fixture"], "toolchain": toolchain.TOOLCHAIN})
 
 
 @pytest.fixture
@@ -118,17 +118,17 @@ def test_l2_operational_failure_keeps_merged_version_and_diagnostic(db, diagnost
 def test_real_lean_probe_without_mathlib(tmp_path, sandbox):
     if sandbox == "bwrap" and (os.name != "posix" or not shutil.which("bwrap")):
         pytest.skip("bwrap required")
-    installed = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+    installed = toolchain.pinned_bin_dir(Path.home())
     if not (installed / "lake").is_file():
-        pytest.skip("Lean 4.36.0 required")
+        pytest.skip(f"pinned Lean {toolchain.TOOLCHAIN} is required; {installed} has no lake")
     (tmp_path / "lakefile.toml").write_text('name = "probe_fixture"\n')
-    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+    (tmp_path / "lean-toolchain").write_text(toolchain.TOOLCHAIN + "\n")
     compiler = Verifier("lean", project_dir=tmp_path, lean_bin=str(installed), l1_sandbox=sandbox,
                         unsafe_host_l1=sandbox == "none", l1_timeout=20)
     subprocess.run([installed / "lake", "build"], cwd=tmp_path, check=True, timeout=30)
     result = compiler.verify(SOURCE, SIGNATURE)
     assert result.ok, result.errors
-    assert compiler.check_environment() == ([], True, "4.36.0")
+    assert compiler.check_environment() == ([], True, toolchain.VERSION)
 
 
 def test_l2_probe_confirmation_and_failure_keep_l1_available(db, clock):
