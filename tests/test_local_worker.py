@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from proofmesh.local_worker import LocalWorkerConfig, LocalWorkerSupervisor
+from proofmesh.local_worker import LocalWorkerConfig, LocalWorkerSupervisor, create_token_file
 
 
 def _token(tmp_path):
@@ -19,12 +19,12 @@ def test_config_builds_worker_command(tmp_path):
         url="http://127.0.0.1:1234",
         token_file=_token(tmp_path),
         worker_id="local-box",
-        args=("--admission", "shared"),
+        args=("--tier", "basic"),
     )
     command = config.command()
     assert command[:3] == [sys.executable, "-m", "proofmesh.worker"]
     assert "--token-file" in command and "--worker-id" in command
-    assert command[-2:] == ["--admission", "shared"]
+    assert command[-2:] == ["--tier", "basic"]
 
 
 def test_config_rejects_public_token(tmp_path):
@@ -74,7 +74,6 @@ def test_supervisor_module_does_not_import_compiler():
 
 
 def test_create_token_file_is_private(tmp_path):
-    from proofmesh.local_worker import create_token_file
     path = create_token_file(tmp_path / "worker.token", "secret")
     assert path.read_text() == "secret\n"
     if os.name == "posix":
@@ -94,5 +93,57 @@ def test_wait_ready_checks_registration(tmp_path):
 def test_wait_ready_false_when_worker_exits(tmp_path):
     config = LocalWorkerConfig(url="http://127.0.0.1:1", token_file=_token(tmp_path), worker_id="w")
     supervisor = LocalWorkerSupervisor(config, command=[sys.executable, "-c", "pass"]).start()
-    supervisor._process.wait(timeout=5)
-    assert not supervisor.wait_ready(lambda: False, timeout=1, interval=0.01)
+    try:
+        assert not supervisor.wait_ready(lambda: False, timeout=1, interval=0.01)
+    finally:
+        supervisor.stop(timeout=1)
+
+
+def test_config_rejects_reserved_override(tmp_path):
+    with pytest.raises(ValueError, match="cannot override"):
+        LocalWorkerConfig(url="http://127.0.0.1:1", token_file=_token(tmp_path), worker_id="w",
+                          args=("--url", "http://evil.invalid")).validate()
+
+
+def test_config_rejects_credentials_in_url(tmp_path):
+    with pytest.raises(ValueError, match="without credentials"):
+        LocalWorkerConfig(url="http://user:pass@127.0.0.1:1", token_file=_token(tmp_path), worker_id="w").validate()
+
+
+def test_create_token_file_replaces_wide_file(tmp_path):
+    path = tmp_path / "worker.token"
+    path.write_text("old\n")
+    path.chmod(0o644)
+    created = create_token_file(path, "new")
+    assert created.read_text() == "new\n"
+    if os.name == "posix":
+        assert created.stat().st_mode & 0o777 == 0o600
+
+
+def test_create_token_file_rejects_multiline_and_oversize(tmp_path):
+    with pytest.raises(ValueError, match="single line"):
+        create_token_file(tmp_path / "a", "line1\nline2")
+    with pytest.raises(ValueError, match="too large"):
+        create_token_file(tmp_path / "b", "x" * 4097)
+
+
+def test_wait_ready_timeout_edges(tmp_path):
+    config = LocalWorkerConfig(url="http://127.0.0.1:1", token_file=_token(tmp_path), worker_id="w")
+    supervisor = LocalWorkerSupervisor(config, command=[sys.executable, "-c", "import time; time.sleep(30)"]).start()
+    try:
+        with pytest.raises(ValueError, match="interval"):
+            supervisor.wait_ready(lambda: True, timeout=0, interval=0)
+        with pytest.raises(ValueError, match="timeout"):
+            supervisor.wait_ready(lambda: True, timeout=-1)
+        assert not supervisor.wait_ready(lambda: False, timeout=0, interval=0.01)
+    finally:
+        supervisor.stop(timeout=1)
+
+
+def test_concurrent_stop_is_safe(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    config = LocalWorkerConfig(url="http://127.0.0.1:1", token_file=_token(tmp_path), worker_id="w")
+    supervisor = LocalWorkerSupervisor(config, command=[sys.executable, "-c", "import time; time.sleep(30)"]).start()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: supervisor.stop(timeout=1), range(2)))
+    assert not supervisor.running
