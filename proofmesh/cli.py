@@ -20,9 +20,7 @@ from urllib.request import Request
 
 from . import __version__, import_gap, server, toolchain, updater, worker
 from .http_transport import build_opener
-from .admission import IMAGE, validate_host_url
-from .dispatch_trial import analyze_trial
-from .dispatch_replay import replay_dispatch
+from .admission import IMAGE
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
 from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB
@@ -648,24 +646,6 @@ def dispatch_queue(args):
         print("No claimable open nodes")
 
 
-def dispatch_capture(args):
-    validate_host_url(args.url, secure_for="dispatch pilot capture")
-    sessions = json.loads(args.sessions.read_text(encoding="utf-8"))
-    print_json(request_json(args, "/api/admin/dispatch/capture",
-                            dict(task_id=args.task_id, role=args.role, sessions=sessions)))
-
-
-def dispatch_replay(args):
-    if args.capture:
-        from .dispatch_pilot import replay
-        captures = [json.loads(path.read_text(encoding="utf-8")) for path in args.capture]
-        print_json(replay(captures, args.task_id, args.budget))
-        return
-    snapshot = json.loads(args.snapshot.read_text(encoding="utf-8"))
-    result = replay_dispatch(snapshot, args.task_id, args.budget)
-    print_json(result)
-
-
 def search_toolkit(args):
     options = dict(task_id=args.task_id, kind=args.kind, stage=args.stage,
                    only_importable=args.only_importable, limit=args.limit, offset=args.offset)
@@ -694,12 +674,6 @@ def search_toolkit(args):
             mode = entry.get("reuse_mode", "reference")
             print(entry["id"], entry["kind"], details, mode, entry["summary"], sep="  ")
     return 0
-
-
-def dispatch_trial(args):
-    records = json.loads(args.records.read_text(encoding="utf-8"))
-    captures = [json.loads(path.read_text(encoding="utf-8")) for path in args.capture]
-    print_json(analyze_trial(records, captures))
 
 
 def red_team(args):
@@ -870,26 +844,6 @@ def main(argv=None):
     p.add_argument("--db-schema", default=os.getenv("PROOFMESH_DB_SCHEMA"),
                    help="PostgreSQL schema name (optional)")
     p.set_defaults(run=set_maintenance)
-    p = commands.add_parser("dispatch-capture", help="capture available sessions and task work for offline replay")
-    p.add_argument("--task-id", required=True)
-    p.add_argument("--role", required=True, choices=("planner", "researcher", "prover", "verifier", "certificate"))
-    p.add_argument("--sessions", required=True, type=Path, help="JSON array of available sessions in pull order")
-    p.add_argument("--url", required=True)
-    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
-    p.set_defaults(run=dispatch_capture)
-    p = commands.add_parser("dispatch-replay", help="compare task dispatch on saved queues or pilot captures")
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--snapshot", type=Path, help="JSON from dispatch-queue --json")
-    source.add_argument("--capture", type=Path, action="append", help="repeat in capture time order")
-    p.add_argument("--task-id", required=True)
-    p.add_argument("--budget", type=int, default=1, help="number of initial selections to compare")
-    p.set_defaults(run=dispatch_replay)
-    p = commands.add_parser("dispatch-trial", help="validate and summarize a paired dispatch field trial")
-    p.add_argument("--records", type=Path, required=True,
-                   help="JSON proofmesh-dispatch-field-trial-v1 record")
-    p.add_argument("--capture", type=Path, action="append", default=[],
-                   help="repeat for every dispatch-capture file referenced by the trial")
-    p.set_defaults(run=dispatch_trial)
     p = commands.add_parser(
         "verifier-check",
         help="check Lean source in this machine's verifier environment",

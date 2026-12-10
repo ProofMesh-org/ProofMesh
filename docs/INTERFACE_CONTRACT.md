@@ -37,7 +37,7 @@
 | POST | `/api/me/agents/attach`、`/api/me/agents/revoke`；实例心跳与断开使用 `/api/me/agents/heartbeat`、`/api/me/agents/disconnect` |
 
 ### 2.3 管理（admin）
-`/api/admin/` 族（需 admin）：`overview` `settings` `tokens` `reload` `dispatch/capture` `github`
+`/api/admin/` 族（需 admin）：`overview` `settings` `tokens` `reload` `github`
 `goldbach` `goldbach/catalogue` `goldbach/report` `invites` `modules` `notices` `notices/revoke`
 `verifiers/cooldown` `verifiers/health-events` `verifiers/selfcheck-legacy`。
 
