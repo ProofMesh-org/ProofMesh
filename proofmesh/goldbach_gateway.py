@@ -1,7 +1,10 @@
 """Private, outbound Goldbach catalogue and submission gateway (one instance per Host)."""
 
+from __future__ import annotations
+
 import argparse
 import base64
+import copy
 import json
 import os
 import re
@@ -10,19 +13,38 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+
+from . import goldbach_policy
 from .admission import digest, validate_host_url
-from .http_transport import build_opener
 from .cli import atomic_write, request_json
+from .db import ProofMeshDB
 from .goldbach import KPROOF_MAGIC, MAX_KPROOF_BYTES
-from .goldbach_host import GAP
+from .goldbach_host import (
+    DEFAULT_BASE_BACKOFF_SECONDS,
+    DEFAULT_JITTER_RATIO,
+    DEFAULT_MAX_BACKOFF_SECONDS,
+    GAP,
+    GoldbachOutboxStore,
+    GoldbachSyncStateStore,
+    OutboxReconciler,
+    OutboxState,
+    RemoteProbeResult,
+    list_priority_sync_tasks,
+    make_idempotency_key,
+    validate_gateway_transition,
+)
+from .http_transport import build_opener
 from .import_gap import NoRedirect, public_gap
 from .invites import clean_peer_text
+from .local_config import StaleSetting
 
 UPSTREAM = "https://github.com/CGandGameEngineLearner/goldbach-proofs.git"
 SITE = "https://www.movan.tech/goldbach"
@@ -35,14 +57,19 @@ LEASE_FILES = ("goldbach-lease.json", "goldbach-claim-pending.json")
 BLOCK_COMMENT = re.compile(r"^[ \t]*/-(?:(?!/-|-/).)*-/[ \t]*(?=\r?$)", re.MULTILINE | re.DOTALL)
 POLL = {"submitting", "submitted", "checking", "kernel_verified"}
 CLOSED_STATUSES = ("proved", "resolved", "refutation", "answer_review")
+SOLVED_STATUSES = ("proved", "resolved", "refutation")
 MAX_PUBLIC_RETRY_WAIT = 30
 SYNC_RETRY_FILE = "sync-retry-at.json"
+GATEWAY_JOBS_SETTING = "goldbach_gateway_jobs"
+GATEWAY_CATALOGUE_SETTING = "goldbach_gateway_catalogue"
 # The certificate adapter runs as a module rather than as a file path, so an
 # installed wheel works too. ``-I`` drops the working directory from sys.path,
 # hence the explicit package root hop inside the bootstrap snippet.
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
-KPROOF_LAUNCHER = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
-                   "runpy.run_module('proofmesh.goldbach_kproof_submit', run_name='__main__')")
+KPROOF_LAUNCHER = (
+    "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "runpy.run_module('proofmesh.goldbach_kproof_submit', run_name='__main__')"
+)
 
 
 def _rmtree_readonly(func, target, exc):
@@ -81,6 +108,225 @@ class DeskBusy(GatewayError):
     """The official desk has no account, fleet or network slot available."""
 
 
+class _MemoryRuntimeSettingsCursor:
+    def __init__(self, rows=None, rowcount=0):
+        self._rows = list(rows or [])
+        self.rowcount = rowcount
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _MemoryRuntimeSettingsConn:
+    """In-memory runtime_settings CAS adapter for legacy file-only Gateway tests (zero extra disk files)."""
+
+    def __init__(self, store: dict[str, tuple[str, int]]):
+        self._store = store
+
+    def execute(self, sql: str, params=None):
+        normalized = " ".join(sql.split()).lower()
+        params = tuple(params or ())
+        if normalized.startswith("select value,version from runtime_settings where name="):
+            row = self._store.get(params[0])
+            return _MemoryRuntimeSettingsCursor([row] if row is not None else [], 1 if row else 0)
+        if normalized.startswith("update runtime_settings set value="):
+            value, name, expected_version = params
+            current = self._store.get(name)
+            if current is None or current[1] != expected_version:
+                return _MemoryRuntimeSettingsCursor([], 0)
+            self._store[name] = (value, expected_version + 1)
+            return _MemoryRuntimeSettingsCursor([], 1)
+        if normalized.startswith("insert into runtime_settings"):
+            name, value = params
+            if name in self._store:
+                return _MemoryRuntimeSettingsCursor([], 0)
+            self._store[name] = (value, 1)
+            return _MemoryRuntimeSettingsCursor([], 1)
+        raise ValueError(f"unsupported memory runtime_settings SQL: {sql}")
+
+
+class _MemoryRuntimeSettingsDB:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._store: dict[str, tuple[str, int]] = {}
+
+    @contextmanager
+    def transaction(self, write: bool = True):
+        with self._lock:
+            snapshot = copy.deepcopy(self._store) if write else self._store
+            try:
+                yield _MemoryRuntimeSettingsConn(self._store)
+            except BaseException:
+                if write:
+                    self._store = snapshot
+                raise
+
+
+class PgGatewayStateBackend:
+    """PG ``runtime_settings`` CAS-backed gateway storage with zero local JSON sidecars."""
+
+    is_pg = True
+
+    def __init__(self, db, *, max_cas_retries: int = 8):
+        self.db = db
+        self.max_cas_retries = max(1, int(max_cas_retries))
+        self.outbox = GoldbachOutboxStore(db, max_cas_retries=self.max_cas_retries)
+        self.sync_state = GoldbachSyncStateStore(db, max_cas_retries=self.max_cas_retries)
+
+    def _read_setting(self, name: str, default):
+        with self.db.transaction(write=False) as conn:
+            value, _ = goldbach_policy.read_setting(conn, name, default)
+        return copy.deepcopy(value)
+
+    def _mutate_setting(self, name: str, default, updater):
+        for attempt in range(self.max_cas_retries):
+            try:
+                with self.db.transaction(write=True) as conn:
+                    current, version = goldbach_policy.read_setting(conn, name, copy.deepcopy(default))
+                    updated = updater(copy.deepcopy(current))
+                    goldbach_policy.save_setting(conn, name, version, updated)
+                    return copy.deepcopy(updated)
+            except StaleSetting:
+                if attempt + 1 >= self.max_cas_retries:
+                    raise
+        raise StaleSetting(f"CAS retry limit exceeded for {name}")
+
+    def read_catalogue_doc(self) -> dict:
+        doc = self._read_setting(GATEWAY_CATALOGUE_SETTING, None)
+        if not isinstance(doc, dict):
+            return {"catalogue": None, "first_seen": {}, "public_details": {}}
+        return {
+            "catalogue": doc.get("catalogue"),
+            "first_seen": dict(doc.get("first_seen") or {}),
+            "public_details": dict(doc.get("public_details") or {}),
+        }
+
+    def read_catalogue(self, default=None):
+        cat = self.read_catalogue_doc()["catalogue"]
+        return default if cat is None else cat
+
+    def save_catalogue(self, catalogue: dict) -> None:
+        self._mutate_setting(
+            GATEWAY_CATALOGUE_SETTING,
+            {"catalogue": {}, "first_seen": {}, "public_details": {}},
+            lambda doc: {**doc, "catalogue": copy.deepcopy(catalogue)},
+        )
+
+    def read_first_seen(self) -> dict:
+        return self.read_catalogue_doc()["first_seen"]
+
+    def save_first_seen(self, seen: dict) -> None:
+        self._mutate_setting(
+            GATEWAY_CATALOGUE_SETTING,
+            {"catalogue": None, "first_seen": {}, "public_details": {}},
+            lambda doc: {**doc, "first_seen": copy.deepcopy(seen)},
+        )
+
+    def read_public_detail(self, ident: str) -> dict:
+        return dict(self.read_catalogue_doc()["public_details"].get(ident) or {})
+
+    def save_public_detail(self, ident: str, entry: dict) -> None:
+        def _apply(doc: dict):
+            details = dict(doc.get("public_details") or {})
+            details[ident] = copy.deepcopy(entry)
+            return {**doc, "public_details": details}
+
+        self._mutate_setting(
+            GATEWAY_CATALOGUE_SETTING,
+            {"catalogue": None, "first_seen": {}, "public_details": {}},
+            _apply,
+        )
+
+    def read_jobs(self) -> dict:
+        doc = self._read_setting(GATEWAY_JOBS_SETTING, {"jobs": {}})
+        return dict(doc.get("jobs") or {}) if isinstance(doc, dict) else {}
+
+    def save_jobs(self, jobs: dict) -> None:
+        self._mutate_setting(
+            GATEWAY_JOBS_SETTING,
+            {"jobs": {}},
+            lambda _doc: {"jobs": copy.deepcopy(jobs)},
+        )
+
+    def read_retry_at(self) -> float | None:
+        retry_at = self.sync_state.get_retry_after()
+        return retry_at if retry_at > 0 else None
+
+    def save_retry_at(self, retry_at: float) -> None:
+        self.sync_state.set_retry_after(retry_at)
+
+    def clear_retry_at(self) -> None:
+        self.sync_state.clear_retry_after()
+
+
+class FileGatewayStateBackend:
+    """Legacy directory-backed gateway storage for standalone CLI / historical tests."""
+
+    is_pg = False
+
+    def __init__(self, state_dir: Path):
+        self.state_dir = state_dir
+        self._memory_db = _MemoryRuntimeSettingsDB()
+        self.outbox = GoldbachOutboxStore(self._memory_db)
+        self.sync_state = GoldbachSyncStateStore(self._memory_db)
+
+    def read_catalogue(self, default=None):
+        return read(self.state_dir / "catalogue.json", default)
+
+    def save_catalogue(self, catalogue: dict) -> None:
+        save(self.state_dir / "catalogue.json", catalogue)
+
+    def read_first_seen(self) -> dict:
+        cache = self.state_dir / "public-details"
+        cache.mkdir(exist_ok=True)
+        return read(cache / "first-seen.json", {})
+
+    def save_first_seen(self, seen: dict) -> None:
+        cache = self.state_dir / "public-details"
+        cache.mkdir(exist_ok=True)
+        save(cache / "first-seen.json", seen)
+
+    def read_public_detail(self, ident: str) -> dict:
+        cache = self.state_dir / "public-details"
+        cache.mkdir(exist_ok=True)
+        return read(cache / ident, {})
+
+    def save_public_detail(self, ident: str, entry: dict) -> None:
+        cache = self.state_dir / "public-details"
+        cache.mkdir(exist_ok=True)
+        save(cache / ident, entry)
+
+    def read_jobs(self) -> dict:
+        return read(self.state_dir / "jobs.json", {})
+
+    def save_jobs(self, jobs: dict) -> None:
+        save(self.state_dir / "jobs.json", jobs)
+
+    def read_retry_at(self) -> float | None:
+        return read(self.state_dir / SYNC_RETRY_FILE)
+
+    def save_retry_at(self, retry_at: float) -> None:
+        save(self.state_dir / SYNC_RETRY_FILE, retry_at)
+
+    def clear_retry_at(self) -> None:
+        (self.state_dir / SYNC_RETRY_FILE).unlink(missing_ok=True)
+
+
+def _resolve_backend(args, db=None):
+    resolved_db = db if db is not None else getattr(args, "db", None)
+    if resolved_db is not None:
+        return PgGatewayStateBackend(resolved_db)
+    return FileGatewayStateBackend(args.state)
+
+
+def _submission_artifact_digest(head: str, submit_format: str, source_sha256: str, kproof_sha256: str | None) -> str:
+    payload = json.dumps([head, submit_format, source_sha256, kproof_sha256 or ""], separators=(",", ":"))
+    return digest(payload.encode("utf-8"))
+
+
 def command(cwd, args, env=None, *, label=None, action=None):
     env = dict(os.environ if env is None else env)
     env.pop("PROOFMESH_TOKEN", None)
@@ -90,14 +336,27 @@ def command(cwd, args, env=None, *, label=None, action=None):
     name = label or Path(args[0]).name
     step = action or args[1]
     try:
-        p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
-                           text=True, encoding="utf-8", timeout=300, check=False)
+        p = subprocess.run(
+            args,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+            check=False,
+        )
     except subprocess.TimeoutExpired:
         raise GatewayError(f"{name} {step} timed out") from None
     if p.returncode:
         refused = re.search(r"Desk (claim|submit|status) failed \(([45][0-9]{2})\): ([a-z_]{2,64})\b", p.stderr)
         if refused:
-            if refused[1] == "claim" and refused[3] in {"handle_already_active", "fleet_active_limit", "network_active_limit"}:
+            if refused[1] == "claim" and refused[3] in {
+                "handle_already_active",
+                "fleet_active_limit",
+                "network_active_limit",
+            }:
                 raise DeskBusy(f"Goldbach claim deferred ({refused[3]})")
             raise GatewayError(f"Goldbach {refused[1]} HTTP {refused[2]} ({refused[3]})")
         detail = (p.stderr or p.stdout or "").strip().splitlines()
@@ -168,8 +427,11 @@ def contract(gap):
     payload["imports"] = sorted({"Mathlib", *payload["imports"]})
     if comments:
         payload["shared_prelude"] = "\n".join(comments)
-    if (not GAP.fullmatch(payload["task_id"]) or len(payload["task_id"]) > 200 or
-            gap["file"] != "lean/" + payload["module_name"].replace(".", "/") + ".lean"):
+    if (
+        not GAP.fullmatch(payload["task_id"])
+        or len(payload["task_id"]) > 200
+        or gap["file"] != "lean/" + payload["module_name"].replace(".", "/") + ".lean"
+    ):
         raise GatewayError("invalid official task id or assigned file")
     return payload
 
@@ -177,9 +439,8 @@ def contract(gap):
 def matches(snapshot, payload):
     # Legacy tasks may have omitted Mathlib. Their frozen imports are immutable.
     return snapshot.get("shared_prelude", "") == payload.get("shared_prelude", "") and all(
-        snapshot.get(key) == value or (
-            key == "imports" and snapshot.get(key) == [name for name in value if name != "Mathlib"]
-        )
+        snapshot.get(key) == value
+        or (key == "imports" and snapshot.get(key) == [name for name in value if name != "Mathlib"])
         for key, value in payload.items()
     )
 
@@ -208,7 +469,7 @@ def public_json(problem, path):
                 try:
                     delay = max(0, parsedate_to_datetime(retry_after).timestamp() - now)
                 except (TypeError, ValueError, OverflowError, OSError):
-                    delay = 2 ** attempt
+                    delay = 2**attempt
             if delay > remaining_wait or attempt == 3:
                 raise CatalogueDeferred(now + delay) from exc
             remaining_wait -= delay
@@ -257,18 +518,21 @@ def fetch_active_tasks(problem):
     return list(tasks.values())
 
 
-def catalogue_gap(problem, item, registered, revision, cache):
+def catalogue_gap(problem, item, registered, revision, cache, *, backend=None):
     ident = item["id"]
     # A statement revision identifies the frozen contract, not a live claim verdict.
-    needs_live_status = ("claims_closed" not in item
-                         and not any(item.get(flag) for flag in CLOSED_STATUSES))
+    needs_live_status = "claims_closed" not in item and not any(item.get(flag) for flag in CLOSED_STATUSES)
     statement_revision = item.get("statement_sha256")
     if not needs_live_status:
         if registered is not None and registered.get("statement"):
             return registered
-        cached = read(cache / ident, {})
-        if (statement_revision and cached.get("catalogue_revision") == revision
-                and cached.get("revision") == statement_revision and cached["gap"].get("id") == ident):
+        cached = backend.read_public_detail(ident) if backend is not None else read(cache / ident, {})
+        if (
+            statement_revision
+            and cached.get("catalogue_revision") == revision
+            and cached.get("revision") == statement_revision
+            and cached["gap"].get("id") == ident
+        ):
             return cached["gap"]
 
     gap = public_json(problem, "/api/task?lemma=" + ident)
@@ -277,7 +541,11 @@ def catalogue_gap(problem, item, registered, revision, cache):
     gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
     if registered is not None and registered.get("statement") and contract(registered) != contract(gap):
         raise GatewayError("public detail differs from the published contract")
-    save(cache / ident, {"gap": gap, "revision": statement_revision, "catalogue_revision": revision})
+    record_payload = {"gap": gap, "revision": statement_revision, "catalogue_revision": revision}
+    if backend is not None:
+        backend.save_public_detail(ident, record_payload)
+    else:
+        save(cache / ident, record_payload)
     return gap
 
 
@@ -333,11 +601,12 @@ def catalogue_items(args, existing, old, seen, now):
             if not (registry_gap or {}).get("statement") and metadata.get("statement") and metadata.get("file"):
                 module = metadata["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
                 registry_gap = {**metadata, "module": metadata.get("module", module)}
-            for flag in (*CLOSED_STATUSES, "claims_closed"):
+            for flag in (*CLOSED_STATUSES, "claims_closed", "grace_period"):
                 if row.get(flag):
                     metadata[flag] = True
-            generated = "-cut-" in ident or any(source.get("generated") is True
-                                                for source in (summary, row, registry_gap or {}))
+            generated = "-cut-" in ident or any(
+                source.get("generated") is True for source in (summary, row, registry_gap or {})
+            )
             if not listed and not summary and registry_gap is None:
                 if prior.get("refresh_failed"):
                     # A missing official entry cannot clear a previous conflict.
@@ -353,34 +622,37 @@ def catalogue_items(args, existing, old, seen, now):
             if listed:
                 first_seen = now if first_seen is None else first_seen
                 seen[ident] = first_seen
-            items[ident] = CatalogueItem(problem, rev, registry_gap, listed, metadata, first_seen,
-                                         row.get("points") if listed else prior.get("points"),
-                                         row.get("readiness") if listed else prior.get("readiness"))
+            items[ident] = CatalogueItem(
+                problem,
+                rev,
+                registry_gap,
+                listed,
+                metadata,
+                first_seen,
+                row.get("points") if listed else prior.get("points"),
+                row.get("readiness") if listed else prior.get("readiness"),
+            )
     return items
 
 
-def sync(args):
+def sync(args, *, db=None):
     """Reconcile published contracts and import the highest-ranked active tasks."""
-    retry_path = args.state / SYNC_RETRY_FILE
-    retry_at = read(retry_path)
+    backend = _resolve_backend(args, db=db)
+    retry_at = backend.read_retry_at()
     if retry_at is not None and time.time() < retry_at:
         raise CatalogueDeferred(retry_at)
     request_json(args, API)
     existing = request_json(args, API + "/catalogue")
-    path = args.state / "catalogue.json"
-    old = read(path, {})
-    cache = args.state / "public-details"
-    cache.mkdir(exist_ok=True)
-    # Keep the discovery time even for tasks deferred by a filter or a failed detail fetch.
-    seen_path = cache / "first-seen.json"
-    seen = read(seen_path, {})
+    old = backend.read_catalogue({})
+    seen = backend.read_first_seen()
+    cache = None if backend.is_pg else (args.state / "public-details")
     now = time.time()
     try:
         items = catalogue_items(args, existing, old, seen, now)
     except CatalogueDeferred as exc:
-        save(retry_path, exc.retry_at)
+        backend.save_retry_at(exc.retry_at)
         raise
-    save(seen_path, seen)
+    backend.save_first_seen(seen)
     catalogue = {i: entry for i, entry in old.items() if i in existing}
     delist = getattr(args, "delist_existing", False)
     max_points = getattr(args, "max_points", None)
@@ -391,9 +663,14 @@ def sync(args):
 
     def rank(ident):
         item = items[ident]
-        return ("gap" in old.get(ident, {}), -(item.first_seen_at or 0),
-                item.points if item.points is not None else float("inf"),
-                item.metadata["generated"], item.readiness != "ready", ident)
+        return (
+            "gap" in old.get(ident, {}),
+            -(item.first_seen_at or 0),
+            item.points if item.points is not None else float("inf"),
+            item.metadata["generated"],
+            item.readiness != "ready",
+            ident,
+        )
 
     for ident in sorted(items, key=rank):
         record = items[ident]
@@ -401,19 +678,32 @@ def sync(args):
         summary = existing.get(ident)
         generated = item["generated"]
         points = record.points
-        pick = (record.listed and (limit is None or selected < limit)
-                and (max_points is None or points is not None and points <= max_points)
-                and not (non_cut_only and generated))
+        pick = (
+            record.listed
+            and (limit is None or selected < limit)
+            and (max_points is None or points is not None and points <= max_points)
+            and not (non_cut_only and generated)
+        )
         if summary is None and (not pick or existing_only):
             continue
         try:
-            gap = catalogue_gap(record.problem, item, record.registered, record.revision, cache)
+            gap = catalogue_gap(
+                record.problem,
+                item,
+                record.registered,
+                record.revision,
+                cache,
+                backend=backend if backend.is_pg else None,
+            )
             generated = generated or gap.get("generated") is True
             depth = item.get("depth", gap.get("depth"))
             admitted = not generated or eligible_cut_depth(depth)
             claims_closed = item.get("claims_closed", gap.get("claims_closed", False))
+            grace_period = bool(
+                item.get("grace_period") or gap.get("grace_period") or gap.get("status") == "grace_period"
+            )
             finished = any(item.get(key) or gap.get(key) for key in CLOSED_STATUSES)
-            inactive = not admitted or not record.listed or bool(claims_closed or finished)
+            inactive = not admitted or not record.listed or bool(claims_closed or grace_period or finished)
             pick = pick and not inactive and not (non_cut_only and generated)
             if summary is None and not pick:
                 continue
@@ -421,8 +711,16 @@ def sync(args):
             age = now - record.first_seen_at if record.first_seen_at is not None else 0
             fresh = points is not None and points <= 500 or age < 24 * 3600
             if summary is None:
-                request_json(args, API + "/catalogue", {**payload, "catalogue_paused": False,
-                             "priority": 60 if fresh else 10, "tags": ["fresh"] if fresh else []})
+                request_json(
+                    args,
+                    API + "/catalogue",
+                    {
+                        **payload,
+                        "catalogue_paused": False,
+                        "priority": 60 if fresh else 10,
+                        "tags": ["fresh"] if fresh else [],
+                    },
+                )
             snapshot = request_json(args, API + "/" + ident)
             if not matches(snapshot, payload):
                 raise GatewayError("frozen task differs from the catalogue")
@@ -446,17 +744,27 @@ def sync(args):
                 fields = ("id", "module", "file", "imports", "statement", "answer_review")
                 cached_gap = {key: gap[key] for key in fields if key in gap}
                 cached_gap.update(claims_closed=claims_closed, depth=depth)
-                catalogue[ident] = dict(problem=record.problem, root=snapshot["root"], inactive=inactive,
-                                        catalogue_revision=record.revision, revision=item.get("statement_sha256"),
-                                        first_seen_at=record.first_seen_at, points=points, generated=generated,
-                                        readiness=record.readiness, gap=cached_gap,
-                                        claims_only_pause=bool(claims_closed and not finished))
+                if grace_period:
+                    cached_gap["grace_period"] = True
+                catalogue[ident] = {
+                    "problem": record.problem,
+                    "root": snapshot["root"],
+                    "inactive": inactive,
+                    "catalogue_revision": record.revision,
+                    "revision": item.get("statement_sha256"),
+                    "first_seen_at": record.first_seen_at,
+                    "points": points,
+                    "generated": generated,
+                    "readiness": record.readiness,
+                    "gap": cached_gap,
+                    "claims_only_pause": bool((claims_closed or grace_period) and not finished),
+                }
             else:
                 catalogue.pop(ident, None)
         except CatalogueDeferred as exc:
             # Keep completed Host updates, conflict markers and all unvisited entries.
-            save(retry_path, exc.retry_at)
-            save(path, catalogue)
+            backend.save_retry_at(exc.retry_at)
+            backend.save_catalogue(catalogue)
             raise
         except HTTPError as exc:
             if exc.code not in (400, 404, 409, 422):
@@ -470,7 +778,7 @@ def sync(args):
         skipped += 1
         if summary is not None or ident in old:
             catalogue[ident] = {**old.get(ident, {}), "problem": record.problem, "refresh_failed": True}
-            save(path, catalogue)
+            backend.save_catalogue(catalogue)
 
     if delist:
         # Explicitly covers the whole Host, including tasks outside the requested desks.
@@ -487,49 +795,254 @@ def sync(args):
                 print(f"{ident}: frozen task differs from the catalogue", file=sys.stderr)
                 skipped += 1
                 catalogue[ident] = {**entry, "refresh_failed": True}
-                save(path, catalogue)
+                backend.save_catalogue(catalogue)
                 continue
             if not existing[ident]["catalogue_paused"]:
                 request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
             if entry:
                 catalogue[ident] = {**entry, "inactive": True, "claims_only_pause": False}
-    save(path, catalogue)
+    backend.save_catalogue(catalogue)
     if not skipped and retry_at is not None:
-        retry_path.unlink()
+        backend.clear_retry_at()
+    backend.sync_state.record_sync_run("full", now=now)
     print(f"Selected {selected} active tasks, skipped {skipped}.")
     return int(bool(skipped))
 
 
+def sync_priority(args, *, db=None, task_ids=None, max_tasks: int = 32, now: float | None = None) -> dict:
+    """Lightweight high-frequency status sync for priority / currently leased tasks.
+
+    Probes individual task details without running a full ``catalogue-status`` or
+    paginated ``fetch_active_tasks`` sweep, honoring persisted rate-limit deadlines.
+    """
+    backend = _resolve_backend(args, db=db)
+    stamp = time.time() if now is None else float(now)
+    retry_at = backend.read_retry_at()
+    if retry_at is not None and stamp < retry_at:
+        raise CatalogueDeferred(retry_at)
+
+    plan = request_json(args, API)
+    existing = request_json(args, API + "/catalogue")
+    catalogue = backend.read_catalogue({})
+    jobs = backend.read_jobs()
+
+    ordered_ids: list[str] = []
+    seen_ids: set[str] = set()
+
+    def _add(ident: str) -> None:
+        if isinstance(ident, str) and GAP.fullmatch(ident) and ident in existing and ident not in seen_ids:
+            seen_ids.add(ident)
+            ordered_ids.append(ident)
+
+    if task_ids is not None:
+        for ident in task_ids:
+            _add(ident)
+    else:
+        if backend.is_pg:
+            with backend.db.transaction(write=False) as conn:
+                for row in list_priority_sync_tasks(conn, now=stamp, limit=max_tasks):
+                    _add(row["task_id"])
+        for ident, job in jobs.items():
+            if job.get("state") not in TERMINAL:
+                _add(ident)
+        for ident in plan.get("candidates") or ():
+            _add(ident)
+        for ident, summary in sorted(
+            existing.items(),
+            key=lambda kv: (-int(kv[1].get("priority", 0)), kv[0]),
+        ):
+            if int(summary.get("priority", 0)) >= 50 and not summary.get("catalogue_paused"):
+                _add(ident)
+
+    targets = ordered_ids[: max(0, int(max_tasks))]
+    checked, paused, reopened, grace_period_ids, solved_ids, errors = [], [], [], [], [], []
+    skipped = 0
+
+    for ident in targets:
+        summary = existing[ident]
+        entry = catalogue.get(ident, {})
+        problem = entry.get("problem", "goldbach")
+        try:
+            gap = public_json(problem, "/api/task?lemma=" + ident)
+            if not isinstance(gap, dict) or gap.get("id") != ident:
+                raise GatewayError("catalogue identity mismatch")
+            if "file" in gap and "module" not in gap:
+                gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+            payload = contract(gap)
+            snapshot = request_json(args, API + "/" + ident)
+            if not matches(snapshot, payload):
+                raise GatewayError("frozen task differs from the catalogue")
+            checked.append(ident)
+            status_name = str(gap.get("status") or "").strip().lower()
+            is_solved = any(gap.get(k) for k in SOLVED_STATUSES) or status_name in {
+                "proved",
+                "resolved",
+                "closed",
+                "refuted",
+            }
+            is_grace = bool(
+                gap.get("grace_period")
+                or status_name == "grace_period"
+                or gap.get("answer_review")
+                or status_name == "answer_review"
+            )
+            claims_closed = bool(gap.get("claims_closed", False))
+            should_pause = bool(is_solved or is_grace or claims_closed)
+            if should_pause and not summary.get("catalogue_paused"):
+                request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
+                paused.append(ident)
+            elif not should_pause and summary.get("catalogue_paused") and entry.get("claims_only_pause"):
+                request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": False})
+                reopened.append(ident)
+            if is_solved:
+                solved_ids.append(ident)
+            elif is_grace:
+                grace_period_ids.append(ident)
+            fields = ("id", "module", "file", "imports", "statement", "answer_review")
+            cached_gap = {k: gap[k] for k in fields if k in gap}
+            cached_gap["claims_closed"] = claims_closed
+            if "depth" in gap:
+                cached_gap["depth"] = gap["depth"]
+            elif "depth" in entry.get("gap", {}):
+                cached_gap["depth"] = entry["gap"]["depth"]
+            if is_grace:
+                cached_gap["grace_period"] = True
+            catalogue[ident] = {
+                **entry,
+                "problem": problem,
+                "root": snapshot["root"],
+                "inactive": should_pause,
+                "gap": cached_gap,
+                "claims_only_pause": bool((claims_closed or is_grace) and not is_solved),
+            }
+        except CatalogueDeferred as exc:
+            backend.save_retry_at(exc.retry_at)
+            backend.save_catalogue(catalogue)
+            raise
+        except HTTPError as exc:
+            if exc.code not in (400, 404, 409, 422):
+                raise
+            errors.append(f"{ident}: HTTP {exc.code}")
+            skipped += 1
+        except (KeyError, ValueError) as exc:
+            diagnostic = str(exc) if isinstance(exc, GatewayError) else type(exc).__name__
+            errors.append(f"{ident}: {diagnostic}")
+            skipped += 1
+
+    if targets or catalogue:
+        backend.save_catalogue(catalogue)
+    if not skipped and retry_at is not None:
+        backend.clear_retry_at()
+    backend.sync_state.record_sync_run(
+        "priority",
+        checked=len(checked),
+        grace_pauses=len(grace_period_ids),
+        retirements=len(solved_ids),
+        now=stamp,
+    )
+    return {
+        "tier": "priority",
+        "checked": checked,
+        "paused": paused,
+        "reopened": reopened,
+        "grace_period": grace_period_ids,
+        "solved": solved_ids,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 class Gateway:
-    def __init__(self, args):
+    def __init__(
+        self,
+        args,
+        *,
+        db=None,
+        outbox: GoldbachOutboxStore | None = None,
+        base_backoff: float | None = None,
+        max_backoff: float = DEFAULT_MAX_BACKOFF_SECONDS,
+        jitter_ratio: float = DEFAULT_JITTER_RATIO,
+    ):
         self.args = args
-        catalogue = read(args.state / "catalogue.json")
+        self.backend = _resolve_backend(args, db=db)
+        self.outbox = outbox if outbox is not None else self.backend.outbox
+        self._enforce_outbox_backoff = bool(self.backend.is_pg or outbox is not None or base_backoff is not None)
+        self._outbox_base_backoff = (
+            float(base_backoff)
+            if base_backoff is not None
+            else (DEFAULT_BASE_BACKOFF_SECONDS if self._enforce_outbox_backoff else 0.0)
+        )
+        self._outbox_max_backoff = float(max_backoff)
+        self._outbox_jitter_ratio = float(jitter_ratio)
+        catalogue = self.backend.read_catalogue()
         if catalogue is None:
             raise GatewayError("run goldbach-gateway sync first")
         # Legacy catalogues predate the depth check. Existing submission receipts
         # can still be polled until sync confirms which tasks may acquire leases.
-        self.catalogue = {key: entry for key, entry in catalogue.items()
-                          if not entry.get("refresh_failed") and (
-                              entry.get("generated") is False and "-cut-" not in key
-                              or eligible_cut_depth(entry.get("gap", {}).get("depth")))}
-        self.jobs = read(args.state / "jobs.json", {})
+        self.catalogue = {
+            key: entry
+            for key, entry in catalogue.items()
+            if not entry.get("refresh_failed")
+            and (
+                entry.get("generated") is False
+                and "-cut-" not in key
+                or eligible_cut_depth(entry.get("gap", {}).get("depth"))
+            )
+        }
+        self.jobs = self.backend.read_jobs()
         for job in self.jobs.values():
             # Older journals overwrote the receipt version when skipping identical source.
             if job.get("diagnostic") == "证明与主站已拒绝的提交相同" and job["state"] == "rejected":
-                job.update(skipped_version=job["version"], version=0,
-                           diagnostic=f"合并版本 {job['version']} 源码相同，已跳过。原回执版本未记录")
+                job.update(
+                    skipped_version=job["version"],
+                    version=0,
+                    diagnostic=f"合并版本 {job['version']} 源码相同，已跳过。原回执版本未记录",
+                )
             pending = job["resume_state"] if job["state"] == "blocked" else job["state"]
             if pending == "submitting" and job.get("previous_id") == job["submission_id"]:
                 job["submission_id"] = ""
 
+    def outbox_metrics(self) -> dict:
+        return self.outbox.metrics()
+
     def record(self, ident, **fields):
+        current_state = self.jobs.get(ident, {}).get("state")
+        if "state" in fields:
+            validate_gateway_transition(current_state, fields["state"])
         updated = {**self.jobs.get(ident, {}), **fields, "updated": time.time()}
-        save(self.args.state / "jobs.json", {**self.jobs, ident: updated})
+        self.backend.save_jobs({**self.jobs, ident: updated})
         self.jobs.setdefault(ident, {}).update(updated)
         if fields.get("state") in CLOSED_LEASE:
             self.clean_checkout(self.checkout_path(ident))
         elif fields.get("state") == "blocked" and fields.get("resume_state") == "claiming":
             self.clean_checkout(self.checkout_path(ident), preserve_lease=True)
+
+    def _reconcile_outbox_accepted(
+        self,
+        outbox_key: str | None,
+        *,
+        remote_ref: str = "",
+        recovered: bool = False,
+        reason: str = "reconciled",
+    ) -> None:
+        if not outbox_key:
+            return
+        entry = self.outbox.get(outbox_key)
+        if entry is None:
+            return
+        now = time.time()
+        state = entry["state"]
+        if state in {OutboxState.DISPATCHING.value, OutboxState.FAILED_RETRYABLE.value}:
+            self.outbox.record_remote_accepted(
+                outbox_key,
+                remote_ref=remote_ref,
+                recovered=recovered,
+                reason=reason,
+                now=now,
+            )
+            self.outbox.mark_reconciled(outbox_key, remote_ref=remote_ref, reason=reason, now=now)
+        elif state == OutboxState.REMOTE_ACCEPTED.value:
+            self.outbox.mark_reconciled(outbox_key, remote_ref=remote_ref, reason=reason, now=now)
 
     def policy(self, ident=None, *, submit_format=None):
         path = API if ident is None else API + "/" + ident
@@ -559,8 +1072,23 @@ class Gateway:
         if not path.exists():
             with tempfile.TemporaryDirectory(dir=self.args.state) as temp:
                 clone = Path(temp) / "checkout"
-                command(self.args.state, ["git", "clone", "--reference-if-able", str(self.args.repo), "--no-checkout",
-                                          "--branch", "main", "--depth", "1", "--single-branch", UPSTREAM, str(clone)])
+                command(
+                    self.args.state,
+                    [
+                        "git",
+                        "clone",
+                        "--reference-if-able",
+                        str(self.args.repo),
+                        "--no-checkout",
+                        "--branch",
+                        "main",
+                        "--depth",
+                        "1",
+                        "--single-branch",
+                        UPSTREAM,
+                        str(clone),
+                    ],
+                )
                 command(clone, ["git", "sparse-checkout", "set", "--no-cone", "/tools/"])
                 command(clone, ["git", "checkout", "main"])
                 clone.rename(path)
@@ -569,17 +1097,24 @@ class Gateway:
     @staticmethod
     def eligible(task, entry, account, *, registered=False):
         resume = registered and entry.get("claims_only_pause") and task.get("dispatch_enabled", True)
-        return (task["backend"] == "lean" and task["mode"] != "disabled"
-                and (resume or not (entry["inactive"] or task.get("catalogue_paused"))) and task["account"].lower() == account.lower()
-                and task["root"] == entry["root"]
-                and matches(task, contract(entry["gap"]))
-                and bool(task["source"] or (task["mode"] == "on_progress" and task["progress"])))
+        return (
+            task["backend"] == "lean"
+            and task["mode"] != "disabled"
+            and (resume or not (entry["inactive"] or task.get("catalogue_paused")))
+            and task["account"].lower() == account.lower()
+            and task["root"] == entry["root"]
+            and matches(task, contract(entry["gap"]))
+            and bool(task["source"] or (task["mode"] == "on_progress" and task["progress"]))
+        )
 
     def reconcile(self, ident, job, repo, env):
         """Return the official state when an interrupted upload needs reconciliation."""
         status = json.loads(official(repo, ["status", "--json"], env))
-        if (status.get("gap") != ident or status.get("kind") != "prove"
-                or status.get("handle", "").lower() != job["account"].lower()):
+        if (
+            status.get("gap") != ident
+            or status.get("kind") != "prove"
+            or status.get("handle", "").lower() != job["account"].lower()
+        ):
             raise GatewayError("status identity mismatch")
         remote = status["state"]
         if job["state"] == "claimed":
@@ -593,14 +1128,22 @@ class Gateway:
         lease = read(repo / ".git/goldbach-lease.json", {})
         if job["state"] == "submitting":
             receipt = lease.get("requested", {})
-            uploaded = (receipt.get("uploaded") and receipt.get("head") == job["head"]
-                        and receipt.get("submission_id") == status.get("submission_id"))
-            previous_rejection = (remote == "rejected" and job["previous_id"]
-                                  and status.get("submission_id") == job["previous_id"])
+            uploaded = (
+                receipt.get("uploaded")
+                and receipt.get("head") == job["head"]
+                and receipt.get("submission_id") == status.get("submission_id")
+            )
+            previous_rejection = (
+                remote == "rejected"
+                and job["previous_id"]
+                and status.get("submission_id") == job["previous_id"]
+            )
             if remote == "working" or previous_rejection:
                 # A local receipt may be newer than this status. A new remote ID also confirms registration.
                 remote_id = status.get("submission_id")
-                local_registration = receipt.get("head") == job["head"] and receipt.get("submission_id") != job["previous_id"]
+                local_registration = (
+                    receipt.get("head") == job["head"] and receipt.get("submission_id") != job["previous_id"]
+                )
                 if (remote_id and remote_id != job["previous_id"]) or local_registration:
                     return False
                 return remote
@@ -614,30 +1157,118 @@ class Gateway:
         for secret in (lease.get("token"), self.args.token, env.get("GH_TOKEN"), env.get("GITHUB_TOKEN")):
             if secret:
                 diagnostic = diagnostic.replace(secret, "[redacted]")
-        self.record(ident, state=remote, diagnostic=diagnostic[:512], submission_id=status.get("submission_id") or job["submission_id"],
-                    published_sha=status.get("published_sha") or "")
+        sub_id = status.get("submission_id") or job["submission_id"]
+        prior_state = job["state"]
+        outbox_key = job.get("outbox_key")
+        self.record(
+            ident,
+            state=remote,
+            diagnostic=diagnostic[:512],
+            submission_id=sub_id,
+            published_sha=status.get("published_sha") or "",
+        )
+        if prior_state == "submitting" and remote in {
+            "submitted",
+            "checking",
+            "kernel_verified",
+            "accepted",
+            "rejected",
+        }:
+            self._reconcile_outbox_accepted(
+                outbox_key,
+                remote_ref=sub_id,
+                recovered=True,
+                reason=f"status_confirmed_{remote}",
+            )
         return False
 
     def ensure_lease(self, ident, job, entry, repo, env):
         lease_file = repo / ".git/goldbach-lease.json"
         lease = read(lease_file)
+        attempt_scope = f"attempt-{job.get('attempt', 0)}:{job['account'].lower()}"
+        claim_key = make_idempotency_key("claim", ident, attempt_scope=attempt_scope)
         if not lease:
             if job["state"] != "claiming":
                 raise GatewayError("bound checkout has no official lease")
             if not self.eligible(self.policy(ident), entry, job["account"]):
                 return False
+            now = time.time()
+            prior = self.outbox.get(claim_key)
+            if prior is not None:
+                prior_state = prior["state"]
+                if prior_state == OutboxState.FAILED_TERMINAL.value:
+                    raise GatewayError(prior["last_error"] or "Goldbach claim permanently rejected")
+                if (
+                    self._enforce_outbox_backoff
+                    and prior_state == OutboxState.FAILED_RETRYABLE.value
+                    and now < float(prior.get("next_retry_at", 0.0))
+                ):
+                    raise DeskBusy("Goldbach claim deferred by outbox backoff")
+                if prior_state == OutboxState.DISPATCHING.value:
+                    self.outbox.record_failure(
+                        claim_key,
+                        TimeoutError("claim interrupted mid-dispatch"),
+                        base_backoff=0.0,
+                        max_backoff=0.0,
+                        jitter_ratio=0.0,
+                        now=now,
+                    )
             if (repo / ".git/info/sparse-checkout").is_file():
                 # Anchor the gitignore-style pattern to this exact proof path.
                 target = re.sub(r"([*?\[\\ ])", r"\\\1", entry["gap"]["file"])
                 command(repo, ["git", "sparse-checkout", "add", "--", "/" + target])
-            official(repo, ["claim", ident, "--problem", entry["problem"]], env)
+            self.outbox.enqueue_intent(
+                "claim",
+                ident,
+                attempt_scope=attempt_scope,
+                payload={"problem": entry["problem"], "account": job["account"]},
+                now=now,
+            )
+            _, acquired = self.outbox.begin_dispatch(claim_key, now=now, reason="gateway_claim")
+            if not acquired and self._enforce_outbox_backoff:
+                raise DeskBusy("Goldbach claim already in progress or deferred")
+            try:
+                official(repo, ["claim", ident, "--problem", entry["problem"]], env)
+            except (DeskBusy, TimeoutError, URLError, GatewayError, OSError) as exc:
+                self.outbox.record_failure(
+                    claim_key,
+                    exc,
+                    base_backoff=self._outbox_base_backoff,
+                    max_backoff=self._outbox_max_backoff,
+                    jitter_ratio=self._outbox_jitter_ratio,
+                    now=time.time(),
+                )
+                raise
             lease = read(lease_file)
-        if (not lease or lease["handle"].lower() != job["account"].lower() or lease.get("kind", "prove") != "prove"
-                or lease.get("problem", "goldbach") != entry["problem"] or contract(lease["gap"]) != contract(entry["gap"])
-                or command(repo, ["git", "branch", "--show-current"]) != lease["branch"]):
+        if (
+            not lease
+            or lease["handle"].lower() != job["account"].lower()
+            or lease.get("kind", "prove") != "prove"
+            or lease.get("problem", "goldbach") != entry["problem"]
+            or contract(lease["gap"]) != contract(entry["gap"])
+            or command(repo, ["git", "branch", "--show-current"]) != lease["branch"]
+        ):
             raise GatewayError("official lease differs from the frozen task or account")
         if job["state"] == "claiming":
-            self.record(ident, state="claimed", lease_checked_at=time.time())
+            now = time.time()
+            existing_outbox = self.outbox.get(claim_key)
+            if existing_outbox is not None and existing_outbox["state"] in {
+                OutboxState.DISPATCHING.value,
+                OutboxState.FAILED_RETRYABLE.value,
+            }:
+                self.outbox.record_remote_accepted(
+                    claim_key,
+                    remote_ref=str(lease.get("branch") or ident),
+                    recovered=(existing_outbox["state"] == OutboxState.FAILED_RETRYABLE.value),
+                    reason="lease_present",
+                    now=now,
+                )
+            self.record(ident, state="claimed", lease_checked_at=now, claim_outbox_key=claim_key)
+            self._reconcile_outbox_accepted(
+                claim_key,
+                remote_ref=str(lease.get("branch") or ident),
+                reason="claimed_recorded",
+            )
         return True
 
     def submit(self, ident, job, task, entry, repo, env, *, registered=False):
@@ -649,16 +1280,25 @@ class Gateway:
             raise GatewayError("invalid proof destination")
         rejected_format = job.get("submit_format", "source")
         if job["state"] == "submitting":
-            if (task["merge_version"] != job["version"] or command(repo, ["git", "rev-parse", "HEAD"]) != job["head"]
-                    or path.read_bytes() != task["source"].encode()):
+            if (
+                task["merge_version"] != job["version"]
+                or command(repo, ["git", "rev-parse", "HEAD"]) != job["head"]
+                or path.read_bytes() != task["source"].encode()
+            ):
                 raise GatewayError("pending submission version changed")
             model, harness = job["model"], job["harness"]
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(task["source"].encode())
             command(repo, ["git", "add", "--", target])
-            commit = ["git", "-c", "user.name=" + account, "-c",
-                      "user.email=" + account + "@users.noreply.github.com", "commit"]
+            commit = [
+                "git",
+                "-c",
+                "user.name=" + account,
+                "-c",
+                "user.email=" + account + "@users.noreply.github.com",
+                "commit",
+            ]
             if command(repo, ["git", "diff", "--cached", "--name-only"]):
                 command(repo, [*commit, "-m", "Prove " + ident, "--", target])
             credits = request_json(self.args, "/api/tasks/" + ident + "/credits")
@@ -671,14 +1311,21 @@ class Gateway:
         kproof_sha256 = None
         if submit_format == "kproof":
             bundle = request_json(self.args, "/api/tasks/" + ident + "/certificate?download=1")
-            if (bundle["status"] != "READY" or bundle["merge_version"] != task["merge_version"]
-                    or bundle["lean"] != task["source"] or bundle["module"] != task["module_name"]
-                    or bundle["statement"] != task["frozen_statement"]):
+            if (
+                bundle["status"] != "READY"
+                or bundle["merge_version"] != task["merge_version"]
+                or bundle["lean"] != task["source"]
+                or bundle["module"] != task["module_name"]
+                or bundle["statement"] != task["frozen_statement"]
+            ):
                 return
             proof = base64.b64decode(bundle["kproof"], validate=True)
-            if (not len(KPROOF_MAGIC) < len(proof) <= MAX_KPROOF_BYTES or not proof.startswith(KPROOF_MAGIC)
-                    or digest(proof) != bundle["kproof_sha256"]
-                    or digest(task["source"].encode()) != bundle["source_sha256"]):
+            if (
+                not len(KPROOF_MAGIC) < len(proof) <= MAX_KPROOF_BYTES
+                or not proof.startswith(KPROOF_MAGIC)
+                or digest(proof) != bundle["kproof_sha256"]
+                or digest(task["source"].encode()) != bundle["source_sha256"]
+            ):
                 raise GatewayError("KProof 与当前提交的源码或摘要不匹配")
             kproof_sha256 = bundle["kproof_sha256"]
             if registered and job.get("kproof_sha256") and job["kproof_sha256"] != kproof_sha256:
@@ -686,45 +1333,214 @@ class Gateway:
         # Re-read authorization and the verified version after checkout and certificate preparation.
         same_attempt = job["state"] == "submitting" and submit_format == job.get("submit_format", "source")
         current = self.policy(ident, submit_format=submit_format) if registered else self.policy(ident)
-        if (not self.eligible(current, entry, account, registered=registered) or current["merge_version"] != task["merge_version"]
-                or current["source"] != task["source"] or current.get("submit_format", "source") != submit_format):
+        if (
+            not self.eligible(current, entry, account, registered=registered)
+            or current["merge_version"] != task["merge_version"]
+            or current["source"] != task["source"]
+            or current.get("submit_format", "source") != submit_format
+        ):
             return
         if job["state"] == "rejected":
-            if (rejected_format == submit_format and job.get("kproof_sha256") == kproof_sha256 and (
-                    current["merge_version"] == job["version"] or job["head"]
-                    and not command(repo, ["git", "diff", "--name-only", job["head"], head, "--", target]))):
+            if (
+                rejected_format == submit_format
+                and job.get("kproof_sha256") == kproof_sha256
+                and (
+                    current["merge_version"] == job["version"]
+                    or job["head"]
+                    and not command(repo, ["git", "diff", "--name-only", job["head"], head, "--", target])
+                )
+            ):
                 contents = "源码和证书" if kproof_sha256 else "源码"
-                self.record(ident, state="rejected", head=job["head"], submission_id=job["submission_id"],
-                            version=job["version"], skipped_version=current["merge_version"],
-                            submit_format=rejected_format, kproof_sha256=kproof_sha256,
-                            diagnostic=f"合并版本 {current['merge_version']} 与主站已拒绝的{contents}相同，已跳过")
+                self.record(
+                    ident,
+                    state="rejected",
+                    head=job["head"],
+                    submission_id=job["submission_id"],
+                    version=job["version"],
+                    skipped_version=current["merge_version"],
+                    submit_format=rejected_format,
+                    kproof_sha256=kproof_sha256,
+                    diagnostic=f"合并版本 {current['merge_version']} 与主站已拒绝的{contents}相同，已跳过",
+                )
                 return
             if head == job["head"]:
                 # The official CLI returns the old receipt when the commit has not changed.
                 command(repo, [*commit, "--allow-empty", "-m", f"Submit {ident} as {submit_format}"])
                 head = command(repo, ["git", "rev-parse", "HEAD"])
+
+        now = time.time()
+        source_sha = digest(task["source"].encode())
+        artifact_digest = _submission_artifact_digest(head, submit_format, source_sha, kproof_sha256)
+        outbox_entry, _ = self.outbox.enqueue_intent(
+            "submit",
+            ident,
+            artifact_sha256=artifact_digest,
+            payload={
+                "version": current["merge_version"],
+                "head": head,
+                "submit_format": submit_format,
+            },
+            now=now,
+        )
+        outbox_key = outbox_entry["idempotency_key"]
+        outbox_state = outbox_entry["state"]
+        if outbox_state == OutboxState.RECONCILED.value:
+            return
+        if outbox_state == OutboxState.REMOTE_ACCEPTED.value:
+            self.record(ident, state="submitted", failures=0, submission_id=outbox_entry["remote_ref"])
+            self.outbox.mark_reconciled(outbox_key, remote_ref=outbox_entry["remote_ref"], reason="recovered_local_commit", now=now)
+            return
+        if outbox_state == OutboxState.FAILED_TERMINAL.value:
+            raise GatewayError(outbox_entry["last_error"] or "Goldbach submit permanently rejected")
+        if outbox_state == OutboxState.DISPATCHING.value:
+            outbox_entry = self.outbox.record_failure(
+                outbox_key,
+                TimeoutError("submit interrupted mid-dispatch"),
+                base_backoff=0.0,
+                max_backoff=0.0,
+                jitter_ratio=0.0,
+                now=now,
+            )
+            if outbox_entry["state"] == OutboxState.FAILED_TERMINAL.value:
+                raise GatewayError(outbox_entry["last_error"] or "Goldbach submit retry budget exhausted")
+        if (
+            self._enforce_outbox_backoff
+            and outbox_entry["state"] == OutboxState.FAILED_RETRYABLE.value
+            and now < float(outbox_entry.get("next_retry_at", 0.0))
+        ):
+            return
+
         failures = job.get("failures", 0) if same_attempt else 0
         # Keep the last receipt for reconciliation until the desk issues one for this attempt.
         previous_id = job["submission_id"] or job.get("previous_id", "")
         previous_version = job["version"] if job["submission_id"] else job.get("previous_version", 0)
         previous_format = rejected_format if job["submission_id"] else job.get("previous_format", "source")
         previous_kproof_sha256 = job.get("kproof_sha256") if job["submission_id"] else job.get("previous_kproof_sha256")
-        self.record(ident, state="submitting", head=head, model=model, harness=harness, failures=failures,
-                    previous_id=previous_id, previous_version=previous_version, previous_format=previous_format,
-                    previous_kproof_sha256=previous_kproof_sha256, submission_id="", kproof_sha256=kproof_sha256,
-                    version=current["merge_version"], skipped_version=0, diagnostic="", submit_format=submit_format)
+        self.record(
+            ident,
+            state="submitting",
+            head=head,
+            model=model,
+            harness=harness,
+            failures=failures,
+            previous_id=previous_id,
+            previous_version=previous_version,
+            previous_format=previous_format,
+            previous_kproof_sha256=previous_kproof_sha256,
+            submission_id="",
+            kproof_sha256=kproof_sha256,
+            version=current["merge_version"],
+            skipped_version=0,
+            diagnostic="",
+            submit_format=submit_format,
+            outbox_key=outbox_key,
+            outbox_uuid=outbox_entry["submission_uuid"],
+        )
+        _, acquired = self.outbox.begin_dispatch(outbox_key, now=now, reason="gateway_submit")
+        if not acquired and self._enforce_outbox_backoff:
+            return
         args = ["submit", "--model", model, "--harness", harness]
-        if proof is None:
-            official(repo, [*args, "--no-kproof"], env)
-        else:
-            with tempfile.TemporaryDirectory(prefix="kproof-", dir=self.args.state) as staging:
-                artifact = Path(staging) / "proof.kproof"
-                artifact.write_bytes(proof)
-                official(repo, args, env, certificate=(artifact, bundle["source_sha256"], bundle["kproof_sha256"]))
-        receipt = read(repo / ".git/goldbach-lease.json")["requested"]
-        if not receipt.get("uploaded") or receipt.get("head") != head:
-            raise GatewayError("official CLI did not confirm the upload")
-        self.record(ident, state="submitted", failures=0, submission_id=receipt["submission_id"])
+        try:
+            if proof is None:
+                official(repo, [*args, "--no-kproof"], env)
+            else:
+                with tempfile.TemporaryDirectory(prefix="kproof-", dir=self.args.state) as staging:
+                    artifact = Path(staging) / "proof.kproof"
+                    artifact.write_bytes(proof)
+                    official(repo, args, env, certificate=(artifact, bundle["source_sha256"], bundle["kproof_sha256"]))
+            receipt = read(repo / ".git/goldbach-lease.json")["requested"]
+            if not receipt.get("uploaded") or receipt.get("head") != head:
+                raise GatewayError("official CLI did not confirm the upload")
+        except (TimeoutError, URLError, GatewayError, OSError, KeyError, TypeError) as exc:
+            self.outbox.record_failure(
+                outbox_key,
+                exc,
+                base_backoff=self._outbox_base_backoff,
+                max_backoff=self._outbox_max_backoff,
+                jitter_ratio=self._outbox_jitter_ratio,
+                now=time.time(),
+            )
+            raise
+        sub_id = receipt["submission_id"]
+        self.outbox.record_remote_accepted(outbox_key, remote_ref=sub_id, reason="upload_confirmed", now=time.time())
+        self.record(ident, state="submitted", failures=0, submission_id=sub_id)
+        self.outbox.mark_reconciled(outbox_key, remote_ref=sub_id, reason="submitted_recorded", now=time.time())
+
+    def report_progress(
+        self,
+        ident: str,
+        *,
+        progress_digest: str,
+        dispatch,
+        probe_remote=None,
+        local_commit=None,
+        detail: str = "",
+        now: float | None = None,
+    ) -> tuple[dict, str]:
+        """Idempotently report progress to Goldbach main site via the PG outbox."""
+        reconciler = OutboxReconciler(
+            self.outbox,
+            base_backoff=self._outbox_base_backoff,
+            max_backoff=self._outbox_max_backoff,
+            jitter_ratio=self._outbox_jitter_ratio,
+        )
+        return reconciler.execute(
+            action="report_progress",
+            task_id=ident,
+            artifact_sha256=progress_digest,
+            payload={"detail": detail[:256]},
+            dispatch=dispatch,
+            probe_remote=probe_remote,
+            local_commit=local_commit,
+            now=time.time() if now is None else now,
+        )
+
+    def release_lease(
+        self,
+        ident: str,
+        *,
+        reason: str = "released",
+        dispatch=None,
+        probe_remote=None,
+        now: float | None = None,
+    ) -> tuple[dict, str]:
+        """Idempotently release an external Goldbach lease via the PG outbox."""
+        job = self.jobs.get(ident, {})
+        attempt_scope = f"attempt-{job.get('attempt', 0)}:{reason}"
+        repo = self.checkout_path(ident)
+
+        def _default_dispatch(entry):
+            env = account_env(self.args.repo, job["account"])
+            official(repo, ["release", "--reason", reason], env)
+            return entry["submission_uuid"]
+
+        def _default_probe(_entry):
+            env = account_env(self.args.repo, job["account"])
+            status = json.loads(official(repo, ["status", "--json"], env))
+            if status.get("gap") == ident and status.get("state") in {"released", "expired"}:
+                return RemoteProbeResult(accepted=True, remote_ref=status.get("state", "released"))
+            return RemoteProbeResult(accepted=False)
+
+        def _commit(_entry):
+            if ident in self.jobs and self.jobs[ident].get("state") not in CLOSED_LEASE:
+                self.record(ident, state="released", diagnostic=reason[:512])
+
+        reconciler = OutboxReconciler(
+            self.outbox,
+            base_backoff=self._outbox_base_backoff,
+            max_backoff=self._outbox_max_backoff,
+            jitter_ratio=self._outbox_jitter_ratio,
+        )
+        return reconciler.execute(
+            action="release",
+            task_id=ident,
+            attempt_scope=attempt_scope,
+            payload={"reason": reason[:256]},
+            dispatch=dispatch or _default_dispatch,
+            probe_remote=probe_remote or _default_probe,
+            local_commit=_commit,
+            now=time.time() if now is None else now,
+        )
 
     def step(self, ident):
         job = self.jobs.get(ident, {})
@@ -774,17 +1590,28 @@ class Gateway:
                 skipped_version = 0
             if task["merge_version"] <= max(job["version"], skipped_version):
                 return
-        if state == "submitting" and not registered and (
-                task["merge_version"] > job["version"] or
-                remote == "rejected" and task.get("submit_format", "source") != pending_format):
+        if (
+            state == "submitting"
+            and not registered
+            and (
+                task["merge_version"] > job["version"]
+                or remote == "rejected"
+                and task.get("submit_format", "source") != pending_format
+            )
+        ):
             # Keep the journal intact until submit has revalidated and prepared the replacement.
             if remote == "rejected":
                 receipt = read(repo / ".git/goldbach-lease.json", {}).get("requested", {})
                 rejected_head = receipt.get("head") if receipt.get("submission_id") == job["previous_id"] else None
-                job = {**job, "state": "rejected", "head": rejected_head,
-                       "submission_id": job["previous_id"], "version": job.get("previous_version", 0),
-                       "submit_format": job.get("previous_format", "source"),
-                       "kproof_sha256": job.get("previous_kproof_sha256")}
+                job = {
+                    **job,
+                    "state": "rejected",
+                    "head": rejected_head,
+                    "submission_id": job["previous_id"],
+                    "version": job.get("previous_version", 0),
+                    "submit_format": job.get("previous_format", "source"),
+                    "kproof_sha256": job.get("previous_kproof_sha256"),
+                }
             else:
                 job = {**job, "state": "claimed"}
         if not job or state == "expired":
@@ -793,8 +1620,16 @@ class Gateway:
             if state == "expired":
                 self.clean_checkout(self.checkout_path(ident))
             self.jobs[ident] = {}
-            self.record(ident, state="claiming", attempt=attempt, account=account, root=entry["root"],
-                        version=0, submission_id="", published_sha="")
+            self.record(
+                ident,
+                state="claiming",
+                attempt=attempt,
+                account=account,
+                root=entry["root"],
+                version=0,
+                submission_id="",
+                published_sha="",
+            )
             job = self.jobs[ident]
         if not poll:
             env = account_env(self.args.repo, account)
@@ -814,16 +1649,32 @@ class Gateway:
         existing = [i for i, j in self.jobs.items() if j["state"] not in TERMINAL | {"blocked"}]
         fresh = []
         if plan["account"] and plan["mode"] != "disabled":
-            fresh = [i for i in plan["candidates"] if self.jobs.get(i, {}).get("state") in {None, "expired"}
-                     and i in self.catalogue and not self.catalogue[i]["inactive"]]
-        cooldown = max((j.get("retry_after", 0) for j in self.jobs.values()
-                        if j["account"].lower() == plan["account"].lower()), default=0)
+            fresh = [
+                i
+                for i in plan["candidates"]
+                if self.jobs.get(i, {}).get("state") in {None, "expired"}
+                and i in self.catalogue
+                and not self.catalogue[i]["inactive"]
+            ]
+        cooldown = max(
+            (j.get("retry_after", 0) for j in self.jobs.values() if j["account"].lower() == plan["account"].lower()),
+            default=0,
+        )
         for ident in [*existing, *fresh]:
             state = self.jobs.get(ident, {}).get("state")
             if state == "claiming" and (self.checkout_path(ident) / ".git/goldbach-lease.json").is_file():
                 # The official CLI saved the lease before we journaled it. Poll with its owner
                 # before applying the configured account, claim cooldown, or catalogue policy.
-                self.record(ident, state="claimed", lease_checked_at=0, retry_after=0)
+                job_obj = self.jobs[ident]
+                attempt_scope = f"attempt-{job_obj.get('attempt', 0)}:{job_obj['account'].lower()}"
+                claim_key = make_idempotency_key("claim", ident, attempt_scope=attempt_scope)
+                self.record(ident, state="claimed", lease_checked_at=0, retry_after=0, claim_outbox_key=claim_key)
+                self._reconcile_outbox_accepted(
+                    claim_key,
+                    remote_ref=ident,
+                    recovered=True,
+                    reason="recovered_local_lease",
+                )
                 state = "claimed"
             if state in {None, "claiming", "expired"} and time.time() < cooldown:
                 continue
@@ -854,8 +1705,19 @@ class Gateway:
                 print(f"{ident}: {diagnostic}", file=sys.stderr)
         fields = ("account", "state", "version", "submission_id", "published_sha")
         recent = sorted(self.jobs, key=lambda i: self.jobs[i]["updated"], reverse=True)[:100]
-        request_json(self.args, API + "/report",
-                     {"jobs": [dict(task=i, diagnostic=self.jobs[i].get("diagnostic", ""), **{k: self.jobs[i][k] for k in fields}) for i in recent]})
+        report_payload = {
+            "jobs": [
+                {
+                    "task": i,
+                    "diagnostic": self.jobs[i].get("diagnostic", ""),
+                    **{k: self.jobs[i][k] for k in fields},
+                }
+                for i in recent
+            ]
+        }
+        if self.backend.is_pg:
+            report_payload["outbox"] = self.outbox.metrics()
+        request_json(self.args, API + "/report", report_payload)
 
 
 def delist_all(args):
@@ -871,17 +1733,32 @@ def delist_all(args):
 
 def main(argv=None):
     import fcntl  # The gateway runs on a dedicated POSIX machine.
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("sync", "run", "once", "retry", "delist-all"))
+    parser.add_argument("action", choices=("sync", "sync-priority", "run", "once", "retry", "delist-all"))
     parser.add_argument("--state", type=Path, required=True, help="private gateway directory outside all checkouts")
     parser.add_argument("--repo", type=Path, required=True, help="trusted official Goldbach main checkout")
     parser.add_argument("--url", required=True, help="ProofMesh Host URL")
+    parser.add_argument("--database-url", "--db", dest="db_url", default=None, help="optional PostgreSQL DSN for zero-sidecar state")
     parser.add_argument("--task", help="blocked gap to retry")
     parser.add_argument("--interval", type=int, default=60)
-    parser.add_argument("--sync-interval", type=int, default=86400,
-                        help="seconds between catalogue updates in run mode, 0 for explicit sync only")
-    parser.add_argument("--existing-only", action="store_true",
-                        help="refresh catalogue entries for tasks already on the Host without importing new tasks")
+    parser.add_argument(
+        "--sync-interval",
+        type=int,
+        default=86400,
+        help="seconds between catalogue updates in run mode, 0 for explicit sync only",
+    )
+    parser.add_argument(
+        "--priority-sync-interval",
+        type=int,
+        default=0,
+        help="seconds between lightweight priority/leased status syncs in run mode, 0 to disable",
+    )
+    parser.add_argument(
+        "--existing-only",
+        action="store_true",
+        help="refresh catalogue entries for tasks already on the Host without importing new tasks",
+    )
     parser.add_argument("--problem", action="append", help="desk to sync (repeatable, default: all desks)")
     parser.add_argument("--max-points", type=int, help="select only active tasks up to this point value")
     parser.add_argument("--non-cut-only", action="store_true", help="select only non-generated tasks")
@@ -892,7 +1769,7 @@ def main(argv=None):
         parser.error("--limit must be non-negative")
     args.token = os.environ.get("PROOFMESH_TOKEN")
     validate_host_url(args.url, secure_for="Goldbach gateway")
-    if not args.token or args.interval < 1 or args.sync_interval < 0:
+    if not args.token or args.interval < 1 or args.sync_interval < 0 or args.priority_sync_interval < 0:
         parser.error("set PROOFMESH_TOKEN to a Host administrator credential and use a positive interval")
     args.state, args.repo = args.state.resolve(), args.repo.resolve()
     if args.state.is_relative_to(args.repo) or args.repo.is_relative_to(args.state):
@@ -902,48 +1779,92 @@ def main(argv=None):
         parser.error("the gateway state directory must be private (0700)")
     with (args.state / "gateway.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        host_file = args.state / "host.json"
-        if read(host_file, args.url.rstrip("/")) != args.url.rstrip("/"):
-            parser.error("gateway state belongs to another Host")
-        save(host_file, args.url.rstrip("/"))
-        if args.action == "delist-all":
-            return delist_all(args)
-        if args.action == "sync":
-            return sync(args)
-        if args.action == "retry":
-            gateway = Gateway(args)
-            job = gateway.jobs.get(args.task)
-            if not job or job["state"] != "blocked":
-                parser.error("--task must identify a blocked gateway job")
-            gateway.record(args.task, state=job["resume_state"], failures=0, diagnostic="")
-            return 0
-        retry_sync_at = 0
-        retry_partial = False
-        catalog = args.state / "catalogue.json"
-        retry_path = args.state / SYNC_RETRY_FILE
-        while True:
-            try:
-                pending = read(retry_path) if args.action == "run" else None
-                if args.action == "run" and time.time() >= max(retry_sync_at, pending or 0) and (
-                        pending is not None or retry_partial or not catalog.exists() or
-                        (args.sync_interval and time.time() - catalog.stat().st_mtime >= args.sync_interval)):
-                    retry_sync_at = time.time() + 300
-                    try:
-                        retry_partial = bool(sync(args))
-                    except CatalogueDeferred as exc:
-                        retry_sync_at = 0  # The persisted deadline governs the next attempt.
-                        retry_partial = False
-                        print(exc, file=sys.stderr)
-                    except (URLError, TimeoutError, GatewayError):
-                        print("Catalogue refresh failed; retry in five minutes.", file=sys.stderr)
-                if catalog.exists() or args.action == "once":
-                    Gateway(args).cycle()
-            except (URLError, TimeoutError):
-                if args.action == "once":
-                    raise
-                print("ProofMesh Host unavailable", file=sys.stderr)
-            if args.action == "once":
+        if not args.db_url:
+            host_file = args.state / "host.json"
+            if read(host_file, args.url.rstrip("/")) != args.url.rstrip("/"):
+                parser.error("gateway state belongs to another Host")
+            save(host_file, args.url.rstrip("/"))
+        db_ctx = closing(ProofMeshDB(args.db_url)) if args.db_url else _null_context()
+        with db_ctx as db:
+            args.db = db
+            if args.action == "delist-all":
+                return delist_all(args)
+            if args.action == "sync":
+                return sync(args)
+            if args.action == "sync-priority":
+                report = sync_priority(args)
+                print(json.dumps(report, ensure_ascii=False), flush=True)
+                return int(bool(report["skipped"]))
+            if args.action == "retry":
+                gateway = Gateway(args)
+                job = gateway.jobs.get(args.task)
+                if not job or job["state"] != "blocked":
+                    parser.error("--task must identify a blocked gateway job")
+                gateway.record(args.task, state=job["resume_state"], failures=0, diagnostic="")
                 return 0
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            time.sleep(args.interval)
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            retry_sync_at = 0
+            retry_partial = False
+            last_priority_sync_at = 0
+            catalog = args.state / "catalogue.json"
+            backend = _resolve_backend(args)
+            while True:
+                try:
+                    pending = backend.read_retry_at() if args.action == "run" else None
+                    has_catalogue = (
+                        backend.read_catalogue() is not None if backend.is_pg else catalog.exists()
+                    )
+                    full_due = (
+                        args.sync_interval
+                        and (
+                            time.time() - backend.sync_state.snapshot()["last_full_sync_at"] >= args.sync_interval
+                            if backend.is_pg
+                            else (catalog.exists() and time.time() - catalog.stat().st_mtime >= args.sync_interval)
+                        )
+                    )
+                    if (
+                        args.action == "run"
+                        and time.time() >= max(retry_sync_at, pending or 0)
+                        and (pending is not None or retry_partial or not has_catalogue or full_due)
+                    ):
+                        retry_sync_at = time.time() + 300
+                        try:
+                            retry_partial = bool(sync(args))
+                        except CatalogueDeferred as exc:
+                            retry_sync_at = 0  # The persisted deadline governs the next attempt.
+                            retry_partial = False
+                            print(exc, file=sys.stderr)
+                        except (URLError, TimeoutError, GatewayError):
+                            print("Catalogue refresh failed; retry in five minutes.", file=sys.stderr)
+                    elif (
+                        args.action == "run"
+                        and args.priority_sync_interval > 0
+                        and has_catalogue
+                        and time.time() >= (pending or 0)
+                        and time.time() - last_priority_sync_at >= args.priority_sync_interval
+                    ):
+                        last_priority_sync_at = time.time()
+                        try:
+                            sync_priority(args)
+                        except CatalogueDeferred as exc:
+                            print(exc, file=sys.stderr)
+                        except (URLError, TimeoutError, GatewayError):
+                            print("Priority status sync failed; will retry on next tick.", file=sys.stderr)
+                    if (
+                        (backend.read_catalogue() is not None if backend.is_pg else catalog.exists())
+                        or args.action == "once"
+                    ):
+                        Gateway(args).cycle()
+                except (URLError, TimeoutError):
+                    if args.action == "once":
+                        raise
+                    print("ProofMesh Host unavailable", file=sys.stderr)
+                if args.action == "once":
+                    return 0
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                time.sleep(args.interval)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+@contextmanager
+def _null_context():
+    yield None
