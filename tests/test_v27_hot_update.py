@@ -231,11 +231,14 @@ def test_public_cache(svc, monkeypatch, lease_released):
     now = time.monotonic()
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
     calls = []
+    get_cluster_live = svc.get_cluster_live
+
     def snapshot(*, host_started_at, public):
         calls.append(public)
         data = {"text": keys["peer"] if public else "private", "serial": len(calls)}
         if lease_released:
-            data.update(online={"provers": {"active_leased_nodes": 1}}, runtime={"server_time": time.time()})
+            data.update(get_cluster_live(host_started_at=host_started_at, public=public))
+            data["online"]["provers"]["active_leased_nodes"] = 1
         return data
     monkeypatch.setattr(svc, "get_cluster_live", snapshot)
     with team_server(svc, tokens) as base:
