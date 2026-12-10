@@ -50,7 +50,8 @@ jobs:
 
   deploy:
     needs: verify
-    if: github.ref == 'refs/heads/dev'
+    # Manual-only until the staging host's SSH hook and systemd unit cut over from legacy Python to pm-host.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     environment: staging
     steps:
