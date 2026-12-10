@@ -56,7 +56,6 @@ $env:PROOFMESH_DATABASE_URL = 'postgresql://proofmesh_dev:proofmesh_dev@127.0.0.
 
 ```sh
 python -m pytest -q
-python examples/run_demo.py
 python -m proofmesh.cli smoke-test --dev-mock
 ```
 

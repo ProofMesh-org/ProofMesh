@@ -41,7 +41,7 @@ export PROOFMESH_DATABASE_URL=postgresql://proofmesh:proofmesh@127.0.0.1:5432/pr
 proofmesh-server --host 127.0.0.1 --seed-demo --verifier-backend mock
 ```
 
-本地健康检查为 `GET http://127.0.0.1:8765/api/health`。MCP 使用 `POST /mcp`。运行 `python examples/run_demo.py` 可在临时 Host 上验证从认领到证明合并的流程。
+本地健康检查为 `GET http://127.0.0.1:8765/api/health`。MCP 使用 `POST /mcp`。运行 `python -m proofmesh.cli smoke-test --dev-mock` 可在临时 Host 上验证从认领到证明合并的流程。
 
 同域部署时，将 `PROOFMESH_WEB_UPSTREAM` 指向独立 Web 服务。需要成员安装入口时，将同一 Client 发布版的两个安装脚本、zipapp 与摘要放在同一目录，通过 Host 的 `--client-artifacts-dir` 提供。GitHub 登录的 `PROOFMESH_ORIGIN` 使用团队对外 HTTPS 来源。参见 [Caddy 配置](deploy/Caddyfile.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
 

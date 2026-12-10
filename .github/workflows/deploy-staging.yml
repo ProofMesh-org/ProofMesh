@@ -42,8 +42,6 @@ jobs:
           python -m pip install "psycopg>=3.2"
       - name: Run smoke test
         run: python -m proofmesh.cli smoke-test --dev-mock
-      - name: Run demo walkthrough
-        run: python examples/run_demo.py --verifier-backend mock
 
   deploy:
     needs: verify

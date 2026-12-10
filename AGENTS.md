@@ -6,7 +6,7 @@
 - 编译期间释放数据库写锁。写回时检查持有者、到期时间和认领轮次。保留断线草稿、编译归因和当前版本的失败记录。
 - `guard.py` 是静态规则入口，`verifier.py` 负责 L1/L2，`merger.py` 负责子先父后的隔离拼装。区分 mock、真实 Lean、容器预检和平台权威核验。
 - 禁止加入真实未核验证明、工作目录、租约、令牌或 KProof。官方提交只经过受控网关和官方工具。不要给普通成员暴露上传接口。
-- 从仓库根目录运行 `pytest -q` 和 `python3 examples/run_demo.py`。数据库测试和演示需要可建 schema 的 PROOFMESH_DATABASE_URL，HTTP 测试需要本地回环端口。示例用 `Conjectures.Demo.EvenSumBound`。
+- 从仓库根目录运行 `pytest -q` 和 `python3 -m proofmesh.cli smoke-test --dev-mock`。数据库测试和冒烟用例需要可建 schema 的 PROOFMESH_DATABASE_URL，HTTP 测试需要本地回环端口。冒烟用例用 `Conjectures.Demo.EvenSumBound`。
 
 ## 版本发布流程
 

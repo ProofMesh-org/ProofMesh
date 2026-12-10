@@ -15,7 +15,6 @@
 <!-- 记录以下命令的执行结果。 -->
 
 - `pytest -q`
-- `python3 examples/run_demo.py`
 - `python3 -m proofmesh.cli smoke-test --dev-mock`
 
 ## 提交检查
@@ -25,6 +24,6 @@
 - [ ] PR 聚焦一个独立问题或 Issue。未完工或仅供讨论时设为 **Draft**，就绪后转 **Ready for review**。
 - [ ] 若来自 Fork，已勾选 **Allow edits by maintainers**。
 - [ ] 完整覆盖的 Issue 已写明 `Closes #XX`，部分覆盖的 Issue 已写 `Refs #XX` 并注明缺口。
-- [ ] 已在仓库根目录运行 `pytest -q`、`python3 examples/run_demo.py` 和 `python3 -m proofmesh.cli smoke-test --dev-mock`。
+- [ ] 已在仓库根目录运行 `pytest -q` 和 `python3 -m proofmesh.cli smoke-test --dev-mock`。
 - [ ] 未引入第三方运行时依赖，未硬编码角色工具总数，不含私有源码、租约、令牌或 KProof。
 - [ ] 已检查 Windows 兼容性，包括 POSIX 调用保护、只读文件清理及无 BOM UTF-8 JSON 输出。

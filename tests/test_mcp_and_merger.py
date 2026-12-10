@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from examples.run_demo import run_flow
+from proofmesh.smoke import run_flow
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source

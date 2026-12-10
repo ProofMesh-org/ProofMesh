@@ -110,7 +110,7 @@ Planner 回应：<逐项支持或反驳的证据、尚需的检查>
 复盘：<整理输入用时、核查意见用时、误报、哪项检查实际改变派单、保留的已验证子树>
 ```
 
-导出既有报表、运行本地复核材料生成器，以及比较手工新会话和自动整理材料的具体步骤见[单次复核试点](REFLECTOR_PILOT.md)。Planner 也可直接按需调用内置只读工具 `reflect_route(task_id, node_id=None, max_findings=3, has_human_lead=None)`（以及 `GET /api/tasks/<task_id>/reflect`、`proofmesh reflect`），在单次原子只读快照中完成路线预评估、Prover 执行反馈总结（解耦验证池环境噪声）、防双层洗白的路线/拆题风险分级以及区分人类负责人（`human_lead`）与自主 Planner Agent（`autonomous_planner_agent`）的路线切换裁决；同时 `[meta]` 解析现已原生兼容中文冒号格式与英文 `expected_tier=` / `falsification=` / `exit_condition=` 格式。该工具严格只读，不修改证明树。
+导出既有报表、整理复核材料，以及比较手工新会话和材料辅助复核的具体步骤见[单次复核试点](REFLECTOR_PILOT.md)。Planner 也可直接按需调用内置只读工具 `reflect_route(task_id, node_id=None, max_findings=3, has_human_lead=None)`（以及 `GET /api/tasks/<task_id>/reflect`、`proofmesh reflect`），在单次原子只读快照中完成路线预评估、Prover 执行反馈总结（解耦验证池环境噪声）、防双层洗白的路线/拆题风险分级以及区分人类负责人（`human_lead`）与自主 Planner Agent（`autonomous_planner_agent`）的路线切换裁决；同时 `[meta]` 解析现已原生兼容中文冒号格式与英文 `expected_tier=` / `falsification=` / `exit_condition=` 格式。该工具严格只读，不修改证明树。
 
 ## 调用成本与干扰
 
