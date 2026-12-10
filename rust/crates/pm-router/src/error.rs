@@ -1,0 +1,218 @@
+//! HTTP error surface for `pm-router`.
+//!
+//! Every failure leaving the router carries an explicit status code and a stable
+//! machine-readable `error` code. Client-side failures (4xx) must never be
+//! reported as 5xx.
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use pm_domain::DomainError;
+use serde::Serialize;
+
+/// API error carrying the wire status code and a stable error code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiError {
+    status: StatusCode,
+    code: String,
+    message: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorBody<'a> {
+    error: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'a str>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: None,
+        }
+    }
+
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    pub fn bad_request(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code)
+    }
+
+    /// Request understood but the payload fails the contract (`422`).
+    pub fn unprocessable(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, code)
+    }
+
+    pub fn unauthorized(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, code)
+    }
+
+    pub fn forbidden(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, code)
+    }
+
+    pub fn not_found(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, code)
+    }
+
+    pub fn conflict(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code)
+    }
+
+    pub fn payload_too_large(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, code)
+    }
+
+    pub fn not_implemented(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_IMPLEMENTED, code)
+    }
+
+    pub fn service_unavailable(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, code)
+    }
+
+    pub fn bad_gateway(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, code)
+    }
+
+    pub fn gateway_timeout(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::GATEWAY_TIMEOUT, code)
+    }
+
+    pub fn internal(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, code)
+    }
+}
+
+impl From<DomainError> for ApiError {
+    fn from(value: DomainError) -> Self {
+        let status = match &value {
+            DomainError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            DomainError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            DomainError::Forbidden(_) => StatusCode::FORBIDDEN,
+            DomainError::NotFound(_) => StatusCode::NOT_FOUND,
+            DomainError::Conflict(_) => StatusCode::CONFLICT,
+            DomainError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            DomainError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, value.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = ErrorBody {
+            error: &self.code,
+            message: self.message.as_deref(),
+        };
+        let mut response = Json(body).into_response();
+        *response.status_mut() = self.status;
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_errors_map_to_exact_status_codes() {
+        let cases = [
+            (
+                DomainError::BadRequest("bad".into()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                DomainError::Unauthorized("unauth".into()),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                DomainError::Forbidden("forbid".into()),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                DomainError::NotFound("missing".into()),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                DomainError::Conflict("conflict".into()),
+                StatusCode::CONFLICT,
+            ),
+            (
+                DomainError::ServiceUnavailable("unwired".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                DomainError::Internal("boom".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(ApiError::from(error).status(), expected);
+        }
+    }
+
+    #[test]
+    fn unprocessable_errors_are_422_not_500() {
+        assert_eq!(
+            ApiError::unprocessable("bad_body").status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(ApiError::unprocessable("bad_body").code(), "bad_body");
+    }
+
+    #[tokio::test]
+    async fn error_bodies_carry_cache_control_and_the_optional_message() {
+        use http_body_util::BodyExt;
+
+        let response = ApiError::unauthorized("unauthorized")
+            .with_message("token expired")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(payload["error"], "unauthorized");
+        assert_eq!(payload["message"], "token expired");
+    }
+
+    #[tokio::test]
+    async fn error_bodies_omit_the_message_when_absent() {
+        use http_body_util::BodyExt;
+
+        let response = ApiError::not_found("route_not_taken_over").into_response();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(payload["error"], "route_not_taken_over");
+        assert!(payload.get("message").is_none());
+    }
+}
