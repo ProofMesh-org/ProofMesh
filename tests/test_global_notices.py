@@ -63,9 +63,11 @@ def test_pause_handoff_focus_resume(tmp_path):
         assert [n["id"] for n in service.list_global_notices()["notices"]] == [latest["id"]]
 
 
-def test_generation_survives_restart_and_scheduled_transition(tmp_path):
+def test_generation_survives_restart_and_scheduled_transition(tmp_path, monkeypatch):
     path = tmp_path / "generation.db"
-    now = time.time()
+    now = 1_700_000_000.0
+    clock = now
+    monkeypatch.setattr(time, "time", lambda: clock)
     with mock_service(path) as first, first.db.transaction() as conn:
         pending = broadcasts.publish(conn, "lead", "planned", "scheduled", action="pause",
                                      starts_at=now + 10, expires_at=now + 60)
@@ -74,6 +76,7 @@ def test_generation_survives_restart_and_scheduled_transition(tmp_path):
         assert broadcasts.policy(conn, now)["mode"] == "normal"
         assert broadcasts.policy(conn, now + 11)["mode"] == "pause"
         assert broadcasts.policy(conn, now + 61)["mode"] == "normal"
+        clock = now + 11
         resume = broadcasts.publish(conn, "lead", "cancel", "maintenance cancelled", action="normal")
         assert broadcasts.policy(conn, now + 11)["generation"] == resume["id"]
         assert all(n["id"] != pending["id"] for n in broadcasts.feed(conn)["notices"])
