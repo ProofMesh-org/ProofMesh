@@ -409,3 +409,261 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
     ));
     assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn skeleton_expander_extracts_holes_and_enforces_lean_guards() {
+    use pm_service::mcp::skeleton::expand_skeleton;
+
+    let src = "\
+by
+  -- outer comment mentioning have fake : True := sorry
+  have h_pos : (1 : Nat) + 1 = 2 := by sorry
+  /- nested /- comment -/ -/
+  have h_pair : Exists fun x : Nat => x = x := sorry
+  exact ⟨h_pos, h_pair⟩";
+    let expanded = expand_skeleton(src, "chore", &["Init".into()], "micro_abc")
+        .expect("valid 2-hole skeleton");
+    assert_eq!(expanded.children.len(), 2);
+    assert_eq!(expanded.children[0].hole_name.as_deref(), Some("h_pos"));
+    assert_eq!(expanded.children[0].node_id, "micro_abc_1");
+    assert_eq!(expanded.children[0].statement, "(1 : Nat) + 1 = 2");
+    assert_eq!(expanded.children[1].hole_name.as_deref(), Some("h_pair"));
+    assert_eq!(expanded.children[1].node_id, "micro_abc_2");
+    assert!(expanded.glue.contains("by exact micro_abc_1"));
+    assert!(expanded.glue.contains(":= micro_abc_2"));
+    assert!(!expanded.glue.contains("sorry"));
+
+    // Strings, quoted identifiers, stray sorry in comment, and duplicate names must be rejected.
+    assert!(expand_skeleton("by have h : True := by sorry -- \"str\"", "chore", &[], "p").is_err());
+    assert!(expand_skeleton("by have h : True := by sorry -- sorry", "chore", &[], "p").is_err());
+    assert!(expand_skeleton(
+        "by\n  have h : True := sorry\n  have h : True := sorry",
+        "chore",
+        &[],
+        "p"
+    )
+    .is_err());
+    assert!(expand_skeleton("by have by : True := sorry", "chore", &[], "p").is_err());
+    assert!(expand_skeleton("by /- unclosed", "chore", &[], "p").is_err());
+}
+
+#[tokio::test]
+async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        for id in ["n_verify", "n_skel", "n_refine", "n_shared"] {
+            s.nodes.insert(
+                id.into(),
+                MockProofNode {
+                    node_id: id.into(),
+                    task_id: "t1".into(),
+                    statement: "True".into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let svc = McpService::new(repo, McpConfig::default());
+    let ada = McpSession::from_auth(auth_for("ada", "prover"));
+    let bob = McpSession::from_auth(auth_for("bob", "prover"));
+    let admin = McpSession::from_auth(auth_for("root", "admin"));
+    let now = 5_000.0;
+
+    // 1. Claim n_verify -> verify_draft -> submit_proof -> get_verification_job RBAC.
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_verify", "agent_id": "ada:1"}
+            }}),
+            now,
+        )
+        .await,
+    ));
+    let epoch = claimed["lease_epoch"].as_i64().unwrap();
+
+    let draft_job = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "verify_draft",
+                "arguments": {
+                    "node_id": "n_verify",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "d1",
+                    "proof_body": "by sorry"
+                }
+            }}),
+            now + 1.0,
+        )
+        .await,
+    ));
+    assert_eq!(draft_job["status"], "QUEUED");
+    assert_eq!(draft_job["pending"], true);
+    let job_id = draft_job["job_id"].as_str().unwrap().to_string();
+
+    // Another prover cannot read Ada's verification job (-32003), while Ada and Admin can.
+    let bob_poll = unwrap_reply(
+        svc.dispatch(
+            &bob,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 2.0,
+        )
+        .await,
+    );
+    assert_eq!(bob_poll["error"]["code"], -32003);
+
+    let ada_poll = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 2.0,
+        )
+        .await,
+    ));
+    assert_eq!(ada_poll["job_id"], job_id);
+
+    let admin_poll = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &admin,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 2.0,
+        )
+        .await,
+    ));
+    assert_eq!(admin_poll["job_id"], job_id);
+
+    let proof_job = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                "name": "submit_proof",
+                "arguments": {
+                    "node_id": "n_verify",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "p1",
+                    "proof_body": "by trivial",
+                    "input_tokens": 50,
+                    "output_tokens": 20
+                }
+            }}),
+            now + 3.0,
+        )
+        .await,
+    ));
+    assert_eq!(proof_job["operation"], "submit_proof");
+    assert_eq!(proof_job["status"], "QUEUED");
+
+    // 2. Claim n_skel -> submit_skeleton with keep_hole + disconnect replay.
+    let skel_claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_skel", "agent_id": "ada:1"}
+            }}),
+            now + 4.0,
+        )
+        .await,
+    ));
+    let skel_call = json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+        "name": "submit_skeleton",
+        "arguments": {
+            "node_id": "n_skel",
+            "agent_id": "ada:1",
+            "lease_epoch": skel_claim["lease_epoch"],
+            "submission_id": "skel-sub-1",
+            "keep_hole": "h_hard",
+            "skeleton_proof": "by\n  have h_hard : True := by sorry\n  have h_chore : True := sorry\n  exact h_hard"
+        }
+    }});
+    let skel_out = tool_json(&unwrap_reply(
+        svc.dispatch(&ada, &skel_call, now + 5.0).await,
+    ));
+    assert_eq!(skel_out["status"], "DECOMPOSED");
+    assert_eq!(skel_out["children"].as_array().unwrap().len(), 2);
+    assert_eq!(skel_out["kept_claim"]["status"], "LEASED");
+    assert_eq!(skel_out["replayed"], false);
+
+    let skel_replay = tool_json(&unwrap_reply(
+        svc.dispatch(&ada, &skel_call, now + 6.0).await,
+    ));
+    assert_eq!(skel_replay["replayed"], true);
+
+    // 3. Claim n_refine -> submit_refinement (1 new child + 1 shared child = 2 total) + min_tier guard.
+    let ref_claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_refine", "agent_id": "ada:1"}
+            }}),
+            now + 7.0,
+        )
+        .await,
+    ));
+
+    // Prover setting min_tier on child_spec must fail with -32003.
+    let forbidden_tier = unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+                "name": "submit_refinement",
+                "arguments": {
+                    "node_id": "n_refine",
+                    "agent_id": "ada:1",
+                    "lease_epoch": ref_claim["lease_epoch"],
+                    "glue_proof": "by trivial",
+                    "child_specs": [{"node_id": "c_tier", "statement": "True", "min_tier": "S"}],
+                    "shared_child_ids": ["n_shared"]
+                }
+            }}),
+            now + 8.0,
+        )
+        .await,
+    );
+    assert_eq!(forbidden_tier["error"]["code"], -32003);
+
+    let ref_out = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
+                "name": "submit_refinement",
+                "arguments": {
+                    "node_id": "n_refine",
+                    "agent_id": "ada:1",
+                    "lease_epoch": ref_claim["lease_epoch"],
+                    "submission_id": "ref-sub-1",
+                    "glue_proof": "by exact c_new",
+                    "child_specs": [{"node_id": "c_new", "statement": "True"}],
+                    "shared_child_ids": ["n_shared"]
+                }
+            }}),
+            now + 9.0,
+        )
+        .await,
+    ));
+    assert_eq!(ref_out["status"], "DECOMPOSED");
+    assert_eq!(ref_out["children"][0]["node_id"], "c_new");
+    assert_eq!(ref_out["shared_child_ids"][0], "n_shared");
+}

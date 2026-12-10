@@ -126,7 +126,7 @@ pub const COLD_FALLBACK_TOOLS: &[&str] = &[
     "resolve_exploration",
 ];
 
-/// High-frequency Phase 3 proof/collaboration tools natively executed by Rust `McpService`.
+/// All 16 high-frequency Phase 3 proof/collaboration tools natively executed by Rust `McpService`.
 pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "claim_node",
     "claim_next_node",
@@ -136,6 +136,11 @@ pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "list_active_leases",
     "save_checkpoint",
     "report_failure",
+    "verify_draft",
+    "submit_proof",
+    "get_verification_job",
+    "submit_skeleton",
+    "submit_refinement",
     "post_note",
     "list_notes",
     "report_presence",

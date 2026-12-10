@@ -2,6 +2,7 @@
 //! (`pm-service::mcp`, strictly zero SQL / zero HTTP).
 
 pub mod catalog;
+pub mod skeleton;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::mcp::catalog::{
@@ -9,14 +10,17 @@ use crate::mcp::catalog::{
     tools_for_role, ExplorationDiscovery, McpRoutingPolicy, McpToolRoute, DECOMPOSITION_GUIDANCE,
     FAILURE_CLASSES, MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
 };
+use crate::mcp::skeleton::expand_skeleton;
 use pm_data::{DataError, NodeWriteRepository};
 use pm_domain::{
-    ClaimNextNodeRequest, ClaimNodeRequest, DomainError, ListNotesQuery, PostNoteRequest,
+    ChildNodeSpec, ClaimNextNodeRequest, ClaimNodeRequest, CommitDecompositionRequest, DomainError,
+    EnqueueVerificationJobRequest, ListNotesQuery, PostNoteRequest, PublicVerificationJobRecord,
     RenewLeaseRequest, ReportFailureRequest, ReportPresenceRequest, SaveCheckpointRequest,
     HOST_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 /// Authenticated MCP session context derived from `AuthContext` + optional delegation scope.
 #[derive(Debug, Clone, Default)]
@@ -29,6 +33,7 @@ pub struct McpSession {
     pub allow_agent_approve_replan: bool,
     pub allow_planner_adopt: bool,
     pub planner_can_create_tasks: bool,
+    pub instance_session: Option<String>,
 }
 
 impl McpSession {
@@ -237,6 +242,144 @@ fn resolve_agent_id(session: &McpSession, args: &Value) -> Result<String, (i64, 
 
 fn canonical_member_from_agent(agent: &str) -> String {
     agent.split(':').next().unwrap_or(agent).trim().to_string()
+}
+
+fn optional_str_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        DomainError::BadRequest(format!("{key} must contain non-empty strings"))
+                    })
+            })
+            .collect(),
+        Some(_) => Err(DomainError::BadRequest(format!(
+            "{key} must be an array of strings"
+        ))),
+    }
+}
+
+fn authorize_verification_job(
+    session: &McpSession,
+    job: &PublicVerificationJobRecord,
+) -> Result<(), (i64, String)> {
+    let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
+    let allowed = if let Some(ref inst) = session.instance_session {
+        job.instance_session.as_deref() == Some(inst.as_str())
+            && session.auth.member_id == job.authenticated_member
+    } else {
+        primary_role == "admin"
+            || (matches!(primary_role, "planner" | "prover")
+                && session.auth.member_id == job.authenticated_member)
+    };
+    if !allowed {
+        return Err((-32003, "verification job belongs to another caller".into()));
+    }
+    Ok(())
+}
+
+fn verification_job_payload(job: &PublicVerificationJobRecord) -> Value {
+    let mut parsed_result = job
+        .result_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    if !job.explicit_submission {
+        if let Some(Value::Object(ref mut map)) = parsed_result {
+            map.remove("submission_id");
+        }
+    }
+    json!({
+        "job_id": job.job_id,
+        "status": job.status,
+        "pending": job.pending,
+        "operation": job.operation,
+        "node_id": job.node_id,
+        "node_version": job.node_version,
+        "lease_epoch": job.lease_epoch,
+        "submission_id": job.submission_id,
+        "result": parsed_result,
+    })
+}
+
+fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
+    let Some(items) = args.get("child_specs").and_then(Value::as_array) else {
+        return Err(DomainError::BadRequest(
+            "child_specs must be an array".into(),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(DomainError::BadRequest(
+                "each child_spec must be an object".into(),
+            ));
+        };
+        let node_id = obj
+            .get("node_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| DomainError::BadRequest("child_spec.node_id is required".into()))?;
+        let statement = obj
+            .get("statement")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| DomainError::BadRequest("child_spec.statement is required".into()))?;
+        let difficulty = obj
+            .get("difficulty")
+            .and_then(Value::as_str)
+            .unwrap_or("normal");
+        if !matches!(difficulty, "hard" | "normal" | "chore") {
+            return Err(DomainError::BadRequest(
+                "child_spec.difficulty must be hard, normal, or chore".into(),
+            ));
+        }
+        let min_tier = match obj.get("min_tier") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if matches!(s.as_str(), "S" | "A" | "B" | "C") => {
+                Some(s.clone())
+            }
+            Some(_) => {
+                return Err(DomainError::BadRequest(
+                    "child_spec.min_tier must be S, A, B, or C".into(),
+                ))
+            }
+        };
+        let preferred_tier = match obj.get("preferred_tier") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if matches!(s.as_str(), "S" | "A" | "B" | "C") => {
+                Some(s.clone())
+            }
+            Some(_) => {
+                return Err(DomainError::BadRequest(
+                    "child_spec.preferred_tier must be S, A, B, or C".into(),
+                ))
+            }
+        };
+        let item_val = Value::Object(obj.clone());
+        out.push(ChildNodeSpec {
+            node_id: node_id.to_string(),
+            hole_name: None,
+            statement: statement.to_string(),
+            imports: optional_str_list(&item_val, "imports")?,
+            depends_on: optional_str_list(&item_val, "depends_on")?,
+            difficulty: difficulty.to_string(),
+            min_tier,
+            preferred_tier,
+            hypothesis_changes: optional_str_list(&item_val, "hypothesis_changes")?,
+            planner_guidance: obj
+                .get("planner_guidance")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    Ok(out)
 }
 
 impl<R: NodeWriteRepository> McpService<R> {
@@ -653,6 +796,246 @@ impl<R: NodeWriteRepository> McpService<R> {
                         compiler_fact: optional_str(args, "compiler_fact").unwrap_or("").into(),
                         compiler_digest: optional_str(args, "compiler_digest").unwrap_or("").into(),
                         release,
+                        submission_id,
+                        request_digest,
+                        now,
+                    })
+                    .await
+                    .map_err(DataError::into_domain)?;
+                Ok(json!(outcome))
+            }
+            "verify_draft" | "submit_proof" => {
+                let node_id = required_str(args, "node_id")?;
+                let proof_body = required_str(args, "proof_body")?;
+                let helpers = optional_str(args, "helpers").unwrap_or("");
+                let imports = optional_str_list(args, "imports")?;
+                let agent_id = resolve_agent_id(session, args)?;
+                let member_id = session
+                    .auth
+                    .member_id
+                    .clone()
+                    .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+                let lease_epoch = optional_i32(args, "lease_epoch")?;
+                let submission_id = optional_str(args, "submission_id").map(str::to_string);
+                let explicit_submission = lease_epoch.is_some() || submission_id.is_some();
+
+                let input_tokens = optional_i64(args, "input_tokens")?;
+                let output_tokens = optional_i64(args, "output_tokens")?;
+                let tokens_used = optional_i64(args, "tokens_used")?;
+                if tool_name == "verify_draft"
+                    && (input_tokens.is_some() || output_tokens.is_some() || tokens_used.is_some())
+                {
+                    return Err(
+                        DomainError::BadRequest("token counts require submit_proof".into()).into(),
+                    );
+                }
+
+                let mut payload = json!({
+                    "proof_body": proof_body,
+                    "helpers": helpers,
+                });
+                if !imports.is_empty() {
+                    payload["imports"] = json!(imports);
+                }
+                if tool_name == "submit_proof" {
+                    let inp = input_tokens.unwrap_or(0).max(0);
+                    let outp = output_tokens.unwrap_or(0).max(0);
+                    let tot = tokens_used.unwrap_or_else(|| inp.saturating_add(outp)).max(0);
+                    payload["tokens"] = json!([inp, outp, tot]);
+                }
+
+                let request_digest = canonical_digest(tool_name, &payload);
+                let job = self
+                    .repo
+                    .enqueue_verification_job(&EnqueueVerificationJobRequest {
+                        operation: tool_name.to_string(),
+                        node_id: node_id.to_string(),
+                        agent_id,
+                        member_id,
+                        authenticated_member: session.auth.member_id.clone(),
+                        instance_session: session.instance_session.clone(),
+                        lease_epoch,
+                        submission_id,
+                        explicit_submission,
+                        request_digest,
+                        request_json: payload.to_string(),
+                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                        now,
+                    })
+                    .await
+                    .map_err(DataError::into_domain)?;
+                Ok(verification_job_payload(&job))
+            }
+            "get_verification_job" => {
+                let job_id = required_str(args, "job_id")?;
+                let job = self
+                    .repo
+                    .get_verification_job(job_id)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .ok_or_else(|| DomainError::NotFound(format!("verification job {job_id}")))?;
+                authorize_verification_job(session, &job)?;
+                Ok(verification_job_payload(&job))
+            }
+            "submit_skeleton" => {
+                let node_id = required_str(args, "node_id")?;
+                let skeleton_proof = required_str(args, "skeleton_proof")?;
+                let agent_id = resolve_agent_id(session, args)?;
+                let member_key = session
+                    .auth
+                    .member_id
+                    .clone()
+                    .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+                let lease_epoch = optional_i32(args, "lease_epoch")?
+                    .ok_or_else(|| DomainError::BadRequest("lease_epoch is required".into()))?;
+                let submission_id = required_str(args, "submission_id")?.to_string();
+                let helpers = optional_str(args, "helpers").unwrap_or("");
+                let default_difficulty =
+                    optional_str(args, "default_difficulty").unwrap_or("chore");
+                let keep_fallback = optional_str(args, "keep_fallback").unwrap_or("rollback");
+                if !matches!(keep_fallback, "rollback" | "open") {
+                    return Err(DomainError::BadRequest(
+                        "keep_fallback must be rollback or open".into(),
+                    )
+                    .into());
+                }
+                let keep_hole = optional_str(args, "keep_hole");
+                if keep_hole.is_none() && keep_fallback != "rollback" {
+                    return Err(DomainError::BadRequest(
+                        "kept lease options require keep_hole".into(),
+                    )
+                    .into());
+                }
+                let imports = optional_str_list(args, "imports")?;
+                let request_digest = canonical_digest("submit_skeleton", args);
+                let id_prefix = format!("micro_{}", &request_digest[..16]);
+                let mut expanded =
+                    expand_skeleton(skeleton_proof, default_difficulty, &imports, &id_prefix)?;
+
+                if let Some(deps_val) = args.get("hole_dependencies").filter(|v| !v.is_null()) {
+                    let Some(deps_map) = deps_val.as_object() else {
+                        return Err(DomainError::BadRequest(
+                            "hole_dependencies must be an object".into(),
+                        )
+                        .into());
+                    };
+                    let hole_names: BTreeMap<&str, usize> = expanded
+                        .children
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, c)| c.hole_name.as_deref().map(|h| (h, idx)))
+                        .collect();
+                    for (hole, dep_list) in deps_map {
+                        let Some(&idx) = hole_names.get(hole.as_str()) else {
+                            return Err(DomainError::BadRequest(
+                                "hole_dependencies contains an unknown hole name".into(),
+                            )
+                            .into());
+                        };
+                        let wrapper = json!({"deps": dep_list});
+                        expanded.children[idx].depends_on = optional_str_list(&wrapper, "deps")?;
+                    }
+                }
+
+                let mut keep_child_id = None;
+                if let Some(target_hole) = keep_hole {
+                    let Some(child) = expanded
+                        .children
+                        .iter_mut()
+                        .find(|c| c.hole_name.as_deref() == Some(target_hole))
+                    else {
+                        return Err(DomainError::BadRequest(
+                            "keep_hole must name a hole in this skeleton".into(),
+                        )
+                        .into());
+                    };
+                    child.difficulty = "hard".into();
+                    keep_child_id = Some(child.node_id.clone());
+                }
+
+                let input_tokens = optional_i64(args, "input_tokens")?.unwrap_or(0);
+                let output_tokens = optional_i64(args, "output_tokens")?.unwrap_or(0);
+                let outcome = self
+                    .repo
+                    .commit_decomposition(&CommitDecompositionRequest {
+                        operation: "submit_skeleton".into(),
+                        parent_node_id: node_id.to_string(),
+                        agent_id,
+                        member_key,
+                        lease_epoch: Some(lease_epoch),
+                        expected_version: optional_i32(args, "version")?,
+                        glue_proof: expanded.glue,
+                        glue_helpers: helpers.to_string(),
+                        parent_imports: imports,
+                        children: expanded.children,
+                        shared_child_ids: Vec::new(),
+                        keep_child_id,
+                        keep_fallback: keep_fallback.to_string(),
+                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                        initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
+                        input_tokens,
+                        output_tokens,
+                        submission_id: Some(submission_id),
+                        request_digest: Some(request_digest),
+                        now,
+                    })
+                    .await
+                    .map_err(DataError::into_domain)?;
+                Ok(json!(outcome))
+            }
+            "submit_refinement" => {
+                let node_id = required_str(args, "node_id")?;
+                let glue_proof = required_str(args, "glue_proof")?;
+                let helpers = optional_str(args, "helpers").unwrap_or("");
+                let agent_id = resolve_agent_id(session, args)?;
+                let member_key = session
+                    .auth
+                    .member_id
+                    .clone()
+                    .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+                let children = parse_child_specs(args)?;
+                let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
+                let total = children.len() + shared_child_ids.len();
+                if !(2..=4).contains(&total) {
+                    return Err(DomainError::BadRequest(
+                        "a refinement requires 2 to 4 total child hypotheses".into(),
+                    )
+                    .into());
+                }
+                if children.iter().any(|c| c.min_tier.is_some()) && !session.auth.planner() {
+                    return Err(NativeToolError::Rpc(
+                        -32003,
+                        "setting min_tier requires a task planner".into(),
+                    ));
+                }
+                let imports = optional_str_list(args, "imports")?;
+                let lease_epoch = optional_i32(args, "lease_epoch")?;
+                let submission_id = optional_str(args, "submission_id").map(str::to_string);
+                let request_digest = submission_id
+                    .as_ref()
+                    .map(|_| canonical_digest("submit_refinement", args));
+                let input_tokens = optional_i64(args, "input_tokens")?.unwrap_or(0);
+                let output_tokens = optional_i64(args, "output_tokens")?.unwrap_or(0);
+                let outcome = self
+                    .repo
+                    .commit_decomposition(&CommitDecompositionRequest {
+                        operation: "submit_refinement".into(),
+                        parent_node_id: node_id.to_string(),
+                        agent_id,
+                        member_key,
+                        lease_epoch,
+                        expected_version: optional_i32(args, "version")?,
+                        glue_proof: glue_proof.to_string(),
+                        glue_helpers: helpers.to_string(),
+                        parent_imports: imports,
+                        children,
+                        shared_child_ids,
+                        keep_child_id: None,
+                        keep_fallback: "rollback".into(),
+                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                        initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
+                        input_tokens,
+                        output_tokens,
                         submission_id,
                         request_digest,
                         now,

@@ -390,6 +390,418 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         res.expect("lock worker task");
     }
 
+    // 7. Durable public verification jobs (`verify_draft` / `submit_proof`), budget guard,
+    //    `commit_verified_proof` CAS, `merge_version` bump, and post-commit receipt replay.
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, status, \
+         priority, dispatch_enabled)
+         VALUES ('task_leaf', 'Leaf.Mod', 'theorem leaf : True', '[]', 'mock', 'ACTIVE', 50, 1)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed leaf task");
+    sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, statement, imports, status, max_verify_attempts)
+         VALUES ('leaf_1', 'task_leaf', 'theorem leaf : True := by sorry', '[]', 'OPEN', 1)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed leaf node");
+
+    let leaf_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "leaf_1".into(),
+            agent_id: "ada:leaf".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now: now + 60.0,
+        })
+        .await
+        .expect("claim leaf_1");
+    // Re-apply max_verify_attempts=1 on active lease (simulating participant budget).
+    sqlx::query("UPDATE nodes SET max_verify_attempts = 1 WHERE node_id = 'leaf_1'")
+        .execute(pool.pool())
+        .await
+        .expect("set leaf verify budget");
+
+    let draft_req = EnqueueVerificationJobRequest {
+        operation: "verify_draft".into(),
+        node_id: "leaf_1".into(),
+        agent_id: "ada:leaf".into(),
+        member_id: "ada".into(),
+        authenticated_member: Some("ada".into()),
+        instance_session: None,
+        lease_epoch: Some(leaf_lease.lease_epoch),
+        submission_id: Some("sub_draft_1".into()),
+        explicit_submission: true,
+        request_digest: "draft_digest_1".into(),
+        request_json: r#"{"proof_body":"by sorry","helpers":""}"#.into(),
+        lease_ttl_seconds: 600.0,
+        now: now + 65.0,
+    };
+    let vj1 = repo
+        .enqueue_verification_job(&draft_req)
+        .await
+        .expect("enqueue verify_draft");
+    assert_eq!(vj1.status, "QUEUED");
+    assert!(vj1.pending);
+    assert_eq!(vj1.node_id, "leaf_1");
+
+    // Idempotent retry returns the exact same job_id; tampered digest fails with Conflict.
+    let vj1_replay = repo
+        .enqueue_verification_job(&draft_req)
+        .await
+        .expect("replay verify_draft");
+    assert_eq!(vj1_replay.job_id, vj1.job_id);
+
+    let mut bad_draft = draft_req.clone();
+    bad_draft.request_digest = "draft_digest_tampered".into();
+    assert!(matches!(
+        repo.enqueue_verification_job(&bad_draft).await,
+        Err(DataError::Conflict(_))
+    ));
+
+    // Second distinct draft attempt hits max_verify_attempts=1 budget cap.
+    let mut second_draft = draft_req.clone();
+    second_draft.submission_id = Some("sub_draft_2".into());
+    second_draft.request_digest = "draft_digest_2".into();
+    assert!(matches!(
+        repo.enqueue_verification_job(&second_draft).await,
+        Err(DataError::Conflict(_))
+    ));
+
+    let fetched_vj = repo
+        .get_verification_job(&vj1.job_id)
+        .await
+        .expect("get verification job")
+        .expect("job exists");
+    assert_eq!(fetched_vj.job_id, vj1.job_id);
+    assert_eq!(fetched_vj.authenticated_member.as_deref(), Some("ada"));
+
+    // Commit verified leaf proof -> VERIFIED, merge_version bumped, receipt replay idempotent.
+    let commit_req = CommitVerifiedProofRequest {
+        node_id: "leaf_1".into(),
+        agent_id: "ada:leaf".into(),
+        member_key: "ada".into(),
+        lease_epoch: leaf_lease.lease_epoch,
+        expected_version: leaf_lease.version,
+        proof_body: "by trivial".into(),
+        helpers: String::new(),
+        imports: vec!["Init".into()],
+        input_tokens: 200,
+        output_tokens: 80,
+        submission_id: Some("sub_proof_1".into()),
+        request_digest: Some("proof_digest_1".into()),
+        now: now + 70.0,
+    };
+    let committed = repo
+        .commit_verified_proof(&commit_req)
+        .await
+        .expect("commit verified proof");
+    assert_eq!(committed.status, "VERIFIED");
+    assert!(committed.task_ready_for_merge);
+    assert_eq!(committed.merge_version, 1);
+    assert!(!committed.replayed);
+
+    let committed_replay = repo
+        .commit_verified_proof(&commit_req)
+        .await
+        .expect("replay verified proof receipt");
+    assert!(committed_replay.replayed);
+    assert_eq!(committed_replay.merge_version, 1);
+
+    let budget_after: Option<i32> =
+        sqlx::query_scalar("SELECT max_verify_attempts FROM nodes WHERE node_id = 'leaf_1'")
+            .fetch_one(pool.pool())
+            .await
+            .expect("query budget after verify");
+    assert!(
+        budget_after.is_none(),
+        "clear_participant_budget trigger must clear max_verify_attempts on VERIFIED"
+    );
+
+    // 8. `submit_skeleton` atomic `keep_hole` rollback under GLOBAL_SCHEDULE vs permitted lease.
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, status, \
+         priority, dispatch_enabled)
+         VALUES ('task_skel', 'Skel.Mod', 'theorem skel : True', '[]', 'mock', 'ACTIVE', 40, 1)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed skeleton task");
+    sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, statement, imports, status)
+         VALUES ('skel_parent', 'task_skel', 'theorem skel : True := by sorry', '[]', 'OPEN')",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed skeleton parent");
+
+    let skel_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "skel_parent".into(),
+            agent_id: "ada:skel".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now: now + 80.0,
+        })
+        .await
+        .expect("claim skel_parent");
+
+    // Focus global schedule on another task so `keep_fallback=rollback` aborts atomically.
+    sqlx::query(
+        "INSERT INTO global_notices(title, body, severity, action, task_id, starts_at, \
+         expires_at, created_at, created_by)
+         VALUES ('Focus', 'Focus task_0', 'info', 'focus', 'task_0', $1, $2, $1, 'admin')",
+    )
+    .bind(now + 75.0)
+    .bind(now + 900.0)
+    .execute(pool.pool())
+    .await
+    .expect("insert focus notice");
+
+    let skel_req = CommitDecompositionRequest {
+        operation: "submit_skeleton".into(),
+        parent_node_id: "skel_parent".into(),
+        agent_id: "ada:skel".into(),
+        member_key: "ada".into(),
+        lease_epoch: Some(skel_lease.lease_epoch),
+        expected_version: Some(skel_lease.version),
+        glue_proof: "by have h1 : True := by exact skel_c1; exact h1".into(),
+        glue_helpers: String::new(),
+        parent_imports: Vec::new(),
+        children: vec![
+            ChildNodeSpec {
+                node_id: "skel_c1".into(),
+                hole_name: Some("h1".into()),
+                statement: "True".into(),
+                difficulty: "hard".into(),
+                ..Default::default()
+            },
+            ChildNodeSpec {
+                node_id: "skel_c2".into(),
+                hole_name: Some("h2".into()),
+                statement: "True".into(),
+                difficulty: "chore".into(),
+                ..Default::default()
+            },
+        ],
+        shared_child_ids: Vec::new(),
+        keep_child_id: Some("skel_c1".into()),
+        keep_fallback: "rollback".into(),
+        lease_ttl_seconds: 600.0,
+        initial_activity_ttl_seconds: 300.0,
+        input_tokens: 50,
+        output_tokens: 25,
+        submission_id: Some("sub_skel_1".into()),
+        request_digest: Some("skel_digest_1".into()),
+        now: now + 85.0,
+    };
+    assert!(matches!(
+        repo.commit_decomposition(&skel_req).await,
+        Err(DataError::Conflict(_))
+    ));
+    let parent_status_after_rb: String =
+        sqlx::query_scalar("SELECT status FROM nodes WHERE node_id = 'skel_parent'")
+            .fetch_one(pool.pool())
+            .await
+            .expect("query parent after rollback");
+    assert_eq!(parent_status_after_rb, "LEASED");
+    let orphan_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE parent_node_id = 'skel_parent'")
+            .fetch_one(pool.pool())
+            .await
+            .expect("query orphan children");
+    assert_eq!(orphan_count, 0);
+
+    // Lift focus schedule -> decomposition commits AND atomically leases `skel_c1`.
+    sqlx::query("DELETE FROM global_notices")
+        .execute(pool.pool())
+        .await
+        .expect("clear focus notice");
+    let skel_ok = repo
+        .commit_decomposition(&skel_req)
+        .await
+        .expect("commit skeleton with keep_hole");
+    assert_eq!(skel_ok.status, "DECOMPOSED");
+    let kept = skel_ok.kept_claim.as_ref().expect("kept_claim leased");
+    assert_eq!(kept.node_id, "skel_c1");
+    assert_eq!(kept.lease_epoch, 1);
+
+    let kept_receipt: (Option<String>, Option<i32>) = sqlx::query_as(
+        "SELECT kept_node_id, kept_epoch FROM submission_receipts
+         WHERE operation = 'submit_skeleton' AND submission_id = 'sub_skel_1'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .expect("query kept receipt");
+    assert_eq!(kept_receipt, (Some("skel_c1".into()), Some(1)));
+
+    let skel_replay = repo
+        .commit_decomposition(&skel_req)
+        .await
+        .expect("replay skeleton receipt");
+    assert!(skel_replay.replayed);
+
+    // 9. Concurrent parent/shared-child decomposition chaos (8 workers overlapping shared nodes,
+    //    ZERO AB-BA deadlocks) + recursive CTE DAG cycle rejection.
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, status, \
+         priority, dispatch_enabled)
+         VALUES ('task_dag', 'Dag.Mod', 'theorem dag : True', '[]', 'mock', 'ACTIVE', 30, 1)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed dag task");
+    for s in 0..4_usize {
+        sqlx::query(
+            "INSERT INTO nodes(node_id, task_id, statement, imports, status)
+             VALUES ($1, 'task_dag', 'True', '[]', 'OPEN')",
+        )
+        .bind(format!("shared_{s}"))
+        .execute(pool.pool())
+        .await
+        .expect("seed shared child");
+    }
+    let mut parent_leases = Vec::new();
+    for p in 0..8_usize {
+        let pid = format!("par_{p}");
+        sqlx::query(
+            "INSERT INTO nodes(node_id, task_id, statement, imports, status)
+             VALUES ($1, 'task_dag', 'True', '[]', 'OPEN')",
+        )
+        .bind(&pid)
+        .execute(pool.pool())
+        .await
+        .expect("seed dag parent");
+        let lease = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: pid,
+                agent_id: format!("dag_prover_{p}:1"),
+                member_key: format!("dag_prover_{p}"),
+                model_id: "gpt-6.2-astra".into(),
+                model_family: "openai".into(),
+                harness: "codex".into(),
+                harness_version: "1.0".into(),
+                lease_ttl_seconds: 600.0,
+                initial_activity_ttl_seconds: 300.0,
+                now: now + 90.0,
+            })
+            .await
+            .expect("claim dag parent");
+        parent_leases.push((p, lease));
+    }
+
+    let mut decomp_set = JoinSet::new();
+    for (p, lease) in parent_leases {
+        let r = repo.clone();
+        decomp_set.spawn(async move {
+            let mut shared = vec![
+                format!("shared_{}", p % 4),
+                format!("shared_{}", (p + 1) % 4),
+                format!("shared_{}", (p + 2) % 4),
+            ];
+            if p % 2 == 1 {
+                shared.reverse();
+            }
+            r.commit_decomposition(&CommitDecompositionRequest {
+                operation: "submit_refinement".into(),
+                parent_node_id: lease.node_id.clone(),
+                agent_id: lease.claimed_by.clone(),
+                member_key: format!("dag_prover_{p}"),
+                lease_epoch: Some(lease.lease_epoch),
+                expected_version: Some(lease.version),
+                glue_proof: "by trivial".into(),
+                glue_helpers: String::new(),
+                parent_imports: Vec::new(),
+                children: vec![ChildNodeSpec {
+                    node_id: format!("par_{p}_c1"),
+                    statement: "True".into(),
+                    difficulty: "normal".into(),
+                    ..Default::default()
+                }],
+                shared_child_ids: shared,
+                keep_child_id: None,
+                keep_fallback: "rollback".into(),
+                lease_ttl_seconds: 600.0,
+                initial_activity_ttl_seconds: 300.0,
+                input_tokens: 10,
+                output_tokens: 10,
+                submission_id: Some(format!("sub_dag_{p}")),
+                request_digest: Some(format!("dag_digest_{p}")),
+                now: now + 95.0,
+            })
+            .await
+            .expect("concurrent overlapping decomposition must not deadlock")
+        });
+    }
+    let mut decomposed_count = 0;
+    while let Some(res) = decomp_set.join_next().await {
+        let out = res.expect("decomp worker");
+        assert_eq!(out.status, "DECOMPOSED");
+        assert_eq!(out.shared_child_ids.len(), 3);
+        decomposed_count += 1;
+    }
+    assert_eq!(decomposed_count, 8);
+
+    // Ancestor cycle guard: child `par_0_c1` referencing its ancestor `par_0` MUST fail!
+    let c1_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "par_0_c1".into(),
+            agent_id: "ada:cycle".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now: now + 100.0,
+        })
+        .await
+        .expect("claim child for cycle test");
+    assert!(matches!(
+        repo.commit_decomposition(&CommitDecompositionRequest {
+            operation: "submit_refinement".into(),
+            parent_node_id: "par_0_c1".into(),
+            agent_id: "ada:cycle".into(),
+            member_key: "ada".into(),
+            lease_epoch: Some(c1_lease.lease_epoch),
+            expected_version: Some(c1_lease.version),
+            glue_proof: "by trivial".into(),
+            glue_helpers: String::new(),
+            parent_imports: Vec::new(),
+            children: vec![ChildNodeSpec {
+                node_id: "par_0_c1_sub".into(),
+                statement: "True".into(),
+                difficulty: "normal".into(),
+                ..Default::default()
+            }],
+            shared_child_ids: vec!["par_0".into()],
+            keep_child_id: None,
+            keep_fallback: "rollback".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            input_tokens: 0,
+            output_tokens: 0,
+            submission_id: None,
+            request_digest: None,
+            now: now + 105.0,
+        })
+        .await,
+        Err(DataError::Conflict(_))
+    ));
+
     // Clean teardown.
     pool.close().await;
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
