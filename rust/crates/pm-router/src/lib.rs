@@ -178,6 +178,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self.0 {
             DomainError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            DomainError::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             DomainError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             DomainError::Forbidden(_) => StatusCode::FORBIDDEN,
             DomainError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -576,6 +577,10 @@ mod tests {
         fn model_tiers_for(&self, _: &AuthContext, id: Option<&str>) -> Result<Value, DomainError> {
             if id == Some("bad!") {
                 Err(DomainError::BadRequest("invalid model_id".into()))
+            } else if id == Some("unprocessable") {
+                Err(DomainError::UnprocessableEntity(
+                    "model cannot be classified".into(),
+                ))
             } else {
                 Ok(serde_json::json!({"tiers":[],"model_id":id}))
             }
@@ -681,6 +686,12 @@ mod tests {
                 .await
                 .status(),
             StatusCode::BAD_REQUEST
+        );
+        let response = response("/api/models/tiers?model_id=unprocessable", None, None).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_json(response).await["error"],
+            "model cannot be classified"
         );
         let app = build_router(AppState::new(Arc::new(Stub)));
         let req = Request::builder()

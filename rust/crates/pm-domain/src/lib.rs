@@ -17,6 +17,8 @@ pub enum DomainError {
     #[error("{0}")]
     BadRequest(String),
     #[error("{0}")]
+    UnprocessableEntity(String),
+    #[error("{0}")]
     Unauthorized(String),
     #[error("{0}")]
     Forbidden(String),
