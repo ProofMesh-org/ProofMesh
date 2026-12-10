@@ -74,9 +74,14 @@ was before the attempt. The caller may retry after fixing the migration. The tra
 off is that one long-running migration holds the schema lock for its whole
 duration; split very large data rewrites into several ordered migrations instead.
 
-Rolling back to an older build is tolerated: versions recorded above the highest
-entry of this build are skipped, never reverted, so a downgrade starts up and
-leaves the database for the newer build to finish.
+A downgrade *starts up*: versions recorded above the highest entry of this build
+are skipped, never reverted, so an older binary can still open the database. That
+is not a schema rollback. A migration that drops or renames a column makes the
+older binary fail at runtime on the statements that still reference it (for
+example the admission ``INSERT`` that wrote ``verifier_admissions.image``), and
+nothing here detects or reverses that. Treat destructive migrations as one-way:
+either keep the old column for one release or require a database restore to roll
+back, and note it in the release.
 """
 
 from __future__ import annotations

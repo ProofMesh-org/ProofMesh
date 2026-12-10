@@ -636,3 +636,56 @@ def test_two_processes_starting_together_record_a_migration_once(tmp_path):
         assert rows == [(0, "base-ddl"), (1, "concurrent-create")]
         assert conn.execute("SELECT count(*) FROM pm_concurrent_runs").fetchone()[0] == 1
 
+
+
+def test_published_migrations_are_immutable():
+    """Pin what has been released: rewriting an applied migration breaks every
+    upgraded database at startup (``MigrationDriftError``), and CI cannot see it
+    because a fresh schema only ever runs the current definitions once."""
+    pinned = {
+        (1, "verifier-admission-tiers"):
+            "aaa7d883203e7eedccb98d3a3177defa535d5532aec86a8a3a3967aeed38467c",
+        (2, "verifier-admission-challenges"):
+            "d3196203fb87b9825133d7c4f0b1a434a80b2fe84400778f13df78bd418959d8",
+    }
+    actual = {(migration.version, migration.name): migration.checksum()
+              for migration in migrations.MIGRATIONS}
+    assert actual == pinned, (
+        "已发布的迁移不可改写或改名：任何已升级的库会在下次启动时抛 MigrationDriftError。"
+        "需要变更请追加一条更高版本的迁移，而不是修改这一条。")
+
+
+def test_legacy_admission_schema_converges_to_a_fresh_one(tmp_path):
+    """An old ``shared/advanced`` + ``image`` table must end up shaped like a new one."""
+    import secrets
+    from pg_test_helpers import test_database_url
+
+    dsn = test_database_url()
+    legacy = "legacy_" + secrets.token_hex(6)
+    fresh = "fresh_" + secrets.token_hex(6)
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f'CREATE SCHEMA "{legacy}"')
+        conn.execute(f'CREATE SCHEMA "{fresh}"')
+        conn.execute(f'SET search_path TO "{legacy}"')
+        conn.execute(
+            """CREATE TABLE verifier_admissions (
+                   token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+                   tier TEXT NOT NULL CHECK (tier IN ('shared','advanced')),
+                   baseline_id TEXT NOT NULL, image TEXT NOT NULL,
+                   expires_at DOUBLE PRECISION NOT NULL)""")
+        conn.execute("""INSERT INTO verifier_admissions VALUES
+                        ('h1','m','w','shared','b','registry:tag',1),
+                        ('h2','m','w','advanced','b','registry:tag',2)""")
+    try:
+        with closing(ProofMeshDB(dsn, schema=legacy)) as upgraded, \
+                closing(ProofMeshDB(dsn, schema=fresh)) as reference:
+            with upgraded.transaction(write=False) as conn:
+                tiers = [row[0] for row in conn.execute(
+                    "SELECT tier FROM verifier_admissions ORDER BY token_hash")]
+                assert tiers == ["basic", "heavy"]
+                assert "image" not in columns(conn, "verifier_admissions")
+            assert catalog_difference(catalog_of(reference), catalog_of(upgraded)) == {}
+    finally:
+        with psycopg.connect(dsn) as conn:
+            for schema in (legacy, fresh):
+                conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
