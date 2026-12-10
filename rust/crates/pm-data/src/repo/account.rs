@@ -787,7 +787,9 @@ impl AccountAdminRepository for PgRepositories {
 
         // Serialize concurrent redemptions that resolve to the same case-insensitive
         // member_id; member_tokens has no LOWER(member_id) unique constraint.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext(lower($1)))")
+        // Use the 2-arg (int4, int4) advisory lock namespace so it is physically isolated
+        // from Python's 1-arg schema-scoped pg_advisory_xact_lock(hashtext(current_schema())).
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_id'), hashtext(lower($1)))")
             .bind(&params.member_id)
             .execute(&mut *tx)
             .await?;
