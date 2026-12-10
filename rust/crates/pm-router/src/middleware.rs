@@ -1,7 +1,7 @@
 //! Request tracing, deadline and response hardening middleware.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, HeaderValue};
@@ -15,6 +15,36 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const REQUEST_ID: &str = "x-request-id";
 const REQUEST_ID_MAX_LEN: usize = 64;
+
+/// Lock-free atomic HTTP request counter and duration accumulator for `/metrics`.
+#[derive(Debug, Default)]
+pub struct RouterTelemetry {
+    requests_total: AtomicU64,
+    duration_micros_total: AtomicU64,
+    duration_count: AtomicU64,
+}
+
+impl RouterTelemetry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, elapsed: Duration) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.duration_micros_total
+            .fetch_add(micros, Ordering::Relaxed);
+        self.duration_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns `(requests_total, duration_seconds_sum, duration_count)`.
+    pub fn snapshot(&self) -> (u64, f64, u64) {
+        let requests = self.requests_total.load(Ordering::Relaxed);
+        let micros = self.duration_micros_total.load(Ordering::Relaxed);
+        let count = self.duration_count.load(Ordering::Relaxed);
+        (requests, (micros as f64) / 1_000_000.0, count)
+    }
+}
 
 /// Adds a request id, security headers and a hard deadline to every response.
 pub async fn request_context(
@@ -51,11 +81,14 @@ pub async fn request_context(
         None => next.run(request).await,
     };
 
+    let elapsed = started.elapsed();
+    state.telemetry().record(elapsed);
+
     tracing::debug!(
         request_id = %request_id,
         path = %path,
         status = response.status().as_u16(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
+        elapsed_ms = elapsed.as_millis() as u64,
         "request completed"
     );
 

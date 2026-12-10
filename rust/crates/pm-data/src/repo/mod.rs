@@ -4,6 +4,7 @@ mod auth;
 mod capacity;
 mod cluster;
 mod contribution;
+mod metrics;
 mod nodes;
 mod planner;
 mod rows;
@@ -15,6 +16,7 @@ use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemReposit
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
+pub use metrics::MetricsRepository;
 pub use nodes::NodeWriteRepository;
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;

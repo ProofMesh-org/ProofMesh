@@ -22,8 +22,9 @@ pub use extract::{
     query_value, query_value_first, session_cookie, weak_etag,
 };
 pub use fallback::{proxy, FallbackHandler};
+pub use middleware::RouterTelemetry;
 pub use routes::endpoint_directory;
-pub use service::ReadService;
+pub use service::{MetricsService, ReadService, VerifierControlService};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -61,11 +62,14 @@ pub enum RouteGroup {
     ModelsTiers,
     SiteNotices,
     Tasks,
+    Metrics,
+    Verifiers,
 }
 
 impl RouteGroup {
-    /// Every group in the Phase 1 routing table.
-    pub const ALL: [Self; 6] = [
+    /// Phase 1 read-only route groups enabled by default when `PROOFMESH_RUST_ROUTES`
+    /// is unset. Phase 2 write routes (`Verifiers`) stay opt-in for single-writer cutover.
+    pub const PHASE_ONE: [Self; 6] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -74,7 +78,19 @@ impl RouteGroup {
         Self::Tasks,
     ];
 
-    /// Path owned by this route group.
+    /// Every route group wired in this build (Phase 1 reads + Phase 2 `/metrics` & verifiers).
+    pub const ALL: [Self; 8] = [
+        Self::Health,
+        Self::Runtime,
+        Self::ClusterLive,
+        Self::ModelsTiers,
+        Self::SiteNotices,
+        Self::Tasks,
+        Self::Metrics,
+        Self::Verifiers,
+    ];
+
+    /// Primary path owned by this route group.
     pub fn path(self) -> &'static str {
         match self {
             Self::Health => "/api/health",
@@ -83,6 +99,8 @@ impl RouteGroup {
             Self::ModelsTiers => "/api/models/tiers",
             Self::SiteNotices => "/api/site-notices",
             Self::Tasks => "/api/tasks",
+            Self::Metrics => "/metrics",
+            Self::Verifiers => "/api/verifiers/heartbeat",
         }
     }
 
@@ -96,6 +114,8 @@ impl RouteGroup {
             Self::ModelsTiers => "tiers",
             Self::SiteNotices => "notices",
             Self::Tasks => "tasks",
+            Self::Metrics => "metrics",
+            Self::Verifiers => "verifiers",
         }
     }
 
@@ -108,6 +128,8 @@ impl RouteGroup {
             "tiers" | "models-tiers" => Ok(Self::ModelsTiers),
             "notices" | "site-notices" => Ok(Self::SiteNotices),
             "tasks" => Ok(Self::Tasks),
+            "metrics" => Ok(Self::Metrics),
+            "verifiers" => Ok(Self::Verifiers),
             other => Err(format!("unknown route group {other:?}")),
         }
     }
@@ -131,12 +153,15 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 6] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 8] = RouteGroup::ALL;
 
-/// Shared router state holding the service boundary and proxy configuration.
+/// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
     service: Arc<dyn ReadService>,
+    metrics: Option<Arc<dyn MetricsService>>,
+    verifier: Option<Arc<dyn VerifierControlService>>,
+    telemetry: Arc<RouterTelemetry>,
     fallback: Option<Arc<dyn FallbackHandler>>,
     routes: BTreeSet<RouteGroup>,
     timeout: Duration,
@@ -150,14 +175,38 @@ impl AppState {
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
+            metrics: None,
+            verifier: None,
+            telemetry: Arc::new(RouterTelemetry::new()),
             fallback: None,
-            routes: RouteGroup::ALL.into_iter().collect(),
+            routes: RouteGroup::PHASE_ONE.into_iter().collect(),
             timeout: DEFAULT_REQUEST_TIMEOUT,
             fallback_timeout: None,
             flags: RuntimeFlags::default(),
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
         }
+    }
+
+    /// Wires the Prometheus `/metrics` exposition service.
+    pub fn with_metrics_service(mut self, metrics: Option<Arc<dyn MetricsService>>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Wires the Phase 2 Verifier control-plane service.
+    pub fn with_verifier_service(
+        mut self,
+        verifier: Option<Arc<dyn VerifierControlService>>,
+    ) -> Self {
+        self.verifier = verifier;
+        self
+    }
+
+    /// Shares a router telemetry collector with the host runtime for `/metrics`.
+    pub fn with_telemetry(mut self, telemetry: Arc<RouterTelemetry>) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     /// Routes un-taken-over requests to the upstream Python Host.
@@ -210,6 +259,18 @@ impl AppState {
         self.service.as_ref()
     }
 
+    pub fn metrics(&self) -> Option<&dyn MetricsService> {
+        self.metrics.as_deref()
+    }
+
+    pub fn verifier(&self) -> Option<&dyn VerifierControlService> {
+        self.verifier.as_deref()
+    }
+
+    pub fn telemetry(&self) -> &RouterTelemetry {
+        self.telemetry.as_ref()
+    }
+
     pub fn fallback(&self) -> Option<&dyn FallbackHandler> {
         self.fallback.as_deref()
     }
@@ -229,11 +290,18 @@ impl AppState {
     /// True when this request is answered by a Rust handler instead of the
     /// Python upstream proxy.
     ///
-    /// Mirrors the routing in [`build_router`]: only `GET`/`HEAD` reach a read
-    /// handler, every other method already falls back.
+    /// Mirrors the routing in [`build_router`]: only registered methods/paths
+    /// reach a native Rust handler; every other method or route falls back.
     pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
-        (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
-            && self.routes.iter().any(|group| group.path() == path)
+        if (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+            && self
+                .routes
+                .iter()
+                .any(|group| *group != RouteGroup::Verifiers && group.path() == path)
+        {
+            return true;
+        }
+        self.routes.contains(&RouteGroup::Verifiers) && is_verifier_native_route(method, path)
     }
 
     pub fn runtime_flags(&self) -> &RuntimeFlags {
@@ -261,6 +329,70 @@ macro_rules! read_route {
                     || request.method() == axum::http::Method::HEAD
                 {
                     $handler(state, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
+fn is_single_segment_action(path: &str, prefix: &str) -> bool {
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((id, action)) = rest.split_once('/') else {
+        return false;
+    };
+    !id.is_empty() && !id.contains('/') && matches!(action, "heartbeat" | "complete")
+}
+
+fn is_verifier_native_route(method: &axum::http::Method, path: &str) -> bool {
+    if (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+        && path == "/api/admin/verifiers/health-events"
+    {
+        return true;
+    }
+    if method != axum::http::Method::POST {
+        return false;
+    }
+    matches!(
+        path,
+        "/api/verifiers/heartbeat"
+            | "/api/verifiers/jobs/claim"
+            | "/api/verifiers/builds/claim"
+            | "/api/verifiers/certificates/claim"
+            | "/api/admin/verifiers/cooldown"
+    ) || is_single_segment_action(path, "/api/verifiers/jobs/")
+        || is_single_segment_action(path, "/api/verifiers/builds/")
+        || is_single_segment_action(path, "/api/verifiers/certificates/")
+}
+
+/// Registered write routes forward non-`POST` requests to the Python Host rather
+/// than answering `405` before entering the fallback handler.
+macro_rules! post_route {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::POST {
+                    $handler(state, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
+macro_rules! post_route_with_path {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  path: axum::extract::Path<String>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::POST {
+                    $handler(state, path, request).await
                 } else {
                     crate::fallback::proxy(state, request).await
                 }
@@ -308,6 +440,63 @@ pub fn build_router(state: AppState) -> Router {
             RouteGroup::Tasks.path(),
             read_route!(routes::tasks::handler),
         );
+    }
+    if routes.contains(&RouteGroup::Metrics) {
+        app = app.route(
+            RouteGroup::Metrics.path(),
+            read_route!(routes::metrics::handler),
+        );
+    }
+    if routes.contains(&RouteGroup::Verifiers) {
+        app = app
+            .route(
+                "/api/verifiers/heartbeat",
+                post_route!(routes::verifiers::heartbeat),
+            )
+            .route(
+                "/api/verifiers/jobs/claim",
+                post_route!(routes::verifiers::claim_job),
+            )
+            .route(
+                "/api/verifiers/jobs/{job_id}/heartbeat",
+                post_route_with_path!(routes::verifiers::heartbeat_job),
+            )
+            .route(
+                "/api/verifiers/jobs/{job_id}/complete",
+                post_route_with_path!(routes::verifiers::complete_job),
+            )
+            .route(
+                "/api/verifiers/builds/claim",
+                post_route!(routes::verifiers::claim_build),
+            )
+            .route(
+                "/api/verifiers/builds/{build_key}/heartbeat",
+                post_route_with_path!(routes::verifiers::heartbeat_build),
+            )
+            .route(
+                "/api/verifiers/builds/{build_key}/complete",
+                post_route_with_path!(routes::verifiers::complete_build),
+            )
+            .route(
+                "/api/verifiers/certificates/claim",
+                post_route!(routes::verifiers::claim_certificate),
+            )
+            .route(
+                "/api/verifiers/certificates/{task_id}/heartbeat",
+                post_route_with_path!(routes::verifiers::heartbeat_certificate),
+            )
+            .route(
+                "/api/verifiers/certificates/{task_id}/complete",
+                post_route_with_path!(routes::verifiers::complete_certificate),
+            )
+            .route(
+                "/api/admin/verifiers/cooldown",
+                post_route!(routes::verifiers::set_cooldown),
+            )
+            .route(
+                "/api/admin/verifiers/health-events",
+                read_route!(routes::verifiers::list_health_events),
+            );
     }
 
     let middleware_state = state.clone();
@@ -366,6 +555,7 @@ mod tests {
                 Credentials::Bearer("member") => context(Some("Ada"), "prover"),
                 Credentials::Bearer("verifier") => context(Some("Vera"), "draft_verifier"),
                 Credentials::Bearer("planner") => context(None, "planner"),
+                Credentials::Bearer("admin") => context(Some("Ops"), "admin"),
                 _ => AuthContext::default(),
             };
             auth.authorize(route)?;
@@ -809,9 +999,18 @@ mod tests {
 
     #[tokio::test]
     async fn every_wired_group_is_registered_by_build_router() {
-        let app = build_router(state());
+        let app = build_router(state_with(&RouteGroup::ALL));
         for group in WIRED_GROUPS {
-            let (status, _, _) = call(app.clone(), request(group.path())).await;
+            let req = if group == RouteGroup::Verifiers {
+                Request::builder()
+                    .method("POST")
+                    .uri(group.path())
+                    .body(Body::empty())
+                    .expect("post probe")
+            } else {
+                request(group.path())
+            };
+            let (status, _, _) = call(app.clone(), req).await;
             assert_ne!(
                 status,
                 StatusCode::NOT_FOUND,
@@ -872,6 +1071,7 @@ mod tests {
             (RouteGroup::ModelsTiers, "models_tiers"),
             (RouteGroup::SiteNotices, "site_notices"),
             (RouteGroup::Tasks, "tasks"),
+            (RouteGroup::Metrics, "metrics"),
         ];
         for (group, key) in expected {
             assert_eq!(
@@ -879,6 +1079,9 @@ mod tests {
                 endpoints[key].as_str().expect("endpoint path")
             );
         }
+        assert!(RouteGroup::Verifiers
+            .path()
+            .starts_with(endpoints["verifiers"].as_str().expect("verifiers path")));
         for group in RouteGroup::ALL {
             assert_eq!(RouteGroup::parse(group.as_str()).expect("parse"), group);
         }
@@ -886,9 +1089,9 @@ mod tests {
     }
 
     #[test]
-    fn default_state_serves_every_wired_route() {
+    fn default_state_serves_every_phase_one_route() {
         let routes: BTreeSet<RouteGroup> = state().routes().clone();
-        assert_eq!(routes, RouteGroup::ALL.into_iter().collect());
+        assert_eq!(routes, RouteGroup::PHASE_ONE.into_iter().collect());
         assert_eq!(state().timeout(), std::time::Duration::from_secs(30));
         assert!((state().online_window_seconds() - 300.0).abs() < f64::EPSILON);
         assert!(state().fallback().is_none());
@@ -896,8 +1099,8 @@ mod tests {
 
     #[test]
     fn native_and_forwarded_paths_match_the_routing_table() {
-        let full = state();
-        for group in RouteGroup::ALL {
+        let full = state_with(&RouteGroup::ALL);
+        for group in RouteGroup::PHASE_ONE {
             assert!(
                 full.serves_natively(&axum::http::Method::GET, group.path()),
                 "{} should be native",
@@ -906,6 +1109,40 @@ mod tests {
             assert!(full.serves_natively(&axum::http::Method::HEAD, group.path()));
             assert!(!full.serves_natively(&axum::http::Method::POST, group.path()));
         }
+        assert!(full.serves_natively(&axum::http::Method::GET, "/metrics"));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/metrics"));
+
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/jobs/claim"));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/jobs/vj_1/heartbeat"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/jobs/vj_1/complete"
+        ));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/builds/claim"));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/builds/abc/complete"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/certificates/claim"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/certificates/t1/heartbeat"
+        ));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/verifiers/cooldown"));
+        assert!(full.serves_natively(
+            &axum::http::Method::GET,
+            "/api/admin/verifiers/health-events"
+        ));
+        // Admission stays on Python fallback until migrated.
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/verifiers/admission"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/mcp"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/unknown"));
 
@@ -913,5 +1150,424 @@ mod tests {
         let narrowed = state().with_routes([RouteGroup::Health].into_iter().collect());
         assert!(narrowed.serves_natively(&axum::http::Method::GET, "/api/health"));
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
+    }
+
+    struct StubMetrics;
+
+    #[async_trait::async_trait]
+    impl MetricsService for StubMetrics {
+        async fn render_metrics(&self, _now: f64) -> Result<String, DomainError> {
+            Ok("# TYPE proofmesh_verification_jobs gauge\nproofmesh_verification_jobs 0\n"
+                .to_string())
+        }
+    }
+
+    struct StubVerifier;
+
+    #[async_trait::async_trait]
+    impl VerifierControlService for StubVerifier {
+        async fn authenticate(
+            &self,
+            credentials: Credentials<'_>,
+            _now: f64,
+        ) -> Result<AuthContext, DomainError> {
+            match credentials {
+                Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
+                Credentials::Bearer("verifier") => Ok(context(Some("Vera"), "trusted_verifier")),
+                Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
+                _ => Err(DomainError::Unauthorized("bearer token required".into())),
+            }
+        }
+
+        async fn record_heartbeat(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            input: &pm_domain::WorkerHeartbeatInput,
+            now: f64,
+        ) -> Result<pm_domain::WorkerHeartbeatResponse, DomainError> {
+            Ok(pm_domain::WorkerHeartbeatResponse {
+                ok: true,
+                worker_id: input.worker_id.clone(),
+                server_time: now,
+                host_version: HOST_VERSION.to_string(),
+                update_available: false,
+                target_tag: format!("v{HOST_VERSION}"),
+                health_status: "LEGACY".to_string(),
+                protocol_version: Some(2),
+                effective_kinds: vec!["L1".to_string(), "AXIOMS".to_string()],
+            })
+        }
+
+        async fn claim_verification_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            input: &pm_domain::ClaimJobInput,
+            now: f64,
+        ) -> Result<Option<pm_domain::ClaimedVerificationJob>, DomainError> {
+            Ok(Some(pm_domain::ClaimedVerificationJob {
+                job_id: "vj_001".to_string(),
+                kind: "L1".to_string(),
+                backend: input.backend.clone(),
+                job_class: "SHORT".to_string(),
+                memory_tier: "8g".to_string(),
+                source: "theorem t : True := trivial".to_string(),
+                worker_id: input.worker_id.clone(),
+                lease_epoch: 1,
+                lease_expires_at: now + 60.0,
+                attempts: 1,
+                max_attempts: 3,
+                trust_tier: "AUTHORITATIVE".to_string(),
+                ..Default::default()
+            }))
+        }
+
+        async fn heartbeat_verification_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _job_id: &str,
+            _worker_id: &str,
+            lease_epoch: i32,
+            _lease_ttl_seconds: Option<f64>,
+            now: f64,
+        ) -> Result<f64, DomainError> {
+            if lease_epoch != 1 {
+                return Err(DomainError::Conflict("stale lease".into()));
+            }
+            Ok(now + 60.0)
+        }
+
+        async fn complete_verification_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _input: &pm_domain::CompleteJobInput,
+            _now: f64,
+        ) -> Result<pm_domain::ClassifiedOutcome, DomainError> {
+            Ok(pm_domain::ClassifiedOutcome {
+                effective_ok: true,
+                execution_class: None,
+                retryable: false,
+                counts_toward_job_outcome: true,
+                confirmed_oom: false,
+                suggested_action: String::new(),
+            })
+        }
+
+        async fn claim_module_build_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _input: &pm_domain::ClaimBuildInput,
+            _now: f64,
+        ) -> Result<Option<pm_domain::ClaimedModuleBuildJob>, DomainError> {
+            Ok(None)
+        }
+
+        async fn heartbeat_module_build_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _build_key: &str,
+            _worker_id: &str,
+            _lease_epoch: i32,
+            _lease_ttl_seconds: Option<f64>,
+            now: f64,
+        ) -> Result<f64, DomainError> {
+            Ok(now + 3600.0)
+        }
+
+        async fn complete_module_build_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _req: &pm_domain::CompleteModuleBuildJobRequest,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn claim_certificate_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _input: &pm_domain::ClaimCertificateInput,
+            _now: f64,
+        ) -> Result<Option<pm_domain::ClaimedCertificateJob>, DomainError> {
+            Ok(None)
+        }
+
+        async fn heartbeat_certificate_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _task_id: &str,
+            _worker_id: &str,
+            _lease_epoch: i32,
+            _lease_ttl_seconds: Option<f64>,
+            now: f64,
+        ) -> Result<f64, DomainError> {
+            Ok(now + 300.0)
+        }
+
+        async fn complete_certificate_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _req: &pm_domain::CompleteCertificateJobRequest,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn set_worker_cooldown(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            input: &pm_domain::SetWorkerCooldownInput,
+            now: f64,
+        ) -> Result<pm_domain::WorkerHealthEventRecord, DomainError> {
+            Ok(pm_domain::WorkerHealthEventRecord {
+                id: 7,
+                worker_id: input.worker_id.clone(),
+                at: now,
+                event: "MANUAL_COOLDOWN".to_string(),
+                payload_json: json!({
+                    "worker_id": input.worker_id,
+                    "event": "MANUAL_COOLDOWN",
+                    "reason": input.reason,
+                })
+                .to_string(),
+            })
+        }
+
+        async fn list_health_events(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _after_id: Option<i64>,
+            _limit: i64,
+        ) -> Result<Vec<pm_domain::WorkerHealthEventRecord>, DomainError> {
+            Ok(vec![pm_domain::WorkerHealthEventRecord {
+                id: 7,
+                worker_id: "w-1".to_string(),
+                at: 100.0,
+                event: "MANUAL_COOLDOWN".to_string(),
+                payload_json: json!({"worker_id": "w-1", "event": "MANUAL_COOLDOWN"}).to_string(),
+            }])
+        }
+    }
+
+    fn post_json(uri: &str, token: Option<&str>, payload: Value) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        builder
+            .body(Body::from(payload.to_string()))
+            .expect("json request")
+    }
+
+    #[tokio::test]
+    async fn metrics_route_requires_admin_and_returns_prometheus_text() {
+        let app = build_router(
+            state_with(&[RouteGroup::Metrics]).with_metrics_service(Some(Arc::new(StubMetrics))),
+        );
+        let (status, _, _) = call(app.clone(), request("/metrics")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        for token in ["member", "verifier", "planner"] {
+            let (status, _, _) = call(app.clone(), request_with_token("/metrics", token)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "token {token} must get 403");
+        }
+
+        let (status, headers, body) = call(app, request_with_token("/metrics", "admin")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            header_text(&headers, "content-type"),
+            pm_domain::PROMETHEUS_CONTENT_TYPE
+        );
+        assert_eq!(header_text(&headers, "cache-control"), "no-store");
+        assert!(String::from_utf8_lossy(&body).contains("proofmesh_verification_jobs 0"));
+    }
+
+    #[tokio::test]
+    async fn verifier_routes_enforce_auth_and_execute_lifecycle() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier)))
+                .with_fallback(Some(Arc::new(StubFallback))),
+        );
+
+        // Anonymous -> 401; non-verifier member -> 403.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/heartbeat",
+                None,
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("member"),
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Non-JSON content type -> 415.
+        let non_json = Request::builder()
+            .method("POST")
+            .uri("/api/verifiers/heartbeat")
+            .header(header::AUTHORIZATION, "Bearer verifier")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("{}"))
+            .expect("req");
+        let (status, _, _) = call(app.clone(), non_json).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Spoofed member_id/trusted fields -> 400.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "backend": "lean", "trusted": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Heartbeat -> 200.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "backend": "lean", "worker_version": "2.14.0"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["ok"], true);
+        assert_eq!(json(&body)["worker_id"], "w-1");
+
+        // Claim -> 200 with lease_ttl; heartbeat -> 200; stale epoch -> 409; complete -> 200.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/jobs/claim",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "backend": "lean", "kinds": ["L1"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["job"]["job_id"], "vj_001");
+        assert!(json(&body)["job"]["lease_ttl"].as_f64().unwrap_or(0.0) >= 1.0);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/jobs/vj_001/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "lease_epoch": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["ok"], true);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/jobs/vj_001/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "lease_epoch": 99}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/jobs/vj_001/complete",
+                Some("verifier"),
+                json!({
+                    "worker_id": "w-1",
+                    "lease_epoch": 1,
+                    "result": {
+                        "ok": true,
+                        "guard_ok": true,
+                        "backend": "lean",
+                        "compiler_checked": true,
+                        "duration_ms": 42
+                    }
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["ok"], true);
+
+        // Admin cooldown & health events: verifier gets 403, admin gets 200.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/verifiers/cooldown",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "duration_seconds": 60, "reason": "maint"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/verifiers/cooldown",
+                Some("admin"),
+                json!({"worker_id": "w-1", "duration_seconds": 60, "reason": "maint"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["id"], 7);
+
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/admin/verifiers/health-events", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["events"][0]["id"], 7);
+
+        // Unmigrated `/api/verifiers/admission` transparently falls back to Python.
+        let (status, _, _) = call(
+            app,
+            post_json("/api/verifiers/admission", Some("verifier"), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    }
+
+    #[tokio::test]
+    async fn verifier_routes_fall_back_when_route_group_disabled() {
+        let app = build_router(
+            state_with(&RouteGroup::PHASE_ONE)
+                .with_verifier_service(Some(Arc::new(StubVerifier)))
+                .with_fallback(Some(Arc::new(StubFallback))),
+        );
+        let (status, headers, _) = call(
+            app,
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(header_text(&headers, "x-upstream"), "python");
     }
 }

@@ -46,6 +46,7 @@ pub enum ReadRoute {
     SiteNotices,
     Notices,
     Tasks,
+    Metrics,
 }
 
 impl ReadRoute {
@@ -71,7 +72,32 @@ impl AuthContext {
                 .iter()
                 .all(|r| VERIFIER_ROLES.contains(&r.as_str()))
     }
+    pub fn to_worker_caller(&self) -> pm_domain::WorkerCaller {
+        pm_domain::WorkerCaller {
+            member_id: self.member_id.clone(),
+            trusted_verifier: self.trusted_verifier,
+            roles: self.roles.iter().cloned().collect(),
+        }
+    }
     pub fn authorize(&self, route: ReadRoute) -> Result<(), DomainError> {
+        if route == ReadRoute::Metrics {
+            if !self.authenticated() {
+                return Err(DomainError::Unauthorized(
+                    "metrics require an authenticated admin credential".into(),
+                ));
+            }
+            if self.instance_enabled.is_some() {
+                return Err(DomainError::Forbidden(
+                    "instance credential is limited to its Prover session".into(),
+                ));
+            }
+            if self.primary_role.as_deref() != Some("admin") {
+                return Err(DomainError::Forbidden(
+                    "metrics require an authenticated admin credential".into(),
+                ));
+            }
+            return Ok(());
+        }
         if !self.authenticated() && !route.public_dashboard() {
             return Err(unauthorized());
         }
@@ -314,6 +340,26 @@ impl<R: AuthRepository> AuthService<R> {
             result => result?,
         };
         ctx.authorize(route)?;
+        Ok(ctx)
+    }
+
+    /// Resolve a credential for private write/control routes (such as `/api/verifiers/*`
+    /// and `/api/admin/*`). Rejects anonymous callers with `401` and Prover instance
+    /// credentials with `403`.
+    pub async fn authenticate_strict(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<AuthContext, DomainError> {
+        let ctx = self.resolve_identity(credentials, now).await?;
+        if !ctx.authenticated() {
+            return Err(unauthorized());
+        }
+        if ctx.instance_enabled.is_some() {
+            return Err(DomainError::Forbidden(
+                "instance credential is limited to its Prover session".into(),
+            ));
+        }
         Ok(ctx)
     }
 

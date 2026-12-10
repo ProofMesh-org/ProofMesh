@@ -1,8 +1,8 @@
 //! Real PostgreSQL 16 integration contract for Phase 2 `VerifierWorkerRepository` (#347).
 
 use pm_data::{
-    queue_channel_for_schema, DataError, PgPoolConfig, PgPoolHandle, PgRepositories,
-    VerifierWorkerRepository,
+    queue_channel_for_schema, DataError, MetricsRepository, PgPoolConfig, PgPoolHandle,
+    PgRepositories, VerifierWorkerRepository,
 };
 use pm_domain::*;
 use std::path::PathBuf;
@@ -246,6 +246,27 @@ async fn postgres_verifier_worker_repository_contract() {
             .expect("query job attempts"),
         Some((2, 3))
     );
+
+    // 6. Read-only Prometheus metrics snapshot query against real PG 16 schema.
+    sqlx::query(
+        "INSERT INTO proofmesh_metrics(name, labels, value)
+         VALUES ('proofmesh_verification_cache_total', '{\"outcome\":\"hit\"}', 4.0),
+                ('proofmesh_shared_sampling_total', '{}', 2.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed metrics");
+    let snap = repo.metrics_snapshot().await.expect("metrics snapshot");
+    assert_eq!(snap.shared_sampling_total, 2.0);
+    assert!(snap
+        .verification_jobs
+        .iter()
+        .any(|b| b.status == "CLAIMED" && b.memory_tier == "8g" && b.count == 1));
+    assert!(snap.counters.iter().any(|c| {
+        c.name == "proofmesh_verification_cache_total"
+            && c.labels.get("outcome").map(String::as_str) == Some("hit")
+            && (c.value - 4.0).abs() < f64::EPSILON
+    }));
 
     // Clean teardown of disposable test schema.
     pool.close().await;

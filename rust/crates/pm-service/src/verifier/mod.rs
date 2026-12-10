@@ -20,18 +20,53 @@ use crate::verifier::{
         validate_worker_identity, validate_worker_version, worker_update_available,
     },
 };
-use pm_data::{DataError, LeaseReclaimer, VerifierQueueRepository, VerifierWorkerRepository};
-use pm_domain::{
-    ApplyCooldownCommand, ClaimBuildInput, ClaimCertificateInput, ClaimCertificateJobRequest,
-    ClaimJobInput, ClaimModuleBuildJobRequest, ClaimVerificationJobRequest, ClaimedCertificateJob,
-    ClaimedModuleBuildJob, ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
-    CompleteModuleBuildJobRequest, CompleteVerificationJobRequest, CooldownScope, DomainError,
-    ExecutionClass, HealthPolicyConfig, HeartbeatJobRequest, MemoryTier, NewHealthEvent,
-    ReclaimReport, RecordWorkerOutcome, SetWorkerCooldownInput, UpsertWorkerHeartbeat,
-    VerificationTerminalStatus, VerifierPoolMetrics, WorkerCaller, WorkerControlRecord,
-    WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse, HOST_VERSION,
+use pm_data::{
+    DataError, LeaseReclaimer, MetricsRepository, VerifierQueueRepository, VerifierWorkerRepository,
 };
-use serde_json::json;
+use pm_domain::{
+    render_prometheus_metrics, ApplyCooldownCommand, ClaimBuildInput, ClaimCertificateInput,
+    ClaimCertificateJobRequest, ClaimJobInput, ClaimModuleBuildJobRequest,
+    ClaimVerificationJobRequest, ClaimedCertificateJob, ClaimedModuleBuildJob,
+    ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
+    CompleteModuleBuildJobRequest, CompleteVerificationJobRequest, CooldownScope, DomainError,
+    ExecutionClass, HealthPolicyConfig, HeartbeatJobRequest, HostRuntimeMetrics, MemoryTier,
+    NewHealthEvent, ReclaimReport, RecordWorkerOutcome, SetWorkerCooldownInput,
+    UpsertWorkerHeartbeat, VerificationTerminalStatus, VerifierPoolMetrics, WorkerCaller,
+    WorkerControlRecord, WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    HOST_VERSION,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// Hashes a raw worker admission session token into the SHA-256 hex key stored in
+/// `verifier_admissions.token_hash` (matching `proofmesh/admission.py::digest`).
+pub fn hash_admission_session(session: &str) -> String {
+    hex::encode(Sha256::digest(session.as_bytes()))
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Computes the deterministic SHA-256 hex digest of a completion payload using
+/// recursively sorted object keys (aligned with `proofmesh/verifier_pool.py::complete_job`).
+pub fn hash_completion_payload(payload: &Value) -> String {
+    let canonical = canonicalize_json(payload);
+    let encoded = serde_json::to_string(&canonical).unwrap_or_default();
+    hex::encode(Sha256::digest(encoded.as_bytes()))
+}
 
 /// Phase 2 Verifier control-plane service.
 #[derive(Debug, Clone)]
@@ -273,6 +308,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         authorize_verifier(caller)?;
         validate_worker_identity(worker_id, &self.backend)?;
         let ttl = validate_lease_ttl(lease_ttl_seconds.unwrap_or(self.policy.job_lease_ttl))?;
+        let worker = self
+            .repo
+            .get_worker(worker_id, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound(format!("worker {worker_id} is not registered")))?;
+        check_worker_ownership(caller, &worker)?;
         self.repo
             .heartbeat_verification_job(&HeartbeatJobRequest {
                 job_id: job_id.to_string(),
@@ -408,9 +450,6 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
     ) -> Result<Option<ClaimedCertificateJob>, DomainError> {
         authorize_verifier(caller)?;
         validate_worker_identity(&input.worker_id, &self.backend)?;
-        if input.baseline_id.trim().is_empty() {
-            return Err(DomainError::BadRequest("baseline_id is required".into()));
-        }
         let ttl = validate_lease_ttl(
             input
                 .lease_ttl_seconds
@@ -428,12 +467,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         check_worker_ownership(caller, &worker)?;
 
         let trusted = caller.trusted_verifier || caller.is_admin();
-        if !trusted {
-            let Some(ref token_hash) = input.admission_token_hash else {
-                return Err(DomainError::Forbidden(
-                    "certificate worker requires trusted role or advanced admission".into(),
-                ));
-            };
+        let baseline_id = if let Some(ref token_hash) = input.admission_token_hash {
             let grant = self
                 .repo
                 .get_active_admission(token_hash, now)
@@ -442,16 +476,32 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 .ok_or_else(|| {
                     DomainError::Forbidden("certificate admission expired or unknown".into())
                 })?;
+            let requested_baseline = input.baseline_id.trim();
             if grant.tier != "heavy"
                 || grant.worker_id != worker.worker_id
-                || grant.baseline_id != input.baseline_id
                 || worker.member_id.as_deref() != Some(grant.member_id.as_str())
+                || (!requested_baseline.is_empty() && grant.baseline_id != requested_baseline)
             {
                 return Err(DomainError::Forbidden(
                     "heavy admission grant does not match worker or baseline".into(),
                 ));
             }
-        }
+            if requested_baseline.is_empty() {
+                grant.baseline_id
+            } else {
+                requested_baseline.to_string()
+            }
+        } else if !trusted {
+            return Err(DomainError::Forbidden(
+                "certificate worker requires trusted role or advanced admission".into(),
+            ));
+        } else {
+            let requested_baseline = input.baseline_id.trim();
+            if requested_baseline.is_empty() {
+                return Err(DomainError::BadRequest("baseline_id is required".into()));
+            }
+            requested_baseline.to_string()
+        };
 
         if !is_worker_dispatch_healthy(
             &worker,
@@ -467,7 +517,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .claim_certificate_job(&ClaimCertificateJobRequest {
                 worker_id: worker.worker_id,
                 worker_admission: input.admission_token_hash.clone().unwrap_or_default(),
-                baseline_id: input.baseline_id.clone(),
+                baseline_id,
                 image: input.image.clone(),
                 lease_ttl_seconds: ttl,
                 now,
@@ -489,6 +539,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         validate_worker_identity(worker_id, &self.backend)?;
         let ttl =
             validate_lease_ttl(lease_ttl_seconds.unwrap_or(self.policy.certificate_lease_ttl))?;
+        let worker = self
+            .repo
+            .get_worker(worker_id, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound(format!("worker {worker_id} is not registered")))?;
+        check_worker_ownership(caller, &worker)?;
         self.repo
             .heartbeat_certificate_job(&HeartbeatJobRequest {
                 job_id: task_id.to_string(),
@@ -508,6 +565,15 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
     ) -> Result<(), DomainError> {
         authorize_verifier(caller)?;
         validate_worker_identity(&req.worker_id, &self.backend)?;
+        let worker = self
+            .repo
+            .get_worker(&req.worker_id, req.now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("worker {} is not registered", req.worker_id))
+            })?;
+        check_worker_ownership(caller, &worker)?;
         self.repo
             .complete_certificate_job(req)
             .await
@@ -573,7 +639,19 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
     ) -> Result<f64, DomainError> {
         authorize_verifier(caller)?;
         validate_worker_identity(worker_id, &self.backend)?;
+        if !(caller.trusted_verifier || caller.is_admin()) {
+            return Err(DomainError::Forbidden(
+                "trusted module builder required".into(),
+            ));
+        }
         let ttl = validate_lease_ttl(lease_ttl_seconds.unwrap_or(self.policy.build_lease_ttl))?;
+        let worker = self
+            .repo
+            .get_worker(worker_id, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound(format!("worker {worker_id} is not registered")))?;
+        check_worker_ownership(caller, &worker)?;
         self.repo
             .heartbeat_module_build_job(&HeartbeatJobRequest {
                 job_id: build_key.to_string(),
@@ -593,6 +671,20 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
     ) -> Result<(), DomainError> {
         authorize_verifier(caller)?;
         validate_worker_identity(&req.worker_id, &self.backend)?;
+        if !(caller.trusted_verifier || caller.is_admin()) {
+            return Err(DomainError::Forbidden(
+                "trusted module builder required".into(),
+            ));
+        }
+        let worker = self
+            .repo
+            .get_worker(&req.worker_id, req.now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("worker {} is not registered", req.worker_id))
+            })?;
+        check_worker_ownership(caller, &worker)?;
         self.repo
             .complete_module_build_job(req)
             .await
@@ -713,5 +805,28 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             now,
             self.policy.worker_stale_seconds,
         ))
+    }
+}
+
+impl<R: MetricsRepository + VerifierWorkerRepository> VerifierService<R> {
+    /// Renders Prometheus text exposition combining durable database metrics,
+    /// live verifier pool gauges, and optional host runtime telemetry.
+    pub async fn render_prometheus_metrics(
+        &self,
+        runtime: Option<&HostRuntimeMetrics>,
+        now: f64,
+    ) -> Result<String, DomainError> {
+        let db = self
+            .repo
+            .metrics_snapshot()
+            .await
+            .map_err(DataError::into_domain)?;
+        let workers = self
+            .repo
+            .list_workers(Some(&self.backend), now)
+            .await
+            .map_err(DataError::into_domain)?;
+        let pool = aggregate_pool_metrics(&workers, now, self.policy.worker_stale_seconds);
+        Ok(render_prometheus_metrics(&db, Some(&pool), runtime))
     }
 }

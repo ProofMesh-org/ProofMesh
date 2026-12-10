@@ -5,8 +5,10 @@
 
 pub mod health;
 pub mod live;
+pub mod metrics;
 pub mod runtime;
 pub mod tasks;
+pub mod verifiers;
 
 use std::sync::OnceLock;
 

@@ -3,6 +3,7 @@
 //! This is the only crate allowed to wire `pm-data`, `pm-service`, and
 //! `pm-router` together, and the only crate allowed to depend on an HTTP client.
 
+mod background;
 mod config;
 mod fallback;
 mod wiring;
@@ -13,7 +14,7 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::HostConfig;
-use crate::wiring::build_host_router;
+use crate::wiring::build_host_runtime;
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -45,13 +46,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .init();
 
     let config = HostConfig::from_env().map_err(|error| format!("configuration error: {error}"))?;
-    let router = build_host_router(&config).await?;
+    let runtime = build_host_runtime(&config).await?;
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(
         addr = %config.bind,
         routes = ?config.routes.iter().map(|group| group.as_str()).collect::<Vec<_>>(),
         fallback = ?config.fallback_upstream,
         db_wired = config.database_url.is_some(),
+        background_tasks = !runtime.background.is_empty(),
+        backend = %config.backend,
         timeout_secs = config.timeout.as_secs(),
         public_dashboard = config.public_dashboard,
         github_login = config.github_login,
@@ -61,9 +64,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "pm-host listening"
     );
 
-    axum::serve(listener, router)
+    let serve_result = axum::serve(listener, runtime.router)
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await;
+    runtime.background.shutdown().await;
+    serve_result?;
     Ok(())
 }
 
@@ -106,7 +111,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().expect("bind"),
             database_url: None,
             fallback_upstream: None,
-            routes: RouteGroup::ALL.into_iter().collect(),
+            routes: RouteGroup::PHASE_ONE.into_iter().collect(),
             timeout: Duration::from_secs(5),
             fallback_timeout: None,
             public_live_cache: Duration::from_secs(2),
@@ -125,6 +130,12 @@ mod tests {
             pg_schema: None,
             pg_max_connections: 8,
             pg_statement_timeout: None,
+            backend: "lean".to_string(),
+            reclaim_interval: Duration::from_secs(5),
+            queue_poll_interval: Duration::from_secs(1),
+            background_tasks: false,
+            worker_stale_window: Duration::from_secs(90),
+            job_lease_ttl: Duration::from_secs(60),
         }
     }
 
@@ -328,9 +339,12 @@ mod tests {
         assert_eq!(config.timeout, Duration::from_secs(30));
         assert_eq!(
             config.routes.iter().copied().collect::<Vec<_>>(),
-            RouteGroup::ALL.to_vec()
+            RouteGroup::PHASE_ONE.to_vec()
         );
         assert_eq!(config.host_token.as_deref(), Some("host-key"));
+        assert!(!config.background_tasks);
+        assert_eq!(config.backend, "lean");
+        assert_eq!(config.reclaim_interval, Duration::from_secs(5));
         assert!(config.public_dashboard);
         assert!(!config.allow_unwired);
         assert!(!config.metacognition);
@@ -854,5 +868,321 @@ mod tests {
         };
         let (status, _, _) = call(all_fallback, request("/api/health")).await;
         assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    }
+
+    #[test]
+    fn phase_two_config_enables_verifiers_metrics_and_background_tasks() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_ROUTES", "health,metrics,verifiers"),
+            ("PROOFMESH_RUST_BACKEND", "mock"),
+            ("PROOFMESH_RUST_RECLAIM_INTERVAL_SECS", "10"),
+            ("PROOFMESH_RUST_QUEUE_POLL_MS", "250"),
+        ]))
+        .expect("phase2 config");
+        assert!(config.routes.contains(&RouteGroup::Verifiers));
+        assert!(config.routes.contains(&RouteGroup::Metrics));
+        assert!(config.background_tasks);
+        assert_eq!(config.backend, "mock");
+        assert_eq!(config.reclaim_interval, Duration::from_secs(10));
+        assert_eq!(config.queue_poll_interval, Duration::from_millis(250));
+
+        // Explicit opt-out disables background tasks even when verifiers is enabled.
+        let disabled = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_ROUTES", "verifiers"),
+            ("PROOFMESH_RUST_BACKGROUND_TASKS", "0"),
+        ]))
+        .expect("opt-out config");
+        assert!(!disabled.background_tasks);
+    }
+
+    #[tokio::test]
+    async fn verifier_control_plane_end_to_end_and_route_toggle_rollback() {
+        use axum::http::header;
+        use pm_data::mock::MockVerificationJob;
+        use pm_domain::{DbMetricsSnapshot, HealthPolicyConfig, VerificationJobBucket};
+        use pm_router::{
+            build_router, AppState, FallbackHandler, MetricsService, RouterTelemetry,
+            VerifierControlService,
+        };
+        use pm_service::auth::AuthService;
+        use pm_service::VerifierService;
+
+        use crate::background::HostTelemetry;
+        use crate::fallback::{ProxyFallback, Upstream};
+
+        let upstream = spawn_upstream().await;
+        let mut config = unwired_config();
+        config.member_tokens = vec![
+            StaticMemberToken {
+                member_id: "alice".to_string(),
+                token: "tok-verifier".to_string(),
+                roles: vec!["trusted_verifier".to_string()],
+            },
+            StaticMemberToken {
+                member_id: "ops".to_string(),
+                token: "tok-admin".to_string(),
+                roles: vec!["admin".to_string()],
+            },
+        ];
+
+        let info = runtime_info(&config);
+        let tokens = token_config(&config);
+        let auth_repo = pm_data::MockRepo::new(info.clone());
+        let verifier_repo = pm_data::MockVerifierRepo::new();
+        verifier_repo.seed_queue(|q| {
+            q.verification_jobs.push(MockVerificationJob {
+                job_id: "vj_e2e_1".to_string(),
+                kind: "L1".to_string(),
+                backend: "lean".to_string(),
+                status: "QUEUED".to_string(),
+                job_class: "SHORT".to_string(),
+                memory_tier: "8g".to_string(),
+                source: "theorem demo : True := trivial".to_string(),
+                max_attempts: 3,
+                trust_tier: "AUTHORITATIVE".to_string(),
+                created_at: 100.0,
+                ..Default::default()
+            });
+        });
+        verifier_repo.seed_workers(|s| {
+            s.metrics = DbMetricsSnapshot {
+                verification_jobs: vec![VerificationJobBucket {
+                    status: "QUEUED".to_string(),
+                    memory_tier: "8g".to_string(),
+                    count: 1,
+                }],
+                ..Default::default()
+            };
+        });
+
+        let registry = Arc::new(ServiceRegistry::new(
+            auth_repo.clone(),
+            pm_data::MockSystemRepository::new(info),
+            tokens.clone(),
+            TierConfig::default(),
+        ));
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            registry,
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ));
+        let router_telemetry = Arc::new(RouterTelemetry::new());
+        let host_telemetry = Arc::new(HostTelemetry::new(router_telemetry.clone(), None));
+        let verifier_svc = Arc::new(VerifierService::new(
+            verifier_repo,
+            "lean",
+            HealthPolicyConfig::default(),
+        ));
+        let auth_svc = Arc::new(AuthService::new(auth_repo, tokens));
+        let control = Arc::new(HostVerifierService::new(
+            auth_svc,
+            verifier_svc,
+            host_telemetry,
+            None,
+        ));
+        let metrics_svc: Arc<dyn MetricsService> = control.clone();
+        let verifier_ctrl: Arc<dyn VerifierControlService> = control;
+        let fallback: Arc<dyn FallbackHandler> =
+            Arc::new(ProxyFallback::new(Upstream::parse(&upstream).expect("url")));
+
+        // 1. Phase 2 enabled (`verifiers,metrics`): full worker lifecycle served natively in Rust.
+        let enabled_app = build_router(
+            AppState::new(read_service.clone())
+                .with_metrics_service(Some(metrics_svc.clone()))
+                .with_verifier_service(Some(verifier_ctrl.clone()))
+                .with_telemetry(router_telemetry.clone())
+                .with_fallback(Some(fallback.clone()))
+                .with_routes(
+                    [RouteGroup::Verifiers, RouteGroup::Metrics]
+                        .into_iter()
+                        .collect(),
+                ),
+        );
+
+        let hb_req = Request::builder()
+            .method("POST")
+            .uri("/api/verifiers/heartbeat")
+            .header(header::AUTHORIZATION, "Bearer tok-verifier")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "worker_id": "w-e2e",
+                    "backend": "lean",
+                    "worker_version": "2.14.0",
+                    "max_concurrency": 2,
+                    "capabilities": {"protocol_version": 2, "kinds": ["L1", "AXIOMS"]}
+                })
+                .to_string(),
+            ))
+            .expect("hb req");
+        let (status, _, body) = call(enabled_app.clone(), hb_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let hb: serde_json::Value = serde_json::from_slice(&body).expect("hb json");
+        assert_eq!(hb["ok"], true);
+        assert_eq!(hb["worker_id"], "w-e2e");
+
+        let claim_req = Request::builder()
+            .method("POST")
+            .uri("/api/verifiers/jobs/claim")
+            .header(header::AUTHORIZATION, "Bearer tok-verifier")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "worker_id": "w-e2e",
+                    "backend": "lean",
+                    "kinds": ["L1"],
+                    "classes": ["SHORT"]
+                })
+                .to_string(),
+            ))
+            .expect("claim req");
+        let (status, _, body) = call(enabled_app.clone(), claim_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let claimed: serde_json::Value = serde_json::from_slice(&body).expect("claim json");
+        assert_eq!(claimed["job"]["job_id"], "vj_e2e_1");
+        let epoch = claimed["job"]["lease_epoch"].as_i64().expect("epoch");
+
+        let complete_req = Request::builder()
+            .method("POST")
+            .uri("/api/verifiers/jobs/vj_e2e_1/complete")
+            .header(header::AUTHORIZATION, "Bearer tok-verifier")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "worker_id": "w-e2e",
+                    "lease_epoch": epoch,
+                    "result": {
+                        "ok": true,
+                        "guard_ok": true,
+                        "backend": "lean",
+                        "compiler_checked": true,
+                        "duration_ms": 88
+                    }
+                })
+                .to_string(),
+            ))
+            .expect("complete req");
+        let (status, _, body) = call(enabled_app.clone(), complete_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let done: serde_json::Value = serde_json::from_slice(&body).expect("complete json");
+        assert_eq!(done["ok"], true);
+
+        // `/metrics` rejects verifier token with 403 and serves admin token with 200.
+        let verifier_metrics = Request::builder()
+            .uri("/metrics")
+            .header(header::AUTHORIZATION, "Bearer tok-verifier")
+            .body(Body::empty())
+            .expect("req");
+        let (status, _, _) = call(enabled_app.clone(), verifier_metrics).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let admin_metrics = Request::builder()
+            .uri("/metrics")
+            .header(header::AUTHORIZATION, "Bearer tok-admin")
+            .body(Body::empty())
+            .expect("req");
+        let (status, headers, body) = call(enabled_app, admin_metrics).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(pm_domain::PROMETHEUS_CONTENT_TYPE)
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("proofmesh_verification_jobs{memory_tier=\"8g\",status=\"QUEUED\"} 1")
+        );
+        assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 1"));
+        assert!(text.contains("proofmesh_rust_http_requests_total "));
+
+        // 2. Rollback: dropping `verifiers` forwards `/api/verifiers/heartbeat` to Python upstream.
+        let rolled_back_app = build_router(
+            AppState::new(read_service)
+                .with_metrics_service(Some(metrics_svc))
+                .with_verifier_service(Some(verifier_ctrl))
+                .with_telemetry(router_telemetry)
+                .with_fallback(Some(fallback))
+                .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
+        );
+        let hb_fallback = Request::builder()
+            .method("POST")
+            .uri("/api/verifiers/heartbeat")
+            .header(header::AUTHORIZATION, "Bearer tok-verifier")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"worker_id": "w-e2e", "backend": "lean"}).to_string(),
+            ))
+            .expect("hb fallback req");
+        let (status, headers, _) = call(rolled_back_app, hb_fallback).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers.get("x-upstream").and_then(|v| v.to_str().ok()),
+            Some("python")
+        );
+    }
+
+    #[tokio::test]
+    async fn background_reclaimer_reclaims_expired_job_and_shuts_down_gracefully() {
+        use pm_data::mock::MockVerificationJob;
+        use pm_router::RouterTelemetry;
+        use tokio::sync::watch;
+
+        use crate::background::{spawn_reclaimer_loop, BackgroundTasks, HostTelemetry};
+
+        let repo = pm_data::MockVerifierRepo::new();
+        repo.seed_queue(|q| {
+            q.verification_jobs.push(MockVerificationJob {
+                job_id: "vj_expired_bg".to_string(),
+                kind: "L1".to_string(),
+                backend: "lean".to_string(),
+                status: "CLAIMED".to_string(),
+                worker_id: Some("w-dead".to_string()),
+                lease_epoch: 1,
+                lease_expires_at: Some(1.0),
+                attempts: 1,
+                max_attempts: 3,
+                ..Default::default()
+            });
+        });
+
+        let telemetry = Arc::new(HostTelemetry::new(Arc::new(RouterTelemetry::new()), None));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = spawn_reclaimer_loop(
+            repo.clone(),
+            Duration::from_millis(20),
+            None,
+            telemetry.clone(),
+            shutdown_rx,
+        );
+        let tasks = BackgroundTasks::new(shutdown_tx, vec![handle]);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while telemetry.snapshot().reclaimed_items_total == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background reclaimer should reclaim expired job");
+
+        let snap = telemetry.snapshot();
+        assert!(snap.reclaim_leader_runs_total >= 1);
+        assert_eq!(snap.reclaimed_items_total, 1);
+
+        let mut reclaimed_status = String::new();
+        repo.seed_queue(|q| {
+            reclaimed_status = q.verification_jobs[0].status.clone();
+        });
+        assert_eq!(reclaimed_status, "QUEUED");
+
+        tokio::time::timeout(Duration::from_secs(2), tasks.shutdown())
+            .await
+            .expect("background reclaimer should shut down cleanly");
     }
 }

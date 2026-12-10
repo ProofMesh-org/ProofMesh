@@ -113,12 +113,14 @@ mod tests {
 }
 
 mod account;
+mod metrics;
 mod planner;
 mod proof;
 mod queue;
 mod records;
 mod verifier;
 pub use account::*;
+pub use metrics::*;
 pub use planner::*;
 pub use proof::*;
 pub use queue::*;

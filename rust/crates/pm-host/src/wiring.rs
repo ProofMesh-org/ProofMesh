@@ -8,15 +8,32 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
-use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository};
-use pm_domain::{DomainError, RuntimeInfo, TaskQuery};
-use pm_router::{build_router, now_seconds, AppState, FallbackHandler, ReadService, RuntimeFlags};
-use pm_service::auth::{AuthContext, Credentials, ReadRoute};
+use pm_data::{
+    queue_channel_for_schema, AuthRepository, LeaseReclaimer, MetricsRepository, PgPoolConfig,
+    PgPoolHandle, PgRepositories, PgSystemRepository, VerifierQueueRepository,
+    VerifierWorkerRepository,
+};
+use pm_domain::{
+    ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
+    ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
+    CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest, DomainError,
+    HealthPolicyConfig, RuntimeInfo, SetWorkerCooldownInput, TaskQuery, WorkerCaller,
+    WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+};
+use pm_router::{
+    build_router, now_seconds, AppState, FallbackHandler, MetricsService, ReadService,
+    RouterTelemetry, RuntimeFlags, VerifierControlService,
+};
+use pm_service::auth::{AuthContext, AuthService, Credentials, ReadRoute};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
-use pm_service::ServiceRegistry;
+use pm_service::{ServiceRegistry, VerifierService};
 use serde_json::Value;
+use tokio::sync::{broadcast, watch};
 
+use crate::background::{
+    spawn_queue_notifier_loop, spawn_reclaimer_loop, BackgroundTasks, HostTelemetry,
+};
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
 
@@ -169,6 +186,216 @@ where
     }
 }
 
+/// Composition adapter exposing `VerifierService` + `AuthService` + `HostTelemetry`
+/// across both [`VerifierControlService`] and [`MetricsService`] router boundaries.
+pub struct HostVerifierService<A, V> {
+    auth: Arc<AuthService<A>>,
+    verifier: Arc<VerifierService<V>>,
+    telemetry: Arc<HostTelemetry>,
+    queue_wakeup: Option<broadcast::Sender<()>>,
+}
+
+impl<A, V> HostVerifierService<A, V> {
+    pub fn new(
+        auth: Arc<AuthService<A>>,
+        verifier: Arc<VerifierService<V>>,
+        telemetry: Arc<HostTelemetry>,
+        queue_wakeup: Option<broadcast::Sender<()>>,
+    ) -> Self {
+        Self {
+            auth,
+            verifier,
+            telemetry,
+            queue_wakeup,
+        }
+    }
+}
+
+#[async_trait]
+impl<A, V> MetricsService for HostVerifierService<A, V>
+where
+    A: Send + Sync + 'static,
+    V: MetricsRepository + VerifierWorkerRepository + Send + Sync + 'static,
+{
+    async fn render_metrics(&self, now: f64) -> Result<String, DomainError> {
+        let runtime = self.telemetry.snapshot();
+        self.verifier
+            .render_prometheus_metrics(Some(&runtime), now)
+            .await
+    }
+}
+
+#[async_trait]
+impl<A, V> VerifierControlService for HostVerifierService<A, V>
+where
+    A: AuthRepository + Send + Sync + 'static,
+    V: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer + Send + Sync + 'static,
+{
+    async fn authenticate(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<AuthContext, DomainError> {
+        self.auth.authenticate_strict(credentials, now).await
+    }
+
+    async fn record_heartbeat(
+        &self,
+        caller: &WorkerCaller,
+        input: &WorkerHeartbeatInput,
+        now: f64,
+    ) -> Result<WorkerHeartbeatResponse, DomainError> {
+        self.verifier.record_heartbeat(caller, input, now).await
+    }
+
+    async fn claim_verification_job(
+        &self,
+        caller: &WorkerCaller,
+        input: &ClaimJobInput,
+        now: f64,
+    ) -> Result<Option<ClaimedVerificationJob>, DomainError> {
+        self.verifier
+            .claim_verification_job(caller, input, now)
+            .await
+    }
+
+    async fn heartbeat_verification_job(
+        &self,
+        caller: &WorkerCaller,
+        job_id: &str,
+        worker_id: &str,
+        lease_epoch: i32,
+        lease_ttl_seconds: Option<f64>,
+        now: f64,
+    ) -> Result<f64, DomainError> {
+        self.verifier
+            .heartbeat_verification_job(
+                caller,
+                job_id,
+                worker_id,
+                lease_epoch,
+                lease_ttl_seconds,
+                now,
+            )
+            .await
+    }
+
+    async fn complete_verification_job(
+        &self,
+        caller: &WorkerCaller,
+        input: &CompleteJobInput,
+        now: f64,
+    ) -> Result<ClassifiedOutcome, DomainError> {
+        self.verifier
+            .complete_verification_job(caller, input, now)
+            .await
+    }
+
+    async fn claim_module_build_job(
+        &self,
+        caller: &WorkerCaller,
+        input: &ClaimBuildInput,
+        now: f64,
+    ) -> Result<Option<ClaimedModuleBuildJob>, DomainError> {
+        self.verifier
+            .claim_module_build_job(caller, input, now)
+            .await
+    }
+
+    async fn heartbeat_module_build_job(
+        &self,
+        caller: &WorkerCaller,
+        build_key: &str,
+        worker_id: &str,
+        lease_epoch: i32,
+        lease_ttl_seconds: Option<f64>,
+        now: f64,
+    ) -> Result<f64, DomainError> {
+        self.verifier
+            .heartbeat_module_build_job(
+                caller,
+                build_key,
+                worker_id,
+                lease_epoch,
+                lease_ttl_seconds,
+                now,
+            )
+            .await
+    }
+
+    async fn complete_module_build_job(
+        &self,
+        caller: &WorkerCaller,
+        req: &CompleteModuleBuildJobRequest,
+    ) -> Result<(), DomainError> {
+        self.verifier.complete_module_build_job(caller, req).await
+    }
+
+    async fn claim_certificate_job(
+        &self,
+        caller: &WorkerCaller,
+        input: &ClaimCertificateInput,
+        now: f64,
+    ) -> Result<Option<ClaimedCertificateJob>, DomainError> {
+        self.verifier
+            .claim_certificate_job(caller, input, now)
+            .await
+    }
+
+    async fn heartbeat_certificate_job(
+        &self,
+        caller: &WorkerCaller,
+        task_id: &str,
+        worker_id: &str,
+        lease_epoch: i32,
+        lease_ttl_seconds: Option<f64>,
+        now: f64,
+    ) -> Result<f64, DomainError> {
+        self.verifier
+            .heartbeat_certificate_job(
+                caller,
+                task_id,
+                worker_id,
+                lease_epoch,
+                lease_ttl_seconds,
+                now,
+            )
+            .await
+    }
+
+    async fn complete_certificate_job(
+        &self,
+        caller: &WorkerCaller,
+        req: &CompleteCertificateJobRequest,
+    ) -> Result<(), DomainError> {
+        self.verifier.complete_certificate_job(caller, req).await
+    }
+
+    async fn set_worker_cooldown(
+        &self,
+        caller: &WorkerCaller,
+        input: &SetWorkerCooldownInput,
+        now: f64,
+    ) -> Result<WorkerHealthEventRecord, DomainError> {
+        self.verifier.set_worker_cooldown(caller, input, now).await
+    }
+
+    async fn list_health_events(
+        &self,
+        caller: &WorkerCaller,
+        after_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<WorkerHealthEventRecord>, DomainError> {
+        self.verifier
+            .list_health_events(caller, after_id, limit)
+            .await
+    }
+
+    fn subscribe_queue_events(&self) -> Option<broadcast::Receiver<()>> {
+        self.queue_wakeup.as_ref().map(broadcast::Sender::subscribe)
+    }
+}
+
 /// Fail-closed service used when the host is started without PostgreSQL.
 pub struct UnwiredReadService;
 
@@ -234,6 +461,12 @@ impl ReadService for UnwiredReadService {
     }
 }
 
+/// Assembled HTTP router plus spawned background tasks for graceful shutdown.
+pub struct HostRuntime {
+    pub router: Router,
+    pub background: BackgroundTasks,
+}
+
 /// Builds the PostgreSQL pool configuration from the environment overrides.
 pub(crate) fn pool_config(config: &HostConfig, dsn: &str) -> PgPoolConfig {
     let mut pool = PgPoolConfig::new(dsn);
@@ -245,60 +478,119 @@ pub(crate) fn pool_config(config: &HostConfig, dsn: &str) -> PgPoolConfig {
     pool
 }
 
-/// Builds the real service graph: PostgreSQL pool → `pm-data` → `pm-service`.
-///
-/// The pool is opened eagerly, so an unreachable database fails startup
-/// instead of leaving a host that reports itself as wired while serving 503s.
-pub async fn build_host_service(config: &HostConfig) -> Result<Arc<dyn ReadService>, String> {
-    match &config.database_url {
-        Some(dsn) => {
-            let pool = PgPoolHandle::connect(&pool_config(config, dsn))
-                .await
-                .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
-            let repositories = PgRepositories::new(pool.clone());
-            let system = PgSystemRepository::new(pool, runtime_info(config));
-            let registry = ServiceRegistry::new(
-                repositories,
-                system,
-                token_config(config),
-                TierConfig {
-                    tier_overrides: config.tier_overrides.clone(),
-                    member_tier_overrides: config.member_tier_overrides.clone(),
-                },
-            );
-            Ok(Arc::new(RegistryService::new(
-                Arc::new(registry),
-                config.public_live_cache,
-                HealthExtras {
-                    l1_sandbox: config.l1_sandbox.clone(),
-                    unsafe_host_l1: config.unsafe_host_l1,
-                    metacognition: config.metacognition,
-                },
-            )))
-        }
-        None if config.allow_unwired => Ok(Arc::new(UnwiredReadService)),
-        None => {
-            Err("PROOFMESH_DATABASE_URL is required unless PROOFMESH_RUST_ALLOW_UNWIRED=1".into())
-        }
-    }
-}
-
-/// Builds the fully wired router used by both `main` and the host tests.
-///
-/// Every `RouteGroup` has a handler in this build (`pm_router::WIRED_GROUPS`
-/// equals `RouteGroup::ALL`); adding a seventh group means adding its handler
-/// and its `WIRED_GROUPS` entry together, and
-/// `every_wired_group_is_registered_by_build_router` in `pm-router` fails if
-/// the handler is missing.
-pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
+/// Builds the full service graph, router, and optional Phase 2 background tasks
+/// (single-active `LeaseReclaimer` + `PgQueueNotifier`).
+pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, String> {
     // Validate the upstream before opening a pool so a typo cannot cost a
     // database connection attempt first.
     let fallback: Option<Arc<dyn FallbackHandler>> = match &config.fallback_upstream {
         Some(raw) => Some(Arc::new(ProxyFallback::new(Upstream::parse(raw)?))),
         None => None,
     };
-    let service = build_host_service(config).await?;
-    let state = AppState::new(service)
+    let router_telemetry = Arc::new(RouterTelemetry::new());
+
+    let (read_service, metrics_service, verifier_service, background): (
+        Arc<dyn ReadService>,
+        Option<Arc<dyn MetricsService>>,
+        Option<Arc<dyn VerifierControlService>>,
+        BackgroundTasks,
+    ) = match &config.database_url {
+        Some(dsn) => {
+            let pool = PgPoolHandle::connect(&pool_config(config, dsn))
+                .await
+                .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
+            let channel = queue_channel_for_schema(config.pg_schema.as_deref());
+            let repositories =
+                PgRepositories::new(pool.clone()).with_notify_channel(channel.clone());
+            let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
+            let tokens = token_config(config);
+            let registry = Arc::new(ServiceRegistry::new(
+                repositories.clone(),
+                system,
+                tokens.clone(),
+                TierConfig {
+                    tier_overrides: config.tier_overrides.clone(),
+                    member_tier_overrides: config.member_tier_overrides.clone(),
+                },
+            ));
+            let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+                registry,
+                config.public_live_cache,
+                HealthExtras {
+                    l1_sandbox: config.l1_sandbox.clone(),
+                    unsafe_host_l1: config.unsafe_host_l1,
+                    metacognition: config.metacognition,
+                },
+            ));
+
+            let host_telemetry = Arc::new(HostTelemetry::new(
+                router_telemetry.clone(),
+                Some(pool.clone()),
+            ));
+            let (queue_wakeup, background) = if config.background_tasks {
+                let (wakeup_tx, _) = broadcast::channel::<()>(64);
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let notifier_handle = spawn_queue_notifier_loop(
+                    pool.clone(),
+                    channel,
+                    config.queue_poll_interval,
+                    wakeup_tx.clone(),
+                    host_telemetry.clone(),
+                    shutdown_rx.clone(),
+                );
+                let reclaimer_handle = spawn_reclaimer_loop(
+                    repositories.clone(),
+                    config.reclaim_interval,
+                    Some(wakeup_tx.subscribe()),
+                    host_telemetry.clone(),
+                    shutdown_rx,
+                );
+                (
+                    Some(wakeup_tx),
+                    BackgroundTasks::new(shutdown_tx, vec![notifier_handle, reclaimer_handle]),
+                )
+            } else {
+                (None, BackgroundTasks::empty())
+            };
+
+            let policy = HealthPolicyConfig {
+                worker_stale_seconds: config.worker_stale_window.as_secs_f64(),
+                job_lease_ttl: config.job_lease_ttl.as_secs_f64(),
+                ..Default::default()
+            };
+            let verifier_svc = Arc::new(VerifierService::new(
+                repositories.clone(),
+                config.backend.clone(),
+                policy,
+            ));
+            let auth_svc = Arc::new(AuthService::new(repositories, tokens));
+            let control = Arc::new(HostVerifierService::new(
+                auth_svc,
+                verifier_svc,
+                host_telemetry,
+                queue_wakeup,
+            ));
+            let metrics: Arc<dyn MetricsService> = control.clone();
+            let verifier: Arc<dyn VerifierControlService> = control;
+            (read, Some(metrics), Some(verifier), background)
+        }
+        None if config.allow_unwired => (
+            Arc::new(UnwiredReadService),
+            None,
+            None,
+            BackgroundTasks::empty(),
+        ),
+        None => {
+            return Err(
+                "PROOFMESH_DATABASE_URL is required unless PROOFMESH_RUST_ALLOW_UNWIRED=1".into(),
+            );
+        }
+    };
+
+    let state = AppState::new(read_service)
+        .with_metrics_service(metrics_service)
+        .with_verifier_service(verifier_service)
+        .with_telemetry(router_telemetry)
         .with_fallback(fallback)
         .with_routes(config.routes.clone())
         .with_timeout(config.timeout)
@@ -308,5 +600,13 @@ pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
             client_artifacts_hosted: config.client_artifacts_hosted,
         })
         .with_host_started_at(Some(now_seconds()));
-    Ok(build_router(state))
+    Ok(HostRuntime {
+        router: build_router(state),
+        background,
+    })
+}
+
+#[cfg(test)]
+pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
+    build_host_runtime(config).await.map(|runtime| runtime.router)
 }
