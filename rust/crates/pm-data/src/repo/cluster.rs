@@ -101,6 +101,7 @@ async fn snapshot(
     window: f64,
 ) -> Result<ClusterLiveRaw, DataError> {
     Ok(ClusterLiveRaw {
+        usage: usage(db, now).await?,
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
         tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
@@ -111,6 +112,42 @@ async fn snapshot(
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
     })
+}
+
+async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> {
+    use sqlx::Row;
+    let tokens = sqlx::query(
+        "SELECT COALESCE(sum(reported_total_tokens),0)::bigint AS proof,
+        COALESCE(sum(reported_input_tokens),0)::bigint AS input,
+        COALESCE(sum(reported_output_tokens),0)::bigint AS output,
+        (SELECT COALESCE(sum(tokens_used),0)::bigint FROM exploration_events WHERE kind IN
+         ('conjecture','observation','question','checkpoint','blocked','complete','handoff',
+          'claimed','candidate','draft_check','lean_verified')) AS exploration,
+        (SELECT count(*) FROM task_notes) AS notes FROM contribution_sessions",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let mut result = LiveUsage {
+        proof_tokens: tokens.try_get("proof")?,
+        exploration_tokens: tokens.try_get("exploration")?,
+        input_tokens: tokens.try_get("input")?,
+        output_tokens: tokens.try_get("output")?,
+        notes_count: tokens.try_get("notes")?,
+        ..Default::default()
+    };
+    let queues = sqlx::query("SELECT CASE WHEN status='FAILED' THEN CASE execution_class
+          WHEN 'ENV_FAULT' THEN 'FAILED_ENV' WHEN 'RESOURCE_LIMIT' THEN 'FAILED_RESOURCE'
+          WHEN 'TRANSPORT' THEN 'FAILED_TRANSPORT' ELSE status END ELSE status END AS bucket,
+          count(*) AS count, min(created_at) FILTER (WHERE status='QUEUED' AND created_at <= $1) AS oldest
+          FROM verification_jobs GROUP BY bucket").bind(now).fetch_all(db).await?;
+    for row in queues {
+        let bucket: String = row.try_get("bucket")?;
+        if bucket == "QUEUED" {
+            result.oldest_queued_at = row.try_get("oldest")?;
+        }
+        result.job_counts.insert(bucket, row.try_get("count")?);
+    }
+    Ok(result)
 }
 
 const NOTICE_FEED_DESC: &str = "
