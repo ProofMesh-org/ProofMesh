@@ -19,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .capacity import Capacity, CompileLock, sample_memory
-from .guard import check_lean_source, check_scoped_fragment, visible_source
+from .guard import check_lean_source, check_scoped_fragment, signature_present, visible_source
 from .local_config import build_lean_env, find_lake_in_dir
 from .timeouts import configured_timeout
 from .verifier_contract import (DECLARATION_NAME, EXECUTION_CLASSES, FAILURE_ORIGINS, LEAN_DIAGNOSTIC_HEADER,
