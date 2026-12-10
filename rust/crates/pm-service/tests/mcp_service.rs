@@ -768,9 +768,7 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
     assert!(check_scoped_fragment("end Foo", "proof_body", false).is_err());
     assert!(check_scoped_fragment("section Unclosed", "helpers", false).is_err());
     assert!(check_scoped_fragment("export Nat (succ)", "helpers", false).is_err());
-    assert!(
-        check_scoped_fragment("instance : Inhabited Unit := ⟨()⟩", "helpers", false).is_err()
-    );
+    assert!(check_scoped_fragment("instance : Inhabited Unit := ⟨()⟩", "helpers", false).is_err());
     assert!(check_scoped_fragment("by exact ProofMeshHelpers.foo", "proof_body", false).is_err());
     assert!(check_scoped_fragment("namespace ProofMesh\nend ProofMesh", "helpers", false).is_err());
     assert!(check_scoped_fragment("/- unclosed", "proof_body", false).is_err());
@@ -862,7 +860,10 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
             )
             .await,
         );
-        assert_eq!(reply["result"]["isError"], true, "expected error for {args}");
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "expected error for {args}"
+        );
     }
 
     // `hole_dependencies` referencing an undeclared parent dependency MUST fail.

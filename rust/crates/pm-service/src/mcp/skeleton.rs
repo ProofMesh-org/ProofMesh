@@ -413,11 +413,7 @@ pub fn expand_skeleton(
 /// for size, comment balance, reserved ProofMesh identifiers, block scoping, and
 /// forbidden global `export` / non-`local` `instance` declarations, matching
 /// `proofmesh/guard.py::check_scoped_fragment` and `proofmesh/service.py::scoped_fragment`.
-pub fn check_scoped_fragment(
-    code: &str,
-    name: &str,
-    allow_empty: bool,
-) -> Result<(), DomainError> {
+pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Result<(), DomainError> {
     if code.len() > MAX_PROOF_BYTES {
         return Err(DomainError::BadRequest(format!(
             "{name} exceeds maximum size of {MAX_PROOF_BYTES} bytes"

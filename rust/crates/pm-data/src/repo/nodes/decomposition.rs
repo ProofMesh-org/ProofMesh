@@ -295,11 +295,10 @@ pub(super) async fn commit_decomposition(
             )));
         }
         let policy = current_schedule_policy(&mut tx, req.now).await?;
-        let task_status: String =
-            sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
-                .bind(&parent.task_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
+            .bind(&parent.task_id)
+            .fetch_one(&mut *tx)
+            .await?;
         // Soft blockers that respect `keep_fallback` (`rollback` vs `open`),
         // matching `proofmesh/service.py:4584-4608`.
         let mut soft_blocker: Option<&'static str> = if task_status == "GOLDBACH_STANDBY" {

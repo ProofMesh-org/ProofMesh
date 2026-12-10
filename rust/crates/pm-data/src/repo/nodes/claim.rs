@@ -46,9 +46,7 @@ pub(super) async fn claim_node(
             policy.mode
         )));
     }
-    if task_status != "ACTIVE"
-        || dispatch_enabled == 0
-        || task_tags.iter().any(|t| t == PAUSED_TAG)
+    if task_status != "ACTIVE" || dispatch_enabled == 0 || task_tags.iter().any(|t| t == PAUSED_TAG)
     {
         return Err(DataError::Conflict(
             "task dispatch is disabled or paused".into(),
