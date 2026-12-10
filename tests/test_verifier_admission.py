@@ -44,8 +44,8 @@ MODULE = "Conjectures.Demo.TeamCertificate"
 SIGNATURE = "theorem admittedDraft : True"
 SOURCE = SIGNATURE + " := by trivial\n"
 SUCCESS = asdict(VerifyResult(True, True, [], "", "", 0, None, "lean", True))
-CAPABLE_INVENTORY = {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"],
-                     "image_tier": "basic"}
+CAPABLE_INVENTORY = {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"], "module_builds": [],
+                     "image_tier": "basic", "local_environment_id": "sha256:" + "a" * 64}
 
 
 def _policy(path, *, baseline=BASELINE, image=IMAGE, revoked=()):
@@ -217,7 +217,7 @@ def test_policy_accepts_and_ignores_the_deprecated_whitelist_fields(tmp_path, fi
     approved = AdmissionPolicy(plain)
     # Ignored, not interpreted: the authorization result is unchanged.
     assert deprecated.baseline_id == approved.baseline_id
-    assert deprecated.images == frozenset() and deprecated.worker_bindings == {} and deprecated.advanced == {}
+    assert deprecated.images == frozenset() and deprecated.worker_bindings == {}
 
 
 @pytest.mark.parametrize("probes", [{}, {"kproof": ["PrivateMath"]}, {"L2": ["Mathlib"]},
@@ -1044,8 +1044,8 @@ def test_certificate_checks_frozen_statement_exports_dependencies_and_replays(tm
     commands = []
 
     def run_compiler(command, *, output, **kwargs):
-        # The export now runs `lake env sh -c ...` in this process; execute the same
-        # script against the temporary project so the checker contract is real.
+        # The export runs `lake env sh -c ...` in the Worker's own compile domain;
+        # execute the same script against the temporary project so the contract is real.
         assert command[:4] == ["lake", "env", "sh", "-c"]
         commands.append(command)
         completed = subprocess.run(["sh", "-c", command[4], *command[5:]], cwd=tmp_path,
@@ -1053,9 +1053,12 @@ def test_certificate_checks_frozen_statement_exports_dependencies_and_replays(tm
                                         "LEAN_PATH": ""}, stdout=output, stderr=subprocess.STDOUT)
         return completed.returncode, None
 
-    monkeypatch.setattr(goldbach, "run_compiler", run_compiler)
-    verifier = SimpleNamespace(project_dir=tmp_path, lean_bin=None, l2_timeout=90,
-                               l1_memory_limit="8g", l1_cpus=2)
+    from proofmesh import verifier as compiler
+
+    monkeypatch.setattr(compiler, "run_compiler", run_compiler)
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True,
+                        l1_memory_limit="8g", l2_timeout=90)
+    assert verifier.active_sandbox == "none"
     source = f"import Main\n\ntheorem {MODULE} : True := by trivial\n"
     result = goldbach.certificate(verifier, source, MODULE, "True", ["Main"], overlays=[overlay])
     assert result["source_sha256"] == digest(source.encode())
@@ -1103,3 +1106,67 @@ def test_worker_can_open_session_while_reload_drains(pool):
         finally:
             host.shutdown()
             thread.join()
+
+
+def test_heavy_inventory_alone_authorizes_l2_and_certificate_claims(tmp_path):
+    """P1-B: the deleted ``trusted_module_profiles`` flag must not gate coverage.
+
+    A real heavy Worker reports its tier, its local inventory and its environment
+    identity. That is enough for the Host to authorize the L2 and certificate jobs
+    that require a profile and specific audited builds -- the queue used to stamp
+    ``profile_inventory_at`` only from the removed flag, so both kinds became
+    unclaimable and ``has_online_coverage(modules=...)`` stayed false.
+    """
+    policy = tmp_path / "admission.json"
+    _policy(policy)
+    with closing(ProofMeshDB(tmp_path / "board")) as db:
+        pool = RemoteVerifier(db, "lean", l1_timeout=5, admission_policy=policy)
+        baseline_id = pool.policy().baseline_id
+        module = "Extension.Real"
+        ref = module + "@" + "d" * 64
+        environment = "sha256:" + "e" * 64
+        capabilities = {
+            "toolchain": BASELINE["lean_toolchain"], "kinds": ["L1", "AXIOMS", "L2"],
+            "image_tier": "heavy", "modules": [module], "module_builds": [ref],
+            "l2_modules": [module], "l2_module_builds": [ref],
+            "modules_baseline_id": baseline_id, "l2_modules_baseline_id": baseline_id,
+            "certificate_modules": [module], "certificate_module_builds": [ref],
+            "local_environment_id": environment,
+        }
+        pool.record_heartbeat("heavy", member_id="exporter", trusted=True, backend="lean",
+                              worker_version="2.12.0", max_concurrency=2, capabilities=capabilities)
+        with db.transaction() as conn:
+            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
+                            merged_source,merge_version,allowed_imports)
+                            VALUES('toy','Conjectures.Demo.TeamCertificate','True','[]','lean',?,1,'[]')""",
+                         (SOURCE,))
+            conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,
+                            baseline_id,required_profile,required_modules,required_imports)
+                            VALUES('l2','L2','lean',?,?,'AUTHORITATIVE',?,'heavy',?,'[]')""",
+                         (SOURCE, time.time(), baseline_id, json.dumps([ref])))
+            conn.execute("""INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,
+                            baseline_json,created_at,overlay_modules,required_imports,required_profile,
+                            required_modules) VALUES('toy',1,?,?,?,?,'[]','[]','heavy',?)""",
+                         (digest(SOURCE.encode()), baseline_id, json.dumps(BASELINE), time.time(),
+                          json.dumps([ref])))
+            stored = json.loads(conn.execute(
+                "SELECT capabilities FROM verifier_workers WHERE worker_id='heavy'").fetchone()[0])
+        # No deprecated field was injected, and the stamp still comes from the report.
+        assert "trusted_module_profiles" not in stored and stored["profile_inventory_at"] > 0
+        grant = _admit(pool, "exporter", "heavy", tier="heavy", baseline_id=baseline_id,
+                       probes=dict(dict.fromkeys(POLICY_PROBES, True), **HEAVY_PROBES))
+        # A statically trusted Worker claims verification work with its own token...
+        l2 = pool.claim_job("heavy", member_id="exporter", trusted=True, backend="lean",
+                            kinds=["L2"])["job"]
+        assert l2 is not None and (l2["kind"], l2["required_profile"], l2["required_modules"]) == (
+            "L2", "heavy", [ref])
+        # ...and needs the heavy admission grant for the certificate lane.
+        certificate = pool.certificates.claim("heavy", member_id="exporter", session=grant["session"])["job"]
+        assert certificate is not None and (certificate["required_profile"],
+                                            certificate["required_modules"]) == ("heavy", [ref])
+        # ``service.create_task`` refuses to enqueue when this is false, so the same
+        # evidence has to satisfy the pre-dispatch coverage check.
+        with db.transaction(write=False) as conn:
+            for kind in ("L1", "L2"):
+                assert pool.has_online_coverage(conn, kind=kind, baseline_id=baseline_id, profile="heavy",
+                                                modules=[ref], fresh=True), kind

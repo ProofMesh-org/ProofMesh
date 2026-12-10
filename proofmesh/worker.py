@@ -161,6 +161,7 @@ class VerifierWorker:
         # ``l1_image``/``l2_image`` stay readable metadata for older callers only.
         self.verifier = Verifier(backend=backend, project_dir=project_dir, lean_bin=lean_bin,
                                  l1_sandbox=l1_sandbox, l1_memory_limit=l1_memory_limit,
+                                 tier=tier,
                                  l1_image=l1_image, l2_image=l2_image,
                                  require_l1_sandbox=not sandbox_external, unsafe_host_l1=sandbox_external,
                                  toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
@@ -623,13 +624,17 @@ class VerifierWorker:
         return self.verifier.verify(job["source"], job["expected_signature"], allow_sorry=job["allow_sorry"],
                                     audit_target=job.get("audit_target"), **kwargs)
 
-    def _check_compiler(self, path, environment):
+    def _check_compiler(self, path, environment, identity=None):
         start = time.monotonic()
         l2 = path == "L2"
         lean_version = None
         try:
-            if environment and environment.get("image_id") is not None:
-                raise ValueError("verifier image changed during the probe round")
+            # The plan names the workspace the Host planned the probe for. If the
+            # local inventory changed since the last heartbeat, do not pretend the
+            # measurement came from that environment.
+            planned = environment.get("environment_id") if environment else None
+            if planned is not None and identity != planned:
+                raise ValueError("verifier environment changed during the probe round")
             imports = environment["imports"] if environment else ["Lean"]
             errors, compiled, lean_version = self.verifier.check_environment(l2=l2, image_id=None, imports=imports)
             ok = compiled and not errors and lean_version is not None
@@ -643,7 +648,10 @@ class VerifierWorker:
             failure = apply_execution_class(VerifyResult.failure("docker" if l2 else "lean", "\n".join(errors)))
             execution_class = failure.execution_class
         return dict(ok=ok, execution_class=execution_class, duration_ms=round((time.monotonic()-start)*1000),
-                    image_id=None, lean_version=lean_version)
+                    # The Host verifies the probe came from the advertised workspace and
+                    # that the resolved Lean build matches the approved toolchain.
+                    local_environment_id=identity, lean_version=lean_version,
+                    reported_toolchain=local_toolchain(self.verifier))
 
     def _run_selfcheck(self):
         self._heartbeat(start_selfcheck=True)
@@ -657,7 +665,13 @@ class VerifierWorker:
             environments = {"L1": None}
             if self.tier == "heavy":
                 environments["L2"] = None
-        checks = {path: self._check_compiler(path, environment) for path, environment in environments.items()}
+        # One inventory scan per round; every probe is stamped with the same identity.
+        try:
+            identity = environment_identity(self.verifier)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            identity = None
+        checks = {path: self._check_compiler(path, environment, identity)
+                  for path, environment in environments.items()}
         with self._lock:
             self._selfcheck_result = dict(id=challenge["id"] if challenge else uuid.uuid4().hex, checks=checks)
         self._heartbeat()

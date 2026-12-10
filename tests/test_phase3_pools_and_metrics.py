@@ -284,7 +284,6 @@ def test_coverage_ignores_busy_slots_for_enqueue_and_escalation(db):
 
 def test_heavy_l2_uses_baseline_tier_and_can_be_claimed(db, tmp_path, monkeypatch):
     monkeypatch.delenv("PROOFMESH_L1_MEMORY_LIMIT", raising=False)
-    image = "example.invalid/proofmesh@sha256:" + "a" * 64
     l2_worker = worker.VerifierWorker(
         "http://localhost", worker_id="heavy-l2", backend="lean", tier="heavy",
         l1_sandbox="none", unsafe_host_l1=True, selfcheck_interval=0,
@@ -296,19 +295,28 @@ def test_heavy_l2_uses_baseline_tier_and_can_be_claimed(db, tmp_path, monkeypatc
                     lake_manifest_sha256="c" * 64)
     module = "Review.Fixture"
     ref = module + "@" + "d" * 64
+    environment = "sha256:" + "e" * 64
     policy = tmp_path / "admission.json"
     policy.write_text(json.dumps(dict(baseline=baseline, probes={"mathlib": ["Mathlib"]})), encoding="utf-8")
     pool = RemoteVerifier(db, "lean", l2_enabled=True, l2_timeout=3, admission_policy=policy)
     baseline_id = pool.policy().baseline_id
     monkeypatch.setattr(pool, "trusted_requirements", lambda conn, imports: (baseline_id, "heavy", [ref]))
+    # What a real heavy Worker sends: tier, local inventory, environment identity.
+    # ``trusted_module_profiles`` is gone, so the inventory itself has to authorize.
     pool.record_heartbeat(
         l2_worker.worker_id, member_id="operator", trusted=True, backend="lean", worker_version="2.12.0",
         memory_tier=l2_worker.memory_tier, capabilities=dict(
-            image_tier="heavy", kinds=l2_worker.kinds, toolchain=baseline["lean_toolchain"], l2_modules=[module],
-            l2_module_builds=[ref], l2_modules_image=image, l2_modules_baseline_id=baseline_id,
-            trusted_module_profiles=True,
+            image_tier="heavy", kinds=l2_worker.kinds, toolchain=baseline["lean_toolchain"],
+            modules=[module], module_builds=[ref], modules_baseline_id=baseline_id,
+            l2_modules=[module], l2_module_builds=[ref], l2_modules_baseline_id=baseline_id,
+            local_environment_id=environment,
         ),
     )
+    with db.transaction(write=False) as conn:
+        stored = json.loads(conn.execute("SELECT capabilities FROM verifier_workers WHERE worker_id=?",
+                                         (l2_worker.worker_id,)).fetchone()[0])
+    # The stamp is derived from the reported inventory, not from a Worker-asserted flag.
+    assert stored.get("profile_inventory_at") and "trusted_module_profiles" not in stored
     with ThreadPoolExecutor(1) as clients:
         pending = clients.submit(pool.preflight, f"import {module}\n{SOURCE}", SIGNATURE, allowed_imports=[module])
         job = pool.claim_job(l2_worker.worker_id, member_id="operator", trusted=True, backend="lean",

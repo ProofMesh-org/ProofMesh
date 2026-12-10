@@ -28,7 +28,7 @@ from test_v02_ops import team_server
 from test_v20a_multi_planner_dispatch import roster
 from test_v20b_decoupled_verifier_pool import rejected
 from test_v30_module_build import build_pool, take_build, verify as verify_module
-from test_verifier_health import (ENV_FAULT, IMAGE_ID, OK, SIGNATURE, SOURCE, WORKER, complete, db, enqueue, measurement,
+from test_verifier_health import (ENV_FAULT, OK, SIGNATURE, SOURCE, WORKER, complete, db, enqueue, measurement,
                                   report, state, submit_probe)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,8 +132,11 @@ def test_real_lean_probe_without_mathlib(tmp_path, sandbox):
 
 def test_l2_probe_confirmation_and_failure_keep_l1_available(db, clock):
     pool = RemoteVerifier(db, "mock", l2_enabled=True)
-    caps = {"kinds": ["L1", "AXIOMS", "L2"], "l2_image_id": IMAGE_ID}
-    submit_probe(pool, True, capabilities=caps, extra={"L2": measurement(True, IMAGE_ID)})
+    # A real Worker reports the local workspace, never an image digest: the plan and
+    # the measurement have to agree on that identity or the whole round is rejected.
+    identity = "sha256:" + "b" * 64
+    caps = {"kinds": ["L1", "AXIOMS", "L2"], "local_environment_id": identity}
+    submit_probe(pool, True, capabilities=caps, extra={"L2": measurement(True, identity)})
     submit_probe(pool, True, capabilities=caps, extra={"L2": measurement(False)})
     assert state(pool)["capability_health"] == {"L1": "HEALTHY", "L2": "HEALTHY"}
     clock.now += 15
@@ -145,6 +148,20 @@ def test_l2_probe_confirmation_and_failure_keep_l1_available(db, clock):
     enqueue(db, "l1-available")
     assert pool.claim_job("broken", kinds=["L1", "L2"], **WORKER)["job"]["job_id"] == "l1-available"
     assert pool.claim_job("broken", kinds=["L2"], **WORKER)["health_status"] == "SELFCHECK_FAILED"
+
+
+def test_a_measurement_from_another_workspace_is_rejected(db):
+    """The identity is the whole point: a probe from a different local tree is not evidence."""
+    pool = RemoteVerifier(db, "mock", l2_enabled=True)
+    identity, other = "sha256:" + "b" * 64, "sha256:" + "c" * 64
+    caps = {"kinds": ["L1", "AXIOMS", "L2"], "local_environment_id": identity}
+    challenge = pool.record_heartbeat("broken", capabilities={**caps, **report(None)}, **WORKER)["selfcheck_challenge"]
+    assert challenge["environments"]["L2"]["environment_id"] == identity
+    swapped = report(True, nonce=challenge["id"], extra={"L2": measurement(True, other)}, environment_id=other)
+    assert "selfcheck_accepted" not in pool.record_heartbeat("broken", capabilities={**caps, **swapped}, **WORKER)
+    # The same check stamped with the planned identity is accepted.
+    accepted = report(True, nonce=challenge["id"], extra={"L2": measurement(True, identity)}, environment_id=identity)
+    assert pool.record_heartbeat("broken", capabilities={**caps, **accepted}, **WORKER)["selfcheck_accepted"] == challenge["id"]
 
 
 def test_mathlib_jobs_require_a_probe_on_selfchecking_workers(db):
@@ -168,8 +185,8 @@ def test_mathlib_jobs_require_a_probe_on_selfchecking_workers(db):
 def test_approved_baseline_selects_imports_per_environment(build_pool):
     pool = build_pool
     policy = pool.policy()
-    caps = dict(LEAN_HEARTBEAT["capabilities"], modules_image=IMAGE_ID,
-                modules_baseline_id=policy.baseline_id, selfcheck_sandbox="docker", l1_image_id=IMAGE_ID,
+    caps = dict(LEAN_HEARTBEAT["capabilities"], modules_baseline_id=policy.baseline_id,
+                local_environment_id="sha256:" + "d" * 64, selfcheck_sandbox="bwrap",
                 selfcheck=report(None)["selfcheck"], kinds=["L1", "L2"])
     greeting = dict(LEAN_HEARTBEAT, capabilities=caps)
     challenge = pool.record_heartbeat("probe", **greeting)["selfcheck_challenge"]
@@ -179,6 +196,10 @@ def test_approved_baseline_selects_imports_per_environment(build_pool):
     # the image whitelist that used to gate this is gone.
     assert paths["L1_MATHLIB"]["imports"] == ["Lean", "Mathlib", "Std"]
     assert paths["L2"]["imports"] == ["Lean"]
+    # The L2 probe runs in the Worker's own sandbox. Hard-coding "docker" here made
+    # every heavy self-check unmatchable even when the probe itself passed.
+    assert {paths[name]["sandbox"] for name in paths} == {"bwrap"}
+    assert paths["L2"]["environment_id"] == caps["local_environment_id"]
 
 
 @pytest.mark.parametrize("backup", [False, True])

@@ -8,7 +8,7 @@ import re
 import secrets
 from dataclasses import dataclass
 
-from .verifier_modules import IMAGE_ID, IMAGE_ID_FIELDS
+from .verifier_modules import ENVIRONMENT_ID
 
 
 LOG = logging.getLogger(__name__)
@@ -19,6 +19,9 @@ SELFCHECK_CHALLENGE_SECONDS = 180
 SELFCHECK_START_WINDOW = 150
 PROBE_PATHS = ("L1", "L1_MATHLIB", "L2", "CERTIFICATE")
 LEAN_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?"
+PROBE_MEASUREMENT_FIELDS = frozenset(("ok", "execution_class", "duration_ms", "local_environment_id",
+                                      "lean_version", "reported_toolchain"))
+TOOLCHAIN_TEXT = re.compile(r"[0-9A-Za-z.+/:_-]{1,120}")
 COOLDOWN_FLOOR_SECONDS = 1
 COOLDOWN_FIELDS = ("health_status", "last_selfcheck", "selfcheck_due_at", "cooldown_reason", "cooldown_until", "cooldown_note",
                    "capability_health", "probe_pending")
@@ -67,14 +70,17 @@ def validate_selfcheck(report):
             or not result["checks"].keys() <= set(PROBE_PATHS)):
         raise ValueError("invalid verifier self-check result")
     for check in result["checks"].values():
-        if (not isinstance(check, dict) or check.keys() !=
-                {"ok", "execution_class", "duration_ms", "image_id", "lean_version"}
+        if (not isinstance(check, dict) or check.keys() != PROBE_MEASUREMENT_FIELDS
                 or type(check["ok"]) is not bool
                 or type(check["duration_ms"]) is not int or not 0 <= check["duration_ms"] < 2**63
-                or (check["image_id"] is not None and (not isinstance(check["image_id"], str)
-                                                     or not IMAGE_ID.fullmatch(check["image_id"])))
+                or (check["local_environment_id"] is not None
+                    and (not isinstance(check["local_environment_id"], str)
+                         or not ENVIRONMENT_ID.fullmatch(check["local_environment_id"])))
                 or (check["lean_version"] is not None and (not isinstance(check["lean_version"], str)
                     or not re.fullmatch(r"[0-9A-Za-z.+-]{1,80}", check["lean_version"])))
+                or (check["reported_toolchain"] is not None
+                    and (not isinstance(check["reported_toolchain"], str)
+                         or not TOOLCHAIN_TEXT.fullmatch(check["reported_toolchain"])))
                 or check["execution_class"] not in ((None,) if check["ok"] else
                                                    ("ENV_FAULT", "RESOURCE_LIMIT", "TRANSPORT"))):
             raise ValueError("invalid verifier self-check measurement")
@@ -130,7 +136,19 @@ def health_status(worker, now):
 
 
 def probe_plan(capabilities, backend, policy):
+    """Describe the environment each probe must be executed in.
+
+    The Worker runs inside the deployment image, so the plan is built from the
+    tier, the approved baseline and the *local* environment identity the
+    heartbeat reported -- never from an image digest.  The only in-place sandbox
+    modes left are ``bwrap`` and ``none``; hard-coding ``docker`` here is what used
+    to make every heavy self-check unmatchable.
+    """
     sandbox = capabilities.get("selfcheck_sandbox", "none")
+    if sandbox not in ("none", "bwrap"):
+        sandbox = "none"
+    identity = capabilities.get("local_environment_id")
+    identity = identity if isinstance(identity, str) else None
     plan = {}
     for path in PROBE_PATHS:
         l2 = path == "L2"
@@ -140,7 +158,6 @@ def probe_plan(capabilities, backend, policy):
         if certificate and capabilities.get("selfcheck_certificate") is not True:
             continue
         field = "l2_modules" if l2 else "modules"
-        image = capabilities.get(field + "_image")
         baseline = capabilities.get(field + "_baseline_id")
         toolchain = capabilities.get("selfcheck_l2_toolchain" if l2 else "toolchain")
         mathlib = capabilities.get("selfcheck_l2_mathlib_rev" if l2 else "mathlib_rev")
@@ -160,11 +177,9 @@ def probe_plan(capabilities, backend, policy):
             continue
         if path == "L1":
             imports = {"Lean"}
-        image_field = "selfcheck_certificate_image_id" if certificate else IMAGE_ID_FIELDS[field]
-        plan[path] = dict(backend=backend, instance=capabilities.get("selfcheck_instance"),
-                          sandbox="docker" if l2 or certificate else sandbox,
-                          image_id=capabilities.get(image_field), image=image if isinstance(image, str) else None,
-                          toolchain=toolchain, mathlib_rev=mathlib, baseline=baseline if isinstance(baseline, str) else None,
+        plan[path] = dict(backend=backend, instance=capabilities.get("selfcheck_instance"), sandbox=sandbox,
+                          environment_id=identity, toolchain=toolchain, mathlib_rev=mathlib,
+                          baseline=baseline if isinstance(baseline, str) else None,
                           imports=["Lean", *sorted(imports - {"Lean"})])
     return plan
 
@@ -313,10 +328,20 @@ def record_selfcheck(conn, worker_id, now, declaration, policy, plan, running, s
 
 
 def valid_measurement(check, environment):
+    """Prove the check ran in the environment the Host planned for.
+
+    The Host compares the local environment identity and the toolchain the Worker
+    reported in the probe against the heartbeat it planned from.  Image digests
+    are gone: the Worker runs inside the deployment image, so the workspace (its
+    Lean tree, Lockfile and resolved modules) is the identity that matters.
+    A failed probe is recorded as a failure and only has to come from a
+    consistent environment, never from one the Host did not plan for.
+    """
     if not check["ok"]:
-        return check["image_id"] in (None, environment["image_id"])
-    if (check["image_id"] != environment["image_id"]
-            or (environment["sandbox"] == "docker" and not environment["image_id"])):
+        return check["local_environment_id"] in (None, environment["environment_id"])
+    if check["local_environment_id"] != environment["environment_id"]:
+        return False
+    if check["reported_toolchain"] is not None and check["reported_toolchain"] != environment["toolchain"]:
         return False
     return matching_lean_version(check["lean_version"], environment["toolchain"])
 

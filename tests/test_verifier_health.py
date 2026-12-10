@@ -13,12 +13,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from proofmesh import toolchain as toolchain_module
 from proofmesh import verifier, worker as worker_module
 from proofmesh.capacity import MemorySample
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import VerifyResult
-from proofmesh.verifier_health import HealthPolicy
+from proofmesh.verifier_health import HealthPolicy, dispatch_health
 from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, matching_workers
 from proofmesh.worker import VerifierWorker
 from test_mcp_and_merger import http
@@ -55,22 +56,32 @@ def state(pool, name="broken"):
     return next(row for row in pool.pool_status()["workers"] if row["worker_id"] == name)
 
 
-def measurement(ok, image_id=None):
-    return dict(ok=ok, duration_ms=17, image_id=image_id,
-                lean_version="4.36.0" if ok else None, execution_class=None if ok else "ENV_FAULT")
+def measurement(ok, environment_id=None, *, toolchain=None):
+    """One probe measurement, in the shape a real Worker reports.
+
+    The Worker no longer reports an image digest: the Host compares the local
+    workspace identity and the resolved Lean version instead.
+    """
+    return dict(ok=ok, duration_ms=17, local_environment_id=environment_id,
+                lean_version="4.36.0" if ok else None, reported_toolchain=toolchain,
+                execution_class=None if ok else "ENV_FAULT")
 
 
-def report(ok, *, interval=10, nonce=None, extra=None):
+def report(ok, *, interval=10, nonce=None, extra=None, environment_id=None):
     return {"selfcheck": {"interval_seconds": interval, "result": None if ok is None else {
-        "id": nonce or uuid.uuid4().hex, "checks": {"L1": measurement(ok), **(extra or {})}}}}
+        "id": nonce or uuid.uuid4().hex,
+        "checks": {"L1": measurement(ok, environment_id), **(extra or {})}}}}
 
 
 def submit_probe(pool, ok, *, name="broken", interval=10, extra=None, capabilities=None, **worker):
     identity = worker or WORKER
     caps = dict(capabilities or {})
+    # Every probe in a round is stamped with the same environment identity the
+    # heartbeat advertised; the Host rejects a mix of planned and unplanned trees.
+    environment = caps.get("local_environment_id")
     send = lambda payload: pool.record_heartbeat(name, capabilities={**caps, **payload}, **identity)
-    challenge = send(report(None, interval=interval))["selfcheck_challenge"]
-    payload = report(ok, interval=interval, nonce=challenge["id"], extra=extra)
+    challenge = send(report(None, interval=interval, environment_id=environment))["selfcheck_challenge"]
+    payload = report(ok, interval=interval, nonce=challenge["id"], extra=extra, environment_id=environment)
     assert send(payload)["selfcheck_accepted"] == challenge["id"]
     return payload
 
@@ -285,3 +296,64 @@ def test_additive_health_migration_replays_without_rewriting_worker_rows(tmp_pat
             assert state(pool)["health_status"] == "SELFCHECK_FAILED"
             event, = pool.worker_health_events()
             assert event["event"] == "SELFCHECK_FAILED"
+
+
+def test_real_heavy_worker_heartbeat_and_selfcheck_dispatch_l1_and_l2(db, tmp_path, monkeypatch):
+    """P1-A: a heavy Worker that reports what it really has must reach L1 *and* L2.
+
+    The regression this pins: the Host planned the L2 probe with
+    ``sandbox="docker"`` and demanded an image digest that an in-place Worker no
+    longer reports. ``matches_challenge()`` was therefore always false, the whole
+    round (L1 included) was dropped, nothing was accepted into ``selfcheck_state``
+    and ``dispatch_health()`` was false for both kinds -- a silent stall.
+    """
+    (tmp_path / "lean-toolchain").write_text(toolchain_module.TOOLCHAIN + "\n", encoding="utf-8")
+    inventory = {"toolchain": toolchain_module.TOOLCHAIN, "modules": ["Std"], "module_builds": [],
+                 "mathlib_rev": "a" * 40, "mathlib_available": True}
+    identity = "sha256:" + "b" * 64
+    monkeypatch.setattr(worker_module, "local_inventory", lambda *a, **kw: dict(inventory))
+    monkeypatch.setattr(worker_module, "local_environment_id", lambda *a, **kw: identity)
+    monkeypatch.setattr(verifier.Verifier, "resolve_compile_sandbox", lambda self: "bwrap")
+    pool = RemoteVerifier(db, "lean", l2_enabled=True)
+    worker = VerifierWorker("http://localhost", worker_id="heavy-box", backend="lean", tier="heavy",
+                            project_dir=tmp_path, selfcheck_interval=30, compile_lock_path=tmp_path / "lock")
+    # The only stub: compiling the probe is the Host's business, not this test's.
+    worker.verifier.check_environment = lambda *, l2, image_id, imports: ([], True, "4.36.0")
+    heartbeats, responses = [], []
+
+    def post(path, payload, timeout=10):
+        heartbeats.append(path)
+        if path != "heartbeat":
+            return {"job": None, "build": None}
+        responses.append(pool.record_heartbeat(
+            payload["worker_id"], trusted=True, backend=payload["backend"],
+            max_concurrency=payload["max_concurrency"], active_jobs=payload["active_jobs"],
+            capabilities=payload["capabilities"], worker_version=payload["worker_version"],
+            memory_tier=payload["memory_tier"], available_memory_bytes=payload["available_memory_bytes"]))
+        return responses[-1]
+
+    monkeypatch.setattr(worker, "_post", post)
+    assert worker.run_once() is False  # the due selfcheck round runs to completion
+
+    challenge = responses[0]["selfcheck_challenge"]
+    planned = challenge["environments"]
+    assert set(planned) == {"L1", "L1_MATHLIB", "L2"}
+    # In place the sandbox is bwrap/none, never the removed docker mode, and the
+    # environment is identified by the local workspace instead of an image digest.
+    assert {entry["sandbox"] for entry in planned.values()} == {"bwrap"}
+    assert planned["L2"]["environment_id"] == identity and "image_id" not in planned["L2"]
+    assert any("selfcheck_accepted" in response for response in responses), "the round was rejected"
+
+    health = {row["worker_id"]: row["capability_health"] for row in pool.pool_status()["workers"]}["heavy-box"]
+    assert health == {"L1": "HEALTHY", "L1_MATHLIB": "HEALTHY", "L2": "HEALTHY"}
+    with db.transaction(write=False) as conn:
+        for kind in ("L1", "L2"):
+            assert conn.execute(
+                f"SELECT 1 FROM verifier_workers AS worker WHERE worker_id=:worker AND {dispatch_health(kind=repr(kind))}",
+                {"worker": "heavy-box", "now": time.time()}).fetchone(), f"dispatch_health is false for {kind}"
+        stored = json.loads(conn.execute("SELECT capabilities FROM verifier_workers WHERE worker_id='heavy-box'")
+                            .fetchone()[0])
+    # Nothing was smuggled in: no image id, no removed authority flag.
+    assert stored["local_environment_id"] == identity
+    assert "trusted_module_profiles" not in stored
+    assert not {"l1_image_id", "l2_image_id", "selfcheck_certificate_image_id"} & stored.keys()

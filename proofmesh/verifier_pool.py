@@ -37,7 +37,7 @@ from .verifier_health import (COOLDOWN_FLOOR_SECONDS, HealthPolicy, assess_compl
                               legacy_handoff, log_event, member_cooldown_scope, probe_plan,
                               record_event, record_selfcheck, register_worker_instance, validate_selfcheck,
                               worker_generation, worker_instance_can_claim)
-from .verifier_modules import (BUILD_FIELDS, BUILD_REF, INVENTORY_FIELDS, IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
+from .verifier_modules import (BUILD_FIELDS, BUILD_REF, ENVIRONMENT_ID, INVENTORY_FIELDS, IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
                                MAX_STAGED_BYTES, MODULE_NAME, extension_imports, mathlib_import, valid_module_metadata,
                                worker_supports_imports, worker_supports_profile)
 
@@ -266,6 +266,26 @@ def _restore_unscanned_images(conn, capabilities, worker_id, member_id, backend)
                 capabilities[BUILD_FIELDS[field]] = previous[BUILD_FIELDS[field]]
             if field == "modules":
                 capabilities.update({key: previous[key] for key in ("toolchain", "mathlib_rev", "mathlib_available") if key in previous})
+
+
+def _reports_local_inventory(capabilities, backend):
+    """Is this heartbeat a complete, self-consistent local inventory report?
+
+    The Host used to trust a Worker-asserted ``trusted_module_profiles`` flag and
+    stamp ``profile_inventory_at`` from it.  The flag is gone, so the stamp now
+    comes from the report itself: the local environment identity plus the module
+    lists the queue actually matches against.  A heartbeat that omits the
+    inventory clears the stamp (capabilities are replaced wholesale), which is
+    what keeps a stale inventory from authorizing a claim.
+    """
+    if backend == "mock":
+        # The mock backend has no local Lean workspace to report.
+        return False
+    identity = capabilities.get("local_environment_id")
+    if not isinstance(identity, str) or not ENVIRONMENT_ID.fullmatch(identity):
+        return False
+    return (isinstance(capabilities.get("modules"), list)
+            and isinstance(capabilities.get("module_builds"), list))
 
 
 def _clear_inventory_parts(conn, worker_id, offset):
@@ -1074,7 +1094,6 @@ class RemoteVerifier(VerificationChecks):
         self.admission_policy = admission_policy
         self.trusted_modules = None
         self._coverage_cache = {}
-        self.advanced_worker_overrides = {}
         self.certificates = CertificateQueue(self) if admission_policy else None
         if admission_policy:
             if backend != "lean":
@@ -1085,33 +1104,9 @@ class RemoteVerifier(VerificationChecks):
         if not self.admission_policy:
             raise PermissionError("verifier admission is disabled")
         try:
-            policy = AdmissionPolicy(self.admission_policy)
+            return AdmissionPolicy(self.admission_policy)
         except (OSError, ValueError) as exc:
             raise ValueError("verifier admission policy is invalid or unreadable") from exc
-        if not policy.goldbach:
-            return policy
-        for pair, enabled in self.advanced_worker_overrides.items():
-            member, _, worker = pair.partition(":")
-            workers = policy.advanced.get(member, frozenset())
-            policy.advanced[member] = workers | {worker} if enabled else workers - {worker}
-        return policy
-
-    def advanced_worker_status(self):
-        try:
-            policy = self.policy()
-        except ValueError:
-            return {}
-        with self.db.transaction(write=False) as conn:
-            rows = conn.execute("""SELECT w.worker_id,w.member_id,EXISTS(
-                    SELECT 1 FROM verifier_admissions a WHERE a.worker_id=w.worker_id
-                    AND a.member_id=w.member_id AND a.tier='heavy'
-                    AND a.expires_at>? AND a.baseline_id=?
-                ) AS admitted FROM verifier_workers w WHERE w.member_id IS NOT NULL AND w.backend='lean'""",
-                                (time.time(), policy.baseline_id))
-            return {row["worker_id"]: dict(member_id=row["member_id"], advanced_authorized=authorized,
-                                            advanced_admitted=authorized and bool(row["admitted"]))
-                    for row in rows
-                    for authorized in [row["worker_id"] in policy.advanced.get(row["member_id"], ())]}
 
     def admission_challenge(self, member_id, worker_id, *, baseline_id, image):
         worker_identity(worker_id, "lean")
@@ -1731,7 +1726,7 @@ class RemoteVerifier(VerificationChecks):
             generation, retired = register_worker_instance(conn, worker_id, instance, selfcheck[0] if selfcheck else None)
             if retired:
                 return dict(response, selfcheck_generation=generation, selfcheck_retired=True)
-            if capabilities.get("trusted_module_profiles") is True:
+            if _reports_local_inventory(capabilities, backend):
                 capabilities["profile_inventory_at"] = now
             self._coverage_cache.clear()
             updated = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,max_concurrency,

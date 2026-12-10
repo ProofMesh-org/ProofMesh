@@ -220,12 +220,14 @@ def test_frozen_task_requires_bound_online_worker_and_both_artifacts(tmp_path, m
     entry = audit_and_publish("Ext", project=tmp_path, baseline_id=baseline_id, profile="basic",
                               registry=registry, artifact_dir=tmp_path / "artifacts")
     ref = "Ext@" + entry["build_sha256"]
-    image = "example.invalid/lean@sha256:" + "a" * 64
+    environment = "sha256:" + "b" * 64
     policy = tmp_path / "policy.json"
     configuration = dict(baseline=baseline, probes=probes)
     policy.write_text(json.dumps(configuration))
+    # Exactly what a real heartbeat reports: the tier, the local inventory and the
+    # local environment identity. No removed authority flag and no image digest.
     caps = dict(toolchain=baseline["lean_toolchain"], modules=["Ext"], module_builds=[ref], image_tier="basic",
-                modules_image=image, modules_baseline_id=baseline_id, trusted_module_profiles=True)
+                local_environment_id=environment, modules_baseline_id=baseline_id)
     task = dict(task_id="audited", root_node_id="root", module_name="Conjectures.Demo.Audited",
                 frozen_statement="True", imports=["Ext"], priority=50)
     with closing(ProofMeshDB(tmp_path / "test.db")) as db:
