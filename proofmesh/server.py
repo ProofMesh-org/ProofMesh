@@ -1521,7 +1521,8 @@ class HostRuntime:
             if item != "*":
                 self.origins.add(item)
         artifacts_dir = client_artifacts_dir if client_artifacts_dir is not None else os.getenv("PROOFMESH_CLIENT_ARTIFACTS_DIR")
-        self.client_artifacts_dir = Path(artifacts_dir).expanduser().resolve() if artifacts_dir else None
+        # Anchor relative paths at startup and follow release symlinks on each download.
+        self.client_artifacts_dir = Path(artifacts_dir).expanduser().absolute() if artifacts_dir else None
 
     @property
     def max_connections(self):

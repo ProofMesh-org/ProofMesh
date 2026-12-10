@@ -1,12 +1,13 @@
 """Contract and smoke tests for headless ProofMesh Engine general-purpose APIs."""
 
+import errno
 import hashlib
 import json
 import tempfile
 import threading
 import unittest
 import zipapp
-from contextlib import closing
+from contextlib import chdir, closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -189,6 +190,50 @@ class HeadlessApiContractTests(unittest.TestCase):
             self.assertEqual(headers.get("Access-Control-Allow-Origin"), allowed_origin)
         finally:
             self._stop_server(schema_ctx, db, httpd, thread)
+
+    def test_client_artifacts_follow_release_switch_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "client"
+            source.mkdir()
+            bundles = {}
+            for release in ("previous", "new"):
+                artifacts = root / release
+                artifacts.mkdir()
+                (source / "__main__.py").write_text(f"print({release!r})\n", encoding="utf-8")
+                bundle = artifacts / "client.pyz"
+                zipapp.create_archive(source, bundle)
+                bundles[release] = bundle.read_bytes()
+                digest = hashlib.sha256(bundles[release]).hexdigest() + "\n"
+                (artifacts / "client.pyz.sha256").write_bytes(digest.encode("ascii"))
+
+            current = root / "current"
+            try:
+                current.symlink_to("previous", target_is_directory=True)
+            except NotImplementedError as exc:
+                self.skipTest(f"directory symlinks unavailable: {exc}")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314 or exc.errno in {errno.ENOSYS, errno.EOPNOTSUPP}:
+                    self.skipTest(f"directory symlinks unavailable: {exc}")
+                raise
+
+            # A relative setting stays anchored at Host startup.
+            with chdir(root):
+                schema_ctx, db, httpd, thread, base = self._start_server(client_artifacts_dir="current")
+            try:
+                for step, release in enumerate(("previous", "new", "previous")):
+                    with self.subTest(step=step, release=release):
+                        if step:
+                            current.unlink()
+                            current.symlink_to(release, target_is_directory=True)
+                        status, _, archive = _request(base + "/client.pyz")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(archive, bundles[release])
+                        status, _, digest = _request(base + "/client.pyz.sha256")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(digest.decode("ascii"), hashlib.sha256(archive).hexdigest() + "\n")
+            finally:
+                self._stop_server(schema_ctx, db, httpd, thread)
 
     def test_optional_client_artifacts_dir_and_maintenance_json(self):
         with tempfile.TemporaryDirectory() as tmp:
