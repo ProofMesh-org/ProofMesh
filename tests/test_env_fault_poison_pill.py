@@ -479,6 +479,48 @@ def test_invalid_env_fault_limit_uses_safe_default(monkeypatch, value):
     assert env_fault_attempt_limit(3) == 6
 
 
+def test_get_verification_job_reflects_terminal_env_fault_without_resubmit(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    pool = RemoteVerifier(db, "mock")
+    service = ProofMeshService(db, Verifier("mock"))
+    service.create_task("Conjectures.Demo.EnvFaultPoll", "True", task_id="envpoll", root_node_id="root")
+    lease = service.claim_node("root", "alice", model_id="gpt-5.4")
+    service.verifier = pool
+    accepted = service.submit_proof(
+        node_id="root", agent_id="alice", proof_body="by trivial",
+        lease_epoch=lease["lease_epoch"], submission_id="poll-sub", wait_seconds=0,
+    )
+    fault = VerifyResult.failure(
+        "mock",
+        "compiler process exited with code 134: libc++abi: terminating due to uncaught exception of type "
+        "lean::exception: failed to create thread: Resource temporarily unavailable",
+    )
+
+    pool.record_heartbeat("first", trusted=True, backend="mock")
+    first = pool.claim_job("first", trusted=True, backend="mock", wait_seconds=5)["job"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE verification_jobs SET max_attempts=1 WHERE job_id=?", (first["job_id"],))
+    complete(pool, "first", first, fault)
+
+    deadline = time.monotonic() + 5
+    while (parked := service.get_verification_job(accepted["job_id"]))["pending"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert parked["result"]["verification_pending"] and parked["result"]["retryable"]
+
+    # Second worker exhausts the ENV_FAULT limit while the caller only polls get_verification_job.
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, fault)
+
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["status"] == "FAILED" and polled["pending"] is False
+    assert polled["result"]["execution_class"] == "ENV_FAULT"
+    assert polled["result"]["retryable"] is False
+    assert not polled["result"].get("verification_pending")
+    assert polled["result"]["suggested_action"] == "ENV_FAULT retry limit reached (2 attempts)"
+
+
 @pytest.mark.parametrize("status", ["QUEUED", "CLAIMED"])
 def test_reclaim_terminates_deferred_jobs_at_env_fault_cap(db, monkeypatch, status):
     monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")

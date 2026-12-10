@@ -3909,7 +3909,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 self._authorize_verification_job(existing)
                 if existing["request_digest"] != submission.request_digest:
                     raise ValueError("SUBMISSION_CONFLICT: submission_id already used with different arguments")
-                row = existing
+                row = self._sync_terminal_verification_job(conn, existing)
                 if _resume_failed and row["status"] == "FAILED" and not row["exception_type"]:
                     result = json.loads(row["result_json"])
                     if result.get("verification_pending") or result.get("execution_class") == "TRANSPORT":
@@ -3964,12 +3964,56 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     lease_epoch=row["lease_epoch"], submission_id=row["submission_id"],
                     result=public_verification_result(result) if result is not None else None)
 
+    @staticmethod
+    def _sync_terminal_verification_job(conn, row):
+        if row["status"] != "FAILED" or not row["result_json"]:
+            return row
+        result = json.loads(row["result_json"])
+        if not result.get("verification_pending"):
+            return row
+        vjob = conn.execute("""SELECT status,execution_class,result_json FROM verification_jobs
+            WHERE submission_operation=? AND submission_member_id=? AND submission_agent_id=?
+              AND node_id=? AND submission_lease_epoch=? AND submission_id=?
+              AND submission_request_digest=?
+            ORDER BY rowid DESC LIMIT 1""",
+            (row["operation"], row["member_id"], row["agent_id"], row["node_id"],
+             row["lease_epoch"], row["submission_id"], row["request_digest"])).fetchone()
+        if vjob is None or vjob["status"] not in ("FAILED", "EXPIRED") or not vjob["result_json"]:
+            return row
+        vresult = json.loads(vjob["result_json"])
+        result.pop("verification_pending", None)
+        result.pop("environment_unavailable", None)
+        result["ok"] = False
+        result["execution_class"] = vresult.get("execution_class") or vjob["execution_class"]
+        result["retryable"] = bool(vresult.get("retryable", False))
+        result["counts_toward_job_outcome"] = bool(vresult.get("counts_toward_job_outcome", False))
+        result["suggested_action"] = (
+            vresult.get("suggested_action") or "Verification failed after exhausting retries."
+        )
+        for key in ("errors", "diagnostic", "lean_error_digest"):
+            if key in vresult:
+                result[key] = vresult[key]
+        updated = json.dumps(result)
+        conn.execute("UPDATE public_verification_jobs SET result_json=? WHERE job_id=?",
+                     (updated, row["job_id"]))
+        Submission(
+            row["operation"], row["member_id"], row["agent_id"], row["node_id"],
+            row["lease_epoch"], row["submission_id"], row["request_digest"],
+        ).mark(conn, "FAILED", result["suggested_action"])
+        return conn.execute("SELECT * FROM public_verification_jobs WHERE job_id=?",
+                            (row["job_id"],)).fetchone()
+
     def get_verification_job(self, job_id):
         with self.db.transaction(write=False) as conn:
             row = required(conn, "SELECT * FROM public_verification_jobs WHERE job_id=?", job_id)
             self._authorize_verification_job(row)
         if row["status"] in ("QUEUED", "RUNNING"):
             self.resume_verification_jobs()
+        elif row["status"] == "FAILED" and row["result_json"] and json.loads(row["result_json"]).get("verification_pending"):
+            with self.db.transaction() as conn:
+                current = required(conn, "SELECT * FROM public_verification_jobs WHERE job_id=?", job_id)
+                self._authorize_verification_job(current)
+                row = self._sync_terminal_verification_job(conn, current)
         return self._verification_job_payload(row)
 
     def resume_verification_jobs(self):

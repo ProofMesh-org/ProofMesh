@@ -315,7 +315,8 @@ def apply_execution_class(result, *, force=False, source=None):
                 not result.compiler_checked and any(marker in text for marker in (
                     "verifier dependency missing:", "unknown module prefix", ".olean", "lakefile",
                     "lake-manifest.json", "manifest unknown", "docker: error", "permission denied",
-                    "no such file or directory", "failed to launch", "compiler process exited with code"))):
+                    "no such file or directory", "failed to launch", "compiler process exited with code",
+                    "failed to create thread", "resource temporarily unavailable"))):
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
