@@ -157,13 +157,19 @@ def find_lake_in_dir(directory):
     return None
 
 
-def _project_rank(project):
-    """Rank candidate Lean projects for local discovery."""
+def _project_rank(project, expected_toolchain=toolchain.TOOLCHAIN):
+    """Rank candidate Lean projects, pinned toolchain first.
+
+    A project built with another toolchain cannot be used for the team's L1
+    checks even when its Mathlib cache is warm, so the pin outranks the cache.
+    The previous order keyed the cache first, which could pick a stale project
+    over a correctly pinned one.
+    """
     try:
-        pinned = toolchain.matches((project / "lean-toolchain").read_text(encoding="utf-8"))
+        pinned = toolchain.normalize((project / "lean-toolchain").read_text(encoding="utf-8")) == expected_toolchain
     except (OSError, UnicodeError):
         pinned = False
-    return (bool(mathlib_cache(project)), pinned)
+    return (pinned, bool(mathlib_cache(project)))
 
 
 def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None,
@@ -193,11 +199,13 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
             paths["goldbach_repo"] = next((d for d in (cwd, cwd.parent, *trees)
                                            if all((d / m).is_file() for m in REPO_MARKERS)), None)
         if paths["lean_project"] is None:
+            expected_toolchain = toolchain.expected(env=env)[0]
             candidates = [cwd, cwd / "lean", *(tree / "lean" for tree in trees)]
             if paths["goldbach_repo"]:
                 candidates.insert(0, paths["goldbach_repo"] / "lean")
             paths["lean_project"] = max((d for d in dict.fromkeys(candidates) if is_lean_project(d)),
-                                        key=_project_rank, default=None)
+                                        key=lambda project: _project_rank(project, expected_toolchain),
+                                        default=None)
         if paths["toolkit_dir"] is None:
             candidates = (d / "goldbach-grh-circle-toolkit" for d in (home, cwd.parent, cwd))
             paths["toolkit_dir"] = next((d for d in candidates if (d / TOOLKIT_MARKERS[0]).is_file()), None)

@@ -101,3 +101,41 @@ def test_config_file_accepts_and_validates_the_toolchain_override(tmp_path, monk
     config.write_text(json.dumps({toolchain.CONFIG_KEY: "lean4 v4.40"}), encoding="utf-8")
     with pytest.raises(ValueError, match="lean_toolchain"):
         local_config.load_verifier_config(config)
+
+
+def _project(root, *, pinned, cached):
+    project = root / ("pinned" if pinned else "stale")
+    project.mkdir(parents=True)
+    (project / "lakefile.toml").touch()
+    toolchain_body = f"leanprover/lean4:v{toolchain.VERSION}" if pinned else "leanprover/lean4:v4.35.0"
+    (project / "lean-toolchain").write_text(toolchain_body + "\n", encoding="utf-8")
+    if cached:
+        olean = project / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+        olean.parent.mkdir(parents=True)
+        olean.touch()
+    return project
+
+
+def test_project_rank_prefers_the_pinned_toolchain_over_a_warm_cache(tmp_path):
+    pinned = _project(tmp_path, pinned=True, cached=False)
+    stale = _project(tmp_path, pinned=False, cached=True)
+    assert local_config._project_rank(pinned)[0] is True
+    assert local_config._project_rank(stale)[0] is False
+    assert max([pinned, stale], key=local_config._project_rank) == pinned
+
+
+def test_discovery_selects_the_pinned_project_not_the_cached_one(tmp_path):
+    # ``cwd`` and ``cwd/lean`` are the first two discovery candidates: the outer
+    # project has a warm Mathlib cache but the wrong toolchain, the inner one is
+    # pinned and cold. The pinned project must win.
+    cwd = tmp_path / "work"
+    (cwd / "lean").mkdir(parents=True)
+    (cwd / "lakefile.toml").touch()
+    (cwd / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n", encoding="utf-8")
+    olean = cwd / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+    olean.parent.mkdir(parents=True)
+    olean.touch()
+    (cwd / "lean" / "lakefile.toml").touch()
+    (cwd / "lean" / "lean-toolchain").write_text(f"leanprover/lean4:v{toolchain.VERSION}\n", encoding="utf-8")
+    resolved = local_config.discover_local_verifier_env(cwd=cwd, home=tmp_path / "home", env={})
+    assert resolved["lean_project"].resolve() == (cwd / "lean").resolve()
