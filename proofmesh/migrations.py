@@ -86,7 +86,7 @@ import hashlib
 import time
 from typing import Any, Callable
 
-from .schema.metadata import DDL as _METADATA_DDL, MIGRATION_TABLE
+from .schema.metadata import DDL as _METADATA_DDL, MIGRATION_TABLE, SETTINGS_SQL
 
 #: Version recorded when the base DDL is in place. Migrations start at 1.
 BASELINE_VERSION = 0
@@ -146,11 +146,13 @@ class Migration:
 
 
 #: Ordered list of migrations this build knows about.
-#:
-#: This batch introduces the framework only, so the list is intentionally empty:
-#: the next batches (legacy table/column drops, verifier hardware columns) append
-#: entries here instead of editing the bootstrap.
-MIGRATIONS: tuple[Migration, ...] = ()
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(1, "runtime-settings", sql=SETTINGS_SQL),
+    Migration(2, "exploration-attribution", sql="""
+        ALTER TABLE exploration_events ADD COLUMN IF NOT EXISTS model_id TEXT NOT NULL DEFAULT 'unknown';
+        ALTER TABLE exploration_events ADD COLUMN IF NOT EXISTS harness TEXT NOT NULL DEFAULT 'unknown';
+    """),
+)
 
 
 def validate_migrations(migrations) -> tuple[Migration, ...]:

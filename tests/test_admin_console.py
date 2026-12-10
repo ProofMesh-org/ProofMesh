@@ -45,7 +45,7 @@ def test_admin_boundary_and_projection(tmp_path):
                 assert all(secret not in serialized for secret in [*tokens, host, str(tmp_path)])
                 assert "recent_activity" not in report["live"] and "tasks_summary" not in report["live"]
                 assert report["live"]["online"]["planners"] == 0
-                assert not report["config"]["persistent"]
+                assert report["config"]["persistent"]
 
 
 def test_live_policy_compare_and_set_and_restore(tmp_path, monkeypatch):
@@ -465,3 +465,21 @@ def test_member_policy_file_and_update_share_normalization(tmp_path):
                                                 "member_tier_overrides"), keys["lead"])
         assert result[0] == 200
         assert request(base, "/api/dispatch/queue?model_id=step-5", token=keys["bob"])[1]["caller_tier"] == "B"
+
+
+def test_default_pg_settings_conflict_across_hosts(tmp_path):
+    keys, tokens = roster(operator="admin")
+    path = tmp_path / "shared.db"
+    with mock_service(path) as first, mock_service(path) as second:
+        with team_server(first, tokens) as a, team_server(second, tokens) as b:
+            token = keys["operator"]
+            cfg = request(b, SETTINGS, token=token)[1]
+            control = next(c for c in cfg["controls"] if c["key"] == "planner_priority_cap")
+            update = dict(change(41, control["value"]), expected_version=cfg["version"])
+            assert request(a, SETTINGS, update, token)[0] == 200
+            assert request(b, SETTINGS, update, token)[0] == 409
+            current = request(b, SETTINGS, token=token)[1]
+            assert current["version"] == cfg["version"] + 1
+            assert second.planner_priority_cap == 41
+    with mock_service(path) as reopened, team_server(reopened, tokens):
+        assert reopened.planner_priority_cap == 41

@@ -104,8 +104,9 @@ def test_bootstrap_records_the_baseline_and_restarts_cleanly(tmp_path):
         with db.transaction(write=False) as conn:
             rows = [tuple(row) for row in conn.execute(
                 f"SELECT version,name FROM {migrations.MIGRATION_TABLE} ORDER BY version")]
-            assert rows == [(migrations.BASELINE_VERSION, migrations.BASELINE_NAME)]
-            assert migrations.current_version(conn) == migrations.BASELINE_VERSION
+            assert rows == [(migrations.BASELINE_VERSION, migrations.BASELINE_NAME),
+                            *((m.version, m.name) for m in migrations.MIGRATIONS)]
+            assert migrations.current_version(conn) == migrations.MIGRATIONS[-1].version
 
 
 def test_recorded_migrations_are_not_replayed(tmp_path, monkeypatch):
@@ -264,6 +265,7 @@ def test_migrations_apply_in_version_order(tmp_path, monkeypatch):
 
 
 def test_read_only_open_never_migrates(tmp_path, monkeypatch):
+    monkeypatch.setattr(migrations, "MIGRATIONS", ())
     path = tmp_path / "board.db"
     with closing(ProofMeshDB(path)):
         pass
@@ -285,7 +287,7 @@ def test_migrations_live_in_the_isolated_test_schema(tmp_path):
     with closing(ProofMeshDB(tmp_path / "second.db")) as db:
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT current_schema()").fetchone()[0] != first_schema
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == (0, *(m.version for m in migrations.MIGRATIONS))
 
 
 @pytest.mark.parametrize("bad", [
@@ -348,22 +350,29 @@ def test_read_only_commands_never_apply_pending_migrations(tmp_path, monkeypatch
     path = tmp_path / f"{name}.db"
     board_with_victim(path)
     db_arg = ["--db", str(path)]
+    before = (migrations.BASELINE_VERSION, *(m.version for m in migrations.MIGRATIONS))
     monkeypatch.setattr(migrations, "MIGRATIONS", (
-        migrations.Migration(1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
+        *migrations.MIGRATIONS,
+        migrations.Migration(before[-1] + 1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),
+    ))
     assert cli.main(build(db_arg)) == 0
     capsys.readouterr()
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert exists(conn, VICTIM), "a read-only command applied a destructive migration"
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == before
 
 
 def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, monkeypatch, capsys):
     path = tmp_path / "board.db"
     board_with_victim(path)
     db_arg = ["--db", str(path)]
+    before = (migrations.BASELINE_VERSION, *(m.version for m in migrations.MIGRATIONS))
+    next_version = before[-1] + 1
     monkeypatch.setattr(migrations, "MIGRATIONS", (
-        migrations.Migration(1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
+        *migrations.MIGRATIONS,
+        migrations.Migration(next_version, "drop-victim", sql=f"DROP TABLE {VICTIM}"),
+    ))
     # export-merged reads the board and only refuses because nothing is merged yet,
     # which proves it reached the database instead of failing on a write attempt.
     assert cli.main(["export-merged", "probe", *db_arg]) == 1
@@ -371,13 +380,13 @@ def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, 
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert exists(conn, VICTIM)
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == before
     # A command that writes the board migrates as before.
     assert cli.main(["maintenance", "off", *db_arg]) == 0
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert not exists(conn, VICTIM)
-            assert migrations.applied_versions(conn) == (0, 1)
+            assert migrations.applied_versions(conn) == (*before, next_version)
 
 
 def test_exists_ignores_a_same_named_table_in_a_visible_sibling_schema(tmp_path):
@@ -620,3 +629,15 @@ def test_two_processes_starting_together_record_a_migration_once(tmp_path):
         assert rows == [(0, "base-ddl"), (1, "concurrent-create")]
         assert conn.execute("SELECT count(*) FROM pm_concurrent_runs").fetchone()[0] == 1
 
+
+def test_runtime_settings_and_attribution_upgrade_can_be_replayed(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "upgrade.db")) as db, db.transaction() as conn:
+        conn.execute("DROP TABLE runtime_settings")
+        conn.execute("ALTER TABLE exploration_events DROP COLUMN model_id, DROP COLUMN harness")
+        conn.execute("DELETE FROM schema_migrations WHERE version>0")
+        assert migrations.apply_pending(conn) == migrations.MIGRATIONS
+        conn.execute("INSERT INTO runtime_settings VALUES('policy','{}',3)")
+        for entry in migrations.MIGRATIONS:
+            entry.run(conn)
+        assert conn.execute("SELECT version FROM runtime_settings WHERE name='policy'").fetchone()[0] == 3
+        assert {"model_id", "harness"} <= set(columns(conn, "exploration_events"))

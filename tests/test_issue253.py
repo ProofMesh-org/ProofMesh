@@ -34,7 +34,7 @@ def locked_server(tmp_path, *, token=None, tokens=None):
         db.close()
 
 
-def patch_locked(monkeypatch):
+def patch_locked(monkeypatch, *, reads=False):
     """Write transactions from here on raise like a SQLite write-lock timeout.
 
     Reads keep working: the production failure mode is cross-process write-lock
@@ -42,10 +42,10 @@ def patch_locked(monkeypatch):
     """
     real = ProofMeshDB.transaction
 
-    def locked(self, *, write=True):
-        if write:
+    def locked(self, *, write=True, **options):
+        if write or reads:
             raise DBOperationalError("database is locked")
-        return real(self, write=write)
+        return real(self, write=write, **options)
 
     monkeypatch.setattr(ProofMeshDB, "transaction", locked)
 
@@ -73,7 +73,7 @@ def test_rest_post_maps_db_busy_to_503(tmp_path, monkeypatch):
 
 def test_rest_get_maps_db_busy_to_503(tmp_path, monkeypatch):
     with locked_server(tmp_path, token="host-token") as (base, _):
-        patch_locked(monkeypatch)
+        patch_locked(monkeypatch, reads=True)
         with pytest.raises(urllib.error.HTTPError) as exc:
             http(base, "/api/dispatch/queue", token="host-token")
         assert exc.value.code == 503
@@ -88,12 +88,8 @@ def test_reconciler_survives_locked_tick(tmp_path, monkeypatch):
 
 
 def test_cluster_live_db_busy_maps_to_503(tmp_path, monkeypatch):
-    # Reviewer repro for PR #254: GET /api/cluster/live calls get_cluster_live(),
-    # which reclaims expired leases first. That route sits before the shared GET
-    # tail handlers, so a locked database used to kill the handler thread instead
-    # of returning a mapped 503.
     with locked_server(tmp_path, token="host-token") as (base, _):
-        patch_locked(monkeypatch)
+        patch_locked(monkeypatch, reads=True)
         with pytest.raises(urllib.error.HTTPError) as exc:
             http(base, "/api/cluster/live", token="host-token")
         assert exc.value.code == 503

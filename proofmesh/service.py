@@ -317,12 +317,16 @@ def paused_node_count(nodes):
                if node["status"] in ("OPEN", "LEASED", "NEEDS_REPLAN"))
 
 
-def task_summaries(conn, *, managed_member=None):
+# Use the same projected status for task counts, readiness, and dispatch previews.
+READ_NODE_STATUS = "CASE WHEN status='LEASED' AND lease_expires_at<=? THEN 'OPEN' ELSE status END AS status"
+
+
+def task_summaries(conn, *, managed_member=None, now=None):
     managed = "" if managed_member is None else """
         WHERE t.owner_planner=? OR EXISTS (SELECT 1 FROM pm_json_each(t.co_planners) WHERE value=?)"""
     params = () if managed_member is None else (managed_member, managed_member)
     return [task_metadata(row) for row in conn.execute(f"""
-        WITH active AS (SELECT task_id,node_id,parent_node_id,status,dispatch_paused FROM nodes WHERE status != 'PRUNED'),
+        WITH active AS (SELECT task_id,node_id,parent_node_id,{READ_NODE_STATUS},dispatch_paused FROM nodes WHERE status != 'PRUNED'),
         parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
         SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
                t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN' AND n.dispatch_paused=0
@@ -346,7 +350,7 @@ def task_summaries(conn, *, managed_member=None):
                         WHERE an.task_id=t.task_id
                ) AS recent) AS recent_activity_at
         FROM tasks t LEFT JOIN active n USING(task_id) LEFT JOIN parents p ON p.parent_node_id=n.node_id{managed}
-        GROUP BY t.task_id ORDER BY t.task_id""", params)]
+        GROUP BY t.task_id ORDER BY t.task_id""", (time.time() if now is None else now, *params))]
 
 
 def task_metadata(row):
@@ -1129,16 +1133,17 @@ def _build_contribution_report(conn, task_id=None):
     research_event_kinds = (*exploration.REPORT_CATEGORIES, "claimed", "candidate", "draft_check", "lean_verified")
     research_placeholders = ",".join("?" for _ in research_event_kinds)
     research_scope = " AND w.task_id=?" if task_id is not None else ""
-    for row in conn.execute(f"""SELECT e.operator,e.tokens_used FROM exploration_events e
+    for row in conn.execute(f"""SELECT e.operator,e.tokens_used,e.model_id,e.harness FROM exploration_events e
             JOIN explorations w USING(work_id)
             WHERE e.kind IN ({research_placeholders})""" + research_scope,
             (*research_event_kinds, *params)):
         member = canonical_member(row["operator"])
         metrics = counts[member]
-        member_models[member].add("unknown")
-        member_harnesses[member].add("unknown")
+        model, harness = row["model_id"], row["harness"]
+        member_models[member].add(model)
+        member_harnesses[member].add(harness)
         tokens = int(row["tokens_used"] or 0)
-        for group in (metrics, *efficiency_groups("unknown", "unknown")):
+        for group in (metrics, *efficiency_groups(model, harness)):
             group["research_events"] += 1
             group["research_self_reported_tokens"] += tokens
             group["self_reported_tokens"] += tokens
@@ -2491,7 +2496,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return pool_status(self.db, "local", self.verifier.backend)
 
     def get_cluster_live(self, *, host_started_at=None, online_window_seconds=300, public=False):
-        self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             now = time.time()
             started = now if host_started_at is None else host_started_at
@@ -2511,7 +2515,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             "dispatch_enabled", "catalogue_paused", "open_nodes", "leased_nodes", "verified_leaves", "total_leaves",
                             "needs_replan_nodes", "paused_count", "solvability", "solvability_tags")
             tasks = [{key: task[key] for key in summary_keys}
-                     for task in self._task_summaries_with_solvability(conn)]
+                     for task in self._task_summaries_with_solvability(conn, now=now)]
             if public:
                 for task in tasks:
                     task["tags"] = []
@@ -2801,7 +2805,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         parents = {node.get("parent_node_id") for node in nodes
                    if node["status"] != "PRUNED" and node.get("parent_node_id") is not None}
         failures, task_failure = self._failure_solvability(conn, task_id)
-        task = required(conn, "SELECT trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+        task = required(conn, "SELECT status,trusted_module_versions FROM tasks WHERE task_id=?", task_id)
         try:
             signatures = self._task_signature_index(task)
         except (OSError, ValueError):
@@ -2820,19 +2824,22 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 trusted_json=task["trusted_module_versions"], signature_index=signatures)
             node_solvability[node["node_id"]] = {**item, "open": open_leaf}
         task_solvability = self._task_solvability(node_solvability, task_failure)
+        if not task_solvability["open_nodes"] and task["status"] in ("MERGED", "PREFLIGHT_PASSED", "GOLDBACH_PROVED"):
+            task_solvability.update(ready=True, tags=["solvable"], blockers=[])
         task_solvability["signature_index_revision"] = signatures.revision
         return ({node_id: {key: value for key, value in item.items() if key != "open"}
                  for node_id, item in node_solvability.items()}, task_solvability)
 
-    def _task_summaries_with_solvability(self, conn, summaries=None):
-        summaries = task_summaries(conn) if summaries is None else summaries
+    def _task_summaries_with_solvability(self, conn, summaries=None, *, now=None):
+        now = time.time() if now is None else now
+        summaries = task_summaries(conn, now=now) if summaries is None else summaries
         if not summaries:
             return summaries
         selected = json.dumps([task["task_id"] for task in summaries])
         nodes_by_task = defaultdict(list)
-        for row in conn.execute(f"""SELECT task_id,node_id,parent_node_id,status,imports,depends_on,dispatch_paused,
+        for row in conn.execute(f"""SELECT task_id,node_id,parent_node_id,{READ_NODE_STATUS},imports,depends_on,dispatch_paused,
                 {ASSEMBLY_BODY} FROM nodes WHERE status!='PRUNED'
-                AND task_id IN (SELECT value FROM pm_json_each(?)) ORDER BY seq""", (selected,)):
+                AND task_id IN (SELECT value FROM pm_json_each(?)) ORDER BY seq""", (now, selected)):
             nodes_by_task[row["task_id"]].append(dict(row))
         pins = {row["task_id"]: row["overlay_pins"] or "{}"
                 for row in conn.execute("""SELECT task_id,overlay_pins FROM tasks
@@ -2856,12 +2863,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         role, member, _ = _identity.get()
         if managed_only and role not in ("planner", "admin"):
             raise PermissionError("planner role required")
-        self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             managed_member = member if managed_only and member is not None and role != "admin" else None
-            summaries = task_summaries(conn, managed_member=managed_member)
-            tasks = self._task_summaries_with_solvability(conn, summaries)
-        return [task for task in tasks if not ready_only or task["solvability"]["ready"]]
+            now = time.time()
+            summaries = task_summaries(conn, managed_member=managed_member, now=now)
+            tasks = self._task_summaries_with_solvability(conn, summaries, now=now)
+        return [task for task in tasks if not ready_only or task["solvability"]["ready_open_nodes"]]
 
     def list_active_leases(self):
         """Return the authenticated member's current proof and research leases."""
@@ -2943,11 +2950,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             pins_json = task.pop("overlay_pins") or "{}"
             task_allowed_imports = json.loads(task.pop("allowed_imports") or "[]")
             focus_paused = task.pop("focus_paused")
-            nodes = [dict(r) for r in conn.execute(f"""SELECT node_id,parent_node_id,status,statement,imports,version,replan_count,dispatch_paused,pause_reason,pause_category,depends_on,{ASSEMBLY_BODY},
+            nodes = [dict(r) for r in conn.execute(f"""SELECT node_id,parent_node_id,{READ_NODE_STATUS},statement,imports,version,replan_count,dispatch_paused,pause_reason,pause_category,depends_on,{ASSEMBLY_BODY},
                      glue_proof IS NOT NULL AS has_glue, hypothesis_changes,
                      difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY seq""",
-                                                   (task_id,))]
+                                                   (time.time(), task_id,))]
             nonce = _agent_nonce.get()
             for n in nodes:
                 if n["status"] != "LEASED" and n["lease_expires_at"] is not None:
@@ -3171,7 +3178,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return _reflector_unavailable(task_id, node_id, exc)
 
     def get_task_credits(self, task_id):
-        self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
             rows = conn.execute("""SELECT contributor,model_id,COALESCE(model_family,'unknown') AS model_family,
@@ -3209,7 +3215,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     attribution_markdown="\n".join(summary), **report)
 
     def get_leaderboard(self):
-        self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             tasks = conn.execute("""SELECT COUNT(*) AS tasks_total, COUNT(merged_source) AS tasks_merged
                                     FROM tasks""").fetchone()
@@ -3240,7 +3245,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def list_open_nodes(self, task_id, ready_only=False):
         if type(ready_only) is not bool:
             raise ValueError("ready_only must be boolean")
-        self.db.reclaim_expired_leases()
         overview = self.get_task_overview(task_id)
         if overview["status"] in ("GOLDBACH_PROVED", "GOLDBACH_STANDBY"):
             return []
@@ -3593,7 +3597,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=(),
                              model_id="unknown", skipped=(), unavailable=None, *, tier_overrides=None,
-                             ready_only=False):
+                             ready_only=False, read_at=None):
         tier_overrides = self.routing_tier_overrides if tier_overrides is None else tier_overrides
         schedule = broadcasts.policy(conn)
         caller = classify_model(model_id, tier_overrides)
@@ -3617,10 +3621,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             task["tags"] = json.loads(task["tags"])
             if CATALOGUE_PAUSE_TAG in task["tags"] or not required_tags.issubset(task["tags"]):
                 continue
-            nodes = [dict(n) for n in conn.execute(f"""SELECT seq,node_id,parent_node_id,status,imports,lease_expires_at,depends_on,
+            # Claims use persisted status after reclamation. Only a queue preview
+            # treats an expired, unreclaimed lease as already open.
+            status_column = READ_NODE_STATUS if read_at is not None else "status"
+            params = (read_at, task_id) if read_at is not None else (task_id,)
+            nodes = [dict(n) for n in conn.execute(f"""SELECT seq,node_id,parent_node_id,{status_column},imports,lease_expires_at,depends_on,
                                   {ASSEMBLY_BODY},first_false_family,first_false_version,
                                   difficulty,min_tier,preferred_tier,version,dispatch_paused,draft_checkpoint IS NOT NULL AS has_checkpoint FROM nodes
-                                  WHERE task_id=? AND status!='PRUNED'""", (task_id,))]
+                                  WHERE task_id=? AND status!='PRUNED'""", params)]
             leased = sum(n["status"] == "LEASED" for n in nodes)
             load = leased / task["priority"]
             ready_deps = {n["node_id"] for n in nodes if n["status"] in ("VERIFIED", "DECOMPOSED")}
@@ -3756,11 +3764,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer")
         family = infer_model_family(canonical_model_name(model_id), family)
-        self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             unavailable = {}
             tasks, queue, caller_tier, exclusions = self._dispatch_candidates(
-                conn, family, tags, limit, model_id=model_id, unavailable=unavailable, ready_only=ready_only)
+                conn, family, tags, limit, model_id=model_id, unavailable=unavailable, ready_only=ready_only,
+                read_at=time.time())
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue, unavailable_nodes=unavailable,
                         paused_count=sum(task["paused_count"] for task in tasks),
                         caller_tier=caller_tier, **exclusions)

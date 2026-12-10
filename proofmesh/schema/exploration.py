@@ -74,6 +74,7 @@ ON failure_aggregates(task_id,status,updated_at DESC);
     content TEXT NOT NULL, target_work BIGINT REFERENCES explorations(work_id),
     source_event BIGINT REFERENCES exploration_events(event_id),
     decision_id BIGINT REFERENCES exploration_decisions(decision_id),
+    model_id TEXT NOT NULL DEFAULT 'unknown', harness TEXT NOT NULL DEFAULT 'unknown',
     candidate TEXT, tokens_used BIGINT, created_at DOUBLE PRECISION NOT NULL
 );
 CREATE INDEX IF NOT EXISTS exploration_decision_events ON exploration_events(decision_id,event_id);

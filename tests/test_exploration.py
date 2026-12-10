@@ -677,7 +677,7 @@ def test_exploration_activity_and_tokens_appear_in_contribution_reports(tmp_path
     with mock_service(tmp_path / "exploration-contributions.db") as svc:
         setup_task(svc)
         work_id, = orders(svc, ["Record a useful research result"])
-        lease = claim(svc, "alice", work_id, model_id="gpt-6.1-sol")
+        lease = claim(svc, "alice", work_id, model_id="gpt-6.1-sol", harness="Codex")
         with authenticated_as("prover", "alice"):
             svc.publish_exploration(
                 work_id, "alice:agent", lease["epoch"], "Checked the short-window estimate",
@@ -694,8 +694,10 @@ def test_exploration_activity_and_tokens_appear_in_contribution_reports(tmp_path
         assert alice["effort_score"] == 0.12
         assert report["totals"]["research_events"] == 2
         assert report["totals"]["research_self_reported_tokens"] == 12345
-        unknown_model, = [row for row in report["models"] if row["model_id"] == "unknown"]
-        assert (unknown_model["research_events"], unknown_model["self_reported_tokens"]) == (2, 12345)
+        model, = [row for row in report["models"] if row["model_id"] == "gpt-6.1-sol"]
+        client, = [row for row in report["harnesses"] if row["harness"] == "codex"]
+        assert client["research_self_reported_tokens"] == 12345
+        assert (model["research_events"], model["self_reported_tokens"]) == (2, 12345)
 
         with authenticated_as("prover", "alice"):
             order, = svc.list_exploration(work_id=work_id)["orders"]
@@ -710,9 +712,19 @@ def test_exploration_activity_and_tokens_appear_in_contribution_reports(tmp_path
         # A later holder's usage belongs to that member, not to the order's current owner.
         with authenticated_as("prover", "alice"):
             svc.publish_exploration(work_id, "alice:agent", lease["epoch"], "Ready for handoff", category="handoff")
+        from proofmesh.db import touch_presence
+        with svc.db.transaction() as conn:
+            touch_presence(conn, "bob", role="prover", harness="cursor")
         bob_lease = claim(svc, "bob", work_id, model_id="gpt-6.1-sol")
         with authenticated_as("prover", "bob"):
-            svc.publish_exploration(work_id, "bob:agent", bob_lease["epoch"], "Checked another case", tokens_used=100)
+            svc.publish_exploration(work_id, "bob:agent", bob_lease["epoch"], "Checked another case",
+                                    tokens_used=100, model_id="gpt-5.4", harness="Claude Code")
+        with svc.db.transaction(write=False) as conn:
+            events = conn.execute("""SELECT kind,model_id,harness FROM exploration_events
+                WHERE operator='bob' ORDER BY event_id""")
+            assert [tuple(row) for row in events] == [("claimed", "gpt-6.1-sol", "cursor"),
+                                                       ("conjecture", "gpt-5.4", "claude-code")]
+
         members = {m["member"]: m for m in svc.get_leaderboard()["members"]}
         assert members["alice"]["self_reported_tokens"] == 12345
         assert members["bob"]["self_reported_tokens"] == 100

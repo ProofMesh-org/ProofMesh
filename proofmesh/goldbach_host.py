@@ -13,6 +13,7 @@ GATEWAY_STATES = {"claiming", "claimed", "submitting", "submitted", "checking", 
 
 def gateway_snapshot(settings, task_id=None, *, submit_format=None):
     with settings.lock:
+        settings.refresh()
         result = dict(account=settings.goldbach_account, mode=settings.goldbach_claim_mode,
                       submit_format=submit_format or settings.goldbach_submit_format)
     service = settings.service

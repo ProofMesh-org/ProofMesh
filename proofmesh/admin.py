@@ -10,6 +10,7 @@ from threading import Lock
 from .verifier_health import COOLDOWN_FIELDS
 from . import goldbach_policy
 from .admission import MEMBER, WORKER
+from .pg import DBError
 from .local_config import StaleSetting, write_private_json
 from .model_tiers import validate_tier_overrides, validate_member_tier_overrides
 
@@ -94,6 +95,7 @@ class AdminSettings:
     def __init__(self, server, service, path=None):
         self.server = server
         self.service = service
+        self.version = None
         self.path = Path(path) if path is not None else None
         self.lock = Lock()
         self.owners = {"planner_priority_cap": service, "max_active_leases_per_member": service,
@@ -121,22 +123,39 @@ class AdminSettings:
                 values = json.loads(self.path.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 return
-            if not isinstance(values, dict):
-                raise ValueError("expected a JSON object in admin settings file")
-            if "allow_agent_approve_replan" in values:
-                legacy = values.pop("allow_agent_approve_replan")
-                if type(legacy) is not bool:
-                    raise ValueError("invalid legacy approval setting")
-                for key in ("replan_approval", "exploration_approval"):
-                    values.setdefault(key, "planner" if legacy else "host")
-            for key, value in values.items():
-                normalized = validate_value(key, value)
-                if normalized is not None:
-                    values[key] = normalized
-            for key, value in values.items():
-                if key in self.owners:
-                    self.apply(key, value)
-            self.overrides = values
+        else:
+            with service.db.transaction(write=False) as conn:
+                values, self.version = goldbach_policy.read_setting(conn, "admin", {})
+        self.load_overrides(values)
+
+    def load_overrides(self, values):
+        if not isinstance(values, dict):
+            raise ValueError("expected a JSON object in admin settings file")
+        if "allow_agent_approve_replan" in values:
+            legacy = values.pop("allow_agent_approve_replan")
+            if type(legacy) is not bool:
+                raise ValueError("invalid legacy approval setting")
+            for key in ("replan_approval", "exploration_approval"):
+                values.setdefault(key, "planner" if legacy else "host")
+        for key, value in values.items():
+            normalized = validate_value(key, value)
+            if normalized is not None:
+                values[key] = normalized
+        for key, value in values.items():
+            if key in self.owners:
+                self.apply(key, value)
+        self.overrides = values
+
+    def refresh(self):
+        if self.path is None:
+            with self.service.db.transaction(write=False) as conn:
+                values, version = goldbach_policy.read_setting(conn, "admin", {})
+            if version != self.version:
+                for key in self.overrides.keys() - values.keys():
+                    if key in self.owners:
+                        self.apply(key, self.startup[key])
+                self.load_overrides(values)
+                self.version = version
 
     @property
     def certificates_enabled(self):
@@ -183,6 +202,7 @@ class AdminSettings:
 
     def snapshot(self):
         with self.lock:
+            self.refresh()
             choices = CHOICES
             certificates_enabled = self.certificates_enabled
             certificate_paused = not certificates_enabled and self.goldbach_submit_format == "kproof"
@@ -193,12 +213,13 @@ class AdminSettings:
                 choices = {**choices, "goldbach_submit_format": formats}
             try:
                 focus = goldbach_policy.snapshot(self.service.db)
-            except PermissionError:
-                focus = {"editable": False, "error": "无法读取攻关配置。请检查 Host 与网关的数据库共享组及文件权限。"}
+            except (DBError, PermissionError):
+                focus = {"editable": False, "error": "无法读取攻关配置。请检查数据库状态及读取权限。"}
             return {
                 "goldbach_focus": focus,
                 "metacognition": self.service.metacognition_enabled,
-                "persistent": self.path is not None,
+                "persistent": True,
+                "version": self.version,
                 "advanced_worker_authorization": certificates_enabled and "advanced_worker_overrides" in self.owners,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
                                   text=kind is str,
@@ -286,11 +307,14 @@ class AdminSettings:
     def update(self, data, actor):
         if isinstance(data, dict) and data.get("key") == "advanced_worker_overrides":
             return self.update_worker_authorization(data, actor)
-        if not isinstance(data, dict) or set(data) != {"key", "value", "expected"}:
+        if not isinstance(data, dict) or set(data) - {"expected_version"} != {"key", "value", "expected"}:
             raise ValueError("需要配置项、目标值与读取时的值")
         key, value, expected = data["key"], data["value"], data["expected"]
+        version = data.get("expected_version")
+        if version is not None and (type(version) is not int or version < 0):
+            raise ValueError("invalid settings version")
         if key == "goldbach_focus":
-            result = goldbach_policy.update(self.service.db, expected, value)
+            result = goldbach_policy.update(self.service.db, expected, value, expected_version=version)
             logging.getLogger(__name__).info("Admin %s updated Goldbach focus", self.server.redact_public_metadata(actor))
             return result
         if not isinstance(key, str) or key not in self.owners:
@@ -302,7 +326,7 @@ class AdminSettings:
         if value is not None:
             value = self.validate(key, value)
         with self.lock:
-            if not self.same_value(key, self.current(key), expected):
+            if (version is not None and version != self.version) or not self.same_value(key, self.current(key), expected):
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")
             effective = self.apply_override(key, value)
             previous = len(expected) if kind is dict else expected
@@ -353,6 +377,10 @@ class AdminSettings:
             changes[key] = value
         if self.path is not None:
             write_private_json(self.path, changes)
+        else:
+            with self.service.db.transaction() as conn:
+                goldbach_policy.save_setting(conn, "admin", self.version, changes)
+            self.version += 1
         effective = changes.get(key, self.startup[key])
         self.apply(key, effective)
         self.overrides = changes
