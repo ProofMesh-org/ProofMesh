@@ -1377,6 +1377,17 @@ impl NodeWriteRepository for PgRepositories {
             .execute(&mut *tx)
             .await?;
 
+        // Serialize task-level terminal readiness checks on the single `tasks` row
+        // (total lock order: `nodes` -> `tasks`, zero deadlock, zero cross-task blocking).
+        // Under PG READ COMMITTED, the second concurrent leaf commit observes a fresh
+        // snapshot after acquiring this row lock, so `merge_version` is incremented
+        // exactly once when the final leaves complete concurrently.
+        let current_merge_version: i32 =
+            sqlx::query_scalar("SELECT merge_version FROM tasks WHERE task_id = $1 FOR UPDATE")
+                .bind(&task_id)
+                .fetch_one(&mut *tx)
+                .await?;
+
         let non_terminal_exists: bool = sqlx::query_scalar(HAS_NON_TERMINAL_TASK_NODE)
             .bind(&task_id)
             .fetch_one(&mut *tx)
@@ -1391,10 +1402,7 @@ impl NodeWriteRepository for PgRepositories {
             .fetch_one(&mut *tx)
             .await?
         } else {
-            sqlx::query_scalar("SELECT merge_version FROM tasks WHERE task_id = $1")
-                .bind(&task_id)
-                .fetch_one(&mut *tx)
-                .await?
+            current_merge_version
         };
 
         let outcome = CommitVerifiedProofOutcome {

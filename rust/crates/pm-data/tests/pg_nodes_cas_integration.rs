@@ -820,6 +820,114 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         Err(DataError::Conflict(_))
     ));
 
+    // 10. Dual-connection concurrent last-two-leaves commit regression test:
+    //     Two simultaneous `commit_verified_proof` transactions completing the final two
+    //     leaves of a task MUST serialize on the `tasks` row so `merge_version` bumps
+    //     EXACTLY ONCE (never lost under PG READ COMMITTED, never double-bumped).
+    for round in 0..8_usize {
+        let tid = format!("task_last2_{round}");
+        let nid_a = format!("last2_a_{round}");
+        let nid_b = format!("last2_b_{round}");
+        sqlx::query(
+            "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, \
+             status, priority, dispatch_enabled)
+             VALUES ($1, 'Last2.Mod', 'theorem last2 : True', '[]', 'mock', 'ACTIVE', 45, 1)",
+        )
+        .bind(&tid)
+        .execute(pool.pool())
+        .await
+        .expect("seed last2 task");
+        for nid in [&nid_a, &nid_b] {
+            sqlx::query(
+                "INSERT INTO nodes(node_id, task_id, statement, imports, status)
+                 VALUES ($1, $2, 'True', '[]', 'OPEN')",
+            )
+            .bind(nid)
+            .bind(&tid)
+            .execute(pool.pool())
+            .await
+            .expect("seed last2 leaf");
+        }
+        let lease_a = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: nid_a.clone(),
+                agent_id: format!("last2_prover_a_{round}:1"),
+                member_key: format!("last2_prover_a_{round}"),
+                model_id: "gpt-6.2-astra".into(),
+                model_family: "openai".into(),
+                harness: "codex".into(),
+                harness_version: "1.0".into(),
+                lease_ttl_seconds: 600.0,
+                initial_activity_ttl_seconds: 300.0,
+                now: now + 110.0,
+            })
+            .await
+            .expect("claim leaf a");
+        let lease_b = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: nid_b.clone(),
+                agent_id: format!("last2_prover_b_{round}:1"),
+                member_key: format!("last2_prover_b_{round}"),
+                model_id: "gpt-6.2-astra".into(),
+                model_family: "openai".into(),
+                harness: "codex".into(),
+                harness_version: "1.0".into(),
+                lease_ttl_seconds: 600.0,
+                initial_activity_ttl_seconds: 300.0,
+                now: now + 110.0,
+            })
+            .await
+            .expect("claim leaf b");
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut pair_set = JoinSet::new();
+        for (idx, lease) in [lease_a, lease_b].into_iter().enumerate() {
+            let r = repo.clone();
+            let b = barrier.clone();
+            let member = format!("last2_prover_{}_{round}", if idx == 0 { "a" } else { "b" });
+            pair_set.spawn(async move {
+                b.wait().await;
+                r.commit_verified_proof(&CommitVerifiedProofRequest {
+                    node_id: lease.node_id,
+                    agent_id: lease.claimed_by,
+                    member_key: member,
+                    lease_epoch: lease.lease_epoch,
+                    expected_version: lease.version,
+                    proof_body: "by trivial".into(),
+                    helpers: String::new(),
+                    imports: Vec::new(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    submission_id: Some(format!("sub_last2_{round}_{idx}")),
+                    request_digest: Some(format!("last2_digest_{round}_{idx}")),
+                    now: now + 115.0,
+                })
+                .await
+                .expect("concurrent leaf commit must succeed")
+            });
+        }
+        let mut outcomes = Vec::new();
+        while let Some(res) = pair_set.join_next().await {
+            outcomes.push(res.expect("leaf commit task"));
+        }
+        assert_eq!(outcomes.len(), 2);
+        let ready_count = outcomes.iter().filter(|o| o.task_ready_for_merge).count();
+        assert_eq!(
+            ready_count, 1,
+            "round {round}: exactly one of the final two concurrent leaves must trigger merge"
+        );
+        let final_merge_version: i32 =
+            sqlx::query_scalar("SELECT merge_version FROM tasks WHERE task_id = $1")
+                .bind(&tid)
+                .fetch_one(pool.pool())
+                .await
+                .expect("query final merge_version");
+        assert_eq!(
+            final_merge_version, 1,
+            "round {round}: tasks.merge_version must bump exactly once"
+        );
+    }
+
     // Clean teardown.
     pool.close().await;
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
