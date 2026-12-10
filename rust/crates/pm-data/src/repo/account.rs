@@ -304,7 +304,7 @@ fn decode_invite_row(r: &sqlx::postgres::PgRow, now: f64) -> Result<InviteRecord
     let expires_at: Option<f64> = r.try_get("expires_at")?;
     let revoked_at: Option<f64> = r.try_get("revoked_at")?;
     let active =
-        revoked_at.is_none() && uses_count < max_uses && expires_at.map_or(true, |exp| exp > now);
+        revoked_at.is_none() && uses_count < max_uses && expires_at.is_none_or(|exp| exp > now);
     Ok(InviteRecord {
         invite_id: r.try_get("invite_id")?,
         code_hint: r.try_get("code_hint")?,
@@ -1259,7 +1259,7 @@ impl AccountAdminRepository for PgRepositories {
 
         if params.action != "inform" {
             if let Some(dl) = deadline {
-                let active = params.expires_at.map_or(true, |exp| params.now < exp);
+                let active = params.expires_at.is_none_or(|exp| params.now < exp);
                 if active && start <= params.now {
                     let cutoff = dl + HANDOFF_GRACE_SECONDS;
                     sqlx::query(
