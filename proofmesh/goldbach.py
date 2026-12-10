@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from .admission import PROBES, digest
+from .goldbach_contract import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .guard import check_lean_source
 from .verifier import LEAN_OPTIONS
 from .verifier_environment import compile_probes, run_container, verify_image_baseline
@@ -14,9 +15,6 @@ from .verifier_environment import compile_probes, run_container, verify_image_ba
 
 COMMUNITY_PROBE = "Conjectures.Demo.ProofMeshBaseline"
 CERT_MODULE = re.compile(r"Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*")
-DEPENDENCY = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
-KPROOF_MAGIC = b"KPRF\x01"
-MAX_KPROOF_BYTES = 8 * 1024 * 1024
 
 
 _CERTIFICATE = """

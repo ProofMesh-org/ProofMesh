@@ -20,7 +20,6 @@ from .import_gap import NoRedirect, normalize_goldbach_statement, public_gap
 from .invites import member_identifier
 from .service import (InvalidFrozenTemplate, ProofMeshService, authenticated_as, insert_task, latest_host_blocker,
                       modules, root_template, task_identifier)
-from .verifier import Verifier
 from .verifier_pool import verification_overlays, verification_priority
 
 DIRECTIONS = (
@@ -439,7 +438,8 @@ def main(argv=None):
     if args.interval is not None and args.interval < 60:
         parser.error("--interval must be at least 60")
     with closing(ProofMeshDB(args.db)) as db:
-        service = ProofMeshService(db, Verifier(args.backend))
+        from .executor import local_verifier
+        service = ProofMeshService(db, local_verifier(args.backend))
         while True:
             try:
                 with gateway_lock(args.db):

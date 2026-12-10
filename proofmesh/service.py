@@ -34,6 +34,7 @@ from .attribution import canonical_member, infer_model_family, normalize_harness
 from .db import (FAILURE_CLASSES, NOTE_KINDS, PREREQUISITE_FAILURE_CLASSES, REPLAN_PROPOSAL_STATUSES,
                  ProofMeshDB, start_session, token_count, touch_presence)
 from .pg import DBIntegrityError, DBOperationalError, DBProgrammingError
+from .executor import default_verifier
 from .guard import (GRH_BASE_MODULES, GRH_BASE_PREFIXES, GRH_PROVED_THEOREMS, MAX_PROOF_BYTES,
                     check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, visible_source)
 from .instances import ProverInstances, check_instance_lease, recent_handoffs
@@ -54,7 +55,6 @@ from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, ve
                             verification_priority, verification_requester, verification_submission,
                             verification_task, verification_trusted_versions)
 from .timeouts import configured_timeout
-from .verifier import Verifier
 from .verifier_contract import NO_VERIFIER_CAPACITY, apply_execution_class, capture_diagnostic_paths
 
 VERIFICATION_RUNNERS = 4
@@ -1249,7 +1249,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         # An omitted verifier follows normal backend selection, so a service that creates tasks or
         # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
         # compile (read-only CLI readers, the demo) pass Verifier("mock") explicitly.
-        self.verifier = verifier or Verifier()
+        self.verifier = verifier or default_verifier()
         if hasattr(self.verifier, "trusted_modules"):
             self.verifier.trusted_modules = self.trusted_modules
         self._checked_templates = OrderedDict()

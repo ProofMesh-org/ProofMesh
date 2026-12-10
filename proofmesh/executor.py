@@ -11,6 +11,11 @@ class VerifierExecutor(Protocol):
     mode: str
 
 
+def default_verifier(*args, **kwargs) -> Any:
+    from .verifier import Verifier
+    return Verifier(*args, **kwargs)
+
+
 def local_verifier(*args, **kwargs) -> Any:
     from .verifier import Verifier
     return Verifier(*args, **kwargs)

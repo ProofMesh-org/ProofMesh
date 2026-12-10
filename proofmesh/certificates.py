@@ -12,7 +12,7 @@ from .overlays import merged_overlay_plan, module_manifest
 from .verifier_modules import extension_imports, worker_supports_imports, worker_supports_profile
 from .verifier_health import worker_instance_can_claim
 from .db import expire_certificate_jobs
-from .goldbach import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
+from .goldbach_contract import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
 
 
 # Shared with the read-only dispatch pilot. The caller verifies an advanced admission.

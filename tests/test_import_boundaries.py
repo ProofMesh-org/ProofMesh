@@ -32,3 +32,15 @@ def test_admin_import_does_not_load_compiler_modules():
 
 def test_verifier_modules_import_does_not_load_verifier():
     _assert_import_does_not_load("proofmesh.verifier_modules", ("proofmesh.verifier", "proofmesh.verifier_inventory"))
+
+
+def test_verifier_pool_import_does_not_load_compiler_modules():
+    _assert_import_does_not_load("proofmesh.verifier_pool", FORBIDDEN)
+
+
+def test_import_gap_import_does_not_load_verifier():
+    _assert_import_does_not_load("proofmesh.import_gap", ("proofmesh.verifier",))
+
+
+def test_server_import_does_not_load_compiler_modules():
+    _assert_import_does_not_load("proofmesh.server", FORBIDDEN)

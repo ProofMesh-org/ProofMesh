@@ -12,7 +12,6 @@ from urllib.request import Request, HTTPRedirectHandler
 from .db import ProofMeshDB
 from .http_transport import build_opener
 from .service import MODULE, ProofMeshService, module_names, proposition, task_identifier
-from .verifier import Verifier
 
 
 def normalize_goldbach_statement(statement):
@@ -60,8 +59,9 @@ def main(argv=None):
                                        if key in child} for child in skeleton["child_specs"]]
         payload.update(glue_proof=skeleton.get("glue_proof"), helpers=skeleton.get("glue_helpers", ""))
     if args.db:
+        from .executor import local_verifier
         with closing(ProofMeshDB(args.db)) as db:
-            ProofMeshService(db, Verifier(args.verifier_backend)).create_task(**payload)
+            ProofMeshService(db, local_verifier(args.verifier_backend)).create_task(**payload)
     else:
         if urlsplit(args.url).scheme not in ("http", "https"):
             raise ValueError("--url must be an http(s) endpoint")
