@@ -549,3 +549,26 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 使用 `proofmesh maintenance status --db "$PROOFMESH_DATABASE_URL"` 检查状态，恢复时运行 `proofmesh maintenance off --db "$PROOFMESH_DATABASE_URL"`。
 成员客户端的 `proofmesh-mcp-stdio --url ...` 会把该状态返回为 JSON-RPC `-32012`，并在
 `error.data` 中保留 `host_maintenance`。
+
+## 历史 SQLite 黑板一次性迁移到 PostgreSQL
+
+旧版 SQLite 黑板文件（如 `team.sqlite3`）迁移至 PostgreSQL 16 时，应先停止旧 Host 写入，再使用仓库内置的一次性迁移与全表校验脚本 `scripts/migrate_sqlite_to_pg.py` 完成导入与核验。脚本以严格只读方式打开 SQLite（`file:...?mode=ro`）并执行 `PRAGMA integrity_check`，通过 `proofmesh/migrations.py` 初始化目标库结构与 `schema_migrations` 校验和（同时满足 Python Host 与 Rust `pm-host` 启动检查），在单事务内按外键拓扑顺序（含自引用表父行优先）迁移数据并重置全部 `SERIAL`/`IDENTITY` 序列，提交后再逐表比对行数与规范化 SHA-256 校验和。
+
+```sh
+# 1. 预检（不写入 PostgreSQL）：检查 SQLite 完整性、表/列差异与行数
+python scripts/migrate_sqlite_to_pg.py --sqlite /var/lib/proofmesh/team.sqlite3 --database-url "$PROOFMESH_DATABASE_URL" --dry-run
+
+# 2. 执行一次性原子迁移与全表校验（可选导入旧版 Goldbach JSON sidecar 并输出脱敏报告）
+python scripts/migrate_sqlite_to_pg.py \
+  --sqlite /var/lib/proofmesh/team.sqlite3 \
+  --database-url "$PROOFMESH_DATABASE_URL" \
+  --legacy-state-dir /var/lib/proofmesh \
+  --json-report /var/lib/proofmesh/migration-report.json
+
+# 3. 独立只读复核（不修改 PostgreSQL）：复核行数、SHA-256、序列水位与 schema_migrations
+python scripts/migrate_sqlite_to_pg.py --sqlite /var/lib/proofmesh/team.sqlite3 --database-url "$PROOFMESH_DATABASE_URL" --verify-only
+```
+
+- **默认防覆盖保护**：若目标 PostgreSQL 非空（`schema_migrations` 除外），脚本默认拒绝执行；仅在确认可清空重导时显式追加 `--truncate`。
+- **旧快照兼容**：缺少新版 PostgreSQL 表（如 `runtime_settings`、`verifier_admission_challenges`）或带默认值的新列（如 `seq`、`exploration_events.model_id`）时自动按列交集补齐默认值，并在报告中记录多余列与旧版 `verifier_admissions.tier` 映射。
+- **凭据脱敏**：日志与 `--json-report` 输出均自动将 DSN 中的密码脱敏为 `***`。
