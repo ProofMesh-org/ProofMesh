@@ -870,7 +870,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                         }
                     })
                     .collect();
-                candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
                 if let Some((_, jid, sub_id)) = candidates.into_iter().next() {
                     (node.lease_epoch, sub_id, Some(jid))
                 } else {
