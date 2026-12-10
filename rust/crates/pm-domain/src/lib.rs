@@ -112,8 +112,10 @@ mod tests {
     }
 }
 
+mod proof;
 mod queue;
 mod records;
+pub use proof::*;
 pub use queue::*;
 pub use records::*;
 
