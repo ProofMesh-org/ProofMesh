@@ -43,12 +43,11 @@ def clock(monkeypatch):
     return wall
 
 
-def test_missing_docker_and_legacy_uncompiled_results_are_operational(db, tmp_path, monkeypatch):
-    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+def test_missing_compiler_and_legacy_uncompiled_results_are_operational(db, tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
-    compiler = Verifier("lean", project_dir=tmp_path, l1_sandbox="docker", l1_image="fixture:lean")
+    compiler = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True)
     result = compiler.verify(SOURCE, SIGNATURE)
-    assert "docker" in result.diagnostic and not result.compiler_checked
+    assert "lake" in result.diagnostic.lower() and not result.compiler_checked
     assert (result.execution_class, result.retryable, result.counts_toward_job_outcome) == ("ENV_FAULT", True, False)
     pool = RemoteVerifier(db, "lean")
     pool.record_heartbeat("legacy", **LEAN_HEARTBEAT)

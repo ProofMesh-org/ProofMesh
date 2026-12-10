@@ -19,7 +19,7 @@ from proofmesh.merger import merge_task, obligation
 from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS, tools_for_role
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
-from proofmesh.verifier import Verifier, build_l2_command
+from proofmesh.verifier import Verifier
 
 
 # Expected discovery with exploration and agent approval disabled.
@@ -250,33 +250,32 @@ def test_namespaces_hoist_imports_and_normalize():
 
 def test_real_backend_and_l2_command(monkeypatch, tmp_path):
     calls = []
+
     def fake_run(cmd, **kwargs):
         calls.append((cmd, kwargs))
-        path = Path(cmd[-1]) if cmd[0] == "lake" else Path(next(s for s in cmd if s.startswith("type=bind")).split(",")[1][4:])
-        assert "theorem goal : True" in path.read_text()
+        assert "theorem goal : True" in Path(cmd[-1]).read_text()
         kwargs["output"].write(b"'goal' does not depend on any axioms\n")
         return 0, 128.5
+
     monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
-    v = Verifier("lean", project_dir=tmp_path, l2_image="proofmesh-local", l1_sandbox="none", unsafe_host_l1=True)
+    v = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True)
     sig = "theorem goal : True"
     assert not v.verify(sig + " := by sorry", sig).ok and not calls
     assert v.verify(sig + " := by trivial", sig).compiler_checked
     assert v.preflight(sig + " := by trivial", sig).compiler_checked
-    (local, local_args), (docker, docker_args) = calls
+    (local, local_args), (heavy, heavy_args) = calls
+    # L1 and L2 both run `lake env lean` in this process; only their budgets differ.
     assert local[:3] == ["lake", "env", "lean"] and "-DmaxHeartbeats=400000" in local
+    assert heavy[:3] == ["lake", "env", "lean"]
     assert v.verify(sig + " := by trivial", sig).peak_rss_mb == 128.5
-    assert local_args["timeout"] == 180 and docker_args["timeout"] >= 900
-    command = " ".join(docker)
-    for option in ("--network none", "--read-only", "--pids-limit 128", "--cpus 6",
-                   "--memory 12g --memory-swap 12g", "--ulimit fsize=268435456:268435456",
-                   "--kill-after=10", "--cap-drop ALL"):
-        assert option in command
-    assert float(docker[docker.index("--kill-after=10") + 1]) == docker_args["timeout"] - 30
-    assert build_l2_command(tmp_path / "proof.lean", "pinned")[0] == "docker"
+    assert local_args["timeout"] == 180 and heavy_args["timeout"] >= 900
+    for command in (local, heavy):
+        assert "-M" in command and "-j" in command
+        assert all(not arg.startswith("--kill-after=") for arg in command)
 
 
 def test_unavailable_preflight_preserves_merged_artifact(tmp_path, monkeypatch):
-    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
     db = ProofMeshDB(tmp_path / "test.sqlite3")
     try:
         svc = ProofMeshService(db, Verifier("mock"))
@@ -285,7 +284,7 @@ def test_unavailable_preflight_preserves_merged_artifact(tmp_path, monkeypatch):
         svc.submit_proof("root", "prover", "by trivial")
         result = svc.run_preflight("toy")
         assert not result["ok"] and result["guard_ok"]
-        assert "PROOFMESH_L2_IMAGE" in result["lean_error_digest"]
+        assert "lake" in result["lean_error_digest"].lower()
         assert result["execution_class"] == "ENV_FAULT" and result["retryable"]
         assert svc.get_merged_proof("toy")["status"] == "MERGED"
         assert db.conn.execute("SELECT COUNT(*) FROM verifications WHERE tier='L2'").fetchone()[0] == 1

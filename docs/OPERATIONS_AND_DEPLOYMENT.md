@@ -188,7 +188,7 @@ proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-conc
 ```
 
 - L2 默认进入 `LONG` 队列，L1 和公理审计默认进入 `SHORT`。Host 可用 `PROOFMESH_LONG_SOURCE_BYTES` 或 `PROOFMESH_LONG_IMPORT_COUNT` 将达到阈值的作业归入 `LONG`，默认值 `0` 关闭对应阈值。Worker 可用 `--classes SHORT,LONG` 声明接收的队列，并用 `--reserve-short-slot` 为短作业保留一个并发槽。
-- 需要自动补建模块的可信节点可用 `--baseline-policy` 指定与 Host 一致的准入策略，并配置策略允许的本地 Docker 镜像。Worker 在基线内构建缺少的模块，验证产物后通过心跳更新库存。仅用于校验基线的节点可加 `--no-build`。Host 的 `PROOFMESH_BUILD_LEASE_TTL` 默认为 3600 秒。
+- 需要自动补建模块的可信节点可用 `--policy` 指定与 Host 一致的准入策略，并配置策略允许的本地 Docker 镜像。Worker 在基线内构建缺少的模块，验证产物后通过心跳更新库存。仅用于校验基线的节点可加 `--no-build`。Host 的 `PROOFMESH_BUILD_LEASE_TTL` 默认为 3600 秒。
 - Host 的 `PROOFMESH_AUTHORITATIVE_REPLICAS` 默认为 `1`。设为 `2` 后，正式校验需要两个不同成员在获准环境中独立完成。可用 `PROOFMESH_LEASE_COOLDOWN_SECONDS` 设置租约过期后节点的冷却时长，默认值为 `0`。管理员看板展示队列等待时间及构建诊断。
 - 小内存节点默认共用一个编译槽。若 Host 和 Worker 由独立的 systemd 单元运行，请在两个环境文件中将 `PROOFMESH_COMPILE_LOCK_PATH` 指到同一个可写的共享路径，避开各自的 `PrivateTmp`。Worker 可用内存低于 3 GiB 时停止领新作业，连续三次采样达到 3.5 GiB 后恢复。心跳和校验回执分别保留内存压力状态和编译内存证据。
 - 成员可用 `proofmesh-client verifiers --url "$BASE"` 或看板查看节点状态、槽位与排队数。远程 L2 需 Host 加 `--remote-l2`，且至少一台可信 Worker 配置预装镜像 `PROOFMESH_L2_IMAGE`。[独立验证节点指南](ROLE_GUIDES.md#独立验证节点)
@@ -197,14 +197,14 @@ proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-conc
 
 Lean Host 默认读取数据库旁的 `trusted_modules.json`，也可用 `--trusted-module-registry` 指定路径。扩展导入需要预先通过运维侧 `proofmesh audit-module MODULE --project DIR --baseline-id ID --profile basic|heavy --registry trusted_modules.json --artifact-dir DIR`。任务冻结已审计的传递依赖和签名索引。保留历史任务引用的产物目录，并让 Host 服务账号读取该目录及清单。
 
-构建 `heavy` 镜像时，用 `--target heavy --build-context prewarmed=DIR` 提供按 Lean 模块路径排列的审计产物及配套文件。Host 策略的 `image_profiles` 以获准镜像的完整 OCI 摘要为键，值包含 `profile`、`baseline_id` 和 `prewarmed_modules`，其中模块条目采用 `MODULE@build_sha256`。设置 `image_profiles_version: 1`，并在 `worker_bindings` 中以 Worker ID 绑定 `member_id`、L1 `image` 和可选的 `l2_image`。Worker 通过 `--baseline-policy` 加载对应的基线策略。
+构建 `heavy` 镜像时，用 `--target heavy --build-context prewarmed=DIR` 提供按 Lean 模块路径排列的审计产物及配套文件。Host 策略的 `image_profiles` 以获准镜像的完整 OCI 摘要为键，值包含 `profile`、`baseline_id` 和 `prewarmed_modules`，其中模块条目采用 `MODULE@build_sha256`。设置 `image_profiles_version: 1`，并在 `worker_bindings` 中以 Worker ID 绑定 `member_id`、L1 `image` 和可选的 `l2_image`。Worker 通过 `--policy` 加载对应的基线策略。
 
 ```sh
 proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
 proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --backend lean --only-own
 ```
 
-- `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_image`、`l1_memory_limit`、`unsafe_host_l1` 等字段（CLI 参数优先于配置文件）。
+- `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_memory_limit`、`tier`、`sandbox_external` 等字段（CLI 参数优先于配置文件）。
 
 ### Verifier 节点自检与冷静期
 
@@ -292,10 +292,10 @@ sha256sum "$LAKE_PROJECT/lake-manifest.json"
 
 ```sh
 proofmesh serve --verifier-mode remote --verifier-backend lean --verifier-admission-policy policy.json
-proofmesh verifier-worker --url "$BASE" --admission auto
+proofmesh verifier-worker --url "$BASE" --admission
 ```
 
-准入 Worker 验证镜像摘要、项目版本标签、工具链与锁文件，再编译策略中的每组导入。修改探针定义后，Worker 会用新基线重新准入。该模式提供共享草稿验证。正式提交及公理审计由部署者运行的受信 Worker 处理，可给其配置同一个镜像的摘要作为 `--l1-image`，需要 L2 时同样配置 `--l2-image`。高级档和 KProof 取件由下文的 Goldbach 策略提供。
+准入 Worker 验证镜像摘要、项目版本标签、工具链与锁文件，再编译策略中的每组导入。修改探针定义后，Worker 会用新基线重新准入。该模式提供共享草稿验证。正式提交及公理审计由部署者运行的受信 Worker 处理，可给其以 `--tier heavy` 启动以领取 L2 与证书作业。高级档和 KProof 取件由下文的 Goldbach 策略提供。
 
 ### Goldbach 团队基线与三档准入
 
@@ -335,21 +335,21 @@ proofmesh verifier-worker --url "$BASE" --admission auto
 
    ```sh
    proofmesh verifier-worker --url "$BASE" --worker-id member-box --backend lean \
-     --l1-sandbox docker --l1-image "$TEAM_IMAGE_DIGEST" --admission shared
+     --sandbox-external --tier heavy --admission
    proofmesh verifier-check generated.lean --image "$TEAM_IMAGE_DIGEST" --draft
    ```
 
-   部署支持 `--admission auto` 的 Worker 后，可从新版邀请页复制命令，或直接运行：
+   部署支持 `--admission` 的 Worker 后，可从新版邀请页复制命令，或直接运行：
 
    ```sh
-   proofmesh verifier-worker --url "$BASE" --admission auto
+   proofmesh verifier-worker --url "$BASE" --admission
    ```
 
    启动时如果 Host 暂时返回 HTTP 503，或连接被拒绝、超时，Worker 会退避重试准入。按 Ctrl+C 可停止等待。
 
    启动器使用 Verifier 令牌和 Host 批准的镜像，默认给本机实例生成随机身份并持久化到 `~/.config/proofmesh/verifier.instance-id`。同机运行多个实例时，用 `--instance-file` 为每个实例指定不同的文件；容器重启时保留各自的文件。需要沿用已有授权时传入原来的 `--worker-id`。节点以普通档加入。管理员在 **远程验证节点** 表格中选中该机器，点击 **设为高级**。在线的 auto Worker 下次刷新授权时自动执行额外的 KProof 探针，面板从 **已授权 · 待探针** 变为 **高级 · 已准入**。高级探针失败或准入窗口过短时，auto Worker 继续用普通档验证，并定期重试升级。撤销立即停止该实例的证书权限。Host 配置 `--admin-settings-file` 可在重启后保留面板授权。
 
-   运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --admission advanced --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
+   运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --tier heavy --admission --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
 
 更新策略时以原子替换文件的方式发布新基线和镜像列表，新认领要重新探针。自动选镜像的 Worker 在旧镜像被移出批准列表后先停止领新任务，等在途任务结束，再用新镜像重新准入。显式指定镜像的 Worker 沿用原配置。有效的旧租约可按原基线收尾。把镜像明确加入 `revoked_images` 会立即拒绝其会话的认领、续租和写回。面板授权优先于策略文件的 `advanced_workers`，按成员和 Worker ID 生效。探针基于成员宿主机诚实这一假设，用于发现配置错误。
 

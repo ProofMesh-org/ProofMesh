@@ -99,9 +99,9 @@ class CertificateQueue:
                      (task_id, merge_version, source_digest(source), policy.baseline_id, json.dumps(policy.baseline), now, *plan))
 
     def schedule(self, conn, task_id, merge_version, source):
-        policy = self.pool.policy()
-        if policy.goldbach:
-            self._schedule(conn, task_id, merge_version, source, policy, time.time())
+        # Every merged Lean task now queues a certificate: the Worker's own heavy
+        # image runs the export locally, so there is no separate Goldbach policy gate.
+        self._schedule(conn, task_id, merge_version, source, self.pool.policy(), time.time())
 
     def claim(self, worker_id, *, member_id, session, paused=False, instance_id=None):
         with self.db.transaction() as conn:

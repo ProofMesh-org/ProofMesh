@@ -224,7 +224,7 @@ def layout(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(local_config, "DEFAULT_CONFIG_PATHS", [home / ".config/proofmesh/verifier.json"])
-    for key in (*local_config.PATH_KEYS, "verifier_config", "l2_image"):
+    for key in (*local_config.PATH_KEYS, "verifier_config", "l2_image", "image_tier"):
         monkeypatch.delenv("PROOFMESH_" + key.upper(), raising=False)
     monkeypatch.delenv("GOLDBACH_REPO", raising=False)
     return dict(lean_project=project, lean_bin=lean_bin, goldbach_repo=repo, toolkit_dir=toolkit, mathlib_cache=cache)
@@ -423,16 +423,28 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
 
     cfg_path = tmp_path / "verifier.json"
     cfg_path.write_text(
-        '{"backend":"lean","l1_sandbox":"docker","l1_image":"pinned:l1","l1_memory_limit":"6g","unsafe_host_l1":false}\n',
+        '{"backend":"lean","l1_sandbox":"bwrap","l1_memory_limit":"6g","tier":"heavy","sandbox_external":true}\n',
         encoding="utf-8",
     )
     if os.name != "nt":
         cfg_path.chmod(0o600)
     loaded = local_config.load_verifier_config(cfg_path, auto_discover=False)
-    assert loaded["l1_sandbox"] == "docker"
-    assert loaded["l1_image"] == "pinned:l1"
+    assert loaded["l1_sandbox"] == "bwrap"
+    assert loaded["tier"] == "heavy"
     assert loaded["l1_memory_limit"] == "6g"
-    assert loaded["unsafe_host_l1"] is False
+    assert loaded["sandbox_external"] is True
+    # BRK-14: the image digest keys and the old sandbox flag are gone; a config
+    # that still carries them must fail loudly instead of being half-applied.
+    for retired, hint in (
+        ('{"l1_image":"pinned:l1"}', "l1_image"),
+        ('{"l2_image":"pinned:l2"}', "l2_image"),
+        ('{"unsafe_host_l1":false}', "sandbox_external"),
+        ('{"baseline_policy":"policy.json"}', "policy"),
+    ):
+        cfg_path.write_text(retired, encoding="utf-8")
+        with pytest.raises(ValueError, match=None) as exc:
+            local_config.load_verifier_config(cfg_path, auto_discover=False)
+        assert "removed verifier config fields" in str(exc.value) and hint in str(exc.value)
 
     for bad_json, match in (
         ('{"l1_sandbox":"invalid"}', "l1_sandbox"),
@@ -441,6 +453,8 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
         # A non-string toolchain is a structural error; an unparseable string is
         # tolerated and reported by toolchain.expected instead (see above).
         ('{"lean_toolchain": 440}', "lean_toolchain"),
+        ('{"sandbox_external":"yes"}', "sandbox_external"),
+        ('{"tier":"gpu"}', "tier"),
     ):
         cfg_path.write_text(bad_json, encoding="utf-8")
         with pytest.raises(ValueError, match=match):
@@ -470,21 +484,21 @@ def test_config_file_accepts_and_tolerates_the_toolchain_override(tmp_path):
         local_config.load_verifier_config(config)
 
 
-def test_config_permissions_cover_unsafe_host_l1_and_parent_ownership(tmp_path, monkeypatch):
+def test_config_permissions_cover_sandbox_external_and_parent_ownership(tmp_path, monkeypatch):
     home = tmp_path / "home"
     config = home / ".config/proofmesh/verifier.json"
     config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({"unsafe_host_l1": True}))
+    config.write_text(json.dumps({"sandbox_external": True}))
     monkeypatch.setenv("HOME", str(home))
     if os.name != "posix":
         # Windows carries no POSIX permission bits, so the loader must not reject the file.
-        assert local_config.load_verifier_config(config, auto_discover=False)["unsafe_host_l1"] is True
+        assert local_config.load_verifier_config(config, auto_discover=False)["sandbox_external"] is True
         return
     config.chmod(0o644)
     with pytest.raises(ValueError, match="private"):
         local_config.load_verifier_config(config, auto_discover=False)
     config.chmod(0o600)
-    assert local_config.load_verifier_config(config, auto_discover=False)["unsafe_host_l1"] is True
+    assert local_config.load_verifier_config(config, auto_discover=False)["sandbox_external"] is True
     # A group-writable ~/.config lets an attacker replace the whole proofmesh directory.
     (home / ".config").chmod(0o770)
     with pytest.raises(ValueError, match="group/other writable"):
@@ -503,7 +517,7 @@ def test_config_permissions_check_the_symlink_directory_too(tmp_path, monkeypatc
     target_dir = home / ".config/proofmesh"
     target_dir.mkdir(parents=True)
     target = target_dir / "verifier.json"
-    target.write_text(json.dumps({"unsafe_host_l1": True}))
+    target.write_text(json.dumps({"sandbox_external": True}))
     target.chmod(0o600)
     link_dir = tmp_path / "links"
     link_dir.mkdir()
@@ -514,7 +528,7 @@ def test_config_permissions_check_the_symlink_directory_too(tmp_path, monkeypatc
     monkeypatch.setenv("HOME", str(home))
     # Both directories private: the symlinked config still loads, so the check cannot simply
     # reject every symlink.
-    assert local_config.load_verifier_config(link, auto_discover=False)["unsafe_host_l1"] is True
+    assert local_config.load_verifier_config(link, auto_discover=False)["sandbox_external"] is True
     # The link's directory becomes group-writable, so another user can swap the link itself.
     link_dir.chmod(0o770)
     with pytest.raises(ValueError, match="group/other writable"):

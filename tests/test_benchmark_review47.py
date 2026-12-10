@@ -302,8 +302,8 @@ def test_environment_blocked_zero_invocations(origin):
 @pytest.mark.parametrize("code, log, expected, invoked", [
     (1, b"lake: package unavailable\n", "ERROR", None),
     (124, b"lake: downloading\n", "TIMEOUT", None),
-    (137, b"", "ERROR", None),
-    (-9, b"", "ERROR", None),
+    (137, b"", "RESOURCE_LIMIT", None),
+    (-9, b"", "RESOURCE_LIMIT", None),
     (1, b"Proof.lean:2:1: error: invalid import\n", "COMPILE_FAILED", True),
     (0, b"'root' does not depend on any axioms\n", "VERIFIED", True),
     (0, b"lake finished\n", "ERROR", None),
@@ -467,8 +467,13 @@ def test_failed_binding_publication_can_be_retried(tmp_path, monkeypatch):
     assert benchmark.bind_run(directory, {"cost": 2}) == first
 
 
-@pytest.mark.parametrize("code", [-9, -15, 137, 143])
-def test_unexplained_process_termination_is_not_proof_or_resource_failure(monkeypatch, code):
+@pytest.mark.parametrize(("code", "status"), [
+    (-9, "RESOURCE_LIMIT"),  # SIGKILL is the portable OOM signal
+    (137, "RESOURCE_LIMIT"),  # shell-style OOM/sandbox kill
+    (-15, "ERROR"),  # SIGTERM is a supervisor budget event, not OOM
+    (143, "ERROR"),
+])
+def test_process_termination_is_only_a_resource_failure_for_oom_signals(monkeypatch, code, status):
     def compiler(command, *, output, on_invoke, **_):
         on_invoke(command)
         output.write(b"'root' depends on axioms: [propext]\n")
@@ -477,7 +482,7 @@ def test_unexplained_process_termination_is_not_proof_or_resource_failure(monkey
     monkeypatch.setattr(verifier_module, "run_compiler", compiler)
     verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
     result = verifier.verify_module("theorem root : True := True.intro", declarations=["root"], allowed_imports=[])
-    assert result["status"] == "ERROR"
+    assert result["status"] == status
     assert result["exit_code"] == code and result["compiler_invoked"] is True
     assert not result["compiler_checked"]
     assert result["axioms"] == {"root": ["propext"]}
@@ -985,7 +990,7 @@ def test_duplicate_json_keys_rejected_even_in_nested_metadata(tmp_path, capsys):
     ("guard", "GUARD_REJECTED"), ("preflight", "ENV_BLOCKED"),
     ("spawn", "ENV_BLOCKED"), ("launcher_failure", "ERROR"),
     ("timeout_dependency", "TIMEOUT"), ("timeout_lean", "TIMEOUT"),
-    ("signal", "ERROR"), ("io", "ERROR"), ("candidate", "COMPILE_FAILED"),
+    ("signal", "RESOURCE_LIMIT"), ("io", "ERROR"), ("candidate", "COMPILE_FAILED"),
     ("root", "ROOT_MISSING"), ("contract", "CONTRACT_MISMATCH"),
     ("semantic", "SEMANTIC_REVIEW_REQUIRED"), ("truncated", "COMPILE_FAILED"),
     ("audit", "AUDIT_FAILED"), ("success", "STRICT_PASS"),

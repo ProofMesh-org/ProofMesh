@@ -1,4 +1,5 @@
 import pytest
+from pathlib import Path
 from proofmesh.guard import check_lean_source
 from proofmesh.merger import obligation, diagnostic_locations
 
@@ -52,7 +53,7 @@ def test_member_receives_raw_compiler_path_and_mapped_location(tmp_path, monkeyp
     from proofmesh.service import ProofMeshService
 
     with closing(ProofMeshDB(tmp_path / "test.db")) as db:
-        monkeypatch.setattr(verifier.Verifier, "resolve_l1_sandbox", lambda self: "docker")
+        monkeypatch.setattr(verifier.Verifier, "resolve_compile_sandbox", lambda self: "docker")
         svc = ProofMeshService(db, verifier.Verifier("lean", l1_sandbox="docker", l1_image="test-image"))
         with monkeypatch.context() as setup:
             setup.setattr(svc.verifier, "_compile", lambda *args, **kwargs: ([], True, None))
@@ -60,11 +61,10 @@ def test_member_receives_raw_compiler_path_and_mapped_location(tmp_path, monkeyp
             svc.claim_node("root", "alice", model_id="gpt-5.4")
         raw = {}
         def compiler(cmd, *, output, **kwargs):
-            assert cmd[-1] == "/proof.lean"
-            source = next(item.split(":/proof.lean:")[0] for item in cmd if ":/proof.lean:" in item)
-            from pathlib import Path
-            line = next(i for i, text in enumerate(Path(source).read_text().splitlines(), 1) if "badTerm" in text)
-            raw["text"] = f"/proof.lean:{line}:8: error: unknown identifier"
+            assert cmd[:3] == ["lake", "env", "lean"] and kwargs["local"] is True
+            source = Path(cmd[-1])
+            line = next(i for i, text in enumerate(source.read_text().splitlines(), 1) if "badTerm" in text)
+            raw["text"] = f"{source}:{line}:8: error: unknown identifier"
             output.write(raw["text"].encode())
             return 1, None
         monkeypatch.setattr(verifier, "run_compiler", compiler)

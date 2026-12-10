@@ -15,14 +15,25 @@ from . import toolchain
 
 DEFAULT_CONFIG_PATHS = [Path.home() / ".config/proofmesh/verifier.json"]
 CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
+TIER_ENV = "PROOFMESH_IMAGE_TIER"
+TIERS = ("basic", "heavy")
 PATH_KEYS = ("lean_project", "lean_bin", "goldbach_repo", "toolkit_dir")
 REPO_MARKERS = ("tools/goldbach.py", ".github/scripts/outside-guard.mjs")
 TOOLKIT_MARKERS = ("scripts/check_guards.py",)
-PRIVATE_CONFIG_KEYS = {"token", "unsafe_host_l1"}
-CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir",
-               "l1_sandbox", "l1_image", "l1_memory_limit", "unsafe_host_l1", "l2_image",
+PRIVATE_CONFIG_KEYS = {"token", "sandbox_external"}
+CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir", "policy",
+               "l1_sandbox", "l1_memory_limit", "sandbox_external", "tier",
                "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval",
                "only_own", "selfcheck_interval", toolchain.CONFIG_KEY}
+# verifier.json conformance (BRK-14): the image is the deployment environment, so
+# the digest and host-unsandboxed-image keys are gone.  Rejecting them beats
+# silently ignoring a setting an operator still believes in.
+RETIRED_CONFIG_KEYS = {
+    "l1_image": "the Worker image is the deployment environment; use tier",
+    "l2_image": "the Worker image is the deployment environment; use tier",
+    "unsafe_host_l1": "renamed sandbox_external (the outer deployment isolates the Worker)",
+    "baseline_policy": "renamed policy",
+}
 
 
 def write_private_json(path, changes):
@@ -94,10 +105,16 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
         raise ValueError(str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise ValueError(f"cannot read verifier JSON config at {path}") from exc
-    if not isinstance(config, dict) or config.keys() - CONFIG_KEYS:
+    if not isinstance(config, dict):
+        raise ValueError("expected a verifier config object with supported keys")
+    retired = sorted(config.keys() & RETIRED_CONFIG_KEYS.keys())
+    if retired:
+        details = "; ".join(f"{key}: {RETIRED_CONFIG_KEYS[key]}" for key in retired)
+        raise ValueError("removed verifier config fields (" + details + ")")
+    if config.keys() - CONFIG_KEYS:
         raise ValueError("expected a verifier config object with supported keys")
     if PRIVATE_CONFIG_KEYS & config.keys() and not private:
-        raise ValueError("verifier config containing a token or unsafe_host_l1 must be private (chmod 600)")
+        raise ValueError("verifier config containing a token or sandbox_external must be private (chmod 600)")
     for key, value in config.items():
         if key in ("max_concurrency", "l1_timeout", "l2_timeout"):
             valid = type(value) is int and value >= 1
@@ -106,7 +123,7 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
         elif key in ("poll_wait", "heartbeat_interval"):
             valid = type(value) in (int, float) and math.isfinite(value)
             valid = valid and (0 <= value <= 30 if key == "poll_wait" else value > 0)
-        elif key in ("only_own", "unsafe_host_l1"):
+        elif key in ("only_own", "sandbox_external"):
             valid = type(value) is bool
         else:
             valid = isinstance(value, str) and bool(value.strip())
@@ -114,6 +131,8 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
             raise ValueError(f"invalid verifier config field {key}")
     if "backend" in config and config["backend"] not in ("lean", "mock"):
         raise ValueError("invalid verifier backend")
+    if "tier" in config and config["tier"] not in TIERS:
+        raise ValueError("invalid verifier tier")
     if "l1_sandbox" in config and config["l1_sandbox"] not in ("auto", "docker", "bwrap", "none"):
         raise ValueError("invalid verifier l1_sandbox")
     if "l1_memory_limit" in config:
@@ -242,12 +261,19 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
     return {**paths, "sources": sources, "mathlib_cache": mathlib_cache(project) if project else None}
 
 
-def add_local_options(parser):
+def add_local_options(parser, *, images=True):
+    """Add shared discovery options.
+
+    ``images`` stays enabled for the legacy operator surfaces that still choose a
+    container image; the Worker drops the image options because its own image is
+    the deployment environment.
+    """
     parser.add_argument("--config", type=Path)
     parser.add_argument("--no-auto-discover", action="store_true")
     parser.add_argument("--lean-project", "--project-dir", type=Path)
     parser.add_argument("--lean-bin", type=Path)
-    parser.add_argument("--l2-image")
+    if images:
+        parser.add_argument("--l2-image")
     parser.add_argument("--goldbach-repo", type=Path)
     parser.add_argument("--toolkit-dir", type=Path)
 
@@ -277,11 +303,18 @@ def resolve_local_paths(args, config, *, expected_toolchain=None):
     return paths
 
 
-def add_l1_options(parser):
+def add_l1_options(parser, *, images=True, external="unsafe-host-l1"):
+    """Add the L1 sandbox options.
+
+    The Worker passes ``images=False, external="sandbox-external"``: its image is
+    the sandbox and the outer deployment is what isolates it (BRK-1/BRK-7).  The
+    remaining operator surfaces keep the historical spelling until they migrate.
+    """
     parser.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
-    parser.add_argument("--l1-image")
+    if images:
+        parser.add_argument("--l1-image")
     parser.add_argument("--l1-memory-limit")
-    parser.add_argument("--unsafe-host-l1", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--" + external, action=argparse.BooleanOptionalAction, default=None)
 
 
 def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=False):

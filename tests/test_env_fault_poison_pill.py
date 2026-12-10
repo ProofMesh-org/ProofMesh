@@ -142,16 +142,19 @@ def test_docker_root_probe_uses_compile_image(monkeypatch, returncode, expected)
     assert "/project/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean" in commands[0]
 
 
-def test_worker_advertises_root_package_check(monkeypatch):
+def test_worker_no_longer_advertises_root_package_check(monkeypatch):
+    """DEL-17: the always-true capability constants were removed from the heartbeat."""
     payloads = []
     monkeypatch.setattr(VerifierWorker, "_post", lambda self, path, payload, **kwargs: payloads.append(payload) or {})
     monkeypatch.setattr("proofmesh.worker.project_inventory", lambda *args, **kwargs: {})
     worker = VerifierWorker("http://127.0.0.1:1", backend="lean", l1_sandbox="none",
-                            unsafe_host_l1=True, selfcheck_interval=0)
+                            sandbox_external=True, selfcheck_interval=0)
 
     worker._send_heartbeat()
 
-    assert payloads[0]["capabilities"]["root_package_check"] is True
+    capabilities = payloads[0]["capabilities"]
+    assert "root_package_check" not in capabilities
+    assert "trusted_module_profiles" not in capabilities
 
 
 def test_host_reclassifies_legacy_missing_import_from_worker_inventory(db):

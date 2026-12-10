@@ -110,7 +110,7 @@ def test_bwrap_requires_effective_scope(monkeypatch):
 
 
 def test_export_requires_explicit_host_opt_in(monkeypatch, capsys, tmp_path):
-    monkeypatch.setenv("PROOFMESH_UNSAFE_HOST_L1", "1")
+    monkeypatch.setenv("PROOFMESH_SANDBOX_EXTERNAL", "1")
     monkeypatch.delenv("PROOFMESH_LEAN_BIN", raising=False)
     monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
     source = "theorem exported : True := by trivial"
@@ -127,9 +127,10 @@ def test_export_requires_explicit_host_opt_in(monkeypatch, capsys, tmp_path):
     args = ["export-merged", "task", "--db", str(tmp_path / "board"), "--check-axioms", "--out", str(target)]
     for mode in ([], ["--l1-sandbox", "none"]):
         assert cli.main(args + mode) == 1
-        assert "--unsafe-host-l1" in capsys.readouterr().err
+        error = capsys.readouterr().err
+        assert "--sandbox-external" in error or "--unsafe-host-l1" in error
         assert not compiled and not target.exists()
-    assert cli.main([*args, "--unsafe-host-l1"]) == 0
+    assert cli.main([*args, "--sandbox-external"]) == 0
     assert compiled == ["none"] and target.read_text() == source
     assert "L1 sandbox: none" in capsys.readouterr().err
 
@@ -154,15 +155,15 @@ def test_real_merge_local_instance_is_invisible_to_sibling(lean436):
     assert checked.ok and checked.compiler_checked, checked.diagnostic
 
 
-def test_worker_ignores_unsafe_host_environment(monkeypatch):
-    """A leftover EnvironmentFile variable must not turn off the worker's sandbox requirement."""
-    monkeypatch.setenv("PROOFMESH_UNSAFE_HOST_L1", "1")
+def test_worker_ignores_sandbox_external_environment(monkeypatch):
+    """A leftover EnvironmentFile variable must not turn off the Worker's sandbox requirement."""
+    monkeypatch.setenv("PROOFMESH_SANDBOX_EXTERNAL", "1")
     for name in ("PROOFMESH_LEAN_BIN", "PROOFMESH_L1_IMAGE", "PROOFMESH_L2_IMAGE", "PROOFMESH_L1_SANDBOX"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
-    with pytest.raises(ValueError, match="unsandboxed L1"):
+    with pytest.raises(ValueError, match="sandbox"):
         worker.VerifierWorker("http://localhost", backend="lean")
-    explicit = worker.VerifierWorker("http://localhost", backend="lean", unsafe_host_l1=True)
+    explicit = worker.VerifierWorker("http://localhost", backend="lean", sandbox_external=True)
     assert explicit.verifier.active_sandbox == "none" and explicit.verifier.unsafe_host_l1
 
 

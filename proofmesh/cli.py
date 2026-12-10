@@ -323,11 +323,10 @@ def proposals(args):
         if listing:
             verifier = Verifier(task["backend"])
         else:
-            unsafe = bool(getattr(args, "unsafe_host_l1", False))
+            external = bool(getattr(args, "sandbox_external", False))
             verifier = Verifier(task["backend"], project_dir=getattr(args, "lean_project", None),
                                 l1_sandbox=getattr(args, "l1_sandbox", None),
-                                l1_image=getattr(args, "l1_image", None),
-                                unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe,
+                                unsafe_host_l1=external, require_l1_sandbox=not external,
                                 allow_unsafe_host_env=False)
         service = ProofMeshService(db, verifier)
         result = (service.list_replan_proposals(args.task_id, args.status) if listing
@@ -547,8 +546,8 @@ def export_merged(args):
         raise ValueError(merged["merge_error"] or f"{args.task_id} has no merged proof ({merged['status']})")
     if args.check_axioms:
         verifier = Verifier("lean", project_dir=args.lean_project, l1_sandbox=args.l1_sandbox,
-                            l1_image=args.l1_image, unsafe_host_l1=args.unsafe_host_l1,
-                            require_l1_sandbox=not args.unsafe_host_l1, allow_unsafe_host_env=False)
+                            unsafe_host_l1=args.sandbox_external,
+                            require_l1_sandbox=not args.sandbox_external, allow_unsafe_host_env=False)
         print(f"L1 sandbox: {verifier.active_sandbox}", file=sys.stderr)
         result = verifier.check_axioms(source, merged["module_name"], allowed_imports=merged["allowed_imports"])
         if not result.ok:
@@ -943,8 +942,7 @@ def main(argv=None):
                     p.add_argument("--counterexample", default="", help="counterexample supporting rejection")
                     p.add_argument("--lean-project", type=Path)
                     p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
-                    p.add_argument("--l1-image")
-                    p.add_argument("--unsafe-host-l1", action="store_true")
+                    p.add_argument("--sandbox-external", action="store_true")
                 p.set_defaults(run=proposals)
                 continue
             if group == "notes":
@@ -999,8 +997,7 @@ def main(argv=None):
             p.add_argument("--out", type=Path)
             p.add_argument("--check-axioms", action="store_true")
             p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
-            p.add_argument("--l1-image")
-            p.add_argument("--unsafe-host-l1", action="store_true")
+            p.add_argument("--sandbox-external", action="store_true")
             p.add_argument("--lean-project", type=Path)
         else:
             p.add_argument("--json", action="store_true")

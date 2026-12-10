@@ -181,9 +181,9 @@ def test_worker_keeps_other_slots_available_and_backs_off(monkeypatch, unknown_m
         monkeypatch.setattr("proofmesh.capacity.sample_memory", lambda: MemorySample(None, None))
     clock = SimpleNamespace(now=1000)
     monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    monkeypatch.setattr(verifier.Verifier, "resolve_l1_sandbox", lambda self: "docker")
-    monkeypatch.setattr(worker_module, "local_image_id", lambda image: IMAGE_ID)
-    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
+    monkeypatch.setattr(verifier.Verifier, "resolve_compile_sandbox", lambda self: "docker")
+    monkeypatch.setattr(worker_module, "local_environment_id", lambda *args, **kwargs: IMAGE_ID)
+    monkeypatch.setattr(worker_module, "local_inventory", lambda *args, **kwargs: {"modules": []})
     worker = VerifierWorker("http://localhost", backend="lean", l1_image="l1", l2_image="l2",
                             selfcheck_interval=30, max_concurrency=2)
     checks, claims = [], []
@@ -224,18 +224,15 @@ def test_worker_keeps_other_slots_available_and_backs_off(monkeypatch, unknown_m
 
 
 def test_probe_reuses_compiler_arguments_and_reads_lean_version(monkeypatch):
-    monkeypatch.setattr(verifier.Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(verifier.Verifier, "resolve_compile_sandbox", lambda self: "docker")
     compiler = verifier.Verifier("lean", l1_image="l1", l2_image="l2", l1_cpus=3)
     commands = []
 
     def run(command, *, output, **kwargs):
         commands.append(command)
-        assert not kwargs["local"]
+        assert kwargs["local"] is True
         assert kwargs["timeout"] <= 20 and kwargs["deadline"] is not None
-        assert IMAGE_ID in command
-        mount = next(arg for arg in command if "Proof.lean" in arg)
-        path = mount.removeprefix("type=bind,src=").split(",dst=")[0] if "dst=" in mount else mount.rsplit(":/proof.lean", 1)[0]
-        source = Path(path).read_text()
+        source = Path(command[-1]).read_text()
         assert source.startswith("import Lean\nimport Batteries\n") and "theorem proofMeshSelfcheck" in source
         output.write(b"ProofMeshSelfcheckLean:4.36.0\n'proofMeshSelfcheck' does not depend on any axioms\n")
         return 0, None
@@ -243,7 +240,8 @@ def test_probe_reuses_compiler_arguments_and_reads_lean_version(monkeypatch):
     monkeypatch.setattr(verifier, "run_compiler", run)
     for l2 in (False, True):
         assert compiler.check_environment(l2=l2, image_id=IMAGE_ID, imports=("Lean", "Batteries")) == ([], True, "4.36.0")
-    assert "--threads=3" in commands[0] and "--threads=6" in commands[1]
+    assert commands[0][commands[0].index("-M") + 1] == str(compiler.slot_limits(False)["memory_mb"])
+    assert commands[1][commands[1].index("-M") + 1] == str(compiler.slot_limits(True)["memory_mb"])
     assert all(set(verifier.LEAN_OPTIONS) <= set(cmd) for cmd in commands)
 
 

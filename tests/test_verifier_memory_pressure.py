@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from proofmesh import capacity, worker
 from proofmesh.capacity import GIB, CompileLock, MemoryPressure, MemorySample, sample_memory
-from proofmesh.verifier import Verifier, VerifyResult, _read_docker_usage
+from proofmesh.verifier import Verifier, VerifyResult
 
 
 def test_available_memory_respects_all_finite_cgroup_limits(tmp_path):
@@ -131,13 +131,3 @@ def test_worker_backs_off_before_claim_and_reports_evidence(monkeypatch, tmp_pat
     assert result["resource_limits"]["compile_cgroup_oom_kill"] == 1
     assert result["resource_limits"]["memory_pressure"] == dict(
         start_available_bytes=4 * GIB, end_available_bytes=2 * GIB, host_cgroup_oom_kill_delta=1)
-
-
-def test_docker_metrics_report_oom_kills(tmp_path):
-    with (tmp_path / "lean.log").open("w+b") as output:
-        output.write(b"Lean diagnostic\nMarker 1.00 1.10 1073741824 2\n")
-        usage = _read_docker_usage(output, "Marker", 150)
-        assert usage.peak_rss_mb == 1024
-        assert usage.cgroup_oom_kill == 2
-        output.seek(0)
-        assert output.read() == b"Lean diagnostic"

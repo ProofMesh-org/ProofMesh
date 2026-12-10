@@ -611,7 +611,7 @@ def test_unconfirmed_lean_execution_skips_cache(db, tmp_path):
 
 
 @pytest.mark.parametrize("trusted", [True, False], ids=["trusted-cache", "shared-sampling"])
-def test_normal_docker_l1_confirms_lease_environment(db, tmp_path, monkeypatch, trusted):
+def test_normal_lean_l1_confirms_lease_environment(db, tmp_path, monkeypatch, trusted):
     import proofmesh.verifier as verifier_module
     import proofmesh.worker as worker_module
 
@@ -624,30 +624,31 @@ def test_normal_docker_l1_confirms_lease_environment(db, tmp_path, monkeypatch, 
                           capabilities={**inventory, "kinds": ["L1"], "modules_image": IMAGE,
                                         "l1_image_id": image_id, "modules_baseline_id": pool.policy().baseline_id})
     monkeypatch.setattr(verifier_module.shutil, "which", lambda executable, **kwargs: executable)
+    monkeypatch.setattr(verifier_module.Verifier, "resolve_compile_sandbox", lambda self: "docker")
     worker = worker_module.VerifierWorker("http://127.0.0.1:1", token="token", worker_id="worker", backend="lean",
                                           l1_sandbox="docker", l1_image=IMAGE, project_dir=tmp_path)
     compiled_image = "proofmesh-mathlib:local"
     monkeypatch.setattr(worker.verifier, "compilation_image", lambda image: compiled_image)
 
-    def inspect_image(image):
-        assert image == compiled_image
+    def inspect_image(verifier):
+        # The local workspace identity replaces the sibling-image digest.
+        assert verifier is worker.verifier
         return image_id
 
-    def scan_image(image):
-        assert image == image_id
+    def scan_image(verifier):
+        assert verifier is worker.verifier
         return inventory
 
     def compile_in_docker(command, *, output, **kwargs):
-        assert command[:2] == ["docker", "run"]
-        assert image_id in command
+        assert command[:3] == ["lake", "env", "lean"] and kwargs["local"] is True
         if trusted:
             output.write(b"'proofMeshCheck' does not depend on any axioms\n")
         else:
             output.write(f'"{verifier_module.LEAN_START_MARKER}" : String\n'.encode())
         return 0, None
 
-    monkeypatch.setattr(worker_module, "local_image_id", inspect_image)
-    monkeypatch.setattr(worker_module, "image_inventory", scan_image)
+    monkeypatch.setattr(worker_module, "local_environment_id", inspect_image)
+    monkeypatch.setattr(worker_module, "local_inventory", scan_image)
     monkeypatch.setattr(verifier_module, "run_compiler", compile_in_docker)
     source = "import Mathlib\n" + SOURCE
 
@@ -690,7 +691,7 @@ def test_worker_rejects_execution_environment_drift(monkeypatch, platform_name):
                                           l1_sandbox="none", unsafe_host_l1=True)
     assert worker.verifier.active_sandbox == "none"
     monkeypatch.setattr(worker, "_job_overlays", lambda job, stack: ([], "sha256:" + "1" * 64))
-    monkeypatch.setattr(worker_module, "image_inventory", lambda image_id: {
+    monkeypatch.setattr(worker_module, "local_inventory", lambda *args, **kwargs: {
         "toolchain": BASELINE["lean_toolchain"], "module_builds": []})
     monkeypatch.setattr(worker, "_verify_job", lambda job: pytest.fail("drifted environment reached Lean"))
     job = dict(kind="L1", backend="lean", baseline_id="baseline", environment_fingerprint={

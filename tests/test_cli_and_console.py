@@ -267,7 +267,7 @@ def test_status_export_and_credits(tmp_path, blackboard, capsys, monkeypatch):
         return SimpleNamespace(ok=ok, lean_error_digest="failed audit")
     monkeypatch.setattr(Verifier, "check_axioms", audit)
     checked = [*export, "--out", str(path), "--check-axioms", "--lean-project", str(tmp_path),
-               "--l1-sandbox", "none", "--unsafe-host-l1"]
+               "--l1-sandbox", "none", "--sandbox-external"]
     assert cli.main(checked) == 1 and path.read_text() == "previous"
     ok = True
     assert cli.main(checked) == 0 and path.read_text() == proof

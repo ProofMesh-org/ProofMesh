@@ -138,7 +138,7 @@ proofmesh-client proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK
 应用重拆时，Host 临时保留目标节点及将剪除的子树。如有成员正在处理这些节点，等其交接或租约到期后再重试。`keep_children` 保留的兄弟子树可继续认领、验证和提交。编译失败释放占用，Host 异常退出后占用按限时自动失效。
 
 - `planner-watch` 默认每 15 秒检查一次，可用 `--on-event-cmd` 触发本地程序（事件 JSON 经环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入）。默认每轮提醒当前阻塞。加 `--changes-only` 时，首次轮询报告全部阻塞，之后只报告新出现的节点版本或待审提案 ID。解除后再次出现的阻塞会重新提醒，重启监听器会重新读取当前状态。
-- 离线用 `--db "$PROOFMESH_DATABASE_URL"` 执行 `proposals approve` 时，Lean 任务默认同样强制 L1 沙箱（可用 `--l1-sandbox` / `--l1-image` 指定，或显式 `--unsafe-host-l1`）。
+- 离线用 `--db "$PROOFMESH_DATABASE_URL"` 执行 `proposals approve` 时，Lean 任务默认同样强制 L1 沙箱（可用 `--l1-sandbox` 指定，或显式 `--sandbox-external`）。
 
 ## 任务公告与共享经验板
 
