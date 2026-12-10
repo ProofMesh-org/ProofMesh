@@ -346,7 +346,7 @@ def discovery_role(role, scope, final_handoff):
     return "research_session" if scope else role
 
 
-def tools_for_role(role, allow_agent_approve_replan=False, exploration=False, can_create_tasks=True):
+def tools_for_role(role, planner_can_approve_replan=False, exploration=False, can_create_tasks=True):
     if role == "research_handoff":
         return ["list_exploration", "publish_exploration"]
     if role == "research_session":
@@ -367,14 +367,14 @@ def tools_for_role(role, allow_agent_approve_replan=False, exploration=False, ca
                 names.extend(RESEARCH_PLANNER)
     if not can_create_tasks and "create_task" in names:
         names.remove("create_task")
-    if not allow_agent_approve_replan:
+    if not planner_can_approve_replan:
         names = [n for n in names if n != "review_replan_proposal"]
     return names
 
 
 @lru_cache(maxsize=16)
-def tools_fingerprint(role="planner", allow_agent_approve_replan=False, exploration=False, can_create_tasks=True):
-    definitions = [tool_definition(name) for name in sorted(tools_for_role(role, allow_agent_approve_replan, exploration, can_create_tasks))]
+def tools_fingerprint(role="planner", planner_can_approve_replan=False, exploration=False, can_create_tasks=True):
+    definitions = [tool_definition(name) for name in sorted(tools_for_role(role, planner_can_approve_replan, exploration, can_create_tasks))]
     encoded = json.dumps(definitions, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(encoded).hexdigest()[:16]
 
@@ -393,7 +393,7 @@ def record_tool_presence(service, member, role, roles, action):
             touch_presence(conn, member, role=role, roles=roles, action=action)
 
 
-def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False,
+def dispatch(service, message, *, member_id=None, role="planner", roles=None, planner_can_approve_replan=False,
              exploration_enabled=None, allow_planner_adopt=None, instance=None):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
@@ -434,7 +434,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         elif exploration_enabled is None:
             exploration_enabled = service.exploration_discovery(role, member_id)
         names = tools_for_role(discovery_role(role, research_session.get(), handoff_only.get()),
-                               allow_agent_approve_replan, exploration_enabled,
+                               planner_can_approve_replan, exploration_enabled,
                                role != "planner" or member_id is None or service.planner_can_create_tasks)
         result = {"tools": [tool_definition(name) for name in names]}
     elif method == "tools/call":
@@ -454,8 +454,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         if scope and approval:
             return error(rpc_id, -32003, "delegated execution requires its lease epoch")
         if allow_planner_adopt is None:
-            allow_planner_adopt = allow_agent_approve_replan
-        if (name == "review_replan_proposal" and not allow_agent_approve_replan) or (approval and not allow_planner_adopt):
+            allow_planner_adopt = planner_can_approve_replan
+        if (name == "review_replan_proposal" and not planner_can_approve_replan) or (approval and not allow_planner_adopt):
             return error(rpc_id, -32003, f"{name} requires human approval via Web Console "
                          "under the current Host approval policy")
         if (name in PLANNER_TOOLS or name in RESEARCH_PLANNER) and role not in ("planner", "admin"):

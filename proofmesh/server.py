@@ -857,7 +857,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "unsafe_host_l1": getattr(service.verifier, "unsafe_host_l1", False),
                                     "verifier_mode": getattr(service.verifier, "mode", "local"),
                                     "metacognition": service.metacognition_enabled,
-                                    **({"allow_agent_approve_replan": True} if self.server.service.replan_approval != "host" else {}),
+                                    **({"planner_can_approve_replan": True} if self.server.service.replan_approval != "host" else {}),
                                     **({"allow_planner_adopt": True} if service.exploration_approval != "host" else {}),
                                     **({"planner_configures_exploration": True} if service.exploration_access != "host" else {}),
                                     "role": self.role, "roles": sorted(self.roles), "member_id": self.member_id})
@@ -1121,7 +1121,7 @@ class Handler(BaseHTTPRequestHandler):
                 with self.research_credentials(mcp=True):
                     listing = isinstance(data, dict) and data.get("method") == "tools/list"
                     response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
-                                        allow_agent_approve_replan=self.server.service.replan_approval != "host",
+                                        planner_can_approve_replan=self.server.service.replan_approval != "host",
                                         allow_planner_adopt=service.exploration_approval != "host",
                                         instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
@@ -1475,15 +1475,15 @@ class HostRuntime:
     """Validated settings and service shared by requests in one configuration generation."""
 
     def __init__(self, address, started_at, service, token, tokens, public_dashboard,
-                 public_live_cache_seconds, allow_agent_approve_replan, trust_proxy_hops, admin_settings_file,
+                 public_live_cache_seconds, planner_can_approve_replan, trust_proxy_hops, admin_settings_file,
                  origin=None, max_connections=128, cors_origins=None, client_artifacts_dir=None):
         self.server_address = address
         self.server_port = address[1]
         if type(trust_proxy_hops) is not int or trust_proxy_hops < 0:
             raise ValueError("trust_proxy_hops must be a nonnegative integer")
         self.trust_proxy_hops = trust_proxy_hops
-        if allow_agent_approve_replan is not None:
-            service.replan_approval = service.exploration_approval = "planner" if allow_agent_approve_replan else "host"
+        if planner_can_approve_replan is not None:
+            service.replan_approval = service.exploration_approval = "planner" if planner_can_approve_replan else "host"
         if public_live_cache_seconds is None:
             public_live_cache_seconds = os.getenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "2")
         self.public_live_cache_seconds = float(public_live_cache_seconds)
@@ -1694,7 +1694,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                     self.drain_cohort.discard(request)
 
     def __init__(self, address, service, token=None, tokens=None, public_dashboard=None,
-                 public_live_cache_seconds=None, allow_agent_approve_replan=None, *, trust_proxy_hops=0, max_connections=128,
+                 public_live_cache_seconds=None, planner_can_approve_replan=None, *, trust_proxy_hops=0, max_connections=128,
                  admin_settings_file=None, origin=None, cors_origins=None, client_artifacts_dir=None):
         super().__init__(address, Handler)
         self.drain = HostDrain()
@@ -1713,7 +1713,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.invite_counts = Counter()
         try:
             self.runtime = HostRuntime((address[0], self.server_port), time.time(), service, token, tokens, public_dashboard,
-                                       public_live_cache_seconds, allow_agent_approve_replan,
+                                       public_live_cache_seconds, planner_can_approve_replan,
                                        trust_proxy_hops, admin_settings_file, origin, max_connections,
                                        cors_origins=cors_origins, client_artifacts_dir=client_artifacts_dir)
             self.runtime.publish_pool()
@@ -1810,8 +1810,8 @@ def host_parser():
     parser.add_argument("--planner-can-create-tasks", action=argparse.BooleanOptionalAction, default=True)
     for flag in ("--replan-approval", "--exploration-approval", "--exploration-access"):
         parser.add_argument(flag, choices=("host", "planner", "none"))
-    parser.add_argument("--allow-agent-approve-replan", action=argparse.BooleanOptionalAction,
-                        default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
+    parser.add_argument("--planner-can-approve-replan", action=argparse.BooleanOptionalAction,
+                        default=os.getenv("PROOFMESH_PLANNER_CAN_APPROVE_REPLAN") == "1")
     parser.add_argument("--affinity-grace", type=float, default=os.getenv("PROOFMESH_AFFINITY_GRACE", "3"))
     parser.add_argument("--admin-settings-file", help="use a private JSON file for operator adjustments (default: PostgreSQL)")
     parser.add_argument("--host", default="127.0.0.1")
@@ -1861,10 +1861,10 @@ def host_parser():
 
 
 def workflow_settings(args):
-    legacy = "planner" if args.allow_agent_approve_replan else "host"
+    approval_default = "planner" if args.planner_can_approve_replan else "host"
     return {"planner_can_create_tasks": args.planner_can_create_tasks,
-            "replan_approval": args.replan_approval or legacy,
-            "exploration_approval": args.exploration_approval or legacy,
+            "replan_approval": args.replan_approval or approval_default,
+            "exploration_approval": args.exploration_approval or approval_default,
             "exploration_access": args.exploration_access or "host",
             "exploration_by_default": args.exploration_by_default}
 
@@ -1970,7 +1970,7 @@ def watch_live_files(server, options, source, read_options):
         # Mixed edits retain the deployment reload's all-or-nothing semantics.
         updated = read_options()
         policies = workflow_settings(updated)
-        keys = {"token", "max_connections", "max_concurrent_checks", "allow_agent_approve_replan", *policies}
+        keys = {"token", "max_connections", "max_concurrent_checks", "planner_can_approve_replan", *policies}
         if any(getattr(updated, k) != v for k, v in vars(options).items()
                if k not in keys):
             return

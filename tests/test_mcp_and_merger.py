@@ -44,7 +44,7 @@ def test_default_tool_catalog_contracts_are_exact_role_sets():
     for role, expected in DEFAULT_ROLE_TOOLS.items():
         assert set(tools_for_role(role)) == expected
         enabled = expected | ({"review_replan_proposal"} if role != "prover" else set())
-        assert set(tools_for_role(role, allow_agent_approve_replan=True)) == enabled
+        assert set(tools_for_role(role, planner_can_approve_replan=True)) == enabled
 
     planner = set(tools_for_role("planner"))
     assert {"reflect_route", "review_count_counterexample", "get_task_summary",

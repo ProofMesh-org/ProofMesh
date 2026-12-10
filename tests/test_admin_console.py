@@ -398,9 +398,9 @@ def test_transient_database_error_retries_same_file(tmp_path, monkeypatch, caplo
     assert len([r for r in caplog.records if "change rejected" in r.message]) == 1
 
 
-def test_live_planner_permissions_and_legacy_approval_settings(tmp_path):
+def test_live_planner_permissions_and_approval_settings(tmp_path):
     path = tmp_path / "settings.json"
-    path.write_text(json.dumps({"allow_agent_approve_replan": True}))
+    path.write_text(json.dumps({"planner_can_approve_replan": True}))
     keys, tokens = roster(lead="admin", owner="planner")
     with mock_service(tmp_path / "team.db") as svc, team_server(svc, tokens, admin_settings_file=path) as base:
         def update(key, expected, value):
@@ -425,6 +425,26 @@ def test_live_planner_permissions_and_legacy_approval_settings(tmp_path):
         assert request(base, "/api/tasks/automatic/policy", {"exploration_enabled": False}, keys["owner"])[0] == 200
         update("exploration_access", "planner", "host")
         assert request(base, "/api/tasks/automatic/policy", {"exploration_enabled": True}, keys["owner"])[0] == 403
+
+
+def test_retired_approval_setting_key_is_rejected(tmp_path):
+    from contextlib import closing
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from proofmesh.admin import AdminSettings
+    from proofmesh.db import ProofMeshDB
+    from proofmesh.service import ProofMeshService
+    from proofmesh.verifier import Verifier
+
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"allow_agent_approve_replan": True}))
+    with closing(ProofMeshDB(tmp_path / "board")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        server = SimpleNamespace(public_live_cache_seconds=0, max_connections=64,
+                                 _public_live_lock=Lock(), _public_live_expires=0)
+        with pytest.raises(ValueError, match="未知配置项"):
+            AdminSettings(server, service, path)
 
 
 def test_worker_callbacks_after_connection_limit_shrinks(tmp_path, monkeypatch):

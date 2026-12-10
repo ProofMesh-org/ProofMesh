@@ -207,7 +207,7 @@ def test_proposal_review_and_credit(lean):
         args = dict(proposal_id=first["proposal_id"], decision="reject", review_note="later")
         msg = dict(jsonrpc="2.0", method="tools/call", id=1, params=dict(name="review_replan_proposal", arguments=args))
         assert dispatch(lean, msg, member_id="owner")["error"]["code"] == -32003
-        result = dispatch(lean, msg, member_id="owner", allow_agent_approve_replan=True)["result"]
+        result = dispatch(lean, msg, member_id="owner", planner_can_approve_replan=True)["result"]
         response = json.loads(result["content"][0]["text"])
         rejected = response["proposal"]
         delimiter = response["untrusted_data_delimiter"]
@@ -565,7 +565,7 @@ def test_auto_replan_rechecks_rotated_static_roster(lean, monkeypatch, transport
 ])
 def test_review_rechecks_host_policy_after_compile(lean, monkeypatch, transport, actor, allowed):
     keys, tokens = roster(owner="planner", ops="admin")
-    with team_server(lean, tokens, allow_agent_approve_replan=True) as base:
+    with team_server(lean, tokens, planner_can_approve_replan=True) as base:
         proposal = lean.propose_replan("treeRoot", "by exact X", "split", [child("X")], agent_id="author")
         pid = proposal["proposal"]["proposal_id"]
         verify = lean.verifier.verify

@@ -864,7 +864,7 @@ def test_planner_can_approve_pending_replan_while_focus_paused(real_service, mon
     path = f"/api/tasks/L-first/proposals/{proposal['proposal_id']}/review"
     approval = {"decision": "approve", "small_case": "True.intro proves step : True.",
                 "review_note": "The checked child supplies the root proof."}
-    with team_server(svc, tokens, allow_agent_approve_replan=True) as base:
+    with team_server(svc, tokens, planner_can_approve_replan=True) as base:
         assert request(base, path, approval, keys["other"])[0] == 403
         status, result = request(base, path, approval, keys["operator"])
     assert status == 200, result

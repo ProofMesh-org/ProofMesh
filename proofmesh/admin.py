@@ -120,12 +120,12 @@ class AdminSettings:
             raise ValueError("expected a JSON object in admin settings file")
         # Older hosts persisted per-worker grants. Admission now uses member roles and probes.
         values.pop("advanced_worker_overrides", None)
-        if "allow_agent_approve_replan" in values:
-            legacy = values.pop("allow_agent_approve_replan")
-            if type(legacy) is not bool:
-                raise ValueError("invalid legacy approval setting")
+        if "planner_can_approve_replan" in values:
+            approved = values.pop("planner_can_approve_replan")
+            if type(approved) is not bool:
+                raise ValueError("planner_can_approve_replan must be a boolean")
             for key in ("replan_approval", "exploration_approval"):
-                values.setdefault(key, "planner" if legacy else "host")
+                values.setdefault(key, "planner" if approved else "host")
         for key, value in values.items():
             normalized = validate_value(key, value)
             if normalized is not None:

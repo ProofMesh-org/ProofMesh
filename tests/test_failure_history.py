@@ -174,7 +174,7 @@ def test_pagination_and_tool_catalog(service):
         approval_tools = {"review_replan_proposal"} if role != "prover" else set()
         for enabled in (False, True):
             catalog = dispatch(service, dict(jsonrpc="2.0", id=1, method="tools/list"),
-                               member_id="reader", role=role, allow_agent_approve_replan=enabled)
+                               member_id="reader", role=role, planner_can_approve_replan=enabled)
             expected_tools = default_tools | approval_tools if enabled else default_tools
             assert_tool_catalog(catalog["result"]["tools"], expected_tools)
     schema = tool_definition("list_failure_history")["inputSchema"]

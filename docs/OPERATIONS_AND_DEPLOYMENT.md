@@ -50,7 +50,7 @@ python -m proofmesh.github_auth --db "$PROOFMESH_DATABASE_URL" --github-id 12345
 | 远程验证作业租约 | 1–86400 秒 | `--job-lease-ttl` |
 | 元认知监控 | 开 / 关 | `--metacognition` |
 | 成员 Planner 建题 | 开 / 关 | `--[no-]planner-can-create-tasks`，默认开，Host 和管理员始终可建题 |
-| 重拆提案审批、探索候选采用审批 | 各自选择 Host / Planner / 无需审批 | `--replan-approval`、`--exploration-approval`，默认 Host，旧选项 `--allow-agent-approve-replan` 为两项提供 Planner 启动值 |
+| 重拆提案审批、探索候选采用审批 | 各自选择 Host / Planner / 无需审批 | `--replan-approval`、`--exploration-approval`，默认 Host；`--planner-can-approve-replan` 为两项提供 Planner 启动值 |
 | 协同探索启用权限 | Host / 课题负责人 / 无需审批 | `--exploration-access`，默认 Host，无需审批时具名新课题自动开启探索 |
 | 远程池每位成员的在途作业上限 | 1–256 | `PROOFMESH_MAX_INFLIGHT_JOBS_PER_MEMBER` |
 

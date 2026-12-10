@@ -198,7 +198,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 Prover 在 `get_model_tiers` 查看 Host 的 FrontierMath v2 / MathArena / AA HLE-Diamond 路由目录，例如 claude-fable-5-2 为 S、claude-opus-5 为 A、kimi-k3.1-pro 为 B、deepseek-v4.1-flash 为 C。遇到结构性问题时，用 `propose_replan(target_node_id, glue_proof, rationale, child_specs, keep_children)` 提交说明与胶水。保留项填写直属子节点 ID，新增项使用全新 ID，合计 1–8 项。新子节点可以引用保留节点，并指定 difficulty 或 preferred_tier。设置 min_tier 需要该任务的管理权限。理由最多 1024 个 UTF-8 字节。
 
-Planner 通过 `list_replan_proposals(task_id, status="PENDING")` 查看提案。核对保留范围、依赖关系与数学理由后，由人类 Planner/Admin 在 Web Console 或通过 `proofmesh proposals approve/reject` 审批。Host 显式启用 `--allow-agent-approve-replan` 后，具备相应权限的 MCP 客户端也可审批。目标节点换版或被剪枝时，待审提案自动转为 `SUPERSEDED`，保留历史并释放待审名额。可按该状态查询旧提案，请作者根据当前树重新提交。Planner 也可直接使用 `replan_node(..., keep_children=["A", "B"], child_specs=[], glue_proof=...)` 保留已证明的兄弟节点并移除多余分支。
+Planner 通过 `list_replan_proposals(task_id, status="PENDING")` 查看提案。核对保留范围、依赖关系与数学理由后，由人类 Planner/Admin 在 Web Console 或通过 `proofmesh proposals approve/reject` 审批。Host 显式启用 `--planner-can-approve-replan` 后，具备相应权限的 MCP 客户端也可审批。目标节点换版或被剪枝时，待审提案自动转为 `SUPERSEDED`，保留历史并释放待审名额。可按该状态查询旧提案，请作者根据当前树重新提交。Planner 也可直接使用 `replan_node(..., keep_children=["A", "B"], child_specs=[], glue_proof=...)` 保留已证明的兄弟节点并移除多余分支。
 
 REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），列表可按 status 筛选。审批使用 `POST /api/tasks/<task_id>/proposals/<proposal_id>/review`。提案理由属于成员提供的数学线索。
 
@@ -212,7 +212,7 @@ REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），�
 
 **管理员**在任务工作台点击「开启协同探索」。为旧任务选择现有的具名负责人；任务页显示主 Planner、探索并发上限、验证配额与待决数。点击「关闭协同探索」后，新的认领、续租和正式写回停止。研究者可保存最后一次交接，负责人继续处理待决事项。
 
-**Planner**用自己的实例名调用 `delegate_exploration(task_id, node_id, agent_id, directions=["方向 A", "方向 B", "方向 C"])`。这三张工单共享当前目标版本，各自独立收敛。共同 Planner 也可委派普通工单。省略 `assigned_to` 时工单可公开领取；指定受派人时，须使用已登记且有效的 Prover、Planner 或 Admin 成员名。普通工单回到 `OPEN` 后，如果原受派人已失去资格，Planner 可以将同一方向改派给其他成员或公开领取；原单保留领取和用量记录。课题负责人或 Admin 可额外授予所需的 `operations`（`guide`、`route`、`adopt`）。日常查看 `list_exploration(task_id, decisions_only=true)`，参考返回的分支、证据和原始工单，由负责人或 Admin 通过 `resolve_exploration` 或工作台「记录裁决」写下决策。在「查看待决事项」可核对候选实际要修改的节点和冻结版本，展开后可查看源码和上次核验诊断。目标已完成或冻结版本已变化时，负责人可在现有证明树上重新委派该方向。负责人或 Admin 填写理由后可选「退回原工单修订」或「驳回候选」。具名 Admin 可点击「采用并检查胶水」；Host 启用 `--allow-agent-approve-replan` 时，任务负责人也可采用。需要结束单张普通工单时，课题负责人或 Admin 调用 `close_exploration(work_id, agent_id, reason)`。Goldbach 网关工单由焦点策略管理。关闭工单或关闭课题探索后，待审候选归档，稿件和审核记录仍在对应工单的时间线上。
+**Planner**用自己的实例名调用 `delegate_exploration(task_id, node_id, agent_id, directions=["方向 A", "方向 B", "方向 C"])`。这三张工单共享当前目标版本，各自独立收敛。共同 Planner 也可委派普通工单。省略 `assigned_to` 时工单可公开领取；指定受派人时，须使用已登记且有效的 Prover、Planner 或 Admin 成员名。普通工单回到 `OPEN` 后，如果原受派人已失去资格，Planner 可以将同一方向改派给其他成员或公开领取；原单保留领取和用量记录。课题负责人或 Admin 可额外授予所需的 `operations`（`guide`、`route`、`adopt`）。日常查看 `list_exploration(task_id, decisions_only=true)`，参考返回的分支、证据和原始工单，由负责人或 Admin 通过 `resolve_exploration` 或工作台「记录裁决」写下决策。在「查看待决事项」可核对候选实际要修改的节点和冻结版本，展开后可查看源码和上次核验诊断。目标已完成或冻结版本已变化时，负责人可在现有证明树上重新委派该方向。负责人或 Admin 填写理由后可选「退回原工单修订」或「驳回候选」。具名 Admin 可点击「采用并检查胶水」；Host 启用 `--planner-can-approve-replan` 时，任务负责人也可采用。需要结束单张普通工单时，课题负责人或 Admin 调用 `close_exploration(work_id, agent_id, reason)`。Goldbach 网关工单由焦点策略管理。关闭工单或关闭课题探索后，待审候选归档，稿件和审核记录仍在对应工单的时间线上。
 
 **Researcher** 使用成员接入向导取得 Prover 权限。已有 Prover 可在「快速接入」切换工作流。用 `list_exploration()` 找到开启的课题，核对工单的目标、版本、证据和期限，随后以 `成员名:实例名` 和当前会话的实际 `model_id` 认领。`claim_exploration` 与 `claim_next_exploration` 都按 Host 当前分级接收 S/A/B 档。省略 `model_id` 按 U 档处理。档位调整即时影响新认领，已有持有者沿用原租约交接。同一位操作者并行执行时为每个实例使用不同后缀。认领结果给出的工单专用令牌可供子助手使用，父成员令牌留在操作者本机。操作者承担本机启动 Agent 的模型费用。
 

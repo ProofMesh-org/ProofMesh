@@ -149,10 +149,10 @@ def test_approval_catalog_and_dispatch():
         msg = dict(jsonrpc="2.0", id=1, method="tools/list")
         name = "review_replan_proposal"
         for enabled in (False, True):
-            result = dispatch(svc, msg, allow_agent_approve_replan=enabled)
+            result = dispatch(svc, msg, planner_can_approve_replan=enabled)
             assert (name in [t["name"] for t in result["result"]["tools"]]) is enabled
             request = dict(msg, method="tools/call", params=dict(name=name, arguments={}))
-            denied = dispatch(svc, request, allow_agent_approve_replan=enabled)
+            denied = dispatch(svc, request, planner_can_approve_replan=enabled)
             assert denied["error"]["code"] == (-32602 if enabled else -32003)
     assert tool_definition("replan_node")["inputSchema"]["properties"]["child_specs"]["minItems"] == 0
     assert tool_definition("propose_replan")["inputSchema"]["required"] == ["target_node_id", "glue_proof", "rationale"]

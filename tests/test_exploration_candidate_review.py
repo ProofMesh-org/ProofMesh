@@ -379,7 +379,7 @@ def test_manual_adoption_rechecks_planner_policy_after_compile(real_service, mon
     wid, = orders(svc, ["Split"])
     cid = candidate(svc, "alice", wid, "child")
     keys, tokens = roster(lead="planner", ops="admin")
-    with team_server(svc, tokens, allow_agent_approve_replan=True) as base:
+    with team_server(svc, tokens, planner_can_approve_replan=True) as base:
         verify = svc.verifier.verify
 
         def switch_policy(*args, **kwargs):
