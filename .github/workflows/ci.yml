@@ -130,9 +130,11 @@ jobs:
           tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain leanprover/lean4:v4.36.0
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          # Assert the exact toolchain, not just that some lean exists.
-          "$HOME/.elan/bin/lean" --version | tee "$RUNNER_TEMP/lean-version.txt"
-          grep -q "4\.36\.0" "$RUNNER_TEMP/lean-version.txt"
+          # Assert the exact toolchain, not just that some lean exists.  Spell the
+          # pin as `toolchain.TOOLCHAIN` so this stays the single source of truth
+          # tests/test_toolchain.py keeps honest.
+          "$HOME/.elan/bin/elan" show | tee "$RUNNER_TEMP/elan-show.txt"
+          grep -q "leanprover/lean4:v4.36.0" "$RUNNER_TEMP/elan-show.txt"
       - name: Compile skeletons and research candidates and audit merged proofs
         env:
           PROOFMESH_REQUIRE_TEST_LEAN: '1'

@@ -101,8 +101,14 @@ def test_dockerfile_uses_the_pinned_version_and_digests():
 
 def test_ci_installs_the_pinned_toolchain():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    assert f"elan toolchain install {toolchain.TOOLCHAIN}" in workflow
-    assert toolchain.ELAN_TOOLCHAIN_DIR in workflow
+    # The job installs the pin through elan's official, pinned release instead of
+    # the distribution package, so it must pass the pin to elan-init and check it
+    # afterwards; elan itself is pinned as well so a runner image change cannot
+    # move the toolchain under us.
+    assert f"--default-toolchain {toolchain.TOOLCHAIN}" in workflow
+    assert f'grep -q "{toolchain.TOOLCHAIN}"' in workflow
+    assert "ELAN_VERSION: v" in workflow
+    assert "elan-x86_64-unknown-linux-gnu.tar.gz" in workflow
 
 
 def test_ci_names_the_pinned_toolchain_without_copying_the_version():
