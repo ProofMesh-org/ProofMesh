@@ -141,3 +141,11 @@ def test_local_worker_auto_requires_policy_for_lean(tmp_path):
     args = parser.parse_args(["--local-worker", "auto", "--verifier-mode", "remote", "--state-dir", str(tmp_path)])
     with pytest.raises(SystemExit):
         server.build_service(args, object(), parser, {})
+
+
+def test_local_worker_auto_requires_loopback_host(tmp_path):
+    parser = server.host_parser()
+    args = parser.parse_args(["--local-worker", "auto", "--verifier-mode", "remote", "--verifier-backend", "mock",
+                              "--state-dir", str(tmp_path), "--host", "10.0.0.5"])
+    with pytest.raises(SystemExit):
+        server.build_service(args, object(), parser, {})

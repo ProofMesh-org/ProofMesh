@@ -1929,6 +1929,8 @@ def build_service(args, db, parser, tokens):
     if args.local_worker_timeout <= 0:
         parser.error("--local-worker-timeout must be positive")
     if args.local_worker == "auto":
+        if args.host not in ("", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1"):
+            parser.error("--local-worker auto requires a loopback --host; use an HTTPS Worker for remote hosts")
         if args.state_dir is None:
             parser.error("--local-worker auto requires --state-dir for the Worker token")
         if not args.verifier_admission_policy and (args.verifier_backend or "lean") != "mock":
