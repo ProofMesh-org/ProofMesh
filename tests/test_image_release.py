@@ -74,7 +74,11 @@ def test_runtime_json_shape_is_what_the_worker_bundle_consumes(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     manifest = json.loads((bundle_dir / "worker-bundle.json").read_text(encoding="utf-8"))
     assert manifest["runtime"] == runtime
-    assert L1 in manifest["argv"] and L2 in manifest["argv"]
+    # DEP-1: the digests stay metadata; the Worker image is the deployment
+    # environment, so no image ever reaches the argv again.
+    assert L1 not in manifest["argv"] and L2 not in manifest["argv"]
+    # docker was the sibling-container mode; the Worker inside the image speaks lean.
+    assert manifest["argv"][-2:] == ["--backend", "lean"]
 
 
 def test_output_is_deterministic(tmp_path):
@@ -86,12 +90,19 @@ def test_output_is_deterministic(tmp_path):
         assert (first / name).read_bytes() == (second / name).read_bytes()
 
 
-def test_profiles_land_in_the_policy(tmp_path):
+def test_profiles_stay_readable_but_no_longer_authorize(tmp_path, capsys):
+    """DEP-1: the published hand-off keeps loading; the tier and probes decide coverage."""
     out, _ = emit(tmp_path, "--probe", "project=Mathlib",
                   "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
     policy = AdmissionPolicy(out / "admission-policy.json")
-    assert policy.image_profiles[L1]["profile"] == "heavy"
-    assert policy.image_profiles[L1]["prewarmed_modules"] == (f"Mathlib.Core@{MANIFEST_SHA}",)
+    assert "image_profiles" in capsys.readouterr().err
+    assert not hasattr(policy, "image_profiles")
+    assert policy.images == frozenset()
+    capabilities = {"modules_image": L1, "modules_baseline_id": policy.baseline_id, "image_tier": "basic",
+                    "module_builds": [f"Mathlib.Core@{MANIFEST_SHA}"], "modules": ["Mathlib.Core"]}
+    degraded = policy.authorized_environment("w1", "alice", capabilities)
+    assert degraded["profile"] == "basic"
+    assert policy.authorized_environment("w1", "alice", capabilities, kind="L2") is None
 
 
 @pytest.mark.parametrize("extra, message", [
@@ -111,23 +122,16 @@ def test_invalid_inputs_exit_non_zero(tmp_path, extra, message):
     assert message in done.stderr
 
 
-def test_goldbach_baseline_has_no_probes(tmp_path):
+def test_goldbach_baseline_policy_is_rejected_by_the_admission_contract(tmp_path):
+    """DEL-18: the Goldbach policy flavor is gone; the generator output is not loadable.
+
+    The hand-off script still knows ``--baseline-kind goldbach``; whoever owns the
+    image release must drop that mode.  This test pins the merged contract so the
+    break stays visible instead of silently authorizing a Worker.
+    """
     out, _ = emit(tmp_path, "--baseline-kind", "goldbach", "--goldbach-commit", COMMIT)
-    policy = AdmissionPolicy(out / "admission-policy.json")
-    assert "probes" not in json.loads((out / "admission-policy.json").read_text(encoding="utf-8"))
-    assert policy.goldbach is True
-
-
-def test_goldbach_policy_with_profiles_matches_the_host(tmp_path):
-    """A Goldbach policy carries no probes key, so the Host hashes the baseline alone."""
-    out, _ = emit(tmp_path, "--baseline-kind", "goldbach", "--goldbach-commit", COMMIT,
-                  "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
-    policy = AdmissionPolicy(out / "admission-policy.json")
-    runtime = json.loads((out / "runtime.json").read_text(encoding="utf-8"))
-    assert policy.goldbach is True
-    assert runtime["baseline_id"] == policy.baseline_id
-    assert policy.image_profiles[L1]["baseline_id"] == policy.baseline_id
-    assert policy.image_profiles[L1]["profile"] == "heavy"
+    with pytest.raises(ValueError, match="baseline"):
+        AdmissionPolicy(out / "admission-policy.json")
 
 
 def test_manifest_job_references_digests_never_tags():
@@ -309,36 +313,6 @@ def test_pipeline_rejects_a_toolchain_the_image_does_not_ship(tmp_path):
     assert mismatch.returncode != 0
     assert "deploy/Dockerfile.verifier builds v4.36.0" in mismatch.stderr
     assert "ARG LEAN_VERSION" in mismatch.stderr
-
-
-def test_worker_binding_authorizes_the_heavy_tier(tmp_path):
-    """Without a binding the Host degrades to basic even for a published heavy image."""
-    out, _ = emit(tmp_path, "--probe", "project=Mathlib",
-                  "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
-    plain = AdmissionPolicy(out / "admission-policy.json")
-    capabilities = {"modules_image": L1, "modules_baseline_id": plain.baseline_id,
-                    "module_builds": [f"Mathlib.Core@{MANIFEST_SHA}"], "modules": ["Mathlib.Core"]}
-    degraded = plain.authorized_environment("w1", "alice", capabilities)
-    assert degraded["profile"] == "basic" and degraded["modules"] == []
-    assert "退化为 basic" in (out / "summary.md").read_text(encoding="utf-8")
-
-    bound_out = tmp_path / "bound"
-    args = [sys.executable, str(MANIFEST), "--out-dir", str(bound_out),
-            "--lean-toolchain", "leanprover/lean4:v4.36.0",
-            "--lake-manifest-sha256", MANIFEST_SHA, "--project-revision", COMMIT,
-            "--l1", L1, "--probe", "project=Mathlib",
-            "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}",
-            "--worker-binding", f"w1=alice@{L1}"]
-    done = subprocess.run(args, capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0, done.stderr
-    bound = AdmissionPolicy(bound_out / "admission-policy.json")
-    authorized = bound.authorized_environment("w1", "alice", capabilities)
-    assert authorized is not None
-    assert authorized["profile"] == "heavy"
-    assert authorized["modules"] == [f"Mathlib.Core@{MANIFEST_SHA}"]
-    assert authorized["image"] == L1
-    # A different member may not borrow the binding.
-    assert bound.authorized_environment("w1", "bob", capabilities) is None
 
 
 @pytest.mark.parametrize("extra, message", [

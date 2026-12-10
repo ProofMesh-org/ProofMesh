@@ -81,7 +81,7 @@ def test_module_builds_do_not_gain_parallel_flags(monkeypatch, tmp_path):
         return 0, None
 
     monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
-    monkeypatch.setattr("proofmesh.verifier_modules.local_inventory",
+    monkeypatch.setattr("proofmesh.verifier_inventory.local_inventory",
                         lambda *args, **kwargs: {"modules": ["Lib.Example"], "toolchain": None})
     monkeypatch.setattr("proofmesh.verifier.verify_toolchain_baseline", lambda *args, **kwargs: None)
     verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True)
