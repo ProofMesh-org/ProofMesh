@@ -22,6 +22,7 @@
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |
 | GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问 |
 | GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 独立 Client 发布的制品；`GET /api/runtime` 的 `client_artifacts_hosted` 字段指示是否配置目录（仅配置 `--client-artifacts-dir` 时提供，未配置返回 JSON 404） |
+| GET | `/client-bundle.json` | 同一制品目录中的可选 Client 发布清单。存在时返回原始 JSON。目录未配置或文件缺失时返回 JSON 404，Client 随后尝试使用 `/client.pyz.sha256` 查更新。 |
 | OPTIONS | `*` | 可选 CORS 预检（仅配置 `--cors-origin` / `PROOFMESH_CORS_ORIGIN` 且来源匹配时返回 204） |
 | POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
 | POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |

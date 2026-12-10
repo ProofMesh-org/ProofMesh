@@ -637,6 +637,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, candidate.read_bytes(), content_type="application/octet-stream")
         if name == "client.pyz.sha256":
             return self.reply(200, candidate.read_bytes(), content_type="text/plain; charset=utf-8")
+        if name == "client-bundle.json":
+            return self.reply(200, candidate.read_bytes())
         text = candidate.read_text(encoding="utf-8")
         if self.server.github and self.server.github.origin:
             text = text.replace("__ORIGIN__", self.server.github.origin)
@@ -687,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route_get(self):
         path = urlsplit(self.path).path
-        if path in ("/install.sh", "/install.ps1", "/client.pyz", "/client.pyz.sha256"):
+        if path in ("/install.sh", "/install.ps1", "/client.pyz", "/client.pyz.sha256", "/client-bundle.json"):
             return self._serve_client_artifact(path)
         if path.startswith("/auth/github/"):
             return self.github_login(path)

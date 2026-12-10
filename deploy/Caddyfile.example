@@ -57,7 +57,7 @@
         }
         # Configure --client-artifacts-dir on the Host so /api/runtime advertises
         # this release and installer templates receive the configured OAuth origin.
-        @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256
+        @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256 /client-bundle.json
         handle @client {
             reverse_proxy 127.0.0.1:8765
         }

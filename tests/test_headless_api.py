@@ -134,7 +134,7 @@ class HeadlessApiContractTests(unittest.TestCase):
             # Legacy HTML and unconfigured client artifact routes return JSON 404
             for removed in ("/live", "/status", "/admin", "/join", "/join/form",
                             "/static/workbench/katex.min.js", "/install.sh", "/install.ps1",
-                            "/client.pyz", "/client.pyz.sha256"):
+                            "/client.pyz", "/client.pyz.sha256", "/client-bundle.json"):
                 status, headers, raw = _request(base + removed)
                 self.assertEqual(status, 404, removed)
                 self.assertIn("application/json", headers.get("Content-Type", ""))
@@ -289,6 +289,26 @@ class HeadlessApiContractTests(unittest.TestCase):
                 self.assertIn("text/plain", headers.get("Content-Type", ""))
                 downloaded_hash = hashlib.sha256(downloaded_bundle).hexdigest()
                 self.assertEqual(raw.decode("ascii"), downloaded_hash + "\n")
+
+                manifest_url = base + "/client-bundle.json"
+                status, headers, raw = _request(manifest_url)
+                self.assertEqual(status, 404)
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                self.assertIn("error", json.loads(raw))
+
+                manifest = {
+                    "schema": 1,
+                    "client_version": "2.15.0",
+                    "contract": {"min": 1, "max": 1},
+                    "files": {"client.pyz": {"sha256": downloaded_hash, "size": len(downloaded_bundle)}},
+                }
+                manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+                (artifacts / "client-bundle.json").write_bytes(manifest_bytes)
+
+                status, headers, raw = _request(manifest_url)
+                self.assertEqual(status, 200)
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                self.assertEqual(raw, manifest_bytes)
 
                 # Maintenance state (stored in PostgreSQL) returns JSON 503 even with Accept: text/html
                 set_maintenance_state(db, True)
