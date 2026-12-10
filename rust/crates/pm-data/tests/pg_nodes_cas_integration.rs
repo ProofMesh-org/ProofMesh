@@ -232,7 +232,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         member_key: winner_member.clone(),
         lease_epoch: Some(winner.lease_epoch),
         expected_version: Some(winner.version),
-        checkpoint_code: "by trivial".into(),
+        checkpoint_code: String::new(),
         release: true,
         input_tokens: 120,
         output_tokens: 45,
@@ -240,6 +240,23 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         request_digest: Some("digest_aaa".into()),
         now: now + 20.0,
     };
+    let mut save_draft = SaveCheckpointRequest {
+        checkpoint_code: "by trivial".into(),
+        release: false,
+        submission_id: None,
+        request_digest: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        now: now + 18.0,
+        ..cp_req.clone()
+    };
+    repo.save_checkpoint(&save_draft)
+        .await
+        .expect("save draft while keeping lease");
+    save_draft.checkpoint_code = " \n".into();
+    repo.save_checkpoint(&save_draft)
+        .await
+        .expect("empty heartbeat preserves draft");
     let cp1 = repo
         .save_checkpoint(&cp_req)
         .await

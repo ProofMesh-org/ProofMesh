@@ -479,8 +479,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             {
                 return Err(DataError::Conflict("stale or mismatched lease".into()));
             }
-            entry.draft_checkpoint = Some(req.checkpoint_code.clone());
             if !req.checkpoint_code.trim().is_empty() {
+                entry.draft_checkpoint = Some(req.checkpoint_code.clone());
                 entry.initial_activity_deadline_at = None;
             }
             if req.release {

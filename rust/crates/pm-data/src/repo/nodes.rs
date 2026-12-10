@@ -660,11 +660,12 @@ impl NodeWriteRepository for PgRepositories {
             ));
         }
 
-        let clear_init_deadline = !req.checkpoint_code.trim().is_empty();
+        let draft =
+            (!req.checkpoint_code.trim().is_empty()).then_some(req.checkpoint_code.as_str());
         if req.release {
             // Do NOT clear budget columns manually: `clear_participant_budget` trigger handles them.
             sqlx::query(SAVE_CHECKPOINT_AND_RELEASE)
-                .bind(&req.checkpoint_code)
+                .bind(draft)
                 .bind(&req.node_id)
                 .bind(current_epoch)
                 .bind(version)
@@ -672,8 +673,7 @@ impl NodeWriteRepository for PgRepositories {
                 .await?;
         } else {
             sqlx::query(SAVE_CHECKPOINT_KEEP_LEASE)
-                .bind(&req.checkpoint_code)
-                .bind(clear_init_deadline)
+                .bind(draft)
                 .bind(&req.node_id)
                 .bind(current_epoch)
                 .bind(version)
@@ -1177,13 +1177,13 @@ ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id
 
 const SAVE_CHECKPOINT_KEEP_LEASE: &str = "
 UPDATE nodes
-SET draft_checkpoint = $1,
-    initial_activity_deadline_at = CASE WHEN $2 THEN NULL ELSE initial_activity_deadline_at END
-WHERE node_id = $3 AND lease_epoch = $4 AND version = $5";
+SET draft_checkpoint = COALESCE($1, draft_checkpoint),
+    initial_activity_deadline_at = CASE WHEN $1::text IS NOT NULL THEN NULL ELSE initial_activity_deadline_at END
+WHERE node_id = $2 AND lease_epoch = $3 AND version = $4";
 
 const SAVE_CHECKPOINT_AND_RELEASE: &str = "
 UPDATE nodes
-SET draft_checkpoint = $1,
+SET draft_checkpoint = COALESCE($1, draft_checkpoint),
     status = 'OPEN',
     claimed_by = NULL,
     lease_expires_at = NULL

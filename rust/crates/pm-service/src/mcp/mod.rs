@@ -417,7 +417,12 @@ impl<R: NodeWriteRepository> McpService<R> {
         }
 
         // Per-tool granularity routing: cold domains & unmigrated tools transparently fall back.
-        if self.config.routing.route(tool_name) == McpToolRoute::FallbackPython {
+        // The host validates and stores structured checkpoints, including notes and helpers.
+        let host_checkpoint = tool_name == "save_checkpoint"
+            && ["partial_code", "helpers", "note", "tokens_used"]
+                .iter()
+                .any(|key| args.get(*key).is_some());
+        if host_checkpoint || self.config.routing.route(tool_name) == McpToolRoute::FallbackPython {
             return McpOutcome::FallbackPython {
                 tool_name: tool_name.to_string(),
             };
