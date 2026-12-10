@@ -236,7 +236,7 @@ class InviteService:
                         trusted_verifier="trusted_verifier" in issued_roles,
                         notice="This token is shown only once. Save it in PROOFMESH_TOKEN.")
 
-    def authenticate_dynamic_token(self, secret):
+    def authenticate_dynamic_token(self, secret, *, touch=True):
         hashed = digest(secret)
         with self.db.transaction(write=False) as conn:
             row = conn.execute("""SELECT token_hash,member_id,role,roles,last_used_at FROM member_tokens
@@ -244,7 +244,7 @@ class InviteService:
         if row is None or not hmac.compare_digest(row["token_hash"], hashed):
             return None
         now = time.time()
-        if row["last_used_at"] is None or now - row["last_used_at"] >= 30:
+        if touch and (row["last_used_at"] is None or now - row["last_used_at"] >= 30):
             with self.db.transaction() as conn:
                 conn.execute("""UPDATE member_tokens SET last_used_at=? WHERE token_hash=? AND revoked_at IS NULL
                                 AND (last_used_at IS NULL OR last_used_at<=?)""", (now, hashed, now - 30))

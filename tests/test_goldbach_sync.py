@@ -1,6 +1,4 @@
 import json
-import os
-import stat
 import subprocess
 from pathlib import Path
 
@@ -82,8 +80,8 @@ def test_explicit_preference_falls_back_only_after_planner_work(tmp_path, monkey
         assert svc.claim_next_node("three", model_id=MODEL)["task_id"] == "L-first"
 
 
-@pytest.mark.parametrize("unreadable", ["policy", "pool"])
-def test_unreadable_focus_file_does_not_block_verdicts(tmp_path, monkeypatch, unreadable):
+@pytest.mark.parametrize("unreadable", ["snapshot", "publish_pool"])
+def test_unavailable_focus_does_not_block_verdicts(tmp_path, monkeypatch, unreadable):
     config, proved = desk(tmp_path, monkeypatch, ["L-first", "L-working", "L-next"])
     config["focus_limit"] = 2
     with mock_service(tmp_path / "host.db") as svc:
@@ -91,17 +89,12 @@ def test_unreadable_focus_file_does_not_block_verdicts(tmp_path, monkeypatch, un
         policy = sync.goldbach_policy.snapshot(svc.db)["value"]
         sync.goldbach_policy.update(svc.db, policy, policy)
         working = svc.claim_next_node("alice", model_id=MODEL, task_ids=["L-working"])
-        path = sync.goldbach_policy.sidecar(svc.db, unreadable)
-        open_file = os.open
-
-        def deny_read(file, *args, **kwargs):
-            if file == path:
-                raise PermissionError("read denied")
-            return open_file(file, *args, **kwargs)
+        def deny_read(*args, **kwargs):
+            raise PermissionError("read denied")
 
         proved["L-first"] = True
         with monkeypatch.context() as blocked:
-            blocked.setattr(os, "open", deny_read)
+            blocked.setattr(sync.goldbach_policy, unreadable, deny_read)
             blocked.setattr(sync, "gateway_gap", lambda *a, **kw: pytest.fail("unexpected focus selection"))
             report = sync.reconcile(svc, config)
         assert report["retired"] == ["L-first"] and report["errors"]
@@ -883,30 +876,22 @@ def test_planner_can_approve_pending_replan_while_focus_paused(real_service, mon
     assert svc.claim_node("step", "bob", model_id=MODEL)["node_id"] == "step"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Unix permission modes")
-def test_focus_exchange_follows_shared_database_permissions(tmp_path):
-    from proofmesh import goldbach_policy
-    from proofmesh.local_config import write_private_json
+def test_focus_exchange_shared_schema_cas(tmp_path):
+    from proofmesh import goldbach_policy as policy
+    from proofmesh.local_config import StaleSetting
 
-    with mock_service(tmp_path / "host.db") as svc:
-        db = svc.db
-        db.path.touch()
-        db.path.chmod(0o660)
-        pool = goldbach_policy.sidecar(db, "pool")
-        policy = goldbach_policy.sidecar(db, "policy")
-        write_private_json(pool, {"focus_limit": 2, "ids": ["L-first"]})
-        # An unchanged pool previously published with 0600 must become readable too.
-        goldbach_policy.publish_pool(db, 2, ["L-first"])
-        assert stat.S_IMODE(pool.stat().st_mode) == 0o640
-        goldbach_policy.publish_pool(db, 1, ["L-second"])
-        current = goldbach_policy.snapshot(db)["value"]
-        goldbach_policy.update(db, current, dict(current, mode="manual", task_ids=["L-second"]))
-        for path in (pool, policy):
-            assert stat.S_IMODE(path.stat().st_mode) == 0o640
-            assert path.stat().st_gid == db.path.stat().st_gid
-        db.path.chmod(0o600)
-        assert goldbach_policy.snapshot(db)["value"]["task_ids"] == ["L-second"]
-        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (pool, policy))
+    path = tmp_path / "host.db"
+    with mock_service(path) as host, mock_service(path) as gateway:
+        policy.publish_pool(gateway.db, 2, ["L-first"], expected_version=0)
+        view = policy.snapshot(host.db)
+        assert view["registered"] and view["candidates"] == ["L-first"]
+        with pytest.raises(StaleSetting):
+            policy.publish_pool(host.db, 1, [], expected_version=0)
+        policy.update(host.db, view["value"], view["value"], expected_version=0)
+        with pytest.raises(StaleSetting):
+            policy.update(gateway.db, view["value"], None, expected_version=0)
+        assert policy.snapshot(gateway.db)["version"] == 1
+        assert not list(tmp_path.glob("*.goldbach-*.json"))
 
 
 def test_unreadable_focus_pool_keeps_admin_overview_available(tmp_path, monkeypatch):
@@ -918,15 +903,11 @@ def test_unreadable_focus_pool_keeps_admin_overview_available(tmp_path, monkeypa
     keys, tokens = roster(operator="admin")
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
         goldbach_policy.publish_pool(svc.db, 1, ["L-first"])
-        read_json = goldbach_policy.read_json
-
-        def deny_pool(db, name, default):
-            if name == "pool":
-                raise PermissionError("pool unreadable")
-            return read_json(db, name, default)
+        def deny_pool(*args, **kwargs):
+            raise PermissionError("pool unreadable")
 
         with monkeypatch.context() as m:
-            m.setattr(goldbach_policy, "read_json", deny_pool)
+            m.setattr(goldbach_policy, "snapshot", deny_pool)
             status, overview = request(base, "/api/admin/overview", token=keys["operator"])
         focus = overview["config"]["goldbach_focus"]
         assert status == 200 and focus["error"] and not focus["editable"]

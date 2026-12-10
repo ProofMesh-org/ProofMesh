@@ -223,16 +223,23 @@ def test_cli_discovery_and_local_source(svc, monkeypatch, tmp_path, capsys):
     assert "requires" in capsys.readouterr().err
 
 
-def test_public_cache(svc, monkeypatch):
+@pytest.mark.parametrize("lease_released", [False, True])
+def test_public_cache(svc, monkeypatch, lease_released):
     keys, tokens = roster(peer="prover")
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     monkeypatch.setenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0.25")
     now = time.monotonic()
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
     calls = []
+    get_cluster_live = svc.get_cluster_live
+
     def snapshot(*, host_started_at, public):
         calls.append(public)
-        return {"text": keys["peer"] if public else "private", "serial": len(calls)}
+        data = {"text": keys["peer"] if public else "private", "serial": len(calls)}
+        if lease_released:
+            data.update(get_cluster_live(host_started_at=host_started_at, public=public))
+            data["online"]["provers"]["active_leased_nodes"] = 1
+        return data
     monkeypatch.setattr(svc, "get_cluster_live", snapshot)
     with team_server(svc, tokens) as base:
         def read(token=None):

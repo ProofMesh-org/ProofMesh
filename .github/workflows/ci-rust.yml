@@ -71,3 +71,8 @@ jobs:
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Run workspace tests (including PostgreSQL 16 contract)
         run: cargo test --manifest-path rust/Cargo.toml --workspace -- --nocapture
+      - name: Check the minimum supported Rust version
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("rust/Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --manifest-path rust/Cargo.toml --locked --workspace --all-targets

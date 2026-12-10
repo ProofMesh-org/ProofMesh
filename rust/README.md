@@ -30,12 +30,44 @@ cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D war
 cargo test --manifest-path rust/Cargo.toml --workspace
 ```
 
-## Running the Phase 0 Skeleton
+## Running the Host
 
 ```bash
-PROOFMESH_RUST_BIND=127.0.0.1:8787 cargo run --manifest-path rust/Cargo.toml -p pm-host
+PROOFMESH_DATABASE_URL=postgresql:///proofmesh \
+PROOFMESH_RUST_HOST_TOKEN=host-key \
+PROOFMESH_FALLBACK_UPSTREAM=http://127.0.0.1:8080 \
+cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
 
-In Phase 0 (`#313`), `GET /api/health` returns `200 OK` with `"db_wired": false`, while
-`GET /api/runtime` returns `503 Service Unavailable` until `#314` (`pm-data` PostgreSQL 16)
-and `#315` (`pm-service`) wire live state.
+The host serves the routes listed in `PROOFMESH_RUST_ROUTES` (default: all six
+Phase 1 read routes) and forwards every other request to
+`PROOFMESH_FALLBACK_UPSTREAM`. Setting it to `none` hands every route back to the
+Python Host.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PROOFMESH_RUST_BIND` | `127.0.0.1:8787` | Listen address (loopback unless `PROOFMESH_RUST_ALLOW_PUBLIC_BIND=1`) |
+| `PROOFMESH_DATABASE_URL` | — | PostgreSQL 16 DSN; startup fails without it unless `PROOFMESH_RUST_ALLOW_UNWIRED=1` |
+| `PROOFMESH_FALLBACK_UPSTREAM` | — | Python Host base URL the proxy forwards to (loopback unless `PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM=1`) |
+| `PROOFMESH_RUST_ROUTES` | all six | Comma-separated take-over set: `health,runtime,live,tiers,notices,tasks`; `none` falls back entirely (legacy alias `PROOFMESH_RUST_TAKEOVER`) |
+| `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Deadline for the Rust-native read routes |
+| `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` | `300` | Deadline for requests forwarded to the Python Host; `0` removes it |
+| `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_TOKEN` | — | Host token (planner); `PROOFMESH_TOKEN` is the Python Host's `--token` default |
+| `PROOFMESH_RUST_MEMBER_TOKENS` | — | Member credentials: `member_id:token:role[,role];...` (a token may contain `:`) |
+| `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE` | — | Python-shaped JSON roster (`{"secret": {"member_id": .., "role": ..}}`), read when `PROOFMESH_RUST_MEMBER_TOKENS` is unset |
+| `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | Anonymous `/api/cluster/live` snapshot cache in seconds, `0` disables it (max 3600) |
+| `PROOFMESH_RUST_L1_SANDBOX` | `remote` | Reported by `/api/health`: `auto`, `docker`, `bwrap`, `none` or `remote` |
+| `PROOFMESH_RUST_UNSAFE_HOST_L1` | `false` | Reported by `/api/health` |
+| `PROOFMESH_RUST_TIER_OVERRIDES` | — | `pattern=tier;...` with canonical keys and tiers `S/A/B/C` |
+| `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | — | `member:pattern=tier\|pattern=tier;...` with exact model names |
+| `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | Public dashboard; `false` makes `/api/runtime`, `/api/cluster/live`, `/api/models/tiers` and `/api/site-notices` require credentials. `/api/health` always requires credentials |
+| `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | Reported by `/api/runtime`; enables GitHub sign-in and makes static tokens optional |
+| `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | Enforce the legacy-login allow-list for static and database tokens; GitHub sessions are exempt |
+| `PROOFMESH_RUST_PG_SCHEMA` / `PROOFMESH_RUST_PG_MAX_CONNECTIONS` / `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | — / `8` / — | PostgreSQL pool tuning; `0` keeps the server default statement timeout |
+| `PROOFMESH_RUST_METACOGNITION` / `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | Reported by `/api/runtime` |
+
+A deployment whose `PROOFMESH_DATABASE_URL` is set needs no static credential: member tokens and GitHub sessions enrolled in PostgreSQL authenticate normally. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database still requires one static source.
+
+Forwarded requests keep a 300 s router deadline by default so a hung upstream cannot hold a connection forever; raise `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` (or set it to `0`) if `/mcp` compiles routinely take longer.
+
+If the Host shares an environment file with a Worker, keep the Worker's `PROOFMESH_TOKEN` out of the Host's environment: the Host reads that variable as a planner host token.

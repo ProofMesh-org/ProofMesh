@@ -101,6 +101,7 @@ def test_time_verifications_and_retry(svc, monkeypatch):
     svc.claim_node("root", "idle", model_id="gpt-5.4")
     now += 1600
     report = svc.get_leaderboard()
+    svc.db.reclaim_expired_leases()
     idle, = sessions(svc)
     assert (idle["outcome"], idle["active_seconds"], idle["ended_at"]) == ("EXPIRED_INITIAL_INACTIVITY", 0, now)
     assert report["members"][0]["share_pct"] == 0

@@ -14,6 +14,7 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import urlencode
 from . import exploration, goldbach_policy
+from .pg import DBError
 from .http_transport import build_opener
 from .db import ProofMeshDB
 from .import_gap import NoRedirect, normalize_goldbach_statement, public_gap
@@ -369,7 +370,7 @@ def reconcile(service, config):
     try:
         goldbach_policy.publish_pool(service.db, limit, [key for key, _ in targets])
         policy = goldbach_policy.snapshot(service.db, default_limit=limit)["value"]
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (DBError, OSError, ValueError, TypeError, KeyError) as exc:
         policy = None
         errors.append(f"Goldbach focus configuration unavailable: {exc}")
     if policy is not None and not policy["enabled"]:

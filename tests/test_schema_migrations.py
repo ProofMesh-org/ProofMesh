@@ -653,6 +653,10 @@ def test_published_migrations_are_immutable():
             "aaa7d883203e7eedccb98d3a3177defa535d5532aec86a8a3a3967aeed38467c",
         (3, "verifier-admission-challenges"):
             "d3196203fb87b9825133d7c4f0b1a434a80b2fe84400778f13df78bd418959d8",
+        (4, "runtime-settings"):
+            "a459d6d7cd83eaf5cc2a8d9a4ccb9ba4c7926925f94276d1bd3b129da8206cad",
+        (5, "exploration-attribution"):
+            "aeaba6676f2f246a09ffd077d248e82a6f972f30dde34e975385d2bca45b8322",
     }
     actual = {(migration.version, migration.name): migration.checksum()
               for migration in migrations.MIGRATIONS}
@@ -695,3 +699,19 @@ def test_legacy_admission_schema_converges_to_a_fresh_one(tmp_path):
         with psycopg.connect(dsn) as conn:
             for schema in (legacy, fresh):
                 conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_runtime_settings_and_attribution_upgrade_can_be_replayed(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "upgrade.db")) as db, db.transaction() as conn:
+        conn.execute("DROP TABLE runtime_settings")
+        conn.execute("ALTER TABLE exploration_events DROP COLUMN model_id, DROP COLUMN harness")
+        conn.execute("DROP INDEX exploration_claim_attribution")
+        conn.execute("DELETE FROM schema_migrations WHERE version > 3")
+        pending = migrations.apply_pending(conn)
+        assert [entry.version for entry in pending] == [4, 5]
+        conn.execute("INSERT INTO runtime_settings VALUES('policy','{}',3)")
+        for entry in pending:
+            entry.run(conn)
+        assert conn.execute("SELECT version FROM runtime_settings WHERE name='policy'").fetchone()[0] == 3
+        assert {"model_id", "harness"} <= set(columns(conn, "exploration_events"))
+        assert exists(conn, "exploration_claim_attribution")

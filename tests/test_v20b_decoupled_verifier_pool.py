@@ -301,7 +301,9 @@ def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
 
 def test_standard_mock_worker_routes_permitted_imports_and_preserves_draft_permissions(db, monkeypatch):
     keys, tokens = roster(alice="draft_verifier", shared="verifier")
-    pool = RemoteVerifier(db, "mock", l1_timeout=5, l2_enabled=True, affinity_grace_seconds=30)
+    # Each claim below targets a submitted draft. A sampled replay would add a third job.
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, l2_enabled=True, affinity_grace_seconds=30,
+                          shared_sampling_rate=0)
     source = "import Std\n" + SOURCE
     monkeypatch.setattr(worker_module, "local_environment_id", lambda image: "sha256:" + "a" * 64)
     monkeypatch.setattr(worker_module, "local_inventory", lambda image: {"modules": ["ImageOnly"]})

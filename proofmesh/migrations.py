@@ -91,7 +91,7 @@ import hashlib
 import time
 from typing import Any, Callable
 
-from .schema.metadata import DDL as _METADATA_DDL, MIGRATION_TABLE
+from .schema.metadata import DDL as _METADATA_DDL, MIGRATION_TABLE, SETTINGS_SQL
 
 #: Version recorded when the base DDL is in place. Migrations start at 1.
 BASELINE_VERSION = 0
@@ -199,6 +199,13 @@ CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
         );
         CREATE INDEX IF NOT EXISTS verifier_admission_challenge_expiry
             ON verifier_admission_challenges(expires_at);
+    """),
+    Migration(4, "runtime-settings", sql=SETTINGS_SQL),
+    Migration(5, "exploration-attribution", sql="""
+        ALTER TABLE exploration_events ADD COLUMN IF NOT EXISTS model_id TEXT NOT NULL DEFAULT 'unknown';
+        ALTER TABLE exploration_events ADD COLUMN IF NOT EXISTS harness TEXT NOT NULL DEFAULT 'unknown';
+        CREATE INDEX IF NOT EXISTS exploration_claim_attribution
+            ON exploration_events(work_id,epoch) WHERE kind='claimed';
     """),
 )
 

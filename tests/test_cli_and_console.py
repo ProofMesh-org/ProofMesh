@@ -176,6 +176,7 @@ def test_snapshot_etags(blackboard, monkeypatch):
         cluster = "/api/cluster/live"
         verifiers = "/api/verifiers"
         planner = tokens["planner"]
+        assert get(verifiers, planner)[0] == 200  # Establish presence before comparing snapshots.
         snapshots = {}
         for path, token in ((cluster, None), (cluster, planner), (verifiers, planner)):
             status, headers, body = get(path, token)
