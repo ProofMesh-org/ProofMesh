@@ -100,7 +100,13 @@ async fn snapshot(
     now: f64,
     window: f64,
 ) -> Result<ClusterLiveRaw, DataError> {
+    let researchers = sqlx::query_scalar(ACTIVE_RESEARCHERS)
+        .bind(now)
+        .fetch_all(&mut *db)
+        .await?;
     Ok(ClusterLiveRaw {
+        researchers,
+        usage: usage(db, now).await?,
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
         tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
@@ -111,6 +117,42 @@ async fn snapshot(
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
     })
+}
+
+async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> {
+    use sqlx::Row;
+    let tokens = sqlx::query(
+        "SELECT COALESCE(sum(reported_total_tokens),0)::bigint AS proof,
+        COALESCE(sum(reported_input_tokens),0)::bigint AS input,
+        COALESCE(sum(reported_output_tokens),0)::bigint AS output,
+        (SELECT COALESCE(sum(tokens_used),0)::bigint FROM exploration_events WHERE kind IN
+         ('conjecture','observation','question','checkpoint','blocked','complete','handoff',
+          'claimed','candidate','draft_check','lean_verified')) AS exploration,
+        (SELECT count(*) FROM task_notes) AS notes FROM contribution_sessions",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let mut result = LiveUsage {
+        proof_tokens: tokens.try_get("proof")?,
+        exploration_tokens: tokens.try_get("exploration")?,
+        input_tokens: tokens.try_get("input")?,
+        output_tokens: tokens.try_get("output")?,
+        notes_count: tokens.try_get("notes")?,
+        ..Default::default()
+    };
+    let queues = sqlx::query("SELECT CASE WHEN status='FAILED' THEN CASE execution_class
+          WHEN 'ENV_FAULT' THEN 'FAILED_ENV' WHEN 'RESOURCE_LIMIT' THEN 'FAILED_RESOURCE'
+          WHEN 'TRANSPORT' THEN 'FAILED_TRANSPORT' ELSE status END ELSE status END AS bucket,
+          count(*) AS count, min(created_at) FILTER (WHERE status='QUEUED' AND created_at <= $1) AS oldest
+          FROM verification_jobs GROUP BY bucket").bind(now).fetch_all(db).await?;
+    for row in queues {
+        let bucket: String = row.try_get("bucket")?;
+        if bucket == "QUEUED" {
+            result.oldest_queued_at = row.try_get("oldest")?;
+        }
+        result.job_counts.insert(bucket, row.try_get("count")?);
+    }
+    Ok(result)
 }
 
 const NOTICE_FEED_DESC: &str = "
@@ -223,3 +265,28 @@ FROM contribution_sessions
 WHERE outcome IN ('VERIFIED','DECOMPOSED')
 ORDER BY ended_at DESC, session_id DESC
 LIMIT 10";
+
+// Mirrors exploration.ACTIVE_LEASES, including invalidated candidate ancestry.
+const ACTIVE_RESEARCHERS: &str = "SELECT DISTINCT w.operator  FROM explorations w JOIN nodes n ON n.node_id=w.node_id
+    JOIN tasks t ON t.task_id=w.task_id
+    WHERE w.status='LEASED' AND CASE WHEN w.expires_at IS NULL THEN NULL ELSE LEAST(w.expires_at, COALESCE(CASE WHEN w.operations!='[]' THEN w.created_at+60*w.minutes END, w.expires_at)) END>$1 AND COALESCE(CASE WHEN w.epoch>0 AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
+    THEN (SELECT CASE WHEN NOT (NOT EXISTS (SELECT 1 FROM pm_json_each(e.candidate,'$.ancestor_versions') frozen
+    LEFT JOIN nodes actual ON actual.node_id=frozen.key
+    WHERE actual.version::text IS DISTINCT FROM frozen.value OR actual.status IN ('VERIFIED','PRUNED'))
+    AND NOT EXISTS (SELECT 1 FROM nodes child
+        WHERE child.parent_node_id=pm_json_text(e.candidate,'$.target_node_id') AND child.status!='PRUNED'
+        AND child.node_id NOT IN (SELECT value FROM pm_json_each(e.candidate,'$.keep_children') WHERE value IS NOT NULL))) THEN 'SUPERSEDED'
+    WHEN (w.status IN ('CANDIDATE','OPEN','BUDGET_EXHAUSTED')
+    OR (w.status='LEASED' AND CASE WHEN w.expires_at IS NULL THEN NULL ELSE LEAST(w.expires_at, COALESCE(CASE WHEN w.operations!='[]' THEN w.created_at+60*w.minutes END, w.expires_at)) END<=$1)) THEN 'CANDIDATE' ELSE w.status END
+    FROM exploration_events e WHERE e.work_id=w.work_id AND e.epoch=w.epoch AND e.kind='candidate' AND e.event_id=(
+    SELECT MAX(v.event_id) FROM exploration_events v WHERE v.work_id=e.work_id AND v.kind='candidate')
+    AND NOT EXISTS (SELECT 1 FROM exploration_events r WHERE r.work_id=e.work_id
+        AND r.source_event=e.event_id AND r.kind IN ('candidate_returned','candidate_rejected','adopted'))) END, CASE
+    WHEN w.status IN ('OPEN','LEASED','BUDGET_EXHAUSTED') AND w.operations!='[]'
+        AND w.created_at+60*w.minutes<=$1 THEN 'GRANT_EXPIRED'
+    WHEN w.status='BUDGET_EXHAUSTED' OR (w.status='LEASED' AND w.expires_at<=$1) THEN 'OPEN'
+    ELSE w.status END)='LEASED' AND w.version=n.version
+        AND n.status NOT IN ('PRUNED','VERIFIED') AND (t.status='ACTIVE' OR
+    (t.status='GOLDBACH_STANDBY' AND NOT (EXISTS (SELECT 1 FROM exploration_events origin WHERE origin.work_id=w.work_id
+    AND origin.kind='goldbach_issued') OR
+    (w.planner_agent='goldbach-gateway:auto' AND w.delegated_by!='goldbach-gateway')))) AND w.operator IS NOT NULL AND EXISTS (SELECT 1 FROM exploration_settings s WHERE s.task_id=w.task_id AND s.enabled=1) ORDER BY w.operator";

@@ -1,5 +1,10 @@
 # Verifier 镜像发布
 
+> **状态（2026-12-10）**：A1/A2（容器即沙箱）正在推进，`dev` 当前仍是本文描述的
+> “镜像 digest 进入 Worker argv”形态；A1/A2 落地后 Worker 直接在 `basic`/`heavy`
+> 镜像内运行，启动参数改为 `--tier`，`runtime.images` 只保留为元数据。下方“digest
+> 回填”是**过渡期**操作；A1/A2 后的目标契约见文末。
+
 本文只讲**镜像负责人**这条线：谁构建、怎么触发、产出什么、digest 怎么回填。角色与准入语义见[运维与部署](OPERATIONS_AND_DEPLOYMENT.md)，Worker 打包见 `scripts/build_worker.py`。
 
 ## 分工
@@ -119,3 +124,37 @@ pytest -q tests/test_image_release.py
 ## 与工具链单一真相源的关系
 
 Lean 版本与资产摘要仍由 `deploy/Dockerfile.verifier` 的 `LEAN_VERSION` / `LEAN_SHA256` / `LEAN_ARM64_SHA256` 三个 `ARG` 决定；REF-1 会把它们的取值钉到 `proofmesh/toolchain.py` 上，因此升级 Lean 版本时必须同时改三处（单一真相源 + Dockerfile + 工作流的版本 tag 会自动跟随 `lean-toolchain`）。
+
+
+## A1/A2 后的目标契约（容器即沙箱）
+
+A1/A2 合入后，Worker 不再在宿主机上用 Docker 启动兄弟容器，而是直接运行在
+`basic` / `heavy` 验证镜像内：
+
+```text
+Host（控制面）
+  └─ Worker 容器（basic 或 heavy）
+        └─ lake env lean 就地执行
+```
+
+因此：
+
+- Worker 启动参数变为：
+
+  ```text
+  --url / --token-file / --backend / --tier basic|heavy
+  ```
+
+  不再注入 `--l1-image` / `--l2-image` / `--admission shared`。
+
+- `runtime.json` 的 `images` 保留为**元数据**，表示该 Worker 来自哪个镜像/baseline；
+  `scripts/build_worker.py` 不再把它注入 `argv`。
+- `--l1-image` / `--l2-image` 保留 1 个 release 的 deprecation warning，之后移除。
+- 准入策略收敛为 `baseline` + `probes` + `images`；`image_profiles` /
+  `worker_bindings` 等旧字段保留 1 个 release 的“接受并忽略 + warning”窗口。
+- `--admission` 由三档改为布尔，`--tier` 由 Worker 自报、Host 编译探针验真。
+- `worker-bundle.json` 暂保持 `schema: 1`；后续与生成器一起升 `schema: 2`（带
+  `tier` / `baseline`）。
+
+在 A1/A2 合入前，本文上面的 digest 回填步骤仍然有效；合入后以 A1/A2 PR 和
+`docs/IMAGE_RELEASE.md` 的更新为准。

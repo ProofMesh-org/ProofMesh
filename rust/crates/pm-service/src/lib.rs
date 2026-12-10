@@ -3,9 +3,49 @@
 //! Strictly free of HTTP framework (`axum`/`tower`/`http`) and SQL driver dependencies.
 //! Orchestrates domain logic solely through repository traits exposed by `pm-data`.
 
-pub mod verifier;
-pub use verifier::VerifierService;
+//! Reflector, exploration, the Goldbach gateway, administrative mutations, claim,
+//! submission and replan state machines, and MCP writes remain in the Python Host
+//! via pm-host fallback until Phase 2.
 
+pub mod auth;
+pub mod live;
+pub mod verifier;
+pub mod workbench;
+pub use auth::AuthService;
+pub use live::LiveService;
+pub use verifier::VerifierService;
+pub use workbench::WorkbenchService;
+
+/// Composition for the Phase 1 read services. Production uses separate system metadata.
+pub struct ServiceRegistry<R, S> {
+    pub auth: AuthService<R>,
+    pub live: LiveService<R, S>,
+    pub workbench: WorkbenchService<R>,
+}
+impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceRegistry<R, S> {
+    pub fn with_import_evidence(
+        mut self,
+        evidence: std::sync::Arc<dyn workbench::ImportEvidence>,
+    ) -> Self {
+        self.workbench.evidence = evidence.clone();
+        self.live.evidence = evidence;
+        self
+    }
+
+    pub fn new(
+        repo: R,
+        system: S,
+        credentials: auth::StaticTokenConfig,
+        tiers: live::tiers::TierConfig,
+    ) -> Self {
+        let live = LiveService::new(repo.clone(), system, &credentials, tiers);
+        Self {
+            auth: AuthService::new(repo.clone(), credentials),
+            live,
+            workbench: WorkbenchService::new(repo),
+        }
+    }
+}
 use pm_data::SystemRepository;
 use pm_domain::{DomainError, HealthStatus, RuntimeInfo};
 
@@ -76,3 +116,6 @@ mod tests {
         assert_eq!(service.runtime().expect("runtime"), expected);
     }
 }
+
+#[cfg(test)]
+mod phase_one_tests;

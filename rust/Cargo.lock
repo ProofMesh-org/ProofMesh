@@ -1002,10 +1002,12 @@ name = "pm-service"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "hex",
  "pm-data",
  "pm-domain",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

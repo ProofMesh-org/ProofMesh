@@ -138,3 +138,6 @@ mod record_tests {
         );
     }
 }
+
+mod workbench;
+pub use workbench::{TaskCatalogueEntry, TaskQuery, TaskSolvability};
