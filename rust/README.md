@@ -51,8 +51,9 @@ Python Host.
 | `PROOFMESH_FALLBACK_UPSTREAM` | — | Python Host base URL the proxy forwards to (loopback unless `PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM=1`) |
 | `PROOFMESH_RUST_ROUTES` | all six | Comma-separated take-over set: `health,runtime,live,tiers,notices,tasks`; `none` falls back entirely (legacy alias `PROOFMESH_RUST_TAKEOVER`) |
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Deadline for the Rust-native read routes |
-| `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` | — (no deadline) | Deadline for requests forwarded to the Python Host; `0` leaves `/mcp` and other long calls unbounded |
-| `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_RUST_MEMBER_TOKENS` | — | Static credentials; members use `member_id:token:role[,role];...` (a token may contain `:`) |
+| `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` | `300` | Deadline for requests forwarded to the Python Host; `0` removes it |
+| `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_TOKEN` | — | Host token (planner); `PROOFMESH_TOKEN` is the Python Host's `--token` default |
+| `PROOFMESH_RUST_MEMBER_TOKENS` | — | Member credentials: `member_id:token:role[,role];...` (a token may contain `:`) |
 | `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE` | — | Python-shaped JSON roster (`{"secret": {"member_id": .., "role": ..}}`), read when `PROOFMESH_RUST_MEMBER_TOKENS` is unset |
 | `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | Anonymous `/api/cluster/live` snapshot cache in seconds, `0` disables it (max 3600) |
 | `PROOFMESH_RUST_L1_SANDBOX` | `remote` | Reported by `/api/health`: `auto`, `docker`, `bwrap`, `none` or `remote` |
@@ -61,6 +62,6 @@ Python Host.
 | `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | — | `member:pattern=tier\|pattern=tier;...` with exact model names |
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | Public dashboard; `false` makes `/api/runtime`, `/api/cluster/live`, `/api/models/tiers` and `/api/site-notices` require credentials. `/api/health` always requires credentials |
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | Reported by `/api/runtime`; enables GitHub sign-in and makes static tokens optional |
-| `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | Enforce the legacy-login allow-list for GitHub sessions |
-| `PROOFMESH_RUST_PG_SCHEMA` / `PROOFMESH_RUST_PG_MAX_CONNECTIONS` / `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | — / `8` / — | PostgreSQL pool tuning (`0` disables the statement timeout) |
+| `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | Enforce the legacy-login allow-list for static and database tokens; GitHub sessions are exempt |
+| `PROOFMESH_RUST_PG_SCHEMA` / `PROOFMESH_RUST_PG_MAX_CONNECTIONS` / `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | — / `8` / — | PostgreSQL pool tuning; `0` keeps the server default statement timeout |
 | `PROOFMESH_RUST_METACOGNITION` / `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | Reported by `/api/runtime` |

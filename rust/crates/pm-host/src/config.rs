@@ -17,6 +17,10 @@ use crate::fallback::Upstream;
 
 pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Default deadline for forwarded requests; large enough for `/mcp` compiles.
+pub(crate) const DEFAULT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default PostgreSQL pool size.
+pub(crate) const DEFAULT_PG_MAX_CONNECTIONS: u32 = 8;
 /// Mirrors Python's `public_live_cache_seconds`: anonymous `/api/cluster/live`
 /// snapshots are reused for this long.
 pub(crate) const DEFAULT_PUBLIC_LIVE_CACHE_SECS: u64 = 2;
@@ -183,6 +187,7 @@ impl HostConfig {
         }
 
         let host_token = lookup("PROOFMESH_RUST_HOST_TOKEN")
+            .or_else(|| lookup("PROOFMESH_TOKEN"))
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         let member_tokens = match lookup("PROOFMESH_RUST_MEMBER_TOKENS") {
@@ -199,7 +204,9 @@ impl HostConfig {
                 // `0` leaves the fallback path without a router deadline.
                 (value > 0).then(|| Duration::from_secs(value))
             }
-            None => None,
+            // Generous by default: long `/mcp` compiles survive, while a dead
+            // upstream still cannot hold a connection forever.
+            None => Some(DEFAULT_FALLBACK_TIMEOUT),
         };
         let pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
             .map(|value| value.trim().to_string())
@@ -208,8 +215,11 @@ impl HostConfig {
             Some(raw) => raw.trim().parse::<u32>().map_err(|error| {
                 format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
             })?,
-            None => 8,
+            None => DEFAULT_PG_MAX_CONNECTIONS,
         };
+        if pg_max_connections == 0 {
+            return Err("PROOFMESH_RUST_PG_MAX_CONNECTIONS must be positive".into());
+        }
         let pg_statement_timeout = match lookup("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS") {
             Some(raw) => {
                 let millis = raw.trim().parse::<u64>().map_err(|error| {
@@ -219,16 +229,21 @@ impl HostConfig {
             }
             None => None,
         };
-        // A GitHub-login deployment authenticates against PostgreSQL, so static
-        // tokens are optional there; with no credential source at all every
-        // authenticated route would answer 401.
-        if host_token.is_none() && member_tokens.is_empty() && !allow_unwired && !github_login {
-            return Err(
-                "configure PROOFMESH_RUST_HOST_TOKEN, PROOFMESH_RUST_MEMBER_TOKENS or \
-                 PROOFMESH_TOKENS, or enable PROOFMESH_RUST_GITHUB_LOGIN, otherwise every \
-                 authenticated route stays unreachable"
-                    .into(),
-            );
+        // Credentials can come from static tokens, the JSON roster, or rows
+        // enrolled in PostgreSQL (member tokens and GitHub sessions). Only a
+        // deployment with no source at all is rejected.
+        let database_available = database_url.is_some();
+        if host_token.is_none()
+            && member_tokens.is_empty()
+            && !database_available
+            && !allow_unwired
+            && !github_login
+        {
+            return Err("configure PROOFMESH_RUST_HOST_TOKEN / PROOFMESH_TOKEN, \
+                 PROOFMESH_RUST_MEMBER_TOKENS or PROOFMESH_TOKENS, set PROOFMESH_DATABASE_URL \
+                 so member tokens and GitHub sessions can authenticate, or enable \
+                 PROOFMESH_RUST_GITHUB_LOGIN; otherwise every authenticated route answers 401"
+                .into());
         }
 
         Ok(Self {
@@ -359,6 +374,11 @@ pub(crate) fn parse_member_tokens(raw: &str) -> Result<Vec<StaticMemberToken>, S
                 "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; roles must not be empty"
             ));
         }
+        if let Some(bad) = roles.iter().find(|role| !valid_role(role)) {
+            return Err(format!(
+                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; unknown role {bad:?}"
+            ));
+        }
         members.push(StaticMemberToken {
             member_id: member_id.to_string(),
             token: token.to_string(),
@@ -377,13 +397,34 @@ pub(crate) fn load_python_member_tokens(
         return parse_python_tokens(&raw, "PROOFMESH_TOKENS");
     }
     match lookup("PROOFMESH_TOKENS_FILE") {
-        Some(path) => {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|error| format!("cannot read PROOFMESH_TOKENS_FILE {path:?}: {error}"))?;
-            parse_python_tokens(&raw, "PROOFMESH_TOKENS_FILE")
-        }
+        Some(path) => parse_python_tokens(&read_token_file(&path)?, "PROOFMESH_TOKENS_FILE"),
         None => Ok(Vec::new()),
     }
+}
+
+/// Roles the Python Host accepts for a static credential.
+pub(crate) fn valid_role(role: &str) -> bool {
+    matches!(
+        role,
+        "prover" | "planner" | "admin" | "verifier" | "draft_verifier" | "trusted_verifier"
+    )
+}
+
+/// Reads a roster file, rejecting group/world-readable permissions like Python.
+fn read_token_file(path: &str) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("cannot stat PROOFMESH_TOKENS_FILE {path:?}: {error}"))?;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "PROOFMESH_TOKENS_FILE {path:?} is group/world accessible; run chmod 600 {path}"
+            ));
+        }
+    }
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read PROOFMESH_TOKENS_FILE {path:?}: {error}"))
 }
 
 /// Parses the Python Host's `PROOFMESH_TOKENS` JSON map:
@@ -434,6 +475,11 @@ pub(crate) fn parse_python_tokens(
         if !valid_member_id(member_id) {
             return Err(format!(
                 "{source} entry {secret:?} has an invalid member_id"
+            ));
+        }
+        if let Some(bad) = roles.iter().find(|role| !valid_role(role)) {
+            return Err(format!(
+                "{source} entry {secret:?} has an unknown role {bad:?}"
             ));
         }
         members.push(StaticMemberToken {

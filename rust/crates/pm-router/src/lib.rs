@@ -893,4 +893,25 @@ mod tests {
         assert!((state().online_window_seconds() - 300.0).abs() < f64::EPSILON);
         assert!(state().fallback().is_none());
     }
+
+    #[test]
+    fn native_and_forwarded_paths_match_the_routing_table() {
+        let full = state();
+        for group in RouteGroup::ALL {
+            assert!(
+                full.serves_natively(&axum::http::Method::GET, group.path()),
+                "{} should be native",
+                group.as_str()
+            );
+            assert!(full.serves_natively(&axum::http::Method::HEAD, group.path()));
+            assert!(!full.serves_natively(&axum::http::Method::POST, group.path()));
+        }
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/mcp"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/unknown"));
+
+        // Dropping a route hands its path to the proxy.
+        let narrowed = state().with_routes([RouteGroup::Health].into_iter().collect());
+        assert!(narrowed.serves_natively(&axum::http::Method::GET, "/api/health"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
+    }
 }

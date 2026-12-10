@@ -90,10 +90,6 @@ impl ApiError {
         Self::new(StatusCode::BAD_GATEWAY, code)
     }
 
-    pub fn gateway_timeout(code: impl Into<String>) -> Self {
-        Self::new(StatusCode::GATEWAY_TIMEOUT, code)
-    }
-
     pub fn internal(code: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, code)
     }

@@ -452,6 +452,108 @@ mod tests {
         }
         assert!(parse_member_tokens(";").expect("empty list").is_empty());
         assert!(parse_tier_rules(";", "PROOFMESH_RUST_TIER_OVERRIDES", ';').is_err());
+        // A token may contain ':'; only the role list and member id are anchors.
+        let colon = parse_member_tokens("Ada:se:cret:prover").expect("colon token");
+        assert_eq!(colon[0].token, "se:cret");
+    }
+
+    #[test]
+    fn fallback_deadline_defaults_and_can_be_disabled() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut pairs: Vec<(&str, &str)> = vec![
+                ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+                ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            ];
+            pairs.extend_from_slice(extra);
+            HostConfig::from_lookup(lookup(&pairs))
+        };
+        assert_eq!(
+            with(&[]).expect("default").fallback_timeout,
+            Some(DEFAULT_FALLBACK_TIMEOUT)
+        );
+        assert_eq!(
+            with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "0")])
+                .expect("disabled")
+                .fallback_timeout,
+            None
+        );
+        assert_eq!(
+            with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "60")])
+                .expect("custom")
+                .fallback_timeout,
+            Some(Duration::from_secs(60))
+        );
+        assert!(with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "soon")]).is_err());
+    }
+
+    #[test]
+    fn python_roster_is_accepted_and_validated() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_TOKENS",
+                r#"{"Ada:secret":{"member_id":"Ada","role":"prover"}}"#,
+            ),
+        ]))
+        .expect("roster");
+        assert_eq!(config.member_tokens.len(), 1);
+        assert_eq!(config.member_tokens[0].token, "Ada:secret");
+        assert_eq!(config.member_tokens[0].roles, vec!["prover"]);
+        assert!(config.host_token.is_none());
+
+        // Unknown roles fail at startup instead of surfacing as a 500 later.
+        assert!(HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_TOKENS",
+                r#"{"t":{"member_id":"Ada","role":"wizard"}}"#,
+            ),
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn single_python_token_and_database_only_deployments_start() {
+        // `PROOFMESH_TOKEN` is the Python `--token` default (planner).
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_TOKEN", "planner-key"),
+        ]))
+        .expect("token");
+        assert_eq!(config.host_token.as_deref(), Some("planner-key"));
+
+        // A database with enrolled member tokens needs no static credential.
+        HostConfig::from_lookup(lookup(&[(
+            "PROOFMESH_DATABASE_URL",
+            "postgresql:///proofmesh",
+        )]))
+        .expect("database only");
+
+        // With no credential source at all the host still fails closed.
+        assert!(HostConfig::from_lookup(|_: &str| None).is_err());
+    }
+
+    #[test]
+    fn postgres_pool_overrides_are_parsed() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_PG_SCHEMA", "tenant_a"),
+            ("PROOFMESH_RUST_PG_MAX_CONNECTIONS", "24"),
+            ("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS", "1500"),
+        ]))
+        .expect("pool config");
+        assert_eq!(config.pg_schema.as_deref(), Some("tenant_a"));
+        assert_eq!(config.pg_max_connections, 24);
+        assert_eq!(
+            config.pg_statement_timeout,
+            Some(Duration::from_millis(1500))
+        );
+
+        assert!(HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_PG_MAX_CONNECTIONS", "0"),
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -476,11 +578,13 @@ mod tests {
             assert!(result.is_err(), "{key}={value} should be rejected");
         }
         assert!(HostConfig::from_lookup(lookup(&[])).is_err());
+        // A database-backed deployment may enroll member tokens in PostgreSQL,
+        // so it needs no static credential.
         assert!(HostConfig::from_lookup(lookup(&[(
             "PROOFMESH_DATABASE_URL",
             "postgresql:///proofmesh"
         )]))
-        .is_err());
+        .is_ok());
     }
 
     #[test]
