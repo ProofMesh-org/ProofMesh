@@ -15,9 +15,11 @@ fn repo() -> MockRepo {
         database_backend: "postgresql".into(),
         backend: "lean".into(),
         verifier_mode: "remote".into(),
+        metacognition: false,
         public_dashboard: true,
         auth_required: true,
         github_login: true,
+        client_artifacts_hosted: false,
         endpoints: Default::default(),
     })
 }

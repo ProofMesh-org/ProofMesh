@@ -60,9 +60,28 @@ pub struct RuntimeEndpoints {
     pub runtime: String,
     pub health: String,
     pub live: String,
+    pub leaderboard: String,
     pub tasks: String,
+    pub dispatch_queue: String,
+    pub models_tiers: String,
+    pub site_notices: String,
+    pub notices: String,
+    pub toolkit_search: String,
+    pub invites_redeem: String,
+    pub me_agents: String,
     pub verifiers: String,
+    pub verification_jobs: String,
+    pub admin_overview: String,
     pub mcp: String,
+    pub metrics: String,
+    pub auth_github_session: String,
+    pub auth_github_start: String,
+    pub auth_github_callback: String,
+    pub auth_github_account: String,
+    pub auth_github_logout: String,
+    pub auth_github_device_start: String,
+    pub auth_github_device_poll: String,
+    pub auth_github_device_activate: String,
 }
 
 impl Default for RuntimeEndpoints {
@@ -71,9 +90,28 @@ impl Default for RuntimeEndpoints {
             runtime: "/api/runtime".to_string(),
             health: "/api/health".to_string(),
             live: "/api/cluster/live".to_string(),
+            leaderboard: "/api/leaderboard".to_string(),
             tasks: "/api/tasks".to_string(),
+            dispatch_queue: "/api/dispatch/queue".to_string(),
+            models_tiers: "/api/models/tiers".to_string(),
+            site_notices: "/api/site-notices".to_string(),
+            notices: "/api/notices".to_string(),
+            toolkit_search: "/api/toolkit/search".to_string(),
+            invites_redeem: "/api/invites/redeem".to_string(),
+            me_agents: "/api/me/agents".to_string(),
             verifiers: "/api/verifiers".to_string(),
+            verification_jobs: "/api/verification-jobs".to_string(),
+            admin_overview: "/api/admin/overview".to_string(),
             mcp: "/mcp".to_string(),
+            metrics: "/metrics".to_string(),
+            auth_github_session: "/auth/github/session".to_string(),
+            auth_github_start: "/auth/github/start".to_string(),
+            auth_github_callback: "/auth/github/callback".to_string(),
+            auth_github_account: "/auth/github/account".to_string(),
+            auth_github_logout: "/auth/github/logout".to_string(),
+            auth_github_device_start: "/auth/github/device/start".to_string(),
+            auth_github_device_poll: "/auth/github/device/poll".to_string(),
+            auth_github_device_activate: "/auth/github/device/activate".to_string(),
         }
     }
 }
@@ -87,9 +125,11 @@ pub struct RuntimeInfo {
     pub database_backend: String,
     pub backend: String,
     pub verifier_mode: String,
+    pub metacognition: bool,
     pub public_dashboard: bool,
     pub auth_required: bool,
     pub github_login: bool,
+    pub client_artifacts_hosted: bool,
     pub endpoints: RuntimeEndpoints,
 }
 
@@ -111,6 +151,45 @@ mod tests {
     fn domain_error_displays_inner_message() {
         let err = DomainError::Conflict("lease epoch mismatch".to_string());
         assert_eq!(err.to_string(), "lease epoch mismatch");
+    }
+
+    #[test]
+    fn runtime_endpoint_directory_matches_python_payload() {
+        let endpoints = serde_json::to_value(RuntimeEndpoints::default()).unwrap();
+        let object = endpoints.as_object().unwrap();
+        assert_eq!(object.len(), 25);
+        for key in [
+            "runtime",
+            "health",
+            "live",
+            "leaderboard",
+            "tasks",
+            "dispatch_queue",
+            "models_tiers",
+            "site_notices",
+            "notices",
+            "toolkit_search",
+            "invites_redeem",
+            "me_agents",
+            "verifiers",
+            "verification_jobs",
+            "admin_overview",
+            "mcp",
+            "metrics",
+            "auth_github_session",
+            "auth_github_start",
+            "auth_github_callback",
+            "auth_github_account",
+            "auth_github_logout",
+            "auth_github_device_start",
+            "auth_github_device_poll",
+            "auth_github_device_activate",
+        ] {
+            assert!(
+                object[key].as_str().unwrap().starts_with('/'),
+                "missing endpoint {key}"
+            );
+        }
     }
 }
 

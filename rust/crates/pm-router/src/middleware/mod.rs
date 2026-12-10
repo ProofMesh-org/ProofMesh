@@ -48,6 +48,10 @@ pub(crate) fn snapshot_response(body: Value, etag: String, headers: &HeaderMap) 
     if let Ok(value) = HeaderValue::from_str(&etag) {
         response.headers_mut().insert(header::ETAG, value);
     }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
     response
 }
 
@@ -79,10 +83,26 @@ pub(crate) fn secure_headers(headers: &mut HeaderMap, request_id: &str) {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    append_vary(headers, "Authorization, Cookie");
     attach_request_id(headers, request_id);
+}
+
+fn append_vary(headers: &mut HeaderMap, value: &'static str) {
+    if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        let merged = format!("{existing}, {value}");
+        if let Ok(merged) = HeaderValue::from_str(&merged) {
+            headers.insert(header::VARY, merged);
+        }
+    } else {
+        headers.insert(header::VARY, HeaderValue::from_static(value));
+    }
 }
 
 pub(crate) fn set_no_store(headers: &mut HeaderMap) {

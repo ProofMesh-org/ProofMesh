@@ -93,9 +93,11 @@ mod tests {
             database_backend: "postgresql".to_string(),
             backend: "lean".to_string(),
             verifier_mode: "remote".to_string(),
+            metacognition: false,
             public_dashboard: true,
             auth_required: true,
             github_login: false,
+            client_artifacts_hosted: false,
             endpoints: RuntimeEndpoints::default(),
         };
         let repo = MockSystemRepository::new(info.clone());

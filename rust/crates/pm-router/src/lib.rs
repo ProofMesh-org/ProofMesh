@@ -204,6 +204,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Stub {
         slow_health: bool,
+        public_seen: Arc<std::sync::Mutex<Option<bool>>>,
     }
 
     #[async_trait]
@@ -234,6 +235,7 @@ mod tests {
                     Some("member"),
                     ReadRoute::Tasks
                     | ReadRoute::PrivateLive
+                    | ReadRoute::PublicLive
                     | ReadRoute::Health
                     | ReadRoute::Runtime,
                 ) => Ok(AuthContext {
@@ -272,9 +274,11 @@ mod tests {
                 database_backend: "postgresql".into(),
                 backend: "lean".into(),
                 verifier_mode: "local".into(),
+                metacognition: false,
                 public_dashboard: true,
                 auth_required: true,
                 github_login: true,
+                client_artifacts_hosted: false,
                 endpoints: RuntimeEndpoints::default(),
             })
         }
@@ -283,10 +287,11 @@ mod tests {
             &self,
             _: &AuthContext,
             _: f64,
-            _: bool,
+            public: bool,
             _: Option<f64>,
             _: f64,
         ) -> Result<LiveSnapshot, DomainError> {
+            *self.public_seen.lock().unwrap() = Some(public);
             Ok(LiveSnapshot {
                 payload: serde_json::json!({"online":true}),
                 etag: "W/\"snapshot\"".into(),
@@ -392,10 +397,96 @@ mod tests {
             let resp = response(uri, auth, None).await;
             assert_eq!(resp.status(), StatusCode::OK, "{uri}");
             assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(resp.headers()["x-frame-options"], "DENY");
             assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+            assert!(resp.headers()[header::VARY]
+                .to_str()
+                .unwrap()
+                .contains("Authorization"));
             assert_request_id(&resp);
+            if uri.starts_with("/api/cluster/live") {
+                assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
+            } else {
+                assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            }
             let _ = body_json(resp).await;
         }
+    }
+
+    #[tokio::test]
+    async fn private_live_is_authenticated_before_query_validation_and_public_projection_is_anonymous_only(
+    ) {
+        // An unauthenticated private-live request must be 401 even when the query is invalid.
+        assert_eq!(
+            response("/api/cluster/live?public=0", None, None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            response("/api/cluster/live?public=2", Some("Bearer member"), None)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let anonymous = Stub::default();
+        let app = build_router(AppState::new(Arc::new(anonymous.clone())));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cluster/live?public=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(*anonymous.public_seen.lock().unwrap(), Some(true));
+
+        let member = Stub::default();
+        let app = build_router(AppState::new(Arc::new(member.clone())));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cluster/live?public=1")
+                    .header(header::AUTHORIZATION, "Bearer member")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(*member.public_seen.lock().unwrap(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn bearer_scheme_is_case_insensitive_and_cookie_headers_are_all_scanned() {
+        assert_eq!(
+            response("/api/health", Some("bearer member"), None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let mut req = Request::builder()
+            .uri("/api/health")
+            .header(header::COOKIE, "other=1")
+            .header(
+                header::COOKIE,
+                "__Host-proofmesh_session=pm_web_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+            )
+            .body(Body::empty())
+            .unwrap();
+        req.headers_mut()
+            .append(header::COOKIE, axum::http::HeaderValue::from_static("x=y"));
+        let app = build_router_with_options(
+            AppState::new(Arc::new(Stub::default())),
+            RouterOptions {
+                github_cookie_auth: true,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -588,8 +679,13 @@ mod tests {
             request_timeout: Duration::from_millis(10),
             ..RouterOptions::default()
         };
-        let app =
-            build_router_with_options(AppState::new(Arc::new(Stub { slow_health: true })), options);
+        let app = build_router_with_options(
+            AppState::new(Arc::new(Stub {
+                slow_health: true,
+                ..Default::default()
+            })),
+            options,
+        );
         let response = app
             .oneshot(
                 Request::builder()

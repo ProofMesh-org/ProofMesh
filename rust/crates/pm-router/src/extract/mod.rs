@@ -78,23 +78,36 @@ pub(crate) fn one<'a>(
     Ok(Some(&values[0]))
 }
 
+pub(crate) fn raw_public_zero(raw: &str) -> bool {
+    raw.split('&').filter(|s| !s.is_empty()).any(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        decode(key).ok().as_deref() == Some("public") && decode(value).ok().as_deref() == Some("0")
+    })
+}
+
 pub(crate) fn credentials(headers: &HeaderMap, github_cookie_auth: bool) -> Option<String> {
     if let Some(value) = headers.get(header::AUTHORIZATION) {
-        let raw = value.to_str().ok()?;
-        return raw
-            .strip_prefix("Bearer ")
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+        let raw = value.to_str().ok()?.trim();
+        let (scheme, token) = raw.split_once(char::is_whitespace)?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        let token = token.trim();
+        return (!token.is_empty()).then(|| token.to_owned());
     }
     if !github_cookie_auth {
         return None;
     }
-    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
-    for item in cookie.split(';') {
-        if let Some((name, value)) = item.trim().split_once('=') {
-            let value = value.trim();
-            if name.trim() == "__Host-proofmesh_session" && valid_web_token(value) {
-                return Some(value.to_owned());
+    for header in headers.get_all(header::COOKIE) {
+        let Ok(cookie) = header.to_str() else {
+            continue;
+        };
+        for item in cookie.split(';') {
+            if let Some((name, value)) = item.trim().split_once('=') {
+                let value = value.trim();
+                if name.trim() == "__Host-proofmesh_session" && valid_web_token(value) {
+                    return Some(value.to_owned());
+                }
             }
         }
     }

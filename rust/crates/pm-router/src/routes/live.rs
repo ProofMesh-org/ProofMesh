@@ -21,11 +21,14 @@ pub(super) async fn cluster_live(
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     ensure_only(params, &["public"])?;
-    let public = match one(params, "public")?.unwrap_or("1") {
-        "0" => false,
-        "1" => true,
+    match one(params, "public")?.unwrap_or("1") {
+        "0" | "1" => (),
         _ => return Err(DomainError::BadRequest("public must be 0 or 1".into()).into()),
     };
+    // The query flag only decides whether an anonymous reader may enter; the
+    // projection is public only for anonymous readers (verifier-only readers are
+    // public by policy inside the service).
+    let public = !auth.authenticated();
     let snapshot = state
         .service
         .cluster_live(
@@ -59,7 +62,7 @@ pub(super) async fn site_notices(
 ) -> Result<Response, ApiError> {
     ensure_only(params, &["after_id", "unread"])?;
     let after_id = one(params, "after_id")?;
-    if after_id.is_some_and(|value| value.parse::<u64>().is_err()) {
+    if after_id.is_some_and(|value| value.parse::<i64>().is_err()) {
         return Err(DomainError::BadRequest("invalid cursor".into()).into());
     }
     let unread = one(params, "unread")?;

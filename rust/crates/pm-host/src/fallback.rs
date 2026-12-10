@@ -28,9 +28,12 @@ impl PythonFallback {
         {
             return Err("PROOFMESH_PYTHON_UPSTREAM must be an absolute HTTP(S) URL without credentials, query, or fragment".into());
         }
+        if !is_loopback_host(upstream.host_str().unwrap_or_default()) {
+            return Err("PROOFMESH_PYTHON_UPSTREAM must point at a loopback Host address".into());
+        }
         let client = reqwest::Client::builder()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| "failed to initialize Python Host proxy".to_owned())?;
         Ok(Self { client, upstream })
@@ -69,14 +72,19 @@ impl PythonFallback {
         let (expected_path, expected_query) = suffix
             .split_once('?')
             .map_or((suffix.as_str(), None), |(path, query)| (path, Some(query)));
-        if url.path() != expected_path || url.query() != expected_query {
+        if url.path() != expected_path
+            || url.query() != expected_query
+            || url.scheme() != self.upstream.scheme()
+            || url.host_str() != self.upstream.host_str()
+            || url.port_or_known_default() != self.upstream.port_or_known_default()
+        {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_target");
         }
 
         let mut builder = self.client.request(parts.method, url);
         let request_connection_tokens = connection_tokens(&parts.headers);
         for (name, value) in &parts.headers {
-            if !is_hop_by_hop(name, &request_connection_tokens) {
+            if !is_hop_by_hop(name, &request_connection_tokens) && !is_request_body_header(name) {
                 builder = builder.header(name, value);
             }
         }
@@ -90,24 +98,19 @@ impl PythonFallback {
 
         let status = response.status();
         let upstream_headers = response.headers().clone();
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(error) if error.is_timeout() => {
-                return json_error(StatusCode::SERVICE_UNAVAILABLE, "upstream_timeout");
-            }
-            Err(_) => return json_error(StatusCode::BAD_GATEWAY, "upstream_unavailable"),
-        };
         let mut result = Response::builder().status(status);
         if let Some(headers) = result.headers_mut() {
             let response_connection_tokens = connection_tokens(&upstream_headers);
             for (name, value) in &upstream_headers {
-                if !is_hop_by_hop(name, &response_connection_tokens) {
+                if !is_hop_by_hop(name, &response_connection_tokens)
+                    && !is_response_length_header(name)
+                {
                     headers.append(name.clone(), value.clone());
                 }
             }
         }
         result
-            .body(Body::from(bytes))
+            .body(Body::from_stream(response.bytes_stream()))
             .unwrap_or_else(|_| json_error(StatusCode::BAD_GATEWAY, "upstream_unavailable"))
     }
 }
@@ -152,6 +155,20 @@ fn is_hop_by_hop(name: &HeaderName, connection_tokens: &HashSet<HeaderName>) -> 
                 | "transfer-encoding"
                 | "upgrade"
         )
+}
+
+/// Request framing headers are recomputed by the proxy from the buffered body.
+fn is_request_body_header(name: &HeaderName) -> bool {
+    matches!(name.as_str(), "host" | "content-length" | "expect")
+}
+
+/// The proxy streams the upstream response, so the upstream's length is not authoritative.
+fn is_response_length_header(name: &HeaderName) -> bool {
+    matches!(name.as_str(), "content-length")
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
 /// Return `None` for an explicitly disabled Python upstream; otherwise use the configured URL.
@@ -314,14 +331,54 @@ mod tests {
     }
 
     #[test]
-    fn upstream_rejects_credentials_query_and_fragment() {
+    fn upstream_rejects_credentials_query_fragment_and_non_loopback_hosts() {
         for url in [
             "http://user:pass@127.0.0.1:8765",
             "http://127.0.0.1:8765/?mode=live",
             "http://127.0.0.1:8765/#section",
+            "http://example.com:8765",
+            "https://10.0.0.1:8765",
         ] {
             assert!(PythonFallback::new(url).is_err(), "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn strips_client_framing_headers_and_streams_full_upstream_body() {
+        let app = Router::new().route(
+            "/mcp",
+            any(|request: Request<Body>| async move {
+                let headers = request.headers().clone();
+                assert!(!headers.contains_key("expect"));
+                let host = headers["host"].to_str().unwrap();
+                assert!(host.starts_with("127.0.0.1:"), "unexpected host {host}");
+                let bytes = to_bytes(request.into_body(), MAX_BODY_BYTES).await.unwrap();
+                assert_eq!(bytes.as_ref(), b"payload");
+                let body = vec![b'x'; 200_000];
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        );
+        let base = upstream(app).await;
+        let proxy = PythonFallback::new(&base).unwrap();
+        let response = proxy
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "evil.example:9999")
+                    .header(header::CONTENT_LENGTH, "7")
+                    .header(header::EXPECT, "100-continue")
+                    .body(Body::from("payload"))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 200_000);
     }
 
     #[tokio::test]

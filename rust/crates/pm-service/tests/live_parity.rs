@@ -28,9 +28,11 @@ async fn live_fields_match_python() {
             database_backend: "postgresql".into(),
             backend: "mock".into(),
             verifier_mode: "local".into(),
+            metacognition: false,
             public_dashboard: true,
             auth_required: false,
             github_login: false,
+            client_artifacts_hosted: false,
             endpoints: Default::default(),
         },
     );

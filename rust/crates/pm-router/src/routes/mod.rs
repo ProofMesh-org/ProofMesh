@@ -16,7 +16,7 @@ use pm_domain::DomainError;
 use pm_service::auth::ReadRoute;
 
 use crate::{
-    extract::{credentials, now_seconds, one, parse_query},
+    extract::{credentials, now_seconds, parse_query, raw_public_zero},
     ApiError, AppState, Fallback, RouteKey,
 };
 
@@ -55,7 +55,12 @@ pub(super) async fn dispatch(
     };
 
     crate::middleware::secure_headers(response.headers_mut(), &request_id);
-    if rust_owned || no_fallback {
+    if no_fallback
+        || (rust_owned
+            && !response
+                .headers()
+                .contains_key(axum::http::header::CACHE_CONTROL))
+    {
         crate::middleware::set_no_store(response.headers_mut());
     }
     crate::middleware::log_request(&request_id, &method, &path, response.status(), started_at);
@@ -94,14 +99,13 @@ async fn handle(
     query: &str,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let params = parse_query(query)?;
     let now = now_seconds();
     let bearer = credentials(headers, state.options.github_cookie_auth);
     let route = match key {
         RouteKey::Health => ReadRoute::Health,
         RouteKey::Runtime => ReadRoute::Runtime,
         RouteKey::Live => {
-            if one(&params, "public")?.unwrap_or("1") == "0" {
+            if raw_public_zero(query) {
                 ReadRoute::PrivateLive
             } else {
                 ReadRoute::PublicLive
@@ -116,6 +120,7 @@ async fn handle(
         .service
         .authorize(bearer.as_deref(), route, now)
         .await?;
+    let params = parse_query(query)?;
 
     match key {
         RouteKey::Health => health::health(state, &auth, &params).await,

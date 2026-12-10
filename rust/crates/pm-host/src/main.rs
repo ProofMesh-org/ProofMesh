@@ -233,7 +233,7 @@ fn parse_tokens(host_token: Option<String>) -> Result<StaticTokenConfig, String>
         members,
         public_dashboard,
         github_login,
-        github_enforced: false,
+        github_enforced: env_bool("PROOFMESH_GITHUB_ENFORCED", false)?,
     })
 }
 
@@ -369,6 +369,9 @@ fn read_config() -> Result<HostConfig, String> {
     let tiers = load_tiers()?;
     let backend = std::env::var("PROOFMESH_BACKEND").unwrap_or_else(|_| "lean".into());
     let verifier_mode = std::env::var("PROOFMESH_VERIFIER_MODE").unwrap_or_else(|_| "local".into());
+    if !matches!(verifier_mode.as_str(), "local" | "remote") {
+        return Err("PROOFMESH_VERIFIER_MODE must be local or remote".into());
+    }
     let runtime = RuntimeInfo {
         service: SERVICE_NAME.into(),
         version: HOST_VERSION.into(),
@@ -376,12 +379,16 @@ fn read_config() -> Result<HostConfig, String> {
         database_backend: "postgresql".into(),
         backend,
         verifier_mode,
+        metacognition: env_bool("PROOFMESH_METACOGNITION", false)?,
         public_dashboard: tokens.public_dashboard,
-        auth_required: tokens.public_dashboard
-            || tokens.host_token.is_some()
+        auth_required: tokens.host_token.is_some()
             || !tokens.members.is_empty()
-            || tokens.github_login,
+            || tokens.github_login
+            || tokens.github_enforced,
         github_login: tokens.github_login,
+        client_artifacts_hosted: std::env::var("PROOFMESH_CLIENT_ARTIFACTS_DIR")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false),
         endpoints: RuntimeEndpoints::default(),
     };
     let github_cookie_auth = tokens.github_login;
@@ -487,9 +494,11 @@ mod tests {
             database_backend: "postgresql".into(),
             backend: "lean".into(),
             verifier_mode: "local".into(),
+            metacognition: false,
             public_dashboard: true,
             auth_required: true,
             github_login: false,
+            client_artifacts_hosted: false,
             endpoints: RuntimeEndpoints::default(),
         };
         let repo = MockRepo::new(runtime);
@@ -539,6 +548,15 @@ mod tests {
                 .unwrap();
         assert_eq!(body["backend"], "lean");
         assert_eq!(body["public_dashboard"], true);
+        assert_eq!(body["metacognition"], false);
+        assert_eq!(body["client_artifacts_hosted"], false);
+        assert_eq!(body["endpoints"]["leaderboard"], "/api/leaderboard");
+        assert_eq!(body["endpoints"]["models_tiers"], "/api/models/tiers");
+        assert_eq!(
+            body["endpoints"].as_object().unwrap().len(),
+            25,
+            "runtime endpoint directory must match Python"
+        );
     }
 
     struct MarkerFallback;
