@@ -1083,12 +1083,15 @@ dependencies = [
 name = "pm-host"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "http-body-util",
  "pm-data",
  "pm-domain",
  "pm-router",
  "pm-service",
+ "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tower",
