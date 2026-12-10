@@ -237,7 +237,10 @@ impl MockNodeWriteRepo {
         else {
             return;
         };
-        let node_snap = state.nodes.get(&rec.node_id).map(Self::node_budget_snapshot);
+        let node_snap = state
+            .nodes
+            .get(&rec.node_id)
+            .map(Self::node_budget_snapshot);
         if let Some((updated_json, _)) = merge_settled_worker_verdict(
             parked_raw,
             &worker,

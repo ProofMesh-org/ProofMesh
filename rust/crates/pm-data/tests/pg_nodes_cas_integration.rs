@@ -1421,9 +1421,15 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             .fetch_one(pool.pool())
             .await
             .expect("query request_json after requeue");
-    assert_eq!(used_after_requeue, 1, "retry must not double-charge draft budget");
+    assert_eq!(
+        used_after_requeue, 1,
+        "retry must not double-charge draft budget"
+    );
     assert_eq!(attempt_state_requeued, "QUEUED");
-    assert_eq!(stored_req_json.as_deref(), Some(retry_req.request_json.as_str()));
+    assert_eq!(
+        stored_req_json.as_deref(),
+        Some(retry_req.request_json.as_str())
+    );
 
     // 13c. Parked job whose worker settled to capped ENV_FAULT (`retryable=false`) MUST sync
     //      and stay FAILED on resubmission (never requeued).

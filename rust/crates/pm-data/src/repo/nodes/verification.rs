@@ -442,7 +442,10 @@ async fn start_submission_attempt(
     now: f64,
     is_draft: bool,
 ) -> Result<(), DataError> {
-    if check_receipt_replay(&mut *db, key, request_digest).await?.is_some() {
+    if check_receipt_replay(&mut *db, key, request_digest)
+        .await?
+        .is_some()
+    {
         return Ok(());
     }
     sqlx::query(UPSERT_SUBMISSION_ATTEMPT_QUEUED)
@@ -497,7 +500,9 @@ pub(super) async fn enqueue_verification_job(
     let lease_is_active = |epoch: i32| {
         node_snapshot.status == "LEASED"
             && node_snapshot.claimed_by.as_deref() == Some(req.agent_id.as_str())
-            && node_snapshot.lease_expires_at.is_some_and(|exp| exp > req.now)
+            && node_snapshot
+                .lease_expires_at
+                .is_some_and(|exp| exp > req.now)
             && epoch == current_epoch
     };
 
@@ -722,7 +727,14 @@ pub(super) async fn enqueue_verification_job(
         .execute(&mut *tx)
         .await?;
 
-    start_submission_attempt(&mut tx, &receipt_key, &req.request_digest, req.now, is_draft).await?;
+    start_submission_attempt(
+        &mut tx,
+        &receipt_key,
+        &req.request_digest,
+        req.now,
+        is_draft,
+    )
+    .await?;
 
     let inserted = sqlx::query(INSERT_PUBLIC_VERIFICATION_JOB)
         .bind(&req.operation)
