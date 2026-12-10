@@ -183,11 +183,17 @@ class LocalWorkerSupervisor:
             return None
         try:
             if process.poll() is None:
-                self._signal(process, signal.SIGTERM)
+                if os.name == "posix":
+                    self._signal(process, signal.SIGTERM)
+                else:
+                    process.terminate()
                 try:
                     process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
-                    self._signal(process, signal.SIGKILL)
+                    if os.name == "posix":
+                        self._signal(process, signal.SIGKILL)
+                    else:
+                        process.kill()
                     process.wait(timeout=5)
             return process.returncode
         finally:
@@ -196,16 +202,13 @@ class LocalWorkerSupervisor:
 
     @staticmethod
     def _signal(process, signum):
-        if os.name == "posix":
-            try:
-                os.killpg(process.pid, signum)
-                return
-            except (ProcessLookupError, PermissionError):
-                pass
         try:
-            process.send_signal(signum)
-        except ProcessLookupError:
-            pass
+            os.killpg(process.pid, signum)
+        except (ProcessLookupError, PermissionError):
+            try:
+                process.send_signal(signum)
+            except (ProcessLookupError, OSError):
+                pass
 
     def _close_log_locked(self) -> None:
         if self._log is not None:

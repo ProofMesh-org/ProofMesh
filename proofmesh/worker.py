@@ -1177,7 +1177,7 @@ def main(argv=None):
             else:
                 previous_term = None
                 if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-                    previous_term = signal.signal(signal.SIGTERM, lambda *_: worker.request_stop())
+                    previous_term = signal.signal(signal.SIGTERM, lambda *_: worker.stop_event.set())
                 try:
                     with worker:
                         worker.stop_event.wait()
