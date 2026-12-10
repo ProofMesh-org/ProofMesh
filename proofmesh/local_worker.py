@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 WORKER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -62,6 +63,25 @@ class LocalWorkerConfig:
         ]
 
 
+def create_token_file(path: Path, token: str) -> Path:
+    """Write a private Worker token atomically enough for the supervisor."""
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("local worker token must not be empty")
+    path = Path(path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.write(fd, (token.strip() + "\n").encode("utf-8"))
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    return path
+
+
 class LocalWorkerSupervisor:
     """Start/stop one Worker subprocess; never imports the compiler."""
 
@@ -99,6 +119,17 @@ class LocalWorkerSupervisor:
             self._close_log()
             raise
         return self
+
+    def wait_ready(self, check, *, timeout: float = 15.0, interval: float = 0.2) -> bool:
+        """Poll a Host-provided check until the Worker is registered or exits."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check():
+                return True
+            if not self.running:
+                return False
+            time.sleep(interval)
+        return False
 
     def stop(self, *, timeout: float = 10.0) -> int | None:
         process = self._process

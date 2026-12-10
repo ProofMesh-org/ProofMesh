@@ -71,3 +71,28 @@ def test_supervisor_module_does_not_import_compiler():
            "assert 'proofmesh.verifier' not in sys.modules, sys.modules.keys()"
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_create_token_file_is_private(tmp_path):
+    from proofmesh.local_worker import create_token_file
+    path = create_token_file(tmp_path / "worker.token", "secret")
+    assert path.read_text() == "secret\n"
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_wait_ready_checks_registration(tmp_path):
+    config = LocalWorkerConfig(url="http://127.0.0.1:1", token_file=_token(tmp_path), worker_id="w")
+    calls = []
+    supervisor = LocalWorkerSupervisor(config, command=[sys.executable, "-c", "import time; time.sleep(30)"]).start()
+    try:
+        assert supervisor.wait_ready(lambda: calls.append(1) or len(calls) >= 2, timeout=2, interval=0.01)
+    finally:
+        supervisor.stop(timeout=1)
+
+
+def test_wait_ready_false_when_worker_exits(tmp_path):
+    config = LocalWorkerConfig(url="http://127.0.0.1:1", token_file=_token(tmp_path), worker_id="w")
+    supervisor = LocalWorkerSupervisor(config, command=[sys.executable, "-c", "pass"]).start()
+    supervisor._process.wait(timeout=5)
+    assert not supervisor.wait_ready(lambda: False, timeout=1, interval=0.01)
