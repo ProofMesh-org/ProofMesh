@@ -17,6 +17,7 @@ import pytest
 from suite_helpers import case_context
 
 from proofmesh import __version__, cli, server, updater, worker
+from proofmesh.worker_version import WORKER_VERSION
 from proofmesh.rpc import tools_fingerprint
 from proofmesh.verifier import VerifyResult
 from proofmesh.verifier_pool import RemoteVerifier
@@ -153,7 +154,7 @@ def test_worker_drains_claim_then_compile(success, tmp_path):
 
     def post(path, payload, timeout=None):
         if path == "heartbeat":
-            assert payload["worker_version"] == __version__
+            assert payload["worker_version"] == WORKER_VERSION
             assert claiming.wait(3)
             return dict(host_version=target, update_available=True, source="https://untrusted.invalid/x")
         if path == "jobs/claim":

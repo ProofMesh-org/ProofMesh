@@ -444,7 +444,7 @@ class VerifierWorker:
             self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
             self._lock.notify_all()
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
-                and is_newer_version(__version__, response.get("host_version"))):
+                and is_newer_version(WORKER_VERSION, response.get("host_version"))):
             with self._lock:
                 if time.monotonic() >= self._update_cooldown_until:
                     self._pending_update = normalize_version(response["host_version"])
