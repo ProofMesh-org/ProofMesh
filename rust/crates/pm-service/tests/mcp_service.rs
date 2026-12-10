@@ -441,7 +441,7 @@ fn skeleton_expander_extracts_holes_and_enforces_lean_guards() {
 
     let src = "\
 by
-  -- outer comment mentioning have fake : True := sorry
+  -- outer comment mentioning have fake : True := trivial
   have h_pos : (1 : Nat) + 1 = 2 := by sorry
   /- nested /- comment -/ -/
   have h_pair : Exists fun x : Nat => x = x := sorry
