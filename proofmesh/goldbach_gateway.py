@@ -33,6 +33,7 @@ LEASE_FILES = ("goldbach-lease.json", "goldbach-claim-pending.json")
 # Public statements sometimes contain standalone licensing comments. Keep them in
 # the merged Lean prelude while leaving the Host's closed-proposition guard intact.
 BLOCK_COMMENT = re.compile(r"^[ \t]*/-(?:(?!/-|-/).)*-/[ \t]*(?=\r?$)", re.MULTILINE | re.DOTALL)
+DESK_SLUG = re.compile(r"[a-z0-9-]+")
 POLL = {"submitting", "submitted", "checking", "kernel_verified"}
 CLOSED_STATUSES = ("proved", "resolved", "refutation", "answer_review")
 MAX_PUBLIC_RETRY_WAIT = 30
@@ -78,6 +79,10 @@ class CatalogueDeferred(GatewayError):
     def __init__(self, retry_at):
         super().__init__(f"official HTTP 429; retry catalogue sync at Unix time {retry_at}")
         self.retry_at = retry_at
+
+
+class UpstreamUnavailable(GatewayError):
+    """Upstream site unreachable or returning 5xx; abort the current batch."""
 
 
 class DeskBusy(GatewayError):
@@ -187,6 +192,8 @@ def public_json(problem, path):
                 return json.load(stream)
         except HTTPError as exc:
             exc.close()
+            if exc.code >= 500:
+                raise UpstreamUnavailable(f"official {path.split('?')[0]} HTTP {exc.code}") from exc
             if exc.code != 429:
                 raise GatewayError(f"official {path.split('?')[0]} HTTP {exc.code}") from exc
             retry_after = (exc.headers or {}).get("Retry-After", "")
@@ -203,7 +210,7 @@ def public_json(problem, path):
             remaining_wait -= delay
             time.sleep(delay)
         except (OSError, HTTPException) as exc:
-            raise GatewayError("official catalogue unavailable") from exc
+            raise UpstreamUnavailable("official catalogue unavailable") from exc
 
 
 def _read_active_pages(problem):
@@ -287,7 +294,7 @@ def catalogue_items(args, existing, old, seen, now):
     registries = {}
     items = {}
     for problem in desks:
-        if not re.fullmatch(r"[a-z0-9-]+", problem):
+        if not isinstance(problem, str) or not DESK_SLUG.fullmatch(problem):
             raise GatewayError("invalid desk slug")
         manifest = json.loads(official(args.repo, ["catalogue-status", "--problem", problem]))
         rev = manifest["catalogue_revision"]
@@ -461,6 +468,7 @@ def sync(args):
                                         first_seen_at=record.first_seen_at, points=points, generated=generated,
                                         readiness=record.readiness, gap=cached_gap,
                                         claims_only_pause=bool(claims_closed and not finished),
+                                        priority_claims_pause=False,
                                         status_checked_at=now)
             else:
                 catalogue.pop(ident, None)
@@ -503,7 +511,8 @@ def sync(args):
             if not existing[ident]["catalogue_paused"]:
                 request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
             if entry:
-                catalogue[ident] = {**entry, "inactive": True, "claims_only_pause": False}
+                catalogue[ident] = {**entry, "inactive": True, "claims_only_pause": False,
+                                    "priority_claims_pause": False}
     save(path, catalogue)
     save(args.state / FULL_SYNC_FILE, time.time())
     if not skipped:
@@ -512,6 +521,62 @@ def sync(args):
         (args.state / PRIORITY_RETRY_FILE).unlink(missing_ok=True)
     print(f"Selected {selected} active tasks, skipped {skipped}.")
     return int(bool(skipped))
+
+
+def _select_priority_candidates(existing, catalogue, *, allowed_problems, min_priority, limit):
+    candidates = []
+    for ident, summary in existing.items():
+        if not GAP.fullmatch(ident):
+            continue
+        entry = catalogue.get(ident)
+        problem = entry.get("problem") if isinstance(entry, dict) else None
+        if not entry or entry.get("refresh_failed") or not isinstance(problem, str) or not DESK_SLUG.fullmatch(problem):
+            continue
+        if allowed_problems is not None and problem not in allowed_problems:
+            continue
+        if summary.get("status", "ACTIVE") != "ACTIVE":
+            continue
+        leased_nodes = summary.get("leased_nodes", 0)
+        if not leased_nodes and (not summary.get("dispatch_enabled", True) or summary.get("priority", 0) < min_priority):
+            continue
+        if summary["catalogue_paused"] and not (entry.get("priority_claims_pause") and entry.get("claims_only_pause")):
+            continue
+        candidates.append(ident)
+    candidates.sort(key=lambda ident: (
+        existing[ident].get("leased_nodes", 0) == 0,
+        catalogue[ident].get("status_checked_at", 0),
+        -existing[ident].get("priority", 0),
+        ident,
+    ))
+    return candidates[:limit]
+
+
+def _check_priority_task(args, ident, summary, entry, now):
+    gap = public_json(entry["problem"], "/api/task?lemma=" + ident)
+    if not isinstance(gap, dict) or gap.get("id") != ident:
+        raise GatewayError("catalogue identity mismatch")
+    if (isinstance(entry.get("gap"), dict) and entry["gap"].get("statement")
+            and entry["gap"].get("file") and gap.get("statement") and gap.get("file")):
+        gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+        if contract(entry["gap"]) != contract(gap):
+            raise GatewayError("public detail differs from the cached contract")
+    claims_closed = bool(gap.get("claims_closed", False))
+    finished = _is_closed_status(gap)
+    should_pause = bool(claims_closed or finished)
+    paused = resumed = 0
+    if should_pause != summary["catalogue_paused"]:
+        request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": should_pause})
+        if should_pause:
+            paused = 1
+        else:
+            resumed = 1
+    updated = {**entry, "inactive": should_pause,
+               "claims_only_pause": bool(claims_closed and not finished),
+               "priority_claims_pause": bool(should_pause and claims_closed and not finished),
+               "status_checked_at": now}
+    if isinstance(entry.get("gap"), dict):
+        updated["gap"] = {**entry["gap"], "claims_closed": claims_closed}
+    return updated, paused, resumed
 
 
 def sync_priority_statuses(args):
@@ -526,81 +591,42 @@ def sync_priority_statuses(args):
         print("Priority-checked 0 tasks, paused 0, resumed 0, skipped 0.")
         return 0
     request_json(args, API)
-    try:
-        existing = request_json(args, API + "/catalogue?include_activity=1")
-    except HTTPError as exc:
-        if exc.code != 400:
-            raise
-        existing = request_json(args, API + "/catalogue")
-    allowed_problems = set(args.problem) if getattr(args, "problem", None) else None
-    min_priority = getattr(args, "priority_sync_min_priority", DEFAULT_PRIORITY_SYNC_MIN_PRIORITY)
-    limit = getattr(args, "priority_sync_limit", DEFAULT_PRIORITY_SYNC_LIMIT)
-    candidates = []
-    for ident, summary in existing.items():
-        if not GAP.fullmatch(ident):
-            continue
-        entry = catalogue.get(ident)
-        if not entry or entry.get("refresh_failed") or not entry.get("problem"):
-            continue
-        if allowed_problems is not None and entry["problem"] not in allowed_problems:
-            continue
-        if summary.get("status", "ACTIVE") != "ACTIVE":
-            continue
-        leased_nodes = summary.get("leased_nodes", 0)
-        if not leased_nodes and (not summary.get("dispatch_enabled", True) or summary.get("priority", 0) < min_priority):
-            continue
-        if summary["catalogue_paused"] and not entry.get("priority_claims_pause"):
-            continue
-        candidates.append(ident)
-    candidates.sort(key=lambda ident: (
-        existing[ident].get("leased_nodes", 0) == 0,
-        catalogue[ident].get("status_checked_at", 0),
-        -existing[ident].get("priority", 0),
-        ident,
-    ))
+    # Older Hosts ignore unknown query params and omit status/leased_nodes (handled via defaults).
+    existing = request_json(args, API + "/catalogue?include_activity=1")
+    selected_ids = _select_priority_candidates(
+        existing, catalogue,
+        allowed_problems=set(args.problem) if getattr(args, "problem", None) else None,
+        min_priority=getattr(args, "priority_sync_min_priority", DEFAULT_PRIORITY_SYNC_MIN_PRIORITY),
+        limit=getattr(args, "priority_sync_limit", DEFAULT_PRIORITY_SYNC_LIMIT),
+    )
     full_sync_path = args.state / FULL_SYNC_FILE
     if not full_sync_path.exists() and path.exists():
         # Preserve the original full-sync timestamp before rewriting catalogue.json.
         save(full_sync_path, path.stat().st_mtime)
     now = time.time()
     checked = paused = resumed = skipped = 0
-    for ident in candidates[:limit]:
-        summary = existing[ident]
-        entry = catalogue[ident]
+    for ident in selected_ids:
         try:
-            gap = public_json(entry["problem"], "/api/task?lemma=" + ident)
-            if not isinstance(gap, dict) or gap.get("id") != ident:
-                raise GatewayError("catalogue identity mismatch")
-            if (isinstance(entry.get("gap"), dict) and entry["gap"].get("statement")
-                    and entry["gap"].get("file") and gap.get("statement") and gap.get("file")):
-                gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
-                if contract(entry["gap"]) != contract(gap):
-                    raise GatewayError("public detail differs from the cached contract")
-            claims_closed = bool(gap.get("claims_closed", False))
-            finished = _is_closed_status(gap)
-            should_pause = bool(claims_closed or finished)
-            if should_pause != summary["catalogue_paused"]:
-                request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": should_pause})
-                if should_pause:
-                    paused += 1
-                else:
-                    resumed += 1
-            updated = {**entry, "inactive": should_pause,
-                       "claims_only_pause": bool(claims_closed and not finished),
-                       "priority_claims_pause": bool(should_pause and claims_closed and not finished),
-                       "status_checked_at": now}
-            if isinstance(entry.get("gap"), dict):
-                updated["gap"] = {**entry["gap"], "claims_closed": claims_closed}
+            updated, delta_paused, delta_resumed = _check_priority_task(
+                args, ident, existing[ident], catalogue[ident], now
+            )
             catalogue[ident] = updated
+            paused += delta_paused
+            resumed += delta_resumed
             checked += 1
         except CatalogueDeferred as exc:
             save(priority_retry_path, exc.retry_at)
             save(path, catalogue)
             raise
+        except UpstreamUnavailable:
+            save(path, catalogue)
+            raise
         except HTTPError as exc:
-            if exc.code not in (400, 404, 409, 422):
+            code = exc.code
+            exc.close()
+            if code not in (400, 404, 409, 422):
                 raise
-            print(f"{ident}: priority status check skipped (HTTP {exc.code})", file=sys.stderr)
+            print(f"{ident}: priority status check skipped (HTTP {code})", file=sys.stderr)
             skipped += 1
         except (KeyError, ValueError) as exc:
             diagnostic = str(exc) if isinstance(exc, GatewayError) else type(exc).__name__
@@ -978,6 +1004,25 @@ def delist_all(args):
         if GAP.fullmatch(ident) and not entry["catalogue_paused"]:
             request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
             paused += 1
+    state = getattr(args, "state", None)
+    if state is not None:
+        path = state / "catalogue.json"
+        catalogue = read(path)
+        if isinstance(catalogue, dict) and catalogue:
+            updated = False
+            for ident, entry in list(catalogue.items()):
+                if GAP.fullmatch(ident) and isinstance(entry, dict) and (
+                        not entry.get("inactive") or entry.get("claims_only_pause")
+                        or entry.get("priority_claims_pause")):
+                    catalogue[ident] = {**entry, "inactive": True,
+                                        "claims_only_pause": False,
+                                        "priority_claims_pause": False}
+                    updated = True
+            if updated:
+                full_sync_path = state / FULL_SYNC_FILE
+                if not full_sync_path.exists() and path.exists():
+                    save(full_sync_path, path.stat().st_mtime)
+                save(path, catalogue)
     print(f"Paused {paused} Goldbach tasks.")
     return 0
 
@@ -1076,6 +1121,8 @@ def main(argv=None):
                         retry_partial = False
                         print(exc, file=sys.stderr)
                     except (URLError, TimeoutError, GatewayError):
+                        if priority_sync_interval:
+                            next_priority_sync_at = max(next_priority_sync_at, retry_sync_at)
                         print("Catalogue refresh failed; retry in five minutes.", file=sys.stderr)
                 if (args.action == "run" and not ran_full_sync and priority_sync_interval
                         and catalog.exists() and now >= max(next_priority_sync_at, backoff_until)):

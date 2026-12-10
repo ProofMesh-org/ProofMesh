@@ -1981,3 +1981,180 @@ def test_run_loop_runs_lightweight_priority_sync_between_daily_full_syncs(tmp_pa
         assert priority_checks == [1300]
         assert gw.main(["sync-priority", *cli]) == 0
 
+
+def test_sync_priority_statuses_never_wakes_task_delisted_by_scoped_sync_or_delist_all(
+        tmp_path, monkeypatch, active_desks, official_repo):
+    desks = active_desks
+    kept = desks.add("goldbach", "kept", 100)
+    other = desks.add("another", "other", 100)
+    desks.publish()
+
+    claims_closed = {kept: False, other: True}
+    fetched = []
+
+    def fake_public_json(problem, path):
+        ident = path.split("lemma=")[1]
+        fetched.append((problem, ident))
+        return dict(GAP, id=ident, claims_closed=claims_closed[ident], proved=False)
+
+    token = secrets.token_urlsafe()
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        sync_args = SimpleNamespace(state=tmp_path, repo=official_repo, url=base, token=token)
+        assert gw.sync(sync_args) == 0
+
+        # Step 1: priority sync pauses `other` solely due to temporary claims_closed.
+        monkeypatch.setattr(gw, "public_json", fake_public_json)
+        priority_args = SimpleNamespace(state=tmp_path, url=base, token=token)
+        assert gw.sync_priority_statuses(priority_args) == 0
+        assert svc.get_task_overview(other)["catalogue_paused"]
+        assert gw.read(tmp_path / "catalogue.json")[other]["priority_claims_pause"]
+
+        # Step 2: scoped full sync with --delist-existing delists `other` (outside --problem goldbach).
+        scoped_delist = SimpleNamespace(
+            state=tmp_path, repo=official_repo, url=base, token=token,
+            problem=["goldbach"], delist_existing=True,
+        )
+        assert gw.sync(scoped_delist) == 0
+        cat = gw.read(tmp_path / "catalogue.json")
+        assert cat[other]["inactive"] and not cat[other]["priority_claims_pause"]
+
+        # Step 3: upstream reopens claims on `other`; unscoped priority sync must NOT wake it.
+        claims_closed[other] = False
+        fetched.clear()
+        assert gw.sync_priority_statuses(priority_args) == 0
+        assert all(ident != other for _, ident in fetched)
+        assert svc.get_task_overview(other)["catalogue_paused"]
+
+        # Chain B: `kept` is paused by priority sync due to claims_closed, then operator runs delist-all.
+        claims_closed[kept] = True
+        assert gw.sync_priority_statuses(priority_args) == 0
+        assert svc.get_task_overview(kept)["catalogue_paused"]
+        assert gw.read(tmp_path / "catalogue.json")[kept]["priority_claims_pause"]
+
+        assert gw.delist_all(SimpleNamespace(state=tmp_path, url=base, token=token)) == 0
+        cat = gw.read(tmp_path / "catalogue.json")
+        assert cat[kept]["inactive"] and not cat[kept]["priority_claims_pause"] and not cat[kept]["claims_only_pause"]
+
+        # Upstream reopens claims on `kept`; priority sync must NOT wake a delist-all task.
+        claims_closed[kept] = False
+        fetched.clear()
+        assert gw.sync_priority_statuses(priority_args) == 0
+        assert fetched == []
+        assert svc.get_task_overview(kept)["catalogue_paused"]
+
+
+def test_sync_priority_statuses_short_circuits_on_upstream_5xx_and_network_errors(tmp_path, monkeypatch):
+    token = secrets.token_urlsafe()
+    first = "L-demo-sc-first"
+    second = "L-demo-sc-second"
+    third = "L-demo-sc-third"
+    calls = []
+    mode = "503"
+
+    def fetch(url, timeout):
+        ident = url.split("lemma=")[1]
+        calls.append(ident)
+        if ident == first:
+            return io.BytesIO(json.dumps(dict(GAP, id=first, proved=True)).encode())
+        if ident == second:
+            if mode == "503":
+                raise gw.HTTPError(url, 503, "unavailable", {}, None)
+            if mode == "timeout":
+                raise TimeoutError("upstream timed out")
+            if mode == "404":
+                raise gw.HTTPError(url, 404, "not found", {}, None)
+        return io.BytesIO(json.dumps(dict(GAP, id=ident, proved=False, claims_closed=False)).encode())
+
+    mock_catalogue_fetch(monkeypatch, fetch)
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.create_task(**gw.contract(dict(GAP, id=first)), priority=90)
+        svc.create_task(**gw.contract(dict(GAP, id=second)), priority=80)
+        svc.create_task(**gw.contract(dict(GAP, id=third)), priority=70)
+
+        gw.save(tmp_path / "catalogue.json", {
+            ident: dict(problem="goldbach", root="r", inactive=False, generated=False,
+                        gap=dict(GAP, id=ident, depth=0), claims_only_pause=False)
+            for ident in (first, second, third)
+        })
+        args = SimpleNamespace(state=tmp_path, url=base, token=token)
+
+        # HTTP 503 aborts the batch immediately after persisting `first`, never requesting `third`.
+        with pytest.raises(gw.UpstreamUnavailable):
+            gw.sync_priority_statuses(args)
+        assert calls == [first, second]
+        assert svc.get_task_overview(first)["catalogue_paused"]
+        assert gw.read(tmp_path / "catalogue.json")[first]["inactive"]
+
+        # Network timeout also aborts immediately without requesting `third`.
+        calls.clear()
+        mode = "timeout"
+        with pytest.raises(gw.UpstreamUnavailable):
+            gw.sync_priority_statuses(args)
+        assert calls == [second]
+
+        # Single-task HTTP 404 is skippable and allows `third` to be checked in the same cycle.
+        calls.clear()
+        mode = "404"
+        assert gw.sync_priority_statuses(args) == 1
+        assert calls == [second, third]
+        assert not svc.get_task_overview(second)["catalogue_paused"]
+        assert not svc.get_task_overview(third)["catalogue_paused"]
+
+
+def test_sync_priority_statuses_ignores_invalid_problem_slug(tmp_path, monkeypatch):
+    token = secrets.token_urlsafe()
+    bad_slug = "L-demo-bad-slug"
+    monkeypatch.setattr(gw, "public_json", lambda *a, **kw: pytest.fail("invalid slug must not be queried"))
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.create_task(**gw.contract(dict(GAP, id=bad_slug)), priority=90)
+        gw.save(tmp_path / "catalogue.json", {
+            bad_slug: dict(problem="../evil", root="r", inactive=False, generated=False,
+                           gap=dict(GAP, id=bad_slug, depth=0), claims_only_pause=False),
+        })
+        args = SimpleNamespace(state=tmp_path, url=base, token=token)
+        assert gw.sync_priority_statuses(args) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="gateway CLI uses POSIX file locks")
+def test_run_loop_defers_priority_sync_when_full_sync_enters_backoff(tmp_path, monkeypatch, official_repo):
+    now = 1000
+    full_calls = []
+    priority_calls = []
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    gw.save(state / "catalogue.json", {})
+    gw.save(state / gw.FULL_SYNC_FILE, 0)
+
+    def failing_sync(args):
+        full_calls.append(now)
+        raise gw.UpstreamUnavailable("official catalogue unavailable")
+
+    def track_priority(args):
+        priority_calls.append(now)
+        return 0
+
+    class StopRun(Exception):
+        pass
+
+    token = secrets.token_urlsafe()
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        cli = ["--url", base, "--repo", str(official_repo), "--state", str(state)]
+
+        def between_cycles(seconds):
+            nonlocal now
+            if now == 1000:
+                now = 1060
+                return
+            raise StopRun
+
+        monkeypatch.setenv("PROOFMESH_TOKEN", token)
+        monkeypatch.setattr(gw, "sync", failing_sync)
+        monkeypatch.setattr(gw, "sync_priority_statuses", track_priority)
+        monkeypatch.setattr(gw, "time", SimpleNamespace(time=lambda: now, sleep=between_cycles))
+        monkeypatch.setattr(gw.Gateway, "cycle", lambda self: None)
+        with pytest.raises(StopRun):
+            gw.main(["run", *cli, "--sync-interval", "500", "--priority-sync-interval", "300", "--interval", "60"])
+        assert full_calls == [1000]
+        assert priority_calls == []
+
+
