@@ -45,8 +45,10 @@ def set_maintenance(args):
 
     target = getattr(args, "database_url", None) or getattr(args, "db", None)
     schema = getattr(args, "db_schema", None)
-    with closing(ProofMeshDB(target, schema=schema)) as db:
-        if args.state == "status":
+    # ``status`` only reports, so it must not bootstrap or migrate the board.
+    read_only = getattr(args, "state", None) == "status"
+    with closing(ProofMeshDB(target, schema=schema, read_only=read_only, must_exist=read_only)) as db:
+        if read_only:
             state = "on" if is_maintenance_enabled(db) else "off"
             print(f"Maintenance {state}")
             return

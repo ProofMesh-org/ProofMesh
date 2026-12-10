@@ -238,7 +238,8 @@ def notes(args):
     options = {key: getattr(args, key) for key in ("kind", "node_id", "content", "limit", "since_id")
                if getattr(args, key, None) is not None}
     post = args.action == "post"
-    with closing(ProofMeshDB(args.db, must_exist=True)) as db:
+    # Listing notes never writes, so it must not bootstrap or migrate either.
+    with closing(ProofMeshDB(args.db, must_exist=True, read_only=not post)) as db:
         service = ProofMeshService(db, Verifier("mock"))
         method = service.post_note if post else service.list_notes
         result = method(args.task_id, **options)
@@ -259,7 +260,8 @@ def proposals(args):
             raise ValueError("specify one proposal ID")
         data = dict(decision=args.action, review_note=args.review_note,
                     small_case=args.small_case, counterexample=args.counterexample)
-    with closing(ProofMeshDB(args.db, must_exist=True)) as db:
+    # Listing is read-only; approving or rejecting a proposal writes its decision.
+    with closing(ProofMeshDB(args.db, must_exist=True, read_only=listing)) as db:
         with db.transaction(write=False) as conn:
             task = conn.execute("SELECT backend FROM tasks WHERE task_id=?", (args.task_id,)).fetchone()
             if not task:
@@ -358,7 +360,9 @@ def manage_credentials(args):
                 invite_path = "/live#invite?code=" + quote(result["code"], safe="") + "&scope=" + quote(args.role, safe="")
             result["url"] = args.url.rstrip("/") + invite_path
     else:
-        with closing(ProofMeshDB(args.db)) as db:
+        # Listing credentials reads only; creating, revoking or trusting writes them.
+        listing = args.action == "list"
+        with closing(ProofMeshDB(args.db, must_exist=listing, read_only=listing)) as db:
             service = ProofMeshService(db, Verifier("mock"))
             if args.action == "create":
                 result = service.create_invite(**data)
@@ -387,11 +391,16 @@ def manage_credentials(args):
 
 
 def read_payload(args, resource=""):
+    """Read the board for one reporting command.
+
+    Every caller only reports, so the database is opened read-only: a maintenance
+    command must never create schema objects or apply migrations as a side effect.
+    """
     task = getattr(args, "task_id", None)
     if not resource and task is not None and getattr(args, "ready_only", False):
         raise ValueError("--ready-only applies only to the task catalogue; omit task_id")
     import_signature_index = getattr(args, "import_signature_index", None)
-    with closing(ProofMeshDB(args.db, must_exist=True)) as db:
+    with closing(ProofMeshDB(args.db, must_exist=True, read_only=True)) as db:
         if resource == "verifiers":
             with db.transaction(write=False) as conn:
                 host = conn.execute("SELECT mode,backend,worker_stale_seconds FROM verifier_host").fetchone()

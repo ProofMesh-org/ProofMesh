@@ -316,6 +316,14 @@ def migrate_active_verifier_replicas(conn):
 class ProofMeshDB:
     def __init__(self, dsn=None, lease_ttl=None, *, initial_activity_ttl=None, read_only=False,
                  recover_submissions=False, schema=None, state_path=None, must_exist=False):
+        """Open a blackboard.
+
+        ``read_only=True`` opens a connection that refuses write transactions and
+        never bootstraps the schema, so it cannot create tables, triggers or run
+        ordered migrations. Combine it with ``must_exist=True`` for reporting
+        commands: a missing database then fails with a clear error instead of being
+        created as a side effect. Only a writable connection bootstraps and migrates.
+        """
         self.lease_ttl = int(os.environ.get("PROOFMESH_LEASE_TTL", 1500) if lease_ttl is None else lease_ttl)
         if self.lease_ttl < 1:
             raise ValueError("lease_ttl must be at least one second")
@@ -449,6 +457,16 @@ class ProofMeshDB:
             self.pool.release(raw, discard=discard)
 
     def reclaim_expired_leases(self, now=None):
+        """Expire leases, jobs and explorations whose deadlines have passed.
+
+        This is housekeeping for a Host, so it is a no-op on a connection opened
+        with ``read_only=True``. Reporting commands reuse the service layer's read
+        methods, which call this before reading a snapshot, and a read-only CLI
+        must never write: the Host that owns the board keeps reclaiming, and the
+        CLI reports whatever state it finds.
+        """
+        if self.read_only:
+            return 0
         expired_any_jobs = False
         with self.transaction() as conn:
             now = time.time() if now is None else now
