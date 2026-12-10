@@ -91,6 +91,7 @@ pub struct MockNodeWriteState {
     pub nodes: BTreeMap<String, MockProofNode>,
     pub shared_edges: BTreeSet<(String, String, String)>,
     pub public_jobs: BTreeMap<String, (String, PublicVerificationJobRecord)>,
+    pub prover_instances: BTreeMap<String, bool>,
     pub schedule: SchedulePolicyRecord,
     pub receipts: BTreeMap<SubmissionReceiptKey, (String, String)>,
     pub notes: Vec<TaskNoteRecord>,
@@ -716,7 +717,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             let effective_epoch = req.lease_epoch.unwrap_or(node.lease_epoch);
             let submission_id = req.submission_id.clone().unwrap_or_else(|| {
                 state.next_job_seq += 1;
-                format!("sub_{:016x}", state.next_job_seq)
+                format!("sub_{:032x}", state.next_job_seq)
             });
 
             // 1. Check existing public_verification_jobs row by composite key.
@@ -755,7 +756,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                     .and_then(|v| v.get("ok").and_then(serde_json::Value::as_bool))
                     .unwrap_or(false);
                 state.next_job_seq += 1;
-                let job_id = format!("vj_{:016x}", state.next_job_seq);
+                let job_id = format!("vj_{:032x}", state.next_job_seq);
                 let rec = PublicVerificationJobRecord {
                     job_id: job_id.clone(),
                     operation: req.operation.clone(),
@@ -808,7 +809,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             }
 
             state.next_job_seq += 1;
-            let job_id = format!("vj_{:016x}", state.next_job_seq);
+            let job_id = format!("vj_{:032x}", state.next_job_seq);
             let rec = PublicVerificationJobRecord {
                 job_id: job_id.clone(),
                 operation: req.operation.clone(),
@@ -969,6 +970,22 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 ));
             }
 
+            if req.operation == "submit_skeleton" {
+                let allowed: BTreeSet<&str> =
+                    parent.depends_on.iter().map(String::as_str).collect();
+                for child in &req.children {
+                    for dep in &child.depends_on {
+                        if !allowed.contains(dep.as_str()) {
+                            return Err(DataError::Conflict(
+                                "hole_dependencies may only select the parent's declared \
+                                 depends_on IDs"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+
             let mut unique_shared = Vec::new();
             let mut seen_shared = BTreeSet::new();
             for shared_id in &req.shared_child_ids {
@@ -1019,6 +1036,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             }
 
             let mut seen_children = BTreeSet::new();
+            let mut child_effective_tiers: BTreeMap<String, Option<String>> = BTreeMap::new();
             for child in &req.children {
                 if !seen_children.insert(child.node_id.clone())
                     || state.nodes.contains_key(&child.node_id)
@@ -1028,6 +1046,12 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                         child.node_id
                     )));
                 }
+                let eff_tier = if child.difficulty == "hard" && child.min_tier.is_none() {
+                    parent.min_tier.clone()
+                } else {
+                    child.min_tier.clone()
+                };
+                child_effective_tiers.insert(child.node_id.clone(), eff_tier);
             }
 
             let mut keep_status = None;
@@ -1044,14 +1068,21 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                     .get(&parent.task_id)
                     .map(|t| t.status.as_str())
                     .unwrap_or("ACTIVE");
-                let blocker = if task_status == "GOLDBACH_STANDBY" {
+                let mut soft_blocker = if task_status == "GOLDBACH_STANDBY" {
                     Some("GOLDBACH_STANDBY")
                 } else if !Self::schedule_permits(state, &parent.task_id) {
                     Some("GLOBAL_SCHEDULE")
                 } else {
                     None
                 };
-                if let Some(reason) = blocker {
+                if soft_blocker.is_none() && !req.allowed_tiers.is_empty() {
+                    if let Some(Some(req_tier)) = child_effective_tiers.get(keep_id) {
+                        if !req.allowed_tiers.iter().any(|t| t == req_tier) {
+                            soft_blocker = Some("KEEP_TIER_CHANGED");
+                        }
+                    }
+                }
+                if let Some(reason) = soft_blocker {
                     if req.keep_fallback == "rollback" {
                         return Err(DataError::Conflict(format!(
                             "{reason}: parent lease retained"
@@ -1060,6 +1091,44 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                     keep_status = Some("OPEN".into());
                     keep_reason = Some(reason.into());
                 } else {
+                    if let Some(&enabled) = state.prover_instances.get(&req.agent_id) {
+                        if !enabled {
+                            return Err(DataError::Conflict(
+                                "INSTANCE_STOPPING: Prover instance is stopping".into(),
+                            ));
+                        }
+                        let busy = state.nodes.values().any(|n| {
+                            n.node_id != req.parent_node_id
+                                && n.status == "LEASED"
+                                && n.claimed_by.as_deref() == Some(req.agent_id.as_str())
+                                && n.lease_expires_at.is_some_and(|e| e > req.now)
+                        });
+                        if busy {
+                            return Err(DataError::Conflict(
+                                "INSTANCE_BUSY: Prover instance already has a task".into(),
+                            ));
+                        }
+                    }
+                    if let Some(limit) = req.max_active_leases_per_member {
+                        let prefix = format!("{}:", req.member_key);
+                        let active = state
+                            .nodes
+                            .values()
+                            .filter(|n| {
+                                n.node_id != req.parent_node_id
+                                    && n.status == "LEASED"
+                                    && n.lease_expires_at.is_some_and(|e| e > req.now)
+                                    && n.claimed_by.as_deref().is_some_and(|c| {
+                                        c == req.member_key || c.starts_with(&prefix)
+                                    })
+                            })
+                            .count() as i64;
+                        if active >= limit {
+                            return Err(DataError::Conflict(
+                                "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
+                            ));
+                        }
+                    }
                     will_keep = true;
                 }
             }

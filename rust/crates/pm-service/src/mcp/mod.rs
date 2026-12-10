@@ -10,7 +10,7 @@ use crate::mcp::catalog::{
     tools_for_role, ExplorationDiscovery, McpRoutingPolicy, McpToolRoute, DECOMPOSITION_GUIDANCE,
     FAILURE_CLASSES, MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
 };
-use crate::mcp::skeleton::expand_skeleton;
+use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
 use pm_data::{DataError, NodeWriteRepository};
 use pm_domain::{
     ChildNodeSpec, ClaimNextNodeRequest, ClaimNodeRequest, CommitDecompositionRequest, DomainError,
@@ -85,6 +85,7 @@ pub enum McpOutcome {
 pub struct McpConfig {
     pub default_lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
+    pub max_active_leases_per_member: Option<i64>,
     pub routing: McpRoutingPolicy,
 }
 
@@ -93,6 +94,7 @@ impl Default for McpConfig {
         Self {
             default_lease_ttl_seconds: 1800.0,
             initial_activity_ttl_seconds: 600.0,
+            max_active_leases_per_member: None,
             routing: McpRoutingPolicy::default(),
         }
     }
@@ -192,6 +194,83 @@ fn optional_i32(args: &Value, key: &str) -> Result<Option<i32>, DomainError> {
             .map(Some)
             .ok_or_else(|| DomainError::BadRequest(format!("{key} must be an integer"))),
     }
+}
+
+const MAX_TOKEN_COUNT: i64 = 1_i64 << 62;
+
+/// Validate reported token usage aligned with `proofmesh/service.py::validate_token_usage`.
+pub fn validate_token_usage(
+    tokens_used: Option<i64>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+) -> Result<(i64, i64, i64), DomainError> {
+    for value in [tokens_used, input_tokens, output_tokens]
+        .into_iter()
+        .flatten()
+    {
+        if !(0..=MAX_TOKEN_COUNT).contains(&value) {
+            return Err(DomainError::BadRequest(
+                "token counts must be integers from 0 to 2**62".into(),
+            ));
+        }
+    }
+    let inp = input_tokens.unwrap_or(0);
+    let outp = output_tokens.unwrap_or(0);
+    let subtotal = inp
+        .checked_add(outp)
+        .ok_or_else(|| DomainError::BadRequest("token counts overflow".into()))?;
+    if let Some(total) = tokens_used {
+        if total < subtotal {
+            return Err(DomainError::BadRequest(
+                "tokens_used must cover input_tokens + output_tokens".into(),
+            ));
+        }
+        return Ok((inp, outp, total));
+    }
+    Ok((inp, outp, subtotal))
+}
+
+fn validate_submission_id_str(submission_id: &str) -> Result<(), DomainError> {
+    if submission_id.is_empty()
+        || submission_id.len() > 96
+        || !submission_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(DomainError::BadRequest(
+            "submission_id must be 1-96 ASCII letters, digits, dots, underscores, or hyphens"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce paired `(lease_epoch, submission_id)` validation matching
+/// `proofmesh/service.py::lease_submission` and `proofmesh/submissions.py`.
+fn validate_paired_submission(
+    lease_epoch: Option<i32>,
+    submission_id: Option<&str>,
+    required: bool,
+) -> Result<(), DomainError> {
+    if !required && lease_epoch.is_none() && submission_id.is_none() {
+        return Ok(());
+    }
+    let Some(epoch) = lease_epoch else {
+        return Err(DomainError::BadRequest(
+            "lease_epoch and submission_id must be provided together".into(),
+        ));
+    };
+    let Some(sub_id) = submission_id else {
+        return Err(DomainError::BadRequest(
+            "lease_epoch and submission_id must be provided together".into(),
+        ));
+    };
+    if epoch < 1 {
+        return Err(DomainError::BadRequest(
+            "lease_epoch must be the positive integer returned by claim".into(),
+        ));
+    }
+    validate_submission_id_str(sub_id)
 }
 
 fn optional_i64(args: &Value, key: &str) -> Result<Option<i64>, DomainError> {
@@ -362,11 +441,12 @@ fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
             }
         };
         let item_val = Value::Object(obj.clone());
+        let imports = validate_module_names(&optional_str_list(&item_val, "imports")?)?;
         out.push(ChildNodeSpec {
             node_id: node_id.to_string(),
             hole_name: None,
             statement: statement.to_string(),
-            imports: optional_str_list(&item_val, "imports")?,
+            imports,
             depends_on: optional_str_list(&item_val, "depends_on")?,
             difficulty: difficulty.to_string(),
             min_tier,
@@ -730,9 +810,13 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .unwrap_or(false);
                 let lease_epoch = optional_i32(args, "lease_epoch")?;
                 let expected_version = optional_i32(args, "version")?;
-                let input_tokens = optional_i64(args, "input_tokens")?.unwrap_or(0);
-                let output_tokens = optional_i64(args, "output_tokens")?.unwrap_or(0);
                 let submission_id = optional_str(args, "submission_id").map(str::to_string);
+                validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
+                let (input_tokens, output_tokens, _) = validate_token_usage(
+                    optional_i64(args, "tokens_used")?,
+                    optional_i64(args, "input_tokens")?,
+                    optional_i64(args, "output_tokens")?,
+                )?;
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("save_checkpoint", args));
@@ -772,6 +856,22 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let expected_version = optional_i32(args, "version")?;
                 let release = args.get("release").and_then(Value::as_bool).unwrap_or(true);
                 let submission_id = optional_str(args, "submission_id").map(str::to_string);
+                if let Some(ep) = lease_epoch {
+                    if ep < 1 {
+                        return Err(DomainError::BadRequest(
+                            "lease_epoch must be the positive integer returned by claim".into(),
+                        )
+                        .into());
+                    }
+                }
+                if let Some(ref sid) = submission_id {
+                    validate_paired_submission(lease_epoch, Some(sid.as_str()), true)?;
+                }
+                let _ = validate_token_usage(
+                    optional_i64(args, "tokens_used")?,
+                    optional_i64(args, "input_tokens")?,
+                    optional_i64(args, "output_tokens")?,
+                )?;
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("report_failure", args));
@@ -813,7 +913,9 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let node_id = required_str(args, "node_id")?;
                 let proof_body = required_str(args, "proof_body")?;
                 let helpers = optional_str(args, "helpers").unwrap_or("");
-                let imports = optional_str_list(args, "imports")?;
+                check_scoped_fragment(proof_body, "proof_body", false)?;
+                check_scoped_fragment(helpers, "helpers", true)?;
+                let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
                 let agent_id = resolve_agent_id(session, args)?;
                 let member_id = session
                     .auth
@@ -822,7 +924,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
                 let lease_epoch = optional_i32(args, "lease_epoch")?;
                 let submission_id = optional_str(args, "submission_id").map(str::to_string);
-                let explicit_submission = lease_epoch.is_some() || submission_id.is_some();
+                validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
+                let explicit_submission = lease_epoch.is_some();
 
                 let input_tokens = optional_i64(args, "input_tokens")?;
                 let output_tokens = optional_i64(args, "output_tokens")?;
@@ -844,11 +947,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                     payload["imports"] = json!(imports);
                 }
                 if tool_name == "submit_proof" {
-                    let inp = input_tokens.unwrap_or(0).max(0);
-                    let outp = output_tokens.unwrap_or(0).max(0);
-                    let tot = tokens_used
-                        .unwrap_or_else(|| inp.saturating_add(outp))
-                        .max(0);
+                    let (inp, outp, tot) =
+                        validate_token_usage(tokens_used, input_tokens, output_tokens)?;
                     payload["tokens"] = json!([inp, outp, tot]);
                 }
 
@@ -894,10 +994,13 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .member_id
                     .clone()
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-                let lease_epoch = optional_i32(args, "lease_epoch")?
-                    .ok_or_else(|| DomainError::BadRequest("lease_epoch is required".into()))?;
-                let submission_id = required_str(args, "submission_id")?.to_string();
+                let lease_epoch = optional_i32(args, "lease_epoch")?;
+                let submission_id = optional_str(args, "submission_id").map(str::to_string);
+                validate_paired_submission(lease_epoch, submission_id.as_deref(), true)?;
+                let lease_epoch = lease_epoch.unwrap();
+                let submission_id = submission_id.unwrap();
                 let helpers = optional_str(args, "helpers").unwrap_or("");
+                check_scoped_fragment(helpers, "helpers", true)?;
                 let default_difficulty =
                     optional_str(args, "default_difficulty").unwrap_or("chore");
                 let keep_fallback = optional_str(args, "keep_fallback").unwrap_or("rollback");
@@ -914,11 +1017,12 @@ impl<R: NodeWriteRepository> McpService<R> {
                     )
                     .into());
                 }
-                let imports = optional_str_list(args, "imports")?;
+                let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
                 let request_digest = canonical_digest("submit_skeleton", args);
                 let id_prefix = format!("micro_{}", &request_digest[..16]);
                 let mut expanded =
                     expand_skeleton(skeleton_proof, default_difficulty, &imports, &id_prefix)?;
+                check_scoped_fragment(&expanded.glue, "skeleton_proof", false)?;
 
                 if let Some(deps_val) = args.get("hole_dependencies").filter(|v| !v.is_null()) {
                     let Some(deps_map) = deps_val.as_object() else {
@@ -961,8 +1065,11 @@ impl<R: NodeWriteRepository> McpService<R> {
                     keep_child_id = Some(child.node_id.clone());
                 }
 
-                let input_tokens = optional_i64(args, "input_tokens")?.unwrap_or(0);
-                let output_tokens = optional_i64(args, "output_tokens")?.unwrap_or(0);
+                let (input_tokens, output_tokens, _) = validate_token_usage(
+                    optional_i64(args, "tokens_used")?,
+                    optional_i64(args, "input_tokens")?,
+                    optional_i64(args, "output_tokens")?,
+                )?;
                 let outcome = self
                     .repo
                     .commit_decomposition(&CommitDecompositionRequest {
@@ -979,6 +1086,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                         shared_child_ids: Vec::new(),
                         keep_child_id,
                         keep_fallback: keep_fallback.to_string(),
+                        allowed_tiers: Vec::new(),
+                        max_active_leases_per_member: self.config.max_active_leases_per_member,
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         input_tokens,
@@ -995,6 +1104,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let node_id = required_str(args, "node_id")?;
                 let glue_proof = required_str(args, "glue_proof")?;
                 let helpers = optional_str(args, "helpers").unwrap_or("");
+                check_scoped_fragment(glue_proof, "glue_proof", false)?;
+                check_scoped_fragment(helpers, "helpers", true)?;
                 let agent_id = resolve_agent_id(session, args)?;
                 let member_key = session
                     .auth
@@ -1016,14 +1127,18 @@ impl<R: NodeWriteRepository> McpService<R> {
                         "setting min_tier requires a task planner".into(),
                     ));
                 }
-                let imports = optional_str_list(args, "imports")?;
+                let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
                 let lease_epoch = optional_i32(args, "lease_epoch")?;
                 let submission_id = optional_str(args, "submission_id").map(str::to_string);
+                validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("submit_refinement", args));
-                let input_tokens = optional_i64(args, "input_tokens")?.unwrap_or(0);
-                let output_tokens = optional_i64(args, "output_tokens")?.unwrap_or(0);
+                let (input_tokens, output_tokens, _) = validate_token_usage(
+                    optional_i64(args, "tokens_used")?,
+                    optional_i64(args, "input_tokens")?,
+                    optional_i64(args, "output_tokens")?,
+                )?;
                 let outcome = self
                     .repo
                     .commit_decomposition(&CommitDecompositionRequest {
@@ -1040,6 +1155,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                         shared_child_ids,
                         keep_child_id: None,
                         keep_fallback: "rollback".into(),
+                        allowed_tiers: Vec::new(),
+                        max_active_leases_per_member: self.config.max_active_leases_per_member,
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         input_tokens,

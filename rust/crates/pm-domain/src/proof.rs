@@ -348,6 +348,8 @@ pub struct CommitDecompositionRequest {
     pub shared_child_ids: Vec<String>,
     pub keep_child_id: Option<String>,
     pub keep_fallback: String,
+    pub allowed_tiers: Vec<String>,
+    pub max_active_leases_per_member: Option<i64>,
     pub lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     pub input_tokens: i64,

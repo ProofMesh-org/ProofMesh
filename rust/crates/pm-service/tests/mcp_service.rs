@@ -6,10 +6,11 @@ use pm_service::{
     mcp::{
         catalog::{
             tools_for_role, ExplorationDiscovery, McpRoutingPolicy, McpToolRoute, ADMIN_TOOLS,
-            COLD_FALLBACK_TOOLS, PLANNER_TOOLS, PROVER_TOOLS, RESEARCH_PLANNER_TOOLS,
-            RESEARCH_TOOLS, SCOPED_RESEARCH_TOOLS,
+            COLD_FALLBACK_TOOLS, DEFAULT_NATIVE_RUST_TOOLS, PLANNER_TOOLS, PROVER_TOOLS,
+            RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS, SCOPED_RESEARCH_TOOLS,
         },
-        McpConfig, McpOutcome, McpService, McpSession,
+        skeleton::{check_scoped_fragment, validate_module_names},
+        validate_token_usage, McpConfig, McpOutcome, McpService, McpSession,
     },
 };
 use serde_json::{json, Value};
@@ -110,6 +111,19 @@ fn cold_domains_always_route_to_python_fallback() {
         McpRoutingPolicy::fallback_all().route("claim_node"),
         McpToolRoute::FallbackPython
     );
+
+    // Soundness guard: submit_skeleton and submit_refinement stay FallbackPython by default
+    // until Lean L1 glue verification / axiom audit is wired upstream of commit_decomposition.
+    let default_policy = McpRoutingPolicy::default();
+    assert_eq!(
+        default_policy.route("submit_skeleton"),
+        McpToolRoute::FallbackPython
+    );
+    assert_eq!(
+        default_policy.route("submit_refinement"),
+        McpToolRoute::FallbackPython
+    );
+    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 14);
 }
 
 #[tokio::test]
@@ -496,11 +510,42 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
             );
         }
     });
-    let svc = McpService::new(repo, McpConfig::default());
+    let default_svc = McpService::new(repo.clone(), McpConfig::default());
     let ada = McpSession::from_auth(auth_for("ada", "prover"));
     let bob = McpSession::from_auth(auth_for("bob", "prover"));
     let admin = McpSession::from_auth(auth_for("root", "admin"));
     let now = 5_000.0;
+
+    // Under default routing, unverified decomposition tools MUST fall back to Python Host.
+    for tool in ["submit_skeleton", "submit_refinement"] {
+        assert_eq!(
+            default_svc
+                .dispatch(
+                    &ada,
+                    &json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+                        "name": tool,
+                        "arguments": {"node_id": "n_skel"}
+                    }}),
+                    now,
+                )
+                .await,
+            McpOutcome::FallbackPython {
+                tool_name: tool.into()
+            }
+        );
+    }
+
+    // Opt-in policy enables testing the native decomposition primitives in isolation.
+    let opt_in_config = McpConfig {
+        routing: McpRoutingPolicy::new(
+            DEFAULT_NATIVE_RUST_TOOLS
+                .iter()
+                .copied()
+                .chain(["submit_skeleton", "submit_refinement"]),
+        ),
+        ..Default::default()
+    };
+    let svc = McpService::new(repo, opt_in_config);
 
     // 1. Claim n_verify -> verify_draft -> submit_proof -> get_verification_job RBAC.
     let claimed = tool_json(&unwrap_reply(
@@ -658,6 +703,7 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
                     "node_id": "n_refine",
                     "agent_id": "ada:1",
                     "lease_epoch": ref_claim["lease_epoch"],
+                    "submission_id": "ref-tier-1",
                     "glue_proof": "by trivial",
                     "child_specs": [{"node_id": "c_tier", "statement": "True", "min_tier": "S"}],
                     "shared_child_ids": ["n_shared"]
@@ -691,4 +737,152 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
     assert_eq!(ref_out["status"], "DECOMPOSED");
     assert_eq!(ref_out["children"][0]["node_id"], "c_new");
     assert_eq!(ref_out["shared_child_ids"][0], "n_shared");
+}
+
+#[tokio::test]
+async fn input_validation_parity_tokens_paired_submission_fragments_and_modules() {
+    // 1. Token usage validation parity (`proofmesh/service.py::validate_token_usage`).
+    assert_eq!(
+        validate_token_usage(None, Some(10), Some(5)).unwrap(),
+        (10, 5, 15)
+    );
+    assert_eq!(
+        validate_token_usage(Some(20), Some(10), Some(5)).unwrap(),
+        (10, 5, 20)
+    );
+    assert!(validate_token_usage(None, Some(-1), Some(0)).is_err());
+    assert!(validate_token_usage(None, Some(0), Some(-5)).is_err());
+    assert!(validate_token_usage(Some(-1), None, None).is_err());
+    assert!(validate_token_usage(Some((1_i64 << 62) + 1), None, None).is_err());
+    assert!(validate_token_usage(Some(10), Some(8), Some(5)).is_err());
+
+    // 2. Scoped Lean fragment guard (`proofmesh/guard.py::check_scoped_fragment`).
+    assert!(check_scoped_fragment("by trivial", "proof_body", false).is_ok());
+    assert!(check_scoped_fragment("", "helpers", true).is_ok());
+    assert!(check_scoped_fragment(
+        "section S\nlocal instance : Inhabited Unit := ⟨()⟩\nend S",
+        "helpers",
+        false
+    )
+    .is_ok());
+    assert!(check_scoped_fragment("end Foo", "proof_body", false).is_err());
+    assert!(check_scoped_fragment("section Unclosed", "helpers", false).is_err());
+    assert!(check_scoped_fragment("export Nat (succ)", "helpers", false).is_err());
+    assert!(
+        check_scoped_fragment("instance : Inhabited Unit := ⟨()⟩", "helpers", false).is_err()
+    );
+    assert!(check_scoped_fragment("by exact ProofMeshHelpers.foo", "proof_body", false).is_err());
+    assert!(check_scoped_fragment("namespace ProofMesh\nend ProofMesh", "helpers", false).is_err());
+    assert!(check_scoped_fragment("/- unclosed", "proof_body", false).is_err());
+
+    // 3. Lean module name validation (`proofmesh/service.py::module_names`).
+    assert_eq!(
+        validate_module_names(&["Mathlib.Data.Nat".into(), "Init".into(), "Init".into()]).unwrap(),
+        vec!["Init".to_string(), "Mathlib.Data.Nat".to_string()]
+    );
+    for bad in ["", "1Bad", "Foo..Bar", "Foo Bar", ".Init", "Init."] {
+        assert!(
+            validate_module_names(&[bad.into()]).is_err(),
+            "expected invalid module name: {bad}"
+        );
+    }
+
+    // 4. Paired (lease_epoch, submission_id) & negative token rejection via MCP dispatch.
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "True".into(),
+                depends_on: vec!["dep_allowed".into()],
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "dep_allowed".into(),
+            MockProofNode {
+                node_id: "dep_allowed".into(),
+                task_id: "t1".into(),
+                status: "VERIFIED".into(),
+                ..Default::default()
+            },
+        );
+    });
+    let opt_in = McpConfig {
+        routing: McpRoutingPolicy::new(
+            DEFAULT_NATIVE_RUST_TOOLS
+                .iter()
+                .copied()
+                .chain(["submit_skeleton"]),
+        ),
+        ..Default::default()
+    };
+    let svc = McpService::new(repo, opt_in);
+    let ada = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 6_000.0;
+    let claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:1"}
+            }}),
+            now,
+        )
+        .await,
+    ));
+    let epoch = claim["lease_epoch"].as_i64().unwrap();
+
+    // Passing lease_epoch without submission_id (or vice versa) MUST return tool isError=true.
+    for args in [
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "lease_epoch": epoch}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "submission_id": "only-sub"}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "input_tokens": -5}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "input_tokens": 10, "output_tokens": 10, "tokens_used": 5}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "end Evil"}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "imports": ["Bad Module"]}),
+    ] {
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &ada,
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "submit_proof",
+                    "arguments": args
+                }}),
+                now + 1.0,
+            )
+            .await,
+        );
+        assert_eq!(reply["result"]["isError"], true, "expected error for {args}");
+    }
+
+    // `hole_dependencies` referencing an undeclared parent dependency MUST fail.
+    let bad_hole_dep = unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "submit_skeleton",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "skel-bad-dep",
+                    "skeleton_proof": "by\n  have h1 : True := sorry\n  exact h1",
+                    "hole_dependencies": {"h1": ["dep_not_on_parent"]}
+                }
+            }}),
+            now + 2.0,
+        )
+        .await,
+    );
+    assert_eq!(bad_hole_dep["result"]["isError"], true);
 }

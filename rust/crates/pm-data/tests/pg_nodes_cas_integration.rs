@@ -468,6 +468,15 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     assert_eq!(vj1.status, "QUEUED");
     assert!(vj1.pending);
     assert_eq!(vj1.node_id, "leaf_1");
+    assert!(
+        vj1.job_id.starts_with("vj_")
+            && vj1.job_id.len() == 35
+            && vj1.job_id[3..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "job_id must use 32-hex CSPRNG format from gen_random_uuid(), got {}",
+        vj1.job_id
+    );
 
     // Idempotent retry returns the exact same job_id; tampered digest fails with Conflict.
     let vj1_replay = repo
@@ -499,6 +508,36 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         .expect("job exists");
     assert_eq!(fetched_vj.job_id, vj1.job_id);
     assert_eq!(fetched_vj.authenticated_member.as_deref(), Some("ada"));
+
+    // Implicit submission_id on `submit_proof` generates CSPRNG 32-hex `sub_*` and `vj_*`.
+    let implicit_proof_vj = repo
+        .enqueue_verification_job(&EnqueueVerificationJobRequest {
+            operation: "submit_proof".into(),
+            node_id: "leaf_1".into(),
+            agent_id: "ada:leaf".into(),
+            member_id: "ada".into(),
+            authenticated_member: Some("ada".into()),
+            instance_session: None,
+            lease_epoch: None,
+            submission_id: None,
+            explicit_submission: false,
+            request_digest: "proof_implicit_digest".into(),
+            request_json: r#"{"proof_body":"by trivial","helpers":""}"#.into(),
+            lease_ttl_seconds: 600.0,
+            now: now + 67.0,
+        })
+        .await
+        .expect("enqueue implicit submit_proof");
+    assert_ne!(implicit_proof_vj.job_id, vj1.job_id);
+    assert!(
+        implicit_proof_vj.submission_id.starts_with("sub_")
+            && implicit_proof_vj.submission_id.len() == 36
+            && implicit_proof_vj.submission_id[4..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "implicit submission_id must use 32-hex CSPRNG format, got {}",
+        implicit_proof_vj.submission_id
+    );
 
     // Commit verified leaf proof -> VERIFIED, merge_version bumped, receipt replay idempotent.
     let commit_req = CommitVerifiedProofRequest {
@@ -617,6 +656,8 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         shared_child_ids: Vec::new(),
         keep_child_id: Some("skel_c1".into()),
         keep_fallback: "rollback".into(),
+        allowed_tiers: Vec::new(),
+        max_active_leases_per_member: None,
         lease_ttl_seconds: 600.0,
         initial_activity_ttl_seconds: 300.0,
         input_tokens: 50,
@@ -751,6 +792,8 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 shared_child_ids: shared,
                 keep_child_id: None,
                 keep_fallback: "rollback".into(),
+                allowed_tiers: Vec::new(),
+                max_active_leases_per_member: None,
                 lease_ttl_seconds: 600.0,
                 initial_activity_ttl_seconds: 300.0,
                 input_tokens: 10,
@@ -808,6 +851,8 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             shared_child_ids: vec!["par_0".into()],
             keep_child_id: None,
             keep_fallback: "rollback".into(),
+            allowed_tiers: Vec::new(),
+            max_active_leases_per_member: None,
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             input_tokens: 0,
@@ -927,6 +972,269 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             "round {round}: tasks.merge_version must bump exactly once"
         );
     }
+
+    // 11. Dual-connection concurrent 4-node DAG cycle race (`A->B`, `C->D` with simultaneous
+    //     `B->C` and `D->A` shared-child decompositions) MUST serialize via `nodes -> tasks`
+    //     so EVERY round yields exactly 1 Ok + 1 Conflict (never forming cycle A->B->C->D->A).
+    for round in 0..8_usize {
+        let tid = format!("task_cyc4_{round}");
+        let nid_a = format!("cyc4_{round}_a");
+        let nid_b = format!("cyc4_{round}_b");
+        let nid_c = format!("cyc4_{round}_c");
+        let nid_d = format!("cyc4_{round}_d");
+        sqlx::query(
+            "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, \
+             status, priority, dispatch_enabled)
+             VALUES ($1, 'Cyc4.Mod', 'theorem cyc4 : True', '[]', 'mock', 'ACTIVE', 46, 1)",
+        )
+        .bind(&tid)
+        .execute(pool.pool())
+        .await
+        .expect("seed cyc4 task");
+        sqlx::query(
+            "INSERT INTO nodes(node_id, task_id, parent_node_id, statement, imports, status)
+             VALUES ($1, $5, NULL, 'True', '[]', 'DECOMPOSED'),
+                    ($2, $5, $1,   'True', '[]', 'OPEN'),
+                    ($3, $5, NULL, 'True', '[]', 'DECOMPOSED'),
+                    ($4, $5, $3,   'True', '[]', 'OPEN')",
+        )
+        .bind(&nid_a)
+        .bind(&nid_b)
+        .bind(&nid_c)
+        .bind(&nid_d)
+        .bind(&tid)
+        .execute(pool.pool())
+        .await
+        .expect("seed cyc4 nodes");
+
+        let lease_b = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: nid_b.clone(),
+                agent_id: format!("cyc4_b_{round}:1"),
+                member_key: format!("cyc4_b_{round}"),
+                model_id: "gpt-6.2-astra".into(),
+                model_family: "openai".into(),
+                harness: "codex".into(),
+                harness_version: "1.0".into(),
+                lease_ttl_seconds: 600.0,
+                initial_activity_ttl_seconds: 300.0,
+                now: now + 120.0,
+            })
+            .await
+            .expect("claim cyc4 b");
+        let lease_d = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: nid_d.clone(),
+                agent_id: format!("cyc4_d_{round}:1"),
+                member_key: format!("cyc4_d_{round}"),
+                model_id: "gpt-6.2-astra".into(),
+                model_family: "openai".into(),
+                harness: "codex".into(),
+                harness_version: "1.0".into(),
+                lease_ttl_seconds: 600.0,
+                initial_activity_ttl_seconds: 300.0,
+                now: now + 120.0,
+            })
+            .await
+            .expect("claim cyc4 d");
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut cyc_set = JoinSet::new();
+        for (lease, shared_target, child_suffix, member) in [
+            (lease_b, nid_c.clone(), "bc", format!("cyc4_b_{round}")),
+            (lease_d, nid_a.clone(), "da", format!("cyc4_d_{round}")),
+        ] {
+            let r = repo.clone();
+            let b = barrier.clone();
+            cyc_set.spawn(async move {
+                b.wait().await;
+                r.commit_decomposition(&CommitDecompositionRequest {
+                    operation: "submit_refinement".into(),
+                    parent_node_id: lease.node_id.clone(),
+                    agent_id: lease.claimed_by,
+                    member_key: member,
+                    lease_epoch: Some(lease.lease_epoch),
+                    expected_version: Some(lease.version),
+                    glue_proof: "by trivial".into(),
+                    glue_helpers: String::new(),
+                    parent_imports: Vec::new(),
+                    children: vec![ChildNodeSpec {
+                        node_id: format!("cyc4_{round}_{child_suffix}_leaf"),
+                        statement: "True".into(),
+                        difficulty: "normal".into(),
+                        ..Default::default()
+                    }],
+                    shared_child_ids: vec![shared_target],
+                    keep_child_id: None,
+                    keep_fallback: "rollback".into(),
+                    allowed_tiers: Vec::new(),
+                    max_active_leases_per_member: None,
+                    lease_ttl_seconds: 600.0,
+                    initial_activity_ttl_seconds: 300.0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    submission_id: None,
+                    request_digest: None,
+                    now: now + 125.0,
+                })
+                .await
+            });
+        }
+        let mut ok_count = 0;
+        let mut conflict_count = 0;
+        while let Some(res) = cyc_set.join_next().await {
+            match res.expect("cyc4 task") {
+                Ok(_) => ok_count += 1,
+                Err(DataError::Conflict(_)) => conflict_count += 1,
+                Err(other) => panic!("round {round}: unexpected error {other:?}"),
+            }
+        }
+        assert_eq!(
+            (ok_count, conflict_count),
+            (1, 1),
+            "round {round}: 4-node concurrent DAG cycle must allow exactly 1 commit and reject 1"
+        );
+    }
+
+    // 12. `hole_dependencies` subset enforcement & `keep_hole` lease governance:
+    //     `KEEP_TIER_CHANGED` (rollback + open fallback), `INSTANCE_STOPPING`, and
+    //     `LEASE_LIMIT_REACHED`.
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, \
+         status, priority, dispatch_enabled)
+         VALUES ('task_gov', 'Gov.Mod', 'theorem gov : True', '[]', 'mock', 'ACTIVE', 47, 1)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed gov task");
+    sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, statement, imports, depends_on, status, min_tier)
+         VALUES ('gov_dep_ok', 'task_gov', 'True', '[]', '[]', 'VERIFIED', NULL),
+                ('gov_parent', 'task_gov', 'True', '[]', '[\"gov_dep_ok\"]', 'OPEN', 'A'),
+                ('gov_other',  'task_gov', 'True', '[]', '[]', 'OPEN', NULL)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed gov nodes");
+
+    let gov_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "gov_parent".into(),
+            agent_id: "gov_member:1".into(),
+            member_key: "gov_member".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now: now + 130.0,
+        })
+        .await
+        .expect("claim gov_parent");
+
+    let base_gov_req = CommitDecompositionRequest {
+        operation: "submit_skeleton".into(),
+        parent_node_id: "gov_parent".into(),
+        agent_id: "gov_member:1".into(),
+        member_key: "gov_member".into(),
+        lease_epoch: Some(gov_lease.lease_epoch),
+        expected_version: Some(gov_lease.version),
+        glue_proof: "by exact gov_c1".into(),
+        glue_helpers: String::new(),
+        parent_imports: Vec::new(),
+        children: vec![ChildNodeSpec {
+            node_id: "gov_c1".into(),
+            hole_name: Some("h1".into()),
+            statement: "True".into(),
+            depends_on: vec!["gov_dep_ok".into()],
+            difficulty: "hard".into(),
+            ..Default::default()
+        }],
+        shared_child_ids: Vec::new(),
+        keep_child_id: Some("gov_c1".into()),
+        keep_fallback: "rollback".into(),
+        allowed_tiers: vec!["S".into(), "A".into()],
+        max_active_leases_per_member: Some(4),
+        lease_ttl_seconds: 600.0,
+        initial_activity_ttl_seconds: 300.0,
+        input_tokens: 10,
+        output_tokens: 10,
+        submission_id: Some("sub_gov_1".into()),
+        request_digest: Some("gov_digest_1".into()),
+        now: now + 135.0,
+    };
+
+    // 12a. `hole_dependencies` outside parent's declared `depends_on` MUST fail.
+    let mut bad_dep_req = base_gov_req.clone();
+    bad_dep_req.children[0].depends_on = vec!["gov_not_declared".into()];
+    assert!(matches!(
+        repo.commit_decomposition(&bad_dep_req).await,
+        Err(DataError::Conflict(_))
+    ));
+
+    // 12b. `KEEP_TIER_CHANGED` rollback retains parent lease when tier is no longer allowed.
+    let mut tier_rb_req = base_gov_req.clone();
+    tier_rb_req.allowed_tiers = vec!["B".into(), "C".into()];
+    assert!(matches!(
+        repo.commit_decomposition(&tier_rb_req).await,
+        Err(DataError::Conflict(_))
+    ));
+
+    // 12c. `INSTANCE_STOPPING` (`prover_instances.enabled = 0`) rolls back keep_hole lease.
+    sqlx::query(
+        "INSERT INTO prover_instances(member_id, slot, agent_id, enabled, session_hash, \
+         issuer_hash, last_seen_at)
+         VALUES ('gov_member', 1, 'gov_member:1', 0, 'gov_sess', 'gov_iss', $1)",
+    )
+    .bind(now + 130.0)
+    .execute(pool.pool())
+    .await
+    .expect("seed stopping prover instance");
+    assert!(matches!(
+        repo.commit_decomposition(&base_gov_req).await,
+        Err(DataError::Conflict(_))
+    ));
+    sqlx::query("UPDATE prover_instances SET enabled = 1 WHERE agent_id = 'gov_member:1'")
+        .execute(pool.pool())
+        .await
+        .expect("re-enable prover instance");
+
+    // 12d. `LEASE_LIMIT_REACHED`: another active lease for `gov_member` hits cap = 1.
+    let _other_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "gov_other".into(),
+            agent_id: "gov_member:2".into(),
+            member_key: "gov_member".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now: now + 131.0,
+        })
+        .await
+        .expect("claim gov_other");
+    let mut cap_req = base_gov_req.clone();
+    cap_req.max_active_leases_per_member = Some(1);
+    assert!(matches!(
+        repo.commit_decomposition(&cap_req).await,
+        Err(DataError::Conflict(_))
+    ));
+
+    // 12e. `KEEP_TIER_CHANGED` with `keep_fallback = "open"` commits and leaves child OPEN.
+    let mut tier_open_req = base_gov_req;
+    tier_open_req.allowed_tiers = vec!["B".into(), "C".into()];
+    tier_open_req.keep_fallback = "open".into();
+    let gov_open = repo
+        .commit_decomposition(&tier_open_req)
+        .await
+        .expect("keep_fallback=open commits under KEEP_TIER_CHANGED");
+    assert_eq!(gov_open.status, "DECOMPOSED");
+    assert!(gov_open.kept_claim.is_none());
+    assert_eq!(gov_open.keep_status.as_deref(), Some("OPEN"));
+    assert_eq!(gov_open.keep_reason.as_deref(), Some("KEEP_TIER_CHANGED"));
 
     // Clean teardown.
     pool.close().await;
