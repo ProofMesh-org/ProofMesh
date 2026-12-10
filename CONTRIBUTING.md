@@ -56,8 +56,6 @@ $env:PROOFMESH_DATABASE_URL = 'postgresql://proofmesh_dev:proofmesh_dev@127.0.0.
 
 ```sh
 python -m pytest -q
-python examples/run_demo.py
-python -m proofmesh.cli smoke-test --backend mock
 ```
 
 `pytest-xdist` 是可选的并行测试依赖。安装后可运行 `python -m pytest -q -n 2 --dist loadfile`，

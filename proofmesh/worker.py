@@ -25,7 +25,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from . import __version__
 from .http_transport import build_opener
 from .admission import AdmissionPolicy, deprecation_warning, validate_host_url
 from .capacity import MemoryPressure, sample_memory
@@ -1084,7 +1083,12 @@ def main(argv=None):
     token_source.add_argument("--token")
     token_source.add_argument("--token-file", type=Path,
                               help="private file containing the verifier device token")
-    parser.add_argument("--backend", choices=("lean", "mock"))
+    parser.add_argument("--dev-mock", action="store_true",
+                        help="run the mock verifier backend instead of Lean (development and CI only)")
+    # BRK-6: ``--backend`` no longer selects anything.  It is accepted for one
+    # release so an existing worker-bundle.json argv or systemd unit keeps
+    # starting; the value is inert and ``--dev-mock`` is the only mock switch.
+    parser.add_argument("--backend", help=argparse.SUPPRESS)
     parser.add_argument("--only-own", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--admission", action="store_true",
                         help="prove the in-place environment before claiming team drafts or certificates")
@@ -1113,6 +1117,13 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=WORKER_VERSION)
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
+    # Lean is the production backend; --dev-mock is the only way to ask for mock.
+    # Normalize once, here, so no later config merge can silently re-enable mock.
+    backend = "mock" if args.dev_mock else "lean"
+    if args.backend is not None:
+        deprecation_warning("worker:backend-flag",
+                            "--backend no longer selects a verifier backend: the value is ignored. "
+                            "Pass --dev-mock to run the mock backend (development and CI only)")
     if args.l1_image or args.l2_image:
         deprecation_warning("worker:image-flags",
                             "--l1-image/--l2-image were removed from the Worker contract and are inert metadata")
@@ -1120,8 +1131,14 @@ def main(argv=None):
         parser.error("worker.pyz cannot self-update; use proofmesh-client worker update")
     try:
         config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
+        if config.get("backend") == "mock":
+            # BRK-6: a verifier.json written before the flag removal must not keep
+            # a production Worker on the mock backend.  Warn and stay Lean.
+            deprecation_warning("worker:config-backend",
+                                'verifier config "backend": "mock" no longer enables the mock backend; '
+                                "the Worker runs Lean unless --dev-mock is passed")
         paths = resolve_local_paths(args, config)
-        keys = ("backend", "worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
+        keys = ("worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
                 "heartbeat_interval", "only_own", "l1_sandbox", "l1_memory_limit", "sandbox_external",
                 "tier", "classes", "reserve_short_slot", "build", "selfcheck_interval", "memory_tier")
         options = {key: config[key] for key in keys if key in config}
@@ -1149,7 +1166,6 @@ def main(argv=None):
                     policy = load_host_admission(url, token, once=args.once)
                 except KeyboardInterrupt:
                     return 130
-                options.setdefault("backend", "lean")
                 if not options.get("worker_id"):
                     config_path = args.config or os.getenv("PROOFMESH_VERIFIER_CONFIG") or DEFAULT_CONFIG_PATHS[0]
                     config_path = Path(config_path)
@@ -1167,7 +1183,7 @@ def main(argv=None):
                                     update_source=args.update_source, update_cooldown=args.update_cooldown,
                                     argv=argv, admission=args.admission, baseline_policy=baseline_policy,
                                     l1_image=args.l1_image, l2_image=args.l2_image,
-                                    reexec=restart, **options)
+                                    reexec=restart, backend=backend, **options)
             if args.once:
                 worker._heartbeat()
                 worker._drain_and_upgrade()

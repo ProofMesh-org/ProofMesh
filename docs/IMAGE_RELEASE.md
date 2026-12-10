@@ -66,7 +66,7 @@ gh workflow run images.yml \
    python scripts/build_worker.py --out dist/worker --runtime-json dist/image/runtime.json
    ```
 
-   `worker-bundle.json` 的 `argv` 会自动带上 `--backend lean` 与 `--tier <basic|heavy>`；镜像 digest 留在 `runtime.images` 元数据里，**不再进 argv**（Worker 本身就运行在该镜像内）。旧 `--l1-image`/`--l2-image` 仅在兼容窗口内接受并打 deprecation 警告。
+   `worker-bundle.json` 的 `argv` 会自动带上 `--tier <basic|heavy>`（Lean 是默认后端，argv 里不再出现后端参数）；镜像 digest 留在 `runtime.images` 元数据里，**不再进 argv**（Worker 本身就运行在该镜像内）。旧 `--l1-image`/`--l2-image` 仅在兼容窗口内接受并打 deprecation 警告。
 
 2. Host 准入策略：
 
@@ -135,7 +135,7 @@ Host（控制面）
 - Worker 启动参数变为：
 
   ```text
-  --url / --token-file / --backend / --tier basic|heavy
+  --url / --token-file / --tier basic|heavy
   ```
 
   不再注入 `--l1-image` / `--l2-image` / `--admission shared`。

@@ -136,6 +136,10 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
             valid = isinstance(value, str) and bool(value.strip())
         if not valid:
             raise ValueError(f"invalid verifier config field {key}")
+    # BRK-6: ``backend`` stays readable for one release so an existing
+    # verifier.json still loads, but the key no longer selects the backend.  A
+    # ``"mock"`` value is warned about and forced back to Lean by the Worker;
+    # ``--dev-mock`` is the only mock switch.
     if "backend" in config and config["backend"] not in ("lean", "mock"):
         raise ValueError("invalid verifier backend")
     if "tier" in config and config["tier"] not in TIERS:

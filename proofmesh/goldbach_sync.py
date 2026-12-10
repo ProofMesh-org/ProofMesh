@@ -19,6 +19,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from . import goldbach_policy, goldbach_runtime as exploration
+from .admission import deprecation_warning
 from .db import ProofMeshDB
 from .goldbach_host import (
     GoldbachOutboxStore,
@@ -987,11 +988,28 @@ def gateway_lock(database):
         yield
 
 
+def selected_backend(args):
+    """Return the verifier backend for one gateway run.
+
+    BRK-6: ``--dev-mock`` is the only way to enable the mock backend.  The old
+    ``--backend`` flag is still accepted so an existing gateway unit keeps
+    starting, but its value is inert and warns once per process.
+    """
+    if getattr(args, "backend", None) is not None:
+        deprecation_warning("goldbach-sync:backend-flag",
+                            "--backend no longer selects a verifier backend: the value is ignored. "
+                            "Pass --dev-mock to run the mock backend (development and CI only)")
+    return "mock" if args.dev_mock else "lean"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-url", "--db", dest="db", default=None)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--backend", choices=("mock", "lean"), default="lean")
+    parser.add_argument("--dev-mock", action="store_true",
+                        help="run the mock verifier backend instead of Lean (development and CI only)")
+    # BRK-6: accepted for one release so an existing unit does not exit 2; inert.
+    parser.add_argument("--backend", help=argparse.SUPPRESS)
     parser.add_argument("--mode", choices=("full", "priority", "two-tier"), default="full")
     parser.add_argument("--interval", type=int, help="repeat every N seconds (minimum 60 for full sync)")
     parser.add_argument("--priority-interval", type=int, default=15, help="priority lightweight sync interval (minimum 5)")
@@ -1000,10 +1018,11 @@ def main(argv=None):
         parser.error("--interval must be at least 60" if args.mode == "full" else "--interval must be at least 5")
     if args.priority_interval < 5:
         parser.error("--priority-interval must be at least 5")
+    backend = selected_backend(args)
     with closing(ProofMeshDB(args.db)) as db:
         from .executor import local_verifier
 
-        service = GoldbachSyncRuntime(db, local_verifier(args.backend))
+        service = GoldbachSyncRuntime(db, local_verifier(backend))
         while True:
             try:
                 config = json.loads(args.config.read_text())
