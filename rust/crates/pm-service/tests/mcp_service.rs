@@ -1,6 +1,6 @@
 //! Zero-database unit tests for `pm-service::mcp` (`#348` Slice 2).
 
-use pm_data::mock::{MockNodeWriteRepo, MockProofNode, MockProofTask};
+use pm_data::mock::{MockNodeWriteRepo, MockProofNode, MockProofTask, MockWorkerJob};
 use pm_service::{
     auth::AuthContext,
     mcp::{
@@ -10,7 +10,8 @@ use pm_service::{
             RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS, SCOPED_RESEARCH_TOOLS,
         },
         skeleton::{check_scoped_fragment, validate_module_names},
-        validate_token_usage, McpConfig, McpOutcome, McpService, McpSession,
+        submission_payload_digest, validate_token_usage, McpConfig, McpOutcome, McpService,
+        McpSession,
     },
 };
 use serde_json::{json, Value};
@@ -974,4 +975,204 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
 
     let cross_session = unwrap_reply(svc.dispatch(&inst_b, &inst_call, now + 7.0).await);
     assert_eq!(cross_session["error"]["code"], -32003);
+}
+
+#[tokio::test]
+async fn explicit_submission_retry_recovers_resumable_failures_and_guards_auth() {
+    // 1. Submission payload digest matches Python `json.dumps(payload, sort_keys=True, separators=(",", ":"))`
+    //    byte-for-byte including Unicode Lean symbols (`∀`, `ℕ`).
+    let unicode_payload = json!({
+        "proof_body": "by intro n; exact Nat.zero_le n -- ∀ n : ℕ",
+        "helpers": "",
+        "imports": [],
+    });
+    assert_eq!(
+        submission_payload_digest(&unicode_payload),
+        "54e427c35ddd2a318c3541dfd914bae520e3d94eb7df323011f9981891726da9"
+    );
+
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n_retry".into(),
+            MockProofNode {
+                node_id: "n_retry".into(),
+                task_id: "t1".into(),
+                statement: "True".into(),
+                max_verify_attempts: Some(1),
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let now = 5000.0;
+
+    let mut inst_auth = auth_for("ada", "prover");
+    inst_auth.agent_id = Some("ada:inst".into());
+    inst_auth.instance_enabled = Some(true);
+    let mut inst_a = McpSession::from_auth(inst_auth.clone());
+    inst_a.instance_session = Some("sess-a".into());
+    let mut inst_b = McpSession::from_auth(inst_auth);
+    inst_b.instance_session = Some("sess-b".into());
+
+    let claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &inst_a,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_retry", "agent_id": "ada:inst"}
+            }}),
+            now,
+        )
+        .await,
+    ));
+    let epoch = claim["lease_epoch"].as_i64().unwrap() as i32;
+
+    let retry_call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "verify_draft",
+        "arguments": {
+            "node_id": "n_retry",
+            "agent_id": "ada:inst",
+            "lease_epoch": epoch,
+            "submission_id": "retry-sub-1",
+            "proof_body": "by trivial"
+        }
+    }});
+    let first = tool_json(&unwrap_reply(
+        svc.dispatch(&inst_a, &retry_call, now + 1.0).await,
+    ));
+    assert_eq!(first["status"], "QUEUED");
+    let job_id = first["job_id"].as_str().unwrap().to_string();
+
+    // Park the job with `verification_pending=true` and settle backing worker with RESOURCE_LIMIT.
+    let expected_digest = submission_payload_digest(&json!({
+        "proof_body": "by trivial",
+        "helpers": "",
+    }));
+    repo.seed(|s| {
+        let (_, rec) = s.public_jobs.get_mut(&job_id).unwrap();
+        rec.status = "FAILED".into();
+        rec.pending = false;
+        rec.result_json = Some(
+            json!({
+                "ok": false,
+                "execution_class": "ENV_FAULT",
+                "verification_pending": true,
+                "failure_stage": "worker_exec",
+            })
+            .to_string(),
+        );
+        s.worker_jobs.push(MockWorkerJob {
+            operation: "verify_draft".into(),
+            member_id: "ada".into(),
+            agent_id: "ada:inst".into(),
+            node_id: "n_retry".into(),
+            lease_epoch: epoch,
+            submission_id: "retry-sub-1".into(),
+            request_digest: expected_digest.clone(),
+            status: "FAILED".into(),
+            execution_class: Some("RESOURCE_LIMIT".into()),
+            result_json: json!({
+                "ok": false,
+                "execution_class": "RESOURCE_LIMIT",
+                "retryable": true,
+                "errors": ["RESOURCE_LIMIT: OOM"],
+                "suggested_action": "Provision a larger trusted verifier.",
+            })
+            .to_string(),
+        });
+    });
+
+    // Polling syncs the settled worker verdict and normalizes `error_code` / `retryable`.
+    let polled = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &inst_a,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 5.0,
+        )
+        .await,
+    ));
+    assert_eq!(polled["status"], "FAILED");
+    assert_eq!(polled["pending"], false);
+    assert_eq!(polled["result"]["execution_class"], "RESOURCE_LIMIT");
+    assert_eq!(polled["result"]["error_code"], "RESOURCE_LIMIT");
+    assert_eq!(polled["result"]["retryable"], true);
+    assert!(polled["result"].get("verification_pending").is_none());
+    assert!(polled["result"].get("failure_stage").is_none());
+
+    // Unauthorized cross-session caller MUST get -32003 and MUST NOT requeue `inst_a`'s job!
+    let unauthorized = unwrap_reply(svc.dispatch(&inst_b, &retry_call, now + 6.0).await);
+    assert_eq!(unauthorized["error"]["code"], -32003);
+    let still_failed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &inst_a,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 7.0,
+        )
+        .await,
+    ));
+    assert_eq!(still_failed["status"], "FAILED");
+
+    // Authorized owner retries the same explicit submission -> resets to QUEUED (same job_id),
+    // without exceeding `max_verify_attempts = 1`.
+    let requeued = tool_json(&unwrap_reply(
+        svc.dispatch(&inst_a, &retry_call, now + 8.0).await,
+    ));
+    assert_eq!(requeued["job_id"], job_id);
+    assert_eq!(requeued["status"], "QUEUED");
+    assert_eq!(requeued["pending"], true);
+    assert!(requeued["result"].is_null());
+
+    // Non-retryable `COMPILE_ERROR` stays FAILED on retry.
+    repo.seed(|s| {
+        let (_, rec) = s.public_jobs.get_mut(&job_id).unwrap();
+        rec.status = "FAILED".into();
+        rec.pending = false;
+        rec.result_json = Some(
+            json!({
+                "ok": false,
+                "execution_class": "COMPILE_ERROR",
+                "retryable": false,
+                "errors": ["type mismatch"],
+            })
+            .to_string(),
+        );
+    });
+    let compile_err = tool_json(&unwrap_reply(
+        svc.dispatch(&inst_a, &retry_call, now + 9.0).await,
+    ));
+    assert_eq!(compile_err["status"], "FAILED");
+    assert_eq!(compile_err["pending"], false);
+    assert_eq!(compile_err["result"]["error_code"], "COMPILE_ERROR");
+    assert_eq!(compile_err["result"]["retryable"], false);
+
+    // Retryable failure after lease expiration MUST return tool error and NOT requeue.
+    repo.seed(|s| {
+        let (_, rec) = s.public_jobs.get_mut(&job_id).unwrap();
+        rec.status = "FAILED".into();
+        rec.pending = false;
+        rec.result_json = Some(
+            json!({
+                "ok": false,
+                "execution_class": "TRANSPORT",
+                "retryable": true,
+            })
+            .to_string(),
+        );
+    });
+    let expired = unwrap_reply(svc.dispatch(&inst_a, &retry_call, now + 5000.0).await);
+    assert_eq!(expired["result"]["isError"], true);
 }

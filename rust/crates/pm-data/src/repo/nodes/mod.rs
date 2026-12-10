@@ -25,6 +25,11 @@ mod claim;
 mod decomposition;
 mod verification;
 
+pub(crate) use verification::{
+    is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
+    is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
+};
+
 use super::*;
 use async_trait::async_trait;
 use sqlx::{postgres::PgRow, Row};
@@ -97,10 +102,12 @@ pub trait NodeWriteRepository: Send + Sync {
         req: &EnqueueVerificationJobRequest,
     ) -> Result<PublicVerificationJobRecord, DataError>;
 
-    /// Fetch a public verification job by `job_id` for `get_verification_job`.
+    /// Fetch a public verification job by `job_id` for `get_verification_job`,
+    /// synchronizing any settled terminal worker verdict onto parked receipts.
     async fn get_verification_job(
         &self,
         job_id: &str,
+        now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DataError>;
 
     /// Atomically commit a verified leaf proof under row-level CAS fencing.
@@ -211,8 +218,9 @@ impl NodeWriteRepository for PgRepositories {
     async fn get_verification_job(
         &self,
         job_id: &str,
+        now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DataError> {
-        verification::get_verification_job(self, job_id).await
+        verification::get_verification_job(self, job_id, now).await
     }
 
     async fn commit_verified_proof(

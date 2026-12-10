@@ -1,6 +1,10 @@
 //! In-memory `MockNodeWriteRepo` implementing Phase 3 `NodeWriteRepository`
 //! for zero-DB unit testing in `pm-service::mcp` and `pm-service::proof`.
 
+use crate::repo::{
+    is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
+    is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
+};
 use crate::{DataError, NodeWriteRepository};
 use async_trait::async_trait;
 use pm_domain::*;
@@ -47,6 +51,7 @@ pub struct MockProofNode {
     pub claimed_by: Option<String>,
     pub lease_expires_at: Option<f64>,
     pub initial_activity_deadline_at: Option<f64>,
+    pub session_deadline_at: Option<f64>,
     pub max_verify_attempts: Option<i32>,
     pub verify_attempts_used: i32,
     pub draft_checkpoint: Option<String>,
@@ -73,6 +78,7 @@ impl Default for MockProofNode {
             claimed_by: None,
             lease_expires_at: None,
             initial_activity_deadline_at: None,
+            session_deadline_at: None,
             max_verify_attempts: None,
             verify_attempts_used: 0,
             draft_checkpoint: None,
@@ -85,12 +91,30 @@ impl Default for MockProofNode {
     }
 }
 
+/// In-memory settled worker verification job row mirroring `verification_jobs`.
+#[derive(Debug, Clone, Default)]
+pub struct MockWorkerJob {
+    pub operation: String,
+    pub member_id: String,
+    pub agent_id: String,
+    pub node_id: String,
+    pub lease_epoch: i32,
+    pub submission_id: String,
+    pub request_digest: String,
+    pub status: String,
+    pub execution_class: Option<String>,
+    pub result_json: String,
+}
+
 #[derive(Debug, Default)]
 pub struct MockNodeWriteState {
     pub tasks: BTreeMap<String, MockProofTask>,
     pub nodes: BTreeMap<String, MockProofNode>,
     pub shared_edges: BTreeSet<(String, String, String)>,
     pub public_jobs: BTreeMap<String, (String, PublicVerificationJobRecord)>,
+    /// Auxiliary metadata per `job_id`: `(member_id, agent_id, request_json, seq)`.
+    pub public_job_meta: BTreeMap<String, (String, String, Option<String>, u64)>,
+    pub worker_jobs: Vec<MockWorkerJob>,
     pub prover_instances: BTreeMap<String, bool>,
     pub schedule: SchedulePolicyRecord,
     pub receipts: BTreeMap<SubmissionReceiptKey, (String, String)>,
@@ -161,6 +185,74 @@ impl MockNodeWriteRepo {
                 .get(dep_id)
                 .is_some_and(|d| matches!(d.status.as_str(), "VERIFIED" | "DECOMPOSED"))
         })
+    }
+
+    fn node_budget_snapshot(n: &MockProofNode) -> NodeBudgetSnapshot {
+        NodeBudgetSnapshot {
+            status: n.status.clone(),
+            claimed_by: n.claimed_by.clone(),
+            lease_epoch: n.lease_epoch,
+            lease_expires_at: n.lease_expires_at,
+            session_deadline_at: n.session_deadline_at,
+            verify_attempts_used: n.verify_attempts_used,
+            max_verify_attempts: n.max_verify_attempts,
+        }
+    }
+
+    fn sync_mock_terminal(state: &mut MockNodeWriteState, job_id: &str, now: f64) {
+        let Some((digest, rec)) = state.public_jobs.get(job_id).cloned() else {
+            return;
+        };
+        if !is_awaiting_worker(&rec.status, rec.result_json.as_deref()) {
+            return;
+        }
+        let Some(parked_raw) = rec.result_json.as_deref() else {
+            return;
+        };
+        let (member_id, agent_id) = state
+            .public_job_meta
+            .get(job_id)
+            .map(|(m, a, _, _)| (m.clone(), a.clone()))
+            .unwrap_or_default();
+        let Some(worker) = state
+            .worker_jobs
+            .iter()
+            .rev()
+            .find(|w| {
+                w.operation == rec.operation
+                    && w.member_id == member_id
+                    && w.agent_id == agent_id
+                    && w.node_id == rec.node_id
+                    && w.lease_epoch == rec.lease_epoch
+                    && w.submission_id == rec.submission_id
+                    && w.request_digest == digest
+                    && matches!(w.status.as_str(), "DONE" | "FAILED" | "EXPIRED")
+                    && !w.result_json.is_empty()
+            })
+            .map(|w| WorkerJobVerdict {
+                status: w.status.clone(),
+                execution_class: w.execution_class.clone(),
+                result_json: w.result_json.clone(),
+            })
+        else {
+            return;
+        };
+        let node_snap = state.nodes.get(&rec.node_id).map(Self::node_budget_snapshot);
+        if let Some((updated_json, _)) = merge_settled_worker_verdict(
+            parked_raw,
+            &worker,
+            &agent_id,
+            rec.lease_epoch,
+            node_snap.as_ref(),
+            now,
+        ) {
+            if let Some((_, entry)) = state.public_jobs.get_mut(job_id) {
+                if entry.status == "FAILED" && entry.result_json.as_deref() == Some(parked_raw) {
+                    entry.result_json = Some(updated_json);
+                    entry.pending = false;
+                }
+            }
+        }
     }
 
     fn to_claimed(n: &MockProofNode) -> ClaimedNodeLease {
@@ -714,26 +806,117 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 .get(&req.node_id)
                 .ok_or_else(|| DataError::NotFound(format!("node {}", req.node_id)))?
                 .clone();
-            let effective_epoch = req.lease_epoch.unwrap_or(node.lease_epoch);
-            let submission_id = req.submission_id.clone().unwrap_or_else(|| {
-                state.next_job_seq += 1;
-                format!("sub_{:032x}", state.next_job_seq)
-            });
 
-            // 1. Check existing public_verification_jobs row by composite key.
-            if let Some((stored_digest, rec)) = state.public_jobs.values().find(|(_, r)| {
-                r.operation == req.operation
-                    && r.node_id == req.node_id
-                    && r.lease_epoch == effective_epoch
-                    && r.submission_id == submission_id
-            }) {
-                if stored_digest != &req.request_digest {
+            let lease_is_active = |epoch: i32| {
+                node.status == "LEASED"
+                    && node.claimed_by.as_deref() == Some(req.agent_id.as_str())
+                    && node.lease_expires_at.is_some_and(|exp| exp > req.now)
+                    && epoch == node.lease_epoch
+            };
+
+            // 1. Resolve existing `public_verification_jobs` row (explicit or implicit recovery).
+            let (effective_epoch, submission_id, existing_job_id) = if req.explicit_submission {
+                let epoch = req.lease_epoch.unwrap_or(node.lease_epoch);
+                let sub_id = req.submission_id.clone().unwrap_or_else(|| {
+                    state.next_job_seq += 1;
+                    format!("sub_{:032x}", state.next_job_seq)
+                });
+                let found = state.public_jobs.iter().find_map(|(jid, (_, r))| {
+                    let owner_match = state
+                        .public_job_meta
+                        .get(jid)
+                        .is_none_or(|(m, a, _, _)| m == &req.member_id && a == &req.agent_id);
+                    if owner_match
+                        && r.operation == req.operation
+                        && r.node_id == req.node_id
+                        && r.lease_epoch == epoch
+                        && r.submission_id == sub_id
+                    {
+                        Some(jid.clone())
+                    } else {
+                        None
+                    }
+                });
+                (epoch, sub_id, found)
+            } else {
+                if !lease_is_active(node.lease_epoch) {
+                    return Err(DataError::Conflict(
+                        "active lease required for verification submission".into(),
+                    ));
+                }
+                let mut candidates: Vec<(u64, String, String)> = state
+                    .public_jobs
+                    .iter()
+                    .filter_map(|(jid, (digest, r))| {
+                        let (m, a, _, seq) = state.public_job_meta.get(jid)?;
+                        if m == &req.member_id
+                            && a == &req.agent_id
+                            && r.operation == req.operation
+                            && r.node_id == req.node_id
+                            && r.lease_epoch == node.lease_epoch
+                            && digest == &req.request_digest
+                            && r.authenticated_member == req.authenticated_member
+                            && r.instance_session == req.instance_session
+                            && !r.explicit_submission
+                            && r.status == "FAILED"
+                            && is_implicit_recoverable(r.result_json.as_deref())
+                        {
+                            Some((*seq, jid.clone(), r.submission_id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                if let Some((_, jid, sub_id)) = candidates.into_iter().next() {
+                    (node.lease_epoch, sub_id, Some(jid))
+                } else {
+                    let sub_id = req.submission_id.clone().unwrap_or_else(|| {
+                        state.next_job_seq += 1;
+                        format!("sub_{:032x}", state.next_job_seq)
+                    });
+                    (node.lease_epoch, sub_id, None)
+                }
+            };
+
+            if let Some(job_id) = existing_job_id {
+                let (stored_digest, rec) = state.public_jobs.get(&job_id).unwrap().clone();
+                if !is_caller_authorized_for_job(req, &rec) {
+                    return Ok(rec);
+                }
+                if stored_digest != req.request_digest {
                     return Err(DataError::Conflict(
                         "SUBMISSION_CONFLICT: submission_id already used with different arguments"
                             .into(),
                     ));
                 }
-                return Ok(rec.clone());
+                Self::sync_mock_terminal(state, &job_id, req.now);
+                let synced = state.public_jobs.get(&job_id).unwrap().1.clone();
+                if is_resumable_failed_job(
+                    &synced.status,
+                    synced.exception_type.as_deref(),
+                    synced.result_json.as_deref(),
+                ) {
+                    if !lease_is_active(effective_epoch) {
+                        return Err(DataError::Conflict(
+                            "active lease required for verification submission".into(),
+                        ));
+                    }
+                    let entry = state.nodes.get_mut(&req.node_id).unwrap();
+                    entry.initial_activity_deadline_at = None;
+                    entry.lease_expires_at = Some(req.now + req.lease_ttl_seconds.max(1.0));
+
+                    let (_, job_entry) = state.public_jobs.get_mut(&job_id).unwrap();
+                    job_entry.status = "QUEUED".into();
+                    job_entry.pending = true;
+                    job_entry.result_json = None;
+                    job_entry.exception_type = None;
+                    if let Some(meta) = state.public_job_meta.get_mut(&job_id) {
+                        meta.2 = Some(req.request_json.clone());
+                    }
+                    return Ok(job_entry.clone());
+                }
+                return Ok(synced);
             }
 
             // 2. Check durable submission_receipts BEFORE lease check.
@@ -756,7 +939,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                     .and_then(|v| v.get("ok").and_then(serde_json::Value::as_bool))
                     .unwrap_or(false);
                 state.next_job_seq += 1;
-                let job_id = format!("vj_{:032x}", state.next_job_seq);
+                let seq = state.next_job_seq;
+                let job_id = format!("vj_{seq:032x}");
                 let rec = PublicVerificationJobRecord {
                     job_id: job_id.clone(),
                     operation: req.operation.clone(),
@@ -774,16 +958,16 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 };
                 state
                     .public_jobs
-                    .insert(job_id, (req.request_digest.clone(), rec.clone()));
+                    .insert(job_id.clone(), (req.request_digest.clone(), rec.clone()));
+                state.public_job_meta.insert(
+                    job_id,
+                    (req.member_id.clone(), req.agent_id.clone(), None, seq),
+                );
                 return Ok(rec);
             }
 
             // 3. Enforce active lease CAS.
-            if node.status != "LEASED"
-                || node.claimed_by.as_deref() != Some(req.agent_id.as_str())
-                || !node.lease_expires_at.is_some_and(|exp| exp > req.now)
-                || effective_epoch != node.lease_epoch
-            {
+            if !lease_is_active(effective_epoch) {
                 return Err(DataError::Conflict(
                     "active lease required for verification submission".into(),
                 ));
@@ -809,7 +993,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             }
 
             state.next_job_seq += 1;
-            let job_id = format!("vj_{:032x}", state.next_job_seq);
+            let seq = state.next_job_seq;
+            let job_id = format!("vj_{seq:032x}");
             let rec = PublicVerificationJobRecord {
                 job_id: job_id.clone(),
                 operation: req.operation.clone(),
@@ -827,7 +1012,16 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             };
             state
                 .public_jobs
-                .insert(job_id, (req.request_digest.clone(), rec.clone()));
+                .insert(job_id.clone(), (req.request_digest.clone(), rec.clone()));
+            state.public_job_meta.insert(
+                job_id,
+                (
+                    req.member_id.clone(),
+                    req.agent_id.clone(),
+                    Some(req.request_json.clone()),
+                    seq,
+                ),
+            );
             Ok(rec)
         })
     }
@@ -835,8 +1029,12 @@ impl NodeWriteRepository for MockNodeWriteRepo {
     async fn get_verification_job(
         &self,
         job_id: &str,
+        now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DataError> {
-        self.with_state(|state| Ok(state.public_jobs.get(job_id).map(|(_, r)| r.clone())))
+        self.with_state(|state| {
+            Self::sync_mock_terminal(state, job_id, now);
+            Ok(state.public_jobs.get(job_id).map(|(_, r)| r.clone()))
+        })
     }
 
     async fn commit_verified_proof(

@@ -7,7 +7,9 @@ use crate::{
     repo::schedule, AuthRepository, ClusterRepository, DataError, SystemRepository, TaskRepository,
 };
 use async_trait::async_trait;
-pub use nodes::{MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask};
+pub use nodes::{
+    MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask, MockWorkerJob,
+};
 use pm_domain::*;
 pub use queue::{
     MockCertificateJob, MockModuleBuildJob, MockNodeLease, MockQueueRepo, MockQueueState,

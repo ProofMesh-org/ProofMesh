@@ -174,6 +174,29 @@ fn canonical_digest(operation: &str, args: &Value) -> String {
     hex::encode(Sha256::digest(payload.as_bytes()))
 }
 
+fn escape_json_ascii(compact_json: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(compact_json.len());
+    for ch in compact_json.chars() {
+        if (ch as u32) < 0x7f {
+            out.push(ch);
+        } else {
+            let mut buf = [0_u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                let _ = write!(&mut out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
+
+/// Compute a submission payload digest byte-for-byte identical to Python
+/// `Submission.from_request` (`json.dumps(payload, sort_keys=True, separators=(",", ":"))`).
+pub fn submission_payload_digest(payload: &Value) -> String {
+    let encoded = escape_json_ascii(&payload.to_string());
+    hex::encode(Sha256::digest(encoded.as_bytes()))
+}
+
 fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, DomainError> {
     args.get(key)
         .and_then(Value::as_str)
@@ -368,9 +391,46 @@ fn verification_job_payload(job: &PublicVerificationJobRecord) -> Value {
         .result_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-    if !job.explicit_submission {
-        if let Some(Value::Object(ref mut map)) = parsed_result {
+    if let Some(Value::Object(ref mut map)) = parsed_result {
+        if !job.explicit_submission {
             map.remove("submission_id");
+        }
+        if let Some(ok) = map.get("ok").and_then(Value::as_bool) {
+            let error_code = if ok {
+                Value::Null
+            } else {
+                let code = match map.get("execution_class").and_then(Value::as_str) {
+                    Some("ENV_FAULT") => "WORKER_ENV_FAULT",
+                    Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
+                    Some("TRANSPORT") => "TRANSPORT_TIMEOUT",
+                    _ => "COMPILE_ERROR",
+                };
+                Value::String(code.into())
+            };
+            let retryable = match map.get("retryable") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::Number(n)) => {
+                    n.as_i64().is_some_and(|i| i != 0)
+                        || n.as_u64().is_some_and(|u| u != 0)
+                        || n.as_f64().is_some_and(|f| f != 0.0)
+                }
+                _ => false,
+            };
+            let peak_rss = map
+                .get("peak_rss_mb")
+                .and_then(Value::as_f64)
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or(Value::Null);
+            let resource_limits = map
+                .get("resource_limits")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            map.insert("error_code".into(), error_code);
+            map.insert("retryable".into(), Value::Bool(retryable));
+            map.insert("peak_rss_mb".into(), peak_rss);
+            map.insert("resource_limits".into(), resource_limits);
         }
     }
     json!({
@@ -953,7 +1013,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                     payload["tokens"] = json!([inp, outp, tot]);
                 }
 
-                let request_digest = canonical_digest(tool_name, &payload);
+                let request_digest = submission_payload_digest(&payload);
                 let job = self
                     .repo
                     .enqueue_verification_job(&EnqueueVerificationJobRequest {
@@ -963,6 +1023,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                         member_id,
                         authenticated_member: session.auth.member_id.clone(),
                         instance_session: session.instance_session.clone(),
+                        caller_role: session.auth.primary_role.clone(),
                         lease_epoch,
                         submission_id,
                         explicit_submission,
@@ -980,7 +1041,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let job_id = required_str(args, "job_id")?;
                 let job = self
                     .repo
-                    .get_verification_job(job_id)
+                    .get_verification_job(job_id, now)
                     .await
                     .map_err(DataError::into_domain)?
                     .ok_or_else(|| DomainError::NotFound(format!("verification job {job_id}")))?;

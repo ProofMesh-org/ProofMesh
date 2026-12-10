@@ -257,6 +257,8 @@ pub struct EnqueueVerificationJobRequest {
     pub member_id: String,
     pub authenticated_member: Option<String>,
     pub instance_session: Option<String>,
+    #[serde(default)]
+    pub caller_role: Option<String>,
     pub lease_epoch: Option<i32>,
     pub submission_id: Option<String>,
     pub explicit_submission: bool,

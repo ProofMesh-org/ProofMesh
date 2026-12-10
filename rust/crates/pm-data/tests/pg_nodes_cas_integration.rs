@@ -453,6 +453,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         member_id: "ada".into(),
         authenticated_member: Some("ada".into()),
         instance_session: None,
+        caller_role: Some("prover".into()),
         lease_epoch: Some(leaf_lease.lease_epoch),
         submission_id: Some("sub_draft_1".into()),
         explicit_submission: true,
@@ -502,7 +503,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     ));
 
     let fetched_vj = repo
-        .get_verification_job(&vj1.job_id)
+        .get_verification_job(&vj1.job_id, now + 66.0)
         .await
         .expect("get verification job")
         .expect("job exists");
@@ -518,6 +519,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             member_id: "ada".into(),
             authenticated_member: Some("ada".into()),
             instance_session: None,
+            caller_role: Some("prover".into()),
             lease_epoch: None,
             submission_id: None,
             explicit_submission: false,
@@ -1235,6 +1237,300 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     assert!(gov_open.kept_claim.is_none());
     assert_eq!(gov_open.keep_status.as_deref(), Some("OPEN"));
     assert_eq!(gov_open.keep_reason.as_deref(), Some("KEEP_TIER_CHANGED"));
+
+    // 13. Explicit submission retry & terminal worker-verdict sync parity
+    //     (`proofmesh/service.py:3908-3918` + `_sync_terminal_verification_job`):
+    //     resumable FAILED jobs (`retryable=true`, `verification_pending=true`, `TRANSPORT`)
+    //     MUST sync settled worker verdicts first and reset back to `QUEUED` under an active
+    //     lease without double-charging `verify_attempts_used`, while capped `ENV_FAULT`,
+    //     `COMPILE_ERROR`, `exception_type`, and expired leases MUST NOT requeue.
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, \
+         status, priority, dispatch_enabled)
+         VALUES ('task_retry', 'Retry.Mod', 'theorem retry_ok : True', '[]', 'mock', \
+                 'ACTIVE', 48, 1)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed retry task");
+    sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, statement, imports, status)
+         VALUES ('retry_leaf', 'task_retry', 'True', '[]', 'OPEN')",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed retry leaf");
+
+    let retry_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "retry_leaf".into(),
+            agent_id: "ada:retry".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now: now + 140.0,
+        })
+        .await
+        .expect("claim retry_leaf");
+    sqlx::query(
+        "UPDATE nodes SET max_verify_attempts = 1, session_deadline_at = $1 \
+         WHERE node_id = 'retry_leaf'",
+    )
+    .bind(now + 440.0)
+    .execute(pool.pool())
+    .await
+    .expect("configure retry_leaf budget");
+
+    let retry_req = EnqueueVerificationJobRequest {
+        operation: "verify_draft".into(),
+        node_id: "retry_leaf".into(),
+        agent_id: "ada:retry".into(),
+        member_id: "ada".into(),
+        authenticated_member: Some("ada".into()),
+        instance_session: None,
+        caller_role: Some("prover".into()),
+        lease_epoch: Some(retry_lease.lease_epoch),
+        submission_id: Some("sub_retry_oom".into()),
+        explicit_submission: true,
+        request_digest: "retry_oom_digest".into(),
+        request_json: r#"{"helpers":"","proof_body":"by trivial"}"#.into(),
+        lease_ttl_seconds: 600.0,
+        now: now + 145.0,
+    };
+    let retry_vj = repo
+        .enqueue_verification_job(&retry_req)
+        .await
+        .expect("enqueue retry_leaf draft");
+    assert_eq!(retry_vj.status, "QUEUED");
+
+    // 13a. Park public job on ENV_FAULT (`verification_pending=true`), then settle worker
+    //      job to FAILED + RESOURCE_LIMIT + retryable=true; polling must sync receipt.
+    let parked_json = serde_json::json!({
+        "ok": false,
+        "execution_class": "ENV_FAULT",
+        "verification_pending": true,
+        "environment_unavailable": true,
+        "failure_stage": "worker_exec",
+        "failure_source": "verifier",
+        "diagnostic_locations": [{"line": 1}],
+        "budget": {"remaining_seconds": 999},
+    })
+    .to_string();
+    sqlx::query(
+        "UPDATE public_verification_jobs \
+         SET status = 'FAILED', request_json = NULL, result_json = $1 \
+         WHERE job_id = $2",
+    )
+    .bind(&parked_json)
+    .bind(&retry_vj.job_id)
+    .execute(pool.pool())
+    .await
+    .expect("park public job");
+
+    let oom_verdict = serde_json::json!({
+        "ok": false,
+        "execution_class": "RESOURCE_LIMIT",
+        "retryable": true,
+        "counts_toward_job_outcome": false,
+        "errors": ["RESOURCE_LIMIT: OOM escalation unavailable"],
+        "suggested_action": "Provision a larger trusted verifier or increase the retry budget.",
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO verification_jobs( \
+             job_id, kind, backend, status, source, created_at, execution_class, result_json, \
+             node_id, submission_operation, submission_member_id, submission_agent_id, \
+             submission_lease_epoch, submission_id, submission_request_digest \
+         ) VALUES ( \
+             'wvj_oom_1', 'L1', 'mock', 'FAILED', 'by trivial', $1, 'RESOURCE_LIMIT', $2, \
+             'retry_leaf', 'verify_draft', 'ada', 'ada:retry', $3, 'sub_retry_oom', \
+             'retry_oom_digest' \
+         )",
+    )
+    .bind(now + 146.0)
+    .bind(&oom_verdict)
+    .bind(retry_lease.lease_epoch)
+    .execute(pool.pool())
+    .await
+    .expect("seed settled OOM worker job");
+
+    let synced_poll = repo
+        .get_verification_job(&retry_vj.job_id, now + 150.0)
+        .await
+        .expect("poll parked job")
+        .expect("job exists");
+    assert_eq!(synced_poll.status, "FAILED");
+    assert!(!synced_poll.pending);
+    let synced_val: serde_json::Value =
+        serde_json::from_str(synced_poll.result_json.as_deref().expect("result_json"))
+            .expect("valid json");
+    assert_eq!(synced_val["execution_class"], "RESOURCE_LIMIT");
+    assert_eq!(synced_val["retryable"], true);
+    assert!(synced_val.get("verification_pending").is_none());
+    assert!(synced_val.get("failure_stage").is_none());
+    assert!(synced_val.get("diagnostic_locations").is_none());
+    assert_eq!(synced_val["budget"]["verify_attempts_used"], 1);
+    assert_eq!(synced_val["budget"]["max_verify_attempts"], 1);
+
+    let attempt_state_after_sync: String = sqlx::query_scalar(
+        "SELECT state FROM submission_attempts \
+         WHERE operation = 'verify_draft' AND member_id = 'ada' AND agent_id = 'ada:retry' \
+           AND node_id = 'retry_leaf' AND lease_epoch = $1 AND submission_id = 'sub_retry_oom'",
+    )
+    .bind(retry_lease.lease_epoch)
+    .fetch_one(pool.pool())
+    .await
+    .expect("query attempt state after sync");
+    assert_eq!(attempt_state_after_sync, "FAILED");
+
+    // 13b. Explicit resubmission of the same `(lease_epoch, submission_id)` while lease is
+    //      active MUST reset the row to `QUEUED` (same `job_id`, `pending=true`), reset
+    //      `submission_attempts.state='QUEUED'`, and preserve `verify_attempts_used = 1`.
+    let mut retry_req_2 = retry_req.clone();
+    retry_req_2.now = now + 155.0;
+    let requeued = repo
+        .enqueue_verification_job(&retry_req_2)
+        .await
+        .expect("requeue retryable OOM submission");
+    assert_eq!(requeued.job_id, retry_vj.job_id);
+    assert_eq!(requeued.status, "QUEUED");
+    assert!(requeued.pending);
+    assert!(requeued.result_json.is_none());
+
+    let used_after_requeue: i32 =
+        sqlx::query_scalar("SELECT verify_attempts_used FROM nodes WHERE node_id = 'retry_leaf'")
+            .fetch_one(pool.pool())
+            .await
+            .expect("query verify_attempts_used");
+    let attempt_state_requeued: String = sqlx::query_scalar(
+        "SELECT state FROM submission_attempts \
+         WHERE operation = 'verify_draft' AND member_id = 'ada' AND agent_id = 'ada:retry' \
+           AND node_id = 'retry_leaf' AND lease_epoch = $1 AND submission_id = 'sub_retry_oom'",
+    )
+    .bind(retry_lease.lease_epoch)
+    .fetch_one(pool.pool())
+    .await
+    .expect("query attempt state after requeue");
+    let stored_req_json: Option<String> =
+        sqlx::query_scalar("SELECT request_json FROM public_verification_jobs WHERE job_id = $1")
+            .bind(&retry_vj.job_id)
+            .fetch_one(pool.pool())
+            .await
+            .expect("query request_json after requeue");
+    assert_eq!(used_after_requeue, 1, "retry must not double-charge draft budget");
+    assert_eq!(attempt_state_requeued, "QUEUED");
+    assert_eq!(stored_req_json.as_deref(), Some(retry_req.request_json.as_str()));
+
+    // 13c. Parked job whose worker settled to capped ENV_FAULT (`retryable=false`) MUST sync
+    //      and stay FAILED on resubmission (never requeued).
+    sqlx::query(
+        "UPDATE public_verification_jobs \
+         SET status = 'FAILED', request_json = NULL, result_json = $1 \
+         WHERE job_id = $2",
+    )
+    .bind(&parked_json)
+    .bind(&retry_vj.job_id)
+    .execute(pool.pool())
+    .await
+    .expect("re-park job for ENV_FAULT cap test");
+    let capped_env = serde_json::json!({
+        "ok": false,
+        "execution_class": "ENV_FAULT",
+        "retryable": false,
+        "counts_toward_job_outcome": false,
+        "suggested_action": "ENV_FAULT retry cap reached.",
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO verification_jobs( \
+             job_id, kind, backend, status, source, created_at, execution_class, result_json, \
+             node_id, submission_operation, submission_member_id, submission_agent_id, \
+             submission_lease_epoch, submission_id, submission_request_digest \
+         ) VALUES ( \
+             'wvj_env_cap_2', 'L1', 'mock', 'FAILED', 'by trivial', $1, 'ENV_FAULT', $2, \
+             'retry_leaf', 'verify_draft', 'ada', 'ada:retry', $3, 'sub_retry_oom', \
+             'retry_oom_digest' \
+         )",
+    )
+    .bind(now + 158.0)
+    .bind(&capped_env)
+    .bind(retry_lease.lease_epoch)
+    .execute(pool.pool())
+    .await
+    .expect("seed capped ENV_FAULT worker job");
+
+    let mut capped_retry = retry_req.clone();
+    capped_retry.now = now + 160.0;
+    let capped_out = repo
+        .enqueue_verification_job(&capped_retry)
+        .await
+        .expect("resubmit capped ENV_FAULT");
+    assert_eq!(capped_out.status, "FAILED");
+    assert!(!capped_out.pending);
+    let capped_val: serde_json::Value =
+        serde_json::from_str(capped_out.result_json.as_deref().expect("capped result"))
+            .expect("valid json");
+    assert_eq!(capped_val["execution_class"], "ENV_FAULT");
+    assert_eq!(capped_val["retryable"], false);
+    assert!(capped_val.get("verification_pending").is_none());
+
+    // 13d. FAILED with non-empty `exception_type` MUST NOT requeue even if `retryable=true`.
+    sqlx::query(
+        "UPDATE public_verification_jobs \
+         SET status = 'FAILED', exception_type = 'RuntimeError', \
+             result_json = '{\"ok\":false,\"retryable\":true}' \
+         WHERE job_id = $1",
+    )
+    .bind(&retry_vj.job_id)
+    .execute(pool.pool())
+    .await
+    .expect("set exception_type on public job");
+    let exc_out = repo
+        .enqueue_verification_job(&capped_retry)
+        .await
+        .expect("resubmit job with exception_type");
+    assert_eq!(exc_out.status, "FAILED");
+    assert!(!exc_out.pending);
+
+    // 13e. FAILED with `execution_class = "TRANSPORT"` (even when `retryable=false`) MUST requeue.
+    sqlx::query(
+        "UPDATE public_verification_jobs \
+         SET status = 'FAILED', exception_type = NULL, \
+             result_json = '{\"ok\":false,\"execution_class\":\"TRANSPORT\",\"retryable\":false}' \
+         WHERE job_id = $1",
+    )
+    .bind(&retry_vj.job_id)
+    .execute(pool.pool())
+    .await
+    .expect("set TRANSPORT failure");
+    let transport_requeued = repo
+        .enqueue_verification_job(&capped_retry)
+        .await
+        .expect("requeue TRANSPORT failure");
+    assert_eq!(transport_requeued.status, "QUEUED");
+    assert!(transport_requeued.pending);
+
+    // 13f. Resubmitting a retryable FAILED job AFTER lease expiry MUST fail with Conflict.
+    sqlx::query(
+        "UPDATE public_verification_jobs \
+         SET status = 'FAILED', exception_type = NULL, \
+             result_json = '{\"ok\":false,\"execution_class\":\"RESOURCE_LIMIT\",\"retryable\":true}' \
+         WHERE job_id = $1",
+    )
+    .bind(&retry_vj.job_id)
+    .execute(pool.pool())
+    .await
+    .expect("set retryable failure for expiry test");
+    let mut expired_retry = retry_req;
+    expired_retry.now = now + 5000.0;
+    assert!(matches!(
+        repo.enqueue_verification_job(&expired_retry).await,
+        Err(DataError::Conflict(_))
+    ));
 
     // Clean teardown.
     pool.close().await;
