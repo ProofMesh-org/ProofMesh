@@ -1,13 +1,13 @@
 """Keep the pinned Lean toolchain in one place, and rank projects by it.
 
 ``proofmesh.toolchain`` owns the pin; this module proves that the declarative
-copies (verifier Dockerfile, CI workflow) and the test fixtures follow it, that
-the release digest is paired with the version (DEBT-8), and that local project
-discovery prefers a matching toolchain over a warm-but-stale Mathlib cache
-(REF-2).
+copies (verifier Dockerfile, CI workflow) follow it, that the release digest is
+paired with the version (DEBT-8), and that a version bump without recorded
+digests fails one named test instead of breaking the import of the whole package.
+``tests/test_v21_local_verifier_and_config.py`` covers the config/env resolution
+and the discovery ranking that consumes :func:`toolchain.expected`.
 """
 
-import json
 import re
 from pathlib import Path
 
@@ -17,6 +17,20 @@ from proofmesh import local_config, toolchain
 
 ROOT = Path(__file__).resolve().parent.parent
 
+#: A YAML comment: ``#`` at line start or after whitespace.
+YAML_COMMENT = re.compile(r"(?:^|\s)#.*$")
+
+
+def _yaml_prose(text):
+    """YAML lines that actually run, without the comments recording history."""
+    lines = (line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    return "\n".join(YAML_COMMENT.sub("", line) for line in lines)
+
+
+def _without_pinned_spellings(text):
+    """Drop the two declarative pin spellings a workflow has to carry verbatim."""
+    return text.replace(toolchain.TOOLCHAIN, "").replace(toolchain.ELAN_TOOLCHAIN_DIR, "")
+
 
 def test_pin_is_a_consistent_toolchain_spelling():
     assert toolchain.TOOLCHAIN == f"leanprover/lean4:v{toolchain.VERSION}"
@@ -25,6 +39,16 @@ def test_pin_is_a_consistent_toolchain_spelling():
     assert toolchain.matches(toolchain.VERSION) and toolchain.matches(f"v{toolchain.VERSION}")
     assert not toolchain.matches("leanprover/lean4:v4.35.0")
     assert toolchain.normalize("not a toolchain") is None
+
+
+def test_normalize_rejects_a_foreign_package_instead_of_rewriting_it():
+    # Accepting any ``owner/repo`` spelling silently turned ``foo/bar:v4.40.0``
+    # (a typo, or a fork spelling) into the pin the project checks against.
+    assert toolchain.normalize("leanprover/lean4:v4.40.0") == "leanprover/lean4:v4.40.0"
+    assert toolchain.normalize("leanprover/lean4:4.40.0") == "leanprover/lean4:v4.40.0"
+    assert toolchain.normalize("foo/bar:v4.40.0") is None
+    assert toolchain.normalize("leanprover/lean3:v4.40.0") is None
+    assert toolchain.normalize("leanprover/lean4:v4.40.0 ") == "leanprover/lean4:v4.40.0"
 
 
 def test_lean_version_output_is_parsed_against_the_pin():
@@ -37,14 +61,29 @@ def test_lean_version_output_is_parsed_against_the_pin():
 
 def test_release_digests_are_paired_with_the_pinned_version():
     # DEBT-8: the digest table is keyed by version, so bumping VERSION without
-    # recording the release asset fails loudly instead of building an image that
-    # downloads an unverified toolchain.
-    assert toolchain.VERSION in toolchain.RELEASE_SHA256
-    assert toolchain.DIGESTS == toolchain.RELEASE_SHA256[toolchain.VERSION]
+    # recording the release asset is caught here. This used to be an import-time
+    # KeyError, which meant ``pytest tests/test_toolchain.py`` could not even
+    # collect; the message below names the version and the table to complete.
+    assert toolchain.VERSION in toolchain.RELEASE_SHA256, (
+        f"proofmesh/toolchain.py has no RELEASE_SHA256 entry for {toolchain.VERSION}: record the "
+        f"published lean-{toolchain.VERSION}-<variant>.tar.zst sha256 digests for amd64 and arm64 "
+        "in the same change that bumps VERSION (DEBT-8)")
+    digests = toolchain.DIGESTS
+    assert digests == toolchain.RELEASE_SHA256[toolchain.VERSION]
     for arch in ("amd64", "arm64"):
-        assert re.fullmatch(r"[0-9a-f]{64}", toolchain.DIGESTS[arch]), arch
+        assert re.fullmatch(r"[0-9a-f]{64}", digests[arch]), arch
     with pytest.raises(KeyError, match="no recorded Lean release digest"):
         toolchain.digests_for("9.9.9")
+
+
+def test_digests_are_resolved_lazily_not_at_import_time(monkeypatch):
+    # The lookup must stay out of module import: a bumped VERSION with no recorded
+    # asset still has to import, collect and fail in the named test above instead
+    # of making ``import proofmesh`` (and ``python -m proofmesh.cli --help``) die.
+    assert "DIGESTS" not in vars(toolchain)
+    monkeypatch.setattr(toolchain, "VERSION", "0.0.1-unrecorded")
+    with pytest.raises(KeyError, match="no recorded Lean release digest for 0.0.1-unrecorded"):
+        toolchain.DIGESTS
 
 
 def test_dockerfile_uses_the_pinned_version_and_digests():
@@ -64,6 +103,31 @@ def test_ci_installs_the_pinned_toolchain():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert f"elan toolchain install {toolchain.TOOLCHAIN}" in workflow
     assert toolchain.ELAN_TOOLCHAIN_DIR in workflow
+
+
+def test_ci_names_the_pinned_toolchain_without_copying_the_version():
+    # The workflow has to spell the pin out to install it, so remove those two
+    # declarative spellings and scan the rest of the running text: a step name
+    # like "Install Lean 4.36.0" was a third copy of the version that no test
+    # otherwise kept honest.
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    prose = _without_pinned_spellings(_yaml_prose(workflow))
+    assert toolchain.VERSION not in prose, (
+        "ci.yml repeats the Lean version outside the pinned spellings; name the pin "
+        f"({toolchain.TOOLCHAIN}) or drop the version from the text")
+
+
+def test_ci_version_scan_ignores_history_but_catches_prose():
+    # The comment check is what keeps this guard usable: a comment may record an
+    # older release without installing it, while a step name copies the version.
+    history = _yaml_prose(f"# earlier runs installed Lean {toolchain.VERSION}\n- run: echo ok\n")
+    assert toolchain.VERSION not in _without_pinned_spellings(history)
+    prose = _yaml_prose(f"      - name: Install Lean {toolchain.VERSION}\n")
+    assert toolchain.VERSION in _without_pinned_spellings(prose)
+    permitted = _without_pinned_spellings(
+        f"run: elan toolchain install {toolchain.TOOLCHAIN}\n"
+        f'run: "$HOME/.elan/toolchains/{toolchain.ELAN_TOOLCHAIN_DIR}/bin/lean" --version\n')
+    assert toolchain.VERSION not in permitted
 
 
 def test_production_and_fixture_code_do_not_hardcode_the_version():
@@ -92,15 +156,18 @@ def test_expected_toolchain_reports_an_unusable_override():
     assert problem and toolchain.OVERRIDE_ENV in problem
 
 
-def test_config_file_accepts_and_validates_the_toolchain_override(tmp_path, monkeypatch):
-    config = tmp_path / "verifier.json"
-    config.write_text(json.dumps({toolchain.CONFIG_KEY: "leanprover/lean4:v4.40.0"}), encoding="utf-8")
-    config.chmod(0o600)
-    loaded = local_config.load_verifier_config(config)
-    assert loaded[toolchain.CONFIG_KEY] == "leanprover/lean4:v4.40.0"
-    config.write_text(json.dumps({toolchain.CONFIG_KEY: "lean4 v4.40"}), encoding="utf-8")
-    with pytest.raises(ValueError, match="lean_toolchain"):
-        local_config.load_verifier_config(config)
+def test_expected_toolchain_ignores_an_invalid_config_value_and_uses_the_next_source():
+    # The config field follows the environment contract: the bad value is named
+    # and skipped instead of aborting the doctor, so the remaining sources still
+    # decide the expectation. (The loader used to reject the value outright, which
+    # made this branch unreachable; see the config tests in test_v21.)
+    spelling, source, problem = toolchain.expected(config={toolchain.CONFIG_KEY: "not a toolchain"}, env={})
+    assert (spelling, source) == (toolchain.TOOLCHAIN, "default")
+    assert problem and toolchain.CONFIG_KEY in problem and "not a toolchain" in problem
+    env = {toolchain.OVERRIDE_ENV: "4.40.0"}
+    spelling, source, problem = toolchain.expected(config={toolchain.CONFIG_KEY: "foo/bar:v4.40.0"}, env=env)
+    assert (spelling, source) == ("leanprover/lean4:v4.40.0", "env")
+    assert problem and toolchain.CONFIG_KEY in problem
 
 
 def _project(root, *, pinned, cached):

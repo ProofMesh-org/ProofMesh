@@ -54,9 +54,20 @@ def digests_for(version):
         ) from None
 
 
-#: Digests for the pinned release per architecture. Importing the module fails
-#: loudly when VERSION was bumped without recording the release asset (DEBT-8).
-DIGESTS = digests_for(VERSION)
+def __getattr__(name):
+    """Resolve ``DIGESTS`` on demand instead of at import time.
+
+    Building it at import time made a version bump without recorded digests an
+    ``ImportError``: the whole package, including ``python -m proofmesh.cli
+    --help``, refused to import and the suite could not even collect, so nobody
+    saw which table to update. Resolving lazily keeps ``tests/test_toolchain.py``
+    importable; its invariant test fails with the version and the file to edit,
+    and a real consumer of the digests still gets the explicit ``KeyError``
+    above (DEBT-8).
+    """
+    if name == "DIGESTS":
+        return digests_for(VERSION)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _SPELLING = re.compile(
     r"(?:(?P<package>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):)?v?"
@@ -70,12 +81,17 @@ def normalize(spelling):
 
     Accepts what a ``lean-toolchain`` file, a config field or an environment
     override may carry: ``leanprover/lean4:v4.36.0``, ``leanprover/lean4:4.36.0``,
-    ``v4.36.0`` or ``4.36.0``.
+    ``v4.36.0`` or ``4.36.0``. A spelling that names another package is rejected
+    rather than rewritten: silently turning ``foo/bar:v4.40.0`` into
+    ``leanprover/lean4:v4.40.0`` let a typo (or a fork spelling) pass as the pin
+    and hid the mistake until Lean itself disagreed.
     """
     if not isinstance(spelling, str):
         return None
     match = _SPELLING.fullmatch(spelling.strip())
-    return f"{LEAN_PACKAGE}:v{match['version']}" if match else None
+    if not match or (match["package"] is not None and match["package"] != LEAN_PACKAGE):
+        return None
+    return f"{LEAN_PACKAGE}:v{match['version']}"
 
 
 def version(spelling):
