@@ -1465,8 +1465,12 @@ impl NodeWriteRepository for PgRepositories {
                     lease_expires_at: row.try_get("lease_expires_at")?,
                     min_tier: row.try_get("min_tier")?,
                     model_id: row.try_get("model_id")?,
-                    model_family: row.try_get("model_family")?,
-                    harness: row.try_get("harness")?,
+                    model_family: row
+                        .try_get::<Option<String>, _>("model_family")?
+                        .unwrap_or_else(|| "unknown".into()),
+                    harness: row
+                        .try_get::<Option<String>, _>("harness")?
+                        .unwrap_or_else(|| "unknown".into()),
                     harness_version: row.try_get("harness_version")?,
                 },
             );
