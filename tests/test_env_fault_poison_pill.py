@@ -548,7 +548,7 @@ def park_on_worker_fault(service, pool, accepted):
     return parked, first
 
 
-def new_env_fault_pool(db, *, task_id="envsync"):
+def new_env_fault_pool(db, *, task_id="envsync", operation="submit_proof"):
     pool = RemoteVerifier(db, "mock")
     service = ProofMeshService(db, Verifier("mock"))
     service.create_task(f"Conjectures.Demo.{task_id.title()}", "True", task_id=task_id, root_node_id="root")
@@ -556,7 +556,10 @@ def new_env_fault_pool(db, *, task_id="envsync"):
     service.verifier = pool
     request = dict(node_id="root", agent_id="alice", proof_body="by trivial",
                    lease_epoch=lease["lease_epoch"], submission_id="sub")
-    return service, pool, request, service.submit_proof(**request, wait_seconds=0)
+    if operation not in ("submit_proof", "verify_draft"):
+        raise ValueError(f"unsupported operation: {operation}")
+    submit = service.verify_draft if operation == "verify_draft" else service.submit_proof
+    return service, pool, request, submit(**request, wait_seconds=0)
 
 
 def test_get_verification_job_reports_terminal_env_fault_without_resubmit(db, monkeypatch):
@@ -576,6 +579,8 @@ def test_get_verification_job_reports_terminal_env_fault_without_resubmit(db, mo
     assert not polled["result"].get("verification_pending")
     assert not polled["result"].get("environment_unavailable")
     assert polled["result"]["suggested_action"] == ENV_FAULT_CAP_ACTION
+    # Only draft receipts carry a budget; the sync must not invent one.
+    assert "budget" not in polled["result"]
     with db.transaction(write=False) as conn:
         submission = conn.execute("SELECT state,error FROM submission_attempts").fetchone()
     assert tuple(submission) == ("FAILED", ENV_FAULT_CAP_ACTION)
@@ -711,6 +716,120 @@ def test_polling_a_worker_diagnostic_keeps_the_verdict_evidence(db, monkeypatch)
     assert polled["result"]["compiler_checked"] is True
     assert polled["result"]["peak_rss_mb"] == 64
     assert not polled["result"].get("failure_stage")
+
+
+def test_sync_does_not_overwrite_a_row_whose_status_changed(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db, task_id="envrace")
+    park_on_worker_fault(service, pool, accepted)
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult.failure("mock", THREAD_FAULT))
+
+    with db.transaction() as conn:
+        stale = conn.execute("SELECT * FROM public_verification_jobs WHERE job_id=?",
+                             (accepted["job_id"],)).fetchone()
+        assert json.loads(stale["result_json"])["verification_pending"] is True
+        # Only the status moves, so the status predicate is the single discriminator.
+        conn.execute("UPDATE public_verification_jobs SET status='RUNNING' WHERE job_id=?",
+                     (accepted["job_id"],))
+        before = conn.execute("SELECT state FROM submission_attempts").fetchone()[0]
+        synced = service._sync_terminal_verification_job(conn, stale)
+        after = conn.execute("SELECT state FROM submission_attempts").fetchone()[0]
+    assert synced["status"] == "RUNNING"
+    assert json.loads(synced["result_json"])["verification_pending"] is True
+    assert after == before
+
+
+def test_sync_does_not_overwrite_a_newer_verdict(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db, task_id="envrace2")
+    park_on_worker_fault(service, pool, accepted)
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult.failure("mock", THREAD_FAULT))
+
+    with db.transaction() as conn:
+        stale = conn.execute("SELECT * FROM public_verification_jobs WHERE job_id=?",
+                             (accepted["job_id"],)).fetchone()
+        # Another Host already wrote a different receipt for the same failed row.
+        newer = dict(json.loads(stale["result_json"]), marker="other-host")
+        conn.execute("UPDATE public_verification_jobs SET result_json=? WHERE job_id=?",
+                     (json.dumps(newer), accepted["job_id"]))
+        before = conn.execute("SELECT state FROM submission_attempts").fetchone()[0]
+        synced = service._sync_terminal_verification_job(conn, stale)
+        after = conn.execute("SELECT state FROM submission_attempts").fetchone()[0]
+    # The receipt predicate must protect the other Host's write, and the submission
+    # must not be marked FAILED on a write that never happened.
+    assert json.loads(synced["result_json"])["marker"] == "other-host"
+    assert json.loads(synced["result_json"])["verification_pending"] is True
+    assert after == before
+
+
+@pytest.mark.parametrize("situation", ["released", "reclaimed", "same_member_reclaimed", "reserved", "expired"])
+def test_draft_receipt_drops_the_budget_when_the_node_is_not_ours(db, monkeypatch, situation):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db, task_id="envdraftgone", operation="verify_draft")
+    park_on_worker_fault(service, pool, accepted)
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult.failure("mock", THREAD_FAULT))
+    with db.transaction() as conn:
+        if situation == "released":
+            conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id='root'", (time.time() - 1,))
+        elif situation == "reclaimed":
+            conn.execute("""UPDATE nodes SET claimed_by='bob',lease_expires_at=?,
+                lease_epoch=lease_epoch+1 WHERE node_id='root'""", (time.time() + 100000,))
+        elif situation == "same_member_reclaimed":
+            # Same member claims again, so only lease_epoch separates the two windows.
+            conn.execute("""UPDATE nodes SET lease_expires_at=?,lease_epoch=lease_epoch+1
+                WHERE node_id='root'""", (time.time() + 100000,))
+        elif situation == "reserved":
+            # A planner reservation reuses claimed_by and lease_expires_at on a node that
+            # is no longer leased, without moving lease_epoch (see _reserve_replan).
+            conn.execute("""UPDATE nodes SET status='OPEN',claimed_by='replan/deadbeef',
+                lease_expires_at=? WHERE node_id='root'""", (time.time() + 240,))
+        else:
+            # The lease ran out but the reconciler has not swept it yet.
+            conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id='root'", (time.time() - 1,))
+    if situation == "released":
+        service.db.reclaim_expired_leases()
+
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["status"] == "FAILED" and polled["pending"] is False
+    assert polled["result"]["execution_class"] == "ENV_FAULT"
+    # A budget would describe the next holder's window, not this receipt's attempt.
+    assert "budget" not in polled["result"]
+
+
+def test_draft_receipt_recomputes_the_budget_from_the_lease(db, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "2")
+    service, pool, _, accepted = new_env_fault_pool(db, task_id="envdraft", operation="verify_draft")
+    parked = park_on_worker_fault(service, pool, accepted)[0]
+    assert isinstance(parked["result"]["budget"], dict)
+    # A parked diagnostic can leave parsed locations behind; they must not outlive it.
+    with db.transaction() as conn:
+        stored = conn.execute("SELECT result_json FROM public_verification_jobs WHERE job_id=?",
+                              (accepted["job_id"],)).fetchone()
+        stale = json.loads(stored["result_json"])
+        stale["diagnostic_locations"] = [{"file": "Proof.lean", "line": 1, "column": 0}]
+        conn.execute("UPDATE public_verification_jobs SET result_json=? WHERE job_id=?",
+                     (json.dumps(stale), accepted["job_id"]))
+    pool.record_heartbeat("second", trusted=True, backend="mock")
+    second = pool.claim_job("second", trusted=True, backend="mock")["job"]
+    complete(pool, "second", second, VerifyResult.failure("mock", THREAD_FAULT))
+    # A later lease must be visible in the synchronized draft receipt.
+    with db.transaction() as conn:
+        conn.execute("UPDATE nodes SET session_deadline_at=NULL,lease_expires_at=? WHERE node_id='root'",
+                     (time.time() + 100000,))
+
+    polled = service.get_verification_job(accepted["job_id"])
+    assert polled["status"] == "FAILED" and polled["pending"] is False
+    assert not polled["result"].get("verification_pending")
+    assert polled["result"]["execution_class"] == "ENV_FAULT"
+    assert polled["result"]["suggested_action"] == ENV_FAULT_CAP_ACTION
+    assert polled["result"]["budget"]["remaining_seconds"] >= 99000
+    assert "diagnostic_locations" not in polled["result"]
 
 
 def test_sync_keeps_fallbacks_when_the_worker_verdict_omits_fields(db, monkeypatch):

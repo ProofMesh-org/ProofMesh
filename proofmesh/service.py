@@ -4056,6 +4056,32 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             for key in ("errors", "diagnostic", "lean_error_digest"):
                 if key in verdict:
                     result[key] = verdict[key]
+        # The draft budget is derived from the Host lease, not from the attempt, so a
+        # snapshot would describe the moment the receipt parked. Recompute it only while
+        # this receipt's own lease still holds the node: releasing clears the deadline
+        # columns, and a planner reservation reuses claimed_by/lease_expires_at without
+        # moving lease_epoch, so the epoch alone is not ownership. Note this applies to
+        # the sync path only; replay and submission receipts keep their own snapshot.
+        if "budget" in result:
+            node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (row["node_id"],)).fetchone()
+            now = time.time()
+            # Any other holder (release, reclaim, a planner reservation, or the same
+            # member claiming again under a new epoch) invalidates the old window; so
+            # does an expired lease that the reconciler has not swept yet.
+            held = (node is not None and node["status"] == "LEASED"
+                    and node["claimed_by"] == row["agent_id"]
+                    and node["lease_epoch"] == row["lease_epoch"]
+                    and (node["lease_expires_at"] or 0) > now)
+            deadline = None if node is None else (node["session_deadline_at"] or node["lease_expires_at"])
+            # A leased row always carries a deadline, so the second guard only covers a
+            # hand-edited row; it keeps session_budget away from None - float.
+            if held and deadline is not None:
+                result["budget"] = session_budget(node, now)
+            else:
+                result.pop("budget", None)
+        # Locations were parsed from the parked diagnostic and no longer match the
+        # verdict's errors; drop them instead of pointing clients at the wrong lines.
+        result.pop("diagnostic_locations", None)
         # A concurrent resubmission may have requeued the same public job between the
         # read above and this write; only replace the receipt we actually inspected.
         synced = conn.execute("""UPDATE public_verification_jobs SET result_json=?
