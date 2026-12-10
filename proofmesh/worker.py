@@ -39,8 +39,9 @@ from .updater import build_upgrade_spec, is_newer_version, normalize_version, pe
 from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts,
                        apply_execution_class, compile_lease, lean_overlays)
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
-from .verifier_modules import (BUILD_FIELDS, BUILD_REF, IMAGE_ID_FIELDS, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, image_inventory, inventory_pages,
-                               local_image_id, project_inventory)
+from .verifier_inventory import image_inventory, local_image_id, project_inventory
+from .verifier_modules import (BUILD_FIELDS, BUILD_REF, IMAGE_ID_FIELDS, INVENTORY_FIELDS, MAX_INVENTORY_PARTS,
+                               inventory_pages)
 from .worker_protocol import JOB_CLASSES, worker_identity
 from .worker_version import WORKER_PROTOCOL, WORKER_VERSION
 

@@ -23,12 +23,12 @@ import pytest
 EVENTUAL_TIMEOUT = 30
 
 from lean_probe import lake_usable
-from proofmesh import cli, verifier_modules, worker as worker_module
+from proofmesh import cli, verifier_inventory, verifier_modules, worker as worker_module
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_modules import (MAX_MODULE_COUNT, image_inventory, module_inventory,
-                                       project_inventory)
+from proofmesh.verifier_inventory import image_inventory, project_inventory
+from proofmesh.verifier_modules import MAX_MODULE_COUNT, module_inventory
 from proofmesh.verifier_pool import RemoteVerifier, verification_requester, worker_kinds
 from proofmesh.worker import VerifierWorker
 from suite_helpers import leased_mock_task
@@ -461,7 +461,7 @@ def test_project_module_inventory_and_live_projection(db, tmp_path, monkeypatch)
         output.write(f"LEAN_PATH={library.name}\nLEAN_SYSROOT={toolchain}\n".encode())
         return 0, None
 
-    monkeypatch.setattr(verifier_modules, "run_compiler", run_lake)
+    monkeypatch.setattr(verifier_inventory, "run_compiler", run_lake)
     capabilities = project_inventory(tmp_path)
     assert capabilities == dict(modules=["Conjectures.Demo.Ready", "ResearchSupport.GRH", "Std"],
                                 toolchain="leanprover/lean4:v4.36.0", mathlib_rev="abc123")
@@ -722,7 +722,7 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
     lean_path = os.pathsep.join(map(str, (external, project / ".lake/build/lib/lean")))
     probe_env = dict(os.environ, LEAN_PATH=lean_path, LEAN_SYSROOT=str(toolchain), LAKE_HOME=str(toolchain))
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "bwrap")
-    monkeypatch.setattr(verifier_modules, "build_l1_bwrap_command",
+    monkeypatch.setattr(verifier_inventory, "build_l1_bwrap_command",
                         lambda source, *, lake_args, **kwargs: ["lake", "env", *lake_args])
 
     def run_scan(command, *, output, **kwargs):
@@ -732,7 +732,7 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
         result = subprocess.run(command[2:], env=probe_env, stdout=output, check=True, timeout=10)
         return result.returncode, None
 
-    monkeypatch.setattr(verifier_modules, "run_compiler", run_scan)
+    monkeypatch.setattr(verifier_inventory, "run_compiler", run_scan)
     pool = RemoteVerifier(db, "lean", l1_timeout=5)
     source = "import Std\n" + SOURCE
 
@@ -968,7 +968,7 @@ def test_image_inventory_force_removes_each_timed_out_container(monkeypatch):
 
     def run_scan(command):
         containers.append(command[command.index("--name") + 1])
-        raise subprocess.TimeoutExpired(command, verifier_modules.SCAN_TIMEOUT)
+        raise subprocess.TimeoutExpired(command, verifier_inventory.SCAN_TIMEOUT)
 
     def remove_container(command, *, timeout, **kwargs):
         removals.append(command)
@@ -976,7 +976,7 @@ def test_image_inventory_force_removes_each_timed_out_container(monkeypatch):
             raise subprocess.TimeoutExpired(command, timeout)
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(verifier_modules, "_scan_image", run_scan)
+    monkeypatch.setattr(verifier_inventory, "_scan_image", run_scan)
     monkeypatch.setattr(subprocess, "run", remove_container)
     for _ in range(2):
         with pytest.raises(subprocess.TimeoutExpired) as failed:
@@ -992,7 +992,7 @@ def test_image_inventory_kills_scan_and_removes_container_when_output_exceeds_li
     running = []
     removals = []
     limit = 1024
-    monkeypatch.setattr(verifier_modules, "MAX_SCAN_OUTPUT_BYTES", limit)
+    monkeypatch.setattr(verifier_inventory, "MAX_SCAN_OUTPUT_BYTES", limit)
 
     def start(command, **kwargs):
         scan = f"import sys, time; sys.stdout.buffer.write(b'x' * {limit + 1}); sys.stdout.flush(); time.sleep(60)"
@@ -1006,7 +1006,7 @@ def test_image_inventory_kills_scan_and_removes_container_when_output_exceeds_li
 
     monkeypatch.setattr(subprocess, "Popen", start)
     monkeypatch.setattr(subprocess, "run", remove)
-    with pytest.raises(verifier_modules.ScanOutputTooLarge, match="output limit"):
+    with pytest.raises(verifier_inventory.ScanOutputTooLarge, match="output limit"):
         image_inventory("oversized-fixture")
     [(name, process)] = running
     assert process.returncode is not None

@@ -12,7 +12,8 @@ from proofmesh import __version__
 from proofmesh.overlays import overlay_plan, overlay_profile
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_modules import LAKE_SCAN, _scanned_modules, worker_supports_imports
+from proofmesh.verifier_inventory import LAKE_SCAN, _scanned_modules
+from proofmesh.verifier_modules import worker_supports_imports
 from proofmesh.verifier_pool import RemoteVerifier
 from proofmesh.worker import VerifierWorker
 from test_v20b_decoupled_verifier_pool import SIG, SOURCE, db

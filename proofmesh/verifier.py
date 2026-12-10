@@ -804,7 +804,8 @@ class Verifier(VerificationChecks):
     def build_module(self, module, image, baseline):
         """Publish an immutable local image only after the pinned project produces the requested olean."""
         from .verifier_environment import verify_image_baseline
-        from .verifier_modules import IMAGE_ID, MODULE_NAME, image_inventory
+        from .verifier_inventory import image_inventory
+        from .verifier_modules import IMAGE_ID, MODULE_NAME
 
         if not isinstance(module, str) or not MODULE_NAME.fullmatch(module):
             raise ValueError("invalid module name")
