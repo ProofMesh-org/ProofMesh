@@ -81,10 +81,12 @@ def test_publication_and_downstream_checks_use_the_same_static_build(db, monkeyp
         assert request.result().ok
 
     # Local image selection can change between the last heartbeat and actual execution.
-    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
-    monkeypatch.setattr("proofmesh.worker.local_image_id", lambda image: "sha256:" + "d" * 64)
-    monkeypatch.setattr("proofmesh.worker.image_inventory",
-                        lambda image: dict(toolchain=TOOLCHAIN, modules=[MODULE], module_builds=[DIFFERENT]))
+    monkeypatch.setattr(Verifier, "resolve_compile_sandbox", lambda self: "docker")
+    monkeypatch.setattr("proofmesh.worker.local_environment_id", lambda *args, **kwargs: "sha256:" + "d" * 64)
+    monkeypatch.setattr("proofmesh.worker.local_inventory",
+                        lambda *args, **kwargs: dict(toolchain=TOOLCHAIN, modules=[MODULE], module_builds=[DIFFERENT]))
+    monkeypatch.setattr("proofmesh.worker.project_inventory",
+                        lambda *args, **kwargs: dict(toolchain=TOOLCHAIN, modules=[MODULE], module_builds=[DIFFERENT]))
     worker = VerifierWorker("http://127.0.0.1", backend="lean", l1_sandbox="docker", l1_image="test")
     with ExitStack() as stack, pytest.raises(ValueError, match="differs from the audited build"):
         worker._job_overlays(job, stack)

@@ -195,11 +195,11 @@ def test_rejected_old_reservation_leaves_reclaimed_node_budget_intact(db, monkey
         assert conn.execute("SELECT verify_attempts_used FROM nodes WHERE node_id='root'").fetchone()[0] == 1
 
 
-@pytest.mark.parametrize(("guard_seconds", "expected_docker_budgets"), [(1.5, [0.5]), (2, []), (2.5, [])])
-def test_local_l2_toolkit_and_container_share_a_deadline(monkeypatch, tmp_path, guard_seconds, expected_docker_budgets):
+@pytest.mark.parametrize(("guard_seconds", "expected_compile_budgets"), [(1.5, [0.5]), (2, []), (2.5, [])])
+def test_local_l2_toolkit_and_compile_share_a_deadline(monkeypatch, tmp_path, guard_seconds, expected_compile_budgets):
     verifier = Verifier("mock", l2_image="pinned", l2_timeout=2, toolkit_dir=tmp_path, goldbach_repo=tmp_path)
     now = 10.0
-    docker_budgets = []
+    compile_budgets = []
 
     def guard(cmd, *, timeout, **kwargs):
         nonlocal now
@@ -207,10 +207,9 @@ def test_local_l2_toolkit_and_container_share_a_deadline(monkeypatch, tmp_path, 
         now += guard_seconds
 
     def compile_in_container(cmd, *, timeout, deadline, output, **kwargs):
-        assert cmd[:2] == ["docker", "run"]
-        assert deadline == 12
-        assert float(cmd[cmd.index("--kill-after=10") + 1]) == timeout
-        docker_budgets.append(timeout)
+        assert cmd[:3] == ["lake", "env", "lean"]
+        assert deadline == 12 and kwargs["local"] is True
+        compile_budgets.append(timeout)
         output.write(b"'proofMeshCheck' does not depend on any axioms\n")
         return 0, None
 
@@ -218,7 +217,7 @@ def test_local_l2_toolkit_and_container_share_a_deadline(monkeypatch, tmp_path, 
     monkeypatch.setattr(verifier_module.subprocess, "run", guard)
     monkeypatch.setattr(verifier_module, "run_compiler", compile_in_container)
     result = verifier.preflight(SOURCE, SIGNATURE, target_module="proofMeshCheck")
-    assert docker_budgets == expected_docker_budgets
-    assert result.ok == bool(expected_docker_budgets)
-    if not expected_docker_budgets:
+    assert compile_budgets == expected_compile_budgets
+    assert result.ok == bool(expected_compile_budgets)
+    if not expected_compile_budgets:
         assert not result.compiler_checked and "time budget exhausted" in result.diagnostic

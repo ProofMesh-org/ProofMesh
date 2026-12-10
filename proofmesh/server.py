@@ -26,6 +26,7 @@ from . import __version__
 from . import device_auth, github_auth
 from http.cookies import CookieError, SimpleCookie
 from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
+from .admission import deprecation_warning
 from .capacity import Capacity
 from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
@@ -106,6 +107,18 @@ def _normalized_authority(raw_host, scheme):
         return None
     default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
     return parsed.hostname.lower(), None if port == default_port else port
+
+
+_REDIRECT_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _same_origin_redirect_suffix(path, query):
+    """Return ``path?query`` for a same-origin ``Location``, or None if it could split headers or leave the origin."""
+    if not path.startswith("/") or path.startswith("//") or "\\" in path:
+        return None
+    if _REDIRECT_CONTROL_CHARS.search(path) or _REDIRECT_CONTROL_CHARS.search(query):
+        return None
+    return path + (f"?{query}" if query else "")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -537,8 +550,11 @@ class Handler(BaseHTTPRequestHandler):
         # 规范来源为公网域名而请求直连回环地址（如本地调试或单元测试）时保持不跳转。
         if _is_loopback_host(requested[0]) and not _is_loopback_host(canonical[0]):
             return False
-        query = urlsplit(self.path).query
-        target = app.origin + path + (f"?{query}" if query else "")
+        suffix = _same_origin_redirect_suffix(path, urlsplit(self.path).query)
+        if suffix is None:
+            self.reply(400, {"error": "invalid redirect target"})
+            return True
+        target = app.origin + suffix
         self.send_response(302)
         self.send_header("Location", target)
         self.send_header("Cache-Control", "no-store")
@@ -805,20 +821,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "remote verifier mode required"})
             try:
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                if query.keys() - {"worker_id", "image"} or any(len(query.get(key, [])) > 1 for key in ("worker_id", "image")):
+                if (query.keys() - {"worker_id", "tier", "image"}
+                        or any(len(query.get(key, [])) > 1 for key in ("worker_id", "tier", "image"))):
                     return self.reply(400, {"error": "invalid verifier admission query"})
-                worker_id = query.get("worker_id", [None])[0]
-                image = query.get("image", [None])[0]
+                worker_id = query.get("worker_id", [None])[0] or None
+                tier = query.get("tier", [None])[0] or None
+                if query.get("image", [None])[0]:
+                    # The Worker image is deployment metadata now; an older Worker
+                    # still sends it, so accept and ignore it for one release.
+                    deprecation_warning("http:admission-image",
+                                        "verifier admission no longer depends on an image digest")
                 approved = service.verifier.policy()
                 policy = approved.describe(self.member_id, worker_id)
                 challenge = None
-                if worker_id and image in approved.images:
+                if worker_id and tier:
                     with service.db.transaction(write=False) as conn:
                         row = conn.execute("SELECT 1 FROM verifier_workers WHERE worker_id=? AND member_id=?",
                                            (worker_id, self.member_id)).fetchone()
                     if row:
-                        challenge = service.verifier.admission_challenge(
-                            self.member_id, worker_id, baseline_id=approved.baseline_id, image=image)
+                        challenge = service.verifier.admission_probe(
+                            self.member_id, worker_id, baseline_id=approved.baseline_id, tier=tier)
                 return self.reply(200, {**policy, "member_id": self.member_id, "admission_challenge": challenge})
             except PermissionError as exc:
                 return self.reply(403, {"error": str(exc)})

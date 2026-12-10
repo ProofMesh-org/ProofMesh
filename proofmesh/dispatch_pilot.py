@@ -90,14 +90,15 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filte
     long_free = free - int(capabilities.get('reserve_short_slot') is True)
     cached = set(capabilities.get('cached_overlays', ()))
     if role == 'certificate':
-        if (own or not policy or worker_id not in policy.advanced.get(member, ()) or grants.isdisjoint(VERIFIER_ROLES)
+        # Coverage comes from the heavy admission grant below, not from the
+        # removed advanced_workers override list (DEL-16/REF-9).
+        if (own or not policy or grants.isdisjoint(VERIFIER_ROLES)
                 or not pool._can_take_long(conn, worker_id, now)):
             return []
         row = conn.execute(f"""SELECT c.merge_version,c.overlay_modules {ELIGIBLE_CERTIFICATES} AND c.task_id=:task_id
-            AND EXISTS (SELECT 1 FROM verifier_admissions WHERE member_id=:member AND worker_id=:worker AND tier='advanced'
-                AND baseline_id=c.baseline_id AND expires_at>:now AND image IN (SELECT value FROM pm_json_each(:images)))""",
-            dict(task_id=task_id, baseline=policy.baseline_id, worker=worker_id, member=member, now=now,
-                 images=json.dumps(sorted(policy.images)))).fetchone()
+            AND EXISTS (SELECT 1 FROM verifier_admissions WHERE member_id=:member AND worker_id=:worker AND tier='heavy'
+                AND baseline_id=c.baseline_id AND expires_at>:now)""",
+            dict(task_id=task_id, baseline=policy.baseline_id, worker=worker_id, member=member, now=now)).fetchone()
         return [dict(work_id=task_id, merge_version=row['merge_version'], free_slots=long_free,
                      uncached_overlays=len(set(json.loads(row['overlay_modules'])) - cached))] if row else []
     requested_kinds, requested_classes = filters

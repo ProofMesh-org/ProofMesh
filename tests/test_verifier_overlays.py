@@ -14,7 +14,7 @@ from lean_probe import lake_usable
 from proofmesh.overlays import OverlayCache, module_manifest, overlay_plan, overlay_profile, sha256
 from proofmesh import __version__, verifier as verifier_module
 from proofmesh.service import ProofMeshService
-from proofmesh.verifier import build_l1_bwrap_command, build_l1_docker_command, build_l2_command, docker_task_volume
+from proofmesh.verifier import Verifier, build_l1_bwrap_command
 from proofmesh.verifier_pool import RemoteVerifier
 from proofmesh.worker import VerifierWorker
 from test_mcp_and_merger import http
@@ -55,32 +55,52 @@ def test_private_cache_checks_digest_and_uses_exact_versions(tmp_path):
         cache.prepare([first], profile, runtime, manifests.__getitem__, compile_module)
 
 
-def test_overlay_commands_mount_only_selected_directories(tmp_path):
+def test_overlay_injection_uses_bwrap_binds_or_leading_lean_path(tmp_path, monkeypatch):
     selected, excluded = tmp_path / "selected", tmp_path / "excluded"
     source, output = tmp_path / "source", tmp_path / "output"
     relative = Path("Conjectures/Demo/OverlayUpstream")
-    builders = (
-        lambda **opts: build_l1_bwrap_command(source, lean_bin=None, project_dir=None, memory="8g", pids_limit=64,
-                                              use_systemd_scope=False, **opts),
-        lambda **opts: build_l1_docker_command(source, "local-image", timeout=90, memory="8g", cpus=2, pids_limit=64, **opts),
-        lambda **opts: build_l2_command(source, "local-image", **opts),
-    )
-    for build in builders:
-        command = build(overlays=[selected])
-        assert str(selected) in " ".join(command) and str(excluded) not in " ".join(command)
-        assert "/tmp/proofmesh-overlay-0" in " ".join(command) and "/tmp/proofmesh-output" not in " ".join(command)
-        if command[0] == "docker":
-            assert docker_task_volume(selected, "/tmp/proofmesh-overlay-0", readonly=True, shared=True)[1] in command
-            assert "--read-only" in command and command[command.index("--network") + 1] == "none"
-        else:
-            assert command[command.index(str(selected.resolve())) - 1] == "--ro-bind"
-            assert "--remount-ro" in command and "--unshare-all" in command
-        compiling = build(overlay_build=(output, relative))
-        assert "/tmp/proofmesh-output/Conjectures/Demo/OverlayUpstream.olean" in compiling
-        if command[0] == "docker":
-            assert docker_task_volume(output, "/tmp/proofmesh-output", readonly=False)[1] in compiling
-        else:
-            assert compiling[compiling.index(str(output.resolve())) - 1] == "--bind"
+
+    # Bare metal without a container: bwrap binds the private cache read-only.
+    command = build_l1_bwrap_command(source, lean_bin=None, project_dir=None, memory="8g", pids_limit=64,
+                                     use_systemd_scope=False, overlays=[selected])
+    assert str(selected.resolve()) in " ".join(command) and str(excluded.resolve()) not in " ".join(command)
+    assert "/tmp/proofmesh-overlay-0" in " ".join(command)
+    assert command[command.index(str(selected.resolve())) - 1] == "--ro-bind"
+    assert "--remount-ro" in command and "--unshare-all" in command
+    compiling = build_l1_bwrap_command(source, lean_bin=None, project_dir=None, memory="8g", pids_limit=64,
+                                       use_systemd_scope=False, overlay_build=(output, relative))
+    assert "/tmp/proofmesh-output/Conjectures/Demo/OverlayUpstream.olean" in compiling
+    assert compiling[compiling.index(str(output.resolve())) - 1] == "--bind"
+
+    # In-place execution (the container is the sandbox) prepends LEAN_PATH instead.
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append((cmd, kwargs))
+        kwargs["output"].write(b"'goal' does not depend on any axioms\n")
+        return 0, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", fake_run)
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True)
+    with verifier_module.lean_overlays([selected]):
+        assert verifier.verify("theorem goal : True := by trivial", "theorem goal : True").ok
+    command, options = seen[0]
+    assert command[:3] == ["lake", "env", "lean"]
+    assert options["lean_path"] == (selected,)
+    assert not any("/tmp/proofmesh-overlay" in part for part in command)
+
+    source_dir, output_dir = tmp_path / "module-source", tmp_path / "module-output"
+    (source_dir / relative.parent).mkdir(parents=True)
+    (source_dir / relative.with_suffix(".lean")).write_text("theorem fixture : True := by trivial\n",
+                                                            encoding="utf-8")
+    seen.clear()
+    verifier.compile_overlay(source_dir, output_dir, relative, [selected])
+    command, options = seen[0]
+    assert command[:3] == ["lake", "env", "lean"]
+    assert command[command.index("-R") + 1] == str(source_dir)
+    assert command[command.index("-o") + 1] == str(output_dir / relative.with_suffix(".olean"))
+    assert options["lean_path"] == (selected,)
+    assert options["local"] is True
 
 
 def test_overlay_plan_rejects_transitive_version_conflicts(db):
@@ -194,7 +214,7 @@ def test_overlay_routing_checks_profile_at_enqueue_and_claim(db):
         assert pending.result().ok
 
 
-@pytest.mark.parametrize("sandbox", ["docker-fixture", pytest.param("bwrap", marks=pytest.mark.skipif(
+@pytest.mark.parametrize("sandbox", ["local-fixture", pytest.param("bwrap", marks=pytest.mark.skipif(
     os.name == "nt" or not lake_usable(), reason="requires Lean and Linux bwrap"))])
 def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, monkeypatch, sandbox):
     project = tmp_path / "project"
@@ -205,19 +225,18 @@ def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, m
         version = subprocess.run(["lean", "--version"], cwd=project, capture_output=True, text=True, timeout=30)
         if "version 4.36.0," not in version.stdout:
             pytest.skip("requires installed Lean 4.36.0")
-    if sandbox == "docker-fixture":
+    if sandbox == "local-fixture":
         image_id = "sha256:" + "a" * 64
-        options = {"l1_sandbox": "docker", "l1_image": "fixture"}
-        monkeypatch.setattr(verifier_module.Verifier, "resolve_l1_sandbox", lambda self: "docker")
-        monkeypatch.setattr("proofmesh.worker.local_image_id", lambda image: image_id)
-        monkeypatch.setattr("proofmesh.worker.image_inventory",
-                            lambda image: dict(toolchain=TOOLCHAIN, modules=["Std"]))
+        options = {"l1_sandbox": "none", "unsafe_host_l1": True}
+        inventory = dict(toolchain=TOOLCHAIN, modules=["Std"], module_builds=[])
+        monkeypatch.setattr("proofmesh.worker.local_environment_id", lambda *args, **kwargs: image_id)
+        monkeypatch.setattr("proofmesh.worker.local_inventory", lambda *args, **kwargs: dict(inventory))
+        monkeypatch.setattr("proofmesh.worker.project_inventory", lambda *args, **kwargs: dict(inventory))
 
         def compile_overlay(self, source, output, relative, dependencies, **kwargs):
-            assert kwargs["image_id"] == image_id
             (output / relative.with_suffix(".olean")).write_bytes((source / relative.with_suffix(".lean")).read_bytes())
 
-        def compile_source(self, source, l2, allow_sorry, audit_target=None):
+        def compile_source(self, source, l2, allow_sorry, audit_target=None, **kwargs):
             paths = verifier_module._overlay_paths.get()
             if f"import {UPSTREAM}" in source:
                 path, = paths

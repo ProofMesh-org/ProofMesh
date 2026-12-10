@@ -247,8 +247,8 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     {
         let mut tx = pool.begin_read_write().await.unwrap();
         sqlx::query(
-            "INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, image, expires_at)
-             VALUES ('adm_ok', 'ada', 'worker-0', 'advanced', 'base1', 'img:v1', 900.0)",
+            "INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, expires_at)
+             VALUES ('adm_ok', 'ada', 'worker-0', 'heavy', 'base1', 900.0)",
         )
         .execute(&mut *tx)
         .await

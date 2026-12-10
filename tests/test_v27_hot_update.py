@@ -265,7 +265,7 @@ def test_restart_preserves_worker_arguments(monkeypatch, tmp_path):
             assert "PYTHONPATH" not in child_env and child_env["PYTHONSAFEPATH"] == "1"
 
 
-def test_worker_cli_can_disable_configured_unsafe_host_l1(tmp_path, monkeypatch):
+def test_worker_cli_can_disable_configured_sandbox_external(tmp_path, monkeypatch):
     captured = {}
 
     class Stub:
@@ -283,13 +283,13 @@ def test_worker_cli_can_disable_configured_unsafe_host_l1(tmp_path, monkeypatch)
     Stub.stop_event.set()
     monkeypatch.setattr(worker, "VerifierWorker", Stub)
     path = tmp_path / "verifier.json"
-    path.write_text(json.dumps({"url": "http://localhost", "backend": "mock", "unsafe_host_l1": True}))
+    path.write_text(json.dumps({"url": "http://localhost", "backend": "mock", "sandbox_external": True}))
     if os.name != "nt":
         path.chmod(0o600)
     assert worker.main(["--config", str(path), "--no-auto-discover"]) == 0
-    assert captured["unsafe_host_l1"] is True
-    assert worker.main(["--config", str(path), "--no-auto-discover", "--no-unsafe-host-l1"]) == 0
-    assert captured["unsafe_host_l1"] is False
+    assert captured["sandbox_external"] is True
+    assert worker.main(["--config", str(path), "--no-auto-discover", "--no-sandbox-external"]) == 0
+    assert captured["sandbox_external"] is False
 
 
 def test_upgrade_timeout_does_not_wait_for_descendant_handles(monkeypatch, tmp_path):

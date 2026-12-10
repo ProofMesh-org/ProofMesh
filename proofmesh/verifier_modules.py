@@ -21,6 +21,9 @@ INVENTORY_FIELDS = (*BUILD_FIELDS, *BUILD_FIELDS.values())
 BUILD_REF = re.compile(rf"({MODULE_NAME.pattern})@([0-9a-f]{{64}})")
 IMAGE_ID_FIELDS = {"modules": "l1_image_id", "l2_modules": "l2_image_id"}
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+# Identity of the local Lean workspace (toolchain, Mathlib revision, module builds).
+# Same shape as the now-inert image digests so old validators keep working.
+ENVIRONMENT_ID = IMAGE_ID
 MAX_MODULE_COUNT = 16384
 MAX_MODULE_NAME_LENGTH = MAX_PROOF_BYTES
 MAX_INVENTORY_PARTS = 256

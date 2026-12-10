@@ -1,0 +1,249 @@
+//! Phase 3 proof-graph node lease, optimistic CAS, idempotent receipt, and
+//! collaboration domain models (pure, I/O-free).
+
+use serde::{Deserialize, Serialize};
+
+/// Active node lease returned by `claim_node` / `claim_next_node`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimedNodeLease {
+    pub node_id: String,
+    pub task_id: String,
+    pub version: i32,
+    pub lease_epoch: i32,
+    pub status: String,
+    pub claimed_by: String,
+    pub lease_expires_at: f64,
+    pub initial_activity_deadline_at: Option<f64>,
+    pub statement: String,
+    pub imports: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub draft_checkpoint: Option<String>,
+    pub planner_guidance: String,
+    pub difficulty: String,
+    pub min_tier: Option<String>,
+    pub preferred_tier: Option<String>,
+}
+
+/// Request to claim a specific open node under row-level locking (no global schema lock).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimNodeRequest {
+    pub node_id: String,
+    pub agent_id: String,
+    pub member_key: String,
+    pub model_id: String,
+    pub model_family: String,
+    pub harness: String,
+    pub harness_version: String,
+    pub lease_ttl_seconds: f64,
+    pub initial_activity_ttl_seconds: f64,
+    pub now: f64,
+}
+
+/// Request to claim the next ranked eligible open node via `FOR UPDATE SKIP LOCKED`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimNextNodeRequest {
+    pub task_id: Option<String>,
+    pub agent_id: String,
+    pub member_key: String,
+    pub model_id: String,
+    pub model_family: String,
+    pub harness: String,
+    pub harness_version: String,
+    pub allowed_tiers: Vec<String>,
+    pub lease_ttl_seconds: f64,
+    pub initial_activity_ttl_seconds: f64,
+    pub now: f64,
+}
+
+/// Request to renew an active node lease with optimistic epoch fencing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RenewLeaseRequest {
+    pub node_id: String,
+    pub agent_id: String,
+    pub lease_epoch: Option<i32>,
+    pub lease_ttl_seconds: f64,
+    pub now: f64,
+}
+
+/// Projection returned by `renew_lease` and `get_lease_status`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LeaseStatusRecord {
+    pub node_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub version: i32,
+    pub lease_epoch: i32,
+    pub claimed_by: Option<String>,
+    pub lease_expires_at: Option<f64>,
+    pub remaining_seconds: f64,
+    pub initial_activity_deadline_at: Option<f64>,
+    pub latest_submission_state: Option<String>,
+    pub latest_submission_error: Option<String>,
+}
+
+/// Request to save a draft checkpoint (and optionally release the lease) with CAS & idempotency.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SaveCheckpointRequest {
+    pub node_id: String,
+    pub agent_id: String,
+    pub member_key: String,
+    pub lease_epoch: Option<i32>,
+    pub expected_version: Option<i32>,
+    pub checkpoint_code: String,
+    pub release: bool,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub submission_id: Option<String>,
+    pub request_digest: Option<String>,
+    pub now: f64,
+}
+
+/// Outcome of `save_checkpoint`, distinguishing fresh execution from receipt replay.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SaveCheckpointOutcome {
+    pub node_id: String,
+    pub lease_epoch: i32,
+    pub version: i32,
+    pub status: String,
+    pub released: bool,
+    pub replayed: bool,
+    pub saved_at: f64,
+}
+
+/// Request to record failure evidence into `negative_cache` and optionally release the lease.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReportFailureRequest {
+    pub node_id: String,
+    pub agent_id: String,
+    pub member_key: String,
+    pub model_family: String,
+    pub lease_epoch: Option<i32>,
+    pub expected_version: Option<i32>,
+    pub failure_class: String,
+    pub strategy_fingerprint: String,
+    pub tried_approach: String,
+    pub lean_error_digest: String,
+    pub verifiable_fact: String,
+    pub recommended_action: String,
+    pub compiler_fact: String,
+    pub compiler_digest: String,
+    pub release: bool,
+    pub submission_id: Option<String>,
+    pub request_digest: Option<String>,
+    pub now: f64,
+}
+
+/// Outcome of `report_failure`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReportFailureOutcome {
+    pub failure_id: i64,
+    pub node_id: String,
+    pub version: i32,
+    pub lease_epoch: i32,
+    pub status: String,
+    pub released: bool,
+    pub replayed: bool,
+}
+
+/// Composite idempotency key for `submission_receipts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SubmissionReceiptKey {
+    pub operation: String,
+    pub member_id: String,
+    pub agent_id: String,
+    pub node_id: String,
+    pub lease_epoch: i32,
+    pub submission_id: String,
+}
+
+/// Result of an atomic `submission_receipts` record-or-replay check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubmissionReceiptOutcome {
+    Recorded,
+    Replayed(String),
+}
+
+/// Compact open-node listing entry for `list_open_nodes`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OpenNodeItem {
+    pub node_id: String,
+    pub task_id: String,
+    pub version: i32,
+    pub statement: String,
+    pub difficulty: String,
+    pub min_tier: Option<String>,
+    pub preferred_tier: Option<String>,
+    pub depends_on: Vec<String>,
+    pub planner_guidance: String,
+}
+
+/// Active member lease listing entry for `list_active_leases`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemberLeaseItem {
+    pub node_id: String,
+    pub task_id: String,
+    pub lease_epoch: i32,
+    pub claimed_by: String,
+    pub lease_expires_at: f64,
+    pub remaining_seconds: f64,
+}
+
+/// Request to append a task collaboration note.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PostNoteRequest {
+    pub task_id: String,
+    pub node_id: Option<String>,
+    pub author_member: String,
+    pub author_role: String,
+    pub kind: String,
+    pub authority: String,
+    pub content: String,
+    pub now: f64,
+}
+
+/// Stored row from `task_notes`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskNoteRecord {
+    pub note_id: i64,
+    pub task_id: String,
+    pub node_id: Option<String>,
+    pub author_member: String,
+    pub author_role: String,
+    pub kind: String,
+    pub authority: String,
+    pub content: String,
+    pub created_at: f64,
+}
+
+/// Query filter for `list_notes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListNotesQuery {
+    pub task_id: String,
+    pub node_id: Option<String>,
+    pub kind: Option<String>,
+    pub after_note_id: i64,
+    pub limit: i64,
+}
+
+/// Upsert payload for `member_presence`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReportPresenceRequest {
+    pub member_key: String,
+    pub role: String,
+    pub roles: Vec<String>,
+    pub harness: String,
+    pub model_id: String,
+    pub last_action: String,
+    pub now: f64,
+}
+
+/// Row snapshot locked in strictly ascending `node_id` order to eliminate AB-BA deadlocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedNodeSnapshot {
+    pub node_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub version: i32,
+    pub lease_epoch: i32,
+    pub claimed_by: Option<String>,
+}
