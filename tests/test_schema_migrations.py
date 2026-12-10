@@ -284,7 +284,7 @@ def test_read_only_open_never_migrates(tmp_path, monkeypatch):
         migrations.Migration(NEXT_VERSION, "late-table", sql="CREATE TABLE IF NOT EXISTS pm_late(a INTEGER)"),))
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
-            assert migrations.applied_versions(conn) == RECORDED
+            assert migrations.applied_versions(conn) == (migrations.BASELINE_VERSION,)
             assert not exists(conn, "pm_late")
 
 
@@ -370,7 +370,9 @@ def test_read_only_commands_never_apply_pending_migrations(tmp_path, monkeypatch
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert exists(conn, VICTIM), "a read-only command applied a destructive migration"
-            assert migrations.applied_versions(conn) == RECORDED
+            # The board was bootstrapped with an empty migration list, so only the
+            # baseline is recorded and the injected pending migration must not run.
+            assert migrations.applied_versions(conn) == (migrations.BASELINE_VERSION,)
 
 
 def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, monkeypatch, capsys):
@@ -387,13 +389,15 @@ def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, 
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert exists(conn, VICTIM)
-            assert migrations.applied_versions(conn) == RECORDED
+            assert migrations.applied_versions(conn) == (migrations.BASELINE_VERSION,)
     # A command that writes the board migrates as before.
     assert cli.main(["maintenance", "off", *db_arg]) == 0
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert not exists(conn, VICTIM)
-            assert migrations.applied_versions(conn) == (*RECORDED, NEXT_VERSION)
+            # Bootstrapped with an empty list, so the write path applies exactly the
+            # one migration this test injected.
+            assert migrations.applied_versions(conn) == (migrations.BASELINE_VERSION, NEXT_VERSION)
 
 
 def test_exists_ignores_a_same_named_table_in_a_visible_sibling_schema(tmp_path):
@@ -643,9 +647,11 @@ def test_published_migrations_are_immutable():
     upgraded database at startup (``MigrationDriftError``), and CI cannot see it
     because a fresh schema only ever runs the current definitions once."""
     pinned = {
-        (1, "verifier-admission-tiers"):
+        (1, "verifier-hot-partial-indexes"):
+            "6ea1edd503333d8e8599af50e66f702c3c440377dc35ebd5927cc356e2f2c9d1",
+        (2, "verifier-admission-tiers"):
             "aaa7d883203e7eedccb98d3a3177defa535d5532aec86a8a3a3967aeed38467c",
-        (2, "verifier-admission-challenges"):
+        (3, "verifier-admission-challenges"):
             "d3196203fb87b9825133d7c4f0b1a434a80b2fe84400778f13df78bd418959d8",
     }
     actual = {(migration.version, migration.name): migration.checksum()
