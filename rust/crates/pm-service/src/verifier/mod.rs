@@ -466,7 +466,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         self.repo
             .claim_certificate_job(&ClaimCertificateJobRequest {
                 worker_id: worker.worker_id,
-                worker_admission: input.admission_token_hash.clone(),
+                worker_admission: input.admission_token_hash.clone().unwrap_or_default(),
                 baseline_id: input.baseline_id.clone(),
                 image: input.image.clone(),
                 lease_ttl_seconds: ttl,

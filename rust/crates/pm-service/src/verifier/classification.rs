@@ -161,6 +161,7 @@ pub fn classify_verify_result(report: &VerifyResultReport) -> ClassifiedOutcome 
             execution_class: Some(ExecutionClass::Transport),
             retryable: true,
             counts_toward_job_outcome: false,
+            confirmed_oom: false,
             suggested_action: "Retry the same request after a short backoff.".into(),
         };
     }
@@ -175,6 +176,7 @@ pub fn classify_verify_result(report: &VerifyResultReport) -> ClassifiedOutcome 
             execution_class: Some(ExecutionClass::EnvFault),
             retryable: true,
             counts_toward_job_outcome: false,
+            confirmed_oom: false,
             suggested_action:
                 "Retry on another verifier worker; this attempt is an environment fault.".into(),
         };
