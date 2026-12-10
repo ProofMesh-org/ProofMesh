@@ -10,7 +10,9 @@ import logging
 import math
 import os
 import re
+import secrets
 import signal
+import socket
 import sys
 import threading
 import time
@@ -39,6 +41,7 @@ from .pg import DBError, DBIntegrityError
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
+from .local_worker import LocalWorkerConfig, LocalWorkerSupervisor, create_token_file
 from . import metrics
 from .model_tiers import load_tier_overrides
 from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fingerprint
@@ -1781,6 +1784,10 @@ def host_parser():
     parser.add_argument("--initial-activity-ttl", type=int, help="Seconds allowed for first lease activity (default 600)")
     parser.add_argument("--max-active-leases-per-member", type=int, help="Concurrent leases per authenticated member (default 4)")
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
+    parser.add_argument("--local-worker", choices=("auto", "off", "attach"), default=os.getenv("PROOFMESH_LOCAL_WORKER", "off"),
+                        help="optional same-machine Worker: auto starts it, attach connects to an existing one")
+    parser.add_argument("--local-worker-timeout", type=float, default=15.0,
+                        help="seconds to wait for the local Worker to register (default 15)")
     parser.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
                         help="offline JSON index of public Lean signatures for registered extension modules")
     parser.add_argument("--trusted-module-registry", type=Path, default=os.getenv("PROOFMESH_TRUSTED_MODULE_REGISTRY") or None,
@@ -1832,9 +1839,81 @@ def load_credentials(args, parser):
     return tokens
 
 
+def _local_worker_id():
+    host = re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname())[:48].strip("-") or "host"
+    return f"local-{host}-{os.getpid()}"[:80]
+
+
+def prepare_local_worker_token(args, tokens):
+    """Add a loopback-only verifier credential before the HTTP runtime starts."""
+    if args.local_worker != "auto" or args.state_dir is None:
+        return tokens, None
+    token = "pm_" + secrets.token_urlsafe(32)
+    state = args.state_dir.expanduser()
+    state.mkdir(parents=True, exist_ok=True)
+    token_file = create_token_file(state / "local-worker.token", token)
+    merged = dict(tokens or {})
+    merged[token] = {"member_id": "local-worker", "role": "draft_verifier"}
+    return merged, token_file
+
+
+def local_worker_config(args, url, token_file):
+    worker_args = ["--no-auto-discover"]
+    if args.config is not None:
+        worker_args += ["--config", str(args.config)]
+    if args.verifier_admission_policy:
+        worker_args += ["--admission", "auto"]
+    else:
+        worker_args += ["--only-own"]
+    return LocalWorkerConfig(
+        url=url,
+        token_file=token_file,
+        worker_id=_local_worker_id(),
+        backend=args.verifier_backend or "lean",
+        args=tuple(worker_args),
+        log_path=args.state_dir.expanduser() / "local-worker.log",
+    )
+
+
+def monitor_local_worker(supervisor, db, timeout):
+    worker_id = supervisor.config.worker_id
+
+    def registered():
+        with db.transaction(write=False) as conn:
+            return conn.execute("SELECT 1 FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone() is not None
+
+    try:
+        if not supervisor.wait_ready(registered, timeout=timeout):
+            logging.warning("local worker %s did not register; continuing without it", worker_id)
+            supervisor.stop()
+    except Exception as exc:  # the Host must stay available if the sidecar fails
+        logging.warning("local worker readiness check failed: %s", exc)
+        supervisor.stop()
+
+
+def start_local_worker(args, db, url, token_file):
+    if token_file is None:
+        return None
+    supervisor = LocalWorkerSupervisor(local_worker_config(args, url, token_file))
+    supervisor.start()
+    thread = threading.Thread(target=monitor_local_worker, args=(supervisor, db, args.local_worker_timeout),
+                              daemon=True, name="local-worker-readiness")
+    thread.start()
+    return supervisor
+
+
 def build_service(args, db, parser, tokens):
     if args.verifier_admission_policy and args.verifier_mode != "remote":
         parser.error("verifier admission policy requires remote verifier mode")
+    if args.local_worker != "off" and args.verifier_mode != "remote":
+        parser.error("--local-worker requires --verifier-mode remote")
+    if args.local_worker_timeout <= 0:
+        parser.error("--local-worker-timeout must be positive")
+    if args.local_worker == "auto":
+        if args.state_dir is None:
+            parser.error("--local-worker auto requires --state-dir for the Worker token")
+        if not args.verifier_admission_policy and (args.verifier_backend or "lean") != "mock":
+            parser.error("--local-worker auto requires --verifier-admission-policy for Lean")
     if args.max_connections < 1:
         parser.error("--max-connections must be positive")
     if args.trust_proxy_hops < 0:
@@ -1973,6 +2052,7 @@ def main(argv=None):
 
     args = read_options()
     tokens = load_credentials(args, parser)
+    tokens, local_token_file = prepare_local_worker_token(args, tokens)
     state_path = (args.state_dir / "proofmesh.state") if args.state_dir else None
     db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl,
                      recover_submissions=True, schema=args.db_schema, state_path=state_path)
@@ -1980,6 +2060,7 @@ def main(argv=None):
     try:
         service = build_service(args, db, parser, tokens)
         verifier = service.verifier
+        local_worker = None
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
                                  args.public_live_cache_seconds,
                                  trust_proxy_hops=args.trust_proxy_hops, admin_settings_file=args.admin_settings_file,
@@ -2024,6 +2105,12 @@ def main(argv=None):
                 previous_handler = signal.signal(signal.SIGHUP, lambda *_: setattr(server, "reload_requested", True))
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
                          verifier.mode, verifier.backend)
+            if args.local_worker == "auto":
+                try:
+                    local_worker = start_local_worker(args, db, f"http://127.0.0.1:{server.server_port}", local_token_file)
+                except (OSError, ValueError) as exc:
+                    logging.warning("local worker could not start: %s", exc)
+                    local_worker = None
             if args.upgrade_socket:
                 server.upgrade_journal = str(args.upgrade_journal.resolve()) if args.upgrade_journal else None
                 if args.upgrade_journal:
@@ -2059,6 +2146,8 @@ def main(argv=None):
     finally:
         if previous_handler is not None:
             signal.signal(signal.SIGHUP, previous_handler)
+        if "local_worker" in locals() and local_worker is not None:
+            local_worker.stop()
         db.close()
 
 
