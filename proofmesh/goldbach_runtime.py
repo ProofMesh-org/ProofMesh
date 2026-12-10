@@ -257,7 +257,7 @@ def insert_task(
     shared_prelude="",
     owner_planner=None,
     co_planners=(),
-    priority=0,
+    priority=10,
     tags=(),
     dispatch_enabled=True,
     overlay_pins=None,
@@ -282,7 +282,7 @@ def insert_task(
             json.dumps(list(co_planners)),
             priority,
             json.dumps(list(tags)),
-            dispatch_enabled,
+            int(bool(dispatch_enabled)),
         ),
     )
     conn.execute(
