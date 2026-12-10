@@ -28,7 +28,8 @@ FORBIDDEN = {
 DEFAULT_ARGV = [
     "{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}",
 ]
-WORKER_VERSION = re.compile(r'WORKER_VERSION\s*=\s*"([^"]+)"')
+WORKER_VERSION_RE = re.compile(r'WORKER_VERSION\s*=\s*"([^"]+)"')
+WORKER_PROTOCOL_RE = re.compile(r"WORKER_PROTOCOL\s*=\s*([0-9]+)")
 
 
 def dependencies(name):
@@ -41,6 +42,9 @@ def dependencies(name):
             for alias in node.names:
                 if (PACKAGE / f"{alias.name}.py").is_file():
                     deps.add(alias.name)
+        elif (isinstance(node, ast.ImportFrom) and node.level == 0
+              and isinstance(node.module, str) and node.module.startswith("proofmesh.")):
+            deps.add(node.module.split(".")[1])
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("proofmesh."):
@@ -59,6 +63,23 @@ def closure():
         stack.extend(dependencies(name))
     seen.add("__init__")
     return seen
+
+
+def external_imports(modules):
+    """Reject non-stdlib imports so the zipapp never needs pip at runtime."""
+    found = set()
+    for name in modules:
+        tree = ast.parse((PACKAGE / f"{name}.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            roots = []
+            if isinstance(node, ast.Import):
+                roots = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                roots = [node.module.split(".")[0]]
+            for root in roots:
+                if root != "proofmesh" and root != "__future__" and root not in sys.stdlib_module_names:
+                    found.add(root)
+    return found
 
 
 def engine_version():
@@ -124,12 +145,17 @@ def main(argv=None):
     leaked = sorted(modules & FORBIDDEN)
     if leaked:
         parser.error("Worker closure includes Host-only modules: " + ", ".join(leaked))
+    third_party = sorted(external_imports(modules))
+    if third_party:
+        parser.error("Worker closure imports non-stdlib packages: " + ", ".join(third_party))
     if "worker" not in modules:
         parser.error("worker module missing from closure")
 
-    version_match = WORKER_VERSION.search((PACKAGE / "worker_version.py").read_text(encoding="utf-8"))
+    worker_version_source = (PACKAGE / "worker_version.py").read_text(encoding="utf-8")
+    version_match = WORKER_VERSION_RE.search(worker_version_source)
+    protocol_match = WORKER_PROTOCOL_RE.search(worker_version_source)
     version = args.worker_version or (version_match.group(1) if version_match else "0.0.0")
-    protocol = 1
+    protocol = int(protocol_match.group(1)) if protocol_match else 1
     runtime = json.loads(args.runtime_json.read_text(encoding="utf-8")) if args.runtime_json else None
     if args.argv_json is not None:
         worker_argv = json.loads(args.argv_json.read_text(encoding="utf-8"))

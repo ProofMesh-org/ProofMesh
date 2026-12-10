@@ -17,6 +17,8 @@ def test_build_worker_zipapp_is_host_free(tmp_path):
     manifest = json.loads((tmp_path / "worker-bundle.json").read_text(encoding="utf-8"))
     assert manifest["schema"] == 1
     assert manifest["worker_version"]
+    from proofmesh.worker_version import WORKER_PROTOCOL
+    assert manifest["protocol"] == {"min": WORKER_PROTOCOL, "max": WORKER_PROTOCOL}
     assert manifest["files"]["worker.pyz"]["sha256"]
     assert not (set(manifest["modules"]) & FORBIDDEN)
     with zipfile.ZipFile(tmp_path / "worker.pyz") as archive:

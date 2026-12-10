@@ -23,7 +23,7 @@ from functools import lru_cache, partial
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from . import __version__
@@ -969,10 +969,16 @@ def atomic_write(path, content, *, replace=True):
 
 
 def request_host_json(url, token, path):
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError("Host URL must be an absolute http(s) URL")
     headers = {"Authorization": "Bearer " + token} if token else {}
     request = Request(url.rstrip("/") + path, headers=headers)
     with build_opener(NoRedirect).open(request, timeout=30) as response:
-        return json.load(response)
+        try:
+            return json.load(response)
+        except ValueError as exc:
+            raise ValueError(f"Host returned invalid JSON for {path}") from exc
 
 
 def load_auto_admission(url, token, *, once=False):
@@ -1027,18 +1033,33 @@ def local_worker_id(path, member_id):
         yield f"{member_id}-{instance}"
 
 
+MAX_TOKEN_BYTES = 4096
+
+
 def read_token_file(path):
     path = Path(path).expanduser()
     try:
         with path.open("rb") as stream:
-            if os.name != "nt" and os.fstat(stream.fileno()).st_mode & 0o077:
+            stat = os.fstat(stream.fileno())
+            if os.name != "nt" and stat.st_mode & 0o077:
                 raise ValueError(f"worker token file is group/world accessible; run chmod 600 {path}")
-            value = stream.read().decode("utf-8").strip()
+            if os.name != "nt" and stat.st_uid != os.getuid():
+                raise ValueError(f"worker token file must be owned by the current user: {path}")
+            if stat.st_size > MAX_TOKEN_BYTES:
+                raise ValueError(f"worker token file is too large (max {MAX_TOKEN_BYTES} bytes)")
+            value = stream.read(MAX_TOKEN_BYTES + 1).decode("utf-8").strip()
     except OSError as exc:
         raise ValueError(f"cannot read worker token file: {exc}") from exc
+    if len(value.encode()) > MAX_TOKEN_BYTES:
+        raise ValueError(f"worker token file is too large (max {MAX_TOKEN_BYTES} bytes)")
     if not value:
         raise ValueError("worker token file is empty")
     return value
+
+
+def running_zipapp():
+    import zipimport
+    return isinstance(getattr(sys.modules.get("__main__"), "__loader__", None), zipimport.zipimporter)
 
 
 def main(argv=None):
@@ -1048,8 +1069,10 @@ def main(argv=None):
     parser.add_argument("--url")
     parser.add_argument("--worker-id")
     parser.add_argument("--instance-file", type=Path, help="persistent local identity for one auto Worker instance")
-    parser.add_argument("--token")
-    parser.add_argument("--token-file", type=Path, help="private file containing the verifier device token")
+    token_source = parser.add_mutually_exclusive_group()
+    token_source.add_argument("--token")
+    token_source.add_argument("--token-file", type=Path,
+                              help="private file containing the verifier device token")
     parser.add_argument("--backend", choices=("lean", "mock"))
     parser.add_argument("--only-own", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--admission", choices=("auto", "shared", "advanced"),
@@ -1076,7 +1099,7 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=WORKER_VERSION)
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
-    if args.auto_update and Path(sys.argv[0]).suffix == ".pyz":
+    if args.auto_update and (running_zipapp() or Path(sys.argv[0]).suffix.lower() == ".pyz"):
         parser.error("worker.pyz cannot self-update; use proofmesh-client worker update")
     try:
         config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
