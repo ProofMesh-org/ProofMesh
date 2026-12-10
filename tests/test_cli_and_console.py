@@ -393,11 +393,11 @@ def test_deploy_templates_are_hardened():
 
 
 def test_smoke_test_real_http_and_failure(tmp_path, monkeypatch, capsys):
-    assert cli.main(["smoke-test", "--backend", "mock"]) == 0
+    assert cli.main(["smoke-test", "--dev-mock"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 1 and out[0].startswith("PASS mock ") and out[0].endswith("s")
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert cli.main(["smoke-test", "--backend", "lean", "--lean-project", str(tmp_path)]) == 1
+    assert cli.main(["smoke-test", "--lean-project", str(tmp_path)]) == 1
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 1 and out[0].startswith("FAIL lean ") and "lake" in out[0]
 

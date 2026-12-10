@@ -5,8 +5,8 @@ Covers the two release scripts and the workflow that drives them:
 * ``scripts/image_manifest.py`` must agree with the Host on ``baseline_id``, so a
   Worker admitted with the generated policy matches the digests baked into it;
 * ``runtime.json`` must remain usable by ``scripts/build_worker.py --runtime-json``,
-  which is how the Worker bundle picks up ``--backend lean --tier <basic|heavy>``
-  (the image digests stay metadata and never reach the argv);
+  which is how the Worker bundle picks up ``--dev-mock`` (mock runs only) and
+  ``--tier <basic|heavy>`` (the image digests stay metadata and never reach the argv);
 * ``scripts/check_verifier_image.py`` must keep the Dockerfile's static hardening
   properties and fail when they regress;
 * ``.github/workflows/images.yml`` must stay syntactically valid and internally
@@ -80,7 +80,8 @@ def test_runtime_json_shape_is_what_the_worker_bundle_consumes(tmp_path):
     # DEP-1: the digests stay metadata; the Worker image is the deployment
     # environment, so no image ever reaches the argv again.
     assert L1 not in manifest["argv"] and L2 not in manifest["argv"]
-    assert manifest["argv"][-4:] == ["--backend", "lean", "--tier", "heavy"]
+    assert "--backend" not in manifest["argv"] and "--dev-mock" not in manifest["argv"]
+    assert manifest["argv"][-2:] == ["--tier", "heavy"]
 
 
 def test_output_is_deterministic(tmp_path):

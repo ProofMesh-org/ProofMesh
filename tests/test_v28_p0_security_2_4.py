@@ -75,7 +75,7 @@ def test_sandbox_commands_and_gate(tmp_path, monkeypatch):
         server.main(["--db", str(tmp_path / "board.db"), "--verifier-backend", "lean",
                      "--public-dashboard", *options])
     with pytest.raises(SystemExit) as exc:
-        worker.main(["--url", "http://localhost", "--backend", "lean", "--once", *options])
+        worker.main(["--url", "http://localhost", "--once", *options])
     assert exc.value.code == 2
 
 

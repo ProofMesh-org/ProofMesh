@@ -808,18 +808,19 @@ def verifiers(args):
 
 def smoke_test(args):
     start = time.monotonic()
-    if args.backend == "lean" and shutil.which("lake") is None:
+    backend = "mock" if args.dev_mock else "lean"
+    if backend == "lean" and shutil.which("lake") is None:
         # Fail with something an operator can act on. Letting the call raise instead
         # surfaces as "[WinError 2] The system cannot find the file specified" on
         # Windows, which does not name the missing toolchain.
-        print(f"FAIL {args.backend} {time.monotonic() - start:.2f}s  lake is not on PATH")
+        print(f"FAIL {backend} {time.monotonic() - start:.2f}s  lake is not on PATH")
         return 1
     try:
-        run_smoke(args.backend, args.lean_project, database_url=args.database_url)
+        run_smoke(backend, args.lean_project, database_url=args.database_url)
     except Exception as exc:
-        print(f"FAIL {args.backend} {time.monotonic() - start:.2f}s  {' '.join(str(exc).split())}")
+        print(f"FAIL {backend} {time.monotonic() - start:.2f}s  {' '.join(str(exc).split())}")
         return 1
-    print(f"PASS {args.backend} {time.monotonic() - start:.2f}s")
+    print(f"PASS {backend} {time.monotonic() - start:.2f}s")
     return 0
 
 
@@ -1047,7 +1048,8 @@ def main(argv=None):
                                     help="explicitly mark autonomous planner agent as route-switch decision authority")
         p.set_defaults(run=handler)
     p = commands.add_parser("smoke-test", help="exercise MCP, verification and merge on a temporary server")
-    p.add_argument("--backend", choices=("mock", "lean"), default="mock")
+    p.add_argument("--dev-mock", action="store_true",
+                   help="run the mock verifier backend instead of Lean (development and CI only)")
     p.add_argument("--lean-project", type=Path)
     p.add_argument("--database-url", "--db", dest="database_url",
                    default=os.getenv("PROOFMESH_DATABASE_URL") or os.getenv("DATABASE_URL"),

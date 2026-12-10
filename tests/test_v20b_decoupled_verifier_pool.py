@@ -915,7 +915,7 @@ def test_cli_migration_and_dashboard(tmp_path, capsys):
             with pool._cond:
                 assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"], timeout=1)
             assert cli.main(["verifier-worker", "--once", "--url", base, "--token", verifier_keys[0],
-                             "--backend", "mock", "--worker-id", "cli"]) == 0
+                             "--dev-mock", "--worker-id", "cli"]) == 0
             assert result.result(timeout=1).ok
             time.sleep(.03)
             source = ["--db", str(path)]

@@ -990,7 +990,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-url", "--db", dest="db", default=None)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--backend", choices=("mock", "lean"), default="lean")
+    parser.add_argument("--dev-mock", action="store_true",
+                        help="run the mock verifier backend instead of Lean (development and CI only)")
     parser.add_argument("--mode", choices=("full", "priority", "two-tier"), default="full")
     parser.add_argument("--interval", type=int, help="repeat every N seconds (minimum 60 for full sync)")
     parser.add_argument("--priority-interval", type=int, default=15, help="priority lightweight sync interval (minimum 5)")
@@ -1001,8 +1002,7 @@ def main(argv=None):
         parser.error("--priority-interval must be at least 5")
     with closing(ProofMeshDB(args.db)) as db:
         from .executor import local_verifier
-
-        service = ProofMeshService(db, local_verifier(args.backend))
+        service = ProofMeshService(db, local_verifier("mock" if args.dev_mock else "lean"))
         while True:
             try:
                 config = json.loads(args.config.read_text())

@@ -69,14 +69,20 @@ def test_runtime_images_stay_metadata_and_never_become_argv(tmp_path):
     assert image not in json.dumps(manifest["argv"])
     assert not {"--l1-image", "--l2-image", "--remote-l2", "--unsafe-host-l1", "--l1-sandbox"} & set(manifest["argv"])
     assert "--admission" not in manifest["argv"]
-    assert manifest["argv"][manifest["argv"].index("--backend") + 1] == "lean"
+    assert "--backend" not in manifest["argv"] and "--dev-mock" not in manifest["argv"]
     assert manifest["argv"][manifest["argv"].index("--tier") + 1] == "heavy"
 
 
 def test_runtime_json_without_tier_keeps_basic_default(tmp_path):
     manifest = _build(tmp_path, {"backend": "lean", "lean_toolchain": "leanprover/lean4:v4.36.0"})
     assert "--tier" not in manifest["argv"]
-    assert manifest["argv"][-2:] == ["--backend", "lean"]
+    assert "--backend" not in manifest["argv"] and "--dev-mock" not in manifest["argv"]
+
+
+def test_runtime_json_mock_backend_uses_dev_mock_flag(tmp_path):
+    manifest = _build(tmp_path, {"backend": "mock", "lean_toolchain": "leanprover/lean4:v4.36.0"})
+    assert manifest["argv"][-1] == "--dev-mock"
+    assert "--backend" not in manifest["argv"]
 
 
 def test_runtime_json_rejects_an_unknown_tier(tmp_path):
@@ -91,7 +97,7 @@ def test_runtime_json_rejects_an_unknown_tier(tmp_path):
 
 def test_argv_json_overrides_default(tmp_path):
     argv = ["{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}",
-            "--backend", "lean", "--admission", "auto"]
+            "--dev-mock", "--admission"]
     argv_path = tmp_path / "argv.json"
     argv_path.write_text(json.dumps(argv), encoding="utf-8")
     result = subprocess.run([sys.executable, str(ROOT / "scripts" / "build_worker.py"),

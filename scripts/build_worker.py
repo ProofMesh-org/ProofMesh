@@ -122,19 +122,16 @@ def runtime_argv(runtime):
 
     The verifier image is now the execution environment: the bundle never puts
     image digests (or the old docker sandbox flags) into its argv.  A
-    ``runtime.json`` may still describe the deployment; its ``backend`` and
-    ``tier`` become Worker flags, while ``runtime.images`` stays metadata in
+    ``runtime.json`` may still describe the deployment; a ``backend`` of
+    ``mock`` adds ``--dev-mock`` (Lean is the default, so no flag is emitted for
+    it) and ``tier`` adds ``--tier``, while ``runtime.images`` stays metadata in
     worker-bundle.json for the Host to record and check the baseline against.
     """
     runtime = runtime if isinstance(runtime, dict) else {}
     argv = list(DEFAULT_ARGV)
-    backend = runtime.get("backend")
-    if backend in ("lean", "mock"):
-        argv += ["--backend", backend]
-    elif backend == "docker" or runtime.get("images"):
-        # Docker was the sibling-container execution mode; the Worker inside the
-        # image still speaks the Lean backend.
-        argv += ["--backend", "lean"]
+    if runtime.get("backend") == "mock":
+        # --dev-mock is the only way to ask for the mock backend; Lean is the default.
+        argv += ["--dev-mock"]
     tier = runtime.get("tier")
     if tier is not None:
         if tier not in ("basic", "heavy"):
