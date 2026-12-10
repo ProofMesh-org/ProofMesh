@@ -147,16 +147,20 @@ pub(super) fn project<R, S: SystemRepository>(
         })
         .collect();
     let runs = raw.totals.verification_runs;
-    // The repository's recent run window is bounded to twelve.
-    let passed = (runs == raw.recent_verifications.len() as i64)
-        .then(|| raw.recent_verifications.iter().filter(|r| r.ok).count());
-    let rate = passed.map(|p| {
-        if runs == 0 {
-            0.0
-        } else {
-            (1000.0 * p as f64 / runs as f64).round_ties_even() / 10.0
+    let passed = raw.totals.verification_runs_passed;
+    let rate = if runs == 0 {
+        0.0
+    } else {
+        (1000.0 * passed as f64 / runs as f64).round_ties_even() / 10.0
+    };
+    let recent: Vec<_> = raw.recent_verifications.iter().map(|r| {
+        let mut row = json!({"run_id":r.run_id,"task_id":r.task_id,"node_id":r.node_id,"tier":r.tier,"backend":r.backend,"ok":r.ok,"duration_ms":r.duration_ms,"peak_rss_mb":r.peak_rss_mb});
+        if !public {
+            row["lean_error_digest"] = json!(r.lean_error_digest);
+            row["verifiable_fact"] = json!(r.verifiable_fact);
         }
-    });
+        row
+    }).collect();
     let mut policy = schedule(&raw.schedule);
     if public && policy.get("body").is_some() {
         policy["body"] = Value::Null;
@@ -198,7 +202,7 @@ pub(super) fn project<R, S: SystemRepository>(
         "tokens":{"self_reported_total":null,"self_reported_exploration":null,"self_reported_input":null,"self_reported_output":null},
         "leaderboards":{"members":null,"models":null,"harnesses":null,"scoring_formula":null,"verifiers":workers},
         "recent_activity":{
-            "recent_verifications":raw.recent_verifications,"recent_completions":completions,
+            "recent_verifications":recent,"recent_completions":completions,
             "recent_notes":null,"recent_notes_count":null,
         },
     }))

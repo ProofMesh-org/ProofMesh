@@ -104,7 +104,16 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
         }
         let mut entries = self
             .repo
-            .active_notices(now, audience, !auth.authenticated())
+            .notice_feed(
+                now,
+                &pm_domain::NoticeFeedQuery {
+                    audience: audience.into(),
+                    public_only: !auth.authenticated(),
+                    latest: site_only,
+                    member: auth.member_id.clone(),
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(DataError::into_domain)?;
         let cursor = entries.iter().map(|n| n.id).max().unwrap_or(0);

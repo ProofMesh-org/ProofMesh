@@ -571,8 +571,11 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
     assert_eq!(p["runtime"]["verify_pass_rate_pct"], 100.);
     assert_eq!(
         p["recent_activity"]["recent_verifications"][0].get("created_at"),
-        Some(&serde_json::Value::Null)
+        None
     );
+    assert!(p["recent_activity"]["recent_verifications"][0]
+        .get("lean_error_digest")
+        .is_none());
     assert_eq!(
         p["recent_activity"]["recent_completions"][0]["node_id"],
         "finished"
