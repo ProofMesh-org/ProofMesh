@@ -207,15 +207,24 @@ class JobAdmissionRejected(ValueError):
     """The Host rejected a verification request before creating a queue entry."""
 
 
-def worker_kinds(backend, version, declared):
+def worker_kinds(backend, version, declared, protocol_version=None):
     kinds = [kind for kind in KINDS if kind in (declared if isinstance(declared, list) else BASE_KINDS)]
-    if backend == "lean" and (parse_semver(version) or ()) < (2, 10, 0):
+    if backend == "lean" and protocol_version is None and (parse_semver(version) or ()) < (2, 10, 0):
         return [kind for kind in kinds if kind == "L2"]
     return kinds
 
 
+def worker_update_available(worker_version, capabilities):
+    if isinstance(capabilities, dict) and capabilities.get("protocol_version") is not None:
+        return False
+    return is_newer_version(worker_version, __version__)
+
+
 def module_capabilities(capabilities):
     capabilities = dict(capabilities or {})
+    protocol = capabilities.get("protocol_version")
+    if protocol is not None and (type(protocol) is not int or protocol < 1):
+        raise ValueError("invalid verifier protocol_version")
     for field in BUILD_FIELDS:
         if field not in capabilities:
             continue
@@ -430,7 +439,9 @@ def matching_workers(conn, *, backend, kind, required, requester, now, stale_sec
         AND {worker_supports_profile(':kind', ':profile')}""",
                         dict(backend=backend, cutoff=now - stale_seconds, now=now, kind=kind, required=required, profile=profile, mathlib=mathlib))
     for worker in rows:
-        if kind not in worker_kinds(backend, worker["worker_version"], json.loads(worker["kinds"] or "null")):
+        caps = json.loads(worker["capabilities"] or "{}")
+        if kind not in worker_kinds(backend, worker["worker_version"], json.loads(worker["kinds"] or "null"),
+                                    caps.get("protocol_version")):
             continue
         if requester is not None and worker["member_id"] == requester:
             yield worker
@@ -451,13 +462,14 @@ def shared_inventory_ready(kind, capabilities):
 def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, required, profile=None, mathlib=False):
     subset = "AND " + worker_supports_imports(":kind", ":required") if required is not None else ""
     slot = WORKER_HAS_SLOT.format(now=":now", reserve="0")
-    rows = conn.execute(f"""SELECT worker_version, {DECLARED_KINDS}
+    rows = conn.execute(f"""SELECT worker_version, capabilities, {DECLARED_KINDS}
         FROM verifier_workers AS worker WHERE backend=:backend AND member_id=:requester AND last_heartbeat_at>=:cutoff
         AND {dispatch_health(kind=':kind', mathlib=':mathlib')} AND worker.active_jobs < worker.max_concurrency AND {slot} {subset}
         AND {worker_supports_profile(':kind', ':profile')}""",
                         dict(backend=backend, requester=requester, cutoff=now - stale_seconds, now=now, kind=kind,
                              required=required, profile=profile, mathlib=mathlib))
-    return any(kind in worker_kinds(backend, row["worker_version"], json.loads(row["kinds"] or "null"))
+    return any(kind in worker_kinds(backend, row["worker_version"], json.loads(row["kinds"] or "null"),
+                                    json.loads(row["capabilities"] or "{}").get("protocol_version"))
                for row in rows)
 
 
@@ -724,7 +736,8 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
         if not worker["trusted"]:
             capabilities["only_own"] = True
         worker["health_status"] = health_status(worker, now)
-        declared = worker_kinds(worker["backend"], worker["worker_version"], capabilities.get("kinds"))
+        declared = worker_kinds(worker["backend"], worker["worker_version"], capabilities.get("kinds"),
+                                capabilities.get("protocol_version"))
         probe_paths = {"L2" if kind == "L2" else "L1" for kind in declared}
         probe_state = json.loads(worker["selfcheck_state"] or "{}")
         if "L1_MATHLIB" in probe_state:
@@ -780,7 +793,7 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
             capabilities["cached_overlay_count"] = len(overlays)
             capabilities["cached_overlays"] = overlays[:CACHED_OVERLAY_PREVIEW_LIMIT]
         worker["capabilities"] = capabilities
-        worker["update_available"] = is_newer_version(worker["worker_version"], __version__)
+        worker["update_available"] = worker_update_available(worker["worker_version"], capabilities)
         worker["status"] = "ONLINE" if online else "STALE"
         checks = worker.pop("selfcheck_result", None)
         checked_at = worker.pop("selfcheck_at", None)
@@ -1156,7 +1169,8 @@ class RemoteVerifier(VerificationChecks):
         covered = False
         for worker in workers:
             caps = json.loads(worker["capabilities"])
-            if caps.get("only_own") or kind not in worker_kinds(self.backend, worker["worker_version"], caps.get("kinds")):
+            if caps.get("only_own") or kind not in worker_kinds(self.backend, worker["worker_version"], caps.get("kinds"),
+                                                                caps.get("protocol_version")):
                 continue
             if not worker["trusted"] and (authoritative or not (policy and policy.has_current_grant(
                     conn, worker["member_id"], worker["worker_id"], now))):
@@ -1193,7 +1207,8 @@ class RemoteVerifier(VerificationChecks):
         for worker in workers:
             caps = json.loads(worker["capabilities"] or "{}")
             kinds = [kind for kind in (job["kind"],)
-                     if kind in worker_kinds(job["backend"], worker["worker_version"], caps.get("kinds"))]
+                     if kind in worker_kinds(job["backend"], worker["worker_version"], caps.get("kinds"),
+                                             caps.get("protocol_version"))]
             classes = [name for name in (job["job_class"],) if name in self._declared_classes(conn, worker["worker_id"])]
             if not kinds or not classes:
                 continue
@@ -1680,7 +1695,8 @@ class RemoteVerifier(VerificationChecks):
                 WHERE worker_id=?""", (worker_id,)).fetchone()
             current = worker_generation(conn, worker_id)
             response = dict(ok=True, worker_id=worker_id, server_time=now, host_version=__version__,
-                            update_available=is_newer_version(worker_version, __version__), target_tag=f"v{__version__}")
+                            update_available=worker_update_available(worker_version, capabilities),
+                            target_tag=f"v{__version__}")
             if current and ((instance is None and prior and prior["selfcheck_interval"] is not None)
                             or conn.execute("""SELECT 1 FROM verifier_worker_instances
                                 WHERE worker_id=? AND instance_id=? AND generation<?""",
@@ -1704,7 +1720,8 @@ class RemoteVerifier(VerificationChecks):
                 required_paths = {"L1"}
                 if "L1_MATHLIB" in plan and (legacy_caps.get("mathlib_available") or legacy_caps.get("mathlib_rev")):
                     required_paths.add("L1_MATHLIB")
-                if "L2" in plan and "L2" in worker_kinds(backend, prior["worker_version"], legacy_caps.get("kinds")):
+                if "L2" in plan and "L2" in worker_kinds(backend, prior["worker_version"], legacy_caps.get("kinds"),
+                                                              legacy_caps.get("protocol_version")):
                     required_paths.add("L2")
                 handoff_challenge, pending = legacy_handoff(conn, worker_id, now, selfcheck[1], plan,
                                                             running_probe, starting_probe, required_paths)
@@ -1816,7 +1833,8 @@ class RemoteVerifier(VerificationChecks):
             if (caps.get("build") is not True or caps.get("only_own") or image not in policy.images
                     or caps.get(field + "_baseline_id") != policy.baseline_id or field not in caps
                     or (profile is not None and caps.get("overlay_profiles", {}).get(kind) != profile)
-                    or kind not in worker_kinds(self.backend, worker["worker_version"], caps.get("kinds"))
+                    or kind not in worker_kinds(self.backend, worker["worker_version"], caps.get("kinds"),
+                                                caps.get("protocol_version"))
                     or "LONG" not in caps.get("classes", JOB_CLASSES)
                     or (memory_tier is not None and MEMORY_TIER_RANK[worker["memory_tier"]] < MEMORY_TIER_RANK[memory_tier])
                     or (caps.get("reserve_short_slot") and worker["max_concurrency"] < 2)):
@@ -1946,7 +1964,7 @@ class RemoteVerifier(VerificationChecks):
             if schedule["mode"] == "pause":
                 return {"build": None}
             policy = self.policy()
-            kinds = worker_kinds(backend, worker["worker_version"], caps.get("kinds"))
+            kinds = worker_kinds(backend, worker["worker_version"], caps.get("kinds"), caps.get("protocol_version"))
             for kind in ("L1", "L2"):
                 if kind in kinds:
                     self._reassign_blocked_builds(conn, worker_id, caps, policy, kind, now,
@@ -2278,13 +2296,15 @@ class RemoteVerifier(VerificationChecks):
 
     @staticmethod
     def _claim_capabilities(conn, worker_id, backend, requested):
-        worker = conn.execute(f"""SELECT backend, worker_version, trusted, {DECLARED_KINDS},
+        worker = conn.execute(f"""SELECT backend, worker_version, capabilities, trusted, {DECLARED_KINDS},
             pm_json_type(capabilities,'$.only_own')='true' AS only_own FROM verifier_workers WHERE worker_id=?""",
                               (worker_id,)).fetchone()
         declared = json.loads(worker["kinds"] or "null")
         if not any(kind in (declared if isinstance(declared, list) else BASE_KINDS) for kind in requested):
             raise ValueError("worker has not registered support for the requested job kinds")
-        kinds = [kind for kind in requested if kind in worker_kinds(backend, worker["worker_version"], declared)
+        kinds = [kind for kind in requested
+                 if kind in worker_kinds(backend, worker["worker_version"], declared,
+                                         json.loads(worker["capabilities"] or "{}").get("protocol_version"))
                  and worker["backend"] == backend]
         if not kinds:
             raise ValueError("Lean L1 requires a heartbeat from a v2.10.0 or newer worker")

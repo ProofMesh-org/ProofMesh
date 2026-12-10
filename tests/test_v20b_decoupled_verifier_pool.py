@@ -22,7 +22,7 @@ from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
 from proofmesh.verifier_modules import (MAX_MODULE_COUNT, image_inventory, module_inventory,
                                        project_inventory)
-from proofmesh.verifier_pool import RemoteVerifier, verification_requester
+from proofmesh.verifier_pool import RemoteVerifier, verification_requester, worker_kinds
 from proofmesh.worker import VerifierWorker
 from suite_helpers import leased_mock_task
 from test_mcp_and_merger import http, rpc
@@ -1191,6 +1191,27 @@ def test_mock_heartbeat_cannot_satisfy_lean_claim_version_check(db, kind):
         pool.claim_job("switching", **claim)
     pool.record_heartbeat("switching", trusted=True, backend="lean", worker_version="2.10.0")
     assert pool.claim_job("switching", **claim)["job"] is None
+
+
+def test_protocol_worker_kinds_override_legacy_semver():
+    assert worker_kinds("lean", "0.1.0", ["L1", "AXIOMS"], 1) == ["L1", "AXIOMS"]
+    assert worker_kinds("lean", "0.1.0", ["L2"], 1) == ["L2"]
+    assert worker_kinds("lean", "2.9.0", ["L1", "L2"]) == ["L2"]
+
+
+def test_protocol_worker_does_not_offer_engine_version_update(db):
+    pool = RemoteVerifier(db, "lean")
+    response = pool.record_heartbeat(
+        "protocol-worker", trusted=True, backend="lean", worker_version="0.1.0",
+        capabilities={"protocol_version": 1, "kinds": ["L1"]})
+    assert response["update_available"] is False
+
+
+def test_invalid_protocol_version_is_rejected(db):
+    pool = RemoteVerifier(db, "lean")
+    with pytest.raises(ValueError, match="protocol_version"):
+        pool.record_heartbeat("bad-protocol", trusted=True, backend="lean", worker_version="0.1.0",
+                              capabilities={"protocol_version": "1"})
 
 
 def test_remote_host_defaults_without_lake(tmp_path, monkeypatch):

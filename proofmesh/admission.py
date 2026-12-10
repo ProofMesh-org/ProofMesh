@@ -202,10 +202,11 @@ class AdmissionPolicy:
         if baseline_id != self.baseline_id or not isinstance(image, str) or image not in self.images:
             raise PermissionError("verifier baseline or image is not approved")
         required = set(PROBES if self.goldbach else self.probes) | ({"kproof"} if tier == "advanced" else set())
-        owner = conn.execute("SELECT member_id,backend,worker_version FROM verifier_workers WHERE worker_id=?",
+        owner = conn.execute("SELECT member_id,backend,worker_version,capabilities FROM verifier_workers WHERE worker_id=?",
                              (worker_id,)).fetchone()
+        protocol = json.loads(owner["capabilities"] or "{}").get("protocol_version") if owner else None
         if (owner is None or owner["member_id"] != member_id or owner["backend"] != "lean"
-                or (parse_semver(owner["worker_version"]) or ()) < (2, 10, 0)):
+                or (protocol is None and (parse_semver(owner["worker_version"]) or ()) < (2, 10, 0))):
             raise PermissionError("Lean worker must register before admission")
         if tier == "shared":
             circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
