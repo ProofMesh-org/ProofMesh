@@ -1,7 +1,9 @@
 """Run the pinned Goldbach compiler and certificate checker in this process.
 
 The Worker already runs inside the verifier image, so certificate export uses the
-local project instead of spawning a sibling container.
+local project instead of spawning a sibling container.  The export still runs in
+the verifier's compile domain (sandbox, compile lock, slots, ``-M``/``-j``): see
+:meth:`proofmesh.verifier.Verifier.certificate_export`.
 """
 
 import base64
@@ -14,7 +16,7 @@ from pathlib import Path
 from .admission import digest
 from .goldbach_contract import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .guard import check_lean_source
-from .verifier import LEAN_OPTIONS, compile_probes, run_compiler, verify_toolchain_baseline
+from .verifier import compile_probes, verify_toolchain_baseline
 
 COMMUNITY_PROBE = "Conjectures.Demo.ProofMeshBaseline"
 # The Host policy now supplies the probe import sets; the Goldbach in-place
@@ -97,13 +99,13 @@ def certificate(verifier, source, module, statement, allowed_imports, *, overlay
         for name, value in (("source.lean", source), ("statement.txt", statement)):
             (inputs / name).write_bytes(value.encode("utf-8"))
         search = os.pathsep.join(str(Path(path).resolve()) for path in overlays)
-        command = ["lake", "env", "sh", "-c", _CERTIFICATE, "proofmesh-certificate", module,
-                   module.replace(".", "/"), search, str(inputs), str(outputs), str(build),
-                   f"--threads={verifier.l1_cpus}", *LEAN_OPTIONS]
+        # The export payload is the shell script argument vector. The verifier
+        # appends the shared ``--threads``/``-M``/``-j`` budget and runs it in the
+        # same sandbox and slot domain as an L1/L2 compile.
+        payload = ["sh", "-c", _CERTIFICATE, "proofmesh-certificate", module,
+                   module.replace(".", "/"), search, str(inputs), str(outputs), str(build)]
         with tempfile.TemporaryFile() as log:
-            code, _ = run_compiler(command, output=log, cwd=getattr(verifier, "project_dir", None),
-                                   timeout=verifier.l2_timeout, local=True,
-                                   lean_bin=getattr(verifier, "lean_bin", None))
+            code = verifier.certificate_export(payload, root=root, log=log, timeout=verifier.l2_timeout)
             if code:
                 log.seek(0)
                 raise ValueError("certificate export failed: "

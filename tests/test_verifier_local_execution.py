@@ -48,11 +48,26 @@ def test_compile_command_carries_slot_memory_and_threads(monkeypatch, tmp_path):
     command, options = calls[0]
     assert command[:3] == ["lake", "env", "lean"]
     assert command[command.index("-M") + 1] == str(slot_memory_mb("8g"))
-    assert command[command.index("-j") + 1] == str(cgroup_v2_cores())
+    # Lean's own parallelism is shared across the compile slots instead of being
+    # handed the full container core count to every slot (2 slots x 24 cores).
+    per_slot = max(1, cgroup_v2_cores() // verifier.max_concurrency)
+    assert command[command.index("-j") + 1] == str(per_slot)
     assert options["local"] is True and options["lean_path"] == ()
     assert result.container_startup_ms is None and isinstance(result.lean_compile_ms, int)
     assert result.resource_limits["slot_memory_mb"] == slot_memory_mb("8g")
-    assert result.resource_limits["threads"] == cgroup_v2_cores()
+    assert result.resource_limits["threads"] == per_slot
+
+
+def test_per_slot_threads_never_drop_below_one(monkeypatch, tmp_path):
+    """A 2-core container with 8 slots still gives every slot one Lean thread."""
+    monkeypatch.setattr("proofmesh.verifier.cgroup_v2_cores", lambda: 2)
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True,
+                        max_concurrency=8)
+    assert verifier.slot_threads() == 1
+    verifier.max_concurrency = 2
+    assert verifier.slot_threads() == 1
+    monkeypatch.setattr("proofmesh.verifier.cgroup_v2_cores", lambda: 24)
+    assert verifier.slot_threads() == 12
 
 
 def test_heavy_preflight_uses_the_l2_budget_in_the_same_process(monkeypatch, tmp_path):
@@ -230,3 +245,72 @@ def test_optional_timings_reject_invalid_worker_values(field):
     for value in (True, -1, "5"):
         with pytest.raises(ValueError, match=field):
             validated_result(dict(payload, **{field: value}))
+
+
+class _RecordingSlots:
+    """Stand-in for ``Capacity`` that records that one compile slot was taken."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.entered = self.exited = 0
+
+    def __enter__(self):
+        self.entered += 1
+        return self.inner.__enter__()
+
+    def __exit__(self, *exc):
+        self.exited += 1
+        return self.inner.__exit__(*exc)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+@pytest.mark.parametrize("sandbox", ["none", "bwrap"])
+def test_certificate_export_shares_the_l1_sandbox_and_slot_budget(monkeypatch, tmp_path, sandbox):
+    """P2-2: certificate export used to run bare -- no sandbox, no slots, no -M/-j.
+
+    The export now goes through ``Verifier.certificate_export``, so it gets the same
+    bwrap root as L1/L2, the same compile lock and slot semaphore and the same Lean
+    options; only the payload (the export shell script) differs.
+    """
+    from proofmesh import goldbach
+    from proofmesh.verifier import _bwrap_rootfs
+
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True,
+                        l2_timeout=90, max_concurrency=2)
+    # Force the sandbox the Worker resolved rather than probing bwrap in the test host.
+    verifier.active_sandbox = sandbox
+    verifier.use_systemd_scope = False
+    slots = _RecordingSlots(verifier._compile_slots)
+    verifier._compile_slots = slots
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        kwargs["output"].write(b"fixture export failure\n")
+        return 1, None
+
+    monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
+    module = "Conjectures.Demo.Export"
+    source = f"import Main\n\ntheorem {module} : True := by trivial\n"
+    with pytest.raises(ValueError, match="certificate export failed"):
+        goldbach.certificate(verifier, source, module, "True", ["Main"])
+
+    command, options = calls[0]
+    assert options["local"] is True and options["timeout"] == 90
+    per_slot = verifier.slot_threads()
+    assert command[command.index("-M") + 1] == str(slot_memory_mb(verifier.l2_memory_limit))
+    assert command[command.index("-j") + 1] == str(per_slot)
+    assert slots.entered == 1 and slots.exited == 1
+    if sandbox == "bwrap":
+        # Same read-only root as an L1 compile, plus a writable export work tree.
+        assert command[:len(_bwrap_rootfs())] == _bwrap_rootfs()
+        assert f"--ro-bind {tmp_path.resolve()} {tmp_path.resolve()}" in " ".join(command)
+        writable = [(command[index + 1], command[index + 2])
+                    for index, part in enumerate(command) if part == "--bind"]
+        assert writable and any(source_dir.startswith("/tmp/proofmesh-kproof-")
+                                and source_dir == target for source_dir, target in writable)
+        assert command[0] == "bwrap" and "lake" in command and "env" in command
+    else:
+        assert command[:4] == ["lake", "env", "sh", "-c"]

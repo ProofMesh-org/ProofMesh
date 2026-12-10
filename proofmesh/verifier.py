@@ -346,7 +346,7 @@ def _bwrap_mount(path):
 
 def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, cpus=2,
                            timeout=None, kill_after=5, use_systemd_scope=True, lake_args=None,
-                           lean_options=None, overlays=(), overlay_build=None):
+                           lean_options=None, overlays=(), overlay_build=None, writable=()):
     env = build_lean_env(lean_bin, temp_home="/tmp")
     command = list(_scope_command(memory, cpus, pids_limit)) if use_systemd_scope else []
     command += _bwrap_rootfs()
@@ -371,6 +371,13 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
         if source_path is not None:
             command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
         lean = list(lake_args or ("lean", *options, "/tmp/proof.lean"))
+    # Writable scratch trees (the certificate export work root) must be bound
+    # before ``--remount-ro /``: bwrap creates the mount point on the still
+    # writable tmpfs, and a later bind stays writable while the rest of the root
+    # becomes read-only.
+    for directory in writable:
+        target = str(Path(directory).resolve())
+        command += ["--bind", target, target]
     for name, value in env.items():
         command += ["--setenv", name, value]
     command += ["--remount-ro", "/", "--chdir", str(Path(project_dir).resolve()) if project_dir else "/tmp"]
@@ -741,7 +748,10 @@ class Verifier(VerificationChecks):
         # register an image name. ``tier`` is the authoritative capability selector.
         self.l1_image = l1_image or os.getenv("PROOFMESH_L1_IMAGE")
         self.l2_image = l2_image or os.getenv("PROOFMESH_L2_IMAGE")
-        self.tier = tier or os.getenv("PROOFMESH_IMAGE_TIER") or ("heavy" if self.l2_image else "basic")
+        # The tier is an explicit capability selector. ``l2_image`` is inert
+        # metadata for older callers: a Worker that runs inside the image never
+        # needs it to decide which jobs it may take.
+        self.tier = tier or os.getenv("PROOFMESH_IMAGE_TIER") or "basic"
         if self.tier not in ("basic", "heavy"):
             raise ValueError("verifier tier must be basic or heavy")
         if self.lean_bin and backend != "mock" and not find_lake_in_dir(self.lean_bin):
@@ -828,11 +838,53 @@ class Verifier(VerificationChecks):
         hard_memory = self.l2_memory_limit if l2 else self.l1_memory_limit
         hard_cpus = self.l2_cpus if l2 else self.l1_cpus
         return dict(memory=hard_memory, cpus=hard_cpus, memory_mb=slot_memory_mb(hard_memory),
-                    threads=cgroup_v2_cores())
+                    threads=self.slot_threads())
+
+    def slot_threads(self):
+        """Lean threads for one compile: share the container cores across slots.
+
+        Every slot used to take the whole container core count, so ``-j`` was
+        multiplied by the concurrency limit (2 slots x 24 cores = 48 threads on a
+        24-core container).  Lean's own parallelism is now divided by the number of
+        slots this Worker may run, never below one.
+        """
+        return max(1, cgroup_v2_cores() // self._compile_slots.limit)
 
     def _lean_options(self, l2=False):
         limits = self.slot_limits(l2)
         return ["-M", str(limits["memory_mb"]), "-j", str(limits["threads"]), *LEAN_OPTIONS]
+
+    def certificate_export(self, payload, *, root, log, timeout=None):
+        """Run a Goldbach certificate pipeline inside this Worker's compile domain.
+
+        Certificate export used to call ``run_compiler`` directly: it bypassed the
+        L1 sandbox, never took ``compile_lock``/``_compile_slots`` and invoked Lean
+        without ``-M``/``-j``, so admission evidence was produced somewhere the
+        production compiles never run.  It now shares the lock, the slot budget,
+        the Lean options and -- under bwrap -- the same read-only root.  The
+        export work tree ``root`` is bound writable inside that root; ``log``
+        receives the compiler output.  Returns the process exit code.
+        """
+        limits = self.slot_limits(l2=True)
+        # ``-M``/``-j`` come from the shared slot budget; the payload script forwards
+        # its extra arguments to every ``lean`` invocation it makes.
+        argv = [*payload, *self._lean_options(l2=True)]
+        outer_timeout = self.l2_timeout if timeout is None else timeout
+        with self.compile_lock.slot(), self._compile_slots:
+            if self.active_sandbox == "bwrap":
+                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
+                command = build_l1_bwrap_command(
+                    None, lean_bin=self.lean_bin, project_dir=self.project_dir,
+                    memory=limits["memory"], pids_limit=self.l1_pids_limit, cpus=limits["cpus"],
+                    timeout=inner_timeout, kill_after=kill_after, use_systemd_scope=self.use_systemd_scope,
+                    lake_args=argv, writable=(root,))
+            else:
+                # In-place deployment: the container is the sandbox, and the browser
+                # of the export runs exactly like an L1 compile would.
+                command = ["lake", "env", *argv]
+            code, _ = run_compiler(command, output=log, cwd=self.project_dir, timeout=outer_timeout,
+                                   local=True, lean_bin=self.lean_bin)
+        return code
 
     def build_module(self, module, image, baseline):
         """Build the requested olean in the pinned local project and return its inventory.
