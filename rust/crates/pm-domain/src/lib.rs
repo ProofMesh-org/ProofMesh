@@ -111,3 +111,26 @@ mod tests {
         assert_eq!(err.to_string(), "lease epoch mismatch");
     }
 }
+
+mod records;
+pub use records::*;
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    #[test]
+    fn snapshot_round_trips() {
+        let snapshot = ClusterLiveRaw {
+            tasks: vec![TaskSummaryRecord {
+                tags: vec!["algebra".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ClusterLiveRaw>(&json).unwrap(),
+            snapshot
+        );
+    }
+}

@@ -3,36 +3,18 @@
 //! Exposes storage-agnostic repository traits backed by PostgreSQL 16 (wired in `#314`)
 //! and in-memory mocks for zero-DB unit testing in `pm-service`.
 
-use pm_domain::{DomainError, RuntimeInfo};
-use thiserror::Error;
+use pm_domain::RuntimeInfo;
 
-/// Structured storage-layer error mapped into `DomainError` at the service boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum DataError {
-    #[error("not found: {0}")]
-    NotFound(String),
-    #[error("conflict: {0}")]
-    Conflict(String),
-    #[error("pool timeout: {0}")]
-    PoolTimeout(String),
-    #[error("storage unavailable: {0}")]
-    Unavailable(String),
-    #[error("query failed: {0}")]
-    Query(String),
-}
+pub mod error;
+pub mod mock;
+pub mod pool;
+pub mod repo;
+pub use error::DataError;
+pub use mock::MockRepo;
+pub use pool::{PgPoolConfig, PgPoolHandle};
+pub use repo::*;
 
-impl DataError {
-    pub fn into_domain(self) -> DomainError {
-        match self {
-            Self::NotFound(msg) => DomainError::NotFound(msg),
-            Self::Conflict(msg) => DomainError::Conflict(msg),
-            Self::PoolTimeout(msg) | Self::Unavailable(msg) => DomainError::ServiceUnavailable(msg),
-            Self::Query(msg) => DomainError::Internal(msg),
-        }
-    }
-}
-
-/// Phase 0 system metadata repository trait; expanded in `#314` with PG 16 domain repositories.
+/// Synchronous host wiring and runtime metadata used by the service layer.
 pub trait SystemRepository: Send + Sync {
     /// Whether this repository is connected to a live backing store.
     fn is_wired(&self) -> bool;
@@ -41,7 +23,7 @@ pub trait SystemRepository: Send + Sync {
     fn runtime_info(&self) -> Result<RuntimeInfo, DataError>;
 }
 
-/// Honest placeholder used by `pm-host` until `#314` wires PostgreSQL 16 pools.
+/// Placeholder for hosts running without a configured PostgreSQL repository.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnwiredRepository;
 
@@ -82,7 +64,7 @@ impl SystemRepository for MockSystemRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_domain::{RuntimeEndpoints, HOST_VERSION, SERVICE_NAME};
+    use pm_domain::{DomainError, RuntimeEndpoints, HOST_VERSION, SERVICE_NAME};
 
     #[test]
     fn unwired_repository_reports_unavailable() {
