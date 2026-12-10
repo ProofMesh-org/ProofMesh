@@ -135,8 +135,7 @@ def test_worker_capture_matches_real_queued_task_and_live_capacity(tmp_path):
 
 
 def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
-    from proofmesh.admission import PROBES
-    from test_verifier_admission import IMAGE, SOURCE, _policy
+    from test_verifier_admission import POLICY_PROBES, SOURCE, _admit, _policy
 
     policy = tmp_path / 'policy.json'
     _policy(policy)
@@ -171,8 +170,8 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
             return [c['work_id'] for c in snap['sessions'][0]['candidates']]
 
         assert preview('verifier') == preview('certificate') == []
-        shared = pool.admit('exporter', 'advance', tier='shared', image=IMAGE, baseline_id=baseline,
-                   probes=dict.fromkeys(PROBES, True))
+        shared = _admit(pool, 'exporter', 'advance', tier='shared', baseline_id=baseline,
+                        probes=dict.fromkeys(POLICY_PROBES, True))
         assert preview('verifier') == preview('verifier', claim_mode='personal') == preview('certificate') == []
         assert pool.claim_job('advance', member_id='exporter', backend='lean', trusted=False)['job'] is None
         assert preview('verifier', claim_mode='admitted') == ['admitted']
@@ -181,8 +180,8 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
         pool.complete_job('admitted', 'advance', job['lease_epoch'],
                           asdict(VerifyResult.failure('lean', 'test draft diagnostic')),
                           member_id='exporter', trusted=False, session=shared['session'])
-        grant = pool.admit('exporter', 'advance', tier='advanced', image=IMAGE, baseline_id=baseline,
-                          probes=dict.fromkeys((*PROBES, 'kproof'), True))
+        grant = _admit(pool, 'exporter', 'advance', tier='advanced', baseline_id=baseline,
+                       probes=dict(dict.fromkeys(POLICY_PROBES, True), L2=True, CERTIFICATE=True))
         assert preview('certificate') == ['toy']
         pool.record_heartbeat('advance', member_id='exporter', backend='lean', worker_version='2.12.0', trusted=False,
                               max_concurrency=2, active_jobs=1,

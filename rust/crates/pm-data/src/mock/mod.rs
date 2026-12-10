@@ -1,15 +1,19 @@
 //! Seed fixtures atomically with `MockRepo::seed`. Credential map keys are hashes,
 //! and contribution sessions are stored in insertion order.
+pub mod account;
 pub mod nodes;
+pub mod planner;
 pub mod queue;
 pub mod verifier_workers;
 use crate::{
     repo::schedule, AuthRepository, ClusterRepository, DataError, SystemRepository, TaskRepository,
 };
+pub use account::{MockAccountRepo, MockAccountState};
 use async_trait::async_trait;
 pub use nodes::{
     MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask, MockWorkerJob,
 };
+pub use planner::{MockPlannerRepo, MockPlannerState};
 use pm_domain::*;
 pub use queue::{
     MockCertificateJob, MockModuleBuildJob, MockNodeLease, MockQueueRepo, MockQueueState,
@@ -23,10 +27,15 @@ pub use verifier_workers::{MockVerifierRepo, MockVerifierWorkerState};
 
 #[derive(Default)]
 pub struct MockState {
+    pub capacity: LiveCapacityRaw,
+    pub contributions: ContributionInputs,
+    pub telemetry: QueueTelemetry,
+    pub notes: Vec<TaskNote>,
     pub researchers: BTreeSet<String>,
     pub usage: LiveUsage,
     pub tasks: Vec<TaskRecord>,
     pub nodes: Vec<NodeSummaryRecord>,
+    pub failure_history: Vec<MockFailure>,
     /// Pending replan proposal counts per task.
     pub pending_replan_proposals: BTreeMap<String, i64>,
     /// Latest task note, proposal, dispatch, or submission timestamp per task.
@@ -49,6 +58,14 @@ pub struct MockState {
     /// Active prover instance sessions keyed by session hash (includes stopping slots).
     pub prover_instances: BTreeMap<String, ProverInstanceRecord>,
     fault: Option<DataError>,
+}
+
+#[derive(Clone)]
+pub struct MockFailure {
+    pub id: i64,
+    pub node_id: String,
+    pub version: i32,
+    pub failure_class: String,
 }
 
 #[derive(Clone)]
@@ -228,6 +245,29 @@ impl MockState {
         leases.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         leases
     }
+    fn failures(&self, nodes: &[NodeSummaryRecord]) -> Vec<TaskFailureClassRecord> {
+        let open_versions: BTreeMap<_, _> = nodes
+            .iter()
+            .filter(|n| n.status == "OPEN")
+            .map(|n| (&n.node_id, n.version))
+            .collect();
+        let mut groups = BTreeMap::new();
+        for f in &self.failure_history {
+            if open_versions.get(&f.node_id) == Some(&f.version) {
+                let group = groups
+                    .entry((&f.node_id, &f.failure_class))
+                    .or_insert_with(|| TaskFailureClassRecord {
+                        node_id: f.node_id.clone(),
+                        failure_class: f.failure_class.clone(),
+                        count: 0,
+                        latest_id: f.id,
+                    });
+                group.count += 1;
+                group.latest_id = group.latest_id.max(f.id);
+            }
+        }
+        groups.into_values().collect()
+    }
     fn snapshot(&self, now: f64, window: f64) -> ClusterLiveRaw {
         let mut presence: Vec<_> = self
             .presence
@@ -280,6 +320,7 @@ impl MockState {
             verifiers,
             recent_verifications,
             recent_completions,
+            ..Default::default()
         }
     }
     fn member(&self, id: i64) -> Option<GitHubMemberRecord> {
@@ -348,6 +389,49 @@ impl ClusterRepository for MockRepo {
     ) -> Result<ClusterLiveRaw, DataError> {
         self.read(|s| s.snapshot(now, online_window_seconds))
     }
+    async fn live_projection(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        private: bool,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.read(|s| {
+            let mut raw = s.snapshot(now, online_window_seconds);
+            raw.capacity = s.capacity.clone();
+            raw.contributions = s.contributions.clone();
+            raw.telemetry = s.telemetry.clone();
+            for task in &raw.tasks {
+                let nodes = s.nodes(&task.task_id, now);
+                if private {
+                    let failures = s.failures(&nodes);
+                    if !failures.is_empty() {
+                        raw.task_failures.insert(task.task_id.clone(), failures);
+                    }
+                }
+                if task.open_nodes > 0 {
+                    raw.task_nodes.insert(task.task_id.clone(), nodes);
+                }
+            }
+            if !private {
+                raw.capacity.build_details.clear();
+                for worker in raw.capacity.workers.values_mut() {
+                    worker.cooldown_reason = None;
+                    worker.cooldown_note = None;
+                    worker.selfcheck_due_at = None;
+                    worker.selfcheck_at = None;
+                    worker.selfcheck_result = None;
+                    worker.selfcheck_challenge = None;
+                }
+            }
+            if private {
+                raw.recent_notes = s.notes.clone();
+                raw.recent_notes
+                    .sort_by_key(|n| std::cmp::Reverse(n.note_id));
+                raw.recent_notes.truncate(20);
+            }
+            raw
+        })
+    }
 }
 #[async_trait]
 impl TaskRepository for MockRepo {
@@ -360,6 +444,13 @@ impl TaskRepository for MockRepo {
     }
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError> {
         self.read(|s| s.tasks.iter().find(|t| t.task_id == task_id).cloned())
+    }
+    async fn task_failure_history(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<TaskFailureClassRecord>, DataError> {
+        self.read(|s| s.failures(&s.nodes(task_id, now)))
     }
     async fn list_task_nodes(
         &self,

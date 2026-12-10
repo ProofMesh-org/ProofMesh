@@ -1,5 +1,7 @@
 use super::*;
 use async_trait::async_trait;
+use sqlx::Row;
+use std::collections::BTreeMap;
 
 #[async_trait]
 pub trait TaskRepository: Send + Sync {
@@ -9,6 +11,12 @@ pub trait TaskRepository: Send + Sync {
         filter: &TaskListFilter,
     ) -> Result<Vec<TaskSummaryRecord>, DataError>;
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError>;
+    async fn task_failure_history(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<TaskFailureClassRecord>, DataError>;
+
     async fn list_task_nodes(
         &self,
         task_id: &str,
@@ -28,6 +36,22 @@ impl TaskRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
+    async fn task_failure_history(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<TaskFailureClassRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = list(
+            &mut tx,
+            sqlx::query(FAILURE_HISTORY)
+                .bind([task_id].as_slice())
+                .bind(now),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let value = optional(&mut tx, sqlx::query(TASK).bind(task_id)).await?;
@@ -40,7 +64,11 @@ impl TaskRepository for PgRepositories {
         now: f64,
     ) -> Result<Vec<NodeSummaryRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = list(&mut tx, sqlx::query(NODES).bind(now).bind(task_id)).await?;
+        let value = list(
+            &mut tx,
+            sqlx::query(NODES).bind(now).bind([task_id].as_slice()),
+        )
+        .await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -63,6 +91,52 @@ pub(super) async fn summaries(
     rows.iter().map(TaskSummaryRecord::decode).collect()
 }
 
+pub(super) async fn live_details(
+    db: &mut PgConnection,
+    now: f64,
+    tasks: &[TaskSummaryRecord],
+    private: bool,
+) -> Result<
+    (
+        BTreeMap<String, Vec<NodeSummaryRecord>>,
+        BTreeMap<String, Vec<TaskFailureClassRecord>>,
+    ),
+    DataError,
+> {
+    let mut nodes = BTreeMap::new();
+    let mut failures = BTreeMap::new();
+    let open_tasks: Vec<_> = tasks
+        .iter()
+        .filter(|t| t.open_nodes > 0)
+        .map(|t| t.task_id.as_str())
+        .collect();
+    if !open_tasks.is_empty() {
+        for node in
+            list::<NodeSummaryRecord>(db, sqlx::query(NODES).bind(now).bind(open_tasks)).await?
+        {
+            nodes
+                .entry(node.task_id.clone())
+                .or_insert_with(Vec::new)
+                .push(node);
+        }
+    }
+    if private && !tasks.is_empty() {
+        let task_ids: Vec<_> = tasks.iter().map(|t| t.task_id.as_str()).collect();
+        for row in sqlx::query(FAILURE_HISTORY)
+            .bind(task_ids)
+            .bind(now)
+            .fetch_all(db)
+            .await?
+        {
+            failures
+                .entry(row.try_get::<String, _>("task_id")?)
+                .or_insert_with(Vec::new)
+                .push(TaskFailureClassRecord::decode(&row)?);
+        }
+    }
+    Ok((nodes, failures))
+}
+
 const TASK: &str = "
 SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
     dispatch_enabled, frozen_statement, imports, merged_source, merge_error, merge_version,
@@ -70,14 +144,22 @@ SELECT task_id, module_name, status, backend, owner_planner, co_planners, priori
 FROM tasks
 WHERE task_id = $1";
 
+// Match the open status visible to a reader after lease reclamation, without
+// changing leases. Historical versions remain available to the history API only.
+const FAILURE_HISTORY: &str = "
+SELECT n.task_id,n.node_id,c.failure_class,count(*) AS count,max(c.id) AS latest_id
+FROM negative_cache c JOIN nodes n ON n.node_id=c.node_id AND n.version=c.version
+WHERE n.task_id=ANY($1::text[]) AND (n.status='OPEN' OR (n.status='LEASED' AND n.lease_expires_at <= $2))
+GROUP BY n.task_id,n.node_id,c.failure_class ORDER BY n.task_id, n.node_id COLLATE \"C\", c.failure_class COLLATE \"C\"";
+
 const NODES: &str = "
 SELECT task_id, node_id, parent_node_id, statement, imports, depends_on, version,
     CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status, dispatch_paused,
     difficulty, min_tier, preferred_tier, claimed_by, model_id, model_family, harness,
     lease_expires_at, lease_epoch, seq
 FROM nodes
-WHERE task_id = $2
-ORDER BY seq";
+WHERE task_id = ANY($2::text[])
+ORDER BY task_id, seq";
 
 const SUMMARIES: &str = "
 WITH active AS (

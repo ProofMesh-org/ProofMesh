@@ -1,12 +1,13 @@
 """Contract and smoke tests for headless ProofMesh Engine general-purpose APIs."""
 
+import errno
 import hashlib
 import json
 import tempfile
 import threading
 import unittest
 import zipapp
-from contextlib import closing
+from contextlib import chdir, closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -133,7 +134,7 @@ class HeadlessApiContractTests(unittest.TestCase):
             # Legacy HTML and unconfigured client artifact routes return JSON 404
             for removed in ("/live", "/status", "/admin", "/join", "/join/form",
                             "/static/workbench/katex.min.js", "/install.sh", "/install.ps1",
-                            "/client.pyz", "/client.pyz.sha256"):
+                            "/client.pyz", "/client.pyz.sha256", "/client-bundle.json"):
                 status, headers, raw = _request(base + removed)
                 self.assertEqual(status, 404, removed)
                 self.assertIn("application/json", headers.get("Content-Type", ""))
@@ -190,6 +191,50 @@ class HeadlessApiContractTests(unittest.TestCase):
         finally:
             self._stop_server(schema_ctx, db, httpd, thread)
 
+    def test_client_artifacts_follow_release_switch_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "client"
+            source.mkdir()
+            bundles = {}
+            for release in ("previous", "new"):
+                artifacts = root / release
+                artifacts.mkdir()
+                (source / "__main__.py").write_text(f"print({release!r})\n", encoding="utf-8")
+                bundle = artifacts / "client.pyz"
+                zipapp.create_archive(source, bundle)
+                bundles[release] = bundle.read_bytes()
+                digest = hashlib.sha256(bundles[release]).hexdigest() + "\n"
+                (artifacts / "client.pyz.sha256").write_bytes(digest.encode("ascii"))
+
+            current = root / "current"
+            try:
+                current.symlink_to("previous", target_is_directory=True)
+            except NotImplementedError as exc:
+                self.skipTest(f"directory symlinks unavailable: {exc}")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314 or exc.errno in {errno.ENOSYS, errno.EOPNOTSUPP}:
+                    self.skipTest(f"directory symlinks unavailable: {exc}")
+                raise
+
+            # A relative setting stays anchored at Host startup.
+            with chdir(root):
+                schema_ctx, db, httpd, thread, base = self._start_server(client_artifacts_dir="current")
+            try:
+                for step, release in enumerate(("previous", "new", "previous")):
+                    with self.subTest(step=step, release=release):
+                        if step:
+                            current.unlink()
+                            current.symlink_to(release, target_is_directory=True)
+                        status, _, archive = _request(base + "/client.pyz")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(archive, bundles[release])
+                        status, _, digest = _request(base + "/client.pyz.sha256")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(digest.decode("ascii"), hashlib.sha256(archive).hexdigest() + "\n")
+            finally:
+                self._stop_server(schema_ctx, db, httpd, thread)
+
     def test_optional_client_artifacts_dir_and_maintenance_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             artifacts = Path(tmp, "artifacts")
@@ -244,6 +289,26 @@ class HeadlessApiContractTests(unittest.TestCase):
                 self.assertIn("text/plain", headers.get("Content-Type", ""))
                 downloaded_hash = hashlib.sha256(downloaded_bundle).hexdigest()
                 self.assertEqual(raw.decode("ascii"), downloaded_hash + "\n")
+
+                manifest_url = base + "/client-bundle.json"
+                status, headers, raw = _request(manifest_url)
+                self.assertEqual(status, 404)
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                self.assertIn("error", json.loads(raw))
+
+                manifest = {
+                    "schema": 1,
+                    "client_version": "2.15.0",
+                    "contract": {"min": 1, "max": 1},
+                    "files": {"client.pyz": {"sha256": downloaded_hash, "size": len(downloaded_bundle)}},
+                }
+                manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+                (artifacts / "client-bundle.json").write_bytes(manifest_bytes)
+
+                status, headers, raw = _request(manifest_url)
+                self.assertEqual(status, 200)
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                self.assertEqual(raw, manifest_bytes)
 
                 # Maintenance state (stored in PostgreSQL) returns JSON 503 even with Accept: text/html
                 set_maintenance_state(db, True)

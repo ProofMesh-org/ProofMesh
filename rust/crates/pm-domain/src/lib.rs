@@ -112,10 +112,14 @@ mod tests {
     }
 }
 
+mod account;
+mod planner;
 mod proof;
 mod queue;
 mod records;
 mod verifier;
+pub use account::*;
+pub use planner::*;
 pub use proof::*;
 pub use queue::*;
 pub use records::*;
@@ -142,4 +146,15 @@ mod record_tests {
 }
 
 mod workbench;
-pub use workbench::{TaskCatalogueEntry, TaskQuery, TaskSolvability};
+pub use workbench::{
+    MissingPrerequisite, ModuleSolvability, SolvabilityFailureHistory, TaskCatalogueEntry,
+    TaskQuery, TaskSolvability,
+};
+
+mod telemetry;
+pub use telemetry::*;
+
+mod contribution;
+pub use contribution::*;
+mod capacity;
+pub use capacity::*;

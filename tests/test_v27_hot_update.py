@@ -223,16 +223,23 @@ def test_cli_discovery_and_local_source(svc, monkeypatch, tmp_path, capsys):
     assert "requires" in capsys.readouterr().err
 
 
-def test_public_cache(svc, monkeypatch):
+@pytest.mark.parametrize("lease_released", [False, True])
+def test_public_cache(svc, monkeypatch, lease_released):
     keys, tokens = roster(peer="prover")
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     monkeypatch.setenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0.25")
     now = time.monotonic()
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
     calls = []
+    get_cluster_live = svc.get_cluster_live
+
     def snapshot(*, host_started_at, public):
         calls.append(public)
-        return {"text": keys["peer"] if public else "private", "serial": len(calls)}
+        data = {"text": keys["peer"] if public else "private", "serial": len(calls)}
+        if lease_released:
+            data.update(get_cluster_live(host_started_at=host_started_at, public=public))
+            data["online"]["provers"]["active_leased_nodes"] = 1
+        return data
     monkeypatch.setattr(svc, "get_cluster_live", snapshot)
     with team_server(svc, tokens) as base:
         def read(token=None):
@@ -265,7 +272,7 @@ def test_restart_preserves_worker_arguments(monkeypatch, tmp_path):
             assert "PYTHONPATH" not in child_env and child_env["PYTHONSAFEPATH"] == "1"
 
 
-def test_worker_cli_can_disable_configured_unsafe_host_l1(tmp_path, monkeypatch):
+def test_worker_cli_can_disable_configured_sandbox_external(tmp_path, monkeypatch):
     captured = {}
 
     class Stub:
@@ -283,13 +290,13 @@ def test_worker_cli_can_disable_configured_unsafe_host_l1(tmp_path, monkeypatch)
     Stub.stop_event.set()
     monkeypatch.setattr(worker, "VerifierWorker", Stub)
     path = tmp_path / "verifier.json"
-    path.write_text(json.dumps({"url": "http://localhost", "backend": "mock", "unsafe_host_l1": True}))
+    path.write_text(json.dumps({"url": "http://localhost", "backend": "mock", "sandbox_external": True}))
     if os.name != "nt":
         path.chmod(0o600)
     assert worker.main(["--config", str(path), "--no-auto-discover"]) == 0
-    assert captured["unsafe_host_l1"] is True
-    assert worker.main(["--config", str(path), "--no-auto-discover", "--no-unsafe-host-l1"]) == 0
-    assert captured["unsafe_host_l1"] is False
+    assert captured["sandbox_external"] is True
+    assert worker.main(["--config", str(path), "--no-auto-discover", "--no-sandbox-external"]) == 0
+    assert captured["sandbox_external"] is False
 
 
 def test_upgrade_timeout_does_not_wait_for_descendant_handles(monkeypatch, tmp_path):

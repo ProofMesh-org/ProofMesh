@@ -1,11 +1,13 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
+mod capacity;
+mod contribution;
 mod snapshot;
 pub mod tiers;
 use crate::{
     auth::{AuthContext, ReadRoute, StaticTokenConfig},
     DefaultHostService, HostService,
 };
-use pm_data::{ClusterRepository, DataError, SystemRepository, TaskRepository};
+use pm_data::{ClusterRepository, DataError, SystemRepository};
 use pm_domain::{DomainError, HealthStatus, RuntimeInfo, SchedulePolicyRecord};
 use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
@@ -177,7 +179,7 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
         Ok(result)
     }
 }
-impl<R: ClusterRepository + TaskRepository, S: SystemRepository> LiveService<R, S> {
+impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     /// Authenticated health response for the Phase 1 adapter. A dead pool is a service error.
     pub async fn health_for(&self, auth: &AuthContext) -> Result<Value, DomainError> {
         self.authorize(auth, ReadRoute::Health)?;
@@ -209,14 +211,24 @@ impl<R: ClusterRepository + TaskRepository, S: SystemRepository> LiveService<R, 
         let public = public || auth.verifier_only();
         let raw = self
             .repo
-            .cluster_live_snapshot(now, online_window_seconds)
+            .live_projection(now, online_window_seconds, !public)
             .await
             .map_err(DataError::into_domain)?;
         let mut tasks = Vec::with_capacity(raw.tasks.len());
         for task in &raw.tasks {
+            let nodes = raw
+                .task_nodes
+                .get(&task.task_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let failures = (!public).then(|| {
+                raw.task_failures
+                    .get(&task.task_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            });
             let entry =
-                crate::workbench::summary(&self.repo, task.clone(), now, self.evidence.as_ref())
-                    .await?;
+                crate::workbench::summary(task.clone(), nodes, self.evidence.as_ref(), failures);
             let t = &entry.task;
             let row = json!({
                 "task_id":t.task_id, "module_name":t.module_name, "status":t.status,
@@ -306,4 +318,11 @@ fn redact(value: &mut Value, secrets: &[String]) {
         Value::Object(o) => o.values_mut().for_each(|v| redact(v, secrets)),
         _ => (),
     }
+}
+
+// Decimal formatting rounds the original binary float, matching Python round(x, n).
+fn decimal_round(value: f64, places: usize) -> f64 {
+    format!("{value:.places$}")
+        .parse()
+        .expect("formatted float")
 }

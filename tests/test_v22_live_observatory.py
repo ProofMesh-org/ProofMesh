@@ -96,6 +96,8 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
     assert [r["ok"] for r in recent["recent_verifications"]] == [True, False]
     assert [(c["outcome"], c["member_key"]) for c in recent["recent_completions"]] == [("VERIFIED", "kim")]
     tasks = {t["task_id"]: t for t in data["tasks_summary"]}
+    assert tasks["done"]["solvability"]["ready"] and tasks["done"]["solvability"]["open_nodes"] == 0
+    assert tasks["done"]["solvability_tags"] == ["solvable"]
     assert tasks["planned"]["owner_planner"] == "alice" and tasks["done"]["verified_leaves"] == 1
 
 
@@ -301,3 +303,51 @@ def test_model_tier_catalog_is_scoped_to_authenticated_member(svc):
         lead_models = {name for tier in lead_catalog["tiers"].values() for name in tier["models"]}
         assert "proofmesh-b4-member-only" in ops_models
         assert "proofmesh-b4-member-only" not in lead_models
+
+
+def test_live_read_never_starts_write_transaction(svc, monkeypatch):
+    keys, tokens = roster(reader="planner")
+    issued = svc.redeem_invite(svc.create_invite()["code"], "dynamic")
+    svc.create_task(**task("stale"))
+    svc.claim_node("staleRoot", "absent", model_id="gpt-5.4")
+    with svc.db.transaction() as conn:
+        conn.execute("INSERT INTO github_policy(singleton) VALUES(1)")  # Also exercise legacy credential auditing.
+        conn.execute("UPDATE nodes SET lease_expires_at=0 WHERE node_id='staleRoot'")
+        conn.execute("UPDATE member_presence SET last_seen_at=0 WHERE member_key='absent'")
+
+    with team_server(svc, tokens, public_dashboard=True, public_live_cache_seconds=0) as base:
+        transaction = svc.db.transaction
+
+        modes = []
+
+        def read_only(write=True, **kwargs):
+            modes.append(write)
+            assert write is False, "live request entered a write transaction"
+            return transaction(write=False, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(svc.db, "transaction", read_only)
+            for data in (svc.get_cluster_live(), snapshot(base), snapshot(base, keys["reader"]),
+                         snapshot(base, issued["token"])):
+                assert data["outcomes"]["leased_nodes"] == 0
+                assert data["outcomes"]["open_nodes"] == 1
+                assert data["online"]["provers"]["active_leased_nodes"] == 0
+                assert data["online"]["provers"]["count"] == 0
+            assert modes and not any(modes)
+            with svc.db.transaction(write=False) as conn:
+                assert conn.execute("SELECT status FROM nodes WHERE node_id='staleRoot'").fetchone()[0] == "LEASED"
+
+
+def test_background_reconciliation_skips_busy_schema_then_persists_expiry(svc):
+    svc.create_task(**task("expired"))
+    svc.claim_node("expiredRoot", "absent", model_id="gpt-5.4")
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET lease_expires_at=0 WHERE node_id='expiredRoot'")
+    with closing(ProofMeshDB(svc.db.dsn, schema=svc.db.schema)) as peer:
+        with svc.db.transaction() as conn:
+            server.reclaim_expired_if_idle(peer)
+            assert conn.execute("SELECT status FROM nodes WHERE node_id='expiredRoot'").fetchone()[0] == "LEASED"
+        server.reclaim_expired_if_idle(peer)
+        with svc.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM nodes WHERE node_id='expiredRoot'").fetchone()[0] == "OPEN"
+            assert conn.execute("SELECT outcome FROM contribution_sessions").fetchone()[0] == "EXPIRED"

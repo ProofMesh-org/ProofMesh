@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from typing import NamedTuple
 
 from . import broadcasts
-from .attribution import normalize_model_id
+from .attribution import normalize_harness, normalize_model_id
 from .invites import clean_peer_text, digest, member_identifier, member_roles, static_token_map, string
 from .merger import obligation
 from .model_tiers import SKELETON_ONLY_TIERS, classify_model
@@ -150,11 +150,28 @@ def current(row):
         raise ValueError("exploration disabled or target changed")
 
 
-def event(conn, row, agent, kind, content="", *, target=None, source=None, decision=None, candidate=None, tokens_used=None):
+def event(conn, row, agent, kind, content="", *, target=None, source=None, decision=None,
+          candidate=None, tokens_used=None, model_id=None, harness=None):
+    member = participant(agent)
+    # A member can run several agents. Prefer the attribution frozen for this
+    # lease epoch over a heartbeat from a different agent of the same member.
+    claim = conn.execute("""SELECT model_id,harness FROM exploration_events
+        WHERE work_id=? AND epoch=? AND operator=? AND kind='claimed' LIMIT 1""",
+        (row["work_id"], row["epoch"], member)).fetchone()
+    presence = conn.execute("SELECT model_id,harness FROM member_presence WHERE member_key=?",
+                            (member,)).fetchone()
+
+    def attributed(explicit, field):
+        return next((v.strip() for v in (explicit, claim and claim[field], presence and presence[field])
+                     if isinstance(v, str) and v.strip() and v.strip().lower() != "unknown"), "unknown")
+
+    model = normalize_model_id(attributed(model_id, "model_id"))
+    client = normalize_harness(attributed(harness, "harness"))
     return conn.execute("""INSERT INTO exploration_events
-        (work_id,operator,agent,epoch,kind,content,target_work,source_event,decision_id,candidate,tokens_used,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING event_id""", (row["work_id"], participant(agent), agent, row["epoch"],
-        kind, content, target, source, decision, candidate, tokens_used, time.time())).lastrowid
+        (work_id,operator,agent,epoch,kind,content,target_work,source_event,decision_id,candidate,
+         tokens_used,model_id,harness,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING event_id""", (row["work_id"], member, agent, row["epoch"],
+        kind, content, target, source, decision, candidate, tokens_used, model, client, time.time())).lastrowid
 
 
 def subtree_target(conn, row, node_id):
@@ -540,16 +557,16 @@ class ExplorationService:
                          (f"local:{row['work_id']}:{claim['epoch']}", row["work_id"], claim["epoch"],
                           claim["operator"], "", self._handoff_until(conn, row, claim)))
 
-    def claim_exploration(self, work_id, agent_id, available_minutes=None, token_budget=None, *, model_id="unknown"):
+    def claim_exploration(self, work_id, agent_id, available_minutes=None, token_budget=None, *, model_id="unknown", harness=None):
         member = participant(agent_id)
         with self.db.transaction() as conn:
             check_credential(conn, member)
             tier = self._exploration_claim_tier(model_id)
             if tier in SKELETON_ONLY_TIERS:
                 raise PermissionError(f"exploration requires model tier B or higher (got {tier})")
-            return self._claim_order(conn, work_id, agent_id, member, available_minutes)
+            return self._claim_order(conn, work_id, agent_id, member, available_minutes, model_id, harness)
 
-    def claim_next_exploration(self, agent_id, task_id=None, *, model_id="unknown"):
+    def claim_next_exploration(self, agent_id, task_id=None, *, model_id="unknown", harness=None):
         member = participant(agent_id)
         self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
@@ -563,7 +580,7 @@ class ExplorationService:
             rows = self._open_orders(conn, member, task_id or schedule["task_id"])
             for row in rows:
                 try:
-                    lease = self._claim_order(conn, row["work_id"], agent_id, member, None)
+                    lease = self._claim_order(conn, row["work_id"], agent_id, member, None, model_id, harness)
                 except OperatorResearchLimit:
                     return {"dispatched": False, "reason": "operator_research_concurrency_limit"}
                 except UnavailableOrder:
@@ -607,7 +624,7 @@ class ExplorationService:
         minutes = row["minutes"] if available_minutes is None else integer(available_minutes, "available_minutes", row["minutes"])
         return row, now, minutes
 
-    def _claim_order(self, conn, work_id, agent_id, member, available_minutes):
+    def _claim_order(self, conn, work_id, agent_id, member, available_minutes, model_id, harness):
         row, now, minutes = self._order_terms(conn, work_id, member, available_minutes)
         if not broadcasts.permits(broadcasts.policy(conn), row["task_id"]):
             raise ValueError("global schedule blocks new exploration claims")
@@ -628,7 +645,7 @@ class ExplorationService:
         conn.execute("""INSERT INTO exploration_grants VALUES(?,?,?,?,?,?)""",
                      (digest(secret), work_id, claimed["epoch"], member, parent_secret.get() or "",
                       expires + HANDOFF_GRACE_SECONDS))
-        event(conn, claimed, agent_id, "claimed", json.dumps({"deadline": deadline}))
+        event(conn, claimed, agent_id, "claimed", json.dumps({"deadline": deadline}), model_id=model_id, harness=harness)
         return {"work_id": work_id, "task_id": row["task_id"], "node_id": row["node_id"], "version": row["version"],
                 "epoch": claimed["epoch"], "expires_at": expires, "token_budget": None,
                 "delegation_token": secret if parent_secret.get() else None}
@@ -796,7 +813,7 @@ class ExplorationService:
                         "peer_policy": PEER_POLICY}
 
     def publish_exploration(self, work_id, agent_id, epoch, content, category="conjecture",
-                            target_work=None, source_event=None, obstacle=None, tokens_used=None):
+                            target_work=None, source_event=None, obstacle=None, tokens_used=None, *, model_id=None, harness=None):
         member = participant(agent_id)
         integer(epoch, "epoch", 2**63 - 1)
         content = text_field(content, "content")
@@ -818,7 +835,8 @@ class ExplorationService:
                 if self._handoff_until(conn, row, claimed) <= time.time():
                     raise PermissionError("final handoff window expired")
                 account_tokens(conn, row, epoch, tokens_used)
-                return {"event_id": event(conn, {**row, "epoch": epoch}, agent_id, "handoff", content, tokens_used=tokens_used)}
+                return {"event_id": event(conn, {**row, "epoch": epoch}, agent_id, "handoff", content, tokens_used=tokens_used,
+                                          model_id=model_id, harness=harness)}
             self._require_exploration_holder(conn, row, agent_id, epoch)
             account_tokens(conn, row, epoch, tokens_used)
             recipient = work(conn, target_work) if target_work is not None else None
@@ -843,7 +861,8 @@ class ExplorationService:
                     VALUES(?,?,?,?) ON CONFLICT(task_id,node_id,version,obstacle) DO UPDATE SET obstacle=excluded.obstacle
                     RETURNING decision_id,resolved_by""", (row["task_id"], row["node_id"], row["version"], key)).fetchone()
                 decision = decision_row["decision_id"]
-            eid = event(conn, row, agent_id, category, content, target=target_work, source=source_event, decision=decision, tokens_used=tokens_used)
+            eid = event(conn, row, agent_id, category, content, target=target_work, source=source_event, decision=decision,
+                        tokens_used=tokens_used, model_id=model_id, harness=harness)
             if (decision is not None and recipient is not None and recipient["work_id"] != work_id
                     and current_target(recipient) and recipient["status"] == "LEASED"
                     and recipient["lease_expires_at"] > time.time()):

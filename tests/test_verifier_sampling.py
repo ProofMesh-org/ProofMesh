@@ -16,7 +16,7 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.verifier import VerifyResult
 from proofmesh.verifier_health import HealthPolicy
 from proofmesh.verifier_pool import RemoteVerifier, verification_requester
-from test_verifier_admission import BASELINE, IMAGE, CAPABLE_INVENTORY, _policy
+from test_verifier_admission import BASELINE, IMAGE, CAPABLE_INVENTORY, _admit, _policy
 
 
 SOURCE = "theorem proofMeshCheck : True := by trivial\n"
@@ -220,8 +220,8 @@ def test_three_divergences_trip_and_revoke_session_and_lease(db):
     ready(pool, "shared", trusted=False, member="alice", max_concurrency=2)
     ready(pool)
     with db.transaction() as conn:
-        conn.execute("""INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,image,expires_at)
-            VALUES('session','alice','shared','shared','baseline','image',?)""", (time.time() + 100,))
+        conn.execute("""INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,expires_at)
+            VALUES('session','alice','shared','basic','baseline',?)""", (time.time() + 100,))
     for index in range(3):
         insert_draft(db, job_id=f"shared-{index}")
         complete(pool, db, f"shared-{index}", "shared", trusted=False, member="alice")
@@ -271,44 +271,6 @@ def test_env_fault_window_only_counts_last_twenty_attempts(db):
     assert health["tripped_at"] is None
 
 
-def test_cooldown_requires_fresh_probe_before_readmission(db, tmp_path):
-    policy = dict(baseline={"lean_toolchain": "leanprover/lean4:v4.36.0", "lake_manifest_sha256": "a" * 64,
-                            "goldbach_commit": "b" * 40},
-                  images=["verifier@sha256:" + "c" * 64])
-    policy_path = tmp_path / "policy.json"
-    policy_path.write_text(json.dumps(policy))
-    pool = RemoteVerifier(db, "lean", shared_sampling_rate=0, admission_policy=policy_path)
-    pool.record_heartbeat("shared", trusted=False, backend="lean", member_id="alice", worker_version="2.11.0",
-                          capabilities={"kinds": ["L1"], "toolchain": "leanprover/lean4:v4.36.0", "modules": ["Std"]})
-    with db.transaction() as conn:
-        conn.execute("""INSERT INTO verifier_member_circuits(member_id,tripped_at,cooldown_until,probe_pending,reason)
-            VALUES('alice',?,?,1,'confirmed divergence')""", (time.time(), time.time() + 100))
-    evidence = dict(tier="shared", baseline_id=pool.policy().baseline_id, image=policy["images"][0],
-                    probes=dict.fromkeys(("mathlib", "grh", "community"), True))
-    with pytest.raises(PermissionError, match="cooldown"):
-        pool.admit("alice", "shared", **evidence)
-    with db.transaction() as conn:
-        conn.execute("UPDATE verifier_member_circuits SET cooldown_until=? WHERE member_id='alice'", (time.time() - 1,))
-    with pytest.raises(PermissionError, match="fresh Host admission challenge"):
-        pool.admit("alice", "shared", challenge_id="forged", **evidence)
-    challenge = pool.admission_challenge("alice", "shared", baseline_id=evidence["baseline_id"], image=evidence["image"])
-    assert challenge and challenge["challenge_id"]
-    with pytest.raises(PermissionError, match="fresh Host admission challenge"):
-        pool.admit("alice", "shared", challenge_id="stale", **evidence)
-    with pytest.raises(PermissionError, match="challenge-bound compiler probe evidence"):
-        pool.admit("alice", "shared", challenge_id=challenge["challenge_id"], **evidence)
-    probe_evidence = dict(nonce=challenge["challenge_id"], source_sha256=challenge["probe"]["source_sha256"],
-                          registry_image=evidence["image"], image_id="sha256:" + "9" * 64,
-                          ok=True, compiler_checked=True,
-                          execution_class=None, diagnostic_sha256=hashlib.sha256(b"").hexdigest())
-    assert probe_evidence["registry_image"] != probe_evidence["image_id"]
-    grant = pool.admit("alice", "shared", challenge_id=challenge["challenge_id"],
-                       **{**evidence, "probes": probe_evidence})
-    assert grant["session"]
-    with db.transaction(write=False) as conn:
-        assert conn.execute("SELECT probe_pending,cooldown_until,challenge_id FROM verifier_member_circuits WHERE member_id='alice'").fetchone()[:] == (0, None, None)
-
-
 def test_quorum_consensus_precedes_cache_write_and_hit(db, tmp_path):
     pool = lean_pool(db, tmp_path, replicas=2)
     ready_lean(pool, "one", "alice")
@@ -355,7 +317,7 @@ def test_unpinned_environment_neither_caches_nor_blames_replay(db, tmp_path):
     pool = lean_pool(db, tmp_path)
     ready_lean(pool, "trusted", None)
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_image}','null'::jsonb)::text
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_baseline_id}','null'::jsonb)::text
             WHERE worker_id='trusted'""")
     with ThreadPoolExecutor(1) as clients:
         pending = clients.submit(pool.verify, SOURCE, SIGNATURE)
@@ -370,7 +332,7 @@ def test_unpinned_environment_neither_caches_nor_blames_replay(db, tmp_path):
     pool.record_heartbeat("shared", trusted=False, backend="lean", member_id="alice", worker_version="2.12.0",
                           capabilities={**CAPABLE_INVENTORY, "kinds": ["L1"]})
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_image}','null'::jsonb)::text
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_baseline_id}','null'::jsonb)::text
             WHERE worker_id='shared'""")
         conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,allow_sorry,
             created_at,trust_tier,preferred_member_id,baseline_id) VALUES('unpinned','L1','lean',?,?,1,?,'DRAFT','alice',?)""",
@@ -436,8 +398,8 @@ def test_member_circuit_aggregates_rotating_worker_ids_and_blocks_admission(db, 
         circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id='alice'").fetchone()
     assert circuit["probe_pending"] == 1
     with pytest.raises(PermissionError, match="cooldown"):
-        pool.admit("alice", "worker-5", tier="shared", baseline_id=pool.policy().baseline_id, image=IMAGE,
-                   probes=dict.fromkeys(("mathlib", "grh", "community"), True))
+        _admit(pool, "alice", "worker-5", tier="basic", baseline_id=pool.policy().baseline_id,
+               probes=dict.fromkeys(pool.policy().probes, True))
     assert pool.claim_job("worker-5", trusted=False, backend="lean", member_id="alice", only_own=True)["job"] is None
 
 
@@ -470,17 +432,17 @@ def test_pinned_replay_rejects_changed_trusted_environment(db, tmp_path):
     complete(pool, db, "pinned", "shared", VerifyResult(True, True, [], "", "", 1, None, "lean", True),
              trusted=False, member="alice")
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_image}',to_jsonb(?::text))::text WHERE worker_id='trusted'""",
-                     ("other@sha256:" + "f" * 64,))
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_baseline_id}',to_jsonb(?::text))::text WHERE worker_id='trusted'""",
+                     ("f" * 64,))
     assert pool.claim_job("trusted", trusted=True, backend="lean")["job"] is None
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_image}',to_jsonb(?::text))::text WHERE worker_id='trusted'""",
-                     (IMAGE,))
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_baseline_id}',to_jsonb(?::text))::text WHERE worker_id='trusted'""",
+                     (pool.policy().baseline_id,))
     ready_lean(pool, "trusted", None)
     assert pool.claim_job("trusted", trusted=True, backend="lean")["job"]["sample_of_job_id"] == "pinned"
 
 
-def test_cache_uses_lease_bound_image_id_not_latest_heartbeat(db, tmp_path):
+def test_cache_uses_lease_bound_baseline_not_latest_heartbeat(db, tmp_path):
     pool = lean_pool(db, tmp_path)
     ready_lean(pool, "trusted", None)
     with ThreadPoolExecutor(1) as clients:
@@ -488,8 +450,8 @@ def test_cache_uses_lease_bound_image_id_not_latest_heartbeat(db, tmp_path):
         wait_for_jobs(db)
         job = pool.claim_job("trusted", trusted=True, backend="lean")["job"]
         with db.transaction() as conn:
-            conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{l1_image_id}',to_jsonb(?::text))::text
-                WHERE worker_id='trusted'""", ("sha256:" + "e" * 64,))
+            conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_baseline_id}',to_jsonb(?::text))::text
+                WHERE worker_id='trusted'""", ("f" * 64,))
         pool.complete_job(job["job_id"], "trusted", job["lease_epoch"],
                           asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True,
                           environment_verified=True, environment_fingerprint=job["environment_fingerprint"])
@@ -497,8 +459,8 @@ def test_cache_uses_lease_bound_image_id_not_latest_heartbeat(db, tmp_path):
     with db.transaction(write=False) as conn:
         options = conn.execute("SELECT canonical_lean_options FROM verification_result_cache").fetchone()[0]
         lease_pin = conn.execute("SELECT environment_pin FROM verification_attempts WHERE job_id=?", (job["job_id"],)).fetchone()[0]
-    assert json.loads(options)["environment_pin"]["image_id"] == IMAGE.partition("@")[2]
-    assert json.loads(lease_pin)["image_id"] == IMAGE.partition("@")[2]
+    assert json.loads(options)["environment_pin"]["baseline_id"] == pool.policy().baseline_id
+    assert json.loads(lease_pin)["baseline_id"] == pool.policy().baseline_id
 
 
 def test_distinct_pinned_import_builds_do_not_share_cache(db, tmp_path):
@@ -521,7 +483,7 @@ def test_distinct_pinned_import_builds_do_not_share_cache(db, tmp_path):
     assert json.loads(pins[0])["module_builds"] == [refs[0]]
     assert json.loads(pins[1])["module_builds"] == [refs[1]]
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{l1_image_id}','null'::jsonb)::text
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_baseline_id}','null'::jsonb)::text
             WHERE worker_id='one'""")
         row = conn.execute("SELECT * FROM verifier_workers WHERE worker_id='one'").fetchone()
     assert _worker_environment_pin(row, dict(backend="lean", kind="L1", baseline_id=pool.policy().baseline_id,
@@ -601,7 +563,7 @@ def test_unconfirmed_lean_execution_skips_cache(db, tmp_path):
         pending = clients.submit(pool.verify, SOURCE, SIGNATURE)
         wait_for_jobs(db)
         job = pool.claim_job("trusted", trusted=True, backend="lean")["job"]
-        assert job["environment_fingerprint"]["image_id"] == IMAGE.partition("@")[2]
+        assert job["environment_fingerprint"]["baseline_id"] == pool.policy().baseline_id
         pool.complete_job(job["job_id"], "trusted", job["lease_epoch"],
                           asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True,
                           environment_verified=False, environment_fingerprint=job["environment_fingerprint"])
@@ -611,7 +573,7 @@ def test_unconfirmed_lean_execution_skips_cache(db, tmp_path):
 
 
 @pytest.mark.parametrize("trusted", [True, False], ids=["trusted-cache", "shared-sampling"])
-def test_normal_docker_l1_confirms_lease_environment(db, tmp_path, monkeypatch, trusted):
+def test_normal_lean_l1_confirms_lease_environment(db, tmp_path, monkeypatch, trusted):
     import proofmesh.verifier as verifier_module
     import proofmesh.worker as worker_module
 
@@ -624,30 +586,31 @@ def test_normal_docker_l1_confirms_lease_environment(db, tmp_path, monkeypatch, 
                           capabilities={**inventory, "kinds": ["L1"], "modules_image": IMAGE,
                                         "l1_image_id": image_id, "modules_baseline_id": pool.policy().baseline_id})
     monkeypatch.setattr(verifier_module.shutil, "which", lambda executable, **kwargs: executable)
+    monkeypatch.setattr(verifier_module.Verifier, "resolve_compile_sandbox", lambda self: "docker")
     worker = worker_module.VerifierWorker("http://127.0.0.1:1", token="token", worker_id="worker", backend="lean",
                                           l1_sandbox="docker", l1_image=IMAGE, project_dir=tmp_path)
     compiled_image = "proofmesh-mathlib:local"
     monkeypatch.setattr(worker.verifier, "compilation_image", lambda image: compiled_image)
 
-    def inspect_image(image):
-        assert image == compiled_image
+    def inspect_image(verifier):
+        # The local workspace identity replaces the sibling-image digest.
+        assert verifier is worker.verifier
         return image_id
 
-    def scan_image(image):
-        assert image == image_id
+    def scan_image(verifier):
+        assert verifier is worker.verifier
         return inventory
 
     def compile_in_docker(command, *, output, **kwargs):
-        assert command[:2] == ["docker", "run"]
-        assert image_id in command
+        assert command[:3] == ["lake", "env", "lean"] and kwargs["local"] is True
         if trusted:
             output.write(b"'proofMeshCheck' does not depend on any axioms\n")
         else:
             output.write(f'"{verifier_module.LEAN_START_MARKER}" : String\n'.encode())
         return 0, None
 
-    monkeypatch.setattr(worker_module, "local_image_id", inspect_image)
-    monkeypatch.setattr(worker_module, "image_inventory", scan_image)
+    monkeypatch.setattr(worker_module, "local_environment_id", inspect_image)
+    monkeypatch.setattr(worker_module, "local_inventory", scan_image)
     monkeypatch.setattr(verifier_module, "run_compiler", compile_in_docker)
     source = "import Mathlib\n" + SOURCE
 
@@ -660,7 +623,7 @@ def test_normal_docker_l1_confirms_lease_environment(db, tmp_path, monkeypatch, 
         wait_for_jobs(db)
         job = pool.claim_job("worker", trusted=trusted, backend="lean", member_id="alice", only_own=not trusted)["job"]
         assert job["overlay_profile"] is None and not job["required_modules"]
-        assert job["environment_fingerprint"]["image_id"] == image_id
+        assert job["environment_fingerprint"]["baseline_id"] == pool.policy().baseline_id
         receipt = worker._verification_result(job)
         assert receipt["result"]["ok"], receipt["result"]
         assert receipt["environment_verified"] is True
@@ -690,11 +653,10 @@ def test_worker_rejects_execution_environment_drift(monkeypatch, platform_name):
                                           l1_sandbox="none", unsafe_host_l1=True)
     assert worker.verifier.active_sandbox == "none"
     monkeypatch.setattr(worker, "_job_overlays", lambda job, stack: ([], "sha256:" + "1" * 64))
-    monkeypatch.setattr(worker_module, "image_inventory", lambda image_id: {
+    monkeypatch.setattr(worker_module, "local_inventory", lambda *args, **kwargs: {
         "toolchain": BASELINE["lean_toolchain"], "module_builds": []})
     monkeypatch.setattr(worker, "_verify_job", lambda job: pytest.fail("drifted environment reached Lean"))
     job = dict(kind="L1", backend="lean", baseline_id="baseline", environment_fingerprint={
-        "toolchain": BASELINE["lean_toolchain"], "image": IMAGE, "image_id": "sha256:" + "2" * 64,
-        "baseline_id": "baseline", "module_builds": []})
+        "toolchain": BASELINE["lean_toolchain"] + "-drifted", "baseline_id": "baseline", "module_builds": []})
     with pytest.raises(ValueError, match="lease-bound fingerprint"):
         worker._execute(job)

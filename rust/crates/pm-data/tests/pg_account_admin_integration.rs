@@ -1,0 +1,273 @@
+//! Phase 4 PostgreSQL 16 integration tests for `SchemaMigrationRepository` and
+//! `AccountAdminRepository` against the canonical Python-bootstrapped schema.
+
+use pm_data::{
+    AccountAdminRepository, ClusterRepository, DataError, PgPoolConfig, PgPoolHandle,
+    PgRepositories, SchemaMigrationRepository,
+};
+use pm_domain::*;
+use std::{
+    env,
+    path::Path,
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+async fn exercise_account_admin(config: PgPoolConfig) {
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let repo = PgRepositories::new(pool.clone());
+
+    // 1. Schema migrations table was populated by Python ProofMeshDB bootstrap
+    let migrations = repo.list_recorded_migrations().await.unwrap();
+    assert!(
+        migrations
+            .iter()
+            .any(|m| m.version == SCHEMA_MIGRATION_BASELINE_VERSION
+                && m.name == SCHEMA_MIGRATION_BASELINE_NAME),
+        "baseline migration row must be present"
+    );
+    assert!(
+        migrations
+            .iter()
+            .any(|m| m.version == 1 && !m.checksum.is_empty()),
+        "ordered migration 1 with SHA-256 checksum must be present"
+    );
+
+    // 2. Maintenance toggle round-trips with ClusterRepository::maintenance()
+    let m = repo.set_maintenance(true, 1234.5).await.unwrap();
+    assert!(m.enabled);
+    assert_eq!(repo.maintenance().await.unwrap(), m);
+    let m_off = repo.set_maintenance(false, 1235.5).await.unwrap();
+    assert!(!m_off.enabled);
+
+    // 3. Prover instances lifecycle (auto-slot 1, scale to 2, attach, pulse, revoke)
+    let raw = repo
+        .prover_snapshot_raw("Ada", "Ada:prover-1-0001", true, 2000.0)
+        .await
+        .unwrap();
+    assert_eq!(raw.instances.len(), 1);
+    assert_eq!(raw.instances[0].slot, 1);
+
+    repo.prover_configure(
+        "Ada",
+        &ProverConfigureCommand::Count(2),
+        "Ada:prover-1-0001",
+        &["Ada:prover-2-0002".into()],
+    )
+    .await
+    .unwrap();
+
+    let attached_agent = repo
+        .prover_attach(
+            "Ada",
+            "issuer_1",
+            1,
+            "Ada:prover-1-0001",
+            "sess_hash_1",
+            2001.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(attached_agent, "Ada:prover-1-0001");
+
+    // Double attach while online rejected with Conflict
+    let double_err = repo
+        .prover_attach(
+            "Ada",
+            "issuer_2",
+            1,
+            "Ada:prover-1-0001",
+            "sess_hash_2",
+            2010.0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(double_err, DataError::Conflict(_)));
+
+    // Pulse active session
+    let beat = repo
+        .prover_pulse("sess_hash_1", false, 2020.0)
+        .await
+        .unwrap();
+    assert!(!beat.stop);
+    assert!(beat.enabled);
+
+    // Revoke with CAS on session_hash
+    assert!(matches!(
+        repo.prover_revoke("Ada", &attached_agent, "wrong_hash", 2025.0)
+            .await
+            .unwrap_err(),
+        DataError::Conflict(_)
+    ));
+    repo.prover_revoke("Ada", &attached_agent, "sess_hash_1", 2026.0)
+        .await
+        .unwrap();
+
+    // 4. Invites -> redeem -> promote trust -> revoke member token
+    let inv = repo
+        .create_invite(&InsertInviteParams {
+            invite_id: "inv_0001".into(),
+            code_hash: "code_hash_0001".into(),
+            code_hint: "pmi_00…0001".into(),
+            role: "planner".into(),
+            roles: vec!["planner".into()],
+            max_uses: 1,
+            expires_at: Some(5000.0),
+            created_by: Some("admin".into()),
+            created_at: 2100.0,
+            note: "pg test".into(),
+        })
+        .await
+        .unwrap();
+    assert!(inv.active);
+
+    let redeemed = repo
+        .redeem_invite(&RedeemInviteDbParams {
+            code_hash: "code_hash_0001".into(),
+            member_id: "Euler_PG".into(),
+            requested_roles: Some(vec!["planner".into(), "verifier".into()]),
+            reserved_members: vec![],
+            token_id: "tok_0001".into(),
+            token_hash: "tok_hash_0001".into(),
+            token_hint: "pm_000…0001".into(),
+            now: 2110.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(redeemed.role, "planner");
+    assert_eq!(redeemed.roles, vec!["draft_verifier", "planner"]);
+
+    let promoted = repo
+        .set_member_token_trusted("tok_0001", true, 2120.0)
+        .await
+        .unwrap();
+    assert_eq!(promoted.roles, vec!["planner", "trusted_verifier"]);
+
+    let revoked_tok = repo.revoke_member_token("tok_0001", 2130.0).await.unwrap();
+    assert!(!revoked_tok.active);
+
+    // 5. GitHub OAuth flow (single-use) & session lifecycle
+    repo.create_github_flow("state_h1", "verifier_pkce_1", 2200.0, 2800.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.consume_github_flow("state_h1", 2210.0)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("verifier_pkce_1")
+    );
+    assert!(repo
+        .consume_github_flow("state_h1", 2211.0)
+        .await
+        .unwrap()
+        .is_none());
+
+    repo.create_github_session("gh_sess_1", 99, "euler-gh", 2220.0, 5000.0)
+        .await
+        .unwrap();
+    assert!(repo.delete_github_session("gh_sess_1").await.unwrap());
+    assert!(!repo.delete_github_session("gh_sess_1").await.unwrap());
+
+    // 6. Global notice publish (idempotent) + revoke
+    let notice = repo
+        .publish_global_notice(&PublishNoticeDbParams {
+            publisher: "admin".into(),
+            request_key: "pg-rk-1".into(),
+            body: "Maintenance soon".into(),
+            audience: "human".into(),
+            level: "info".into(),
+            public: true,
+            action: "inform".into(),
+            task_id: None,
+            starts_at: Some(2300.0),
+            expires_at: None,
+            deadline: None,
+            now: 2300.0,
+        })
+        .await
+        .unwrap();
+    let notice_dup = repo
+        .publish_global_notice(&PublishNoticeDbParams {
+            publisher: "admin".into(),
+            request_key: "pg-rk-1".into(),
+            body: "Maintenance soon".into(),
+            audience: "human".into(),
+            level: "info".into(),
+            public: true,
+            action: "inform".into(),
+            task_id: None,
+            starts_at: Some(2300.0),
+            expires_at: None,
+            deadline: None,
+            now: 2305.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(notice.id, notice_dup.id);
+    assert_eq!(
+        repo.revoke_global_notice(notice.id, "admin", 2310.0)
+            .await
+            .unwrap(),
+        notice.id
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn postgres_phase4_account_admin_contract() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping Phase 4 PostgreSQL contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+    let schema = format!(
+        "pm_phase4_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let config = PgPoolConfig {
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..PgPoolConfig::new(dsn).with_schema(schema.clone())
+    };
+    const BOOTSTRAP: &str = "
+import os, sys
+from proofmesh.db import ProofMeshDB
+ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
+";
+    let result = tokio::spawn(async move {
+        let status =
+            Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
+                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .arg("-c")
+                .arg(BOOTSTRAP)
+                .arg(config.schema.as_ref().unwrap())
+                .status()
+                .expect("launch Python schema bootstrapper");
+        assert!(status.success(), "canonical schema bootstrap failed");
+        let schema_name = config.schema.clone().unwrap();
+        exercise_account_admin(config).await;
+        eprintln!("Verified Phase 4 PostgreSQL 16 contract against schema {schema_name}");
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}

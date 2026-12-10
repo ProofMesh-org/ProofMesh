@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import broadcasts, migrations
+from . import broadcasts, goldbach_policy, migrations
 from .attribution import canonical_member
 from .pg import (
     PG_HELPER_FUNCTIONS,
@@ -373,6 +373,8 @@ class ProofMeshDB:
             # Ordered migrations for databases created by an older build; a fresh
             # schema already has the current DDL and survives them untouched.
             applied_migrations = migrations.apply_pending(conn)
+            if self.path is not None:
+                goldbach_policy.import_legacy_settings(conn, self.path)
             if applied_migrations:
                 # A migration may have reshaped a table a trigger references, so
                 # refresh the trigger definitions against the final shape.

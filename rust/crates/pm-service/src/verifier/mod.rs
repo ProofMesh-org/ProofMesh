@@ -442,13 +442,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 .ok_or_else(|| {
                     DomainError::Forbidden("certificate admission expired or unknown".into())
                 })?;
-            if grant.tier != "advanced"
+            if grant.tier != "heavy"
                 || grant.worker_id != worker.worker_id
                 || grant.baseline_id != input.baseline_id
                 || worker.member_id.as_deref() != Some(grant.member_id.as_str())
             {
                 return Err(DomainError::Forbidden(
-                    "advanced admission grant does not match worker or baseline".into(),
+                    "heavy admission grant does not match worker or baseline".into(),
                 ));
             }
         }

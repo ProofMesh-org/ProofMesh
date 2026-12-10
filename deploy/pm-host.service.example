@@ -1,0 +1,34 @@
+[Unit]
+Description=ProofMesh Rust Host (gray rollout in front of the Python Host)
+Wants=network-online.target
+# Order after PostgreSQL when its local unit is also starting (or proofmesh.service
+# via a drop-in if desired).
+After=network-online.target postgresql.service
+
+[Service]
+User=proofmesh
+Group=proofmesh
+# pm-host has no command-line flags: everything comes from this file.
+# Restart the unit after editing it; there is no reload signal.
+EnvironmentFile=/etc/proofmesh/pm-host.env
+# Standalone Rust binary path, kept outside the Python venv symlink
+# `/opt/proofmesh/current` so `proofmesh-host-upgrade` does not swap it out.
+# Point this at wherever `pm-host` is installed (e.g. /opt/proofmesh/bin/pm-host).
+ExecStart=/opt/proofmesh/bin/pm-host
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# Both PostgreSQL and the fallback upstream are reached over TCP on loopback.
+# Add AF_UNIX here if PROOFMESH_DATABASE_URL uses a unix socket.
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

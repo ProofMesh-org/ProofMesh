@@ -7,9 +7,11 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 pm-domain.workspace = true
 pm-data.workspace = true
+regex-automata = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

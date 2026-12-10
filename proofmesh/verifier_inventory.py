@@ -1,31 +1,26 @@
-"""Lean and Docker module inventory scanning.
+"""Lean module inventory scanning in the Worker's own project.
 
-This module owns the subprocess/container half of the verifier module metadata.
-It imports the local compiler helpers, so Host code that only needs module
-metadata must import :mod:`proofmesh.verifier_modules` instead.
+This module owns the subprocess half of the verifier module metadata: it scans
+the Lake tree in place, because the container the Worker runs in *is* the
+verifier environment.  Host code that only needs module metadata must import
+:mod:`proofmesh.verifier_modules` instead.
 """
 
 import hashlib
+import json
 import os
 import re
 import shlex
 import subprocess
 import tempfile
-import time
-import uuid
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 from .verifier import build_l1_bwrap_command, run_compiler
-from .verifier_modules import IMAGE_ID, lake_metadata, module_build_digest, module_inventory
+from .verifier_modules import lake_metadata, module_build_digest, module_inventory
 
 
 SCAN_TIMEOUT = 10
-# Cold Docker images can spend several seconds starting before hashing Lean libraries.
-IMAGE_SCAN_TIMEOUT = 60
-CLEANUP_TIMEOUT = 15
 MAX_SCAN_OUTPUT_BYTES = 16 * 1024 * 1024
 LAKE_SCAN = r"""
 set -efu
@@ -226,56 +221,19 @@ def _read_scan_output(stream):
     return output
 
 
-def _scan_image(command):
-    deadline = time.monotonic() + IMAGE_SCAN_TIMEOUT
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        # A thread can drain a subprocess pipe with the same deadline on Windows and POSIX.
-        with ThreadPoolExecutor(1) as readers:
-            pending = readers.submit(_read_scan_output, process.stdout)
-            try:
-                output = pending.result(timeout=max(0, deadline - time.monotonic()))
-                status = process.wait(timeout=max(0, deadline - time.monotonic()))
-            except TimeoutError as exc:
-                raise subprocess.TimeoutExpired(command, IMAGE_SCAN_TIMEOUT) from exc
-            finally:
-                if process.poll() is None:
-                    process.kill()
-            if status:
-                raise subprocess.CalledProcessError(status, command)
-    return output.decode("utf-8", errors="replace")
+def local_inventory(verifier, required_modules=None):
+    """Inventory the Worker's own Lean project; the container is the environment."""
+    project = verifier.project_dir if getattr(verifier, "project_dir", None) else None
+    return project_inventory(project, verifier=verifier, required_modules=required_modules)
 
 
-def local_image_id(image):
-    result = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", "--", image], timeout=SCAN_TIMEOUT,
-                            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    image_id = result.stdout.strip()
-    if not IMAGE_ID.fullmatch(image_id):
-        raise ValueError("invalid local Docker image ID")
-    return image_id
+def local_environment_id(verifier, required_modules=None):
+    """Stable identity of the local Lean workspace, replacing a sibling image digest.
 
-
-def _image_inventory(image):
-    container = f"proofmesh-inventory-{uuid.uuid4().hex}"
-    try:
-        output = _scan_image(
-            ["docker", "run", "--rm", "--name", container, "--pull=never", "--network", "none", "--read-only",
-             "--pids-limit", "64", "--memory", "256m", "--cap-drop", "ALL",
-             "--security-opt", "no-new-privileges", "--user", "1000:1000",
-             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m", "--entrypoint", "sh", "--", image, "-c", IMAGE_SCAN],
-        )
-    except (subprocess.TimeoutExpired, ScanOutputTooLarge):
-        with suppress(OSError, subprocess.TimeoutExpired):
-            subprocess.run(["docker", "rm", "--force", container], timeout=CLEANUP_TIMEOUT, check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        raise
-    toolchain, manifest, paths = output.split("\0", 2)
-    files = {"lean-toolchain": toolchain, "lake-manifest.json": manifest}
-    return dict(**_scanned_modules(paths), **lake_metadata(files.get))
-
-
-# A Docker content ID denotes immutable bytes. Tagged images are deliberately rescanned.
-_inventory_by_image_id = lru_cache(maxsize=4)(_image_inventory)
-
-
-def image_inventory(image):
-    return _inventory_by_image_id(image) if IMAGE_ID.fullmatch(image) else _image_inventory(image)
+    Returns a ``sha256:<hex>`` value so the existing capability fields and their
+    validation keep working while the identity now describes the workspace itself.
+    """
+    inventory = local_inventory(verifier, required_modules)
+    identity = [inventory.get("toolchain"), inventory.get("mathlib_rev"),
+                inventory.get("module_builds"), inventory.get("modules")]
+    return "sha256:" + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()

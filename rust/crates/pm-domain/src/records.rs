@@ -131,7 +131,7 @@ pub struct RecentCompletionRecord {
     pub harness: String,
     pub ended_at: Option<f64>,
     pub active_seconds: f64,
-    pub reported_total_tokens: i64,
+    pub reported_total_tokens: u128,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -214,6 +214,16 @@ pub struct NodeSummaryRecord {
     pub seq: i64,
 }
 
+/// Current-version failure evidence for one class on one open node.
+/// Aggregates contain no participant-authored diagnostics or identities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskFailureClassRecord {
+    pub node_id: String,
+    pub failure_class: String,
+    pub count: i64,
+    pub latest_id: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MemberTokenRecord {
     pub token_id: String,
@@ -269,10 +279,10 @@ pub struct ProverInstanceRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LiveUsage {
-    pub proof_tokens: i64,
-    pub exploration_tokens: i64,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
+    pub proof_tokens: u128,
+    pub exploration_tokens: u128,
+    pub input_tokens: u128,
+    pub output_tokens: u128,
     pub notes_count: i64,
     pub job_counts: std::collections::BTreeMap<String, i64>,
     pub oldest_queued_at: Option<f64>,
@@ -280,6 +290,20 @@ pub struct LiveUsage {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterLiveRaw {
+    /// Effective node rows for tasks with a dispatchable frontier, from this snapshot.
+    #[serde(default)]
+    pub task_nodes: std::collections::BTreeMap<String, Vec<NodeSummaryRecord>>,
+    /// Current-version failure classes, included only in the private projection.
+    #[serde(default)]
+    pub task_failures: std::collections::BTreeMap<String, Vec<TaskFailureClassRecord>>,
+    #[serde(default)]
+    pub contributions: crate::ContributionInputs,
+    #[serde(default)]
+    pub capacity: crate::LiveCapacityRaw,
+    #[serde(default)]
+    pub telemetry: crate::QueueTelemetry,
+    #[serde(default)]
+    pub recent_notes: Vec<crate::TaskNote>,
     pub researchers: Vec<String>,
     pub usage: LiveUsage,
     pub maintenance: MaintenanceState,

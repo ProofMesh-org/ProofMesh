@@ -114,9 +114,9 @@ async fn postgres_verifier_worker_repository_contract() {
 
     // 2. Active vs expired admission grants.
     sqlx::query(
-        "INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, image, expires_at)
-         VALUES ('hash_live', 'alice', 'w-pg-1', 'advanced', 'base-1', 'img@sha256:111', $1),
-                ('hash_old', 'alice', 'w-pg-1', 'advanced', 'base-1', 'img@sha256:111', $2)",
+        "INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, expires_at)
+         VALUES ('hash_live', 'alice', 'w-pg-1', 'heavy', 'base-1', $1),
+                ('hash_old', 'alice', 'w-pg-1', 'heavy', 'base-1', $2)",
     )
     .bind(now + 600.0)
     .bind(now - 10.0)
@@ -129,7 +129,7 @@ async fn postgres_verifier_worker_repository_contract() {
         .await
         .expect("query live admission")
         .expect("live grant present");
-    assert_eq!(live_grant.tier, "advanced");
+    assert_eq!(live_grant.tier, "heavy");
     assert!(repo
         .get_active_admission("hash_old", now)
         .await

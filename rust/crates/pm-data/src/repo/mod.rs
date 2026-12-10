@@ -1,25 +1,33 @@
 //! Phase 1 read-only host repositories and Phase 2 `SKIP LOCKED` verifier queues.
+mod account;
 mod auth;
+mod capacity;
 mod cluster;
+mod contribution;
 mod nodes;
+mod planner;
 mod rows;
 mod tasks;
+mod telemetry;
 mod verifier_jobs;
 mod verifier_workers;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
+pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
-pub(crate) use nodes::{
-    is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
-    is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
-};
 pub use nodes::NodeWriteRepository;
+pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use tasks::TaskRepository;
 pub use verifier_jobs::VerifierQueueRepository;
 pub use verifier_workers::VerifierWorkerRepository;
+
+pub(crate) use nodes::{
+    is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
+    is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
+};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

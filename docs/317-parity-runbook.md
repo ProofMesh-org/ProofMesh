@@ -32,6 +32,11 @@
 
 ## 已知局限
 
+- 资源指标口径：RSS/CPU 取 /proc/self（fixture Host 线程活在验收进程里），
+  非 Linux 平台带通知跳过；PG 侧给活跃连接数与 throwaway schema 的写计数
+  delta。pg_write_delta 如实记录、不做闸——背景 reconciler 若写则照报，
+  「0 写事务」的权威判定以预发真 Host 演练为准。
+
 - `DYNAMIC_KEYS` 豁免清单是初版（version / next_cursor / cluster/live 的时序子树）；
   误报或漏报频繁时按实测调整。
 - 数组长度差异按 Value diff 报告：双跑窗口内有写入时 tasks 列表长度可能假报，

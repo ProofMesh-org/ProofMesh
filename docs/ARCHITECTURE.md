@@ -1,5 +1,9 @@
 # 黑板与验证契约
 
+> 系统级边界（四仓职责、Rust/Python 冷热分界、单一 PG 16 Schema、物理分层与 CI 门禁）
+> 见 [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md)。本文只写黑板状态机、租约、MCP
+> 工具与验证/合并契约的实现细节，两文不重叠。
+
 ## 存储和事务
 
 每道任务是一棵可递归细分的有向无环树。每个子节点有唯一父节点，节点标识在整个黑板上唯一，并可直接作为 Lean 局部假设名。PostgreSQL 事务通过 advisory lock 协调并发写入。耗时编译在事务外执行，写回时重新检查原租约及其轮次。

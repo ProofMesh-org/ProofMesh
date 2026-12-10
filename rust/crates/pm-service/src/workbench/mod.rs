@@ -2,11 +2,12 @@
 use crate::auth::{AuthContext, ReadRoute};
 use pm_data::{DataError, TaskRepository};
 use pm_domain::{
-    DomainError, NodeSummaryRecord, TaskCatalogueEntry, TaskListFilter, TaskSolvability,
-    TaskSummaryRecord,
+    DomainError, MissingPrerequisite, ModuleSolvability, NodeSummaryRecord,
+    SolvabilityFailureHistory, TaskCatalogueEntry, TaskFailureClassRecord, TaskListFilter,
+    TaskSolvability, TaskSummaryRecord,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 const PAUSED_TAG: &str = "goldbach:catalogue-paused";
@@ -32,6 +33,16 @@ fn base_import(name: &str) -> bool {
         || name.starts_with("New.")
 }
 
+fn extension_module(name: &str) -> bool {
+    !base_import(name)
+        && name.len() <= 256
+        && name.split('.').all(|part| {
+            let mut chars = part.bytes();
+            chars.next().is_some_and(|b| b.is_ascii_alphabetic())
+                && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
 /// The Host supplies its current verifier coverage and task-specific signature index.
 /// Evaluate the complete import set together: two different workers may each carry
 /// a module without either worker being able to elaborate the node.
@@ -43,6 +54,23 @@ pub struct ImportReadiness {
 
 pub trait ImportEvidence: Send + Sync {
     fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness;
+    /// The host can supply a more specific audited-module or overlay lookup error.
+    fn environment_blocker(&self, _task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> String {
+        let required: Vec<_> = imports
+            .iter()
+            .copied()
+            .filter(|m| *m != "Mathlib" && !m.starts_with("Mathlib."))
+            .collect();
+        let mut reason = "No compatible online authoritative L1 verifier".to_owned();
+        if !required.is_empty() {
+            reason.push_str(" for required imports: ");
+            reason.push_str(&required.join(", "));
+        }
+        reason
+    }
+    fn signature_index_revision(&self, _task: &TaskSummaryRecord) -> Option<&str> {
+        None
+    }
 }
 
 /// A snapshot resolved by the host for one task's pinned versions and overlays.
@@ -53,9 +81,14 @@ pub struct TaskImportCoverage {
     pub local_compiler: bool,
     pub worker_modules: Vec<BTreeSet<String>>,
     pub indexed_modules: BTreeSet<String>,
+    pub signature_index_revision: Option<String>,
 }
 
 impl ImportEvidence for HashMap<String, TaskImportCoverage> {
+    fn signature_index_revision(&self, task: &TaskSummaryRecord) -> Option<&str> {
+        self.get(&task.task_id)?.signature_index_revision.as_deref()
+    }
+
     fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
         let Some(coverage) = self.get(&task.task_id) else {
             return BaseImportsOnly.check(task, imports);
@@ -63,7 +96,7 @@ impl ImportEvidence for HashMap<String, TaskImportCoverage> {
         let extensions: Vec<_> = imports
             .iter()
             .copied()
-            .filter(|m| !base_import(m))
+            .filter(|m| extension_module(m))
             .collect();
         ImportReadiness {
             environment_ready: coverage.local_compiler
@@ -94,22 +127,55 @@ impl ImportEvidence for BaseImportsOnly {
     }
 }
 
+fn failure_summary(records: &[TaskFailureClassRecord]) -> SolvabilityFailureHistory {
+    let mut history = SolvabilityFailureHistory::default();
+    for r in records {
+        history.total += r.count;
+        *history.by_class.entry(r.failure_class.clone()).or_default() += r.count;
+    }
+    if let Some(latest) = records.iter().max_by_key(|r| r.latest_id) {
+        history.latest_failure_class = Some(latest.failure_class.clone());
+        history.latest_failure_id = Some(latest.latest_id);
+        history.same_cause_failure_count = history.by_class[&latest.failure_class];
+    }
+    for key in ["MISSING_MATHLIB_LEMMA", "MISSING_HYPOTHESIS"] {
+        if let Some(&count) = history.by_class.get(key) {
+            history
+                .known_missing_prerequisites
+                .push(MissingPrerequisite {
+                    failure_class: key.into(),
+                    count,
+                });
+        }
+    }
+    history
+}
+
 fn solvability(
     task: &TaskSummaryRecord,
     nodes: &[NodeSummaryRecord],
     evidence: &dyn ImportEvidence,
+    private_failures: Option<&[TaskFailureClassRecord]>,
 ) -> TaskSolvability {
     let completed = task.open_nodes == 0
         && matches!(
             task.status.as_str(),
             "MERGED" | "PREFLIGHT_PASSED" | "GOLDBACH_PROVED"
         );
-    let by_id: HashMap<_, _> = nodes.iter().map(|n| (&n.node_id, n)).collect();
+    let by_id: HashMap<_, _> = nodes
+        .iter()
+        .filter(|n| n.status != "PRUNED")
+        .map(|n| (&n.node_id, n))
+        .collect();
     let parents: HashSet<_> = nodes
         .iter()
         .filter(|n| n.status != "PRUNED")
         .filter_map(|n| n.parent_node_id.as_ref())
         .collect();
+    let mut blockers = BTreeSet::new();
+    let mut modules = BTreeMap::new();
+    let mut individual = HashMap::new();
+    let mut open_nodes = 0;
     let mut ready_nodes = 0;
     let mut any_imports = false;
     let mut any_index = false;
@@ -119,6 +185,7 @@ fn solvability(
             .iter()
             .filter(|n| n.status == "OPEN" && !n.dispatch_paused && !parents.contains(&n.node_id))
         {
+            open_nodes += 1;
             let deps_ready = node.depends_on.iter().all(|id| {
                 by_id
                     .get(id)
@@ -136,6 +203,33 @@ fn solvability(
                 .map(String::as_str)
                 .collect();
             let coverage = evidence.check(task, &imports);
+            for &name in imports.iter().filter(|name| extension_module(name)) {
+                // A worker covering the full set also mounts each individual module. When
+                // the set fails, test single imports so split inventories are reported accurately.
+                let single = if coverage.environment_ready && coverage.signature_index_ready {
+                    coverage
+                } else {
+                    *individual
+                        .entry(name)
+                        .or_insert_with(|| evidence.check(task, &BTreeSet::from([name])))
+                };
+                let module = modules.entry(name).or_insert_with(|| ModuleSolvability {
+                    name: name.to_owned(),
+                    mounted: true,
+                    signature_index_ready: true,
+                });
+                module.mounted &= coverage.environment_ready || single.environment_ready;
+                module.signature_index_ready &=
+                    coverage.signature_index_ready || single.signature_index_ready;
+            }
+            if private_failures.is_some() {
+                if !deps_ready {
+                    blockers.insert("dependencies are not ready".to_owned());
+                }
+                if !coverage.environment_ready {
+                    blockers.insert(evidence.environment_blocker(task, &imports));
+                }
+            }
             any_imports |= coverage.environment_ready;
             any_index |= coverage.signature_index_ready;
             any_deps |= deps_ready;
@@ -165,20 +259,57 @@ fn solvability(
             },
         ]);
     }
+    let failure_history = private_failures.map(failure_summary);
+    if let Some(history) = &failure_history {
+        tags.extend(
+            history
+                .known_missing_prerequisites
+                .iter()
+                .map(|cause| cause.failure_class.as_str()),
+        );
+    }
+    let tags = tags.into_iter().map(str::to_owned).collect();
+    let modules: Vec<_> = modules.into_values().collect();
+    let missing_signature_indexes: Vec<_> = modules
+        .iter()
+        .filter(|m| !m.signature_index_ready)
+        .map(|m| m.name.clone())
+        .collect();
+    let blockers = private_failures.map(|_| {
+        if ready {
+            return Vec::new();
+        }
+        blockers.extend(
+            missing_signature_indexes
+                .iter()
+                .map(|m| format!("signature index unavailable: {m}")),
+        );
+        blockers.into_iter().collect()
+    });
     TaskSolvability {
         ready,
-        open_nodes: task.open_nodes,
+        open_nodes,
+        signature_index_revision: evidence.signature_index_revision(task).map(str::to_owned),
+        missing_modules: modules
+            .iter()
+            .filter(|m| !m.mounted)
+            .map(|m| m.name.clone())
+            .collect(),
+        missing_signature_indexes,
+        failure_history,
+        blockers,
+        modules,
         ready_open_nodes: ready_nodes,
         dependencies_ready: any_deps,
         environment_ready: any_imports,
         signature_index_ready: any_index,
-        tags: tags.into_iter().map(str::to_owned).collect(),
+        tags,
     }
 }
 
-pub(crate) async fn summary<R: TaskRepository>(
+async fn catalogue_entry<R: TaskRepository>(
     repo: &R,
-    mut task: TaskSummaryRecord,
+    task: TaskSummaryRecord,
     now: f64,
     evidence: &dyn ImportEvidence,
 ) -> Result<TaskCatalogueEntry, DomainError> {
@@ -189,15 +320,28 @@ pub(crate) async fn summary<R: TaskRepository>(
     } else {
         vec![]
     };
-    let solvability = solvability(&task, &nodes, evidence);
+    let failures = repo
+        .task_failure_history(&task.task_id, now)
+        .await
+        .map_err(DataError::into_domain)?;
+    Ok(summary(task, &nodes, evidence, Some(&failures)))
+}
+
+pub(crate) fn summary(
+    mut task: TaskSummaryRecord,
+    nodes: &[NodeSummaryRecord],
+    evidence: &dyn ImportEvidence,
+    private_failures: Option<&[TaskFailureClassRecord]>,
+) -> TaskCatalogueEntry {
+    let solvability = solvability(&task, nodes, evidence, private_failures);
     let catalogue_paused = task.tags.iter().any(|tag| tag == PAUSED_TAG);
     task.tags.retain(|tag| tag != PAUSED_TAG);
-    Ok(TaskCatalogueEntry {
+    TaskCatalogueEntry {
         task,
         catalogue_paused,
         solvability_tags: solvability.tags.clone(),
         solvability,
-    })
+    }
 }
 
 pub struct WorkbenchService<R> {
@@ -235,7 +379,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
             .await
             .map_err(DataError::into_domain)?
         {
-            let entry = summary(&self.repo, t, now, self.evidence.as_ref()).await?;
+            let entry = catalogue_entry(&self.repo, t, now, self.evidence.as_ref()).await?;
             if !query.ready_only || entry.solvability.ready_open_nodes > 0 {
                 tasks.push(json!(entry));
             }
@@ -304,7 +448,7 @@ mod tests {
         impl ImportEvidence for Evidence {
             fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
                 assert_eq!(task.task_id, "example");
-                assert_eq!(*imports, BTreeSet::from(["Custom.A", "Custom.B"]));
+                assert!(imports.is_subset(&BTreeSet::from(["Custom.A", "Custom.B"])));
                 self.0
             }
         }
@@ -337,11 +481,95 @@ mod tests {
                         environment_ready: mounted,
                         signature_index_ready: indexed,
                     }),
+                    None,
                 );
                 assert_eq!(summary.ready, mounted && indexed);
                 assert_eq!(summary.environment_ready, mounted);
                 assert_eq!(summary.signature_index_ready, indexed);
             }
         }
+    }
+    #[test]
+    fn frontier_reports_split_worker_mounts_and_private_failures() {
+        let task = TaskSummaryRecord {
+            task_id: "split".into(),
+            open_nodes: 1,
+            ..Default::default()
+        };
+        let coverage = HashMap::from([(
+            "split".into(),
+            TaskImportCoverage {
+                worker_modules: vec![
+                    BTreeSet::from(["Custom.A".into()]),
+                    BTreeSet::from(["Custom.B".into()]),
+                ],
+                indexed_modules: BTreeSet::from(["Custom.A".into()]),
+                signature_index_revision: Some("rev2".into()),
+                ..Default::default()
+            },
+        )]);
+        let node = |id: &str, status: &str, module: &str| NodeSummaryRecord {
+            node_id: id.into(),
+            status: status.into(),
+            imports: vec![module.into()],
+            ..Default::default()
+        };
+        let nodes = [
+            NodeSummaryRecord {
+                parent_node_id: Some("parent".into()),
+                depends_on: vec!["dep".into()],
+                ..node("leaf", "OPEN", "Custom.A")
+            },
+            node("parent", "OPEN", "Hidden.Parent"),
+            node("dep", "VERIFIED", "Custom.B"),
+            NodeSummaryRecord {
+                dispatch_paused: true,
+                ..node("paused", "OPEN", "Hidden.Paused")
+            },
+            NodeSummaryRecord {
+                parent_node_id: Some("leaf".into()),
+                ..node("removed", "PRUNED", "Hidden.Removed")
+            },
+        ];
+        let failures = [
+            TaskFailureClassRecord {
+                node_id: "leaf".into(),
+                failure_class: "MISSING_HYPOTHESIS".into(),
+                count: 2,
+                latest_id: 9,
+            },
+            TaskFailureClassRecord {
+                node_id: "parent".into(),
+                failure_class: "MISSING_HYPOTHESIS".into(),
+                count: 1,
+                latest_id: 4,
+            },
+        ];
+        let private = solvability(&task, &nodes, &coverage, Some(&failures));
+        assert_eq!(private.open_nodes, 1);
+        assert_eq!(private.ready_open_nodes, 0);
+        assert_eq!(private.signature_index_revision.as_deref(), Some("rev2"));
+        assert_eq!(
+            private
+                .modules
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Custom.A", "Custom.B"]
+        );
+        assert!(private.missing_modules.is_empty());
+        assert_eq!(private.missing_signature_indexes, ["Custom.B"]);
+        assert_eq!(private.blockers.unwrap(),["No compatible online authoritative L1 verifier for required imports: Custom.A, Custom.B", "signature index unavailable: Custom.B"]);
+        let history = private.failure_history.unwrap();
+        assert_eq!(history.total, 3);
+        assert_eq!(history.latest_failure_id, Some(9));
+        assert_eq!(history.same_cause_failure_count, 3);
+        assert_eq!(history.known_missing_prerequisites[0].count, 3);
+        assert_eq!(private.tags.last().unwrap(), "MISSING_HYPOTHESIS");
+        let public = solvability(&task, &nodes, &coverage, None);
+        assert!(public.failure_history.is_none() && public.blockers.is_none());
+        assert!(public.tags.iter().all(|tag| tag != "MISSING_HYPOTHESIS"));
+        let json = json!(public);
+        assert!(json.get("failure_history").is_none() && json.get("blockers").is_none());
     }
 }

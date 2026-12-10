@@ -239,12 +239,36 @@ def request_json(args, path, data=None):
 
 
 def verifier_check(args):
-    if not IMAGE.fullmatch(args.image):
-        raise ValueError("expected a verifier image pinned by SHA-256")
+    """Check Lean source in this machine's verifier environment.
+
+    The verifier image used to be the compiler sandbox, so the command validated
+    ``--image`` and ran inside it. A Worker now *is* the image, so there is no
+    sibling container to emulate: the check compiles in place against the local
+    toolchain. It keeps the L1 sandbox by default -- Lean runs in the same bwrap
+    sandbox a Worker would use -- and only skips it with an explicit
+    ``--sandbox-external`` (the outer deployment is the sandbox). ``--image`` is
+    inert metadata kept for one release.
+    """
+    if args.image is not None:
+        print("proofmesh: deprecation warning: --image is inert metadata; the verifier "
+              "image is the deployment environment (removed in the next major release)",
+              file=sys.stderr)
+    if args.sandbox_external:
+        print("proofmesh: --sandbox-external: compiling in place; Lean may run as a host process",
+              file=sys.stderr)
     signature = args.signature
     if not args.draft and not (signature or args.target_module):
         raise ValueError("strict checks require --signature or --target-module")
-    verifier = Verifier("lean", l1_sandbox="docker", l1_image=args.image, require_l1_sandbox=True)
+    try:
+        verifier = Verifier("lean", unsafe_host_l1=args.sandbox_external,
+                            require_l1_sandbox=not args.sandbox_external)
+    except ValueError as exc:
+        # Name the escape hatch: a host without a usable bwrap/scope is not a
+        # silent failure, and the outer-deployment case is an explicit choice.
+        hint = "" if "--sandbox-external" in str(exc) else (
+            " (install bubblewrap plus a systemd user scope, or pass --sandbox-external "
+            "to compile in place as a host process)")
+        raise ValueError(f"{exc}{hint}") from exc
     result = verifier.verify(args.source.read_bytes().decode("utf-8"), signature, allow_sorry=args.draft,
                              target_module=args.target_module, audit_target=args.target_module,
                              allowed_imports=args.allow_import)
@@ -323,11 +347,10 @@ def proposals(args):
         if listing:
             verifier = Verifier(task["backend"])
         else:
-            unsafe = bool(getattr(args, "unsafe_host_l1", False))
+            external = bool(getattr(args, "sandbox_external", False))
             verifier = Verifier(task["backend"], project_dir=getattr(args, "lean_project", None),
                                 l1_sandbox=getattr(args, "l1_sandbox", None),
-                                l1_image=getattr(args, "l1_image", None),
-                                unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe,
+                                unsafe_host_l1=external, require_l1_sandbox=not external,
                                 allow_unsafe_host_env=False)
         service = ProofMeshService(db, verifier)
         result = (service.list_replan_proposals(args.task_id, args.status) if listing
@@ -547,8 +570,8 @@ def export_merged(args):
         raise ValueError(merged["merge_error"] or f"{args.task_id} has no merged proof ({merged['status']})")
     if args.check_axioms:
         verifier = Verifier("lean", project_dir=args.lean_project, l1_sandbox=args.l1_sandbox,
-                            l1_image=args.l1_image, unsafe_host_l1=args.unsafe_host_l1,
-                            require_l1_sandbox=not args.unsafe_host_l1, allow_unsafe_host_env=False)
+                            unsafe_host_l1=args.sandbox_external,
+                            require_l1_sandbox=not args.sandbox_external, allow_unsafe_host_env=False)
         print(f"L1 sandbox: {verifier.active_sandbox}", file=sys.stderr)
         result = verifier.check_axioms(source, merged["module_name"], allowed_imports=merged["allowed_imports"])
         if not result.ok:
@@ -866,9 +889,17 @@ def main(argv=None):
     p.add_argument("--capture", type=Path, action="append", default=[],
                    help="repeat for every dispatch-capture file referenced by the trial")
     p.set_defaults(run=dispatch_trial)
-    p = commands.add_parser("verifier-check", help="check Lean source using the same Docker compiler as a verifier")
+    p = commands.add_parser(
+        "verifier-check",
+        help="check Lean source in this machine's verifier environment",
+        description="Check Lean source in this machine's verifier environment. The check compiles "
+                    "in place against the local Lean project with the same L1 sandbox a Worker uses; "
+                    "without a working bwrap it refuses to run until --sandbox-external is passed.")
     p.add_argument("source", type=Path)
-    p.add_argument("--image", required=True)
+    p.add_argument("--image", help="deprecated: inert metadata kept for one release")
+    p.add_argument("--sandbox-external", action="store_true",
+                   help="compile in this machine in place; Lean may run as a host process because "
+                        "the outer deployment is the sandbox (L1 bwrap is used otherwise)")
     p.add_argument("--draft", action="store_true")
     p.add_argument("--signature")
     p.add_argument("--target-module")
@@ -943,8 +974,7 @@ def main(argv=None):
                     p.add_argument("--counterexample", default="", help="counterexample supporting rejection")
                     p.add_argument("--lean-project", type=Path)
                     p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
-                    p.add_argument("--l1-image")
-                    p.add_argument("--unsafe-host-l1", action="store_true")
+                    p.add_argument("--sandbox-external", action="store_true")
                 p.set_defaults(run=proposals)
                 continue
             if group == "notes":
@@ -999,8 +1029,7 @@ def main(argv=None):
             p.add_argument("--out", type=Path)
             p.add_argument("--check-axioms", action="store_true")
             p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
-            p.add_argument("--l1-image")
-            p.add_argument("--unsafe-host-l1", action="store_true")
+            p.add_argument("--sandbox-external", action="store_true")
             p.add_argument("--lean-project", type=Path)
         else:
             p.add_argument("--json", action="store_true")

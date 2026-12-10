@@ -1,7 +1,7 @@
 mod common;
 use pm_data::{
-    mock::MockContributionSession, DataError, MockRepo, PgPoolConfig, SystemRepository,
-    TaskRepository,
+    mock::{MockContributionSession, MockFailure},
+    DataError, MockRepo, PgPoolConfig, SystemRepository, TaskRepository,
 };
 use pm_domain::*;
 
@@ -103,6 +103,7 @@ async fn mock_read_contract() {
                 node_id: id.into(),
                 status: status.into(),
                 seq: seq as i64,
+                version: 1,
                 parent_node_id: (seq > 0).then(|| "root".into()),
                 lease_expires_at: match id {
                     "expired" => Some(100.),
@@ -117,6 +118,21 @@ async fn mock_read_contract() {
                 dispatch_paused: id == "paused",
                 ..Default::default()
             })
+        }
+        for (id, node_id, version, failure_class) in [
+            (1, "expired", 1, "LOCAL_STUCK"),
+            (2, "expired", 1, "MISSING_LEMMA"),
+            (3, "expired", 1, "LOCAL_STUCK"),
+            (4, "expired", 0, "STALE"),
+            (5, "done", 1, "CLOSED"),
+            (6, "live", 1, "BUSY"),
+        ] {
+            s.failure_history.push(MockFailure {
+                id,
+                node_id: node_id.into(),
+                version,
+                failure_class: failure_class.into(),
+            });
         }
         s.maintenance = MaintenanceState {
             enabled: true,
@@ -133,6 +149,19 @@ async fn mock_read_contract() {
                 last_action: if id == 1 { "heartbeat" } else { "old" }.into(),
             });
         }
+        s.capacity.workers.insert(
+            "worker".into(),
+            WorkerDispatchRecord {
+                advanced: true,
+                cooldown_reason: Some("MANUAL".into()),
+                cooldown_note: Some("note".into()),
+                selfcheck_due_at: Some(120.),
+                selfcheck_at: Some(90.),
+                selfcheck_result: Some("{}".into()),
+                selfcheck_challenge: Some("{}".into()),
+                ..Default::default()
+            },
+        );
         s.verifiers.push(VerifierWorkerRecord {
             worker_id: "worker".into(),
             trusted: true,

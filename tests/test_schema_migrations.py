@@ -14,6 +14,14 @@ from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 
 
+#: Versions this build records for a fresh database: the baseline plus every
+#: migration in :data:`migrations.MIGRATIONS`.  Tests that inject a temporary
+#: migration have to stay above the highest real version, or the checksum guard
+#: would treat the injected definition as a rewritten released migration.
+RECORDED = (migrations.BASELINE_VERSION, *(migration.version for migration in migrations.MIGRATIONS))
+NEXT_VERSION = RECORDED[-1] + 1
+
+
 def versions(db):
     with db.transaction(write=False) as conn:
         return migrations.applied_versions(conn)
@@ -273,10 +281,10 @@ def test_read_only_open_never_migrates(tmp_path, monkeypatch):
     with closing(ProofMeshDB(path)):
         pass
     monkeypatch.setattr(migrations, "MIGRATIONS", (
-        migrations.Migration(1, "late-table", sql="CREATE TABLE IF NOT EXISTS pm_late(a INTEGER)"),))
+        migrations.Migration(NEXT_VERSION, "late-table", sql="CREATE TABLE IF NOT EXISTS pm_late(a INTEGER)"),))
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == (migrations.BASELINE_VERSION,)
             assert not exists(conn, "pm_late")
 
 
@@ -356,13 +364,15 @@ def test_read_only_commands_never_apply_pending_migrations(tmp_path, monkeypatch
     board_with_victim(path)
     db_arg = ["--db", str(path)]
     monkeypatch.setattr(migrations, "MIGRATIONS", (
-        migrations.Migration(1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
+        migrations.Migration(NEXT_VERSION, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
     assert cli.main(build(db_arg)) == 0
     capsys.readouterr()
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert exists(conn, VICTIM), "a read-only command applied a destructive migration"
-            assert migrations.applied_versions(conn) == (0,)
+            # The board was bootstrapped with an empty migration list, so only the
+            # baseline is recorded and the injected pending migration must not run.
+            assert migrations.applied_versions(conn) == (migrations.BASELINE_VERSION,)
 
 
 def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, monkeypatch, capsys):
@@ -371,7 +381,7 @@ def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, 
     board_with_victim(path)
     db_arg = ["--db", str(path)]
     monkeypatch.setattr(migrations, "MIGRATIONS", (
-        migrations.Migration(1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
+        migrations.Migration(NEXT_VERSION, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
     # export-merged reads the board and only refuses because nothing is merged yet,
     # which proves it reached the database instead of failing on a write attempt.
     assert cli.main(["export-merged", "probe", *db_arg]) == 1
@@ -379,13 +389,15 @@ def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, 
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert exists(conn, VICTIM)
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == (migrations.BASELINE_VERSION,)
     # A command that writes the board migrates as before.
     assert cli.main(["maintenance", "off", *db_arg]) == 0
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert not exists(conn, VICTIM)
-            assert migrations.applied_versions(conn) == (0, 1)
+            # Bootstrapped with an empty list, so the write path applies exactly the
+            # one migration this test injected.
+            assert migrations.applied_versions(conn) == (migrations.BASELINE_VERSION, NEXT_VERSION)
 
 
 def test_exists_ignores_a_same_named_table_in_a_visible_sibling_schema(tmp_path):
@@ -628,3 +640,78 @@ def test_two_processes_starting_together_record_a_migration_once(tmp_path):
         assert rows == [(0, "base-ddl"), (1, "concurrent-create")]
         assert conn.execute("SELECT count(*) FROM pm_concurrent_runs").fetchone()[0] == 1
 
+
+
+def test_published_migrations_are_immutable():
+    """Pin what has been released: rewriting an applied migration breaks every
+    upgraded database at startup (``MigrationDriftError``), and CI cannot see it
+    because a fresh schema only ever runs the current definitions once."""
+    pinned = {
+        (1, "verifier-hot-partial-indexes"):
+            "6ea1edd503333d8e8599af50e66f702c3c440377dc35ebd5927cc356e2f2c9d1",
+        (2, "verifier-admission-tiers"):
+            "aaa7d883203e7eedccb98d3a3177defa535d5532aec86a8a3a3967aeed38467c",
+        (3, "verifier-admission-challenges"):
+            "d3196203fb87b9825133d7c4f0b1a434a80b2fe84400778f13df78bd418959d8",
+        (4, "runtime-settings"):
+            "a459d6d7cd83eaf5cc2a8d9a4ccb9ba4c7926925f94276d1bd3b129da8206cad",
+        (5, "exploration-attribution"):
+            "aeaba6676f2f246a09ffd077d248e82a6f972f30dde34e975385d2bca45b8322",
+    }
+    actual = {(migration.version, migration.name): migration.checksum()
+              for migration in migrations.MIGRATIONS}
+    assert actual == pinned, (
+        "已发布的迁移不可改写或改名：任何已升级的库会在下次启动时抛 MigrationDriftError。"
+        "需要变更请追加一条更高版本的迁移，而不是修改这一条。")
+
+
+def test_legacy_admission_schema_converges_to_a_fresh_one(tmp_path):
+    """An old ``shared/advanced`` + ``image`` table must end up shaped like a new one."""
+    import secrets
+    from pg_test_helpers import test_database_url
+
+    dsn = test_database_url()
+    legacy = "legacy_" + secrets.token_hex(6)
+    fresh = "fresh_" + secrets.token_hex(6)
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f'CREATE SCHEMA "{legacy}"')
+        conn.execute(f'CREATE SCHEMA "{fresh}"')
+        conn.execute(f'SET search_path TO "{legacy}"')
+        conn.execute(
+            """CREATE TABLE verifier_admissions (
+                   token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+                   tier TEXT NOT NULL CHECK (tier IN ('shared','advanced')),
+                   baseline_id TEXT NOT NULL, image TEXT NOT NULL,
+                   expires_at DOUBLE PRECISION NOT NULL)""")
+        conn.execute("""INSERT INTO verifier_admissions VALUES
+                        ('h1','m','w','shared','b','registry:tag',1),
+                        ('h2','m','w','advanced','b','registry:tag',2)""")
+    try:
+        with closing(ProofMeshDB(dsn, schema=legacy)) as upgraded, \
+                closing(ProofMeshDB(dsn, schema=fresh)) as reference:
+            with upgraded.transaction(write=False) as conn:
+                tiers = [row[0] for row in conn.execute(
+                    "SELECT tier FROM verifier_admissions ORDER BY token_hash")]
+                assert tiers == ["basic", "heavy"]
+                assert "image" not in columns(conn, "verifier_admissions")
+            assert catalog_difference(catalog_of(reference), catalog_of(upgraded)) == {}
+    finally:
+        with psycopg.connect(dsn) as conn:
+            for schema in (legacy, fresh):
+                conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_runtime_settings_and_attribution_upgrade_can_be_replayed(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "upgrade.db")) as db, db.transaction() as conn:
+        conn.execute("DROP TABLE runtime_settings")
+        conn.execute("ALTER TABLE exploration_events DROP COLUMN model_id, DROP COLUMN harness")
+        conn.execute("DROP INDEX exploration_claim_attribution")
+        conn.execute("DELETE FROM schema_migrations WHERE version > 3")
+        pending = migrations.apply_pending(conn)
+        assert [entry.version for entry in pending] == [4, 5]
+        conn.execute("INSERT INTO runtime_settings VALUES('policy','{}',3)")
+        for entry in pending:
+            entry.run(conn)
+        assert conn.execute("SELECT version FROM runtime_settings WHERE name='policy'").fetchone()[0] == 3
+        assert {"model_id", "harness"} <= set(columns(conn, "exploration_events"))
+        assert exists(conn, "exploration_claim_attribution")

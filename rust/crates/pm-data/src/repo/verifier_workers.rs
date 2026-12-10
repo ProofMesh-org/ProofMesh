@@ -218,7 +218,6 @@ impl VerifierWorkerRepository for PgRepositories {
                 worker_id: r.try_get("worker_id")?,
                 tier: r.try_get("tier")?,
                 baseline_id: r.try_get("baseline_id")?,
-                image: r.try_get("image")?,
                 expires_at: r.try_get("expires_at")?,
             })
         })
@@ -477,7 +476,7 @@ WHERE ($1::text IS NULL OR w.backend = $1)
 ORDER BY w.worker_id ASC";
 
 const SELECT_ACTIVE_ADMISSION: &str = "
-SELECT token_hash, member_id, worker_id, tier, baseline_id, image, expires_at
+SELECT token_hash, member_id, worker_id, tier, baseline_id, expires_at
 FROM verifier_admissions
 WHERE token_hash = $1 AND expires_at > $2";
 
