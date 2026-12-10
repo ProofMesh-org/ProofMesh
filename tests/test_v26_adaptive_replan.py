@@ -32,6 +32,16 @@ def service(tmp_path):
         yield svc
 
 
+def _seed_tree(db, binary):
+    with pytest.MonkeyPatch.context() as env:
+        env.delenv("PROOFMESH_L2_IMAGE", raising=False)
+        service = ProofMeshService(db, Verifier("lean", lean_bin=binary))
+        service.create_task(**task("tree", owner_planner="owner"),
+                            child_specs=[child(k) for k in ("A", "B", "D")],
+                            glue_proof="by exact A")
+        return service
+
+
 @pytest.fixture(scope="module")
 def checked_tree():
     binary = discover_local_verifier_env()["lean_bin"]
@@ -42,15 +52,10 @@ def checked_tree():
 
 @pytest.fixture
 def lean(checked_tree, tmp_path, monkeypatch):
-    binary = checked_tree
-    monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PATH", str(checked_tree) + os.pathsep + os.environ["PATH"])
     monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
-    path = tmp_path / "lean.db"
-    with closing(ProofMeshDB(path)) as db:
-        svc = ProofMeshService(db, Verifier("lean", lean_bin=binary))
-        svc.create_task(**task("tree", owner_planner="owner"), child_specs=[child(k) for k in ("A", "B", "D")],
-                        glue_proof="by exact A")
-        yield svc
+    with closing(ProofMeshDB(tmp_path / "lean.db")) as db:
+        yield _seed_tree(db, checked_tree)
 
 
 def child(name, **fields):
