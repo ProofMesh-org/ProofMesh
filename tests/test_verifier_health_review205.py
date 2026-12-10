@@ -168,14 +168,16 @@ def test_mathlib_jobs_require_a_probe_on_selfchecking_workers(db):
 def test_approved_baseline_selects_imports_per_environment(build_pool):
     pool = build_pool
     policy = pool.policy()
-    caps = dict(LEAN_HEARTBEAT["capabilities"], modules_image=sorted(policy.images)[0],
+    caps = dict(LEAN_HEARTBEAT["capabilities"], modules_image=IMAGE_ID,
                 modules_baseline_id=policy.baseline_id, selfcheck_sandbox="docker", l1_image_id=IMAGE_ID,
                 selfcheck=report(None)["selfcheck"], kinds=["L1", "L2"])
     greeting = dict(LEAN_HEARTBEAT, capabilities=caps)
     challenge = pool.record_heartbeat("probe", **greeting)["selfcheck_challenge"]
     paths = challenge["environments"]
     assert paths["L1"]["imports"] == ["Lean"]
-    assert paths["L1_MATHLIB"]["imports"] == ["Lean", "Mathlib"]
+    # An approved baseline means the self-check compiles the policy probes too;
+    # the image whitelist that used to gate this is gone.
+    assert paths["L1_MATHLIB"]["imports"] == ["Lean", "Mathlib", "Std"]
     assert paths["L2"]["imports"] == ["Lean"]
 
 

@@ -790,7 +790,7 @@ def test_worker_delivers_both_complete_inventories_in_bounded_heartbeats(db, mon
     sent = []
     with team_server(ProofMeshService(db, pool)) as base:
         worker = VerifierWorker(base, backend="lean", worker_id="large-inventory", l1_sandbox="docker",
-                                l1_image="inventory-fixture", l2_image="inventory-fixture", selfcheck_interval=0)
+                                tier="heavy", l1_image="inventory-fixture", selfcheck_interval=0)
         open_request = worker._opener.open
 
         def check_body(request, **kwargs):
@@ -931,7 +931,7 @@ def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
     node = leased_mock_task(db, task("preflight"), "peer")["node_id"]
     with team_server(service) as base, ThreadPoolExecutor(1) as clients:
         basic = VerifierWorker(base, backend="mock", worker_id="basic")
-        capable = VerifierWorker(base, backend="mock", worker_id="container", l2_image="test-fixture")
+        capable = VerifierWorker(base, backend="mock", worker_id="container", tier="heavy")
         started_at = now = time.time()
         monkeypatch.setattr(time, "time", lambda: now)
         renewed = threading.Event()

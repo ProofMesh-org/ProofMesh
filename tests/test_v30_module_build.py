@@ -173,7 +173,7 @@ def test_policy_rotation_prevents_claim_and_completion_on_previous_baseline(buil
             build = take_build(pool)
             heartbeat(pool, ["Lib.Example"])
             finish(pool, build, True)
-            rotated = dict(BASELINE, goldbach_commit="1" * 40)
+            rotated = dict(BASELINE, project_revision="1" * 40)
             _policy(pool.admission_policy, baseline=rotated)
             assert pool.claim_job("builder", backend="lean", member_id="owner", trusted=True)["job"] is None
             _policy(pool.admission_policy)

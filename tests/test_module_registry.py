@@ -212,21 +212,19 @@ def test_frozen_task_requires_bound_online_worker_and_both_artifacts(tmp_path, m
 
     (tmp_path / "Ext.lean").write_text("theorem success : True := by trivial\n")
     runner(monkeypatch)
-    baseline = dict(goldbach_commit="c" * 40, lean_toolchain="leanprover/lean4:v4.36.0",
+    baseline = dict(project_revision="c" * 40, lean_toolchain="leanprover/lean4:v4.36.0",
                     lake_manifest_sha256="d" * 64)
-    baseline_id = fingerprint(baseline)
+    probes = {"mathlib": ["Mathlib"]}
+    baseline_id = fingerprint(dict(baseline=baseline, probes=probes))
     registry = tmp_path / "trusted_modules.json"
     entry = audit_and_publish("Ext", project=tmp_path, baseline_id=baseline_id, profile="basic",
                               registry=registry, artifact_dir=tmp_path / "artifacts")
     ref = "Ext@" + entry["build_sha256"]
     image = "example.invalid/lean@sha256:" + "a" * 64
     policy = tmp_path / "policy.json"
-    configuration = dict(baseline=baseline, images=[image], image_profiles_version=1,
-                         image_profiles={image: dict(profile="heavy", prewarmed_modules=[ref],
-                                                     baseline_id=baseline_id)},
-                         worker_bindings={"bound": dict(member_id="operator", image=image)})
+    configuration = dict(baseline=baseline, probes=probes)
     policy.write_text(json.dumps(configuration))
-    caps = dict(toolchain=baseline["lean_toolchain"], modules=["Ext"], module_builds=[ref],
+    caps = dict(toolchain=baseline["lean_toolchain"], modules=["Ext"], module_builds=[ref], image_tier="basic",
                 modules_image=image, modules_baseline_id=baseline_id, trusted_module_profiles=True)
     task = dict(task_id="audited", root_node_id="root", module_name="Conjectures.Demo.Audited",
                 frozen_statement="True", imports=["Ext"], priority=50)
@@ -242,7 +240,9 @@ def test_frozen_task_requires_bound_online_worker_and_both_artifacts(tmp_path, m
             return pool.claim_job(worker, member_id="operator", trusted=True, backend="lean",
                                   wait_seconds=wait)["job"]
 
-        heartbeat("unbound", caps)
+        # worker_bindings is gone: "bound" now means the heartbeat reports the
+        # audited build ref itself, so only such a Worker can serve the task.
+        heartbeat("unbound", dict(caps, module_builds=[]))
         heartbeat("bound", dict(caps, module_builds=[]))
         with pytest.raises(ValueError, match="No compatible online"):
             service.create_task(**task)
@@ -251,7 +251,9 @@ def test_frozen_task_requires_bound_online_worker_and_both_artifacts(tmp_path, m
             pending = clients.submit(service.create_task, **task)
             job = claim("bound", 2)
             assert job["required_profile"] == "basic" and job["required_modules"] == [ref]
-            assert job["trusted_image"] == image
+            # worker_bindings was the removed image-whitelist override: the lease is
+            # bound by the audited environment fingerprint instead.
+            assert "trusted_image" not in job
             assert claim("unbound") is None
             verdict = asdict(VerifyResult(True, True, [], "", "", 0, None, "lean", True))
             pool.complete_job(job["job_id"], "bound", job["lease_epoch"], verdict, member_id="operator", trusted=True)
@@ -259,10 +261,6 @@ def test_frozen_task_requires_bound_online_worker_and_both_artifacts(tmp_path, m
 
         assert service.get_dispatch_queue(model_id="gpt-5.4")["queue"]
         assert service.get_allowed_import_signatures("audited", "Ext")["signatures"]
-        policy.write_text(json.dumps(dict(configuration, revoked_images=[image])))
-        with pytest.raises(ValueError, match="No compatible online"):
-            service.claim_node("root", "agent", model_id="gpt-5.4")
-        policy.write_text(json.dumps(configuration))
         check_template = service._check_open_template
 
         def lose_coverage(node):

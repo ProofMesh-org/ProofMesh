@@ -184,7 +184,7 @@ def test_worker_keeps_other_slots_available_and_backs_off(monkeypatch, unknown_m
     monkeypatch.setattr(verifier.Verifier, "resolve_compile_sandbox", lambda self: "docker")
     monkeypatch.setattr(worker_module, "local_environment_id", lambda *args, **kwargs: IMAGE_ID)
     monkeypatch.setattr(worker_module, "local_inventory", lambda *args, **kwargs: {"modules": []})
-    worker = VerifierWorker("http://localhost", backend="lean", l1_image="l1", l2_image="l2",
+    worker = VerifierWorker("http://localhost", backend="lean", tier="heavy",
                             selfcheck_interval=30, max_concurrency=2)
     checks, claims = [], []
     probing, release = threading.Event(), threading.Event()

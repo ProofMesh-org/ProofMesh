@@ -395,7 +395,7 @@ def test_doctor_stays_usable_with_an_invalid_toolchain_override(layout, tmp_path
     assert json.loads(written.read_text())[toolchain.CONFIG_KEY] == toolchain.TOOLCHAIN
 
 
-def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
+def test_config_resolution_and_validation(layout, tmp_path, monkeypatch, capsys):
     assert local_config.load_verifier_config() == {}
     first = Path("proofmesh-verifier.json")
     [second] = local_config.DEFAULT_CONFIG_PATHS
@@ -433,11 +433,9 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
     assert loaded["tier"] == "heavy"
     assert loaded["l1_memory_limit"] == "6g"
     assert loaded["sandbox_external"] is True
-    # BRK-14: the image digest keys and the old sandbox flag are gone; a config
-    # that still carries them must fail loudly instead of being half-applied.
+    # BRK-14 renamed the sandbox flag and the policy key: a config that still
+    # carries those names must fail loudly instead of being half-applied.
     for retired, hint in (
-        ('{"l1_image":"pinned:l1"}', "l1_image"),
-        ('{"l2_image":"pinned:l2"}', "l2_image"),
         ('{"unsafe_host_l1":false}', "sandbox_external"),
         ('{"baseline_policy":"policy.json"}', "policy"),
     ):
@@ -445,6 +443,15 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match=None) as exc:
             local_config.load_verifier_config(cfg_path, auto_discover=False)
         assert "removed verifier config fields" in str(exc.value) and hint in str(exc.value)
+
+    # DEP-1: the image digest keys keep loading for one release with a warning.
+    for deprecated in ('{"l1_image":"pinned:l1"}', '{"l2_image":"pinned:l2"}'):
+        cfg_path.write_text(deprecated, encoding="utf-8")
+        loaded = local_config.load_verifier_config(cfg_path, auto_discover=False)
+        key = next(iter(json.loads(deprecated)))
+        assert loaded[key] == json.loads(deprecated)[key]
+        error = capsys.readouterr().err
+        assert "deprecation warning" in error and key in error
 
     for bad_json, match in (
         ('{"l1_sandbox":"invalid"}', "l1_sandbox"),

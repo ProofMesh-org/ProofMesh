@@ -19,7 +19,7 @@ from urllib.error import URLError
 import pytest
 
 from proofmesh import goldbach, worker as worker_module
-from proofmesh.admission import AdmissionPolicy, fingerprint
+from proofmesh.admission import AdmissionPolicy, digest, fingerprint
 from proofmesh.db import ProofMeshDB
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
@@ -74,18 +74,47 @@ def _tier_name(tier):
     return "heavy" if tier in ("heavy", "advanced") else "basic"
 
 
+def _solve(challenge, baseline, *, ok=True, compiler_checked=True, toolchain=None, challenge_id=None,
+           nonce=None, source_sha256=None):
+    """Build the challenge evidence a Worker returns after compiling the Host probe."""
+    probe = challenge["probe"]
+    return dict(challenge_id=challenge_id or challenge["challenge_id"],
+                nonce=nonce or challenge["nonce"],
+                source_sha256=source_sha256 or probe["source_sha256"],
+                ok=ok, compiler_checked=compiler_checked,
+                reported_toolchain=baseline["lean_toolchain"] if toolchain is None else toolchain)
+
+
+def _admit(pool, member_id, worker_id, *, solved=True, **evidence):
+    """Grant admission the way a real Worker does: solve the Host challenge first."""
+    if solved:
+        approved = pool.policy()
+        issued = pool.admission_probe(member_id, worker_id,
+                                      baseline_id=evidence.get("baseline_id") or approved.baseline_id,
+                                      tier=evidence.get("tier", "basic"))
+        evidence["challenge"] = _solve(issued, approved.baseline)
+    return pool.admit(member_id, worker_id, **evidence)
+
+
+def _http_challenge(base, token, worker_id, *, tier="basic", route="/api/verifiers/"):
+    """Ask the Host for a one-time challenge and answer it like a Worker would."""
+    policy = _json(base, route + "admission?worker_id=" + worker_id + "&tier=" + _tier_name(tier), token)
+    return _solve(policy["admission_challenge"], policy["baseline"])
+
+
 def _register(base, token, worker_id, *, tier="basic", image=IMAGE, capabilities=None):
     route = "/api/verifiers/"
     tier = _tier_name(tier)
     caps = dict(CAPABLE_INVENTORY, image_tier=tier, **(capabilities or {}))
     _json(base, route + "heartbeat", token, dict(worker_id=worker_id, backend="lean", worker_version="2.11.0",
                                                   capabilities=caps))
-    policy = _json(base, route + "admission", token)
+    policy = _json(base, route + "admission?worker_id=" + worker_id + "&tier=" + tier, token)
     probes = dict.fromkeys(policy["probes"], True)
     if tier == "heavy":
         probes.update(HEAVY_PROBES)
-    return _json(base, route + "admission", token, dict(worker_id=worker_id, tier=tier,
-                                                       baseline_id=policy["baseline_id"], probes=probes))["session"]
+    return _json(base, route + "admission", token, dict(
+        worker_id=worker_id, tier=tier, baseline_id=policy["baseline_id"], probes=probes,
+        challenge=_solve(policy["admission_challenge"], policy["baseline"])))["session"]
 
 
 def _draft(pool, source=SOURCE, allowed_imports=()):
@@ -111,6 +140,17 @@ def fake_probe_primitives(monkeypatch, events=None):
         return verify_toolchain_baseline, compile_probes
 
     monkeypatch.setattr(worker_module, "probe_primitives", primitives)
+    # The Host-issued challenge is compiled here in production; the tests answer it
+    # without a Lean toolchain, exactly like the cached environment probes above.
+    original_verify = Verifier.verify
+
+    def verify(instance, source, signature, **kwargs):
+        if str(kwargs.get("audit_target", "")).startswith("proofMeshAdmission_"):
+            return VerifyResult(**SUCCESS)
+        return original_verify(instance, source, signature, **kwargs)
+
+    monkeypatch.setattr(Verifier, "verify", verify)
+    monkeypatch.setattr(worker_module, "local_toolchain", lambda verifier: BASELINE["lean_toolchain"])
     return state
 
 
@@ -161,12 +201,23 @@ def test_policy_requires_a_project_baseline_and_probes(tmp_path):
 
 @pytest.mark.parametrize("field", ["images", "image_profiles", "image_profiles_version", "profiles",
                                    "worker_bindings", "revoked_images", "advanced_workers"])
-def test_policy_rejects_the_removed_whitelist_fields(tmp_path, field):
-    """An operator policy carrying a deleted mechanism must fail loudly, never half-apply."""
+def test_policy_accepts_and_ignores_the_deprecated_whitelist_fields(tmp_path, field, capsys):
+    """One release of grace: an existing policy keeps loading, with a warning.
+
+    The whitelist mechanisms are gone -- the Worker tier and the probes decide
+    coverage -- but a deployment must not break on upgrade just because its
+    policy file still names them.
+    """
     path = tmp_path / "policy.json"
     path.write_text(json.dumps(dict(baseline=BASELINE, probes=dict(POLICY_PROBES), **{field: {}})))
-    with pytest.raises(ValueError, match=field):
-        AdmissionPolicy(path)
+    deprecated = AdmissionPolicy(path)
+    assert field in capsys.readouterr().err
+    plain = tmp_path / "plain.json"
+    _policy(plain)
+    approved = AdmissionPolicy(plain)
+    # Ignored, not interpreted: the authorization result is unchanged.
+    assert deprecated.baseline_id == approved.baseline_id
+    assert deprecated.images == frozenset() and deprecated.worker_bindings == {} and deprecated.advanced == {}
 
 
 @pytest.mark.parametrize("probes", [{}, {"kproof": ["PrivateMath"]}, {"L2": ["Mathlib"]},
@@ -198,12 +249,12 @@ def test_issue_requires_a_registered_lean_worker_with_the_approved_baseline(pool
     baseline_id = pool.policy().baseline_id
     probes = dict.fromkeys(POLICY_PROBES, True)
     with pytest.raises(PermissionError, match="register"):
-        pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
+        _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
     pool.record_heartbeat("bob-box", member_id="bob", trusted=False, backend="lean", worker_version="2.11.0",
                           capabilities=CAPABLE_INVENTORY)
     with pytest.raises(PermissionError, match="baseline"):
-        pool.admit("bob", "bob-box", tier="basic", baseline_id="other", probes=probes)
-    grant = pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
+        _admit(pool, "bob", "bob-box", tier="basic", baseline_id="other", probes=probes)
+    grant = _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
     assert grant["tier"] == "basic"
     assert grant["expires_at"] - grant["server_time"] == 3600
 
@@ -212,19 +263,19 @@ def test_basic_worker_needs_policy_probes_and_heavy_adds_l2_and_certificate(pool
     baseline_id = pool.policy().baseline_id
     pool.record_heartbeat("bob-box", member_id="bob", trusted=False, backend="lean", worker_version="2.11.0",
                           capabilities=CAPABLE_INVENTORY)
-    basic = pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id,
+    basic = _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id,
                        probes=dict.fromkeys(POLICY_PROBES, True))
     assert basic["tier"] == "basic"
     # Extra probe evidence is harmless; the required set is what matters.
-    pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id,
+    _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id,
                probes=dict(dict.fromkeys(POLICY_PROBES, True), extra=True))
     with pytest.raises(ValueError, match="probes"):
-        pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id,
+        _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id,
                    probes={"mathlib": True, "std": False})
     with pytest.raises(ValueError, match="probes"):
-        pool.admit("bob", "bob-box", tier="heavy", baseline_id=baseline_id,
+        _admit(pool, "bob", "bob-box", tier="heavy", baseline_id=baseline_id,
                    probes=dict.fromkeys(POLICY_PROBES, True))
-    heavy = pool.admit("bob", "bob-box", tier="heavy", baseline_id=baseline_id,
+    heavy = _admit(pool, "bob", "bob-box", tier="heavy", baseline_id=baseline_id,
                        probes=dict(dict.fromkeys(POLICY_PROBES, True), **HEAVY_PROBES))
     assert heavy["tier"] == "heavy"
 
@@ -233,12 +284,12 @@ def test_legacy_tier_names_map_to_basic_and_heavy(pool):
     baseline_id = pool.policy().baseline_id
     pool.record_heartbeat("bob-box", member_id="bob", trusted=False, backend="lean", worker_version="2.11.0",
                           capabilities=CAPABLE_INVENTORY)
-    assert pool.admit("bob", "bob-box", tier="shared", baseline_id=baseline_id,
+    assert _admit(pool, "bob", "bob-box", tier="shared", baseline_id=baseline_id,
                       probes=dict.fromkeys(POLICY_PROBES, True))["tier"] == "basic"
-    assert pool.admit("bob", "bob-box", tier="advanced", baseline_id=baseline_id,
+    assert _admit(pool, "bob", "bob-box", tier="advanced", baseline_id=baseline_id,
                       probes=dict(dict.fromkeys(POLICY_PROBES, True), **HEAVY_PROBES))["tier"] == "heavy"
     with pytest.raises(PermissionError, match="tier"):
-        pool.admit("bob", "bob-box", tier="gpu", baseline_id=baseline_id,
+        _admit(pool, "bob", "bob-box", tier="gpu", baseline_id=baseline_id,
                    probes=dict.fromkeys(POLICY_PROBES, True))
 
 
@@ -246,7 +297,7 @@ def test_grant_binds_member_worker_and_baseline(pool):
     baseline_id = pool.policy().baseline_id
     pool.record_heartbeat("bob-box", member_id="bob", trusted=False, backend="lean", worker_version="2.11.0",
                           capabilities=CAPABLE_INVENTORY)
-    session = pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id,
+    session = _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id,
                          probes=dict.fromkeys(POLICY_PROBES, True))["session"]
     with pool.db.transaction(write=False) as conn:
         assert pool.policy().has_current_grant(conn, "bob", "bob-box", time.time())
@@ -308,7 +359,7 @@ def test_worker_probes_in_place_and_never_starts_a_container(pool, monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError("the admission probe must not start a container")
     monkeypatch.setattr(worker_module.subprocess, "run", fail)
-    monkeypatch.setattr(worker_module, "project_inventory",
+    monkeypatch.setattr(worker_module, "local_inventory",
                         lambda *a, **kw: {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"],
                                           "module_builds": []})
     with team_server(ProofMeshService(pool.db, pool), tokens) as base:
@@ -327,7 +378,7 @@ def test_basic_worker_probes_once_per_baseline_and_tier(pool, monkeypatch):
     keys, tokens = roster(bob="draft_verifier")
     fake_heavy_probes(monkeypatch)
     state = fake_probe_primitives(monkeypatch)
-    monkeypatch.setattr(worker_module, "project_inventory",
+    monkeypatch.setattr(worker_module, "local_inventory",
                         lambda *a, **kw: {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"]})
     with team_server(ProofMeshService(pool.db, pool), tokens) as base:
         worker = admitted_worker(base, keys["bob"], "bob-box")
@@ -362,7 +413,7 @@ def test_heavy_worker_requires_the_certificate_probe(pool, monkeypatch):
 def test_basic_worker_never_claims_a_certificate(pool, monkeypatch):
     keys, tokens = roster(bob="draft_verifier")
     fake_probe_primitives(monkeypatch)
-    monkeypatch.setattr(worker_module, "project_inventory",
+    monkeypatch.setattr(worker_module, "local_inventory",
                         lambda *a, **kw: {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"]})
     with team_server(ProofMeshService(pool.db, pool), tokens) as base:
         worker = admitted_worker(base, keys["bob"], "bob-box")
@@ -384,7 +435,7 @@ def test_heavy_worker_claims_certificates_after_the_probes(pool, monkeypatch):
     keys, tokens = roster(bob="draft_verifier")
     fake_probe_primitives(monkeypatch)
     fake_heavy_probes(monkeypatch)
-    monkeypatch.setattr(worker_module, "project_inventory",
+    monkeypatch.setattr(worker_module, "local_inventory",
                         lambda *a, **kw: {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"]})
     with team_server(ProofMeshService(pool.db, pool), tokens) as base:
         worker = admitted_worker(base, keys["bob"], "bob-box", tier="heavy")
@@ -408,7 +459,7 @@ def test_certificate_session_too_short_only_affects_the_heavy_tier(pool, monkeyp
     keys, tokens = roster(bob="draft_verifier")
     fake_probe_primitives(monkeypatch)
     fake_heavy_probes(monkeypatch)
-    monkeypatch.setattr(worker_module, "project_inventory",
+    monkeypatch.setattr(worker_module, "local_inventory",
                         lambda *a, **kw: {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"]})
     pool.admission_policy.write_text(json.dumps(dict(baseline=BASELINE, probes=POLICY_PROBES,
                                                      session_seconds=120)))
@@ -436,11 +487,14 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_baseline(pool):
         policy = _json(base, route + "admission", bob)
         probes = dict.fromkeys(policy["probes"], True)
         evidence = dict(worker_id=claim["worker_id"], tier="basic", baseline_id=policy["baseline_id"], probes=probes)
-        rejected(403, http, base, route + "admission", dict(evidence, baseline_id="other"), bob)
-        rejected(400, http, base, route + "admission", dict(evidence, probes={"mathlib": False}), bob)
+        rejected(403, http, base, route + "admission",
+                 dict(evidence, baseline_id="other", challenge=_http_challenge(base, bob, "bob-box")), bob)
+        rejected(400, http, base, route + "admission",
+                 dict(evidence, probes={"mathlib": False}, challenge=_http_challenge(base, bob, "bob-box")), bob)
         denied = _draft(pool, source, [extension])
         assert not denied.ok and denied.errors == [f"No online verifier supports required imports: {extension}"]
-        session = _json(base, route + "admission", bob, evidence)["session"]
+        session = _json(base, route + "admission", bob,
+                        dict(evidence, challenge=_http_challenge(base, bob, "bob-box")))["session"]
 
         draft = clients.submit(_draft, pool, source, [extension])
         strict = clients.submit(pool.verify, SOURCE, SIGNATURE)
@@ -468,7 +522,7 @@ def test_grant_does_not_make_a_mock_worker_eligible_for_peer_drafts(pool):
     pool.record_heartbeat("bob-box", member_id="bob", trusted=False, backend="lean",
                           worker_version="2.11.0", capabilities=capabilities)
     policy = pool.policy()
-    grant = pool.admit("bob", "bob-box", tier="basic", baseline_id=policy.baseline_id,
+    grant = _admit(pool, "bob", "bob-box", tier="basic", baseline_id=policy.baseline_id,
                        probes=dict.fromkeys(policy.probes, True))
 
     def eligible(backend):
@@ -491,7 +545,7 @@ def test_baseline_upgrade_keeps_old_leases_and_requires_fresh_probes(pool):
     pool.record_heartbeat("bob-box", member_id="bob", trusted=False, backend="lean",
                           worker_version="2.11.0", capabilities=CAPABLE_INVENTORY)
     baseline_id = pool.policy().baseline_id
-    old = pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id,
+    old = _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id,
                      probes=dict.fromkeys(POLICY_PROBES, True))["session"]
     with ThreadPoolExecutor(1) as clients:
         pending = clients.submit(_draft, pool)
@@ -505,7 +559,7 @@ def test_baseline_upgrade_keeps_old_leases_and_requires_fresh_probes(pool):
         assert pool.heartbeat_job(*lease, **ownership)["ok"]
         assert pool.complete_job(*lease, SUCCESS, **ownership)["ok"]
         assert pending.result(timeout=2).ok
-        fresh = pool.admit("bob", "bob-box", tier="basic", baseline_id=pool.policy().baseline_id,
+        fresh = _admit(pool, "bob", "bob-box", tier="basic", baseline_id=pool.policy().baseline_id,
                            probes=dict.fromkeys(POLICY_PROBES, True))["session"]
         pending = clients.submit(_draft, pool)
         new_job = pool.claim_job("bob-box", member_id="bob", trusted=False, backend="lean", wait_seconds=1,
@@ -521,7 +575,7 @@ def test_admitted_draft_failover_keeps_source_and_rejects_previous_lease(pool):
     for worker in ("first", "second"):
         pool.record_heartbeat(worker, member_id=worker, trusted=False, backend="lean", worker_version="2.11.0",
                               capabilities=CAPABLE_INVENTORY)
-        sessions[worker] = pool.admit(worker, worker, tier="basic", baseline_id=pool.policy().baseline_id,
+        sessions[worker] = _admit(pool, worker, worker, tier="basic", baseline_id=pool.policy().baseline_id,
                                       probes=dict.fromkeys(POLICY_PROBES, True))["session"]
     with ThreadPoolExecutor(1) as clients:
         result = clients.submit(_draft, pool)
@@ -555,13 +609,13 @@ def test_circuit_cooldown_requires_fresh_probe_evidence(pool):
                      (now, now + 60))
     probes = dict.fromkeys(POLICY_PROBES, True)
     with pytest.raises(PermissionError, match="cooldown"):
-        pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
+        _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
     with pool.db.transaction() as conn:
         conn.execute("UPDATE verifier_member_circuits SET cooldown_until=? WHERE member_id='bob'", (now - 1,))
     with pytest.raises(ValueError, match="probes"):
-        pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id,
+        _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id,
                    probes={"mathlib": True, "std": False})
-    grant = pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
+    grant = _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
     assert grant["session"]
     with pool.db.transaction(write=False) as conn:
         row = conn.execute("SELECT probe_pending,cooldown_until FROM verifier_member_circuits "
@@ -587,9 +641,9 @@ def test_circuit_challenge_binds_the_probe_to_the_member(pool):
                     compiler_checked=True, execution_class=None)
     # DEL-17: diagnostic_sha256 is no longer part of the evidence contract.
     with pytest.raises(ValueError, match="probes"):
-        pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id,
+        _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id,
                    probes={**evidence, "diagnostic_sha256": "0" * 64}, challenge_id=challenge["challenge_id"])
-    grant = pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=evidence,
+    grant = _admit(pool, "bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=evidence,
                        challenge_id=challenge["challenge_id"])
     assert grant["session"]
 
@@ -598,7 +652,7 @@ def test_circuit_challenge_binds_the_probe_to_the_member(pool):
 
 def test_heartbeat_derives_capabilities_from_the_tier(pool, monkeypatch):
     keys, tokens = roster(bob="draft_verifier")
-    monkeypatch.setattr(worker_module, "project_inventory",
+    monkeypatch.setattr(worker_module, "local_inventory",
                         lambda *a, **kw: {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"],
                                           "module_builds": [], "mathlib_rev": "r" * 40})
     sent = []
@@ -637,7 +691,7 @@ def test_worker_instance_identity_survives_a_changed_hostname(pool, monkeypatch)
     keys, tokens = roster(bob="draft_verifier")
     fake_probe_primitives(monkeypatch)
     fake_heavy_probes(monkeypatch)
-    monkeypatch.setattr(worker_module, "project_inventory",
+    monkeypatch.setattr(worker_module, "local_inventory",
                         lambda *a, **kw: {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"]})
     monkeypatch.setattr(worker_module.socket, "gethostname", lambda: "same-container-hostname")
     files = [pool.admission_policy.parent / name / "verifier.instance-id" for name in ("first", "second")]
@@ -711,7 +765,9 @@ def test_worker_cli_passes_the_new_contract_flags(monkeypatch, stub_worker, tmp_
     assert captured["admission"] is True and captured["tier"] == "heavy"
     assert captured["baseline_policy"] == str(policy)
     assert captured["sandbox_external"] is True
-    assert "l1_image" not in captured and "l2_image" not in captured and "unsafe_host_l1" not in captured
+    # The image flags are accepted metadata only (DEP-1); nothing else is injected.
+    assert captured["l1_image"] is None and captured["l2_image"] is None
+    assert "unsafe_host_l1" not in captured
     without_tier = [item for item in base if item not in ("--tier", "heavy")]
     # The tier falls back to PROOFMESH_IMAGE_TIER, then basic.
     monkeypatch.setenv("PROOFMESH_IMAGE_TIER", "heavy")
@@ -726,13 +782,31 @@ def test_worker_cli_passes_the_new_contract_flags(monkeypatch, stub_worker, tmp_
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("removed", [["--l1-image", "img"], ["--l2-image", "img"], ["--remote-l2"],
-                                     ["--unsafe-host-l1"], ["--baseline-policy", "policy.json"],
-                                     ["--admission", "auto"]])
+@pytest.mark.parametrize("removed", [["--remote-l2"], ["--unsafe-host-l1"],
+                                     ["--baseline-policy", "policy.json"], ["--admission", "auto"]])
 def test_worker_cli_rejects_the_removed_flags(removed):
     with pytest.raises(SystemExit) as exc:
         worker_module.main(["--url", "http://127.0.0.1:1", *removed])
     assert exc.value.code == 2
+
+
+def test_worker_cli_accepts_the_deprecated_image_flags(monkeypatch, stub_worker, tmp_path, capsys):
+    """DEP-1: an existing launcher keeps working for one release and is told so."""
+    monkeypatch.setattr(worker_module, "load_host_admission", lambda url, token, *, once=False: {"member_id": "bob"})
+    policy = tmp_path / "policy.json"
+    _policy(policy)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("the image flags must not start a container")
+    monkeypatch.setattr(worker_module.subprocess, "run", fail)
+    assert worker_module.main(["--url", "http://127.0.0.1:1", "--admission", "--no-auto-discover", "--once",
+                               "--l1-sandbox", "none", "--sandbox-external", "--token", "pm_fixture",
+                               "--policy", str(policy), "--l1-image", "pinned:l1", "--l2-image", "pinned:l2"]) == 0
+    error = capsys.readouterr().err
+    assert "deprecation warning" in error and "--l1-image" in error and "--l2-image" in error
+    captured = stub_worker.captured
+    assert captured["l1_image"] == "pinned:l1" and captured["l2_image"] == "pinned:l2"
+    assert captured["sandbox_external"] is True
 
 
 def test_worker_help_hides_the_removed_flags():
@@ -791,7 +865,7 @@ def test_custom_policy_probes_the_project_import_in_place(pool, monkeypatch):
     keys, tokens = roster(alice="prover", bob="draft_verifier")
     events = []
     fake_probe_primitives(monkeypatch, events)
-    monkeypatch.setattr(worker_module, "project_inventory",
+    monkeypatch.setattr(worker_module, "local_inventory",
                         lambda *a, **kw: {"modules": ["PrivateMath"], "toolchain": project["lean_toolchain"],
                                           "module_builds": []})
 
@@ -809,13 +883,15 @@ def test_custom_policy_probes_the_project_import_in_place(pool, monkeypatch):
         worker._heartbeat()
         evidence = dict(worker_id=worker.worker_id, tier="basic", baseline_id=policy["baseline_id"],
                         probes={"project": True})
-        rejected(400, http, base, route, dict(evidence, probes={"mathlib": True}), keys["bob"])
+        rejected(400, http, base, route,
+                 dict(evidence, probes={"mathlib": True},
+                      challenge=_http_challenge(base, keys["bob"], worker.worker_id)), keys["bob"])
         assert worker._claim_session()[1] == "basic"
         source = f"import PrivateMath\n{SOURCE}"
         job = clients.submit(_draft, pool, source, ["PrivateMath"])
         assert worker.run_once(wait_seconds=1)
         assert job.result(timeout=2).ok
-        assert events[0] == ("baseline", project["lean_toolchain"])
+        assert ("baseline", project["lean_toolchain"]) in events
         assert ("compile", ("project",)) in events
         # A renamed probe changes the baseline and forces a fresh admission.
         config["probes"] = {"renamed": ["PrivateMath"]}
@@ -823,6 +899,105 @@ def test_custom_policy_probes_the_project_import_in_place(pool, monkeypatch):
         assert pool.policy().baseline_id != policy["baseline_id"]
         rejected(403, http, base, "/api/verifiers/jobs/claim",
                  dict(worker_id=worker.worker_id, backend="lean", session=worker._grant), keys["bob"])
+
+
+# --- Host-issued one-time admission challenge (ADM-2) ----------------------------------------
+
+def _registered(pool, member="bob", worker="bob-box"):
+    pool.record_heartbeat(worker, member_id=member, trusted=False, backend="lean", worker_version="2.11.0",
+                          capabilities=CAPABLE_INVENTORY)
+    return dict.fromkeys(POLICY_PROBES, True)
+
+
+def test_admission_requires_the_host_issued_challenge(pool):
+    """Self-reported probe evidence alone is not enough: the Host must have asked."""
+    probes = _registered(pool)
+    baseline_id = pool.policy().baseline_id
+    with pytest.raises(PermissionError, match="Host-issued challenge"):
+        pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes)
+    # A self-made evidence dict with a made-up id is rejected the same way.
+    forged = dict(challenge_id="x" * 43, nonce="y" * 43, source_sha256="0" * 64, ok=True,
+                  compiler_checked=True, reported_toolchain=BASELINE["lean_toolchain"])
+    with pytest.raises(PermissionError, match="unknown or already used"):
+        pool.admit("bob", "bob-box", tier="basic", baseline_id=baseline_id, probes=probes, challenge=forged)
+
+
+def test_challenge_is_bound_to_baseline_and_tier(pool):
+    probes = _registered(pool)
+    approved = pool.policy()
+    issued = pool.admission_probe("bob", "bob-box", baseline_id=approved.baseline_id, tier="basic")
+    evidence = _solve(issued, approved.baseline)
+    # A basic challenge cannot be replayed to obtain heavy coverage.
+    with pytest.raises(PermissionError, match="another baseline or tier"):
+        pool.admit("bob", "bob-box", tier="heavy", baseline_id=approved.baseline_id,
+                   probes={**probes, **HEAVY_PROBES}, challenge=evidence)
+    # A wrong nonce never reaches the tier comparison.
+    fresh = pool.admission_probe("bob", "bob-box", baseline_id=approved.baseline_id, tier="basic")
+    with pytest.raises(PermissionError, match="nonce does not match"):
+        pool.admit("bob", "bob-box", tier="basic", baseline_id=approved.baseline_id,
+                   probes=probes, challenge=_solve(fresh, approved.baseline, nonce="z" * 43))
+    # The challenge belongs to the worker it was issued for.
+    _registered(pool, worker="bob-other")
+    with pytest.raises(PermissionError, match="issued to another Worker"):
+        pool.admit("bob", "bob-other", tier="basic", baseline_id=approved.baseline_id,
+                   probes=probes, challenge=_solve(fresh, approved.baseline))
+
+
+def test_expired_and_replayed_challenges_are_rejected(pool):
+    probes = _registered(pool)
+    approved = pool.policy()
+    stale = pool.admission_probe("bob", "bob-box", baseline_id=approved.baseline_id, tier="basic")
+    with pool.db.transaction() as conn:
+        conn.execute("UPDATE verifier_admission_challenges SET expires_at=0 WHERE challenge_id=?",
+                     (stale["challenge_id"],))
+    with pytest.raises(PermissionError, match="expired"):
+        pool.admit("bob", "bob-box", tier="basic", baseline_id=approved.baseline_id,
+                   probes=probes, challenge=_solve(stale, approved.baseline))
+    fresh = pool.admission_probe("bob", "bob-box", baseline_id=approved.baseline_id, tier="basic")
+    evidence = _solve(fresh, approved.baseline)
+    assert pool.admit("bob", "bob-box", tier="basic", baseline_id=approved.baseline_id,
+                      probes=probes, challenge=evidence)["session"]
+    with pytest.raises(PermissionError, match="unknown or already used"):
+        pool.admit("bob", "bob-box", tier="basic", baseline_id=approved.baseline_id,
+                   probes=probes, challenge=evidence)
+
+
+def test_challenge_toolchain_must_match_the_baseline(pool):
+    """A forged ``--tier heavy`` cannot survive the Host-issued compile probe."""
+    probes = _registered(pool)
+    approved = pool.policy()
+    issued = pool.admission_probe("bob", "bob-box", baseline_id=approved.baseline_id, tier="heavy")
+    other = _solve(issued, approved.baseline, toolchain="leanprover/lean4:v4.99.0")
+    with pytest.raises(PermissionError, match="another Lean toolchain"):
+        pool.admit("bob", "bob-box", tier="heavy", baseline_id=approved.baseline_id,
+                   probes={**probes, **HEAVY_PROBES}, challenge=other)
+    failed = pool.admission_probe("bob", "bob-box", baseline_id=approved.baseline_id, tier="heavy")
+    broken = _solve(failed, approved.baseline, ok=False, compiler_checked=False)
+    with pytest.raises(PermissionError, match="did not compile"):
+        pool.admit("bob", "bob-box", tier="heavy", baseline_id=approved.baseline_id,
+                   probes={**probes, **HEAVY_PROBES}, challenge=broken)
+    with pool.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT count(*) FROM verifier_admissions").fetchone()[0] == 0
+
+
+def test_worker_compiles_the_host_challenge_and_reports_its_toolchain(pool, monkeypatch):
+    keys, tokens = roster(bob="draft_verifier")
+    fake_probe_primitives(monkeypatch)
+    monkeypatch.setattr(worker_module, "local_inventory", lambda *a, **kw: {"modules": ["Std"],
+                                                                          "toolchain": BASELINE["lean_toolchain"]})
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        worker = admitted_worker(base, keys["bob"], "bob-box")
+        sent = []
+        original = worker._post
+        monkeypatch.setattr(worker, "_post", lambda path, payload, timeout=10: (
+            sent.append(payload) if path == "admission" else None) or original(path, payload, timeout))
+        worker._claim_session()
+    challenge = sent[0]["challenge"]
+    assert challenge["reported_toolchain"] == BASELINE["lean_toolchain"]
+    assert challenge["ok"] is True and challenge["compiler_checked"] is True
+    assert set(challenge) == {"challenge_id", "nonce", "source_sha256", "ok", "compiler_checked",
+                              "reported_toolchain"}
+    assert sent[0]["probes"] == dict.fromkeys(POLICY_PROBES, True)
 
 
 # --- retained verifier coverage ---------------------------------------------------------------
@@ -835,7 +1010,7 @@ def test_custom_policy_probes_the_project_import_in_place(pool, monkeypatch):
 def test_infrastructure_errors_are_separate_from_lean_proof_rejections(monkeypatch, code, message, expected):
     from proofmesh import verifier as compiler
 
-    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "none")
+    monkeypatch.setattr(Verifier, "resolve_compile_sandbox", lambda self: "none")
 
     def run(command, *, output, **kwargs):
         output.write(message)
@@ -866,23 +1041,28 @@ def test_certificate_checks_frozen_statement_exports_dependencies_and_replays(tm
                     'test -f "$3"; touch "$2"\n', encoding="utf-8")
     for executable in (checker, lean):
         executable.chmod(0o755)
+    commands = []
 
-    def sandbox(image, args, *, mounts, **kwargs):
-        inputs, outputs = [host for host, _, _ in mounts]
-        assert mounts[0][2] and not mounts[1][2]
-        script = (args[4].replace("/proofmesh-in", str(inputs)).replace("/proofmesh-out", str(outputs))
-                  .replace("/tmp/proofmesh-build", str(tmp_path / "compiled")))
-        assert kwargs["overlays"] == [(overlay, "/tmp/proofmesh-overlay-0")]
-        guest_args = [str(overlay) if arg == "/tmp/proofmesh-overlay-0" else arg for arg in args[5:]]
-        subprocess.run(["sh", "-c", script, *guest_args], cwd=tmp_path,
-                       env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "LEAN_PATH": ""}, check=True)
+    def run_compiler(command, *, output, **kwargs):
+        # The export now runs `lake env sh -c ...` in this process; execute the same
+        # script against the temporary project so the checker contract is real.
+        assert command[:4] == ["lake", "env", "sh", "-c"]
+        commands.append(command)
+        completed = subprocess.run(["sh", "-c", command[4], *command[5:]], cwd=tmp_path,
+                                   env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+                                        "LEAN_PATH": ""}, stdout=output, stderr=subprocess.STDOUT)
+        return completed.returncode, None
 
-    monkeypatch.setattr(goldbach, "run_container", sandbox)
-    verifier = SimpleNamespace(l1_image=IMAGE, l2_timeout=90, l1_memory_limit="8g", l1_cpus=2)
+    monkeypatch.setattr(goldbach, "run_compiler", run_compiler)
+    verifier = SimpleNamespace(project_dir=tmp_path, lean_bin=None, l2_timeout=90,
+                               l1_memory_limit="8g", l1_cpus=2)
     source = f"import Main\n\ntheorem {MODULE} : True := by trivial\n"
     result = goldbach.certificate(verifier, source, MODULE, "True", ["Main"], overlays=[overlay])
-    assert result["source_sha256"] == goldbach.digest(source.encode())
-    assert result["dependencies"] == [{"module": "Main", "sha256": goldbach.digest(goldbach.KPROOF_MAGIC + b"Main")}]
+    assert result["source_sha256"] == digest(source.encode())
+    assert result["dependencies"] == [{"module": "Main", "sha256": digest(goldbach.KPROOF_MAGIC + b"Main")}]
+    command, = commands
+    assert str(overlay.resolve()) == command[8]
+    assert "/proofmesh-in" not in " ".join(command) and "/proofmesh-out" not in " ".join(command)
 
 
 def test_worker_can_open_session_while_reload_drains(pool):
