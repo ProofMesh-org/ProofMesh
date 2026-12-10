@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from proofmesh.server import host_parser
 from proofmesh.verifier_pool import RemoteVerifier
 from suite_helpers import mock_service
 from test_mcp_and_merger import http
@@ -402,6 +403,27 @@ def test_live_planner_permissions_and_approval_settings(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"planner_can_approve_replan": True}))
     keys, tokens = roster(lead="admin", owner="planner")
+
+    # /api/health 是跨仓客户端读取 Host 审批口径的唯一入口（BRK-5）：默认 host 模式下不得出现
+    # planner_can_approve_replan，planner 模式下必须是新键，且旧键 allow_agent_approve_replan
+    # 在任何模式下都不许作为别名出现。
+    def host_health(planner_can_approve_replan):
+        with mock_service(tmp_path / f"health-{planner_can_approve_replan}.db") as service:
+            with team_server(service, tokens, planner_can_approve_replan=planner_can_approve_replan) as host:
+                status, health = request(host, "/api/health", token=keys["lead"])
+                assert status == 200
+                return health
+
+    assert host_parser().parse_args(["--planner-can-approve-replan"]).planner_can_approve_replan is True
+    default_health = host_health(None)
+    assert "planner_can_approve_replan" not in default_health
+    assert "allow_agent_approve_replan" not in default_health
+    assert "allow_planner_adopt" not in default_health
+    planner_health = host_health(True)
+    assert planner_health["planner_can_approve_replan"] is True
+    assert "allow_agent_approve_replan" not in planner_health
+    assert planner_health["allow_planner_adopt"] is True
+
     with mock_service(tmp_path / "team.db") as svc, team_server(svc, tokens, admin_settings_file=path) as base:
         def update(key, expected, value):
             assert request(base, SETTINGS, change(value, expected, key), keys["lead"])[0] == 200
