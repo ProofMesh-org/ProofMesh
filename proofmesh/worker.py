@@ -33,6 +33,7 @@ from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options
 from .redirect import NoRedirect
 from . import goldbach
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
+from .presets import WORKER_PRESETS, apply_preset, preset_names, render_command
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts,
                        apply_execution_class, compile_lease, lean_overlays, local_toolchain)
@@ -1067,7 +1068,7 @@ def running_zipapp():
     return isinstance(getattr(sys.modules.get("__main__"), "__loader__", None), zipimport.zipimporter)
 
 
-def main(argv=None):
+def worker_parser():
     parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
     add_local_options(parser, images=False)
     add_l1_options(parser, images=False, external="sandbox-external")
@@ -1114,9 +1115,23 @@ def main(argv=None):
     parser.add_argument("--auto-update", action="store_true")
     parser.add_argument("--update-source", help="trusted local directory or HTTPS git repository")
     parser.add_argument("--update-cooldown", type=float, default=300)
+    parser.add_argument("--preset", choices=preset_names(WORKER_PRESETS),
+                        help="fill deployment defaults the command line does not state")
+    parser.add_argument("--print-command", action="store_true",
+                        help="print the expanded command line before starting")
     parser.add_argument("--version", action="version", version=WORKER_VERSION)
+    return parser
+
+
+def main(argv=None):
+    parser = worker_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
+    # A preset never overrides a stated flag; ``--print-command`` reports the
+    # expanded command without starting anything differently.
+    apply_preset(parser, args, argv, WORKER_PRESETS, args.preset)
+    if args.print_command:
+        print(render_command(parser, args, prog="proofmesh verifier-worker"), file=sys.stderr)
     # Lean is the production backend; --dev-mock is the only way to ask for mock.
     # Normalize once, here, so no later config merge can silently re-enable mock.
     backend = "mock" if args.dev_mock else "lean"
