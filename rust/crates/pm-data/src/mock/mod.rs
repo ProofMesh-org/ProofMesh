@@ -25,6 +25,7 @@ pub struct MockState {
     pub usage: LiveUsage,
     pub tasks: Vec<TaskRecord>,
     pub nodes: Vec<NodeSummaryRecord>,
+    pub failure_history: Vec<MockFailure>,
     /// Pending replan proposal counts per task.
     pub pending_replan_proposals: BTreeMap<String, i64>,
     /// Latest task note, proposal, dispatch, or submission timestamp per task.
@@ -47,6 +48,14 @@ pub struct MockState {
     /// Active prover instance sessions keyed by session hash (includes stopping slots).
     pub prover_instances: BTreeMap<String, ProverInstanceRecord>,
     fault: Option<DataError>,
+}
+
+#[derive(Clone)]
+pub struct MockFailure {
+    pub id: i64,
+    pub node_id: String,
+    pub version: i32,
+    pub failure_class: String,
 }
 
 #[derive(Clone)]
@@ -375,6 +384,36 @@ impl TaskRepository for MockRepo {
     }
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError> {
         self.read(|s| s.tasks.iter().find(|t| t.task_id == task_id).cloned())
+    }
+    async fn task_failure_history(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<TaskFailureClassRecord>, DataError> {
+        self.read(|s| {
+            let open_versions: BTreeMap<_, _> = s
+                .nodes(task_id, now)
+                .into_iter()
+                .filter(|n| n.status == "OPEN")
+                .map(|n| (n.node_id, n.version))
+                .collect();
+            let mut groups = BTreeMap::new();
+            for f in &s.failure_history {
+                if open_versions.get(&f.node_id) == Some(&f.version) {
+                    let group = groups
+                        .entry((&f.node_id, &f.failure_class))
+                        .or_insert_with(|| TaskFailureClassRecord {
+                            node_id: f.node_id.clone(),
+                            failure_class: f.failure_class.clone(),
+                            count: 0,
+                            latest_id: f.id,
+                        });
+                    group.count += 1;
+                    group.latest_id = group.latest_id.max(f.id);
+                }
+            }
+            groups.into_values().collect()
+        })
     }
     async fn list_task_nodes(
         &self,

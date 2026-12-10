@@ -28,6 +28,16 @@ fn joined_member(row: &PgRow) -> Result<Option<GitHubMemberRecord>, DataError> {
         legacy_blocked: row.try_get::<i32, _>("legacy_blocked")? != 0,
     }))
 }
+impl DecodeRow for TaskFailureClassRecord {
+    fn decode(row: &PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            node_id: row.try_get("node_id")?,
+            failure_class: row.try_get("failure_class")?,
+            count: row.try_get("count")?,
+            latest_id: row.try_get("latest_id")?,
+        })
+    }
+}
 impl DecodeRow for MaintenanceState {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {

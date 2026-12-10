@@ -9,6 +9,12 @@ pub trait TaskRepository: Send + Sync {
         filter: &TaskListFilter,
     ) -> Result<Vec<TaskSummaryRecord>, DataError>;
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError>;
+    async fn task_failure_history(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<TaskFailureClassRecord>, DataError>;
+
     async fn list_task_nodes(
         &self,
         task_id: &str,
@@ -27,6 +33,20 @@ impl TaskRepository for PgRepositories {
         let value = summaries(&mut tx, now, filter).await?;
         tx.commit().await?;
         Ok(value)
+    }
+    async fn task_failure_history(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<TaskFailureClassRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = list(
+            &mut tx,
+            sqlx::query(FAILURE_HISTORY).bind(task_id).bind(now),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(rows)
     }
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
@@ -69,6 +89,14 @@ SELECT task_id, module_name, status, backend, owner_planner, co_planners, priori
     allowed_imports, trusted_module_versions, shared_prelude, overlay_pins
 FROM tasks
 WHERE task_id = $1";
+
+// Match the open status visible to a reader after lease reclamation, without
+// changing leases. Historical versions remain available to the history API only.
+const FAILURE_HISTORY: &str = "
+SELECT n.node_id,c.failure_class,count(*) AS count,max(c.id) AS latest_id
+FROM negative_cache c JOIN nodes n ON n.node_id=c.node_id AND n.version=c.version
+WHERE n.task_id=$1 AND (n.status='OPEN' OR (n.status='LEASED' AND n.lease_expires_at <= $2))
+GROUP BY n.node_id,c.failure_class ORDER BY n.node_id COLLATE \"C\", c.failure_class COLLATE \"C\"";
 
 const NODES: &str = "
 SELECT task_id, node_id, parent_node_id, statement, imports, depends_on, version,

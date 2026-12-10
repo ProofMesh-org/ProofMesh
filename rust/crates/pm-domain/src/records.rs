@@ -214,6 +214,16 @@ pub struct NodeSummaryRecord {
     pub seq: i64,
 }
 
+/// Current-version failure evidence for one class on one open node.
+/// Aggregates contain no participant-authored diagnostics or identities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskFailureClassRecord {
+    pub node_id: String,
+    pub failure_class: String,
+    pub count: i64,
+    pub latest_id: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MemberTokenRecord {
     pub token_id: String,

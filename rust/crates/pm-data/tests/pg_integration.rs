@@ -22,6 +22,11 @@ async fn seed(pool: &PgPoolHandle) {
             ('t','done','root','VERIFIED','True','[]','[]',NULL,0,NULL,'model','cli',0),
             ('t','paused','root','NEEDS_REPLAN','True','[]','[]',NULL,0,NULL,'model','cli',1),
             ('t','pruned','root','PRUNED','True','[]','[]',NULL,0,NULL,'model','cli',0)"#,
+        "INSERT INTO negative_cache(id,node_id,version,failure_class,strategy_fingerprint,tried_approach,lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
+         SELECT id,node_id,version,class,'','','','','','','',''
+         FROM (VALUES (1,'expired',1,'LOCAL_STUCK'), (2,'expired',1,'MISSING_LEMMA'),
+              (3,'expired',1,'LOCAL_STUCK'), (4,'expired',0,'STALE'),
+              (5,'done',1,'CLOSED'), (6,'live',1,'BUSY')) AS f(id,node_id,version,class)",
         "INSERT INTO host_maintenance(singleton,enabled,updated_at) VALUES (1,1,65)
             ON CONFLICT(singleton) DO UPDATE SET enabled=1,updated_at=65",
         r#"INSERT INTO member_presence(member_key,role,roles,harness,model_id,last_seen_at,last_action)

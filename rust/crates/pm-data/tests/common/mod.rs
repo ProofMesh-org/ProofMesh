@@ -58,6 +58,33 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         repo.list_task_nodes("t", 99.).await.unwrap()[1].status,
         "LEASED"
     );
+    assert!(repo
+        .task_failure_history("t", 99.)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(repo
+        .task_failure_history("other", 100.)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        repo.task_failure_history("t", 100.).await.unwrap(),
+        vec![
+            TaskFailureClassRecord {
+                node_id: "expired".into(),
+                failure_class: "LOCAL_STUCK".into(),
+                count: 2,
+                latest_id: 3
+            },
+            TaskFailureClassRecord {
+                node_id: "expired".into(),
+                failure_class: "MISSING_LEMMA".into(),
+                count: 1,
+                latest_id: 2
+            },
+        ]
+    );
     let snapshot = repo.cluster_live_snapshot(100., 10.).await.unwrap();
     assert_eq!(snapshot.tasks, vec![summary]);
     assert_eq!(
