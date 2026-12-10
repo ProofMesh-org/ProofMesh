@@ -26,7 +26,7 @@ pub const MODEL_TIERS: &[&str] = &["S", "A", "B", "C"];
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PgRuntimeSettingRecord {
+pub struct RuntimeSettingRecord {
     pub name: String,
     pub value_json: String,
     pub version: i64,
@@ -176,10 +176,12 @@ pub struct UpdateTaskPolicyInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateTaskPolicyDbParams {
+    pub actor: PlannerActor,
     pub task_id: String,
     pub priority: Option<i32>,
     pub tags: Option<Vec<String>>,
     pub expected_tags: Option<Vec<String>>,
+    pub catalogue_paused: Option<bool>,
     pub co_planners: Option<Vec<String>>,
     pub dispatch_enabled: Option<bool>,
     pub owner_planner: Option<Option<String>>,
@@ -203,10 +205,11 @@ pub struct SetNodeRoutingInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetNodeRoutingDbParams {
+    pub actor: PlannerActor,
     pub node_id: String,
-    pub difficulty: String,
-    pub min_tier: Option<String>,
-    pub preferred_tier: Option<String>,
+    pub difficulty: Option<String>,
+    pub min_tier: Option<Option<String>>,
+    pub preferred_tier: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,12 +231,13 @@ pub struct SetNodeDispatchInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetNodeDispatchDbParams {
+    pub actor: PlannerActor,
     pub node_ids: Vec<String>,
     pub paused: bool,
     pub reason: String,
     pub category: String,
     pub force_release: bool,
-    pub actor: String,
+    pub actor_label: String,
     pub now: f64,
 }
 
@@ -305,6 +309,36 @@ pub fn validate_pause_category(category: &str) -> Result<String, DomainError> {
         return Err(DomainError::BadRequest("unknown pause category".into()));
     }
     Ok(category.to_string())
+}
+
+/// Validate a Lean import module name (`Mathlib`, `Conjectures.Area.Name`, etc.).
+pub fn validate_import_module(name: &str) -> Result<String, DomainError> {
+    let parts: Vec<&str> = name.split('.').collect();
+    let valid = !parts.is_empty()
+        && name.len() <= 256
+        && parts.iter().all(|seg| {
+            let b = seg.as_bytes();
+            !b.is_empty()
+                && b[0].is_ascii_alphabetic()
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        });
+    if !valid {
+        return Err(DomainError::BadRequest(format!(
+            "invalid Lean module import: {name}"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+/// Validate supported verifier backend (`lean` or `mock`).
+pub fn validate_task_backend(backend: &str) -> Result<String, DomainError> {
+    let normalized = if backend.is_empty() { "lean" } else { backend };
+    if !matches!(normalized, "lean" | "mock") {
+        return Err(DomainError::BadRequest(format!(
+            "unsupported backend: {normalized}"
+        )));
+    }
+    Ok(normalized.to_string())
 }
 
 /// Validate a ProofMesh Lean module name (`Conjectures.Area.Name`).

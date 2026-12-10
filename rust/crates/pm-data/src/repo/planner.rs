@@ -1,8 +1,9 @@
 //! Phase 4 Slice 2 PostgreSQL 16 repositories for `runtime_settings` (#336) and
 //! Planner control-plane write operations.
 //!
-//! Uses only `sqlx = "0.8"` via `PgPoolHandle`, respects Python single-source-of-truth DDL,
-//! and locks multi-node mutations in ascending `node_id` order (`SELECT ... FOR UPDATE`).
+//! Uses only `sqlx = "0.8"` via `PgPoolHandle`, enforces task ownership & partial-field
+//! merges atomically inside `FOR UPDATE` write transactions (zero TOCTOU / zero N+1),
+//! and locks multi-node mutations in ascending `node_id` order (`ORDER BY node_id ASC FOR UPDATE`).
 
 use super::PgRepositories;
 use crate::DataError;
@@ -15,18 +16,18 @@ use std::collections::BTreeMap;
 // Repository traits
 // ---------------------------------------------------------------------------
 
-/// Optimistic-CAS repository for the PG 16 `runtime_settings(name, value, version)` table (#336).
+/// Single canonical optimistic-CAS repository for PG 16 `runtime_settings(name, value, version)` (#336).
 #[async_trait]
-pub trait PgRuntimeSettingsRepository: Send + Sync {
+pub trait RuntimeSettingsRepository: Send + Sync {
     async fn read_runtime_setting(
         &self,
         name: &str,
-    ) -> Result<Option<PgRuntimeSettingRecord>, DataError>;
+    ) -> Result<Option<RuntimeSettingRecord>, DataError>;
 
     async fn read_runtime_settings(
         &self,
         names: &[&str],
-    ) -> Result<BTreeMap<String, PgRuntimeSettingRecord>, DataError>;
+    ) -> Result<BTreeMap<String, RuntimeSettingRecord>, DataError>;
 
     /// Optimistic CAS write matching `proofmesh/goldbach_policy.py::save_setting`:
     /// - `expected_version == 0`: inserts with `version = 1` (`ON CONFLICT DO NOTHING`)
@@ -37,75 +38,71 @@ pub trait PgRuntimeSettingsRepository: Send + Sync {
         name: &str,
         expected_version: i64,
         value_json: &str,
-    ) -> Result<PgRuntimeSettingRecord, DataError>;
+    ) -> Result<RuntimeSettingRecord, DataError>;
 }
 
-/// Planner write control-plane repository (task creation, policy updates, node routing/guidance/
-/// dispatch pause, force release, and replan proposal rejection).
+/// Planner write control-plane repository.
+///
+/// Every mutating method verifies task ownership (`check_can_manage_task`) and merges partial
+/// updates atomically inside the same `FOR UPDATE` write transaction, returning `DomainError`
+/// directly so 403/400/404/409/503 semantics are preserved without cross-transaction TOCTOU.
 #[async_trait]
 pub trait PlannerWriteRepository: Send + Sync {
-    async fn get_task_ownership(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<TaskOwnershipRecord>, DataError>;
-
-    async fn get_node_ownership(
-        &self,
-        node_id: &str,
-    ) -> Result<Option<NodeOwnershipRecord>, DataError>;
-
     async fn create_root_task(
         &self,
         params: &CreateTaskDbParams,
-    ) -> Result<TaskPolicyMetadata, DataError>;
+    ) -> Result<TaskPolicyMetadata, DomainError>;
 
     async fn update_task_policy(
         &self,
         params: &UpdateTaskPolicyDbParams,
-    ) -> Result<TaskPolicyMetadata, DataError>;
+    ) -> Result<TaskPolicyMetadata, DomainError>;
 
     async fn set_node_guidance(
         &self,
+        actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
-    ) -> Result<SetNodeGuidanceResult, DataError>;
+    ) -> Result<SetNodeGuidanceResult, DomainError>;
 
     async fn set_node_routing(
         &self,
         params: &SetNodeRoutingDbParams,
-    ) -> Result<SetNodeRoutingResult, DataError>;
+    ) -> Result<SetNodeRoutingResult, DomainError>;
 
     async fn set_node_dispatch(
         &self,
         params: &SetNodeDispatchDbParams,
-    ) -> Result<SetNodeDispatchResult, DataError>;
+    ) -> Result<SetNodeDispatchResult, DomainError>;
 
     async fn force_release_node(
         &self,
+        actor: &PlannerActor,
         node_id: &str,
         reason: &str,
         now: f64,
-    ) -> Result<ForceReleaseNodeResult, DataError>;
+    ) -> Result<ForceReleaseNodeResult, DomainError>;
 
     async fn reject_replan_proposal(
         &self,
+        actor: &PlannerActor,
         proposal_id: &str,
         reviewer: &str,
         review_note: &str,
         now: f64,
-    ) -> Result<RejectReplanProposalResult, DataError>;
+    ) -> Result<RejectReplanProposalResult, DomainError>;
 }
 
 // ---------------------------------------------------------------------------
-// PgRuntimeSettingsRepository for PgRepositories
+// RuntimeSettingsRepository for PgRepositories
 // ---------------------------------------------------------------------------
 
 #[async_trait]
-impl PgRuntimeSettingsRepository for PgRepositories {
+impl RuntimeSettingsRepository for PgRepositories {
     async fn read_runtime_setting(
         &self,
         name: &str,
-    ) -> Result<Option<PgRuntimeSettingRecord>, DataError> {
+    ) -> Result<Option<RuntimeSettingRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let row = sqlx::query("SELECT name, value, version FROM runtime_settings WHERE name = $1")
             .bind(name)
@@ -113,7 +110,7 @@ impl PgRuntimeSettingsRepository for PgRepositories {
             .await?;
         tx.commit().await?;
         row.map(|r| {
-            Ok(PgRuntimeSettingRecord {
+            Ok(RuntimeSettingRecord {
                 name: r.try_get("name")?,
                 value_json: r.try_get("value")?,
                 version: r.try_get("version")?,
@@ -125,7 +122,7 @@ impl PgRuntimeSettingsRepository for PgRepositories {
     async fn read_runtime_settings(
         &self,
         names: &[&str],
-    ) -> Result<BTreeMap<String, PgRuntimeSettingRecord>, DataError> {
+    ) -> Result<BTreeMap<String, RuntimeSettingRecord>, DataError> {
         if names.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -139,7 +136,7 @@ impl PgRuntimeSettingsRepository for PgRepositories {
         tx.commit().await?;
         let mut out = BTreeMap::new();
         for r in rows {
-            let rec = PgRuntimeSettingRecord {
+            let rec = RuntimeSettingRecord {
                 name: r.try_get("name")?,
                 value_json: r.try_get("value")?,
                 version: r.try_get("version")?,
@@ -154,7 +151,7 @@ impl PgRuntimeSettingsRepository for PgRepositories {
         name: &str,
         expected_version: i64,
         value_json: &str,
-    ) -> Result<PgRuntimeSettingRecord, DataError> {
+    ) -> Result<RuntimeSettingRecord, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
         let row = if expected_version > 0 {
             sqlx::query(
@@ -181,7 +178,7 @@ impl PgRuntimeSettingsRepository for PgRepositories {
         let Some(row) = row else {
             return Err(DataError::Conflict("配置已更新，请重新载入后再保存".into()));
         };
-        let rec = PgRuntimeSettingRecord {
+        let rec = RuntimeSettingRecord {
             name: row.try_get("name")?,
             value_json: row.try_get("value")?,
             version: row.try_get("version")?,
@@ -195,36 +192,41 @@ impl PgRuntimeSettingsRepository for PgRepositories {
 // Helpers for PlannerWriteRepository
 // ---------------------------------------------------------------------------
 
-fn decode_str_list(raw: &str) -> Result<Vec<String>, DataError> {
-    serde_json::from_str::<Vec<String>>(raw)
-        .map_err(|e| DataError::Decode(format!("invalid JSON string array: {e}")))
+fn map_sqlx(err: sqlx::Error) -> DomainError {
+    DataError::from(err).into_domain()
 }
 
-fn decode_task_metadata(r: &sqlx::postgres::PgRow) -> Result<TaskPolicyMetadata, DataError> {
-    let co_raw: String = r.try_get("co_planners")?;
-    let tags_raw: String = r.try_get("tags")?;
+fn decode_str_list(raw: &str) -> Result<Vec<String>, DomainError> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .map_err(|e| DomainError::Internal(format!("invalid JSON string array: {e}")))
+}
+
+fn decode_task_metadata(r: &sqlx::postgres::PgRow) -> Result<TaskPolicyMetadata, DomainError> {
+    let co_raw: String = r.try_get("co_planners").map_err(map_sqlx)?;
+    let tags_raw: String = r.try_get("tags").map_err(map_sqlx)?;
     Ok(TaskPolicyMetadata {
-        task_id: r.try_get("task_id")?,
-        module_name: r.try_get("module_name")?,
-        status: r.try_get("status")?,
-        backend: r.try_get("backend")?,
-        owner_planner: r.try_get("owner_planner")?,
+        task_id: r.try_get("task_id").map_err(map_sqlx)?,
+        module_name: r.try_get("module_name").map_err(map_sqlx)?,
+        status: r.try_get("status").map_err(map_sqlx)?,
+        backend: r.try_get("backend").map_err(map_sqlx)?,
+        owner_planner: r.try_get("owner_planner").map_err(map_sqlx)?,
         co_planners: decode_str_list(&co_raw)?,
-        priority: r.try_get("priority")?,
+        priority: r.try_get("priority").map_err(map_sqlx)?,
         tags: decode_str_list(&tags_raw)?,
-        dispatch_enabled: r.try_get::<i32, _>("dispatch_enabled")? != 0,
+        dispatch_enabled: r.try_get::<i32, _>("dispatch_enabled").map_err(map_sqlx)? != 0,
     })
 }
 
-async fn release_node_session_tx(
+/// Mirror `proofmesh/service.py::release_session` (`outcome = 'FORCE_RELEASED'`).
+async fn force_release_node_session_tx(
     tx: &mut PgConnection,
     node_id: &str,
     lease_epoch: i32,
     now: f64,
-) -> Result<(), DataError> {
+) -> Result<(), DomainError> {
     sqlx::query(
         "UPDATE contribution_sessions \
-         SET outcome = 'RELEASED', ended_at = $1, \
+         SET outcome = 'FORCE_RELEASED', ended_at = $1, \
              active_seconds = GREATEST(0.0, last_activity_at - started_at) \
          WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'",
     )
@@ -232,14 +234,16 @@ async fn release_node_session_tx(
     .bind(node_id)
     .bind(lease_epoch)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(map_sqlx)?;
     sqlx::query(
         "UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL \
          WHERE node_id = $1",
     )
     .bind(node_id)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(map_sqlx)?;
     Ok(())
 }
 
@@ -249,75 +253,23 @@ async fn release_node_session_tx(
 
 #[async_trait]
 impl PlannerWriteRepository for PgRepositories {
-    async fn get_task_ownership(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<TaskOwnershipRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let row = sqlx::query(
-            "SELECT task_id, owner_planner, co_planners, tags FROM tasks WHERE task_id = $1",
-        )
-        .bind(task_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        row.map(|r| {
-            let co_raw: String = r.try_get("co_planners")?;
-            let tags_raw: String = r.try_get("tags")?;
-            Ok(TaskOwnershipRecord {
-                task_id: r.try_get("task_id")?,
-                owner_planner: r.try_get("owner_planner")?,
-                co_planners: decode_str_list(&co_raw)?,
-                tags: decode_str_list(&tags_raw)?,
-            })
-        })
-        .transpose()
-    }
-
-    async fn get_node_ownership(
-        &self,
-        node_id: &str,
-    ) -> Result<Option<NodeOwnershipRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let row = sqlx::query(
-            "SELECT n.node_id, n.task_id, n.status, n.difficulty, n.min_tier, n.preferred_tier, \
-                    t.owner_planner, t.co_planners \
-             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
-             WHERE n.node_id = $1",
-        )
-        .bind(node_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        row.map(|r| {
-            let co_raw: String = r.try_get("co_planners")?;
-            Ok(NodeOwnershipRecord {
-                node_id: r.try_get("node_id")?,
-                task_id: r.try_get("task_id")?,
-                status: r.try_get("status")?,
-                difficulty: r.try_get("difficulty")?,
-                min_tier: r.try_get("min_tier")?,
-                preferred_tier: r.try_get("preferred_tier")?,
-                owner_planner: r.try_get("owner_planner")?,
-                co_planners: decode_str_list(&co_raw)?,
-            })
-        })
-        .transpose()
-    }
-
     async fn create_root_task(
         &self,
         params: &CreateTaskDbParams,
-    ) -> Result<TaskPolicyMetadata, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(DataError::into_domain)?;
         let imports_json = serde_json::to_string(&params.imports)
-            .map_err(|e| DataError::Query(format!("serialize imports: {e}")))?;
+            .map_err(|e| DomainError::Internal(format!("serialize imports: {e}")))?;
         let allowed_json = serde_json::to_string(&params.allowed_imports)
-            .map_err(|e| DataError::Query(format!("serialize allowed_imports: {e}")))?;
+            .map_err(|e| DomainError::Internal(format!("serialize allowed_imports: {e}")))?;
         let co_json = serde_json::to_string(&params.co_planners)
-            .map_err(|e| DataError::Query(format!("serialize co_planners: {e}")))?;
+            .map_err(|e| DomainError::Internal(format!("serialize co_planners: {e}")))?;
         let tags_json = serde_json::to_string(&params.tags)
-            .map_err(|e| DataError::Query(format!("serialize tags: {e}")))?;
+            .map_err(|e| DomainError::Internal(format!("serialize tags: {e}")))?;
         let dispatch_flag = if params.dispatch_enabled {
             1_i32
         } else {
@@ -345,7 +297,8 @@ impl PlannerWriteRepository for PgRepositories {
         .bind(&tags_json)
         .bind(dispatch_flag)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(map_sqlx)?;
 
         sqlx::query(
             "INSERT INTO nodes(node_id, task_id, parent_node_id, statement, imports, status) \
@@ -356,18 +309,23 @@ impl PlannerWriteRepository for PgRepositories {
         .bind(&params.frozen_statement)
         .bind(&imports_json)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(map_sqlx)?;
 
         let meta = decode_task_metadata(&row)?;
-        tx.commit().await?;
+        tx.commit().await.map_err(map_sqlx)?;
         Ok(meta)
     }
 
     async fn update_task_policy(
         &self,
         params: &UpdateTaskPolicyDbParams,
-    ) -> Result<TaskPolicyMetadata, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(DataError::into_domain)?;
         let existing = sqlx::query(
             "SELECT task_id, module_name, status, backend, owner_planner, \
                     co_planners, priority, tags, dispatch_enabled \
@@ -375,11 +333,20 @@ impl PlannerWriteRepository for PgRepositories {
         )
         .bind(&params.task_id)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .map_err(map_sqlx)?;
         let Some(existing) = existing else {
-            return Err(DataError::NotFound(params.task_id.clone()));
+            return Err(DomainError::NotFound(params.task_id.clone()));
         };
         let mut current = decode_task_metadata(&existing)?;
+
+        let change_members = params.owner_planner.is_some() || params.co_planners.is_some();
+        check_can_manage_task(
+            &params.actor,
+            current.owner_planner.as_deref(),
+            &current.co_planners,
+            change_members,
+        )?;
 
         if let Some(expected_tags) = &params.expected_tags {
             let current_non_pause: Vec<String> = current
@@ -389,7 +356,7 @@ impl PlannerWriteRepository for PgRepositories {
                 .cloned()
                 .collect();
             if &current_non_pause != expected_tags {
-                return Err(DataError::Conflict(
+                return Err(DomainError::Conflict(
                     "task tags changed during catalogue sync".into(),
                 ));
             }
@@ -398,8 +365,14 @@ impl PlannerWriteRepository for PgRepositories {
         if let Some(priority) = params.priority {
             current.priority = priority;
         }
-        if let Some(tags) = &params.tags {
-            current.tags = tags.clone();
+        if params.tags.is_some() || params.catalogue_paused.is_some() {
+            current.tags = compute_updated_task_tags(
+                &params.actor.role,
+                &params.task_id,
+                &current.tags,
+                params.tags.as_deref(),
+                params.catalogue_paused,
+            )?;
         }
         if let Some(co) = &params.co_planners {
             current.co_planners = co.clone();
@@ -412,9 +385,9 @@ impl PlannerWriteRepository for PgRepositories {
         }
 
         let co_json = serde_json::to_string(&current.co_planners)
-            .map_err(|e| DataError::Query(format!("serialize co_planners: {e}")))?;
+            .map_err(|e| DomainError::Internal(format!("serialize co_planners: {e}")))?;
         let tags_json = serde_json::to_string(&current.tags)
-            .map_err(|e| DataError::Query(format!("serialize tags: {e}")))?;
+            .map_err(|e| DomainError::Internal(format!("serialize tags: {e}")))?;
         let dispatch_flag = if current.dispatch_enabled {
             1_i32
         } else {
@@ -435,28 +408,49 @@ impl PlannerWriteRepository for PgRepositories {
         .bind(&current.owner_planner)
         .bind(&params.task_id)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(map_sqlx)?;
 
         let meta = decode_task_metadata(&updated)?;
-        tx.commit().await?;
+        tx.commit().await.map_err(map_sqlx)?;
         Ok(meta)
     }
 
     async fn set_node_guidance(
         &self,
+        actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
-    ) -> Result<SetNodeGuidanceResult, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        let res = sqlx::query("UPDATE nodes SET planner_guidance = $1 WHERE node_id = $2")
+    ) -> Result<SetNodeGuidanceResult, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(DataError::into_domain)?;
+        let row = sqlx::query(
+            "SELECT t.owner_planner, t.co_planners \
+             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
+             WHERE n.node_id = $1 FOR UPDATE OF n",
+        )
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(row) = row else {
+            return Err(DomainError::NotFound(node_id.to_string()));
+        };
+        let owner: Option<String> = row.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_raw: String = row.try_get("co_planners").map_err(map_sqlx)?;
+        let co_planners = decode_str_list(&co_raw)?;
+        check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
+
+        sqlx::query("UPDATE nodes SET planner_guidance = $1 WHERE node_id = $2")
             .bind(guidance)
             .bind(node_id)
             .execute(&mut *tx)
-            .await?;
-        if res.rows_affected() == 0 {
-            return Err(DataError::NotFound(node_id.to_string()));
-        }
-        tx.commit().await?;
+            .await
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeGuidanceResult {
             node_id: node_id.to_string(),
             planner_guidance: guidance.to_string(),
@@ -466,47 +460,97 @@ impl PlannerWriteRepository for PgRepositories {
     async fn set_node_routing(
         &self,
         params: &SetNodeRoutingDbParams,
-    ) -> Result<SetNodeRoutingResult, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        let res = sqlx::query(
+    ) -> Result<SetNodeRoutingResult, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(DataError::into_domain)?;
+        let row = sqlx::query(
+            "SELECT n.difficulty, n.min_tier, n.preferred_tier, t.owner_planner, t.co_planners \
+             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
+             WHERE n.node_id = $1 FOR UPDATE OF n",
+        )
+        .bind(&params.node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(row) = row else {
+            return Err(DomainError::NotFound(params.node_id.clone()));
+        };
+        let owner: Option<String> = row.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_raw: String = row.try_get("co_planners").map_err(map_sqlx)?;
+        let co_planners = decode_str_list(&co_raw)?;
+        check_can_manage_task(&params.actor, owner.as_deref(), &co_planners, false)?;
+
+        let current_diff: String = row.try_get("difficulty").map_err(map_sqlx)?;
+        let current_min: Option<String> = row.try_get("min_tier").map_err(map_sqlx)?;
+        let current_pref: Option<String> = row.try_get("preferred_tier").map_err(map_sqlx)?;
+
+        let difficulty = params.difficulty.clone().unwrap_or(current_diff);
+        let min_tier = match &params.min_tier {
+            None => current_min,
+            Some(opt) => opt.clone(),
+        };
+        let preferred_tier = match &params.preferred_tier {
+            None => current_pref,
+            Some(opt) => opt.clone(),
+        };
+
+        sqlx::query(
             "UPDATE nodes SET difficulty = $1, min_tier = $2, preferred_tier = $3 \
              WHERE node_id = $4",
         )
-        .bind(&params.difficulty)
-        .bind(&params.min_tier)
-        .bind(&params.preferred_tier)
+        .bind(&difficulty)
+        .bind(&min_tier)
+        .bind(&preferred_tier)
         .bind(&params.node_id)
         .execute(&mut *tx)
-        .await?;
-        if res.rows_affected() == 0 {
-            return Err(DataError::NotFound(params.node_id.clone()));
-        }
-        tx.commit().await?;
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeRoutingResult {
             node_id: params.node_id.clone(),
-            difficulty: params.difficulty.clone(),
-            min_tier: params.min_tier.clone(),
-            preferred_tier: params.preferred_tier.clone(),
+            difficulty,
+            min_tier,
+            preferred_tier,
         })
     }
 
     async fn set_node_dispatch(
         &self,
         params: &SetNodeDispatchDbParams,
-    ) -> Result<SetNodeDispatchResult, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        // Lock in ascending node_id order to prevent AB-BA deadlocks across concurrent planners.
+    ) -> Result<SetNodeDispatchResult, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(DataError::into_domain)?;
+        // Deduplicate & lock in ascending node_id order to prevent AB-BA deadlocks and N+1 queries.
         let mut sorted_ids = params.node_ids.clone();
         sorted_ids.sort();
+        sorted_ids.dedup();
         let rows = sqlx::query(
-            "SELECT node_id, status, lease_epoch FROM nodes \
-             WHERE node_id = ANY($1) ORDER BY node_id ASC FOR UPDATE",
+            "SELECT n.node_id, n.status, n.lease_epoch, t.owner_planner, t.co_planners \
+             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
+             WHERE n.node_id = ANY($1) ORDER BY n.node_id ASC FOR UPDATE OF n",
         )
         .bind(&sorted_ids)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .map_err(map_sqlx)?;
         if rows.len() != sorted_ids.len() {
-            return Err(DataError::NotFound("one or more node_ids not found".into()));
+            return Err(DomainError::NotFound(
+                "one or more node_ids not found".into(),
+            ));
+        }
+
+        // Verify ownership for every locked node before mutating any row.
+        for r in &rows {
+            let owner: Option<String> = r.try_get("owner_planner").map_err(map_sqlx)?;
+            let co_raw: String = r.try_get("co_planners").map_err(map_sqlx)?;
+            let co_planners = decode_str_list(&co_raw)?;
+            check_can_manage_task(&params.actor, owner.as_deref(), &co_planners, false)?;
         }
 
         let mut released = Vec::new();
@@ -524,11 +568,11 @@ impl PlannerWriteRepository for PgRepositories {
         let pause_origin = if params.paused { "MANUAL" } else { "" };
 
         for r in &rows {
-            let nid: String = r.try_get("node_id")?;
-            let status: String = r.try_get("status")?;
-            let lease_epoch: i32 = r.try_get("lease_epoch")?;
+            let nid: String = r.try_get("node_id").map_err(map_sqlx)?;
+            let status: String = r.try_get("status").map_err(map_sqlx)?;
+            let lease_epoch: i32 = r.try_get("lease_epoch").map_err(map_sqlx)?;
             if params.paused && params.force_release && status == "LEASED" {
-                release_node_session_tx(&mut tx, &nid, lease_epoch, params.now).await?;
+                force_release_node_session_tx(&mut tx, &nid, lease_epoch, params.now).await?;
                 released.push(nid.clone());
             }
             sqlx::query(
@@ -543,23 +587,25 @@ impl PlannerWriteRepository for PgRepositories {
             .bind(pause_origin)
             .bind(&nid)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(map_sqlx)?;
             sqlx::query(
                 "INSERT INTO dispatch_events(node_id, actor, paused, category, reason, created_at) \
                  VALUES($1, $2, $3, $4, $5, $6)",
             )
             .bind(&nid)
-            .bind(&params.actor)
+            .bind(&params.actor_label)
             .bind(paused_flag)
             .bind(&params.category)
             .bind(&params.reason)
             .bind(params.now)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(map_sqlx)?;
         }
-        tx.commit().await?;
+        tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeDispatchResult {
-            node_ids: params.node_ids.clone(),
+            node_ids: sorted_ids,
             paused: params.paused,
             force_released: !released.is_empty(),
             released_node_ids: released,
@@ -568,26 +614,40 @@ impl PlannerWriteRepository for PgRepositories {
 
     async fn force_release_node(
         &self,
+        actor: &PlannerActor,
         node_id: &str,
         reason: &str,
         now: f64,
-    ) -> Result<ForceReleaseNodeResult, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        let row =
-            sqlx::query("SELECT status, lease_epoch FROM nodes WHERE node_id = $1 FOR UPDATE")
-                .bind(node_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+    ) -> Result<ForceReleaseNodeResult, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(DataError::into_domain)?;
+        let row = sqlx::query(
+            "SELECT n.status, n.lease_epoch, t.owner_planner, t.co_planners \
+             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
+             WHERE n.node_id = $1 FOR UPDATE OF n",
+        )
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         let Some(row) = row else {
-            return Err(DataError::NotFound(node_id.to_string()));
+            return Err(DomainError::NotFound(node_id.to_string()));
         };
-        let status: String = row.try_get("status")?;
+        let owner: Option<String> = row.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_raw: String = row.try_get("co_planners").map_err(map_sqlx)?;
+        let co_planners = decode_str_list(&co_raw)?;
+        check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
+
+        let status: String = row.try_get("status").map_err(map_sqlx)?;
         if status != "LEASED" {
-            return Err(DataError::Conflict("node is not leased".into()));
+            return Err(DomainError::BadRequest("node is not leased".into()));
         }
-        let lease_epoch: i32 = row.try_get("lease_epoch")?;
-        release_node_session_tx(&mut tx, node_id, lease_epoch, now).await?;
-        tx.commit().await?;
+        let lease_epoch: i32 = row.try_get("lease_epoch").map_err(map_sqlx)?;
+        force_release_node_session_tx(&mut tx, node_id, lease_epoch, now).await?;
+        tx.commit().await.map_err(map_sqlx)?;
         Ok(ForceReleaseNodeResult {
             node_id: node_id.to_string(),
             status: "OPEN".into(),
@@ -598,39 +658,65 @@ impl PlannerWriteRepository for PgRepositories {
 
     async fn reject_replan_proposal(
         &self,
+        actor: &PlannerActor,
         proposal_id: &str,
         reviewer: &str,
         review_note: &str,
         now: f64,
-    ) -> Result<RejectReplanProposalResult, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
+    ) -> Result<RejectReplanProposalResult, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(DataError::into_domain)?;
         let row = sqlx::query(
+            "SELECT p.proposal_id, p.task_id, p.target_node_id, p.status, \
+                    t.owner_planner, t.co_planners \
+             FROM replan_proposals p JOIN tasks t ON t.task_id = p.task_id \
+             WHERE p.proposal_id = $1 FOR UPDATE OF p",
+        )
+        .bind(proposal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(row) = row else {
+            return Err(DomainError::NotFound(proposal_id.to_string()));
+        };
+        let owner: Option<String> = row.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_raw: String = row.try_get("co_planners").map_err(map_sqlx)?;
+        let co_planners = decode_str_list(&co_raw)?;
+        check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
+
+        let status: String = row.try_get("status").map_err(map_sqlx)?;
+        if status != "PENDING" {
+            return Err(DomainError::Conflict(format!(
+                "replan proposal is no longer pending (current status: {status})"
+            )));
+        }
+
+        sqlx::query(
             "UPDATE replan_proposals \
              SET status = 'REJECTED', reviewed_by = $1, review_note = $2, reviewed_at = $3 \
-             WHERE proposal_id = $4 AND status = 'PENDING' \
-             RETURNING proposal_id, task_id, target_node_id",
+             WHERE proposal_id = $4",
         )
         .bind(reviewer)
         .bind(review_note)
         .bind(now)
         .bind(proposal_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else {
-            return Err(DataError::NotFound(format!(
-                "pending replan proposal not found: {proposal_id}"
-            )));
-        };
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
         let res = RejectReplanProposalResult {
-            proposal_id: row.try_get("proposal_id")?,
-            task_id: row.try_get("task_id")?,
-            target_node_id: row.try_get("target_node_id")?,
+            proposal_id: row.try_get("proposal_id").map_err(map_sqlx)?,
+            task_id: row.try_get("task_id").map_err(map_sqlx)?,
+            target_node_id: row.try_get("target_node_id").map_err(map_sqlx)?,
             status: "REJECTED".into(),
             reviewed_by: reviewer.to_string(),
             review_note: review_note.to_string(),
             reviewed_at: now,
         };
-        tx.commit().await?;
+        tx.commit().await.map_err(map_sqlx)?;
         Ok(res)
     }
 }

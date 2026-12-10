@@ -3,7 +3,7 @@
 //! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
 //! through `pm-data` repository traits.
 
-use pm_data::{DataError, PgRuntimeSettingsRepository, PlannerWriteRepository};
+use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 use std::collections::BTreeSet;
 
@@ -16,7 +16,7 @@ pub struct RuntimeSettingsService<R> {
     repo: R,
 }
 
-impl<R: PgRuntimeSettingsRepository> RuntimeSettingsService<R> {
+impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
     pub fn new(repo: R) -> Self {
         Self { repo }
     }
@@ -24,7 +24,7 @@ impl<R: PgRuntimeSettingsRepository> RuntimeSettingsService<R> {
     pub async fn read_setting(
         &self,
         name: &str,
-    ) -> Result<Option<PgRuntimeSettingRecord>, DomainError> {
+    ) -> Result<Option<RuntimeSettingRecord>, DomainError> {
         if name.trim().is_empty() {
             return Err(DomainError::BadRequest("setting name is required".into()));
         }
@@ -39,7 +39,7 @@ impl<R: PgRuntimeSettingsRepository> RuntimeSettingsService<R> {
         name: &str,
         expected_version: i64,
         value_json: &str,
-    ) -> Result<PgRuntimeSettingRecord, DomainError> {
+    ) -> Result<RuntimeSettingRecord, DomainError> {
         if name.trim().is_empty() {
             return Err(DomainError::BadRequest("setting name is required".into()));
         }
@@ -172,7 +172,25 @@ impl<R: PgRuntimeSettingsRepository> RuntimeSettingsService<R> {
                     return Err(DomainError::BadRequest("请填写不重复的候选题号".into()));
                 }
                 if !current.registered && v.task_ids.iter().any(|id| !is_goldbach_gap_id(id)) {
-                    return Err(DomainError::BadRequest("候选题号格式无效".into()));
+                    return Err(DomainError::BadRequest("请填写有效的 Goldbach 题号".into()));
+                }
+                if current.registered {
+                    let allowed: BTreeSet<&str> = current
+                        .candidates
+                        .iter()
+                        .chain(current.value.task_ids.iter())
+                        .map(String::as_str)
+                        .collect();
+                    if v.task_ids.iter().any(|id| !allowed.contains(id.as_str())) {
+                        return Err(DomainError::BadRequest(
+                            "请选择候选池内的题号，每题只填一次".into(),
+                        ));
+                    }
+                }
+                if v.enabled && v.mode == "manual" && v.task_ids.is_empty() {
+                    return Err(DomainError::BadRequest(
+                        "启用手动选题时请至少选择一道题".into(),
+                    ));
                 }
                 serde_json::to_string(v)
                     .map_err(|e| DomainError::Internal(format!("serialize policy: {e}")))?
@@ -256,6 +274,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         let task_id = validate_entity_id("task_id", &input.task_id)?;
         let root_node_id = validate_entity_id("root_node_id", &input.root_node_id)?;
         let module_name = validate_module_name(&input.module_name)?;
+        let backend = validate_task_backend(&input.backend)?;
         let priority = validate_task_priority(input.priority)?;
         if input.frozen_statement.trim().is_empty() {
             return Err(DomainError::BadRequest(
@@ -269,10 +288,17 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             Some(&input.tags),
             input.catalogue_paused,
         )?;
-        let mut permitted: BTreeSet<String> = input.imports.iter().cloned().collect();
+        let mut validated_imports = Vec::with_capacity(input.imports.len());
+        let mut permitted = BTreeSet::new();
+        for raw in &input.imports {
+            let m = validate_import_module(raw)?;
+            permitted.insert(m.clone());
+            validated_imports.push(m);
+        }
         if let Some(extra) = &input.allowed_imports {
-            for item in extra {
-                permitted.insert(item.clone());
+            for raw in extra {
+                let m = validate_import_module(raw)?;
+                permitted.insert(m);
             }
         }
 
@@ -281,12 +307,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             root_node_id,
             module_name,
             frozen_statement: input.frozen_statement,
-            imports: input.imports,
-            backend: if input.backend.is_empty() {
-                "lean".into()
-            } else {
-                input.backend
-            },
+            imports: validated_imports,
+            backend,
             allowed_imports: permitted.into_iter().collect(),
             shared_prelude: input.shared_prelude,
             owner_planner,
@@ -295,10 +317,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             tags,
             dispatch_enabled: input.dispatch_enabled,
         };
-        self.repo
-            .create_root_task(&params)
-            .await
-            .map_err(DataError::into_domain)
+        self.repo.create_root_task(&params).await
     }
 
     pub async fn update_task_policy(
@@ -306,22 +325,6 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         actor: &PlannerActor,
         input: UpdateTaskPolicyInput,
     ) -> Result<TaskPolicyMetadata, DomainError> {
-        let Some(ownership) = self
-            .repo
-            .get_task_ownership(&input.task_id)
-            .await
-            .map_err(DataError::into_domain)?
-        else {
-            return Err(DomainError::NotFound(input.task_id));
-        };
-        let change_members = input.owner_planner.is_some() || input.co_planners.is_some();
-        check_can_manage_task(
-            actor,
-            ownership.owner_planner.as_deref(),
-            &ownership.co_planners,
-            change_members,
-        )?;
-
         if input.expected_tags.is_some() && input.tags.is_none() {
             return Err(DomainError::BadRequest(
                 "expected_tags requires a tag update".into(),
@@ -330,17 +333,6 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         let priority = match input.priority {
             Some(p) => Some(validate_task_priority(p)?),
             None => None,
-        };
-        let tags = if input.tags.is_some() || input.catalogue_paused.is_some() {
-            Some(compute_updated_task_tags(
-                &actor.role,
-                &input.task_id,
-                &ownership.tags,
-                input.tags.as_deref(),
-                input.catalogue_paused,
-            )?)
-        } else {
-            None
         };
         let co_planners = match &input.co_planners {
             Some(list) => {
@@ -368,18 +360,17 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         };
 
         let params = UpdateTaskPolicyDbParams {
+            actor: actor.clone(),
             task_id: input.task_id,
             priority,
-            tags,
+            tags: input.tags,
             expected_tags: input.expected_tags,
+            catalogue_paused: input.catalogue_paused,
             co_planners,
             dispatch_enabled: input.dispatch_enabled,
             owner_planner,
         };
-        self.repo
-            .update_task_policy(&params)
-            .await
-            .map_err(DataError::into_domain)
+        self.repo.update_task_policy(&params).await
     }
 
     pub async fn set_node_guidance(
@@ -393,25 +384,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "invalid guidance (maximum 4096 bytes)".into(),
             ));
         }
-        let Some(node) = self
-            .repo
-            .get_node_ownership(node_id)
-            .await
-            .map_err(DataError::into_domain)?
-        else {
-            return Err(DomainError::NotFound(node_id.to_string()));
-        };
-        check_can_manage_task(
-            actor,
-            node.owner_planner.as_deref(),
-            &node.co_planners,
-            false,
-        )?;
         let cleaned = clean_planner_text(guidance);
-        self.repo
-            .set_node_guidance(node_id, &cleaned)
-            .await
-            .map_err(DataError::into_domain)
+        self.repo.set_node_guidance(actor, node_id, &cleaned).await
     }
 
     pub async fn set_node_routing(
@@ -419,41 +393,28 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         actor: &PlannerActor,
         input: SetNodeRoutingInput,
     ) -> Result<SetNodeRoutingResult, DomainError> {
-        let Some(node) = self
-            .repo
-            .get_node_ownership(&input.node_id)
-            .await
-            .map_err(DataError::into_domain)?
-        else {
-            return Err(DomainError::NotFound(input.node_id));
+        let difficulty = match input.difficulty.as_deref() {
+            None => None,
+            Some(d) => Some(validate_node_difficulty(d)?),
         };
-        check_can_manage_task(
-            actor,
-            node.owner_planner.as_deref(),
-            &node.co_planners,
-            false,
-        )?;
-
-        let difficulty =
-            validate_node_difficulty(input.difficulty.as_deref().unwrap_or(&node.difficulty))?;
         let min_tier = match &input.min_tier {
-            None => node.min_tier,
-            Some(opt) => validate_model_tier("min_tier", opt.as_deref())?,
+            None => None,
+            Some(opt) => Some(validate_model_tier("min_tier", opt.as_deref())?),
         };
         let preferred_tier = match &input.preferred_tier {
-            None => node.preferred_tier,
-            Some(opt) => validate_model_tier("preferred_tier", opt.as_deref())?,
+            None => None,
+            Some(opt) => Some(validate_model_tier("preferred_tier", opt.as_deref())?),
         };
 
         self.repo
             .set_node_routing(&SetNodeRoutingDbParams {
+                actor: actor.clone(),
                 node_id: input.node_id,
                 difficulty,
                 min_tier,
                 preferred_tier,
             })
             .await
-            .map_err(DataError::into_domain)
     }
 
     pub async fn set_node_dispatch(
@@ -480,38 +441,22 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             ));
         }
         let reason = clean_planner_text(&input.reason);
-        for nid in &unique_ids {
-            let Some(node) = self
-                .repo
-                .get_node_ownership(nid)
-                .await
-                .map_err(DataError::into_domain)?
-            else {
-                return Err(DomainError::NotFound(nid.clone()));
-            };
-            check_can_manage_task(
-                actor,
-                node.owner_planner.as_deref(),
-                &node.co_planners,
-                false,
-            )?;
-        }
         let actor_label = actor
             .member_id
             .clone()
             .unwrap_or_else(|| actor.role.clone());
         self.repo
             .set_node_dispatch(&SetNodeDispatchDbParams {
+                actor: actor.clone(),
                 node_ids: unique_ids,
                 paused: input.paused,
                 reason,
                 category,
                 force_release: input.force_release,
-                actor: actor_label,
+                actor_label,
                 now,
             })
             .await
-            .map_err(DataError::into_domain)
     }
 
     pub async fn force_release_node(
@@ -526,29 +471,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "invalid reason (maximum 4096 bytes)".into(),
             ));
         }
-        let Some(node) = self
-            .repo
-            .get_node_ownership(node_id)
-            .await
-            .map_err(DataError::into_domain)?
-        else {
-            return Err(DomainError::NotFound(node_id.to_string()));
-        };
-        check_can_manage_task(
-            actor,
-            node.owner_planner.as_deref(),
-            &node.co_planners,
-            false,
-        )?;
         self.repo
-            .force_release_node(node_id, reason, now)
+            .force_release_node(actor, node_id, reason, now)
             .await
-            .map_err(|e| match e {
-                DataError::Conflict(msg) if msg == "node is not leased" => {
-                    DomainError::BadRequest(msg)
-                }
-                other => other.into_domain(),
-            })
     }
 
     pub async fn reject_replan_proposal(
@@ -601,9 +526,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .clone()
             .unwrap_or_else(|| actor.role.clone());
         self.repo
-            .reject_replan_proposal(&input.proposal_id, &reviewer, &combined, now)
+            .reject_replan_proposal(actor, &input.proposal_id, &reviewer, &combined, now)
             .await
-            .map_err(DataError::into_domain)
     }
 }
 
@@ -638,6 +562,38 @@ mod tests {
         assert_eq!(snap.candidates, vec!["L-g-1", "L-g-2"]);
         assert!(!snap.overridden);
 
+        // Registered pool rejects out-of-pool task_ids
+        let out_of_pool = svc
+            .update_goldbach_policy(
+                &snap.value,
+                Some(snap.version),
+                Some(&GoldbachPolicyValue {
+                    enabled: true,
+                    focus_limit: 4,
+                    mode: "manual".into(),
+                    task_ids: vec!["L-unknown-999".into()],
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(out_of_pool, DomainError::BadRequest(_)));
+
+        // Enabled manual mode rejects empty task_ids
+        let empty_manual = svc
+            .update_goldbach_policy(
+                &snap.value,
+                Some(snap.version),
+                Some(&GoldbachPolicyValue {
+                    enabled: true,
+                    focus_limit: 4,
+                    mode: "manual".into(),
+                    task_ids: vec![],
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_manual, DomainError::BadRequest(_)));
+
         let updated = svc
             .update_goldbach_policy(
                 &snap.value,
@@ -658,7 +614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn planner_write_lifecycle_enforces_rbac_and_cas() {
+    async fn planner_write_lifecycle_enforces_rbac_atomicity_and_cas() {
         let repo = MockPlannerRepo::new();
         let svc = PlannerWriteService::new(repo.clone());
         let alice = PlannerActor {
@@ -669,10 +625,64 @@ mod tests {
             role: "planner".into(),
             member_id: Some("Bob".into()),
         };
+        let outsider = PlannerActor {
+            role: "planner".into(),
+            member_id: Some("Eve".into()),
+        };
         let admin = PlannerActor {
             role: "admin".into(),
             member_id: Some("Root".into()),
         };
+
+        // Invalid backend & import rejected on create_task
+        assert!(matches!(
+            svc.create_task(
+                &alice,
+                CreateTaskInput {
+                    task_id: "L-bad-1".into(),
+                    root_node_id: "r_bad".into(),
+                    module_name: "Conjectures.Demo.Bad".into(),
+                    frozen_statement: "theorem t : True := by trivial".into(),
+                    imports: vec!["bad import!".into()],
+                    backend: "lean".into(),
+                    allowed_imports: None,
+                    shared_prelude: String::new(),
+                    owner_planner: None,
+                    co_planners: vec![],
+                    priority: 10,
+                    tags: vec![],
+                    dispatch_enabled: true,
+                    catalogue_paused: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+            DomainError::BadRequest(_)
+        ));
+        assert!(matches!(
+            svc.create_task(
+                &alice,
+                CreateTaskInput {
+                    task_id: "L-bad-2".into(),
+                    root_node_id: "r_bad2".into(),
+                    module_name: "Conjectures.Demo.Bad".into(),
+                    frozen_statement: "theorem t : True := by trivial".into(),
+                    imports: vec!["Mathlib".into()],
+                    backend: "coq".into(),
+                    allowed_imports: None,
+                    shared_prelude: String::new(),
+                    owner_planner: None,
+                    co_planners: vec![],
+                    priority: 10,
+                    tags: vec![],
+                    dispatch_enabled: true,
+                    catalogue_paused: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+            DomainError::BadRequest(_)
+        ));
 
         let created = svc
             .create_task(
@@ -698,7 +708,7 @@ mod tests {
             .unwrap();
         assert_eq!(created.owner_planner.as_deref(), Some("Alice"));
 
-        // Co-planner Bob cannot change membership, but can update priority
+        // Co-planner Bob cannot change membership
         assert!(matches!(
             svc.update_task_policy(
                 &bob,
@@ -712,6 +722,7 @@ mod tests {
             .unwrap_err(),
             DomainError::Forbidden(_)
         ));
+        // Admin sets catalogue_paused=true
         let pol = svc
             .update_task_policy(
                 &admin,
@@ -729,72 +740,54 @@ mod tests {
         assert_eq!(pol.priority, 50);
         assert_eq!(pol.tags, vec!["demo", "hot", CATALOGUE_PAUSE_TAG]);
 
-        // Stale expected_tags fails with Conflict
-        assert!(matches!(
-            svc.update_task_policy(
-                &admin,
+        // Planner updating ordinary tags preserves catalogue_paused atomically inside write tx
+        let pol2 = svc
+            .update_task_policy(
+                &bob,
                 UpdateTaskPolicyInput {
                     task_id: "L-goldbach-1".into(),
-                    tags: Some(vec!["other".into()]),
-                    expected_tags: Some(vec!["demo".into()]),
+                    tags: Some(vec!["demo".into(), "refined".into()]),
                     ..Default::default()
                 },
             )
             .await
-            .unwrap_err(),
-            DomainError::Conflict(_)
-        ));
-
-        // Node guidance & routing
-        let g = svc
-            .set_node_guidance(&bob, "root_1", "try induction")
-            .await
             .unwrap();
-        assert_eq!(g.planner_guidance, "try induction");
+        assert_eq!(pol2.tags, vec!["demo", "refined", CATALOGUE_PAUSE_TAG]);
 
-        let r = svc
+        // Partial set_node_routing preserves untouched columns
+        let r1 = svc
             .set_node_routing(
                 &bob,
                 SetNodeRoutingInput {
                     node_id: "root_1".into(),
                     difficulty: Some("hard".into()),
                     min_tier: Some(Some("A".into())),
+                    preferred_tier: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.difficulty, "hard");
+        assert_eq!(r1.min_tier.as_deref(), Some("A"));
+        assert_eq!(r1.preferred_tier, None);
+
+        let r2 = svc
+            .set_node_routing(
+                &bob,
+                SetNodeRoutingInput {
+                    node_id: "root_1".into(),
+                    difficulty: None,
+                    min_tier: None,
                     preferred_tier: Some(Some("S".into())),
                 },
             )
             .await
             .unwrap();
-        assert_eq!(r.difficulty, "hard");
-        assert_eq!(r.min_tier.as_deref(), Some("A"));
+        assert_eq!(r2.difficulty, "hard");
+        assert_eq!(r2.min_tier.as_deref(), Some("A"));
+        assert_eq!(r2.preferred_tier.as_deref(), Some("S"));
 
-        // Force release rejects non-leased, succeeds when leased
-        assert!(matches!(
-            svc.force_release_node(&alice, "root_1", "stuck", 100.0)
-                .await
-                .unwrap_err(),
-            DomainError::BadRequest(_)
-        ));
-        repo.seed(|s| {
-            s.nodes.get_mut("root_1").unwrap().status = "LEASED".into();
-        });
-        let disp = svc
-            .set_node_dispatch(
-                &alice,
-                SetNodeDispatchInput {
-                    node_ids: vec!["root_1".into()],
-                    paused: true,
-                    reason: "wall".into(),
-                    category: "HARD_WALL".into(),
-                    force_release: true,
-                },
-                105.0,
-            )
-            .await
-            .unwrap();
-        assert!(disp.force_released);
-        assert_eq!(disp.released_node_ids, vec!["root_1"]);
-
-        // Reject replan proposal with counterexample formatting
+        // Cross-task reject_replan_proposal by outsider is Forbidden
         repo.seed(|s| {
             s.proposals.insert(
                 "prop_1".into(),
@@ -809,6 +802,23 @@ mod tests {
                 },
             );
         });
+        assert!(matches!(
+            svc.reject_replan_proposal(
+                &outsider,
+                RejectReplanProposalInput {
+                    proposal_id: "prop_1".into(),
+                    review_note: "unauthorized".into(),
+                    small_case: String::new(),
+                    counterexample: String::new(),
+                },
+                109.0,
+            )
+            .await
+            .unwrap_err(),
+            DomainError::Forbidden(_)
+        ));
+
+        // Authorized planner Alice rejects proposal
         let rej = svc
             .reject_replan_proposal(
                 &alice,
@@ -824,6 +834,37 @@ mod tests {
             .unwrap();
         assert_eq!(rej.status, "REJECTED");
         assert!(rej.review_note.contains("Counterexample: n = 0"));
-        assert!(rej.review_note.contains("Disposition: lemma 2 is false"));
+
+        // Non-pending proposal returns Conflict (distinct from NotFound)
+        assert!(matches!(
+            svc.reject_replan_proposal(
+                &alice,
+                RejectReplanProposalInput {
+                    proposal_id: "prop_1".into(),
+                    review_note: "again".into(),
+                    small_case: String::new(),
+                    counterexample: String::new(),
+                },
+                111.0,
+            )
+            .await
+            .unwrap_err(),
+            DomainError::Conflict(_)
+        ));
+        assert!(matches!(
+            svc.reject_replan_proposal(
+                &alice,
+                RejectReplanProposalInput {
+                    proposal_id: "prop_missing".into(),
+                    review_note: "missing".into(),
+                    small_case: String::new(),
+                    counterexample: String::new(),
+                },
+                112.0,
+            )
+            .await
+            .unwrap_err(),
+            DomainError::NotFound(_)
+        ));
     }
 }

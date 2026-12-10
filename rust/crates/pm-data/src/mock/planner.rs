@@ -1,7 +1,7 @@
-//! In-memory mock repository for Phase 4 Slice 2 (`PgRuntimeSettingsRepository` &
+//! In-memory mock repository for Phase 4 Slice 2 (`RuntimeSettingsRepository` &
 //! `PlannerWriteRepository`).
 
-use crate::{DataError, PgRuntimeSettingsRepository, PlannerWriteRepository};
+use crate::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
 use async_trait::async_trait;
 use pm_domain::*;
 use std::collections::BTreeMap;
@@ -45,7 +45,7 @@ pub struct MockDispatchEvent {
 
 #[derive(Default)]
 pub struct MockPlannerState {
-    pub runtime_settings: BTreeMap<String, PgRuntimeSettingRecord>,
+    pub runtime_settings: BTreeMap<String, RuntimeSettingRecord>,
     pub tasks: BTreeMap<String, TaskPolicyMetadata>,
     pub nodes: BTreeMap<String, MockPlannerNodeRow>,
     pub proposals: BTreeMap<String, MockReplanProposalRow>,
@@ -72,11 +72,11 @@ impl MockPlannerRepo {
 }
 
 #[async_trait]
-impl PgRuntimeSettingsRepository for MockPlannerRepo {
+impl RuntimeSettingsRepository for MockPlannerRepo {
     async fn read_runtime_setting(
         &self,
         name: &str,
-    ) -> Result<Option<PgRuntimeSettingRecord>, DataError> {
+    ) -> Result<Option<RuntimeSettingRecord>, DataError> {
         let state = self.state.read().expect("mock planner lock");
         Ok(state.runtime_settings.get(name).cloned())
     }
@@ -84,7 +84,7 @@ impl PgRuntimeSettingsRepository for MockPlannerRepo {
     async fn read_runtime_settings(
         &self,
         names: &[&str],
-    ) -> Result<BTreeMap<String, PgRuntimeSettingRecord>, DataError> {
+    ) -> Result<BTreeMap<String, RuntimeSettingRecord>, DataError> {
         let state = self.state.read().expect("mock planner lock");
         let mut out = BTreeMap::new();
         for &n in names {
@@ -100,13 +100,13 @@ impl PgRuntimeSettingsRepository for MockPlannerRepo {
         name: &str,
         expected_version: i64,
         value_json: &str,
-    ) -> Result<PgRuntimeSettingRecord, DataError> {
+    ) -> Result<RuntimeSettingRecord, DataError> {
         let mut state = self.state.write().expect("mock planner lock");
         let current = state.runtime_settings.get(name).map_or(0, |r| r.version);
         if current != expected_version {
             return Err(DataError::Conflict("配置已更新，请重新载入后再保存".into()));
         }
-        let rec = PgRuntimeSettingRecord {
+        let rec = RuntimeSettingRecord {
             name: name.to_string(),
             value_json: value_json.to_string(),
             version: current + 1,
@@ -118,55 +118,19 @@ impl PgRuntimeSettingsRepository for MockPlannerRepo {
 
 #[async_trait]
 impl PlannerWriteRepository for MockPlannerRepo {
-    async fn get_task_ownership(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<TaskOwnershipRecord>, DataError> {
-        let state = self.state.read().expect("mock planner lock");
-        Ok(state.tasks.get(task_id).map(|t| TaskOwnershipRecord {
-            task_id: t.task_id.clone(),
-            owner_planner: t.owner_planner.clone(),
-            co_planners: t.co_planners.clone(),
-            tags: t.tags.clone(),
-        }))
-    }
-
-    async fn get_node_ownership(
-        &self,
-        node_id: &str,
-    ) -> Result<Option<NodeOwnershipRecord>, DataError> {
-        let state = self.state.read().expect("mock planner lock");
-        let Some(node) = state.nodes.get(node_id) else {
-            return Ok(None);
-        };
-        let Some(task) = state.tasks.get(&node.task_id) else {
-            return Ok(None);
-        };
-        Ok(Some(NodeOwnershipRecord {
-            node_id: node.node_id.clone(),
-            task_id: node.task_id.clone(),
-            status: node.status.clone(),
-            difficulty: node.difficulty.clone(),
-            min_tier: node.min_tier.clone(),
-            preferred_tier: node.preferred_tier.clone(),
-            owner_planner: task.owner_planner.clone(),
-            co_planners: task.co_planners.clone(),
-        }))
-    }
-
     async fn create_root_task(
         &self,
         params: &CreateTaskDbParams,
-    ) -> Result<TaskPolicyMetadata, DataError> {
+    ) -> Result<TaskPolicyMetadata, DomainError> {
         let mut state = self.state.write().expect("mock planner lock");
         if state.tasks.contains_key(&params.task_id) {
-            return Err(DataError::Conflict(format!(
+            return Err(DomainError::Conflict(format!(
                 "duplicate task_id: {}",
                 params.task_id
             )));
         }
         if state.nodes.contains_key(&params.root_node_id) {
-            return Err(DataError::Conflict(format!(
+            return Err(DomainError::Conflict(format!(
                 "duplicate node_id: {}",
                 params.root_node_id
             )));
@@ -205,12 +169,19 @@ impl PlannerWriteRepository for MockPlannerRepo {
     async fn update_task_policy(
         &self,
         params: &UpdateTaskPolicyDbParams,
-    ) -> Result<TaskPolicyMetadata, DataError> {
+    ) -> Result<TaskPolicyMetadata, DomainError> {
         let mut state = self.state.write().expect("mock planner lock");
         let task = state
             .tasks
             .get_mut(&params.task_id)
-            .ok_or_else(|| DataError::NotFound(params.task_id.clone()))?;
+            .ok_or_else(|| DomainError::NotFound(params.task_id.clone()))?;
+        let change_members = params.owner_planner.is_some() || params.co_planners.is_some();
+        check_can_manage_task(
+            &params.actor,
+            task.owner_planner.as_deref(),
+            &task.co_planners,
+            change_members,
+        )?;
         if let Some(expected_tags) = &params.expected_tags {
             let current_non_pause: Vec<String> = task
                 .tags
@@ -219,7 +190,7 @@ impl PlannerWriteRepository for MockPlannerRepo {
                 .cloned()
                 .collect();
             if &current_non_pause != expected_tags {
-                return Err(DataError::Conflict(
+                return Err(DomainError::Conflict(
                     "task tags changed during catalogue sync".into(),
                 ));
             }
@@ -227,8 +198,14 @@ impl PlannerWriteRepository for MockPlannerRepo {
         if let Some(p) = params.priority {
             task.priority = p;
         }
-        if let Some(t) = &params.tags {
-            task.tags = t.clone();
+        if params.tags.is_some() || params.catalogue_paused.is_some() {
+            task.tags = compute_updated_task_tags(
+                &params.actor.role,
+                &params.task_id,
+                &task.tags,
+                params.tags.as_deref(),
+                params.catalogue_paused,
+            )?;
         }
         if let Some(co) = &params.co_planners {
             task.co_planners = co.clone();
@@ -244,14 +221,27 @@ impl PlannerWriteRepository for MockPlannerRepo {
 
     async fn set_node_guidance(
         &self,
+        actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
-    ) -> Result<SetNodeGuidanceResult, DataError> {
+    ) -> Result<SetNodeGuidanceResult, DomainError> {
         let mut state = self.state.write().expect("mock planner lock");
-        let node = state
+        let task_id = state
             .nodes
-            .get_mut(node_id)
-            .ok_or_else(|| DataError::NotFound(node_id.to_string()))?;
+            .get(node_id)
+            .map(|n| n.task_id.clone())
+            .ok_or_else(|| DomainError::NotFound(node_id.to_string()))?;
+        let task = state
+            .tasks
+            .get(&task_id)
+            .ok_or(DomainError::NotFound(task_id))?;
+        check_can_manage_task(
+            actor,
+            task.owner_planner.as_deref(),
+            &task.co_planners,
+            false,
+        )?;
+        let node = state.nodes.get_mut(node_id).unwrap();
         node.planner_guidance = guidance.to_string();
         Ok(SetNodeGuidanceResult {
             node_id: node_id.to_string(),
@@ -262,35 +252,68 @@ impl PlannerWriteRepository for MockPlannerRepo {
     async fn set_node_routing(
         &self,
         params: &SetNodeRoutingDbParams,
-    ) -> Result<SetNodeRoutingResult, DataError> {
+    ) -> Result<SetNodeRoutingResult, DomainError> {
         let mut state = self.state.write().expect("mock planner lock");
-        let node = state
+        let task_id = state
             .nodes
-            .get_mut(&params.node_id)
-            .ok_or_else(|| DataError::NotFound(params.node_id.clone()))?;
-        node.difficulty = params.difficulty.clone();
-        node.min_tier = params.min_tier.clone();
-        node.preferred_tier = params.preferred_tier.clone();
+            .get(&params.node_id)
+            .map(|n| n.task_id.clone())
+            .ok_or_else(|| DomainError::NotFound(params.node_id.clone()))?;
+        let task = state
+            .tasks
+            .get(&task_id)
+            .ok_or(DomainError::NotFound(task_id))?;
+        check_can_manage_task(
+            &params.actor,
+            task.owner_planner.as_deref(),
+            &task.co_planners,
+            false,
+        )?;
+        let node = state.nodes.get_mut(&params.node_id).unwrap();
+        if let Some(diff) = &params.difficulty {
+            node.difficulty = diff.clone();
+        }
+        if let Some(min_tier) = &params.min_tier {
+            node.min_tier = min_tier.clone();
+        }
+        if let Some(pref_tier) = &params.preferred_tier {
+            node.preferred_tier = pref_tier.clone();
+        }
         Ok(SetNodeRoutingResult {
             node_id: params.node_id.clone(),
-            difficulty: params.difficulty.clone(),
-            min_tier: params.min_tier.clone(),
-            preferred_tier: params.preferred_tier.clone(),
+            difficulty: node.difficulty.clone(),
+            min_tier: node.min_tier.clone(),
+            preferred_tier: node.preferred_tier.clone(),
         })
     }
 
     async fn set_node_dispatch(
         &self,
         params: &SetNodeDispatchDbParams,
-    ) -> Result<SetNodeDispatchResult, DataError> {
+    ) -> Result<SetNodeDispatchResult, DomainError> {
         let mut state = self.state.write().expect("mock planner lock");
-        for nid in &params.node_ids {
-            if !state.nodes.contains_key(nid) {
-                return Err(DataError::NotFound(nid.clone()));
-            }
+        let mut sorted_ids = params.node_ids.clone();
+        sorted_ids.sort();
+        sorted_ids.dedup();
+        for nid in &sorted_ids {
+            let task_id = state
+                .nodes
+                .get(nid)
+                .map(|n| n.task_id.clone())
+                .ok_or_else(|| DomainError::NotFound(nid.clone()))?;
+            let task = state
+                .tasks
+                .get(&task_id)
+                .ok_or(DomainError::NotFound(task_id))?;
+            check_can_manage_task(
+                &params.actor,
+                task.owner_planner.as_deref(),
+                &task.co_planners,
+                false,
+            )?;
         }
         let mut released = Vec::new();
-        for nid in &params.node_ids {
+        for nid in &sorted_ids {
             let node = state.nodes.get_mut(nid).unwrap();
             if params.paused && params.force_release && node.status == "LEASED" {
                 node.status = "OPEN".into();
@@ -309,7 +332,7 @@ impl PlannerWriteRepository for MockPlannerRepo {
             };
             state.dispatch_events.push(MockDispatchEvent {
                 node_id: nid.clone(),
-                actor: params.actor.clone(),
+                actor: params.actor_label.clone(),
                 paused: params.paused,
                 category: params.category.clone(),
                 reason: params.reason.clone(),
@@ -317,7 +340,7 @@ impl PlannerWriteRepository for MockPlannerRepo {
             });
         }
         Ok(SetNodeDispatchResult {
-            node_ids: params.node_ids.clone(),
+            node_ids: sorted_ids,
             paused: params.paused,
             force_released: !released.is_empty(),
             released_node_ids: released,
@@ -326,17 +349,30 @@ impl PlannerWriteRepository for MockPlannerRepo {
 
     async fn force_release_node(
         &self,
+        actor: &PlannerActor,
         node_id: &str,
         reason: &str,
         _now: f64,
-    ) -> Result<ForceReleaseNodeResult, DataError> {
+    ) -> Result<ForceReleaseNodeResult, DomainError> {
         let mut state = self.state.write().expect("mock planner lock");
-        let node = state
+        let task_id = state
             .nodes
-            .get_mut(node_id)
-            .ok_or_else(|| DataError::NotFound(node_id.to_string()))?;
+            .get(node_id)
+            .map(|n| n.task_id.clone())
+            .ok_or_else(|| DomainError::NotFound(node_id.to_string()))?;
+        let task = state
+            .tasks
+            .get(&task_id)
+            .ok_or(DomainError::NotFound(task_id))?;
+        check_can_manage_task(
+            actor,
+            task.owner_planner.as_deref(),
+            &task.co_planners,
+            false,
+        )?;
+        let node = state.nodes.get_mut(node_id).unwrap();
         if node.status != "LEASED" {
-            return Err(DataError::Conflict("node is not leased".into()));
+            return Err(DomainError::BadRequest("node is not leased".into()));
         }
         node.status = "OPEN".into();
         Ok(ForceReleaseNodeResult {
@@ -349,19 +385,33 @@ impl PlannerWriteRepository for MockPlannerRepo {
 
     async fn reject_replan_proposal(
         &self,
+        actor: &PlannerActor,
         proposal_id: &str,
         reviewer: &str,
         review_note: &str,
         now: f64,
-    ) -> Result<RejectReplanProposalResult, DataError> {
+    ) -> Result<RejectReplanProposalResult, DomainError> {
         let mut state = self.state.write().expect("mock planner lock");
-        let prop = state
+        let task_id = state
             .proposals
-            .get_mut(proposal_id)
-            .ok_or_else(|| DataError::NotFound(proposal_id.to_string()))?;
+            .get(proposal_id)
+            .map(|p| p.task_id.clone())
+            .ok_or_else(|| DomainError::NotFound(proposal_id.to_string()))?;
+        let task = state
+            .tasks
+            .get(&task_id)
+            .ok_or(DomainError::NotFound(task_id))?;
+        check_can_manage_task(
+            actor,
+            task.owner_planner.as_deref(),
+            &task.co_planners,
+            false,
+        )?;
+        let prop = state.proposals.get_mut(proposal_id).unwrap();
         if prop.status != "PENDING" {
-            return Err(DataError::NotFound(format!(
-                "pending replan proposal not found: {proposal_id}"
+            return Err(DomainError::Conflict(format!(
+                "replan proposal is no longer pending (current status: {})",
+                prop.status
             )));
         }
         prop.status = "REJECTED".into();
