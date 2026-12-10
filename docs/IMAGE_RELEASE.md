@@ -36,18 +36,20 @@ gh workflow run images.yml \
 
 | 产物 | 位置 |
 | :--- | :--- |
-| basic 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-basic-<revision 前 12 位>`（amd64 + arm64 的 manifest list） |
-| heavy 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-heavy-<revision>`，由 `-heavy-amd64-<revision>` 与 `-heavy-arm64-<revision>` 合并而成 |
+| basic 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-basic-<build_key>`（amd64 + arm64 的 manifest list） |
+| heavy 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-heavy-<build_key>`，由 `-heavy-amd64-<build_key>` 与 `-heavy-arm64-<build_key>` 合并而成 |
 | 交接文件 | artifact `verifier-image-handoff`：`runtime.json`、`admission-policy.json`、`summary.md` |
 | 摘要 | Actions Summary 里的 manifest list digest 与每架构 digest |
 
 约定：
 
 - 不使用 `latest`；服务端与 Worker 只引用 `name@sha256:<digest>`。`proofmesh/admission.py` 的镜像正则只接受**小写**路径 + digest，`github.repository_owner` 里有大写时工作流会先转小写。
-- **tag 带 revision 后缀**：同一 Lean 版本的不同 baseline 不会互相覆盖；`manifest` 作业只用 `needs.*.outputs.digest` 组装不可变引用，从不使用 tag。
-- 并发组只按「同一 image_name + project_repo + project_ref」串行化；不同 ref 可以并行，因为 tag 已按 revision 区分。
+- **tag 带 `build_key`**：`build_key = sha256(project_revision + context_subdir + community_targets + baseline_kind + runtime_tier + prewarmed_modules)[:8]`。凡是会改变镜像内容的输入都进 tag，因此同一 commit 用分支和 tag 各触发一次、或换 `community_targets` 重跑，都不会互相覆盖，`heavy-merge` 也只会合并本次运行的 per-arch tag。
+- `manifest` 作业只用 `needs.*.outputs.digest` 组装不可变引用，从不使用 tag。
 - `basic` / `heavy` 作业 checkout 的是 `context` 采样到的 `project_revision`，不是可变的 `project_ref`，避免作业间 `main` 前移导致镜像与 baseline 错位。
+- **构建上下文里没有凭据**：三个 project checkout 都设了 `persist-credentials: false`，`basic` / `heavy` 在 `docker build` 之前还会删掉 `project/.git`。否则 `context_subdir=.` 时 `COPY . .` 会把带 `packages: write` 的 token 与 git 历史一起烘进镜像。
 - heavy 的每架构 tag 是构建中间物，稳定引用请用合并后的清单。两个架构的预热产物各自构建，不跨架构复用（DAEMON-9）。
+- **只发布 Dockerfile 钉住的 Lean 版本**：`context` 作业会比对项目 `lean-toolchain` 与 `deploy/Dockerfile.verifier` 的 `ARG LEAN_VERSION`，不一致立即失败并提示要先改 ARG 与双架构摘要。不做静默降级。
 
 ## digest 回填
 
@@ -65,9 +67,19 @@ gh workflow run images.yml \
    proofmesh serve --verifier-mode remote --verifier-admission-policy dist/image/admission-policy.json
    ```
 
-   `baseline_id` 由脚本按与 Host 完全相同的指纹（`{"baseline","probes"}` 的紧凑排序 JSON）算出：改 baseline 或 probes 会换 id，已登记的旧镜像必须重新写入策略。
+   `baseline_id` 由脚本按与 Host 完全相同的指纹算出：有 `probes` 时哈希 `{"baseline","probes"}`，Goldbach（无 probes 键）时只哈希 baseline。改 baseline 或 probes 会换 id，已登记的旧镜像必须重新写入策略。
 
-3. heavy 档的预热模块用 `-f prewarmed_modules=MODULE@sha256,...` 填入；留空合法，但 heavy 档就没有额外预热模块（准入仍按 `profile=heavy` 通过）。
+3. **Worker 绑定（heavy 档必须）**：`AdmissionPolicy.authorized_environment()` 在没有 `worker_bindings` 记录时固定返回 `profile="basic", modules=[]`，所以只发布 heavy 镜像而不给绑定，实际授权仍会退化成 basic。用 `-f worker_bindings='w1=alice@<l1 digest>;<w2=...>'`（分号分隔，`|` 可再指定 l2 镜像）随流水线生成，或事后手工补进策略：
+
+   ```json
+   "worker_bindings": {"w1": {"member_id": "alice", "image": "ghcr.io/...@sha256:..."}}
+   ```
+
+   `summary.md` 在没有绑定且声明了 heavy 档时会显式打印这条警告。生成器对未批准镜像、非法 worker/member id、重复绑定都直接退出非零。
+
+4. heavy 档的预热模块用 `-f prewarmed_modules=MODULE@sha256,...` 填入；留空合法，但 heavy 档就没有额外预热模块（准入仍按 `profile=heavy` 通过）。
+
+5. Worker 侧要按同一份策略构建模块时，启动参数是 `--baseline-policy dist/image/admission-policy.json`（等价环境变量 `PROOFMESH_WORKER_BASELINE_POLICY`）；不传这个策略，Worker 不会构建缺失模块，预热模块清单也不会生效。
 
 ## 本地能验证什么
 
@@ -94,12 +106,14 @@ pytest -q tests/test_image_release.py
 
 | 现象 | 原因 |
 | :--- | :--- |
-| `RUN test "$(cat lean-toolchain)"` 失败 | 构建上下文的工具链与 `LEAN_VERSION` 不一致 |
+| `the project pins leanprover/lean4:vX, but deploy/Dockerfile.verifier builds vY` | 项目工具链与镜像钉住的版本不一致；先改 `ARG LEAN_VERSION` 与两个摘要，再重跑 |
+| `RUN test "$(cat lean-toolchain)"` 失败 | 构建上下文里的工具链与 `LEAN_VERSION` 不一致（旧版流水线才会走到这里） |
 | `sha256sum -c` 失败 | `GOLDBACH_MANIFEST_SHA256` 与上下文里的 `lake-manifest.json` 不符 |
 | `the basic stage did not produce .lake/build/lib/lean` | 项目没有可构建目标，或 `lake build` 被跳过 |
 | arm64 构建超时 / exec format error | 未启用 QEMU，或缓存下载链路受限 |
 | GHCR 403 / 404 | token 缺 `packages: write`，或镜像路径含大写 |
 | `baseline_id` 与 Host 不一致 | 策略里的 baseline/probes 与生成时不同（改过 probe 列表或 manifest sha） |
+| heavy 镜像发布了但 Worker 只拿到 basic 授权 | 策略里缺 `worker_bindings`；`authorized_environment()` 在没有绑定时固定退化为 basic |
 
 ## 与工具链单一真相源的关系
 
