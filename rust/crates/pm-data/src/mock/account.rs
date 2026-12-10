@@ -1,9 +1,7 @@
 //! In-memory mock repository for Phase 4 account, Prover instance, invite/token,
 //! GitHub OAuth/device/audit, global notice, runtime settings CAS, and schema migrations.
 
-use crate::{
-    AccountAdminRepository, DataError, RuntimeSettingsRepository, SchemaMigrationRepository,
-};
+use crate::{AccountAdminRepository, DataError, SchemaMigrationRepository};
 use async_trait::async_trait;
 use pm_domain::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,7 +64,6 @@ pub struct MockAccountState {
     pub github_audit: Vec<GitHubAuditEntry>,
     pub notices: Vec<MockNoticeRow>,
     pub next_notice_id: i64,
-    pub runtime_settings: BTreeMap<String, RuntimeSettingRecord>,
 }
 
 #[derive(Clone, Default)]
@@ -585,8 +582,6 @@ impl AccountAdminRepository for MockAccountRepo {
     async fn set_member_token_trusted(
         &self,
         token_id: &str,
-        new_role: &str,
-        new_roles: &[String],
         trusted: bool,
         _now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError> {
@@ -597,10 +592,36 @@ impl AccountAdminRepository for MockAccountRepo {
                 .get_mut(token_id)
                 .ok_or_else(|| DataError::NotFound(token_id.to_string()))?;
             if row.record.revoked_at.is_some() {
-                return Err(DataError::NotFound(token_id.to_string()));
+                return Err(DataError::Conflict(
+                    "cannot change trust of a revoked token".into(),
+                ));
             }
-            row.record.role = new_role.to_string();
-            row.record.roles = new_roles.to_vec();
+            if !row.record.roles.iter().any(|r| is_verifier_role(r)) {
+                return Err(DataError::Conflict(
+                    "token does not include a verifier role".into(),
+                ));
+            }
+            let target = if trusted {
+                "trusted_verifier"
+            } else {
+                "draft_verifier"
+            };
+            let mapped: Vec<String> = row
+                .record
+                .roles
+                .iter()
+                .map(|r| {
+                    if is_verifier_role(r) {
+                        target.to_string()
+                    } else {
+                        r.clone()
+                    }
+                })
+                .collect();
+            let (new_role, updated_roles) = validate_member_roles(&mapped, None)
+                .map_err(|e| DataError::Conflict(e.to_string()))?;
+            row.record.role = new_role;
+            row.record.roles = updated_roles;
             row.record.clone()
         };
         state
@@ -843,39 +864,5 @@ impl AccountAdminRepository for MockAccountRepo {
             row.revoked_by = Some(publisher.to_string());
         }
         Ok(notice_id)
-    }
-}
-
-#[async_trait]
-impl RuntimeSettingsRepository for MockAccountRepo {
-    async fn get_setting(&self, key: &str) -> Result<Option<RuntimeSettingRecord>, DataError> {
-        let state = self.state.read().expect("mock account lock");
-        Ok(state.runtime_settings.get(key).cloned())
-    }
-
-    async fn put_setting_cas(
-        &self,
-        key: &str,
-        value_json: &str,
-        expected_version: i64,
-        updated_by: Option<&str>,
-        now: f64,
-    ) -> Result<RuntimeSettingRecord, DataError> {
-        let mut state = self.state.write().expect("mock account lock");
-        let current_version = state.runtime_settings.get(key).map_or(0, |r| r.version);
-        if current_version != expected_version {
-            return Err(DataError::Conflict(format!(
-                "runtime_settings version conflict for {key}: expected {expected_version}, got {current_version}"
-            )));
-        }
-        let rec = RuntimeSettingRecord {
-            key: key.to_string(),
-            value_json: value_json.to_string(),
-            version: current_version + 1,
-            updated_at: now,
-            updated_by: updated_by.map(String::from),
-        };
-        state.runtime_settings.insert(key.to_string(), rec.clone());
-        Ok(rec)
     }
 }

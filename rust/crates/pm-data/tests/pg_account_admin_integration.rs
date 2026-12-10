@@ -138,13 +138,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     assert_eq!(redeemed.roles, vec!["draft_verifier", "planner"]);
 
     let promoted = repo
-        .set_member_token_trusted(
-            "tok_0001",
-            "planner",
-            &["planner".into(), "trusted_verifier".into()],
-            true,
-            2120.0,
-        )
+        .set_member_token_trusted("tok_0001", true, 2120.0)
         .await
         .unwrap();
     assert_eq!(promoted.roles, vec!["planner", "trusted_verifier"]);

@@ -261,7 +261,7 @@ pub struct GitHubAuditEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Global notices & runtime_settings CAS boundary (#336 / broadcasts.py)
+// Global notices (broadcasts.py)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,16 +293,6 @@ pub struct PublishNoticeDbParams {
     pub expires_at: Option<f64>,
     pub deadline: Option<f64>,
     pub now: f64,
-}
-
-/// Optimistic-CAS runtime setting record aligned with the #336 `runtime_settings` contract.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RuntimeSettingRecord {
-    pub key: String,
-    pub value_json: String,
-    pub version: i64,
-    pub updated_at: f64,
-    pub updated_by: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

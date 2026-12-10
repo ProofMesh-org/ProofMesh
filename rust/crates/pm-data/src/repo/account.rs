@@ -98,8 +98,6 @@ pub trait AccountAdminRepository: Send + Sync {
     async fn set_member_token_trusted(
         &self,
         token_id: &str,
-        new_role: &str,
-        new_roles: &[String],
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError>;
@@ -160,21 +158,6 @@ pub trait AccountAdminRepository: Send + Sync {
     ) -> Result<i64, DataError>;
 }
 
-/// Optimistic-CAS runtime settings repository boundary aligned with #336 (`runtime_settings`).
-/// Wired to PostgreSQL once #336 lands on `dev`.
-#[async_trait]
-pub trait RuntimeSettingsRepository: Send + Sync {
-    async fn get_setting(&self, key: &str) -> Result<Option<RuntimeSettingRecord>, DataError>;
-    async fn put_setting_cas(
-        &self,
-        key: &str,
-        value_json: &str,
-        expected_version: i64,
-        updated_by: Option<&str>,
-        now: f64,
-    ) -> Result<RuntimeSettingRecord, DataError>;
-}
-
 // ---------------------------------------------------------------------------
 // SchemaMigrationRepository for PgRepositories
 // ---------------------------------------------------------------------------
@@ -228,8 +211,19 @@ async fn ensure_prover_slots(
     tx: &mut PgConnection,
     member_id: &str,
     default_agent_id: &str,
+    for_update: bool,
 ) -> Result<Vec<ProverInstanceRow>, DataError> {
-    let mut rows = fetch_prover_slots(tx, member_id).await?;
+    if for_update {
+        // Serialize concurrent slot creation/scaling/attach for the same member in a
+        // dedicated 2-arg advisory lock namespace isolated from Python's 1-arg schema lock.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('pm_prover_slots'), hashtext(lower($1)))",
+        )
+        .bind(member_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let mut rows = fetch_prover_slots(tx, member_id, for_update).await?;
     if rows.is_empty() {
         sqlx::query(
             "INSERT INTO prover_instances(member_id, slot, agent_id) VALUES($1, 1, $2) \
@@ -239,7 +233,7 @@ async fn ensure_prover_slots(
         .bind(default_agent_id)
         .execute(&mut *tx)
         .await?;
-        rows = fetch_prover_slots(tx, member_id).await?;
+        rows = fetch_prover_slots(tx, member_id, for_update).await?;
     }
     Ok(rows)
 }
@@ -247,14 +241,16 @@ async fn ensure_prover_slots(
 async fn fetch_prover_slots(
     tx: &mut PgConnection,
     member_id: &str,
+    for_update: bool,
 ) -> Result<Vec<ProverInstanceRow>, DataError> {
-    let rows = sqlx::query(
+    let sql = if for_update {
         "SELECT member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at \
-         FROM prover_instances WHERE member_id = $1 ORDER BY slot",
-    )
-    .bind(member_id)
-    .fetch_all(&mut *tx)
-    .await?;
+         FROM prover_instances WHERE member_id = $1 ORDER BY slot FOR UPDATE"
+    } else {
+        "SELECT member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at \
+         FROM prover_instances WHERE member_id = $1 ORDER BY slot"
+    };
+    let rows = sqlx::query(sql).bind(member_id).fetch_all(&mut *tx).await?;
     rows.iter()
         .map(|r| {
             Ok(ProverInstanceRow {
@@ -401,7 +397,7 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<ProverSnapshotRaw, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let instances = ensure_prover_slots(&mut tx, member_id, default_agent_id).await?;
+        let instances = ensure_prover_slots(&mut tx, member_id, default_agent_id, false).await?;
         let prefix = format!("{member_id}:");
         let lease_rows = sqlx::query(
             "SELECT claimed_by, node_id FROM nodes \
@@ -458,7 +454,7 @@ impl AccountAdminRepository for PgRepositories {
         new_agent_ids: &[String],
     ) -> Result<(), DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let rows = ensure_prover_slots(&mut tx, member_id, default_agent_id).await?;
+        let rows = ensure_prover_slots(&mut tx, member_id, default_agent_id, true).await?;
         match cmd {
             ProverConfigureCommand::Count(count) => {
                 let target = *count as usize;
@@ -537,7 +533,7 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<String, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let rows = ensure_prover_slots(&mut tx, member_id, default_agent_id).await?;
+        let rows = ensure_prover_slots(&mut tx, member_id, default_agent_id, true).await?;
         let row = rows
             .into_iter()
             .find(|r| r.slot == slot)
@@ -928,28 +924,63 @@ impl AccountAdminRepository for PgRepositories {
     async fn set_member_token_trusted(
         &self,
         token_id: &str,
-        new_role: &str,
-        new_roles: &[String],
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let roles_json = serde_json::to_string(new_roles)
-            .map_err(|e| DataError::Query(format!("serialize roles: {e}")))?;
-        let row = sqlx::query(
-            "UPDATE member_tokens SET role = $1, roles = $2 \
-             WHERE token_id = $3 AND revoked_at IS NULL \
-             RETURNING token_id, token_hint, member_id, role, roles, invite_id, \
-                       created_at, revoked_at, last_used_at",
+        let existing = sqlx::query(
+            "SELECT token_id, token_hint, member_id, role, roles, invite_id, \
+                    created_at, revoked_at, last_used_at \
+             FROM member_tokens WHERE token_id = $1 FOR UPDATE",
         )
-        .bind(new_role)
-        .bind(&roles_json)
         .bind(token_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(row) = row else {
+        let Some(existing) = existing else {
             return Err(DataError::NotFound(token_id.to_string()));
         };
+        let current = decode_token_row(&existing, now)?;
+        if current.revoked_at.is_some() {
+            return Err(DataError::Conflict(
+                "cannot change trust of a revoked token".into(),
+            ));
+        }
+        if !current.roles.iter().any(|r| is_verifier_role(r)) {
+            return Err(DataError::Conflict(
+                "token does not include a verifier role".into(),
+            ));
+        }
+        let target = if trusted {
+            "trusted_verifier"
+        } else {
+            "draft_verifier"
+        };
+        let mapped: Vec<String> = current
+            .roles
+            .iter()
+            .map(|r| {
+                if is_verifier_role(r) {
+                    target.to_string()
+                } else {
+                    r.clone()
+                }
+            })
+            .collect();
+        let (new_role, updated_roles) =
+            validate_member_roles(&mapped, None).map_err(|e| DataError::Conflict(e.to_string()))?;
+        let roles_json = serde_json::to_string(&updated_roles)
+            .map_err(|e| DataError::Query(format!("serialize roles: {e}")))?;
+        let row = sqlx::query(
+            "UPDATE member_tokens SET role = $1, roles = $2 \
+             WHERE token_id = $3 \
+             RETURNING token_id, token_hint, member_id, role, roles, invite_id, \
+                       created_at, revoked_at, last_used_at",
+        )
+        .bind(&new_role)
+        .bind(&roles_json)
+        .bind(token_id)
+        .fetch_one(&mut *tx)
+        .await?;
         let record = decode_token_row(&row, now)?;
         let trusted_flag = if trusted { 1_i32 } else { 0_i32 };
         sqlx::query("UPDATE verifier_workers SET trusted = $1 WHERE member_id = $2")
@@ -1244,15 +1275,30 @@ impl AccountAdminRepository for PgRepositories {
                     .bind(&params.task_id)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query(
-                        "UPDATE nodes SET lease_expires_at = $1 \
+                    // Lock affected nodes in ascending node_id order to stay deadlock-free
+                    // with Phase 3's ORDER BY node_id ASC FOR UPDATE locking discipline.
+                    let locked_node_ids: Vec<String> = sqlx::query(
+                        "SELECT node_id FROM nodes \
                          WHERE status = 'LEASED' AND lease_expires_at > $1 \
-                           AND ($2::text IS NULL OR task_id != $2)",
+                           AND ($2::text IS NULL OR task_id != $2) \
+                         ORDER BY node_id ASC FOR UPDATE",
                     )
                     .bind(dl)
                     .bind(&params.task_id)
-                    .execute(&mut *tx)
-                    .await?;
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .iter()
+                    .map(|r| r.try_get("node_id"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                    if !locked_node_ids.is_empty() {
+                        sqlx::query(
+                            "UPDATE nodes SET lease_expires_at = $1 WHERE node_id = ANY($2)",
+                        )
+                        .bind(dl)
+                        .bind(&locked_node_ids)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     sqlx::query(
                         "UPDATE explorations SET expires_at = $1 \
                          WHERE status = 'LEASED' AND expires_at > $1 \

@@ -22,6 +22,7 @@ pm-service = { path = "crates/pm-service" }
 pm-router = { path = "crates/pm-router" }
 async-trait = "0.1"
 axum = "0.8"
+getrandom = "0.2"
 hex = "0.4"
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }

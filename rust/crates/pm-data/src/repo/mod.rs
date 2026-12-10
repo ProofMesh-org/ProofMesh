@@ -8,7 +8,7 @@ mod tasks;
 mod verifier_jobs;
 mod verifier_workers;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
-pub use account::{AccountAdminRepository, RuntimeSettingsRepository, SchemaMigrationRepository};
+pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
 pub use nodes::NodeWriteRepository;

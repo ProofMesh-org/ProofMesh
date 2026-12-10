@@ -4,13 +4,10 @@
 //! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
 //! through `pm-data` repository traits.
 
-use pm_data::{
-    AccountAdminRepository, DataError, RuntimeSettingsRepository, SchemaMigrationRepository,
-};
+use pm_data::{AccountAdminRepository, DataError, SchemaMigrationRepository};
 use pm_domain::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -68,53 +65,28 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 pub trait SecretGenerator: Send + Sync {
-    fn random_bytes(&self, len: usize) -> Vec<u8>;
+    fn random_bytes(&self, len: usize) -> Result<Vec<u8>, DomainError>;
 
-    fn token_hex(&self, nbytes: usize) -> String {
-        hex::encode(self.random_bytes(nbytes))
+    fn token_hex(&self, nbytes: usize) -> Result<String, DomainError> {
+        Ok(hex::encode(self.random_bytes(nbytes)?))
     }
 
-    fn token_urlsafe(&self, nbytes: usize) -> String {
-        base64url_no_pad(&self.random_bytes(nbytes))
+    fn token_urlsafe(&self, nbytes: usize) -> Result<String, DomainError> {
+        Ok(base64url_no_pad(&self.random_bytes(nbytes)?))
     }
 }
 
-/// Default OS-backed secret generator (reads `/dev/urandom` on Unix, SHA-256 CSPRNG fallback otherwise).
+/// OS CSPRNG-backed secret generator via `getrandom` (cross-platform, fail-closed:
+/// never falls back to non-cryptographic randomness).
 #[derive(Debug, Default)]
-pub struct SystemSecretGenerator {
-    counter: AtomicU64,
-}
+pub struct SystemSecretGenerator;
 
 impl SecretGenerator for SystemSecretGenerator {
-    fn random_bytes(&self, len: usize) -> Vec<u8> {
+    fn random_bytes(&self, len: usize) -> Result<Vec<u8>, DomainError> {
         let mut buf = vec![0u8; len];
-        #[cfg(unix)]
-        {
-            use std::io::Read;
-            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-                if f.read_exact(&mut buf).is_ok() {
-                    return buf;
-                }
-            }
-        }
-        // Portable fallback: mix RandomState entropy + monotonic counter through SHA-256.
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        let mut filled = 0;
-        while filled < len {
-            let seq = self.counter.fetch_add(1, Ordering::Relaxed);
-            let h1 = RandomState::new().build_hasher().finish();
-            let h2 = RandomState::new().build_hasher().finish();
-            let mut hasher = Sha256::new();
-            hasher.update(seq.to_le_bytes());
-            hasher.update(h1.to_le_bytes());
-            hasher.update(h2.to_le_bytes());
-            let digest = hasher.finalize();
-            let take = (len - filled).min(digest.len());
-            buf[filled..filled + take].copy_from_slice(&digest[..take]);
-            filled += take;
-        }
-        buf
+        getrandom::getrandom(&mut buf)
+            .map_err(|e| DomainError::Internal(format!("OS CSPRNG unavailable: {e}")))?;
+        Ok(buf)
     }
 }
 
@@ -246,7 +218,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         Self {
             repo,
             lease_limit,
-            secrets: Arc::new(SystemSecretGenerator::default()),
+            secrets: Arc::new(SystemSecretGenerator),
         }
     }
 
@@ -255,8 +227,11 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         self
     }
 
-    fn make_agent_id(&self, member_id: &str, slot: i32) -> String {
-        format!("{member_id}:prover-{slot}-{}", self.secrets.token_hex(4))
+    fn make_agent_id(&self, member_id: &str, slot: i32) -> Result<String, DomainError> {
+        Ok(format!(
+            "{member_id}:prover-{slot}-{}",
+            self.secrets.token_hex(4)?
+        ))
     }
 
     pub async fn snapshot(
@@ -265,7 +240,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         activity: bool,
         now: f64,
     ) -> Result<ProverInstancesSnapshot, DomainError> {
-        let default_agent = self.make_agent_id(member_id, 1);
+        let default_agent = self.make_agent_id(member_id, 1)?;
         let raw = self
             .repo
             .prover_snapshot_raw(member_id, &default_agent, activity, now)
@@ -353,7 +328,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                     )));
                 }
                 for slot in 1..=(*count) {
-                    pre_generated.push(self.make_agent_id(member_id, slot));
+                    pre_generated.push(self.make_agent_id(member_id, slot)?);
                 }
             }
             ProverConfigureCommand::Stop(slots) => {
@@ -367,7 +342,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                 }
             }
         }
-        let default_agent = self.make_agent_id(member_id, 1);
+        let default_agent = self.make_agent_id(member_id, 1)?;
         self.repo
             .prover_configure(member_id, &cmd, &default_agent, &pre_generated)
             .await
@@ -386,9 +361,9 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         now: f64,
     ) -> Result<ProverAttachResult, DomainError> {
         let slot = validate_prover_slot(slot)?;
-        let token = format!("{PROVER_SESSION_PREFIX}{}", self.secrets.token_urlsafe(32));
+        let token = format!("{PROVER_SESSION_PREFIX}{}", self.secrets.token_urlsafe(32)?);
         let session_hash = sha256_hex(&token);
-        let default_agent = self.make_agent_id(member_id, 1);
+        let default_agent = self.make_agent_id(member_id, 1)?;
         let agent_id = self
             .repo
             .prover_attach(
@@ -466,7 +441,7 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
     pub fn new(repo: R) -> Self {
         Self {
             repo,
-            secrets: Arc::new(SystemSecretGenerator::default()),
+            secrets: Arc::new(SystemSecretGenerator),
         }
     }
 
@@ -521,8 +496,8 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
                 "invite metadata cannot contain credentials".into(),
             ));
         }
-        let code = format!("{INVITE_PREFIX}{}", self.secrets.token_urlsafe(18));
-        let invite_id = format!("inv_{}", self.secrets.token_hex(6));
+        let code = format!("{INVITE_PREFIX}{}", self.secrets.token_urlsafe(18)?);
+        let invite_id = format!("inv_{}", self.secrets.token_hex(6)?);
         let expires_at = input.expires_hours.map(|h| now + h * 3600.0);
         let params = InsertInviteParams {
             invite_id,
@@ -580,8 +555,8 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
                 "member_id cannot contain credentials".into(),
             ));
         }
-        let token_id = format!("tok_{}", self.secrets.token_hex(6));
-        let token = format!("{MEMBER_TOKEN_PREFIX}{}", self.secrets.token_urlsafe(32));
+        let token_id = format!("tok_{}", self.secrets.token_hex(6)?);
+        let token = format!("{MEMBER_TOKEN_PREFIX}{}", self.secrets.token_urlsafe(32)?);
         let token_hint = secret_hint(&token);
         let params = RedeemInviteDbParams {
             code_hash: sha256_hex(code),
@@ -669,45 +644,13 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DomainError> {
-        let Some(existing) = self
-            .repo
-            .get_member_token(token_id, now)
-            .await
-            .map_err(DataError::into_domain)?
-        else {
-            return Err(DomainError::NotFound(token_id.to_string()));
-        };
-        if existing.revoked_at.is_some() {
-            return Err(DomainError::BadRequest(
-                "cannot change trust of a revoked token".into(),
-            ));
-        }
-        if !existing.roles.iter().any(|r| is_verifier_role(r)) {
-            return Err(DomainError::BadRequest(
-                "token does not include a verifier role".into(),
-            ));
-        }
-        let target = if trusted {
-            "trusted_verifier"
-        } else {
-            "draft_verifier"
-        };
-        let mapped: Vec<String> = existing
-            .roles
-            .iter()
-            .map(|r| {
-                if is_verifier_role(r) {
-                    target.to_string()
-                } else {
-                    r.clone()
-                }
-            })
-            .collect();
-        let (new_role, updated_roles) = validate_member_roles(&mapped, None)?;
         self.repo
-            .set_member_token_trusted(token_id, &new_role, &updated_roles, trusted, now)
+            .set_member_token_trusted(token_id, trusted, now)
             .await
-            .map_err(DataError::into_domain)
+            .map_err(|e| match e {
+                DataError::Conflict(msg) => DomainError::BadRequest(msg),
+                other => other.into_domain(),
+            })
     }
 }
 
@@ -731,7 +674,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
     pub fn new(repo: R) -> Self {
         Self {
             repo,
-            secrets: Arc::new(SystemSecretGenerator::default()),
+            secrets: Arc::new(SystemSecretGenerator),
         }
     }
 
@@ -741,8 +684,8 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
     }
 
     pub async fn begin_oauth_flow(&self, now: f64) -> Result<StartedGitHubFlow, DomainError> {
-        let state = self.secrets.token_urlsafe(32);
-        let verifier = self.secrets.token_urlsafe(48);
+        let state = self.secrets.token_urlsafe(32)?;
+        let verifier = self.secrets.token_urlsafe(48)?;
         let state_hash = sha256_hex(&state);
         self.repo
             .create_github_flow(&state_hash, &verifier, now, now + GITHUB_FLOW_TTL_SECS)
@@ -789,7 +732,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         }
         let bearer = format!(
             "{GITHUB_WEB_TOKEN_PREFIX}{}",
-            self.secrets.token_urlsafe(32)
+            self.secrets.token_urlsafe(32)?
         );
         self.repo
             .create_github_session(
@@ -956,42 +899,12 @@ impl<R: AccountAdminRepository> AdminControlService<R> {
     }
 }
 
-impl<R: RuntimeSettingsRepository> AdminControlService<R> {
-    pub async fn get_runtime_setting(
-        &self,
-        key: &str,
-    ) -> Result<Option<RuntimeSettingRecord>, DomainError> {
-        self.repo
-            .get_setting(key)
-            .await
-            .map_err(DataError::into_domain)
-    }
-
-    pub async fn put_runtime_setting_cas(
-        &self,
-        key: &str,
-        value_json: &str,
-        expected_version: i64,
-        updated_by: Option<&str>,
-        now: f64,
-    ) -> Result<RuntimeSettingRecord, DomainError> {
-        if key.trim().is_empty() {
-            return Err(DomainError::BadRequest("setting key is required".into()));
-        }
-        serde_json::from_str::<serde_json::Value>(value_json)
-            .map_err(|e| DomainError::BadRequest(format!("invalid JSON value: {e}")))?;
-        self.repo
-            .put_setting_cas(key, value_json, expected_version, updated_by, now)
-            .await
-            .map_err(DataError::into_domain)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pm_data::mock::account::MockGitHubDeviceRow;
     use pm_data::MockAccountRepo;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct FixedSecrets(AtomicU64);
     impl FixedSecrets {
@@ -1000,9 +913,9 @@ mod tests {
         }
     }
     impl SecretGenerator for FixedSecrets {
-        fn random_bytes(&self, len: usize) -> Vec<u8> {
+        fn random_bytes(&self, len: usize) -> Result<Vec<u8>, DomainError> {
             let n = self.0.fetch_add(1, Ordering::Relaxed) as u8;
-            (0..len).map(|i| n.wrapping_add(i as u8)).collect()
+            Ok((0..len).map(|i| n.wrapping_add(i as u8)).collect())
         }
     }
 
@@ -1318,31 +1231,6 @@ mod tests {
         assert!(matches!(
             svc.revoke_notice(n1.id, "admin", 210.0).await.unwrap_err(),
             DomainError::BadRequest(_)
-        ));
-
-        // Runtime settings CAS
-        let s1 = svc
-            .put_runtime_setting_cas(
-                "goldbach_policy",
-                r#"{"enabled":true}"#,
-                0,
-                Some("admin"),
-                300.0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(s1.version, 1);
-        assert!(matches!(
-            svc.put_runtime_setting_cas(
-                "goldbach_policy",
-                r#"{"enabled":false}"#,
-                0,
-                Some("admin"),
-                301.0
-            )
-            .await
-            .unwrap_err(),
-            DomainError::Conflict(_)
         ));
     }
 }
