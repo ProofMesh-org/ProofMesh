@@ -14,7 +14,9 @@ pub mod reclaim;
 pub mod repo;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
-pub use mock::{MockAccountRepo, MockNodeWriteRepo, MockQueueRepo, MockRepo, MockVerifierRepo};
+pub use mock::{
+    MockAccountRepo, MockNodeWriteRepo, MockPlannerRepo, MockQueueRepo, MockRepo, MockVerifierRepo,
+};
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
 pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;

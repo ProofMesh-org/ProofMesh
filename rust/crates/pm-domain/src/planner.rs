@@ -1,0 +1,488 @@
+//! Phase 4 Slice 2 domain models and contract validators for PG 16 `runtime_settings`
+//! and Planner control-plane write operations.
+//!
+//! Strictly I/O-free and framework-free; every rule mirrors `proofmesh/goldbach_policy.py`
+//! (#336) and `proofmesh/service.py`.
+
+use crate::DomainError;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const CATALOGUE_PAUSE_TAG: &str = "goldbach:catalogue-paused";
+
+pub const DISPATCH_PAUSE_CATEGORIES: &[&str] = &[
+    "MANUAL",
+    "HARD_WALL",
+    "DUPLICATE_LEMMA",
+    "COMPUTE_WALL",
+    "MISSING_IMPORT",
+];
+
+pub const NODE_DIFFICULTIES: &[&str] = &["hard", "normal", "chore"];
+pub const MODEL_TIERS: &[&str] = &["S", "A", "B", "C"];
+
+// ---------------------------------------------------------------------------
+// PG 16 runtime_settings (#336 — proofmesh/schema/metadata.py & goldbach_policy.py)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PgRuntimeSettingRecord {
+    pub name: String,
+    pub value_json: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoldbachPolicyValue {
+    pub enabled: bool,
+    pub focus_limit: i32,
+    pub mode: String,
+    pub task_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoldbachPolicySnapshot {
+    pub editable: bool,
+    pub version: i64,
+    pub pool_version: i64,
+    pub registered: bool,
+    pub candidates: Vec<String>,
+    pub default: GoldbachPolicyValue,
+    pub value: GoldbachPolicyValue,
+    pub overridden: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Planner identity & task ownership (service.py::assert_can_manage_task)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannerActor {
+    pub role: String,
+    pub member_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOwnershipRecord {
+    pub task_id: String,
+    pub owner_planner: Option<String>,
+    pub co_planners: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeOwnershipRecord {
+    pub node_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub difficulty: String,
+    pub min_tier: Option<String>,
+    pub preferred_tier: Option<String>,
+    pub owner_planner: Option<String>,
+    pub co_planners: Vec<String>,
+}
+
+/// Mirror `service.py::assert_can_manage_task`.
+pub fn check_can_manage_task(
+    actor: &PlannerActor,
+    owner_planner: Option<&str>,
+    co_planners: &[String],
+    change_members: bool,
+) -> Result<(), DomainError> {
+    if actor.role == "admin" || (actor.role == "planner" && actor.member_id.is_none()) {
+        return Ok(());
+    }
+    if actor.role == "planner" {
+        if let Some(member) = actor.member_id.as_deref() {
+            if owner_planner == Some(member) {
+                return Ok(());
+            }
+            if !change_members
+                && (owner_planner.is_none() || co_planners.iter().any(|co| co == member))
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(DomainError::Forbidden(
+        "task belongs to another planner".into(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Planner write DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPolicyMetadata {
+    pub task_id: String,
+    pub module_name: String,
+    pub status: String,
+    pub backend: String,
+    pub owner_planner: Option<String>,
+    pub co_planners: Vec<String>,
+    pub priority: i32,
+    pub tags: Vec<String>,
+    pub dispatch_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskInput {
+    pub task_id: String,
+    pub root_node_id: String,
+    pub module_name: String,
+    pub frozen_statement: String,
+    pub imports: Vec<String>,
+    pub backend: String,
+    pub allowed_imports: Option<Vec<String>>,
+    pub shared_prelude: String,
+    pub owner_planner: Option<String>,
+    pub co_planners: Vec<String>,
+    pub priority: i32,
+    pub tags: Vec<String>,
+    pub dispatch_enabled: bool,
+    pub catalogue_paused: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskDbParams {
+    pub task_id: String,
+    pub root_node_id: String,
+    pub module_name: String,
+    pub frozen_statement: String,
+    pub imports: Vec<String>,
+    pub backend: String,
+    pub allowed_imports: Vec<String>,
+    pub shared_prelude: String,
+    pub owner_planner: Option<String>,
+    pub co_planners: Vec<String>,
+    pub priority: i32,
+    pub tags: Vec<String>,
+    pub dispatch_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTaskPolicyInput {
+    pub task_id: String,
+    pub priority: Option<i32>,
+    pub tags: Option<Vec<String>>,
+    pub expected_tags: Option<Vec<String>>,
+    pub catalogue_paused: Option<bool>,
+    pub co_planners: Option<Vec<String>>,
+    pub dispatch_enabled: Option<bool>,
+    /// `None` = unchanged, `Some(None)` = clear owner, `Some(Some(id))` = set owner.
+    pub owner_planner: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTaskPolicyDbParams {
+    pub task_id: String,
+    pub priority: Option<i32>,
+    pub tags: Option<Vec<String>>,
+    pub expected_tags: Option<Vec<String>>,
+    pub co_planners: Option<Vec<String>>,
+    pub dispatch_enabled: Option<bool>,
+    pub owner_planner: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNodeGuidanceResult {
+    pub node_id: String,
+    pub planner_guidance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNodeRoutingInput {
+    pub node_id: String,
+    pub difficulty: Option<String>,
+    /// `None` = unchanged, `Some(None)` = clear, `Some(Some(t))` = set tier.
+    pub min_tier: Option<Option<String>>,
+    /// `None` = unchanged, `Some(None)` = clear, `Some(Some(t))` = set tier.
+    pub preferred_tier: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNodeRoutingDbParams {
+    pub node_id: String,
+    pub difficulty: String,
+    pub min_tier: Option<String>,
+    pub preferred_tier: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNodeRoutingResult {
+    pub node_id: String,
+    pub difficulty: String,
+    pub min_tier: Option<String>,
+    pub preferred_tier: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNodeDispatchInput {
+    pub node_ids: Vec<String>,
+    pub paused: bool,
+    pub reason: String,
+    pub category: String,
+    pub force_release: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetNodeDispatchDbParams {
+    pub node_ids: Vec<String>,
+    pub paused: bool,
+    pub reason: String,
+    pub category: String,
+    pub force_release: bool,
+    pub actor: String,
+    pub now: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNodeDispatchResult {
+    pub node_ids: Vec<String>,
+    pub paused: bool,
+    pub force_released: bool,
+    pub released_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForceReleaseNodeResult {
+    pub node_id: String,
+    pub status: String,
+    pub released: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectReplanProposalInput {
+    pub proposal_id: String,
+    pub review_note: String,
+    pub small_case: String,
+    pub counterexample: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RejectReplanProposalResult {
+    pub proposal_id: String,
+    pub task_id: String,
+    pub target_node_id: String,
+    pub status: String,
+    pub reviewed_by: String,
+    pub review_note: String,
+    pub reviewed_at: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Pure validators (MSRV 1.80 compatible)
+// ---------------------------------------------------------------------------
+
+pub fn validate_task_priority(priority: i32) -> Result<i32, DomainError> {
+    if !(1..=100).contains(&priority) {
+        return Err(DomainError::BadRequest(
+            "priority must be an integer from 1 to 100".into(),
+        ));
+    }
+    Ok(priority)
+}
+
+pub fn validate_node_difficulty(difficulty: &str) -> Result<String, DomainError> {
+    if !NODE_DIFFICULTIES.contains(&difficulty) {
+        return Err(DomainError::BadRequest("invalid difficulty".into()));
+    }
+    Ok(difficulty.to_string())
+}
+
+pub fn validate_model_tier(field: &str, tier: Option<&str>) -> Result<Option<String>, DomainError> {
+    match tier {
+        None | Some("") => Ok(None),
+        Some(t) if MODEL_TIERS.contains(&t) => Ok(Some(t.to_string())),
+        Some(_) => Err(DomainError::BadRequest(format!("invalid {field}"))),
+    }
+}
+
+pub fn validate_pause_category(category: &str) -> Result<String, DomainError> {
+    if !DISPATCH_PAUSE_CATEGORIES.contains(&category) {
+        return Err(DomainError::BadRequest("unknown pause category".into()));
+    }
+    Ok(category.to_string())
+}
+
+/// Validate a ProofMesh Lean module name (`Conjectures.Area.Name`).
+pub fn validate_module_name(name: &str) -> Result<String, DomainError> {
+    let parts: Vec<&str> = name.split('.').collect();
+    let valid = parts.len() >= 2
+        && parts.iter().all(|seg| {
+            let b = seg.as_bytes();
+            !b.is_empty()
+                && b[0].is_ascii_alphabetic()
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        });
+    if !valid {
+        return Err(DomainError::BadRequest(
+            "expected Conjectures.Area.Name".into(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// Validate an ASCII member/planner identifier (`1..=32` chars).
+pub fn validate_planner_member_id(raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    let valid = !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_alphanumeric()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
+    if !valid {
+        return Err(DomainError::BadRequest(
+            "invalid member_id (expected 1 to 32 ASCII letters, digits, dots, underscores or hyphens)"
+                .into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a node/task identifier (non-empty ASCII `1..=128` chars, no whitespace/control).
+pub fn validate_entity_id(field: &str, raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    let valid = !b.is_empty()
+        && b.len() <= 128
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'));
+    if !valid {
+        return Err(DomainError::BadRequest(format!("invalid {field}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Strip control characters except `\n` and `\t` (mirrors `invites.py::clean_peer_text`).
+pub fn clean_planner_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect()
+}
+
+/// Validate Goldbach gap task ID (`L-<slug>`), matching `GOLDBACH_GAP_ID` in `service.py`.
+pub fn is_goldbach_gap_id(task_id: &str) -> bool {
+    let Some(rest) = task_id.strip_prefix("L-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.split('-').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+/// Deduplicate and normalize task tags, applying optional admin-only `catalogue_paused`.
+pub fn compute_updated_task_tags(
+    actor_role: &str,
+    task_id: &str,
+    current_tags: &[String],
+    new_tags: Option<&[String]>,
+    catalogue_paused: Option<bool>,
+) -> Result<Vec<String>, DomainError> {
+    let mut paused = current_tags.iter().any(|t| t == CATALOGUE_PAUSE_TAG);
+    if let Some(flag) = catalogue_paused {
+        if actor_role != "admin" {
+            return Err(DomainError::Forbidden(
+                "catalogue policy requires an admin".into(),
+            ));
+        }
+        if !is_goldbach_gap_id(task_id) {
+            return Err(DomainError::BadRequest(
+                "catalogue_paused only applies to Goldbach gap tasks".into(),
+            ));
+        }
+        paused = flag;
+    }
+    let source = new_tags.unwrap_or(current_tags);
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in source {
+        let tag = raw.trim();
+        if tag.is_empty() || tag == CATALOGUE_PAUSE_TAG {
+            continue;
+        }
+        if tag.len() > 64 {
+            return Err(DomainError::BadRequest(
+                "invalid tag (maximum 64 bytes)".into(),
+            ));
+        }
+        if seen.insert(tag.to_string()) {
+            out.push(tag.to_string());
+        }
+    }
+    if out.len() > 16 {
+        return Err(DomainError::BadRequest("at most 16 tags allowed".into()));
+    }
+    if paused {
+        out.push(CATALOGUE_PAUSE_TAG.to_string());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_check_matches_assert_can_manage_task() {
+        let admin = PlannerActor {
+            role: "admin".into(),
+            member_id: Some("root".into()),
+        };
+        assert!(check_can_manage_task(&admin, Some("alice"), &[], true).is_ok());
+
+        let co = PlannerActor {
+            role: "planner".into(),
+            member_id: Some("bob".into()),
+        };
+        assert!(check_can_manage_task(&co, Some("alice"), &["bob".into()], false).is_ok());
+        assert!(matches!(
+            check_can_manage_task(&co, Some("alice"), &["bob".into()], true),
+            Err(DomainError::Forbidden(_))
+        ));
+
+        let outsider = PlannerActor {
+            role: "planner".into(),
+            member_id: Some("eve".into()),
+        };
+        assert!(matches!(
+            check_can_manage_task(&outsider, Some("alice"), &["bob".into()], false),
+            Err(DomainError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn routing_and_tag_validators_match_service_py() {
+        assert_eq!(validate_node_difficulty("hard").unwrap(), "hard");
+        assert!(validate_node_difficulty("extreme").is_err());
+        assert_eq!(
+            validate_model_tier("min_tier", Some("A")).unwrap(),
+            Some("A".into())
+        );
+        assert_eq!(validate_model_tier("min_tier", Some("")).unwrap(), None);
+        assert!(validate_model_tier("min_tier", Some("U")).is_err());
+
+        assert!(is_goldbach_gap_id("L-goldbach-gap-1"));
+        assert!(!is_goldbach_gap_id("task_123"));
+
+        let tags = compute_updated_task_tags(
+            "admin",
+            "L-goldbach-1",
+            &[],
+            Some(&["number-theory".into()]),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(tags, vec!["number-theory", CATALOGUE_PAUSE_TAG]);
+    }
+}

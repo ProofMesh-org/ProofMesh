@@ -2,6 +2,7 @@
 //! and contribution sessions are stored in insertion order.
 pub mod account;
 pub mod nodes;
+pub mod planner;
 pub mod queue;
 pub mod verifier_workers;
 use crate::{
@@ -10,6 +11,7 @@ use crate::{
 pub use account::{MockAccountRepo, MockAccountState};
 use async_trait::async_trait;
 pub use nodes::{MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask};
+pub use planner::{MockPlannerRepo, MockPlannerState};
 use pm_domain::*;
 pub use queue::{
     MockCertificateJob, MockModuleBuildJob, MockNodeLease, MockQueueRepo, MockQueueState,

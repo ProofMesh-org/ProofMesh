@@ -1,0 +1,829 @@
+//! Phase 4 Slice 2 services for PG 16 `runtime_settings` (#336) and Planner write operations.
+//!
+//! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
+//! through `pm-data` repository traits.
+
+use pm_data::{DataError, PgRuntimeSettingsRepository, PlannerWriteRepository};
+use pm_domain::*;
+use std::collections::BTreeSet;
+
+// ---------------------------------------------------------------------------
+// 1. Runtime settings & Goldbach policy service (#336 — goldbach_policy.py)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct RuntimeSettingsService<R> {
+    repo: R,
+}
+
+impl<R: PgRuntimeSettingsRepository> RuntimeSettingsService<R> {
+    pub fn new(repo: R) -> Self {
+        Self { repo }
+    }
+
+    pub async fn read_setting(
+        &self,
+        name: &str,
+    ) -> Result<Option<PgRuntimeSettingRecord>, DomainError> {
+        if name.trim().is_empty() {
+            return Err(DomainError::BadRequest("setting name is required".into()));
+        }
+        self.repo
+            .read_runtime_setting(name)
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn save_setting_cas(
+        &self,
+        name: &str,
+        expected_version: i64,
+        value_json: &str,
+    ) -> Result<PgRuntimeSettingRecord, DomainError> {
+        if name.trim().is_empty() {
+            return Err(DomainError::BadRequest("setting name is required".into()));
+        }
+        if expected_version < 0 {
+            return Err(DomainError::BadRequest(
+                "expected_version must be non-negative".into(),
+            ));
+        }
+        serde_json::from_str::<serde_json::Value>(value_json)
+            .map_err(|e| DomainError::BadRequest(format!("invalid JSON value: {e}")))?;
+        self.repo
+            .save_runtime_setting_cas(name, expected_version, value_json)
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    /// Build the Goldbach policy snapshot matching `proofmesh/goldbach_policy.py::snapshot`.
+    pub async fn goldbach_policy_snapshot(
+        &self,
+        default_limit: i32,
+    ) -> Result<GoldbachPolicySnapshot, DomainError> {
+        let rows = self
+            .repo
+            .read_runtime_settings(&["pool", "policy"])
+            .await
+            .map_err(DataError::into_domain)?;
+
+        let (registered, pool_version, focus_limit, candidates) = match rows.get("pool") {
+            Some(rec) => {
+                let val: serde_json::Value = serde_json::from_str(&rec.value_json)
+                    .map_err(|e| DomainError::Internal(format!("corrupt pool JSON: {e}")))?;
+                let limit = val
+                    .get("focus_limit")
+                    .and_then(|v| v.as_i64())
+                    .map_or(default_limit, |n| n as i32);
+                let ids = val
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (true, rec.version, limit, ids)
+            }
+            None => (false, 0, default_limit, Vec::new()),
+        };
+
+        let default_policy = GoldbachPolicyValue {
+            enabled: true,
+            focus_limit,
+            mode: "auto".into(),
+            task_ids: Vec::new(),
+        };
+
+        let (version, saved_obj) = match rows.get("policy") {
+            Some(rec) => {
+                let obj: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&rec.value_json)
+                        .map_err(|e| DomainError::Internal(format!("corrupt policy JSON: {e}")))?;
+                (rec.version, obj)
+            }
+            None => (0, serde_json::Map::new()),
+        };
+
+        let overridden = !saved_obj.is_empty();
+        let value = GoldbachPolicyValue {
+            enabled: saved_obj
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(default_policy.enabled),
+            focus_limit: saved_obj
+                .get("focus_limit")
+                .and_then(|v| v.as_i64())
+                .map_or(default_policy.focus_limit, |n| n as i32),
+            mode: saved_obj
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map_or_else(|| default_policy.mode.clone(), String::from),
+            task_ids: saved_obj
+                .get("task_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_else(|| default_policy.task_ids.clone()),
+        };
+
+        Ok(GoldbachPolicySnapshot {
+            editable: true,
+            version,
+            pool_version,
+            registered,
+            candidates,
+            default: default_policy,
+            value,
+            overridden,
+        })
+    }
+
+    /// Update Goldbach policy with optimistic version CAS, mirroring `goldbach_policy.py::update`.
+    pub async fn update_goldbach_policy(
+        &self,
+        expected: &GoldbachPolicyValue,
+        expected_version: Option<i64>,
+        new_value: Option<&GoldbachPolicyValue>,
+    ) -> Result<GoldbachPolicySnapshot, DomainError> {
+        let current = self.goldbach_policy_snapshot(3).await?;
+        if expected != &current.value || expected_version.is_some_and(|v| v != current.version) {
+            return Err(DomainError::Conflict(
+                "攻关配置已更新，请重新载入后再保存".into(),
+            ));
+        }
+        let payload = match new_value {
+            None => "{}".to_string(),
+            Some(v) => {
+                if !matches!(v.mode.as_str(), "auto" | "manual") {
+                    return Err(DomainError::BadRequest("无效的攻关开关或选题方式".into()));
+                }
+                if !(1..=100).contains(&v.focus_limit) {
+                    return Err(DomainError::BadRequest(
+                        "同时攻关题数应为 1 到 100 的整数".into(),
+                    ));
+                }
+                let unique: BTreeSet<&str> = v.task_ids.iter().map(String::as_str).collect();
+                if unique.len() != v.task_ids.len() {
+                    return Err(DomainError::BadRequest("请填写不重复的候选题号".into()));
+                }
+                if !current.registered && v.task_ids.iter().any(|id| !is_goldbach_gap_id(id)) {
+                    return Err(DomainError::BadRequest("候选题号格式无效".into()));
+                }
+                serde_json::to_string(v)
+                    .map_err(|e| DomainError::Internal(format!("serialize policy: {e}")))?
+            }
+        };
+        self.repo
+            .save_runtime_setting_cas("policy", current.version, &payload)
+            .await
+            .map_err(DataError::into_domain)?;
+        self.goldbach_policy_snapshot(3).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Planner write service (service.py Planner control-plane mutations)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct PlannerWriteService<R> {
+    repo: R,
+    planner_can_create_tasks: bool,
+}
+
+impl<R: PlannerWriteRepository> PlannerWriteService<R> {
+    pub fn new(repo: R) -> Self {
+        Self {
+            repo,
+            planner_can_create_tasks: true,
+        }
+    }
+
+    pub fn with_planner_can_create_tasks(mut self, allowed: bool) -> Self {
+        self.planner_can_create_tasks = allowed;
+        self
+    }
+
+    pub async fn create_task(
+        &self,
+        actor: &PlannerActor,
+        input: CreateTaskInput,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        let mut owner_planner = input.owner_planner.clone();
+        if actor.role == "planner" {
+            if let Some(member) = actor.member_id.as_deref() {
+                if !self.planner_can_create_tasks {
+                    return Err(DomainError::Forbidden(
+                        "planner task creation disabled by host".into(),
+                    ));
+                }
+                if let Some(requested_owner) = owner_planner.as_deref() {
+                    if requested_owner != member {
+                        return Err(DomainError::Forbidden(
+                            "task belongs to another planner".into(),
+                        ));
+                    }
+                }
+                owner_planner = Some(member.to_string());
+            }
+        }
+        let owner_planner = match owner_planner {
+            Some(o) => Some(validate_planner_member_id(&o)?),
+            None => None,
+        };
+        let mut co_planners = Vec::new();
+        let mut co_seen = BTreeSet::new();
+        for raw in &input.co_planners {
+            let id = validate_planner_member_id(raw)?;
+            if co_seen.insert(id.clone()) {
+                co_planners.push(id);
+            }
+        }
+        if co_planners.len() > 32 {
+            return Err(DomainError::BadRequest(
+                "at most 32 co_planners allowed".into(),
+            ));
+        }
+
+        let task_id = validate_entity_id("task_id", &input.task_id)?;
+        let root_node_id = validate_entity_id("root_node_id", &input.root_node_id)?;
+        let module_name = validate_module_name(&input.module_name)?;
+        let priority = validate_task_priority(input.priority)?;
+        if input.frozen_statement.trim().is_empty() {
+            return Err(DomainError::BadRequest(
+                "frozen_statement must not be empty".into(),
+            ));
+        }
+        let tags = compute_updated_task_tags(
+            &actor.role,
+            &task_id,
+            &[],
+            Some(&input.tags),
+            input.catalogue_paused,
+        )?;
+        let mut permitted: BTreeSet<String> = input.imports.iter().cloned().collect();
+        if let Some(extra) = &input.allowed_imports {
+            for item in extra {
+                permitted.insert(item.clone());
+            }
+        }
+
+        let params = CreateTaskDbParams {
+            task_id,
+            root_node_id,
+            module_name,
+            frozen_statement: input.frozen_statement,
+            imports: input.imports,
+            backend: if input.backend.is_empty() {
+                "lean".into()
+            } else {
+                input.backend
+            },
+            allowed_imports: permitted.into_iter().collect(),
+            shared_prelude: input.shared_prelude,
+            owner_planner,
+            co_planners,
+            priority,
+            tags,
+            dispatch_enabled: input.dispatch_enabled,
+        };
+        self.repo
+            .create_root_task(&params)
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn update_task_policy(
+        &self,
+        actor: &PlannerActor,
+        input: UpdateTaskPolicyInput,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        let Some(ownership) = self
+            .repo
+            .get_task_ownership(&input.task_id)
+            .await
+            .map_err(DataError::into_domain)?
+        else {
+            return Err(DomainError::NotFound(input.task_id));
+        };
+        let change_members = input.owner_planner.is_some() || input.co_planners.is_some();
+        check_can_manage_task(
+            actor,
+            ownership.owner_planner.as_deref(),
+            &ownership.co_planners,
+            change_members,
+        )?;
+
+        if input.expected_tags.is_some() && input.tags.is_none() {
+            return Err(DomainError::BadRequest(
+                "expected_tags requires a tag update".into(),
+            ));
+        }
+        let priority = match input.priority {
+            Some(p) => Some(validate_task_priority(p)?),
+            None => None,
+        };
+        let tags = if input.tags.is_some() || input.catalogue_paused.is_some() {
+            Some(compute_updated_task_tags(
+                &actor.role,
+                &input.task_id,
+                &ownership.tags,
+                input.tags.as_deref(),
+                input.catalogue_paused,
+            )?)
+        } else {
+            None
+        };
+        let co_planners = match &input.co_planners {
+            Some(list) => {
+                let mut out = Vec::new();
+                let mut seen = BTreeSet::new();
+                for raw in list {
+                    let id = validate_planner_member_id(raw)?;
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+                if out.len() > 32 {
+                    return Err(DomainError::BadRequest(
+                        "at most 32 co_planners allowed".into(),
+                    ));
+                }
+                Some(out)
+            }
+            None => None,
+        };
+        let owner_planner = match &input.owner_planner {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(o)) => Some(Some(validate_planner_member_id(o)?)),
+        };
+
+        let params = UpdateTaskPolicyDbParams {
+            task_id: input.task_id,
+            priority,
+            tags,
+            expected_tags: input.expected_tags,
+            co_planners,
+            dispatch_enabled: input.dispatch_enabled,
+            owner_planner,
+        };
+        self.repo
+            .update_task_policy(&params)
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn set_node_guidance(
+        &self,
+        actor: &PlannerActor,
+        node_id: &str,
+        guidance: &str,
+    ) -> Result<SetNodeGuidanceResult, DomainError> {
+        if guidance.len() > 4096 {
+            return Err(DomainError::BadRequest(
+                "invalid guidance (maximum 4096 bytes)".into(),
+            ));
+        }
+        let Some(node) = self
+            .repo
+            .get_node_ownership(node_id)
+            .await
+            .map_err(DataError::into_domain)?
+        else {
+            return Err(DomainError::NotFound(node_id.to_string()));
+        };
+        check_can_manage_task(
+            actor,
+            node.owner_planner.as_deref(),
+            &node.co_planners,
+            false,
+        )?;
+        let cleaned = clean_planner_text(guidance);
+        self.repo
+            .set_node_guidance(node_id, &cleaned)
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn set_node_routing(
+        &self,
+        actor: &PlannerActor,
+        input: SetNodeRoutingInput,
+    ) -> Result<SetNodeRoutingResult, DomainError> {
+        let Some(node) = self
+            .repo
+            .get_node_ownership(&input.node_id)
+            .await
+            .map_err(DataError::into_domain)?
+        else {
+            return Err(DomainError::NotFound(input.node_id));
+        };
+        check_can_manage_task(
+            actor,
+            node.owner_planner.as_deref(),
+            &node.co_planners,
+            false,
+        )?;
+
+        let difficulty =
+            validate_node_difficulty(input.difficulty.as_deref().unwrap_or(&node.difficulty))?;
+        let min_tier = match &input.min_tier {
+            None => node.min_tier,
+            Some(opt) => validate_model_tier("min_tier", opt.as_deref())?,
+        };
+        let preferred_tier = match &input.preferred_tier {
+            None => node.preferred_tier,
+            Some(opt) => validate_model_tier("preferred_tier", opt.as_deref())?,
+        };
+
+        self.repo
+            .set_node_routing(&SetNodeRoutingDbParams {
+                node_id: input.node_id,
+                difficulty,
+                min_tier,
+                preferred_tier,
+            })
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn set_node_dispatch(
+        &self,
+        actor: &PlannerActor,
+        input: SetNodeDispatchInput,
+        now: f64,
+    ) -> Result<SetNodeDispatchResult, DomainError> {
+        let mut unique_ids = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw in &input.node_ids {
+            let id = validate_entity_id("node_id", raw)?;
+            if seen.insert(id.clone()) {
+                unique_ids.push(id);
+            }
+        }
+        if unique_ids.is_empty() || unique_ids.len() > 50 {
+            return Err(DomainError::BadRequest("provide 1 to 50 node IDs".into()));
+        }
+        let category = validate_pause_category(&input.category)?;
+        if input.reason.len() > 512 {
+            return Err(DomainError::BadRequest(
+                "invalid reason (maximum 512 bytes)".into(),
+            ));
+        }
+        let reason = clean_planner_text(&input.reason);
+        for nid in &unique_ids {
+            let Some(node) = self
+                .repo
+                .get_node_ownership(nid)
+                .await
+                .map_err(DataError::into_domain)?
+            else {
+                return Err(DomainError::NotFound(nid.clone()));
+            };
+            check_can_manage_task(
+                actor,
+                node.owner_planner.as_deref(),
+                &node.co_planners,
+                false,
+            )?;
+        }
+        let actor_label = actor
+            .member_id
+            .clone()
+            .unwrap_or_else(|| actor.role.clone());
+        self.repo
+            .set_node_dispatch(&SetNodeDispatchDbParams {
+                node_ids: unique_ids,
+                paused: input.paused,
+                reason,
+                category,
+                force_release: input.force_release,
+                actor: actor_label,
+                now,
+            })
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn force_release_node(
+        &self,
+        actor: &PlannerActor,
+        node_id: &str,
+        reason: &str,
+        now: f64,
+    ) -> Result<ForceReleaseNodeResult, DomainError> {
+        if reason.len() > 4096 {
+            return Err(DomainError::BadRequest(
+                "invalid reason (maximum 4096 bytes)".into(),
+            ));
+        }
+        let Some(node) = self
+            .repo
+            .get_node_ownership(node_id)
+            .await
+            .map_err(DataError::into_domain)?
+        else {
+            return Err(DomainError::NotFound(node_id.to_string()));
+        };
+        check_can_manage_task(
+            actor,
+            node.owner_planner.as_deref(),
+            &node.co_planners,
+            false,
+        )?;
+        self.repo
+            .force_release_node(node_id, reason, now)
+            .await
+            .map_err(|e| match e {
+                DataError::Conflict(msg) if msg == "node is not leased" => {
+                    DomainError::BadRequest(msg)
+                }
+                other => other.into_domain(),
+            })
+    }
+
+    pub async fn reject_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        input: RejectReplanProposalInput,
+        now: f64,
+    ) -> Result<RejectReplanProposalResult, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        if input.review_note.len() > 1024 {
+            return Err(DomainError::BadRequest(
+                "invalid review_note (maximum 1024 bytes)".into(),
+            ));
+        }
+        if input.small_case.len() > 2048 {
+            return Err(DomainError::BadRequest(
+                "invalid small_case (maximum 2048 bytes)".into(),
+            ));
+        }
+        if input.counterexample.len() > 2048 {
+            return Err(DomainError::BadRequest(
+                "invalid counterexample (maximum 2048 bytes)".into(),
+            ));
+        }
+        let note = clean_planner_text(&input.review_note).trim().to_string();
+        let small = clean_planner_text(&input.small_case).trim().to_string();
+        let ce = clean_planner_text(&input.counterexample).trim().to_string();
+        let combined = if !small.is_empty() || !ce.is_empty() {
+            if note.is_empty() {
+                return Err(DomainError::BadRequest(
+                    "review_note must explain the disposition of the evidence".into(),
+                ));
+            }
+            let mut parts = Vec::new();
+            if !small.is_empty() {
+                parts.push(format!("Small-case check: {small}"));
+            }
+            if !ce.is_empty() {
+                parts.push(format!("Counterexample: {ce}"));
+            }
+            parts.push(format!("Disposition: {note}"));
+            parts.join("\n")
+        } else {
+            note
+        };
+        let reviewer = actor
+            .member_id
+            .clone()
+            .unwrap_or_else(|| actor.role.clone());
+        self.repo
+            .reject_replan_proposal(&input.proposal_id, &reviewer, &combined, now)
+            .await
+            .map_err(DataError::into_domain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_data::mock::planner::MockReplanProposalRow;
+    use pm_data::MockPlannerRepo;
+
+    #[tokio::test]
+    async fn runtime_settings_and_goldbach_policy_cas_match_python() {
+        let repo = MockPlannerRepo::new();
+        let svc = RuntimeSettingsService::new(repo.clone());
+
+        let s1 = svc
+            .save_setting_cas("pool", 0, r#"{"focus_limit":5,"ids":["L-g-1","L-g-2"]}"#)
+            .await
+            .unwrap();
+        assert_eq!(s1.version, 1);
+
+        // Stale version rejected with Conflict
+        let stale = svc
+            .save_setting_cas("pool", 0, r#"{"focus_limit":2,"ids":[]}"#)
+            .await
+            .unwrap_err();
+        assert!(matches!(stale, DomainError::Conflict(_)));
+
+        let snap = svc.goldbach_policy_snapshot(3).await.unwrap();
+        assert!(snap.registered);
+        assert_eq!(snap.pool_version, 1);
+        assert_eq!(snap.default.focus_limit, 5);
+        assert_eq!(snap.candidates, vec!["L-g-1", "L-g-2"]);
+        assert!(!snap.overridden);
+
+        let updated = svc
+            .update_goldbach_policy(
+                &snap.value,
+                Some(snap.version),
+                Some(&GoldbachPolicyValue {
+                    enabled: true,
+                    focus_limit: 4,
+                    mode: "manual".into(),
+                    task_ids: vec!["L-g-1".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.version, 1);
+        assert!(updated.overridden);
+        assert_eq!(updated.value.mode, "manual");
+        assert_eq!(updated.value.focus_limit, 4);
+    }
+
+    #[tokio::test]
+    async fn planner_write_lifecycle_enforces_rbac_and_cas() {
+        let repo = MockPlannerRepo::new();
+        let svc = PlannerWriteService::new(repo.clone());
+        let alice = PlannerActor {
+            role: "planner".into(),
+            member_id: Some("Alice".into()),
+        };
+        let bob = PlannerActor {
+            role: "planner".into(),
+            member_id: Some("Bob".into()),
+        };
+        let admin = PlannerActor {
+            role: "admin".into(),
+            member_id: Some("Root".into()),
+        };
+
+        let created = svc
+            .create_task(
+                &alice,
+                CreateTaskInput {
+                    task_id: "L-goldbach-1".into(),
+                    root_node_id: "root_1".into(),
+                    module_name: "Conjectures.Demo.Test".into(),
+                    frozen_statement: "theorem t : True := by sorry".into(),
+                    imports: vec!["Mathlib".into()],
+                    backend: "lean".into(),
+                    allowed_imports: None,
+                    shared_prelude: String::new(),
+                    owner_planner: None,
+                    co_planners: vec!["Bob".into()],
+                    priority: 20,
+                    tags: vec!["demo".into()],
+                    dispatch_enabled: true,
+                    catalogue_paused: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.owner_planner.as_deref(), Some("Alice"));
+
+        // Co-planner Bob cannot change membership, but can update priority
+        assert!(matches!(
+            svc.update_task_policy(
+                &bob,
+                UpdateTaskPolicyInput {
+                    task_id: "L-goldbach-1".into(),
+                    co_planners: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err(),
+            DomainError::Forbidden(_)
+        ));
+        let pol = svc
+            .update_task_policy(
+                &admin,
+                UpdateTaskPolicyInput {
+                    task_id: "L-goldbach-1".into(),
+                    priority: Some(50),
+                    tags: Some(vec!["demo".into(), "hot".into()]),
+                    expected_tags: Some(vec!["demo".into()]),
+                    catalogue_paused: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol.priority, 50);
+        assert_eq!(pol.tags, vec!["demo", "hot", CATALOGUE_PAUSE_TAG]);
+
+        // Stale expected_tags fails with Conflict
+        assert!(matches!(
+            svc.update_task_policy(
+                &admin,
+                UpdateTaskPolicyInput {
+                    task_id: "L-goldbach-1".into(),
+                    tags: Some(vec!["other".into()]),
+                    expected_tags: Some(vec!["demo".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err(),
+            DomainError::Conflict(_)
+        ));
+
+        // Node guidance & routing
+        let g = svc
+            .set_node_guidance(&bob, "root_1", "try induction")
+            .await
+            .unwrap();
+        assert_eq!(g.planner_guidance, "try induction");
+
+        let r = svc
+            .set_node_routing(
+                &bob,
+                SetNodeRoutingInput {
+                    node_id: "root_1".into(),
+                    difficulty: Some("hard".into()),
+                    min_tier: Some(Some("A".into())),
+                    preferred_tier: Some(Some("S".into())),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.difficulty, "hard");
+        assert_eq!(r.min_tier.as_deref(), Some("A"));
+
+        // Force release rejects non-leased, succeeds when leased
+        assert!(matches!(
+            svc.force_release_node(&alice, "root_1", "stuck", 100.0)
+                .await
+                .unwrap_err(),
+            DomainError::BadRequest(_)
+        ));
+        repo.seed(|s| {
+            s.nodes.get_mut("root_1").unwrap().status = "LEASED".into();
+        });
+        let disp = svc
+            .set_node_dispatch(
+                &alice,
+                SetNodeDispatchInput {
+                    node_ids: vec!["root_1".into()],
+                    paused: true,
+                    reason: "wall".into(),
+                    category: "HARD_WALL".into(),
+                    force_release: true,
+                },
+                105.0,
+            )
+            .await
+            .unwrap();
+        assert!(disp.force_released);
+        assert_eq!(disp.released_node_ids, vec!["root_1"]);
+
+        // Reject replan proposal with counterexample formatting
+        repo.seed(|s| {
+            s.proposals.insert(
+                "prop_1".into(),
+                MockReplanProposalRow {
+                    proposal_id: "prop_1".into(),
+                    task_id: "L-goldbach-1".into(),
+                    target_node_id: "root_1".into(),
+                    status: "PENDING".into(),
+                    reviewed_by: None,
+                    review_note: String::new(),
+                    reviewed_at: None,
+                },
+            );
+        });
+        let rej = svc
+            .reject_replan_proposal(
+                &alice,
+                RejectReplanProposalInput {
+                    proposal_id: "prop_1".into(),
+                    review_note: "lemma 2 is false".into(),
+                    small_case: String::new(),
+                    counterexample: "n = 0".into(),
+                },
+                110.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej.status, "REJECTED");
+        assert!(rej.review_note.contains("Counterexample: n = 0"));
+        assert!(rej.review_note.contains("Disposition: lemma 2 is false"));
+    }
+}
