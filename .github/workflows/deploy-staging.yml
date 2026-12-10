@@ -3,14 +3,19 @@ name: Deploy Staging
 on:
   push:
     branches: [dev]
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/deploy-staging.yml'
+      - 'deploy/proofmesh-host-deploy.sh'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-staging
-  cancel-in-progress: false
+  group: deploy-staging-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
@@ -43,19 +48,73 @@ jobs:
           python -m pip install pytest "psycopg>=3.2"
       - name: Run core contract and schema checks
         run: pytest -q
-      - name: Build worker artifact and verify Rust layer boundaries
+      - name: Check Rust layer boundaries and verifier Dockerfile
         run: |
-          python scripts/build_worker.py --out "$RUNNER_TEMP/worker-staging"
           python scripts/check_rust_layers.py
+          python scripts/check_rust_layers.py --self-test
+          python scripts/check_verifier_image.py deploy/Dockerfile.verifier
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install musl toolchain for static Linux x86_64 binary
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Install Rust stable with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: pm-host-musl-release
+      - name: Build static pm-host release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --locked \
+            --target x86_64-unknown-linux-musl -p pm-host
+          file rust/target/x86_64-unknown-linux-musl/release/pm-host
+          if ldd rust/target/x86_64-unknown-linux-musl/release/pm-host 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: pm-host unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
+      - name: Assemble release archive (pm-host + worker.pyz + PG schema)
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/release-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin" "$stage/worker"
+          install -m 0755 rust/target/x86_64-unknown-linux-musl/release/pm-host "$stage/bin/pm-host"
+          (cd "$stage" && sha256sum bin/pm-host > bin/pm-host.sha256)
+          python scripts/build_worker.py --out "$stage/worker"
+          cp -a proofmesh "$stage/proofmesh"
+          find "$stage/proofmesh" -name '__pycache__' -type d -exec rm -rf {} +
+          tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .
+          ls -lh "$RUNNER_TEMP/pm-host-release.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pm-host-staging-release
+          path: ${{ runner.temp }}/pm-host-release.tar.gz
+          retention-days: 1
 
   deploy:
-    needs: verify
-    # Manual-only until the staging host's SSH hook and systemd unit cut over from legacy Python to pm-host.
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
+    needs: [verify, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     environment: staging
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pm-host-staging-release
+          path: ${{ runner.temp }}
       - name: Deploy release archive over SSH
         env:
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
@@ -76,7 +135,7 @@ jobs:
           chmod 644 "$HOME/.ssh/known_hosts"
           trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
 
-          git archive --format=tar.gz HEAD | ssh \
+          ssh \
             -i "$HOME/.ssh/deploy_key" \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
@@ -86,13 +145,14 @@ jobs:
             -o ServerAliveCountMax=4 \
             -p "$port" \
             "${user}@${host}" \
-            "${GITHUB_SHA}"
+            "${GITHUB_SHA}" < "$RUNNER_TEMP/pm-host-release.tar.gz"
 
       - name: External health check
         env:
-          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.dwknowledge.cloud' }}
         run: |
           set -euo pipefail
-          host="$(printf '%s' "$STAGING_HOST" | tr -d '\r\n')"
-          curl -fsS --max-time 15 "http://${host}:8765/api/cluster/live" > /dev/null
-          echo "External staging health check OK"
+          base="${STAGING_HEALTH_BASE%/}"
+          curl -fsS --max-time 15 "${base}/api/runtime" > /dev/null
+          curl -fsS --max-time 15 "${base}/api/cluster/live?public=1" > /dev/null
+          echo "External staging health check OK (${base})"
