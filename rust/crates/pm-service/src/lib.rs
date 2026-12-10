@@ -266,7 +266,7 @@ mod tests {
         assert!(health.ok);
         assert!(!health.db_wired);
         assert!(matches!(
-            service.runtime(),
+            HostService::runtime(&service),
             Err(DomainError::ServiceUnavailable(_))
         ));
     }
@@ -287,7 +287,7 @@ mod tests {
         };
         let service = DefaultHostService::new(MockSystemRepository::new(expected.clone()));
         assert!(service.health().db_wired);
-        assert_eq!(service.runtime().expect("runtime"), expected);
+        assert_eq!(HostService::runtime(&service).expect("runtime"), expected);
     }
 }
 
