@@ -785,6 +785,13 @@ impl AccountAdminRepository for PgRepositories {
             resolve_redeemed_roles(&invite_role, params.requested_roles.as_deref())
                 .map_err(|e| DataError::Conflict(e.to_string()))?;
 
+        // Serialize concurrent redemptions that resolve to the same case-insensitive
+        // member_id; member_tokens has no LOWER(member_id) unique constraint.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext(lower($1)))")
+            .bind(&params.member_id)
+            .execute(&mut *tx)
+            .await?;
+
         let reserved = params
             .reserved_members
             .iter()
