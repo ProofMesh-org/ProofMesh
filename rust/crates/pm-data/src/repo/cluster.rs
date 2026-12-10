@@ -15,10 +15,7 @@ pub trait ClusterRepository: Send + Sync {
         &self,
         now: f64,
         online_window_seconds: f64,
-    ) -> Result<ClusterLiveRaw, DataError> {
-        self.live_projection(now, online_window_seconds, false)
-            .await
-    }
+    ) -> Result<ClusterLiveRaw, DataError>;
     async fn live_projection(
         &self,
         now: f64,
@@ -78,6 +75,16 @@ impl ClusterRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
+    async fn cluster_live_snapshot(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = snapshot(&mut tx, now, online_window_seconds).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
     async fn live_projection(
         &self,
         now: f64,
@@ -85,7 +92,15 @@ impl ClusterRepository for PgRepositories {
         private: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds, private).await?;
+        let mut value = snapshot(&mut tx, now, online_window_seconds).await?;
+        value.telemetry = super::telemetry::load(&mut tx).await?;
+        if private {
+            value.recent_notes = super::telemetry::notes(&mut tx).await?;
+        }
+        value.capacity = super::capacity::fetch(&mut tx, now, private).await?;
+        value.contributions = super::contribution::load(&mut tx).await?;
+        (value.task_nodes, value.task_failures) =
+            tasks::live_details(&mut tx, now, &value.tasks, private).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -109,22 +124,13 @@ async fn snapshot(
     db: &mut PgConnection,
     now: f64,
     window: f64,
-    private: bool,
 ) -> Result<ClusterLiveRaw, DataError> {
     let researchers = sqlx::query_scalar(ACTIVE_RESEARCHERS)
         .bind(now)
         .fetch_all(&mut *db)
         .await?;
     Ok(ClusterLiveRaw {
-        telemetry: super::telemetry::load(db).await?,
-        recent_notes: if private {
-            super::telemetry::notes(db).await?
-        } else {
-            Vec::new()
-        },
         researchers,
-        capacity: super::capacity::fetch(db, now, private).await?,
-        contributions: super::contribution::load(db).await?,
         usage: usage(db, now).await?,
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
@@ -135,6 +141,7 @@ async fn snapshot(
         verifiers: list(db, sqlx::query(VERIFIERS)).await?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
+        ..Default::default()
     })
 }
 

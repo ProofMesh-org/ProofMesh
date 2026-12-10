@@ -10,7 +10,7 @@ const WORKERS: &str = "SELECT w.worker_id, w.selfcheck_interval, w.selfcheck_sta
     CASE WHEN $2 THEN w.selfcheck_result END AS selfcheck_result,
     CASE WHEN $2 THEN w.selfcheck_challenge END AS selfcheck_challenge,
     EXISTS(SELECT 1 FROM verifier_admissions a WHERE a.worker_id=w.worker_id
-           AND a.tier='advanced' AND a.expires_at>$1) AS advanced,
+           AND a.tier='heavy' AND a.expires_at>$1) AS advanced,
     (SELECT c.until FROM verifier_member_cooldowns c WHERE c.member_id=w.member_id
      AND (c.reason IS DISTINCT FROM 'WORKER_ID_CHURN' OR NOT EXISTS (
        SELECT 1 FROM verifier_worker_owners o WHERE o.worker_id=w.worker_id

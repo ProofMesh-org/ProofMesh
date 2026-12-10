@@ -290,6 +290,12 @@ pub struct LiveUsage {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterLiveRaw {
+    /// Effective node rows for tasks with a dispatchable frontier, from this snapshot.
+    #[serde(default)]
+    pub task_nodes: std::collections::BTreeMap<String, Vec<NodeSummaryRecord>>,
+    /// Current-version failure classes, included only in the private projection.
+    #[serde(default)]
+    pub task_failures: std::collections::BTreeMap<String, Vec<TaskFailureClassRecord>>,
     #[serde(default)]
     pub contributions: crate::ContributionInputs,
     #[serde(default)]
