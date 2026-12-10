@@ -36,9 +36,9 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 ```sh
 python -m pip install -e .
-# 指向已创建的演示数据库；账号需要建 schema 和表的权限
+# 指向已创建的数据库；账号需要建 schema 和表的权限
 export PROOFMESH_DATABASE_URL=postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
-proofmesh-server --host 127.0.0.1 --seed-demo --verifier-backend mock
+proofmesh-server --host 127.0.0.1 --verifier-backend mock
 ```
 
 本地健康检查为 `GET http://127.0.0.1:8765/api/health`。MCP 使用 `POST /mcp`。运行 `python -m proofmesh.cli smoke-test --dev-mock` 可在临时 Host 上验证从认领到证明合并的流程。

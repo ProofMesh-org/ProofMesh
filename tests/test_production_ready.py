@@ -12,7 +12,7 @@ import pytest
 from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import MODULE
+from proofmesh.smoke import MODULE
 from proofmesh.merger import obligation
 from proofmesh.rpc import tool_definition
 from proofmesh.service import ProofMeshService, proposition

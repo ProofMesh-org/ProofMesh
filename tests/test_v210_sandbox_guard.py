@@ -13,7 +13,7 @@ import pytest
 from lean_probe import lean_bin_dir
 from proofmesh import cli, server, verifier, worker
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import MODULE
+from proofmesh.smoke import MODULE
 from proofmesh.merger import merge_task
 from proofmesh.service import ProofMeshService, authenticated_as
 

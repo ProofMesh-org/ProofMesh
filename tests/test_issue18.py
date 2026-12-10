@@ -6,7 +6,7 @@ from contextlib import closing
 import pytest
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import MODULE
+from proofmesh.smoke import MODULE
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 

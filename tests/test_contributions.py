@@ -10,7 +10,7 @@ from suite_helpers import case_context, mock_service
 
 from proofmesh import cli
 from proofmesh.db import SCHEMA, ProofMeshDB
-from proofmesh.demo_task import MODULE
+from proofmesh.smoke import MODULE
 from proofmesh.exploration import handoff_only, research_session
 from proofmesh.rpc import DECOMPOSITION_GUIDANCE, dispatch, tool_definition, tools_for_role
 from proofmesh.service import ProofMeshService, validate_token_usage

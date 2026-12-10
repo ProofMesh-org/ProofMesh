@@ -11,9 +11,8 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from proofmesh.smoke import run_flow
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import MODULE, TASK, seed_demo
+from proofmesh.smoke import MODULE, TASK, run_flow, seed_demo
 from proofmesh.guard import check_lean_source
 from proofmesh.merger import merge_task, obligation
 from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS, tools_for_role

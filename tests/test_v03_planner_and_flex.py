@@ -12,7 +12,7 @@ from suite_helpers import case_context, mock_service
 from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import MODULE
+from proofmesh.smoke import MODULE
 from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier

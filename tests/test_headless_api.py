@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import seed_demo
+from proofmesh.smoke import seed_demo
 from proofmesh.host_drain import MAINTENANCE_ERROR, set_maintenance_state
 from proofmesh.http_transport import build_opener
 from proofmesh.import_gap import NoRedirect

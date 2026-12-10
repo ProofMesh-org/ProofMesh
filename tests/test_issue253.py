@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import pytest
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import seed_demo
+from proofmesh.smoke import seed_demo
 from proofmesh.pg import DBOperationalError
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService

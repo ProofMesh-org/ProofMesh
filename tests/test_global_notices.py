@@ -4,7 +4,7 @@ import time
 import pytest
 
 from proofmesh import broadcasts
-from proofmesh.demo_task import TASK, seed_demo
+from proofmesh.smoke import TASK, seed_demo
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
 from test_mcp_and_merger import rpc

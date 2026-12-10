@@ -8,13 +8,28 @@ from urllib.request import Request
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.http_transport import build_opener
-from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
 from proofmesh.import_gap import NoRedirect
 from proofmesh.pg import temporary_schema
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
+
+
+# The public arithmetic fixture the CLI, smoke flows and tests drive.
+TASK = "even_sum_bound"
+MODULE = "Conjectures.Demo.EvenSumBound"
+
+
+def seed_demo(service):
+    if any(t["task_id"] == TASK for t in service.list_tasks()):
+        return service.get_task_overview(TASK)
+    return service.create_task(
+        MODULE, "2 + 2 ≤ 8", task_id=TASK, root_node_id="demo_root",
+        child_specs=[{"node_id": "sub_1", "statement": "2 + 2 ≤ 6"},
+                     {"node_id": "sub_2", "statement": "6 ≤ 8"}],
+        glue_proof="by\n  exact Nat.le_trans sub_1 sub_2",
+    )
 
 
 class Client:

@@ -8,7 +8,7 @@ import pytest
 
 from proofmesh import import_gap
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import MODULE
+from proofmesh.smoke import MODULE
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, run_toolkit_guards

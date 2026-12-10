@@ -16,7 +16,7 @@ from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh import __version__, cli
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import MODULE
+from proofmesh.smoke import MODULE
 from proofmesh.rpc import tools_fingerprint
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier

@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Thread
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import TASK, seed_demo
+from proofmesh.smoke import TASK, seed_demo
 from proofmesh.pg import temporary_schema
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService

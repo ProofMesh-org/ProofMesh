@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from proofmesh.github_auth import App
-from proofmesh.demo_task import seed_demo, TASK
+from proofmesh.smoke import seed_demo, TASK
 from suite_helpers import mock_service
 from test_mcp_and_merger import rpc
 from test_v02_ops import team_server

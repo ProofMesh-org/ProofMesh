@@ -29,7 +29,6 @@ from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
 from .admission import deprecation_warning
 from .capacity import Capacity
 from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
-from .demo_task import seed_demo
 from .instances import SESSION_PREFIX
 from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
                           research_session, transport_identity_check)
@@ -152,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
                   or (self.command == "GET" and (path == "/api/verifiers/admission"
                                                  or path.startswith("/api/modules/"))))
         health = self.command == "GET" and path == "/api/health"
-        self.in_drain_gate = self.server.drain.enter(health or (worker and self.server.seeding))
+        self.in_drain_gate = self.server.drain.enter(health)
         if not self.in_drain_gate:
             self.upgrade_busy()
             return False
@@ -1691,7 +1690,6 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.drain = HostDrain()
         self.upgrade_control = None
         self.upgrade_journal = None
-        self.seeding = False
         self.live_files = []
         self.reload_requested = False
         self.reload_configuration = None
@@ -1847,7 +1845,6 @@ def host_parser():
     parser.add_argument("--exploration-by-default", action="store_true",
                         default=os.getenv("PROOFMESH_EXPLORATION_BY_DEFAULT") == "1",
                         help="enable collaborative exploration on new tasks with a named planner or admin owner")
-    parser.add_argument("--seed-demo", action="store_true")
     return parser
 
 
@@ -2026,7 +2023,7 @@ def main(argv=None):
             def reload_configuration():
                 parser.reloading = True
                 updated = read_options()
-                fixed = ("host", "port", "db", "seed_demo", "upgrade_socket", "upgrade_journal")
+                fixed = ("host", "port", "db", "upgrade_socket", "upgrade_journal")
                 if any(getattr(updated, key) != getattr(args, key) for key in fixed):
                     raise ValueError("listener, database, seed and upgrade control paths require a fresh start")
                 # Stage independent lease settings without opening another database connection.
@@ -2066,27 +2063,11 @@ def main(argv=None):
                 parser.reloading = True
                 watch_live_files(server, args, source, read_options)
                 server.reload_configuration = reload_configuration
-                server.seeding = False
                 if args.upgrade_socket:
                     server.upgrade_control = UpgradeControl(server, args.upgrade_socket)
 
-            # Remote workers must be able to claim the seed task's glue check.
-            if args.seed_demo and verifier.mode == "remote":
-                server.seeding = True
-                serving = threading.Thread(target=server.serve_forever)
-                serving.start()
-                try:
-                    seed_demo(service)
-                    enable_operations()
-                    serving.join()
-                finally:
-                    server.shutdown()
-                    serving.join()
-            else:
-                if args.seed_demo:
-                    seed_demo(service)
-                enable_operations()
-                server.serve_forever()
+            enable_operations()
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:

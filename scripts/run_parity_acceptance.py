@@ -42,7 +42,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import TASK, seed_demo
+from proofmesh.smoke import TASK, seed_demo
 from proofmesh.pg import temporary_schema
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService

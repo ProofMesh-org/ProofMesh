@@ -15,7 +15,7 @@ import pytest
 from proofmesh import cli, server
 from proofmesh.rpc import HOST_UPGRADE_MESSAGE
 from proofmesh.db import ProofMeshDB
-from proofmesh.demo_task import seed_demo
+from proofmesh.smoke import seed_demo
 from proofmesh.http_transport import (
     ConnectionPool,
     _KeepAliveResponse,
