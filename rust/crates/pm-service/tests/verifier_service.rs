@@ -474,7 +474,7 @@ async fn certificate_admission_and_trusted_build_guards_work() {
         Err(DomainError::Forbidden(_))
     ));
 
-    // Shared-tier admission is insufficient for certificates; advanced tier succeeds.
+    // basic-tier admission is insufficient for certificates; heavy tier succeeds.
     repo.seed_workers(|s| {
         s.admissions.insert(
             "tok_shared".into(),
@@ -482,9 +482,8 @@ async fn certificate_admission_and_trusted_build_guards_work() {
                 token_hash: "tok_shared".into(),
                 member_id: "bob".into(),
                 worker_id: "w-bob".into(),
-                tier: "shared".into(),
+                tier: "basic".into(),
                 baseline_id: "base-v1".into(),
-                image: "img@sha256:aaa".into(),
                 expires_at: now + 600.0,
             },
         );
@@ -494,9 +493,8 @@ async fn certificate_admission_and_trusted_build_guards_work() {
                 token_hash: "tok_adv".into(),
                 member_id: "bob".into(),
                 worker_id: "w-bob".into(),
-                tier: "advanced".into(),
+                tier: "heavy".into(),
                 baseline_id: "base-v1".into(),
-                image: "img@sha256:aaa".into(),
                 expires_at: now + 600.0,
             },
         );

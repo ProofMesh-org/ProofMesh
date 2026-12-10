@@ -225,7 +225,6 @@ pub struct WorkerAdmissionGrant {
     pub worker_id: String,
     pub tier: String,
     pub baseline_id: String,
-    pub image: String,
     pub expires_at: f64,
 }
 
