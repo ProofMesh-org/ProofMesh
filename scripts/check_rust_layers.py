@@ -5,7 +5,7 @@ Rules:
 - pm-domain : zero I/O / framework deps and zero internal crate deps
 - pm-data   : may depend on pm-domain; forbids pm-service, pm-router, pm-host, axum, tower, http
 - pm-service: may depend on pm-domain & pm-data; forbids pm-router, pm-host, axum, tower, http, sqlx, tokio-postgres, deadpool-postgres
-- pm-router : may depend on pm-domain & pm-service; forbids pm-data, pm-host, sqlx, tokio-postgres, deadpool-postgres
+- pm-router : may depend on pm-domain & pm-service; forbids pm-data, pm-host, reqwest, sqlx, tokio-postgres, deadpool-postgres
 - pm-host   : composition root (only crate allowed to assemble all three layers)
 """
 
@@ -57,6 +57,7 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
     "pm-router": {
         "pm-data",
         "pm-host",
+        "reqwest",
         "sqlx",
         "tokio-postgres",
         "deadpool-postgres",
@@ -194,6 +195,7 @@ def run_self_test() -> int:
         # Negative cases: Cargo.toml violations
         cases = [
             ("pm-router", 'pm-data = { path = "../pm-data" }', "pm-router/Cargo.toml forbids dependency 'pm-data'"),
+            ("pm-router", 'reqwest = "0.12"', "pm-router/Cargo.toml forbids dependency 'reqwest'"),
             ("pm-service", 'axum = "0.8"', "pm-service/Cargo.toml forbids dependency 'axum'"),
             ("pm-service", 'sqlx = "0.8"', "pm-service/Cargo.toml forbids dependency 'sqlx'"),
             ("pm-data", 'axum = "0.8"', "pm-data/Cargo.toml forbids dependency 'axum'"),
@@ -216,7 +218,16 @@ def run_self_test() -> int:
         errs = check_workspace(ws_src)
         assert any("pm_data" in e for e in errs), f"expected pm_data import violation, got {errs}"
 
-    print("check_rust_layers.py --self-test: OK (1 positive + 6 negative boundary checks passed)")
+        # Negative case: pm-router source-level HTTP client import
+        ws_reqwest = base / "neg_reqwest_src"
+        _make_minimal_workspace(ws_reqwest)
+        (ws_reqwest / "crates" / "pm-router" / "src" / "lib.rs").write_text(
+            "use reqwest::Client;\n", encoding="utf-8"
+        )
+        errs = check_workspace(ws_reqwest)
+        assert any("reqwest" in e for e in errs), f"expected reqwest import violation, got {errs}"
+
+    print("check_rust_layers.py --self-test: OK (1 positive + 8 negative boundary checks passed)")
     return 0
 
 
