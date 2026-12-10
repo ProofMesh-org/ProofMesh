@@ -108,6 +108,18 @@ def _normalized_authority(raw_host, scheme):
     return parsed.hostname.lower(), None if port == default_port else port
 
 
+_REDIRECT_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _same_origin_redirect_suffix(path, query):
+    """Return ``path?query`` for a same-origin ``Location``, or None if it could split headers or leave the origin."""
+    if not path.startswith("/") or path.startswith("//") or "\\" in path:
+        return None
+    if _REDIRECT_CONTROL_CHARS.search(path) or _REDIRECT_CONTROL_CHARS.search(query):
+        return None
+    return path + (f"?{query}" if query else "")
+
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
@@ -537,8 +549,11 @@ class Handler(BaseHTTPRequestHandler):
         # 规范来源为公网域名而请求直连回环地址（如本地调试或单元测试）时保持不跳转。
         if _is_loopback_host(requested[0]) and not _is_loopback_host(canonical[0]):
             return False
-        query = urlsplit(self.path).query
-        target = app.origin + path + (f"?{query}" if query else "")
+        suffix = _same_origin_redirect_suffix(path, urlsplit(self.path).query)
+        if suffix is None:
+            self.reply(400, {"error": "invalid redirect target"})
+            return True
+        target = app.origin + suffix
         self.send_response(302)
         self.send_header("Location", target)
         self.send_header("Cache-Control", "no-store")

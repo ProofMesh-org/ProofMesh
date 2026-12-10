@@ -200,6 +200,24 @@ async fn jsonrpc_protocol_errors_rbac_and_fallback_routing() {
         }
     );
 
+    for field in ["partial_code", "helpers", "note", "tokens_used"] {
+        let mut args = json!({"node_id": "n1", "agent_id": "ada:1"});
+        args[field] = if field == "tokens_used" {
+            json!(1)
+        } else {
+            json!("example")
+        };
+        let checkpoint = json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+            "name": "save_checkpoint", "arguments": args
+        }});
+        assert_eq!(
+            svc.dispatch(&prover, &checkpoint, now).await,
+            McpOutcome::FallbackPython {
+                tool_name: "save_checkpoint".into()
+            }
+        );
+    }
+
     // Prover spoofing another member's agent_id -> -32003.
     let spoof = unwrap_reply(
         svc.dispatch(
@@ -325,13 +343,19 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
             "node_id": "n1",
             "agent_id": "ada:1",
             "lease_epoch": 1,
-            "checkpoint": "by trivial",
             "release": true,
             "input_tokens": 100,
             "output_tokens": 50,
             "submission_id": "cp-sub-1"
         }
     }});
+    let mut save_draft = cp_call.clone();
+    save_draft["params"]["arguments"] =
+        json!({"node_id": "n1", "agent_id": "ada:1", "checkpoint": "by trivial"});
+    let saved = tool_json(&unwrap_reply(
+        svc.dispatch(&prover, &save_draft, now + 16.0).await,
+    ));
+    assert_eq!(saved["released"], false);
     let cp1 = tool_json(&unwrap_reply(
         svc.dispatch(&prover, &cp_call, now + 20.0).await,
     ));
@@ -357,6 +381,7 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
         .await,
     ));
     assert_eq!(reclaimed["lease_epoch"], 2);
+    assert_eq!(reclaimed["draft_checkpoint"], "by trivial");
 
     let fail_out = tool_json(&unwrap_reply(
         svc.dispatch(
