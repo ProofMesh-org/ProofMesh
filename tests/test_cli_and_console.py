@@ -416,3 +416,36 @@ def test_forwarded_entry_points(tmp_path, capsys):
     cmd = [sys.executable, "-m", "proofmesh.cli", "credits", "absent", "--db", dsn]
     run = subprocess.run(cmd, text=True, capture_output=True, env=env)
     assert run.returncode == 1 and "does not exist" in run.stderr and not _schema_exists(dsn, env["PROOFMESH_DB_SCHEMA"])
+
+
+def test_verifier_check_runs_locally_and_keeps_image_as_inert_metadata(tmp_path, monkeypatch, capsys):
+    """The image is the deployment environment now, so the check has no container."""
+    source = tmp_path / "Check.lean"
+    source.write_text("theorem t : True := by trivial\n", encoding="utf-8")
+    captured = {}
+
+    class FakeVerifier:
+        def __init__(self, backend=None, **kwargs):
+            captured.update(backend=backend, **kwargs)
+
+        def verify(self, *args, **kwargs):
+            captured["verified"] = True
+            return SimpleNamespace(ok=True, compiler_checked=True, diagnostic="")
+
+    monkeypatch.setattr(cli, "Verifier", FakeVerifier)
+    image = "ghcr.io/example/verifier@sha256:" + "a" * 64
+    assert cli.verifier_check(SimpleNamespace(source=source, image=image, draft=True,
+                                              signature=None, target_module=None,
+                                              allow_import=[])) == 0
+    assert captured["backend"] == "lean"
+    assert "l1_sandbox" not in captured and "l1_image" not in captured
+    assert captured["unsafe_host_l1"] is True and captured["require_l1_sandbox"] is False
+    assert captured["verified"] is True
+    err = capsys.readouterr().err
+    assert "--image is inert metadata" in err
+
+    # Without the deprecated flag the command is silent about it.
+    assert cli.verifier_check(SimpleNamespace(source=source, image=None, draft=True,
+                                              signature=None, target_module=None,
+                                              allow_import=[])) == 0
+    assert "inert metadata" not in capsys.readouterr().err

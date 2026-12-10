@@ -239,12 +239,23 @@ def request_json(args, path, data=None):
 
 
 def verifier_check(args):
-    if not IMAGE.fullmatch(args.image):
-        raise ValueError("expected a verifier image pinned by SHA-256")
+    """Check Lean source in this machine's verifier environment.
+
+    The verifier image used to be the compiler sandbox, so the command validated
+    ``--image`` and ran inside it. A Worker now *is* the image, so there is no
+    sibling container to emulate: the check runs against the local toolchain and
+    ``--image`` is inert metadata kept for one release.
+    """
+    if args.image is not None:
+        print("proofmesh: deprecation warning: --image is inert metadata; the verifier "
+              "image is the deployment environment (removed in the next major release)",
+              file=sys.stderr)
     signature = args.signature
     if not args.draft and not (signature or args.target_module):
         raise ValueError("strict checks require --signature or --target-module")
-    verifier = Verifier("lean", l1_sandbox="docker", l1_image=args.image, require_l1_sandbox=True)
+    # ``sandbox_external`` is the CLI name for "the outer deployment already isolates
+    # this process"; the constructor keeps the historical keyword.
+    verifier = Verifier("lean", unsafe_host_l1=True, require_l1_sandbox=False)
     result = verifier.verify(args.source.read_bytes().decode("utf-8"), signature, allow_sorry=args.draft,
                              target_module=args.target_module, audit_target=args.target_module,
                              allowed_imports=args.allow_import)
@@ -865,9 +876,9 @@ def main(argv=None):
     p.add_argument("--capture", type=Path, action="append", default=[],
                    help="repeat for every dispatch-capture file referenced by the trial")
     p.set_defaults(run=dispatch_trial)
-    p = commands.add_parser("verifier-check", help="check Lean source using the same Docker compiler as a verifier")
+    p = commands.add_parser("verifier-check", help="check Lean source in this machine's verifier environment")
     p.add_argument("source", type=Path)
-    p.add_argument("--image", required=True)
+    p.add_argument("--image", help="deprecated: inert metadata kept for one release")
     p.add_argument("--draft", action="store_true")
     p.add_argument("--signature")
     p.add_argument("--target-module")
