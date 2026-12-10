@@ -397,7 +397,7 @@ impl AccountAdminRepository for MockAccountRepo {
             created_at: params.created_at,
             revoked_at: None,
             note: params.note.clone(),
-            active: params.expires_at.is_none_or(|e| e > params.created_at),
+            active: params.expires_at.map_or(true, |e| e > params.created_at),
         };
         state.invites.insert(
             params.invite_id.clone(),
@@ -418,7 +418,7 @@ impl AccountAdminRepository for MockAccountRepo {
                 let mut r = row.record.clone();
                 r.active = r.revoked_at.is_none()
                     && r.uses_count < r.max_uses
-                    && r.expires_at.is_none_or(|e| e > now);
+                    && r.expires_at.map_or(true, |e| e > now);
                 r
             })
             .collect();
@@ -459,7 +459,7 @@ impl AccountAdminRepository for MockAccountRepo {
             .find(|(_, row)| {
                 row.code_hash == params.code_hash
                     && row.record.revoked_at.is_none()
-                    && row.record.expires_at.is_none_or(|e| e > params.now)
+                    && row.record.expires_at.map_or(true, |e| e > params.now)
                     && row.record.uses_count < row.record.max_uses
             })
             .map(|(id, _)| id.clone())
