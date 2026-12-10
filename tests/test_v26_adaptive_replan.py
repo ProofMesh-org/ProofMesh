@@ -4,7 +4,6 @@ import json
 import os
 import secrets
 import shlex
-import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -33,29 +32,30 @@ def service(tmp_path):
         yield svc
 
 
+def _seed_tree(db, binary):
+    with pytest.MonkeyPatch.context() as env:
+        env.delenv("PROOFMESH_L2_IMAGE", raising=False)
+        service = ProofMeshService(db, Verifier("lean", lean_bin=binary))
+        service.create_task(**task("tree", owner_planner="owner"),
+                            child_specs=[child(k) for k in ("A", "B", "D")],
+                            glue_proof="by exact A")
+        return service
+
+
 @pytest.fixture(scope="module")
-def checked_tree(tmp_path_factory):
+def checked_tree():
     binary = discover_local_verifier_env()["lean_bin"]
     if not binary:
         pytest.skip("Lean is required for compiler-checked replan tests")
-    path = tmp_path_factory.mktemp("replan") / "checked.db"
-    with closing(ProofMeshDB(path)) as db, pytest.MonkeyPatch.context() as env:
-        env.delenv("PROOFMESH_L2_IMAGE", raising=False)
-        svc = ProofMeshService(db, Verifier("lean", lean_bin=binary))
-        svc.create_task(**task("tree", owner_planner="owner"), child_specs=[child(k) for k in ("A", "B", "D")],
-                        glue_proof="by exact A")
-    return binary, path
+    return binary
 
 
 @pytest.fixture
 def lean(checked_tree, tmp_path, monkeypatch):
-    binary, template = checked_tree
-    monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PATH", str(checked_tree) + os.pathsep + os.environ["PATH"])
     monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
-    path = tmp_path / "lean.db"
-    shutil.copyfile(template, path)
-    with closing(ProofMeshDB(path)) as db:
-        yield ProofMeshService(db, Verifier("lean", lean_bin=binary))
+    with closing(ProofMeshDB(tmp_path / "lean.db")) as db:
+        yield _seed_tree(db, checked_tree)
 
 
 def child(name, **fields):
