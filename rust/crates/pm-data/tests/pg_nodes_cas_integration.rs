@@ -577,9 +577,10 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
 
     // Focus global schedule on another task so `keep_fallback=rollback` aborts atomically.
     sqlx::query(
-        "INSERT INTO global_notices(title, body, severity, action, task_id, starts_at, \
-         expires_at, created_at, created_by)
-         VALUES ('Focus', 'Focus task_0', 'info', 'focus', 'task_0', $1, $2, $1, 'admin')",
+        "INSERT INTO global_notices(publisher, request_key, audience, body, level, public, \
+         action, task_id, created_at, starts_at, expires_at)
+         VALUES ('admin', 'rk_focus_1', 'agent', 'Focus task_0', 'info', 1, \
+         'focus', 'task_0', $1, $1, $2)",
     )
     .bind(now + 75.0)
     .bind(now + 900.0)
