@@ -114,8 +114,10 @@ mod tests {
 
 mod queue;
 mod records;
+mod verifier;
 pub use queue::*;
 pub use records::*;
+pub use verifier::*;
 
 #[cfg(test)]
 mod record_tests {

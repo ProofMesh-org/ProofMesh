@@ -1001,8 +1001,13 @@ dependencies = [
 name = "pm-service"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "pm-data",
  "pm-domain",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

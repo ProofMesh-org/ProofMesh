@@ -3,6 +3,9 @@
 //! Strictly free of HTTP framework (`axum`/`tower`/`http`) and SQL driver dependencies.
 //! Orchestrates domain logic solely through repository traits exposed by `pm-data`.
 
+pub mod verifier;
+pub use verifier::VerifierService;
+
 use pm_data::SystemRepository;
 use pm_domain::{DomainError, HealthStatus, RuntimeInfo};
 
