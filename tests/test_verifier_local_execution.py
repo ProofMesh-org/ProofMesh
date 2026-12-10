@@ -9,6 +9,7 @@ import json
 import os
 from contextlib import closing
 from dataclasses import asdict
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -266,7 +267,11 @@ class _RecordingSlots:
         return getattr(self.inner, name)
 
 
-@pytest.mark.parametrize("sandbox", ["none", "bwrap"])
+@pytest.mark.parametrize("sandbox", [
+    "none",
+    pytest.param("bwrap", marks=pytest.mark.skipif(
+        not sys.platform.startswith("linux"), reason="bwrap is Linux-only")),
+])
 def test_certificate_export_shares_the_l1_sandbox_and_slot_budget(monkeypatch, tmp_path, sandbox):
     """P2-2: certificate export used to run bare -- no sandbox, no slots, no -M/-j.
 
@@ -309,7 +314,8 @@ def test_certificate_export_shares_the_l1_sandbox_and_slot_budget(monkeypatch, t
         assert f"--ro-bind {tmp_path.resolve()} {tmp_path.resolve()}" in " ".join(command)
         writable = [(command[index + 1], command[index + 2])
                     for index, part in enumerate(command) if part == "--bind"]
-        assert writable and any(source_dir.startswith("/tmp/proofmesh-kproof-")
+        # Cross-platform: the export tree name is asserted, not a POSIX temp prefix.
+        assert writable and any(Path(source_dir).name.startswith("proofmesh-kproof-")
                                 and source_dir == target for source_dir, target in writable)
         assert command[0] == "bwrap" and "lake" in command and "env" in command
     else:
