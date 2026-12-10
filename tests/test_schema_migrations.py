@@ -14,6 +14,14 @@ from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 
 
+#: Versions this build records for a fresh database: the baseline plus every
+#: migration in :data:`migrations.MIGRATIONS`.  Tests that inject a temporary
+#: migration have to stay above the highest real version, or the checksum guard
+#: would treat the injected definition as a rewritten released migration.
+RECORDED = (migrations.BASELINE_VERSION, *(migration.version for migration in migrations.MIGRATIONS))
+NEXT_VERSION = RECORDED[-1] + 1
+
+
 def versions(db):
     with db.transaction(write=False) as conn:
         return migrations.applied_versions(conn)
@@ -273,10 +281,10 @@ def test_read_only_open_never_migrates(tmp_path, monkeypatch):
     with closing(ProofMeshDB(path)):
         pass
     monkeypatch.setattr(migrations, "MIGRATIONS", (
-        migrations.Migration(1, "late-table", sql="CREATE TABLE IF NOT EXISTS pm_late(a INTEGER)"),))
+        migrations.Migration(NEXT_VERSION, "late-table", sql="CREATE TABLE IF NOT EXISTS pm_late(a INTEGER)"),))
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == RECORDED
             assert not exists(conn, "pm_late")
 
 
@@ -356,13 +364,13 @@ def test_read_only_commands_never_apply_pending_migrations(tmp_path, monkeypatch
     board_with_victim(path)
     db_arg = ["--db", str(path)]
     monkeypatch.setattr(migrations, "MIGRATIONS", (
-        migrations.Migration(1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
+        migrations.Migration(NEXT_VERSION, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
     assert cli.main(build(db_arg)) == 0
     capsys.readouterr()
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert exists(conn, VICTIM), "a read-only command applied a destructive migration"
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == RECORDED
 
 
 def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, monkeypatch, capsys):
@@ -371,7 +379,7 @@ def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, 
     board_with_victim(path)
     db_arg = ["--db", str(path)]
     monkeypatch.setattr(migrations, "MIGRATIONS", (
-        migrations.Migration(1, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
+        migrations.Migration(NEXT_VERSION, "drop-victim", sql=f"DROP TABLE {VICTIM}"),))
     # export-merged reads the board and only refuses because nothing is merged yet,
     # which proves it reached the database instead of failing on a write attempt.
     assert cli.main(["export-merged", "probe", *db_arg]) == 1
@@ -379,13 +387,13 @@ def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, 
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert exists(conn, VICTIM)
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == RECORDED
     # A command that writes the board migrates as before.
     assert cli.main(["maintenance", "off", *db_arg]) == 0
     with closing(ProofMeshDB(path, read_only=True)) as db:
         with db.transaction(write=False) as conn:
             assert not exists(conn, VICTIM)
-            assert migrations.applied_versions(conn) == (0, 1)
+            assert migrations.applied_versions(conn) == (*RECORDED, NEXT_VERSION)
 
 
 def test_exists_ignores_a_same_named_table_in_a_visible_sibling_schema(tmp_path):

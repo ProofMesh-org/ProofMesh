@@ -174,6 +174,30 @@ CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
     WHERE status='CLAIMED';
 """,
     ),
+#: This batch introduces the framework and the admission-contract reshaping that
+#: followed it: the verifier admission tiers became basic/heavy (the image digest
+#: column went away with the image whitelist), and admission moved to one-time
+#: Host-issued challenges instead of trusting Worker-reported probe evidence.
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(2, "verifier-admission-tiers", sql="""
+        ALTER TABLE IF EXISTS verifier_admissions DROP CONSTRAINT IF EXISTS verifier_admissions_tier_check;
+        UPDATE verifier_admissions SET tier='basic' WHERE tier='shared';
+        UPDATE verifier_admissions SET tier='heavy' WHERE tier='advanced';
+        ALTER TABLE IF EXISTS verifier_admissions DROP COLUMN IF EXISTS image;
+        ALTER TABLE IF EXISTS verifier_admissions
+            ADD CONSTRAINT verifier_admissions_tier_check CHECK (tier IN ('basic','heavy'));
+    """),
+    Migration(3, "verifier-admission-challenges", sql="""
+        CREATE TABLE IF NOT EXISTS verifier_admission_challenges (
+            challenge_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, member_id TEXT NOT NULL,
+            worker_id TEXT NOT NULL, baseline_id TEXT NOT NULL,
+            tier TEXT NOT NULL CHECK(tier IN ('basic','heavy')), probe TEXT NOT NULL,
+            expires_at DOUBLE PRECISION NOT NULL, consumed_at DOUBLE PRECISION
+        );
+        CREATE INDEX IF NOT EXISTS verifier_admission_challenge_expiry
+            ON verifier_admission_challenges(expires_at);
+    """),
+>>>>>>> 1a52702 (feat(db)!: 准入 tier 迁移为 basic/heavy，删除镜像列并新增一次性挑战表)
 )
 
 

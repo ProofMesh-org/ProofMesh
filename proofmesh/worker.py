@@ -27,7 +27,7 @@ from urllib.request import Request
 
 from . import __version__
 from .http_transport import build_opener
-from .admission import AdmissionPolicy, validate_host_url
+from .admission import AdmissionPolicy, deprecation_warning, validate_host_url
 from .capacity import MemoryPressure, sample_memory
 from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
@@ -36,9 +36,9 @@ from . import goldbach
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts,
-                       apply_execution_class, compile_lease, lean_overlays)
+                       apply_execution_class, compile_lease, lean_overlays, local_toolchain)
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
-from .verifier_inventory import project_inventory
+from .verifier_inventory import local_environment_id, local_inventory, project_inventory
 from .verifier_modules import (BUILD_REF, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, inventory_pages)
 from .worker_protocol import JOB_CLASSES, worker_identity
 from .worker_version import WORKER_PROTOCOL, WORKER_VERSION
@@ -82,14 +82,9 @@ def probe_source(imports, declaration):
 def environment_identity(verifier):
     """Hash the local Lake tree this Worker compiles against.
 
-    ``local_environment_id`` arrives with the execution-layer branch; until then
-    the heartbeat simply omits the capability instead of pretending an image id
-    exists.
+    The single-container model has no sibling image, so the identity of the
+    execution environment *is* the identity of this workspace.
     """
-    try:
-        from .verifier_inventory import local_environment_id
-    except ImportError:
-        return None
     return local_environment_id(verifier)
 
 
@@ -107,7 +102,8 @@ class VerifierWorker:
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
                  l1_sandbox=None, l1_memory_limit=None, sandbox_external=False, admission=False,
                  classes=None, reserve_short_slot=False, build=None, baseline_policy=None, overlay_cache=None,
-                 selfcheck_interval=SELFCHECK_INTERVAL, compile_lock_path=None, memory_tier=None):
+                 selfcheck_interval=SELFCHECK_INTERVAL, compile_lock_path=None, memory_tier=None,
+                 l1_image=None, l2_image=None, unsafe_host_l1=None):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -141,6 +137,18 @@ class VerifierWorker:
         self.tier = tier
         if type(sandbox_external) is not bool:
             raise ValueError("sandbox_external must be boolean")
+        if unsafe_host_l1 is not None:
+            # Renamed to sandbox_external in the single-container model: the outer
+            # deployment is what isolates the Worker.  Accepted for one release.
+            deprecation_warning("worker:unsafe_host_l1",
+                                "unsafe_host_l1 was renamed to sandbox_external; the old spelling is ignored")
+            sandbox_external = bool(sandbox_external or unsafe_host_l1)
+        if l2_image is not None:
+            deprecation_warning("worker:l2_image",
+                                "the Worker image is the deployment environment; --l2-image is inert metadata")
+        if l1_image is not None:
+            deprecation_warning("worker:l1_image",
+                                "the Worker image is the deployment environment; --l1-image is inert metadata")
         if type(admission) is not bool:
             raise ValueError("admission must be boolean")
         self.admission = admission
@@ -150,8 +158,10 @@ class VerifierWorker:
         # The Worker image is the sandbox: no image argument and no sibling docker
         # run.  sandbox_external says the surrounding deployment already isolates
         # the process (container or bare-metal VM), so no inner sandbox is added.
+        # ``l1_image``/``l2_image`` stay readable metadata for older callers only.
         self.verifier = Verifier(backend=backend, project_dir=project_dir, lean_bin=lean_bin,
                                  l1_sandbox=l1_sandbox, l1_memory_limit=l1_memory_limit,
+                                 l1_image=l1_image, l2_image=l2_image,
                                  require_l1_sandbox=not sandbox_external, unsafe_host_l1=sandbox_external,
                                  toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
@@ -254,17 +264,24 @@ class VerifierWorker:
             now = time.monotonic()
             if self._grant and now < self._renew_grant_at:
                 return {"session": self._grant}, self._grant_tier
-            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
-            probes, challenge_id = self._probe_admission(policy)
-            return self._issue_grant(policy, probes, challenge_id)
+            # The Host only issues a challenge bound to a registered Worker, and the
+            # challenge is what the grant is built on, so prove liveness first.
+            self._heartbeat()
+            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe="")
+                                   + "&tier=" + quote(self.tier, safe=""))
+            probes, challenge = self._probe_admission(policy)
+            return self._issue_grant(policy, probes, challenge)
 
     def _probe_admission(self, policy):
         """Prove this Worker's environment before asking the Host for a grant.
 
-        The image whitelist is gone, so the old ``admission_challenge`` branch
-        (a mirror image that had to compile the Host's probe) can no longer be
-        reached; the Host either sends a probe table or nothing at all.
+        Every grant is preceded by the Host-issued one-time challenge, so a
+        Worker cannot assert a tier on its own: it has to compile the Host's
+        probe here and return evidence stamped with the nonce the Host just
+        issued.  The environment probes below are cached per baseline and tier
+        because they are expensive and do not depend on the challenge.
         """
+        challenge = self._compile_challenge(policy.get("admission_challenge"))
         key = (policy["baseline_id"], self.tier)
         with self._probe_lock:
             evidence = self._probe_cache.get(key)
@@ -277,7 +294,20 @@ class VerifierWorker:
                     evidence = goldbach.probe(self.verifier, policy["baseline"],
                                               advanced=(self.tier == "heavy"))
                 self._probe_cache = {key: evidence}
-            return dict(evidence), None
+            return dict(evidence), challenge
+
+    def _compile_challenge(self, challenge):
+        """Compile the Host-issued probe in place and stamp it with the issued nonce."""
+        if not isinstance(challenge, dict) or "probe" not in challenge:
+            return None
+        probe = challenge["probe"]
+        result = self.verifier.verify(probe["source"], f"theorem {probe['declaration']} : True",
+                                      allow_sorry=False, audit_target=probe["declaration"],
+                                      allowed_imports=set(probe["allowed_imports"]))
+        return dict(challenge_id=challenge["challenge_id"], nonce=challenge["nonce"],
+                    source_sha256=probe["source_sha256"], ok=result.ok,
+                    compiler_checked=result.compiler_checked,
+                    reported_toolchain=local_toolchain(self.verifier))
 
     def _run_environment_probes(self, policy):
         """Prove the in-place environment: toolchain, Lake manifest and compiles.
@@ -302,7 +332,7 @@ class VerifierWorker:
             probes.update(L2=True, CERTIFICATE=True)
         return probes
 
-    def _issue_grant(self, policy, probes, challenge_id=None):
+    def _issue_grant(self, policy, probes, challenge=None):
         self._heartbeat()
         requested_at = time.monotonic()
         budget = self._certificate_session_budget if self.tier == "heavy" else 0
@@ -310,8 +340,8 @@ class VerifierWorker:
         if budget and configured_lifetime <= budget:
             raise CertificateSessionTooShort(configured_lifetime, budget)
         payload = dict(worker_id=self.worker_id, tier=self.tier, baseline_id=policy["baseline_id"], probes=probes)
-        if challenge_id is not None:
-            payload["challenge_id"] = challenge_id
+        if challenge is not None:
+            payload["challenge"] = challenge
         grant = self._post("admission", payload)
         lifetime = grant["expires_at"] - grant["server_time"]
         expiry = requested_at + lifetime
@@ -353,7 +383,7 @@ class VerifierWorker:
             capabilities["mock_static_imports"] = True
         else:
             try:
-                inventory = project_inventory(self.verifier.project_dir, verifier=self.verifier)
+                inventory = local_inventory(self.verifier)
                 capabilities.update(inventory)
                 if self.tier == "heavy":
                     # The single-container model has one local inventory.  The L2
@@ -526,7 +556,7 @@ class VerifierWorker:
             inventory = project_inventory(self.verifier.project_dir, verifier=self.verifier)
             if not set(required) <= set(inventory.get("module_builds", ())):
                 raise ValueError("verifier dependency missing: local module builds differ from the audited builds")
-            return [], None
+            return [], environment_identity(self.verifier)
         profile = job.get("overlay_profile")
         if profile is None:
             return [], None
@@ -559,7 +589,7 @@ class VerifierWorker:
             runtime.append(sha256(manifest.read_bytes()))
         paths = cache.prepare(refs, profile, runtime, self._fetch_overlay,
                               partial(self.verifier.compile_overlay, l2=l2, image_id=None), required_builds=required_builds)
-        return paths, None
+        return paths, environment_identity(self.verifier)
 
     def _execute(self, job):
         with ExitStack() as stack:
@@ -571,7 +601,7 @@ class VerifierWorker:
                 confirmed = fingerprint if fingerprint == {"backend": "mock"} else None
             elif fingerprint and not ({"image", "image_id"} & fingerprint.keys()):
                 try:
-                    inventory = project_inventory(self.verifier.project_dir, verifier=self.verifier)
+                    inventory = local_inventory(self.verifier)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     inventory = None
                 if inventory:
@@ -1028,6 +1058,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
     add_local_options(parser, images=False)
     add_l1_options(parser, images=False, external="sandbox-external")
+    # Removed from the contract, still accepted for one release so an existing
+    # deployment script keeps starting; the values are inert metadata.
+    parser.add_argument("--l1-image", help=argparse.SUPPRESS)
+    parser.add_argument("--l2-image", help=argparse.SUPPRESS)
     parser.add_argument("--url")
     parser.add_argument("--worker-id")
     parser.add_argument("--instance-file", type=Path,
@@ -1065,6 +1099,9 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=WORKER_VERSION)
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
+    if args.l1_image or args.l2_image:
+        deprecation_warning("worker:image-flags",
+                            "--l1-image/--l2-image were removed from the Worker contract and are inert metadata")
     if args.auto_update and (running_zipapp() or Path(sys.argv[0]).suffix.lower() == ".pyz"):
         parser.error("worker.pyz cannot self-update; use proofmesh-client worker update")
     try:
@@ -1115,6 +1152,7 @@ def main(argv=None):
                                     goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
                                     update_source=args.update_source, update_cooldown=args.update_cooldown,
                                     argv=argv, admission=args.admission, baseline_policy=baseline_policy,
+                                    l1_image=args.l1_image, l2_image=args.l2_image,
                                     reexec=restart, **options)
             if args.once:
                 worker._heartbeat()

@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import secrets
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -34,9 +35,9 @@ HEAVY_ONLY_KINDS = frozenset(("L2", "CERTIFICATE"))
 POLICY_FIELDS = frozenset(("baseline", "probes", "session_seconds"))
 # The four operator whitelist mechanisms (DEL-16) plus the image whitelist they
 # were derived from are gone: the deployment decides the image, the probes
-# decide the environment.  Rejecting them keeps an old policy from silently
-# admitting Workers against stale expectations.
-RETIRED_POLICY_FIELDS = {
+# decide the environment.  They stay *readable* for one release so an existing
+# policy file does not break on upgrade; the next major release rejects them.
+DEPRECATED_POLICY_FIELDS = {
     "images": "the image whitelist was removed; the Worker image is the deployment environment",
     "image_profiles": "image profiles were replaced by the Worker tier and the admission probes",
     "image_profiles_version": "image profiles were replaced by the Worker tier and the admission probes",
@@ -48,9 +49,23 @@ RETIRED_POLICY_FIELDS = {
 # Legacy admission tiers are accepted for one release so a Host and a Worker can
 # be upgraded separately.  New Workers report basic/heavy only.
 LEGACY_TIERS = {"shared": "basic", "advanced": "heavy"}
-# verifier_admissions.tier still carries the legacy CHECK values until the schema
-# migration lands; keep the mapping in one place.
-DB_TIERS = {"basic": "shared", "heavy": "advanced"}
+# One-time Host-issued admission challenges: the Worker has to compile the Host's
+# own probe, so a claimed tier can no longer be self-asserted or replayed.
+ADMISSION_CHALLENGE_TTL = 300
+CHALLENGE_EVIDENCE_KEYS = frozenset(
+    ("challenge_id", "nonce", "source_sha256", "ok", "compiler_checked", "reported_toolchain"))
+
+_WARNED: set[str] = set()
+
+
+def deprecation_warning(target, message):
+    """Report one deprecated setting once per process on stderr."""
+    if target in _WARNED:
+        return
+    _WARNED.add(target)
+    print(f"proofmesh: deprecation warning: {message} (removed in the next major release)",
+          file=sys.stderr)
+
 
 
 def validate_host_url(url, *, secure_for=None):
@@ -109,11 +124,12 @@ class AdmissionPolicy:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("verifier policy requires a JSON object")
-        retired = sorted(data.keys() & RETIRED_POLICY_FIELDS.keys())
-        if retired:
-            details = "; ".join(f"{field}: {RETIRED_POLICY_FIELDS[field]}" for field in retired)
-            raise ValueError("verifier policy uses removed fields (" + details + ")")
-        unknown = data.keys() - POLICY_FIELDS
+        retired = sorted(data.keys() & DEPRECATED_POLICY_FIELDS.keys())
+        for field in retired:
+            deprecation_warning(
+                f"policy:{field}",
+                f"verifier policy field {field!r} is ignored: {DEPRECATED_POLICY_FIELDS[field]}")
+        unknown = data.keys() - POLICY_FIELDS - DEPRECATED_POLICY_FIELDS.keys()
         if unknown:
             raise ValueError("unsupported verifier policy fields: " + ", ".join(sorted(unknown)))
         if not {"baseline", "probes"} <= data.keys():
@@ -161,7 +177,14 @@ class AdmissionPolicy:
         modules = capabilities.get(field)
         if not isinstance(modules, list):
             return None
-        return dict(profile=tier, modules=sorted(modules),
+        live = capabilities.get("l2_module_builds" if kind == "L2" else "module_builds", ())
+        if not isinstance(live, (list, tuple)):
+            return None
+        # Coverage is expressed in audited build refs (``Module@sha256``): a Worker
+        # may only serve the exact builds its own inventory reported.
+        available = sorted({ref for ref in live
+                            if isinstance(ref, str) and ref.partition("@")[0] in modules})
+        return dict(profile=tier, modules=available,
                     baseline_id=self.baseline_id, image=None)
 
     def has_current_grant(self, conn, member_id, worker_id, now):
@@ -169,6 +192,64 @@ class AdmissionPolicy:
             WHERE member_id=? AND worker_id=? AND baseline_id=? AND expires_at>?""",
                               (member_id, worker_id, self.baseline_id, now))
         return grants.fetchone() is not None
+
+    def admission_probe(self, conn, *, member_id, worker_id, baseline_id, tier, now):
+        """Issue one one-time, Host-initiated admission challenge.
+
+        The challenge binds the grant request to this member, this Worker, the
+        approved baseline and the requested tier, and carries a probe the Worker
+        has to compile where it runs.  The Host compiles nothing itself: it only
+        accepts evidence stamped with the nonce it just issued, which makes a
+        self-asserted ``--tier heavy`` unrepeatable.
+        """
+        tier = normalize_tier(tier)
+        if baseline_id != self.baseline_id:
+            raise PermissionError("verifier baseline is not approved")
+        worker = conn.execute("SELECT member_id,backend FROM verifier_workers WHERE worker_id=?",
+                              (worker_id,)).fetchone()
+        if worker is None or worker["member_id"] != member_id or worker["backend"] != "lean":
+            raise PermissionError("Lean worker must register before admission")
+        challenge_id = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(32)
+        declaration = "proofMeshAdmission_" + digest(nonce.encode())[:16]
+        imports = sorted({module for modules in self.probes.values() for module in modules})
+        source = "".join(f"import {module}\n" for module in imports) + f"\ntheorem {declaration} : True := by trivial\n"
+        probe = dict(source=source, source_sha256=digest(source.encode()), declaration=declaration,
+                     allowed_imports=imports)
+        expires_at = now + ADMISSION_CHALLENGE_TTL
+        conn.execute("DELETE FROM verifier_admission_challenges WHERE expires_at<=?", (now,))
+        conn.execute("""INSERT INTO verifier_admission_challenges(
+            challenge_id,nonce,member_id,worker_id,baseline_id,tier,probe,expires_at,consumed_at)
+            VALUES(?,?,?,?,?,?,?,?,NULL)""",
+                     (challenge_id, nonce, member_id, worker_id, baseline_id, tier, json.dumps(probe), expires_at))
+        return dict(challenge_id=challenge_id, nonce=nonce, tier=tier, baseline_id=baseline_id,
+                    expires_at=expires_at, probe=probe)
+
+    def _consume_admission_challenge(self, conn, challenge, *, member_id, worker_id, tier, baseline_id, now):
+        """Validate and burn the Host-issued challenge carried by an admission request."""
+        if not isinstance(challenge, dict) or set(challenge) != CHALLENGE_EVIDENCE_KEYS:
+            raise PermissionError("verifier admission requires the Host-issued challenge evidence")
+        row = conn.execute("SELECT * FROM verifier_admission_challenges WHERE challenge_id=?",
+                           (challenge["challenge_id"],)).fetchone()
+        if row is None or row["consumed_at"] is not None:
+            raise PermissionError("verifier admission challenge is unknown or already used")
+        if (row["member_id"], row["worker_id"]) != (member_id, worker_id):
+            raise PermissionError("verifier admission challenge was issued to another Worker")
+        if (row["baseline_id"], row["tier"]) != (baseline_id, tier):
+            raise PermissionError("verifier admission challenge is bound to another baseline or tier")
+        if not now < row["expires_at"]:
+            raise PermissionError("verifier admission challenge has expired")
+        if challenge["nonce"] != row["nonce"]:
+            raise PermissionError("verifier admission challenge nonce does not match")
+        probe = json.loads(row["probe"])
+        if challenge["source_sha256"] != probe.get("source_sha256"):
+            raise PermissionError("verifier admission challenge probe does not match the issued source")
+        if challenge["ok"] is not True or challenge["compiler_checked"] is not True:
+            raise PermissionError("verifier admission challenge probe did not compile")
+        if challenge["reported_toolchain"] != self.baseline["lean_toolchain"]:
+            raise PermissionError("verifier admission challenge reported another Lean toolchain")
+        conn.execute("UPDATE verifier_admission_challenges SET consumed_at=? WHERE challenge_id=?",
+                     (now, row["challenge_id"]))
 
     def challenge(self, conn, *, member_id, worker_id, baseline_id, image=None, now):
         """Issue a short-lived, one-time re-admission challenge after a member circuit cooldown.
@@ -222,7 +303,8 @@ class AdmissionPolicy:
         conn.execute("""UPDATE verifier_consistency SET probe_pending=0,confirmed_divergences=0,
             cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]' WHERE member_id=?""", (member_id,))
 
-    def issue(self, conn, *, member_id, worker_id, tier, baseline_id, probes, now, challenge_id=None, image=None):
+    def issue(self, conn, *, member_id, worker_id, tier, baseline_id, probes, now, challenge=None,
+              challenge_id=None, image=None):
         if not member_id:
             raise PermissionError("admission requires a member-scoped verifier token")
         tier = normalize_tier(tier)
@@ -233,6 +315,8 @@ class AdmissionPolicy:
         if owner is None or owner["member_id"] != member_id or owner["backend"] != "lean":
             raise PermissionError("Lean worker must register before admission")
         required = required_probes(self.probes, tier)
+        self._consume_admission_challenge(conn, challenge, member_id=member_id, worker_id=worker_id,
+                                          tier=tier, baseline_id=baseline_id, now=now)
         circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
         if circuit and circuit["cooldown_until"] is not None:
             if now < circuit["cooldown_until"]:
@@ -254,9 +338,9 @@ class AdmissionPolicy:
             ) AND NOT EXISTS (
                 SELECT 1 FROM certificate_jobs WHERE status='CLAIMED' AND worker_admission=verifier_admissions.token_hash
             ))""", (now, member_id, worker_id))
-        conn.execute("""INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,image,expires_at)
-                        VALUES(?,?,?,?,?,?,?)""",
-                     (digest(session.encode()), member_id, worker_id, DB_TIERS[tier], baseline_id, "", expires))
+        conn.execute("""INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,expires_at)
+                        VALUES(?,?,?,?,?,?)""",
+                     (digest(session.encode()), member_id, worker_id, tier, baseline_id, expires))
         return dict(session=session, expires_at=expires, server_time=now, tier=tier)
 
     def authorize(self, conn, session, member_id, worker_id, now, *, claiming=False, advanced=False):
@@ -268,6 +352,6 @@ class AdmissionPolicy:
                            (key, member_id, worker_id, now)).fetchone()
         if (row is None
                 or claiming and row["baseline_id"] != self.baseline_id
-                or advanced and row["tier"] != DB_TIERS["heavy"]):
+                or advanced and row["tier"] != "heavy"):
             raise PermissionError("verifier admission session is expired or unauthorized")
         return row

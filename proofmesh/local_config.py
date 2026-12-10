@@ -23,14 +23,17 @@ TOOLKIT_MARKERS = ("scripts/check_guards.py",)
 PRIVATE_CONFIG_KEYS = {"token", "sandbox_external"}
 CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir", "policy",
                "l1_sandbox", "l1_memory_limit", "sandbox_external", "tier",
+               "l1_image", "l2_image",
                "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval",
                "only_own", "selfcheck_interval", toolchain.CONFIG_KEY}
 # verifier.json conformance (BRK-14): the image is the deployment environment, so
-# the digest and host-unsandboxed-image keys are gone.  Rejecting them beats
-# silently ignoring a setting an operator still believes in.
+# the digest keys are inert metadata for one release and the renamed keys are
+# rejected outright (they have a direct replacement with different semantics).
+DEPRECATED_CONFIG_KEYS = {
+    "l1_image": "the Worker image is the deployment environment; the value is inert metadata, use tier",
+    "l2_image": "the Worker image is the deployment environment; the value is inert metadata, use tier",
+}
 RETIRED_CONFIG_KEYS = {
-    "l1_image": "the Worker image is the deployment environment; use tier",
-    "l2_image": "the Worker image is the deployment environment; use tier",
     "unsafe_host_l1": "renamed sandbox_external (the outer deployment isolates the Worker)",
     "baseline_policy": "renamed policy",
 }
@@ -111,6 +114,10 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
     if retired:
         details = "; ".join(f"{key}: {RETIRED_CONFIG_KEYS[key]}" for key in retired)
         raise ValueError("removed verifier config fields (" + details + ")")
+    for key in sorted(config.keys() & DEPRECATED_CONFIG_KEYS.keys()):
+        # Accepted for one release: an existing verifier.json must keep starting.
+        print(f"proofmesh: deprecation warning: verifier config field {key!r} is ignored: "
+              f"{DEPRECATED_CONFIG_KEYS[key]} (removed in the next major release)", file=sys.stderr)
     if config.keys() - CONFIG_KEYS:
         raise ValueError("expected a verifier config object with supported keys")
     if PRIVATE_CONFIG_KEYS & config.keys() and not private:

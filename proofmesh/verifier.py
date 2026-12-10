@@ -1446,6 +1446,15 @@ def project_revision(project=None):
         return None
 
 
+def local_toolchain(verifier):
+    """Return the Lean toolchain spelling this Worker's project pins, if readable."""
+    project = Path(verifier.project_dir or os.getenv("PROOFMESH_LEAN_PROJECT") or ".").resolve()
+    try:
+        return (project / "lean-toolchain").read_text(encoding="utf-8").strip() or None
+    except (OSError, UnicodeError):
+        return None
+
+
 def verify_toolchain_baseline(verifier, baseline):
     """Validate the Worker's own Lean workspace against the pinned policy baseline.
 

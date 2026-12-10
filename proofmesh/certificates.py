@@ -121,7 +121,7 @@ class CertificateQueue:
                 AND (:target IS NULL OR c.task_id=:target) ORDER BY c.created_at,c.task_id LIMIT 1)
                 RETURNING task_id,merge_version,source_sha256,baseline_id,baseline_json,lease_epoch,overlay_modules,required_imports,
                           overlay_profile,required_profile,required_modules""",
-                dict(target=schedule["task_id"], worker=worker_id, admission=grant['token_hash'], image=grant['image'], expires=now+self.pool.job_lease_ttl,
+                dict(target=schedule["task_id"], worker=worker_id, admission=grant['token_hash'], image=None, expires=now+self.pool.job_lease_ttl,
                      baseline=grant['baseline_id'], environments=json.dumps(environments), now=now,
                      stale=self.pool.worker_stale_seconds)).fetchone()
             if row is None:
@@ -133,7 +133,11 @@ class CertificateQueue:
             required_modules = json.loads(row["required_modules"])
             trusted_image = None
             if required_modules:
-                trusted_image = self.pool.policy().worker_bindings[worker_id]["image"]
+                # worker_bindings was an override list for the removed image
+                # whitelist; the lease is bound by the environment fingerprint now.
+                binding = self.pool.policy().worker_bindings.get(worker_id)
+                if binding:
+                    trusted_image = binding["image"]
             result = dict(task_id=row["task_id"], merge_version=row["merge_version"], source_sha256=row["source_sha256"],
                           overlay_modules=json.loads(row["overlay_modules"]), required_imports=json.loads(row["required_imports"]),
                           overlay_profile=row["overlay_profile"], required_profile=row["required_profile"],

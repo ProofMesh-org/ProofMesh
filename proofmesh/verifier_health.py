@@ -150,7 +150,9 @@ def probe_plan(capabilities, backend, policy):
         modules = capabilities.get(field, ())
         if isinstance(modules, list) and "Batteries" in modules:
             imports.add("Batteries")
-        if policy and baseline == policy.baseline_id and isinstance(image, str) and image in policy.images:
+        # The image whitelist is gone: an approved baseline is enough to trust the
+        # toolchain the selfcheck must match (the workspace is the environment).
+        if policy and baseline == policy.baseline_id:
             toolchain = policy.baseline["lean_toolchain"]
             imports.update(module for probe in (policy.probes or {"mathlib": ["Mathlib"]}).values()
                            for module in probe)

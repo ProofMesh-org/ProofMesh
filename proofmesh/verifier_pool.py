@@ -378,8 +378,6 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
                         AND (worker.member_id IS NULL OR worker.member_id<>sampled_member_id)))
                    AND (sample_of_job_id IS NULL OR backend='mock' OR (
                         pm_json_text(worker.capabilities,'$.toolchain')=pm_json_text(environment_pin,'$.toolchain')
-                        AND pm_json_text(worker.capabilities,'$.l1_image_id')=pm_json_text(environment_pin,'$.image_id')
-                        AND pm_json_text(worker.capabilities,'$.modules_image')=pm_json_text(environment_pin,'$.image')
                         AND pm_json_text(worker.capabilities,'$.modules_baseline_id')=pm_json_text(environment_pin,'$.baseline_id')
                         AND NOT EXISTS (
                             SELECT 1 FROM pm_json_each(required_modules) needed
@@ -395,9 +393,7 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
                                             WHERE built.value=needed.value))))
                    AND (verification_jobs.backend='mock' OR (required_replicas<=1 AND blocked_on='[]') OR
                       (verification_jobs.baseline_id=? AND verification_jobs.baseline_id=pm_json_text(worker.capabilities, CASE WHEN kind='L2'
-                       THEN '$.l2_modules_baseline_id' ELSE '$.modules_baseline_id' END) AND
-                       pm_json_text(worker.capabilities,CASE WHEN kind='L2' THEN '$.l2_modules_image'
-                       ELSE '$.modules_image' END) IN (SELECT value FROM pm_json_each(?)))))
+                       THEN '$.l2_modules_baseline_id' ELSE '$.modules_baseline_id' END))))
         AND NOT EXISTS (SELECT 1 FROM pm_json_each(blocked_on) d JOIN module_build_jobs b
                         ON b.build_key=d.value WHERE b.status!='DONE')
         AND (required_replicas<=1 OR (? IS NOT NULL AND NOT EXISTS (SELECT 1 FROM
@@ -406,7 +402,7 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
     params.extend(([now, now, now, now] if require_slot else []) + [now, now])
     if retry_after is not None:
         params.append(retry_after)
-    params.extend((policy.baseline_id if policy else None, json.dumps(sorted(policy.images)) if policy else "[]",
+    params.extend((policy.baseline_id if policy else None,
                    member_id, member_id or "", now))
     query += " AND (expires_at IS NULL OR expires_at>?)"
     if task_id is not None:
@@ -703,7 +699,7 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
         capacity["BUILD_L2" if field == "l2_modules" else "BUILD_L1"]["queued"] += count
     capacity["CERTIFICATE"]["queued"] = conn.execute("SELECT count(*) FROM certificate_jobs WHERE status='QUEUED'").fetchone()[0]
     advanced = {row[0] for row in conn.execute("""SELECT worker_id FROM verifier_admissions
-        WHERE tier='advanced' AND expires_at>?""", (now,))}
+        WHERE tier='heavy' AND expires_at>?""", (now,))}
     jobs.update(conn.execute("SELECT status, count(*) FROM verification_jobs GROUP BY status"))
     operational = dict(conn.execute("""SELECT execution_class,count(*) FROM verification_jobs
         WHERE status='FAILED' AND execution_class IN ('ENV_FAULT','RESOURCE_LIMIT','TRANSPORT')
@@ -866,10 +862,8 @@ def _worker_environment_pin(worker, job):
     caps = json.loads(worker["capabilities"] or "{}")
     field = "l2_" if job["kind"] == "L2" else ""
     toolchain = caps.get("toolchain")
-    image = caps.get(field + "modules_image") or caps.get("modules_image")
-    image_id = caps.get("l2_image_id" if job["kind"] == "L2" else "l1_image_id")
     baseline = caps.get(field + "modules_baseline_id") or caps.get("modules_baseline_id")
-    if not toolchain or not image or not image_id or not baseline or baseline != job["baseline_id"]:
+    if not toolchain or not baseline or baseline != job["baseline_id"]:
         return None
     builds = set(caps.get(field + "module_builds", caps.get("module_builds", [])))
     imports = json.loads(job["required_imports"] or "[]")
@@ -878,7 +872,9 @@ def _worker_environment_pin(worker, job):
     needed.update(json.loads(job["overlay_modules"] or "[]"))
     if not needed <= builds:
         return None
-    return json.dumps(dict(toolchain=toolchain, image=image, image_id=image_id, baseline_id=baseline,
+    # The image digest is gone from the execution contract: the lease is bound to
+    # the toolchain, the approved baseline and the exact audited module builds.
+    return json.dumps(dict(toolchain=toolchain, baseline_id=baseline,
                            module_builds=sorted(needed)), sort_keys=True)
 
 
@@ -912,7 +908,7 @@ def _trip_member_circuit(conn, worker_id, member_id, now, divergences, env_fault
         (member_id, divergences, now, now + cooldown, probe_pending))
     conn.execute("""UPDATE verifier_consistency SET tripped_at=?,cooldown_until=?,probe_pending=?,reason=?
         WHERE worker_id=?""", (now, now + cooldown, probe_pending, "member circuit", worker_id))
-    conn.execute("DELETE FROM verifier_admissions WHERE member_id=? AND tier='shared'", (member_id,))
+    conn.execute("DELETE FROM verifier_admissions WHERE member_id=? AND tier='basic'", (member_id,))
     # Expire rather than merely erase ownership; the normal reclaim pass terminates attempts,
     # marks submissions QUEUED again, releases slots, and cleans expired certificate leases.
     conn.execute("""UPDATE verification_jobs SET lease_expires_at=? WHERE status='CLAIMED'
@@ -1108,10 +1104,10 @@ class RemoteVerifier(VerificationChecks):
         with self.db.transaction(write=False) as conn:
             rows = conn.execute("""SELECT w.worker_id,w.member_id,EXISTS(
                     SELECT 1 FROM verifier_admissions a WHERE a.worker_id=w.worker_id
-                    AND a.member_id=w.member_id AND a.tier='advanced'
-                    AND a.expires_at>? AND a.baseline_id=? AND a.image IN (SELECT value FROM pm_json_each(?))
+                    AND a.member_id=w.member_id AND a.tier='heavy'
+                    AND a.expires_at>? AND a.baseline_id=?
                 ) AS admitted FROM verifier_workers w WHERE w.member_id IS NOT NULL AND w.backend='lean'""",
-                                (time.time(), policy.baseline_id, json.dumps(sorted(policy.images))))
+                                (time.time(), policy.baseline_id))
             return {row["worker_id"]: dict(member_id=row["member_id"], advanced_authorized=authorized,
                                             advanced_admitted=authorized and bool(row["admitted"]))
                     for row in rows
@@ -1122,6 +1118,13 @@ class RemoteVerifier(VerificationChecks):
         with self.db.transaction() as conn:
             return self.policy().challenge(conn, member_id=member_id, worker_id=worker_id,
                                            baseline_id=baseline_id, image=image, now=time.time())
+
+    def admission_probe(self, member_id, worker_id, *, baseline_id, tier):
+        """Issue the one-time Host-issued compile challenge bound to baseline and tier."""
+        worker_identity(worker_id, "lean")
+        with self.db.transaction() as conn:
+            return self.policy().admission_probe(conn, member_id=member_id, worker_id=worker_id,
+                                                 baseline_id=baseline_id, tier=tier, now=time.time())
 
     def admit(self, member_id, worker_id, **evidence):
         worker_identity(worker_id, "lean")
@@ -1827,8 +1830,8 @@ class RemoteVerifier(VerificationChecks):
                 AND last_heartbeat_at>=:cutoff AND {dispatch_health(kind=':kind', mathlib=':mathlib')} ORDER BY worker_id""",
                                    dict(backend=self.backend, cutoff=now - self.worker_stale_seconds, now=now, kind=kind, mathlib=mathlib)):
             caps = json.loads(worker["capabilities"])
-            image = caps.get(field + "_image")
-            if (caps.get("build") is not True or caps.get("only_own") or image not in policy.images
+            image = caps.get(field + "_image") or caps.get("local_environment_id")
+            if (caps.get("build") is not True or caps.get("only_own") or not isinstance(image, str)
                     or caps.get(field + "_baseline_id") != policy.baseline_id or field not in caps
                     or (profile is not None and caps.get("overlay_profiles", {}).get(kind) != profile)
                     or kind not in worker_kinds(self.backend, worker["worker_version"], caps.get("kinds"),
@@ -1891,8 +1894,8 @@ class RemoteVerifier(VerificationChecks):
         if not self._can_take_long(conn, worker_id, now, kind):
             return
         field = "l2_modules" if kind == "L2" else "modules"
-        image = caps.get(field + "_image")
-        if (not isinstance(image, str) or image not in policy.images or field not in caps
+        image = caps.get(field + "_image") or caps.get("local_environment_id")
+        if (not isinstance(image, str) or field not in caps
                 or caps.get(field + "_baseline_id") != policy.baseline_id):
             return
         modules = set(caps[field])
@@ -1973,14 +1976,15 @@ class RemoteVerifier(VerificationChecks):
                 AND (? IS NULL OR EXISTS(SELECT 1 FROM verification_jobs j,pm_json_each(j.blocked_on) dep
                     WHERE j.task_id=? AND j.status='QUEUED' AND dep.value=module_build_jobs.build_key))
                 AND (CASE WHEN inventory_field='l2_modules' THEN 'L2' ELSE 'L1' END) IN (SELECT value FROM pm_json_each(?))
-                AND image IN (SELECT value FROM pm_json_each(?)) AND image=pm_json_text(?, '$.' || inventory_field || '_image')
+                AND image=COALESCE(pm_json_text(?, '$.' || inventory_field || '_image'),
+                                   pm_json_text(?, '$.local_environment_id'))
                 AND baseline_id=pm_json_text(?, '$.' || inventory_field || '_baseline_id')
                 AND EXISTS(SELECT 1 FROM verifier_workers worker WHERE worker.worker_id=?
                     AND {dispatch_health('?', "CASE WHEN inventory_field='l2_modules' THEN 'L2' ELSE 'L1' END")}
                     AND {WORKER_HAS_SLOT.format(now='?', reserve=LONG_RESERVE)})
                 ORDER BY created_at,seq LIMIT 1) RETURNING *""", (worker_id, now+self.build_lease_ttl, now, worker_id,
                 backend, policy.baseline_id, schedule["task_id"], schedule["task_id"],
-                json.dumps(kinds), json.dumps(sorted(policy.images)), worker[0], worker[0], worker_id, *([now] * 6))).fetchone()
+                json.dumps(kinds), worker[0], worker[0], worker[0], worker_id, *([now] * 6))).fetchone()
             if row:
                 conn.execute("UPDATE verifier_workers SET active_jobs=LEAST(max_concurrency,active_jobs+1) WHERE worker_id=?",
                              (worker_id,))
@@ -1996,7 +2000,7 @@ class RemoteVerifier(VerificationChecks):
         if row is None:
             raise LeaseConflict("active module build lease required")
         policy = self.policy()
-        if row["baseline_id"] != policy.baseline_id or row["image"] not in policy.images:
+        if row["baseline_id"] != policy.baseline_id:
             raise PermissionError("module build baseline is no longer approved")
         return row
 
@@ -2017,7 +2021,8 @@ class RemoteVerifier(VerificationChecks):
             if ok:
                 caps = json.loads(row["capabilities"])
                 field = row["inventory_field"]
-                if (row["module"] not in caps.get(field, ()) or row["image"] != caps.get(field + "_image")
+                identity = caps.get(field + "_image") or caps.get("local_environment_id")
+                if (row["module"] not in caps.get(field, ()) or row["image"] != identity
                         or row["baseline_id"] != caps.get(field + "_baseline_id")):
                     ok, diagnostic = False, "updated baseline inventory does not contain the built module"
             if ok:
@@ -2324,9 +2329,12 @@ class RemoteVerifier(VerificationChecks):
                        lease_expires_at=now + self.job_lease_ttl,
                        environment_fingerprint=json.loads(environment_pin) if environment_pin else None)
         if claimed["required_modules"]:
-            binding = self.policy().worker_bindings[job["worker_id"]]
-            claimed["trusted_image"] = (binding.get("l2_image", binding["image"])
-                                        if job["kind"] == "L2" else binding["image"])
+            # worker_bindings was an override list that only mattered while images
+            # were whitelisted; a lease is now bound by the environment fingerprint.
+            binding = self.policy().worker_bindings.get(job["worker_id"])
+            if binding:
+                claimed["trusted_image"] = (binding.get("l2_image", binding["image"])
+                                            if job["kind"] == "L2" else binding["image"])
         if job["expires_at"] is not None:
             claimed["remaining_seconds"] = max(0, job["expires_at"] - JOB_RECLAIM_GRACE - now)
         return {"job": claimed}
@@ -2382,7 +2390,7 @@ class RemoteVerifier(VerificationChecks):
             policy = self.policy()
             caps = json.loads(conn.execute("SELECT capabilities FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()[0])
             field = "l2_modules" if job["kind"] == "L2" else "modules"
-            if (job["baseline_id"] != policy.baseline_id or caps.get(field + "_image") not in policy.images
+            if (job["baseline_id"] != policy.baseline_id
                     or caps.get(field + "_baseline_id") != policy.baseline_id):
                 raise PermissionError("worker no longer matches this job's baseline")
         return job
