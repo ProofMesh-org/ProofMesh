@@ -1784,8 +1784,8 @@ def host_parser():
     parser.add_argument("--initial-activity-ttl", type=int, help="Seconds allowed for first lease activity (default 600)")
     parser.add_argument("--max-active-leases-per-member", type=int, help="Concurrent leases per authenticated member (default 4)")
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
-    parser.add_argument("--local-worker", choices=("auto", "off", "attach"), default=os.getenv("PROOFMESH_LOCAL_WORKER", "off"),
-                        help="optional same-machine Worker: auto starts it, attach connects to an existing one")
+    parser.add_argument("--local-worker", choices=("auto", "off"), default=os.getenv("PROOFMESH_LOCAL_WORKER", "off"),
+                        help="optional same-machine Worker: auto starts and registers it")
     parser.add_argument("--local-worker-timeout", type=float, default=15.0,
                         help="seconds to wait for the local Worker to register (default 15)")
     parser.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
@@ -1844,17 +1844,34 @@ def _local_worker_id():
     return f"local-{host}-{os.getpid()}"[:80]
 
 
+def merge_local_worker_credential(tokens, credential):
+    merged = dict(tokens or {})
+    if credential is not None:
+        merged[credential["token"]] = credential["identity"]
+    return merged
+
+
 def prepare_local_worker_token(args, tokens):
-    """Add a loopback-only verifier credential before the HTTP runtime starts."""
+    """Add a local Worker credential before the HTTP runtime starts."""
     if args.local_worker != "auto" or args.state_dir is None:
         return tokens, None
     token = "pm_" + secrets.token_urlsafe(32)
     state = args.state_dir.expanduser()
     state.mkdir(parents=True, exist_ok=True)
     token_file = create_token_file(state / "local-worker.token", token)
-    merged = dict(tokens or {})
-    merged[token] = {"member_id": "local-worker", "role": "draft_verifier"}
-    return merged, token_file
+    credential = {"token": token, "identity": {"member_id": "local-worker", "role": "draft_verifier"},
+                  "token_file": token_file}
+    return merge_local_worker_credential(tokens, credential), credential
+
+
+def local_worker_url(host, port):
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
 
 
 def local_worker_config(args, url, token_file):
@@ -1898,6 +1915,7 @@ def start_local_worker(args, db, url, token_file):
     supervisor.start()
     thread = threading.Thread(target=monitor_local_worker, args=(supervisor, db, args.local_worker_timeout),
                               daemon=True, name="local-worker-readiness")
+    supervisor.monitor_thread = thread
     thread.start()
     return supervisor
 
@@ -2052,7 +2070,8 @@ def main(argv=None):
 
     args = read_options()
     tokens = load_credentials(args, parser)
-    tokens, local_token_file = prepare_local_worker_token(args, tokens)
+    tokens, local_worker_credential = prepare_local_worker_token(args, tokens)
+    local_token_file = local_worker_credential["token_file"] if local_worker_credential else None
     state_path = (args.state_dir / "proofmesh.state") if args.state_dir else None
     db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl,
                      recover_submissions=True, schema=args.db_schema, state_path=state_path)
@@ -2069,14 +2088,15 @@ def main(argv=None):
             def reload_configuration():
                 parser.reloading = True
                 updated = read_options()
-                fixed = ("host", "port", "db", "seed_demo", "upgrade_socket", "upgrade_journal")
+                fixed = ("host", "port", "db", "seed_demo", "upgrade_socket", "upgrade_journal",
+                         "local_worker", "local_worker_timeout", "state_dir")
                 if any(getattr(updated, key) != getattr(args, key) for key in fixed):
                     raise ValueError("listener, database, seed and upgrade control paths require a fresh start")
                 # Stage independent lease settings without opening another database connection.
                 lease_db = copy(db)
                 lease_db.lease_ttl = configured_timeout(updated.lease_ttl, "lease_ttl", 1500)
                 lease_db.initial_activity_ttl = configured_timeout(updated.initial_activity_ttl, "initial_activity_ttl", 600)
-                next_tokens = load_credentials(updated, parser)
+                next_tokens = merge_local_worker_credential(load_credentials(updated, parser), local_worker_credential)
                 next_service = build_service(updated, lease_db, parser, next_tokens)
                 if next_service.verifier.mode != server.service.verifier.mode:
                     with db.transaction(write=False) as conn:
@@ -2107,7 +2127,7 @@ def main(argv=None):
                          verifier.mode, verifier.backend)
             if args.local_worker == "auto":
                 try:
-                    local_worker = start_local_worker(args, db, f"http://127.0.0.1:{server.server_port}", local_token_file)
+                    local_worker = start_local_worker(args, db, local_worker_url(args.host, server.server_port), local_token_file)
                 except (OSError, ValueError) as exc:
                     logging.warning("local worker could not start: %s", exc)
                     local_worker = None
@@ -2148,6 +2168,14 @@ def main(argv=None):
             signal.signal(signal.SIGHUP, previous_handler)
         if "local_worker" in locals() and local_worker is not None:
             local_worker.stop()
+            monitor = getattr(local_worker, "monitor_thread", None)
+            if monitor is not None:
+                monitor.join(timeout=2)
+        if "local_worker_credential" in locals() and local_worker_credential is not None:
+            try:
+                local_worker_credential["token_file"].unlink()
+            except FileNotFoundError:
+                pass
         db.close()
 
 

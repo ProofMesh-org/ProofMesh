@@ -1,6 +1,8 @@
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from proofmesh import server
 
 
@@ -18,14 +20,29 @@ def _args(tmp_path, **overrides):
 
 
 def test_prepare_local_worker_token_adds_private_credential(tmp_path):
-    tokens, path = server.prepare_local_worker_token(_args(tmp_path), None)
-    assert path is not None
+    tokens, credential = server.prepare_local_worker_token(_args(tmp_path), None)
+    assert credential is not None
+    path = credential["token_file"]
     assert path.read_text().endswith("\n")
     if os.name == "posix":
         assert path.stat().st_mode & 0o777 == 0o600
     assert len(tokens) == 1
     identity = next(iter(tokens.values()))
     assert identity == {"member_id": "local-worker", "role": "draft_verifier"}
+
+
+def test_merge_local_worker_credential_survives_reload():
+    credential = {"token": "local", "identity": {"member_id": "local-worker", "role": "draft_verifier"},
+                  "token_file": None}
+    assert server.merge_local_worker_credential({"external": {}}, credential)["local"] == credential["identity"]
+
+
+def test_local_worker_url_handles_wildcard_and_ipv6():
+    assert server.local_worker_url("", 1234) == "http://127.0.0.1:1234"
+    assert server.local_worker_url("0.0.0.0", 1234) == "http://127.0.0.1:1234"
+    assert server.local_worker_url("::", 1234) == "http://[::1]:1234"
+    assert server.local_worker_url("10.0.0.5", 1234) == "http://10.0.0.5:1234"
+    assert server.local_worker_url("::1", 1234) == "http://[::1]:1234"
 
 
 def test_local_worker_config_uses_admission_auto(tmp_path):
@@ -98,10 +115,15 @@ def test_start_local_worker_stops_if_not_registered(tmp_path, monkeypatch):
     assert supervisor.stopped
 
 
+def test_local_worker_attach_is_not_exposed():
+    parser = server.host_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--local-worker", "attach"])
+
+
 def test_local_worker_requires_remote_mode(tmp_path):
     parser = server.host_parser()
     args = parser.parse_args(["--local-worker", "auto", "--verifier-mode", "local", "--state-dir", str(tmp_path)])
-    import pytest
     with pytest.raises(SystemExit):
         server.build_service(args, object(), parser, {})
 
@@ -109,7 +131,6 @@ def test_local_worker_requires_remote_mode(tmp_path):
 def test_local_worker_auto_requires_state_dir():
     parser = server.host_parser()
     args = parser.parse_args(["--local-worker", "auto", "--verifier-mode", "remote", "--verifier-backend", "mock"])
-    import pytest
     with pytest.raises(SystemExit):
         server.build_service(args, object(), parser, {})
 
@@ -117,6 +138,5 @@ def test_local_worker_auto_requires_state_dir():
 def test_local_worker_auto_requires_policy_for_lean(tmp_path):
     parser = server.host_parser()
     args = parser.parse_args(["--local-worker", "auto", "--verifier-mode", "remote", "--state-dir", str(tmp_path)])
-    import pytest
     with pytest.raises(SystemExit):
         server.build_service(args, object(), parser, {})
