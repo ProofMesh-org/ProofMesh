@@ -62,6 +62,8 @@ pub struct HostConfig {
     pub fallback_upstream: Option<String>,
     pub routes: BTreeSet<RouteGroup>,
     pub timeout: Duration,
+    /// Router deadline for forwarded requests; `None` means no router deadline.
+    pub fallback_timeout: Option<Duration>,
     pub public_live_cache: Duration,
     pub l1_sandbox: String,
     pub unsafe_host_l1: bool,
@@ -71,9 +73,13 @@ pub struct HostConfig {
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
     pub github_login: bool,
+    pub github_enforced: bool,
     pub public_dashboard: bool,
     pub host_token: Option<String>,
     pub member_tokens: Vec<StaticMemberToken>,
+    pub pg_schema: Option<String>,
+    pub pg_max_connections: u32,
+    pub pg_statement_timeout: Option<Duration>,
 }
 
 impl HostConfig {
@@ -196,12 +202,46 @@ impl HostConfig {
             .filter(|value| !value.is_empty());
         let member_tokens = match lookup("PROOFMESH_RUST_MEMBER_TOKENS") {
             Some(raw) => parse_member_tokens(&raw)?,
-            None => Vec::new(),
+            None => load_python_member_tokens(&lookup)?,
         };
-        if host_token.is_none() && member_tokens.is_empty() && !allow_unwired {
+        let github_login = flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN");
+        let github_enforced = flag(&lookup, "PROOFMESH_RUST_GITHUB_ENFORCED");
+        let fallback_timeout = match lookup("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS {raw:?}: {error}")
+                })?;
+                // `0` leaves the fallback path without a router deadline.
+                (value > 0).then(|| Duration::from_secs(value))
+            }
+            None => None,
+        };
+        let pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let pg_max_connections = match lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS") {
+            Some(raw) => raw.trim().parse::<u32>().map_err(|error| {
+                format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
+            })?,
+            None => 8,
+        };
+        let pg_statement_timeout = match lookup("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS") {
+            Some(raw) => {
+                let millis = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS {raw:?}: {error}")
+                })?;
+                (millis > 0).then(|| Duration::from_millis(millis))
+            }
+            None => None,
+        };
+        // A GitHub-login deployment authenticates against PostgreSQL, so static
+        // tokens are optional there; with no credential source at all every
+        // authenticated route would answer 401.
+        if host_token.is_none() && member_tokens.is_empty() && !allow_unwired && !github_login {
             return Err(
-                "configure PROOFMESH_RUST_HOST_TOKEN or PROOFMESH_RUST_MEMBER_TOKENS, \
-                 otherwise every authenticated route stays unreachable"
+                "configure PROOFMESH_RUST_HOST_TOKEN, PROOFMESH_RUST_MEMBER_TOKENS or \
+                 PROOFMESH_TOKENS, or enable PROOFMESH_RUST_GITHUB_LOGIN, otherwise every \
+                 authenticated route stays unreachable"
                     .into(),
             );
         }
@@ -212,6 +252,7 @@ impl HostConfig {
             fallback_upstream,
             routes,
             timeout: Duration::from_secs(timeout_secs),
+            fallback_timeout,
             public_live_cache: Duration::from_secs_f64(public_live_cache_secs),
             l1_sandbox,
             unsafe_host_l1: flag(&lookup, "PROOFMESH_RUST_UNSAFE_HOST_L1"),
@@ -220,7 +261,8 @@ impl HostConfig {
             allow_unwired,
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),
-            github_login: flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN"),
+            github_login,
+            github_enforced,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
                 .map(|value| value.trim().to_lowercase())
             {
@@ -238,6 +280,9 @@ impl HostConfig {
             },
             host_token,
             member_tokens,
+            pg_schema,
+            pg_max_connections,
+            pg_statement_timeout,
         })
     }
 }
@@ -299,20 +344,26 @@ fn parse_routes(
 fn parse_member_tokens(raw: &str) -> Result<Vec<StaticMemberToken>, String> {
     let mut members = Vec::new();
     for entry in raw.split(';').filter(|entry| !entry.trim().is_empty()) {
-        let fields: Vec<&str> = entry.trim().splitn(3, ':').collect();
-        if fields.len() != 3 {
-            return Err(format!(
+        // `member_id:token:roles`; a token may itself contain ':' so peel the
+        // role list off the right and the member id off the left.
+        let (left, roles_raw) = entry.trim().rsplit_once(':').ok_or_else(|| {
+            format!(
                 "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; expected member_id:token:roles"
-            ));
-        }
-        let member_id = fields[0].trim();
-        let token = fields[1].trim();
+            )
+        })?;
+        let (member_id, token) = left.split_once(':').ok_or_else(|| {
+            format!(
+                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; expected member_id:token:roles"
+            )
+        })?;
+        let member_id = member_id.trim();
+        let token = token.trim();
         if member_id.is_empty() || token.is_empty() {
             return Err(format!(
                 "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; member_id and token must not be empty"
             ));
         }
-        let roles: Vec<String> = fields[2]
+        let roles: Vec<String> = roles_raw
             .split(',')
             .map(str::trim)
             .filter(|role| !role.is_empty())
@@ -326,6 +377,76 @@ fn parse_member_tokens(raw: &str) -> Result<Vec<StaticMemberToken>, String> {
         members.push(StaticMemberToken {
             member_id: member_id.to_string(),
             token: token.to_string(),
+            roles,
+        });
+    }
+    Ok(members)
+}
+
+/// Loads the Python Host's static roster from `PROOFMESH_TOKENS` (JSON on the
+/// environment) or `PROOFMESH_TOKENS_FILE`, so one roster can serve both hosts.
+fn load_python_member_tokens(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Vec<StaticMemberToken>, String> {
+    if let Some(raw) = lookup("PROOFMESH_TOKENS") {
+        return parse_python_tokens(&raw, "PROOFMESH_TOKENS");
+    }
+    match lookup("PROOFMESH_TOKENS_FILE") {
+        Some(path) => {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read PROOFMESH_TOKENS_FILE {path:?}: {error}"))?;
+            parse_python_tokens(&raw, "PROOFMESH_TOKENS_FILE")
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Parses the Python Host's `PROOFMESH_TOKENS` JSON map:
+/// `{"secret": {"member_id": "...", "role": "prover", "roles": [...]}}`.
+fn parse_python_tokens(raw: &str, source: &str) -> Result<Vec<StaticMemberToken>, String> {
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|error| format!("invalid {source} JSON: {error}"))?;
+    let Some(map) = value.as_object() else {
+        return Err(format!("{source} must be a JSON object of secret -> identity"));
+    };
+    let mut members = Vec::with_capacity(map.len());
+    for (secret, identity) in map {
+        let Some(identity) = identity.as_object() else {
+            return Err(format!("{source} entry {secret:?} must be an object"));
+        };
+        let member_id = identity
+            .get("member_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("{source} entry {secret:?} needs a member_id"))?;
+        let mut roles: Vec<String> = match identity.get("roles") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|role| !role.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if roles.is_empty() {
+            if let Some(role) = identity.get("role").and_then(Value::as_str) {
+                let role = role.trim();
+                if !role.is_empty() {
+                    roles.push(role.to_string());
+                }
+            }
+        }
+        if roles.is_empty() {
+            return Err(format!("{source} entry {secret:?} needs role or roles"));
+        }
+        if !valid_member_id(member_id) {
+            return Err(format!("{source} entry {secret:?} has an invalid member_id"));
+        }
+        members.push(StaticMemberToken {
+            member_id: member_id.to_string(),
+            token: secret.clone(),
             roles,
         });
     }
@@ -577,7 +698,7 @@ fn token_config(config: &HostConfig) -> StaticTokenConfig {
         members,
         public_dashboard: config.public_dashboard,
         github_login: config.github_login,
-        github_enforced: false,
+        github_enforced: config.github_enforced,
     }
 }
 
@@ -795,6 +916,17 @@ impl ReadService for UnwiredReadService {
     }
 }
 
+/// Builds the PostgreSQL pool configuration from the environment overrides.
+fn pool_config(config: &HostConfig, dsn: &str) -> PgPoolConfig {
+    let mut pool = PgPoolConfig::new(dsn);
+    if let Some(schema) = &config.pg_schema {
+        pool = pool.with_schema(schema);
+    }
+    pool.max_connections = config.pg_max_connections;
+    pool.statement_timeout = config.pg_statement_timeout;
+    pool
+}
+
 /// Builds the real service graph: PostgreSQL pool → `pm-data` → `pm-service`.
 ///
 /// The pool is opened eagerly, so an unreachable database fails startup
@@ -802,7 +934,7 @@ impl ReadService for UnwiredReadService {
 pub async fn build_host_service(config: &HostConfig) -> Result<Arc<dyn ReadService>, String> {
     match &config.database_url {
         Some(dsn) => {
-            let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn.as_str()))
+            let pool = PgPoolHandle::connect(&pool_config(config, dsn))
                 .await
                 .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let repositories = PgRepositories::new(pool.clone());
@@ -852,6 +984,7 @@ pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
         .with_fallback(fallback)
         .with_routes(config.routes.clone())
         .with_timeout(config.timeout)
+        .with_fallback_timeout(config.fallback_timeout)
         .with_runtime_flags(RuntimeFlags {
             metacognition: config.metacognition,
             client_artifacts_hosted: config.client_artifacts_hosted,
@@ -941,6 +1074,7 @@ mod tests {
             fallback_upstream: None,
             routes: RouteGroup::ALL.into_iter().collect(),
             timeout: Duration::from_secs(5),
+            fallback_timeout: None,
             public_live_cache: Duration::from_secs(2),
             l1_sandbox: "remote".to_string(),
             unsafe_host_l1: false,
@@ -950,9 +1084,13 @@ mod tests {
             metacognition: false,
             client_artifacts_hosted: false,
             github_login: false,
+            github_enforced: false,
             public_dashboard: true,
             host_token: None,
             member_tokens: Vec::new(),
+            pg_schema: None,
+            pg_max_connections: 8,
+            pg_statement_timeout: None,
         }
     }
 
@@ -1477,12 +1615,27 @@ mod tests {
     async fn fallback_times_out_slow_upstreams() {
         let upstream = spawn_slow_upstream().await;
         let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        // The fallback path carries its own deadline; the native deadline no
+        // longer applies to forwarded requests.
         config.timeout = Duration::from_millis(50);
+        config.fallback_timeout = Some(Duration::from_millis(50));
         let router = build_host_router(&config).await.expect("router");
         let (status, _, body) = call(router, request("/api/tasks")).await;
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
         let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(payload["error"], "upstream_timeout");
+    }
+
+    #[tokio::test]
+    async fn fallback_without_a_deadline_keeps_long_calls_alive() {
+        let upstream = spawn_slow_upstream().await;
+        let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        // A short native deadline must not leak into the forwarded path.
+        config.timeout = Duration::from_millis(10);
+        config.fallback_timeout = None;
+        let router = build_host_router(&config).await.expect("router");
+        let (status, _, _) = call(router, request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

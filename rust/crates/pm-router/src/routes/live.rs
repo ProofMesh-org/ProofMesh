@@ -31,10 +31,11 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
         Ok(pairs) => pairs,
         Err(error) => return error.into_response(),
     };
-    let public = query_value(&pairs, "public") != Some("0");
-    // Authenticated callers already passed the public check; only anonymous
-    // private requests need the second (database-free) lookup.
-    if !public && !auth.authenticated() {
+    // The query flag only decides whether an anonymous caller is allowed
+    // through (Python `server.py:699`); the view follows the caller's identity
+    // (`server.py:804`: `public_view or roles <= VERIFIER_ROLES`).
+    let public_query = query_value(&pairs, "public") != Some("0");
+    if !public_query && !auth.authenticated() {
         auth = match state
             .service()
             .authorize(credentials(request.headers()), ReadRoute::PrivateLive, now)
@@ -44,6 +45,9 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
             Err(error) => return ApiError::from(error).into_response(),
         };
     }
+    // Anonymous callers and verifier-only members see the redacted snapshot;
+    // every other authenticated role keeps the private diagnostics.
+    let public = !auth.authenticated() || auth.verifier_only();
     match state
         .service()
         .cluster_live(

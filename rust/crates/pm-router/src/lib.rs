@@ -37,7 +37,10 @@ use axum::Router;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default presence window used by the live dashboard.
-pub const DEFAULT_ONLINE_WINDOW_SECONDS: f64 = 90.0;
+///
+/// Mirrors Python `service.get_cluster_live(online_window_seconds=300)`; the
+/// `90s` figure is the worker-stale threshold and must not drive presence.
+pub const DEFAULT_ONLINE_WINDOW_SECONDS: f64 = 300.0;
 
 /// Runtime flags the Python Host derives from its own configuration.
 ///
@@ -137,6 +140,7 @@ pub struct AppState {
     fallback: Option<Arc<dyn FallbackHandler>>,
     routes: BTreeSet<RouteGroup>,
     timeout: Duration,
+    fallback_timeout: Option<Duration>,
     flags: RuntimeFlags,
     host_started_at: Option<f64>,
     online_window_seconds: f64,
@@ -149,6 +153,7 @@ impl AppState {
             fallback: None,
             routes: RouteGroup::ALL.into_iter().collect(),
             timeout: DEFAULT_REQUEST_TIMEOUT,
+            fallback_timeout: None,
             flags: RuntimeFlags::default(),
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
@@ -170,6 +175,16 @@ impl AppState {
     /// Overrides the per-request deadline.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Overrides the deadline applied to requests forwarded to the Python Host.
+    ///
+    /// `None` leaves the fallback path without a router deadline so long `/mcp`
+    /// calls are not cut off mid-flight; the upstream client keeps its own
+    /// connect timeout.
+    pub fn with_fallback_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.fallback_timeout = timeout;
         self
     }
 
@@ -205,6 +220,20 @@ impl AppState {
 
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub fn fallback_timeout(&self) -> Option<Duration> {
+        self.fallback_timeout
+    }
+
+    /// True when this request is answered by a Rust handler instead of the
+    /// Python upstream proxy.
+    ///
+    /// Mirrors the routing in [`build_router`]: only `GET`/`HEAD` reach a read
+    /// handler, every other method already falls back.
+    pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
+        (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+            && self.routes.iter().any(|group| group.path() == path)
     }
 
     pub fn runtime_flags(&self) -> &RuntimeFlags {
@@ -637,6 +666,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cluster_live_view_follows_identity_not_the_query() {
+        let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+
+        // A prover without `?public=0` must still receive the private view.
+        let (status, _, body) =
+            call(app.clone(), request_with_token("/api/cluster/live", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["public"], false);
+
+        // Verifier-only members get the redacted snapshot, like Python.
+        let (status, _, body) =
+            call(app.clone(), request_with_token("/api/cluster/live", "verifier")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["public"], true);
+
+        // Anonymous callers keep the public view unless they ask to be private.
+        let (status, _, body) = call(app.clone(), request("/api/cluster/live")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["public"], true);
+        let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn cluster_live_maps_service_errors() {
         let service: Arc<dyn ReadService> = Arc::new(StubService {
             runtime_result: Ok(runtime_info()),
@@ -831,7 +884,7 @@ mod tests {
         let routes: BTreeSet<RouteGroup> = state().routes().clone();
         assert_eq!(routes, RouteGroup::ALL.into_iter().collect());
         assert_eq!(state().timeout(), std::time::Duration::from_secs(30));
-        assert!((state().online_window_seconds() - 90.0).abs() < f64::EPSILON);
+        assert!((state().online_window_seconds() - 300.0).abs() < f64::EPSILON);
         assert!(state().fallback().is_none());
     }
 }

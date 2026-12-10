@@ -32,9 +32,23 @@ pub async fn request_context(
         .unwrap_or_else(generate_request_id);
     let started = Instant::now();
 
-    let response = match tokio::time::timeout(state.timeout(), next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => ApiError::gateway_timeout("upstream_timeout").into_response(),
+    // Phase 1 read handlers keep the short deadline; the fallback proxy uses
+    // its own (possibly unbounded) deadline so long `/mcp` calls are not cut
+    // off mid-flight.
+    let native = state.serves_natively(request.method(), &path);
+    let deadline = if native {
+        Some(state.timeout())
+    } else {
+        state.fallback_timeout()
+    };
+
+    let response = match deadline {
+        Some(limit) => match tokio::time::timeout(limit, next.run(request)).await {
+            Ok(response) => response,
+            Err(_) if native => ApiError::service_unavailable("request_timeout").into_response(),
+            Err(_) => ApiError::bad_gateway("upstream_timeout").into_response(),
+        },
+        None => next.run(request).await,
     };
 
     tracing::debug!(

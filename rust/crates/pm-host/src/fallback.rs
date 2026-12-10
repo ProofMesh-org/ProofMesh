@@ -7,12 +7,13 @@
 //! body; hop-by-hop headers are dropped and redirects are not followed so 3xx
 //! semantics survive the extra hop.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_router::{ApiError, FallbackHandler};
 
@@ -91,6 +92,12 @@ impl Upstream {
         };
         if !raw_path.starts_with('/') {
             return Err("upstream path must be absolute".into());
+        }
+        // `//host/path` is a protocol-relative reference: an upstream is free to
+        // read the first segment as an authority. Reject it instead of silently
+        // collapsing the doubled slash.
+        if raw_path.starts_with("//") {
+            return Err("upstream path must not start with '//'".into());
         }
         let decoded = percent_decode_path(raw_path);
         if decoded.contains('\\') {
@@ -187,9 +194,10 @@ async fn forward(upstream: &Upstream, request: Request) -> Response {
         Err(_) => return ApiError::bad_request("invalid_method").into_response(),
     };
 
+    let request_drop = connection_drop_list(&parts.headers);
     let mut headers = HeaderMap::new();
     for (name, value) in parts.headers.iter() {
-        if forwardable_request_header(name) {
+        if forwardable_request_header_except(name, &request_drop) {
             headers.append(name.clone(), value.clone());
         }
     }
@@ -213,9 +221,10 @@ async fn forward(upstream: &Upstream, request: Request) -> Response {
 
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let response_drop = connection_drop_list(response.headers());
     let mut out_headers = HeaderMap::new();
     for (name, value) in response.headers().iter() {
-        if forwardable_response_header(name) {
+        if forwardable_response_header_except(name, &response_drop) {
             out_headers.append(name.clone(), value.clone());
         }
     }
@@ -228,15 +237,45 @@ async fn forward(upstream: &Upstream, request: Request) -> Response {
     forwarded
 }
 
+/// Header names listed by a `Connection` header for this hop (RFC 9110 §7.6.1).
+///
+/// [`HOP_BY_HOP`] is only the default set; a peer may declare additional
+/// per-hop fields that must not survive the extra hop.
+fn connection_drop_list(headers: &HeaderMap) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for value in headers.get_all(header::CONNECTION) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for token in text.split(',') {
+            let token = token.trim();
+            if !token.is_empty() {
+                names.insert(token.to_ascii_lowercase());
+            }
+        }
+    }
+    names
+}
+
 fn forwardable_request_header(name: &HeaderName) -> bool {
+    forwardable_request_header_except(name, &BTreeSet::new())
+}
+
+fn forwardable_request_header_except(name: &HeaderName, drop: &BTreeSet<String>) -> bool {
     let name = name.as_str();
-    !HOP_BY_HOP.contains(&name) && !matches!(name, "host" | "content-length" | "expect")
+    !HOP_BY_HOP.contains(&name)
+        && !drop.contains(name)
+        && !matches!(name, "host" | "content-length" | "expect")
 }
 
 /// `HeaderValue` already rejects CR/LF, so only framing headers need filtering.
 fn forwardable_response_header(name: &HeaderName) -> bool {
+    forwardable_response_header_except(name, &BTreeSet::new())
+}
+
+fn forwardable_response_header_except(name: &HeaderName, drop: &BTreeSet<String>) -> bool {
     let name = name.as_str();
-    !HOP_BY_HOP.contains(&name) && name != "content-length"
+    !HOP_BY_HOP.contains(&name) && !drop.contains(name) && name != "content-length"
 }
 
 #[cfg(test)]
@@ -301,13 +340,28 @@ mod tests {
                 "{escaped:?} must not escape the configured prefix"
             );
         }
-        // Protocol-relative input stays on the configured origin: the doubled
-        // slash is just a path segment here, not a new authority.
-        let doubled = upstream
-            .target("//attacker.example/x")
-            .expect("double slash stays on the upstream");
-        assert!(doubled.as_str().starts_with("http://127.0.0.1:8080/base/"));
+        // Protocol-relative references are rejected instead of being folded
+        // into a path segment.
+        assert!(upstream.target("//attacker.example/x").is_err());
         assert!(upstream.target("/api/tasks").is_ok());
+    }
+
+    #[test]
+    fn connection_header_adds_per_hop_drop_list() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONNECTION,
+            axum::http::HeaderValue::from_static("X-Trace, x-internal"),
+        );
+        let drop = connection_drop_list(&headers);
+        assert!(drop.contains("x-trace"));
+        assert!(drop.contains("x-internal"));
+        let trace = HeaderName::from_static("x-trace");
+        assert!(!forwardable_request_header_except(&trace, &drop));
+        assert!(!forwardable_response_header_except(&trace, &drop));
+        // Credential-bearing headers survive an unrelated drop list.
+        let cookie = HeaderName::from_static("cookie");
+        assert!(forwardable_request_header_except(&cookie, &drop));
     }
 
     #[test]
