@@ -82,10 +82,13 @@ impl RouteSelection {
                 )));
             }
         }
-        if keys.contains(&RouteKey::None) && keys.len() != 1 {
-            return Err(DomainError::BadRequest(
-                "none cannot be combined with Rust route keys".into(),
-            ));
+        if keys.contains(&RouteKey::None) {
+            if keys.len() != 1 {
+                return Err(DomainError::BadRequest(
+                    "none cannot be combined with Rust route keys".into(),
+                ));
+            }
+            return Ok(Self::none());
         }
         Ok(Self { keys })
     }
@@ -785,5 +788,9 @@ mod tests {
         }
         assert!(RouteSelection::from_config("health,health").is_err());
         assert!(RouteSelection::from_config("none,tasks").is_err());
+        assert_eq!(
+            RouteSelection::from_config("none").unwrap(),
+            RouteSelection::none()
+        );
     }
 }
