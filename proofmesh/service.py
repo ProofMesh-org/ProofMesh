@@ -3870,7 +3870,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def enqueue_verification_job(self, operation, node_id, agent_id, proof_body, helpers="",
                                  tokens_used=None, input_tokens=None, output_tokens=None, imports=None, *,
-                                 lease_epoch=None, submission_id=None, _resume_failed=False):
+                                 lease_epoch=None, submission_id=None):
         role, member, _ = _identity.get()
         if role not in ("planner", "prover", "admin"):
             raise PermissionError("participant role required")
@@ -3918,15 +3918,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 if existing["request_digest"] != submission.request_digest:
                     raise ValueError("SUBMISSION_CONFLICT: submission_id already used with different arguments")
                 row = self._sync_terminal_verification_job(conn, existing)
-                if _resume_failed and row["status"] == "FAILED" and not row["exception_type"]:
-                    result = json.loads(row["result_json"])
-                    if (result.get("verification_pending") or result.get("retryable")
-                            or result.get("execution_class") == "TRANSPORT"):
-                        self._owned(conn, node_id, agent_id, lease_epoch)
-                        submission.start(conn)
-                        row = conn.execute("""UPDATE public_verification_jobs SET status='QUEUED',
-                            request_json=?,result_json=NULL WHERE job_id=? RETURNING *""",
-                            (json.dumps(payload), row["job_id"])).fetchone()
+                if row["status"] == "FAILED" and not row["exception_type"] and self._resumable(row):
+                    self._owned(conn, node_id, agent_id, lease_epoch)
+                    submission.start(conn)
+                    row = conn.execute("""UPDATE public_verification_jobs SET status='QUEUED',
+                        request_json=?,result_json=NULL WHERE job_id=? RETURNING *""",
+                        (json.dumps(payload), row["job_id"])).fetchone()
             else:
                 prior = self._replay_submission(conn, submission)
                 node = self._node(conn, node_id) if prior is not None else self._owned(conn, node_id, agent_id, lease_epoch)
@@ -3981,6 +3978,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return bool(json.loads(row["result_json"]).get("verification_pending"))
 
     @staticmethod
+    def _resumable(row):
+        """A failed receipt that still invites another attempt for this submission."""
+        if not row["result_json"]:
+            return False
+        result = json.loads(row["result_json"])
+        return bool(result.get("verification_pending") or result.get("retryable")
+                    or result.get("execution_class") == "TRANSPORT")
+
+    @staticmethod
     def _latest_worker_job(conn, row):
         """The newest worker job behind a public job, including its stored verdict."""
         return conn.execute("""SELECT status,execution_class,result_json FROM verification_jobs
@@ -4017,6 +4023,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         result.pop("verification_pending", None)
         result.pop("environment_unavailable", None)
         result["ok"] = False
+        # Failure attribution describes a single attempt; the parked one is over.
+        for key in ("failure_stage", "failure_source"):
+            result.pop(key, None)
         if vjob["status"] == "DONE":
             # The worker did finish, but only the Host commit path writes the node and
             # the parked payload was dropped. The caller has to resubmit to collect it.
@@ -4024,11 +4033,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             result["counts_toward_job_outcome"] = False
             result["suggested_action"] = (
                 "Verification passed on a verifier worker after this receipt stopped waiting; "
-                "resubmit the same proof to commit the result."
+                "resubmit the same request to collect the result."
                 if verdict.get("ok") else
                 "Verification finished on a verifier worker after this receipt stopped waiting; "
-                "resubmit the same proof to collect the verdict."
+                "resubmit the same request to collect the verdict."
             )
+            # Keep the ENV_FAULT attribution that made the Host stop waiting, but replace
+            # the evidence with the attempt that actually produced the verdict.
+            for key in ("errors", "diagnostic", "lean_error_digest", "compiler_checked",
+                        "verifiable_fact", "backend", "resource_limits", "peak_rss_mb", "duration_ms",
+                        "queue_wait_ms", "container_startup_ms", "lean_compile_ms"):
+                if key in verdict:
+                    result[key] = verdict[key]
         else:
             result["execution_class"] = verdict.get("execution_class") or vjob["execution_class"]
             result["retryable"] = bool(verdict.get("retryable", False))
@@ -4038,15 +4054,42 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             )
             # Execution evidence must describe the attempt that actually ended, not the
             # parked one. Fields resolved above are excluded so this loop cannot undo a
-            # fallback with an empty worker value.
+            # fallback with an empty worker value. failure_stage/failure_source are not
+            # copied: stored verdicts never carry them (they live in provenance receipts).
             for key in ("resource_limits", "peak_rss_mb", "duration_ms", "queue_wait_ms",
-                        "container_startup_ms", "lean_compile_ms", "failure_stage", "failure_source",
-                        "compiler_checked", "verifiable_fact", "backend", "cache_hit"):
+                        "container_startup_ms", "lean_compile_ms", "compiler_checked",
+                        "verifiable_fact", "backend", "cache_hit"):
                 if key in verdict:
                     result[key] = verdict[key]
             for key in ("errors", "diagnostic", "lean_error_digest"):
                 if key in verdict:
                     result[key] = verdict[key]
+        # The draft budget is derived from the Host lease, not from the attempt, so a
+        # snapshot would describe the moment the receipt parked. Recompute it only while
+        # this receipt's own lease still holds the node: releasing clears the deadline
+        # columns, and a planner reservation reuses claimed_by/lease_expires_at without
+        # moving lease_epoch, so the epoch alone is not ownership. Note this applies to
+        # the sync path only; replay and submission receipts keep their own snapshot.
+        if "budget" in result:
+            node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (row["node_id"],)).fetchone()
+            now = time.time()
+            # Any other holder (release, reclaim, a planner reservation, or the same
+            # member claiming again under a new epoch) invalidates the old window; so
+            # does an expired lease that the reconciler has not swept yet.
+            held = (node is not None and node["status"] == "LEASED"
+                    and node["claimed_by"] == row["agent_id"]
+                    and node["lease_epoch"] == row["lease_epoch"]
+                    and (node["lease_expires_at"] or 0) > now)
+            deadline = None if node is None else (node["session_deadline_at"] or node["lease_expires_at"])
+            # A leased row always carries a deadline, so the second guard only covers a
+            # hand-edited row; it keeps session_budget away from None - float.
+            if held and deadline is not None:
+                result["budget"] = session_budget(node, now)
+            else:
+                result.pop("budget", None)
+        # Locations were parsed from the parked diagnostic and no longer match the
+        # verdict's errors; drop them instead of pointing clients at the wrong lines.
+        result.pop("diagnostic_locations", None)
         # A concurrent resubmission may have requeued the same public job between the
         # read above and this write; only replace the receipt we actually inspected.
         synced = conn.execute("""UPDATE public_verification_jobs SET result_json=?
@@ -4193,7 +4236,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds < math.inf:
             raise ValueError("wait_seconds must be a finite non-negative number")
         deadline = time.monotonic() + min(wait_seconds, 30)
-        job = self.enqueue_verification_job(operation, **args, _resume_failed=wait_seconds > 0)
+        job = self.enqueue_verification_job(operation, **args)
         if not wait_seconds:
             return job
         while True:

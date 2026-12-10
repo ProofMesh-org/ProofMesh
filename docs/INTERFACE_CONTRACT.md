@@ -135,3 +135,19 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色�
 - `GET /api/cluster/live` → `{"model_tiers_summary":{"sources":[…],"labels":{…},"descriptions":{…}},…}`
 
 成员/管理/Worker 端点示例与三仓 CI 脱敏样例为后续补充（需凭据与抓包）。
+
+## 9. 运行热点接口契约测试
+
+按[贡献指南](../CONTRIBUTING.md)设置 PostgreSQL 16 测试库后，运行下列命令。测试会在临时 schema 中创建示例任务和两个测试身份，在回环端口启动 Python Host，再通过 HTTP 检查本页的六个热点读接口。
+
+```sh
+python -m pytest -q --durations=1 tests/test_host_http_contract.py
+```
+
+验证另一个 Host 实现时，可复用同一脚本。测试 Host 需启用公开大屏和 API 鉴权。将专用的 Prover 成员令牌和 Verifier 令牌分别放入环境变量 `PROOFMESH_CONTRACT_MEMBER_TOKEN` 和 `PROOFMESH_CONTRACT_VERIFIER_TOKEN`，然后运行：
+
+```sh
+python scripts/check_host_contract.py --base-url http://127.0.0.1:8000
+```
+
+也可通过 `PROOFMESH_BASE_URL` 指定地址。传入 `--task-id <任务 ID>` 可额外核对同一条已知任务出现在成员任务列表和公开快照中。

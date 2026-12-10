@@ -105,5 +105,5 @@ The administrator settings panel already supports live `tier_overrides`. It now
 also accepts `member_tier_overrides`, for example
 `{"alice":{"step-5":"A"}}`. Exceptions use the authenticated member ID, apply to
 future claims (including exploration and decomposition), and do not rewrite old
-contribution attribution. Remove the entry to revoke it. Configure
-`--admin-settings-file` to persist changes across Host restarts.
+contribution attribution. Remove the entry to revoke it. The Host persists these overrides in PostgreSQL by default.
+Use `--admin-settings-file` for Host-specific file storage.

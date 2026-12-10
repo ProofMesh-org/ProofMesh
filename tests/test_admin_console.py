@@ -115,6 +115,7 @@ def test_invalid_roster_rejected_before_opening_database(tmp_path, monkeypatch, 
 
 def test_restart_cache_invalidation_and_persist_failure(tmp_path):
     path = tmp_path / "admin.json"
+    path.write_text(json.dumps({"advanced_worker_overrides": {"lead:test-worker": True}}))
     options = dict(admin_settings_file=path, public_dashboard=True, public_live_cache_seconds=30)
     keys, tokens = roster(lead="admin")
     cache = "public_live_cache_seconds"
@@ -483,3 +484,45 @@ def test_default_pg_settings_conflict_across_hosts(tmp_path):
             assert second.planner_priority_cap == 41
     with mock_service(path) as reopened, team_server(reopened, tokens):
         assert reopened.planner_priority_cap == 41
+
+
+def test_certificate_queue_and_submit_format_follow_admission_not_a_goldbach_flag(tmp_path):
+    """P2-1: the console must gate KProof on the live certificate queue.
+
+    The flag it used to read (``AdmissionPolicy.goldbach``) was removed, so the
+    "admission + certificate queue enabled -> KProof selectable" path has to come
+    from the queue itself; the per-Worker "advanced authorization" entry is gone
+    because the member ``trusted_verifier`` role plus the tier probes decide it.
+    """
+    from contextlib import closing
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from proofmesh.admin import AdminSettings
+    from proofmesh.db import ProofMeshDB
+    from proofmesh.service import ProofMeshService
+
+    policy = tmp_path / "admission.json"
+    policy.write_text(json.dumps({
+        "baseline": {"project_revision": "c" * 40, "lean_toolchain": "leanprover/lean4:v4.36.0",
+                     "lake_manifest_sha256": "d" * 64},
+        "probes": {"project": ["Mathlib"]},
+        "session_seconds": 3600,
+    }), encoding="utf-8")
+    with closing(ProofMeshDB(tmp_path / "board")) as db:
+        pool = RemoteVerifier(db, "lean", admission_policy=policy)
+        service = ProofMeshService(db, pool)
+        server = SimpleNamespace(public_live_cache_seconds=0, max_connections=64,
+                                 _public_live_lock=Lock(), _public_live_expires=0)
+        settings = AdminSettings(server, service)
+        assert "advanced_worker_overrides" not in settings.owners
+        assert settings.certificates_enabled is True
+        # No Goldbach flag anywhere: the queue being live is the whole gate.
+        assert settings.validate("goldbach_submit_format", "kproof") == "kproof"
+        with pytest.raises(ValueError, match="无效配置项"):
+            settings.update({"key": "advanced_worker_overrides", "value": True, "expected": False}, "admin")
+
+        pool.certificates = None
+        assert settings.certificates_enabled is False
+        with pytest.raises(ValueError, match="KProof"):
+            settings.validate("goldbach_submit_format", "kproof")

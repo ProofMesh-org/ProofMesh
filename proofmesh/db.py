@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import broadcasts, migrations
+from . import broadcasts, goldbach_policy, migrations
 from .attribution import canonical_member
 from .pg import (
     PG_HELPER_FUNCTIONS,
@@ -270,7 +270,8 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
             if env_fault_attempt_count(conn, job_id) < limit:
                 defer_verification(conn, job_id, result)
                 return result
-            reason = f"ENV_FAULT retry limit reached ({limit} attempts)"
+            reason = (f"ENV_FAULT retry limit reached ({limit} attempts); "
+                      "resubmit with a new submission_id or claim the node again")
             result.retryable = False
             # Defense in depth: a worker must not be able to park a terminal receipt.
             # The Host-side copy in service._sync_terminal_verification_job is what
@@ -372,6 +373,8 @@ class ProofMeshDB:
             # Ordered migrations for databases created by an older build; a fresh
             # schema already has the current DDL and survives them untouched.
             applied_migrations = migrations.apply_pending(conn)
+            if self.path is not None:
+                goldbach_policy.import_legacy_settings(conn, self.path)
             if applied_migrations:
                 # A migration may have reshaped a table a trigger references, so
                 # refresh the trigger definitions against the final shape.

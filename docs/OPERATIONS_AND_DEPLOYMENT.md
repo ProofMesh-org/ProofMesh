@@ -53,7 +53,7 @@ python -m proofmesh.github_auth --db "$PROOFMESH_DATABASE_URL" --github-id 12345
 | 协同探索启用权限 | Host / 课题负责人 / 无需审批 | `--exploration-access`，默认 Host，无需审批时具名新课题自动开启探索 |
 | 远程池每位成员的在途作业上限 | 1–256 | `PROOFMESH_MAX_INFLIGHT_JOBS_PER_MEMBER` |
 
-默认更改只影响当前 Host 进程。在现有启动命令中加入 `--admin-settings-file /var/lib/proofmesh/admin-settings.json` 可跨重启保留。每个 Host 使用独立的专用 JSON 文件，父目录需由服务账户控制并可写。Host 先载入常规配置，再应用文件中保存的覆盖值。切换到本地验证时保留远程池的覆盖值，重新启用远程模式后生效。文件写入失败时保留原配置。`--db` 离线工具和独立 Worker 读取各自的配置。
+Host 默认将面板覆盖值保存在 PostgreSQL，同一 schema 的 Host 会刷新这些设置。需要单机文件模式时可指定 `--admin-settings-file /var/lib/proofmesh/admin-settings.json`。文件的父目录需由服务账户控制并可写。Host 先载入常规配置，再应用保存的覆盖值。切换到本地验证时保留远程池的覆盖值，重新启用远程模式后生效。文件写入失败时保留原配置。`--db` 离线工具和独立 Worker 读取各自的配置。
 
 ### 即时调整和凭据轮换
 
@@ -74,7 +74,17 @@ python -m proofmesh.github_auth --db "$PROOFMESH_DATABASE_URL" --github-id 12345
 
 ### 重载部署配置
 
-需要调整部署参数时，用 `proofmesh-server --host-args-file /etc/proofmesh/host.args` 启动。参数文件每行一个参数或值，Host 服务账户需要读取权限。例如下面四行将节点租约设为 900 秒、本机编译并发设为 4。
+示例 systemd 单元从 `/etc/proofmesh/host.args` 加载参数。准备好 `/etc/proofmesh` 目录后，在仓库根目录以 root 执行下列命令，按需建立服务账户可读的参数文件。[参数文件示例](../deploy/host.args.example)
+
+```sh
+if [ ! -e /etc/proofmesh/host.args ] && [ ! -L /etc/proofmesh/host.args ]; then
+    install -o root -g proofmesh -m 0640 deploy/host.args.example /etc/proofmesh/host.args
+fi
+```
+
+模板选择 Lean 后端。如果升级时已有参数文件，沿用该文件，并把需要通过重载生效的既有命令行设置迁入其中。示例单元通过 `/etc/proofmesh/server.env` 读取 `PROOFMESH_DATABASE_URL`。默认成员文件为 `/etc/proofmesh/members.json`，可通过环境文件中的 `PROOFMESH_TOKENS_FILE` 设置路径。默认本地状态目录为 `/var/lib/proofmesh`。安装或修改单元文件后，执行 `systemctl daemon-reload`，再启动或重启服务以加载新的启动参数。
+
+手动启动时也可以传入 `proofmesh-server --host-args-file /etc/proofmesh/host.args`。参数文件每行一个参数或值，Host 服务账户需要读取权限。例如下面四行将节点租约设为 900 秒、本机编译并发设为 4。
 
 ```text
 --lease-ttl
@@ -178,7 +188,7 @@ proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-conc
 ```
 
 - L2 默认进入 `LONG` 队列，L1 和公理审计默认进入 `SHORT`。Host 可用 `PROOFMESH_LONG_SOURCE_BYTES` 或 `PROOFMESH_LONG_IMPORT_COUNT` 将达到阈值的作业归入 `LONG`，默认值 `0` 关闭对应阈值。Worker 可用 `--classes SHORT,LONG` 声明接收的队列，并用 `--reserve-short-slot` 为短作业保留一个并发槽。
-- 需要自动补建模块的可信节点可用 `--baseline-policy` 指定与 Host 一致的准入策略，并配置策略允许的本地 Docker 镜像。Worker 在基线内构建缺少的模块，验证产物后通过心跳更新库存。仅用于校验基线的节点可加 `--no-build`。Host 的 `PROOFMESH_BUILD_LEASE_TTL` 默认为 3600 秒。
+- 需要自动补建模块的可信节点可用 `--policy` 指定与 Host 一致的准入策略，并配置策略允许的本地 Docker 镜像。Worker 在基线内构建缺少的模块，验证产物后通过心跳更新库存。仅用于校验基线的节点可加 `--no-build`。Host 的 `PROOFMESH_BUILD_LEASE_TTL` 默认为 3600 秒。
 - Host 的 `PROOFMESH_AUTHORITATIVE_REPLICAS` 默认为 `1`。设为 `2` 后，正式校验需要两个不同成员在获准环境中独立完成。可用 `PROOFMESH_LEASE_COOLDOWN_SECONDS` 设置租约过期后节点的冷却时长，默认值为 `0`。管理员看板展示队列等待时间及构建诊断。
 - 小内存节点默认共用一个编译槽。若 Host 和 Worker 由独立的 systemd 单元运行，请在两个环境文件中将 `PROOFMESH_COMPILE_LOCK_PATH` 指到同一个可写的共享路径，避开各自的 `PrivateTmp`。Worker 可用内存低于 3 GiB 时停止领新作业，连续三次采样达到 3.5 GiB 后恢复。心跳和校验回执分别保留内存压力状态和编译内存证据。
 - 成员可用 `proofmesh-client verifiers --url "$BASE"` 或看板查看节点状态、槽位与排队数。远程 L2 需 Host 加 `--remote-l2`，且至少一台可信 Worker 配置预装镜像 `PROOFMESH_L2_IMAGE`。[独立验证节点指南](ROLE_GUIDES.md#独立验证节点)
@@ -187,14 +197,14 @@ proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-conc
 
 Lean Host 默认读取数据库旁的 `trusted_modules.json`，也可用 `--trusted-module-registry` 指定路径。扩展导入需要预先通过运维侧 `proofmesh audit-module MODULE --project DIR --baseline-id ID --profile basic|heavy --registry trusted_modules.json --artifact-dir DIR`。任务冻结已审计的传递依赖和签名索引。保留历史任务引用的产物目录，并让 Host 服务账号读取该目录及清单。
 
-构建 `heavy` 镜像时，用 `--target heavy --build-context prewarmed=DIR` 提供按 Lean 模块路径排列的审计产物及配套文件。Host 策略的 `image_profiles` 以获准镜像的完整 OCI 摘要为键，值包含 `profile`、`baseline_id` 和 `prewarmed_modules`，其中模块条目采用 `MODULE@build_sha256`。设置 `image_profiles_version: 1`，并在 `worker_bindings` 中以 Worker ID 绑定 `member_id`、L1 `image` 和可选的 `l2_image`。Worker 通过 `--baseline-policy` 加载对应的基线策略。
+构建 `heavy` 镜像时，用 `--target heavy --build-context prewarmed=DIR` 提供按 Lean 模块路径排列的审计产物及配套文件。准入策略只声明 `baseline`、`probes` 与 `session_seconds`：heavy 授权由 Worker 上报的 tier 加探针证据推导，不再有按镜像摘要的 `image_profiles` 或按 Worker ID 的 `worker_bindings`。Worker 通过 `--baseline-policy`（等价环境变量 `PROOFMESH_WORKER_BASELINE_POLICY`）加载同一份基线策略。
 
 ```sh
 proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
 proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --backend lean --only-own
 ```
 
-- `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_image`、`l1_memory_limit`、`unsafe_host_l1` 等字段（CLI 参数优先于配置文件）。
+- `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_memory_limit`、`tier`、`sandbox_external` 等字段（CLI 参数优先于配置文件）。
 
 ### Verifier 节点自检与冷静期
 
@@ -212,7 +222,7 @@ Lean Worker 在首次领单前完成 Host 发放的探针轮次，后续在空�
 
 环境故障耗尽即时重试预算时，作业继续排队，调用方收到 `ENV_FAULT` 和等待验证容量的提示。原作业由兼容的新机器，或有有效恢复信号的原机器接手。容量界面显示 `ENV_FAULT_RETRY_DEFERRED`。作业恢复后可重试原领题或提交请求。证明状态仍由服务层按当前版本与租约写回，环境诊断不计入作业判定、成员失败或负缓存。
 
-环境故障达到 `max(PROOFMESH_MAX_ENV_FAULT_ATTEMPTS, 作业的 max_attempts)` 上限时作业以 `FAILED` 终止。可写连接上的 `get_verification_job` 或同一 submission 的重提交会把已停下的 worker 终态同步进公开回执：失败类终态清除 `verification_pending` 与 `environment_unavailable` 并照抄执行轴字段；worker 在 Host 放弃等待之后才跑完时，回执改为要求重新提交以落地结果。只读连接不做同步，回执可能滞后。`retryable` 表示同一请求值得再试；租约失效类故障仍需重新领题。
+环境故障达到 `max(PROOFMESH_MAX_ENV_FAULT_ATTEMPTS, 底层作业的 max_attempts)` 上限时底层 worker 作业以 `FAILED` 终止；`public_verification_jobs` 的回执在 Host 停止等待时就已经是 `FAILED`。可写连接上的 `get_verification_job` 或同一 submission 的重提交会把已停下的 worker 终态同步进公开回执：失败类终态清除 `verification_pending` 与 `environment_unavailable`、丢弃上一次尝试的 `failure_stage`，并照抄本次执行的证据字段；worker 在 Host 放弃等待之后才跑完时，回执按判定结果提示重新提交以落地结果，同步同时把 `submission_attempts` 置为 `FAILED`。只读连接（`cli` 的报告命令）不做同步，回执可能滞后。回执仍可重试（`verification_pending`、`retryable` 或 `TRANSPORT`）时，同一 submission 的重提交——包括不带 `wait_seconds` 的异步入口——会重新入队；租约已失效时重提交会要求重新领题，或改用新的 `submission_id`。
 
 | Host 启动环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -282,14 +292,14 @@ sha256sum "$LAKE_PROJECT/lake-manifest.json"
 
 ```sh
 proofmesh serve --verifier-mode remote --verifier-backend lean --verifier-admission-policy policy.json
-proofmesh verifier-worker --url "$BASE" --admission auto
+proofmesh verifier-worker --url "$BASE" --admission
 ```
 
-准入 Worker 验证镜像摘要、项目版本标签、工具链与锁文件，再编译策略中的每组导入。修改探针定义后，Worker 会用新基线重新准入。该模式提供共享草稿验证。正式提交及公理审计由部署者运行的受信 Worker 处理，可给其配置同一个镜像的摘要作为 `--l1-image`，需要 L2 时同样配置 `--l2-image`。高级档和 KProof 取件由下文的 Goldbach 策略提供。
+准入 Worker **就地**验证工具链与锁文件、编译策略中的每组导入，并向 Host 交回 Host 下发的一次性挑战证据（nonce、探针摘要、`reported_toolchain`）；Host 只接受未过期、绑定同一 Worker/`baseline_id`/`tier` 且工具链一致的回报，重放与伪造一律拒绝。修改探针定义后，Worker 会用新基线重新准入。该模式提供共享草稿验证。正式提交及公理审计由部署者运行的受信 Worker 处理，可用 `--tier heavy` 启动以领取 L2 与证书作业。
 
-### Goldbach 团队基线与三档准入
+### Goldbach 团队基线与 tier 准入
 
-个人 Verifier 沿用本人草稿权限。普通档加入后可领取团队草稿。高级档还需管理员在 `advanced_workers` 中为该成员授权指定 Worker ID，并通过整题证书探针。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
+个人 Verifier 沿用本人草稿权限。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
 
 1. 从 Goldbach 的公开检出按提交导出干净的 `lean/` 构建上下文。启用 Goldbach 构建时，[Verifier Dockerfile](../deploy/Dockerfile.verifier) 校验 Lean 版本与 Lake 锁文件，预热 Mathlib，构建官方 `grh_show_term` 的 `GRH` 目标及 `checklemma`。需要的公开社区模块通过空格分隔的 `COMMUNITY_TARGETS` 随团队镜像预编译。Linux amd64 和 arm64 使用对应的 Lean 发布校验和。
 
@@ -310,13 +320,11 @@ proofmesh verifier-worker --url "$BASE" --admission auto
    ```json
    {
      "baseline": {
-       "goldbach_commit": "f263fa63d449482a60eb500b9623e9f5503390fd",
+       "project_revision": "f263fa63d449482a60eb500b9623e9f5503390fd",
        "lean_toolchain": "leanprover/lean4:v4.36.0",
        "lake_manifest_sha256": "417bd1396920d57f7b887c0716a110ab4cab2e66302f5f5537136009168628d0"
      },
-     "images": ["registry.example/team/proofmesh@sha256:0000000000000000000000000000000000000000000000000000000000000000"],
-     "revoked_images": [],
-     "advanced_workers": {"exporter": ["exporter-box"]},
+     "probes": {"project": ["Mathlib"], "grh": ["Main", "Statements"], "community": ["Conjectures.Demo"]},
      "session_seconds": 3600
    }
    ```
@@ -325,23 +333,25 @@ proofmesh verifier-worker --url "$BASE" --admission auto
 
    ```sh
    proofmesh verifier-worker --url "$BASE" --worker-id member-box --backend lean \
-     --l1-sandbox docker --l1-image "$TEAM_IMAGE_DIGEST" --admission shared
-   proofmesh verifier-check generated.lean --image "$TEAM_IMAGE_DIGEST" --draft
+     --sandbox-external --tier heavy --admission
+   proofmesh verifier-check generated.lean --sandbox-external --draft
    ```
 
-   部署支持 `--admission auto` 的 Worker 后，可从新版邀请页复制命令，或直接运行：
+   `verifier-check` 默认沿用 Worker 的 L1 沙箱（Linux 上的 bwrap）；只有在容器/VM 外层已经是沙箱时才加 `--sandbox-external`，此时 Lean 以宿主进程就地编译。`--image` 已降级为惰性元数据。
+
+   部署支持 `--admission` 的 Worker 后，可从新版邀请页复制命令，或直接运行：
 
    ```sh
-   proofmesh verifier-worker --url "$BASE" --admission auto
+   proofmesh verifier-worker --url "$BASE" --admission
    ```
 
    启动时如果 Host 暂时返回 HTTP 503，或连接被拒绝、超时，Worker 会退避重试准入。按 Ctrl+C 可停止等待。
 
-   启动器使用 Verifier 令牌和 Host 批准的镜像，默认给本机实例生成随机身份并持久化到 `~/.config/proofmesh/verifier.instance-id`。同机运行多个实例时，用 `--instance-file` 为每个实例指定不同的文件；容器重启时保留各自的文件。需要沿用已有授权时传入原来的 `--worker-id`。节点以普通档加入。管理员在 **远程验证节点** 表格中选中该机器，点击 **设为高级**。在线的 auto Worker 下次刷新授权时自动执行额外的 KProof 探针，面板从 **已授权 · 待探针** 变为 **高级 · 已准入**。高级探针失败或准入窗口过短时，auto Worker 继续用普通档验证，并定期重试升级。撤销立即停止该实例的证书权限。Host 配置 `--admin-settings-file` 可在重启后保留面板授权。
+   启动器使用 Verifier 令牌，默认给本机实例生成随机身份并持久化到 `~/.config/proofmesh/verifier.instance-id`。同机运行多个实例时，用 `--instance-file` 为每个实例指定不同的文件；容器重启时保留各自的文件。需要沿用已有授权时传入原来的 `--worker-id`。节点以 `basic` 档加入。升级到 `heavy` 不再是管理员按 Worker ID 逐个点授权：按成员授予 `trusted_verifier` 角色（或直接用 `--tier heavy --admission` 启动），Worker 领单前自行通过 L2 预检与整题证书探针，Host 只接受绑定该 Worker、基线与 tier 的一次性挑战证据。探针失败或准入窗口过短时，Worker 继续用 `basic` 档验证并定期重试升级；证书权限随会话到期自动失效。
 
-   运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --admission advanced --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
+   运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --tier heavy --admission --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。证书导出与 L1/L2 走同一个编译域：同一把编译锁、同一组槽位、同样的 `-M`/`-j` 与沙箱，不再裸跑 `run_compiler`。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
 
-更新策略时以原子替换文件的方式发布新基线和镜像列表，新认领要重新探针。自动选镜像的 Worker 在旧镜像被移出批准列表后先停止领新任务，等在途任务结束，再用新镜像重新准入。显式指定镜像的 Worker 沿用原配置。有效的旧租约可按原基线收尾。把镜像明确加入 `revoked_images` 会立即拒绝其会话的认领、续租和写回。面板授权优先于策略文件的 `advanced_workers`，按成员和 Worker ID 生效。探针基于成员宿主机诚实这一假设，用于发现配置错误。
+更新策略时以原子替换文件的方式发布新基线，新认领要重新探针。旧的 `images`、`revoked_images`、`advanced_workers`、`image_profiles` 字段在下个大版本前仍被接受，但**已不参与授权**（加载时打 deprecation warning）。镜像由部署方构建，Worker 跑在镜像内，运行期不再需要 Docker socket；有效的旧租约可按原基线收尾。探针基于成员宿主机如实执行这一假设，Host 下发的一次性挑战使其结果不可重放。
 
 ### 整题证书取件
 
@@ -357,7 +367,7 @@ proofmesh-client certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
 
 ### Goldbach 拆题导入与自动提交
 
-用独立的 POSIX 网关运行 `proofmesh goldbach-gateway`。每台 Host 配一个网关和一个持久化的私有状态目录。网关需要 Git、已授权的 GitHub CLI、当前官方仓库的可信检出，以及可访问 Host 的管理员令牌。先以网关的系统用户完成目标账号的 `gh auth login` 和官方 `python tools/goldbach.py auth`。舰队凭证（如有）按官方约定通过环境变量传入。Host 可用 `--admin-settings-file` 持久化面板选项。
+用独立的 POSIX 网关运行 `proofmesh goldbach-gateway`。每台 Host 配一个网关和一个持久化的私有状态目录。网关需要 Git、已授权的 GitHub CLI、当前官方仓库的可信检出，以及可访问 Host 的管理员令牌。先以网关的系统用户完成目标账号的 `gh auth login` 和官方 `python tools/goldbach.py auth`。舰队凭证（如有）按官方约定通过环境变量传入。升级 Host 时沿用原 `--state-dir`，首次可写启动时会将原有的 Goldbach 候选池和选题策略导入 PostgreSQL。候选池和策略各自以数据库中已有的值为准。
 
 在网关环境中设置 `PROOFMESH_TOKEN`、`PROOFMESH_URL`、`GOLDBACH_CHECKOUT` 和 `GATEWAY_STATE`。状态目录应位于项目检出之外，权限为 0700。网关分页读取各分站的 `/api/tasks` 活跃题台，用官方清单、发布版本的 Git 登记和公开详情补齐题面。人工非 cut 题可直接入库。标记为 `generated=true` 或题号含 `-cut-` 的派生题须有整数 `depth ≥ 2`。同步前先核对既有任务的冻结命题、模块、导入和共享前置代码。契约冲突或详情获取失败时，网关报告题号，保留该任务的派发设置。
 
@@ -446,8 +456,8 @@ Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/
 ## 团队部署与 Goldbach 协作边界
 
 - systemd、Caddy 与 L2 Docker 镜像模板位于 [deploy/](../deploy/)；反代场景下建议配置 `--trust-proxy-hops` 并先配置凭据再暴露公网端口。
-- **Caddy 模板**：`deploy/Caddyfile.example` 为 `/api/cluster/live` 和 `/api/verifiers` 启用 Zstandard 和 gzip 压缩。模板不改写转发头，因为 Caddy 默认就忽略客户端自带的 `X-Forwarded-*` 值并按自己的判断重设，伪造来源 IP 无法穿透。`--trust-proxy-hops` 应等于 Host 前实际可信的代理层数：仅 Caddy 时取 1，不确定时取 0（退化为回环地址，兑换限流共用一个桶）；前面还有 CDN 或其他代理时，用全局 `trusted_proxies` 声明这些网段并把跳数提高到链条长度。Caddy 标准构建没有限流指令，边缘限流需要带 `rate_limit` 模块的构建或在 Caddy 之前做。
-- **协调服务单元**：`deploy/proofmesh.service.example` 与 worker 单元使用同一套加固（`ProtectSystem=strict` 配合 `ReadWritePaths=/var/lib/proofmesh`，令牌文件所在 `/etc/proofmesh` 保持只读可读）。若启用 `--l1-sandbox docker` 或 `--remote-l2`，还需像 worker 单元那样设置 `Environment=TMPDIR=/var/lib/proofmesh`：Docker 在守护进程命名空间解析 bind mount，看不到 `PrivateTmp` 里的路径。
+- **Caddy 模板**：`deploy/Caddyfile.example` 为 `/api/cluster/live` 和 `/api/verifiers` 启用 Zstandard 和 gzip 压缩。站点对 `/metrics` 返回 404。本机采集器可访问 `http://127.0.0.1:8765/metrics`，Host 启用鉴权时使用管理员凭据。模板不改写转发头，因为 Caddy 默认就忽略客户端自带的 `X-Forwarded-*` 值并按自己的判断重设，伪造来源 IP 无法穿透。`--trust-proxy-hops` 应等于 Host 前实际可信的代理层数。仅 Caddy 一层时在 `host.args` 加入 `--trust-proxy-hops=1`。不确定时取 0（退化为回环地址，兑换限流共用一个桶）。前面还有 CDN 或其他代理时，用全局 `trusted_proxies` 声明这些网段并把跳数提高到链条长度。Caddy 标准构建没有限流指令，边缘限流需要带 `rate_limit` 模块的构建或在 Caddy 之前做。
+- **协调服务单元**：`deploy/proofmesh.service.example` 与 worker 单元使用同一套加固（`ProtectSystem=strict` 配合 `ReadWritePaths=/var/lib/proofmesh`，令牌文件所在 `/etc/proofmesh` 保持只读可读）。Host 等待网络在线，本机 `postgresql.service` 也在启动时，Host 会等该单元启动完成。若要让 Host 同时启动本机数据库，在 systemd drop-in 中增加 `Wants=postgresql.service`，并按实际服务名配置依赖和启动顺序。若启用 `--l1-sandbox docker` 或 `--remote-l2`，模板通过 `Environment=TMPDIR=/var/lib/proofmesh` 将验证源码放在 Docker 守护进程可见的路径。
 - **构建 verifier 镜像**：`deploy/Dockerfile.verifier` 用 `sha256sum -c` 校验 Lean 发行包。默认哈希对应 `LEAN_VERSION=4.36.0` 的 GitHub 发布资产 digest；换版本时必须同时传 `--build-arg LEAN_SHA256=<digest>`，否则校验失败即构建失败。digest 可从 `https://api.github.com/repos/leanprover/lean4/releases/tags/v<版本>` 的资产 `digest` 字段或你信任的发布渠道取得。
 - **构建上下文**：Docker 只读取**上下文根目录**的 `.dockerignore`。仓库根的 `.dockerignore` 仅在上下文是本仓库时生效；`docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"` 的上下文是外部 Lake 项目，请把同名文件放进 `$PUBLIC_LAKE_CONTEXT/` 并按项目需要调整（尤其确认是否要保留 `.lake/`），否则 `.git`、本地 `*.sqlite3`、令牌文件与 `.venv` 都会被 `COPY . .` 烘进镜像。
 - 网关使用 Planner 令牌导入真实题目（导入器仅提取 gap ID、模块、命题与导入，支持 `--skeleton skeleton.json`）：

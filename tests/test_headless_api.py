@@ -1,11 +1,14 @@
 """Contract and smoke tests for headless ProofMesh Engine general-purpose APIs."""
 
+import hashlib
 import json
 import tempfile
 import threading
 import unittest
+import zipapp
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
 
@@ -36,7 +39,7 @@ def _request(url, *, method="GET", headers=None, payload=None):
 
 class HeadlessApiContractTests(unittest.TestCase):
     def _start_server(self, *, token=None, public_dashboard=True,
-                      cors_origins=None, client_artifacts_dir=None, metacognition=False):
+                      cors_origins=None, client_artifacts_dir=None, metacognition=False, origin=None):
         schema_ctx = temporary_schema(prefix="pm_headless")
         dsn, schema = schema_ctx.__enter__()
         try:
@@ -51,6 +54,7 @@ class HeadlessApiContractTests(unittest.TestCase):
                 public_dashboard=public_dashboard,
                 cors_origins=cors_origins,
                 client_artifacts_dir=client_artifacts_dir,
+                origin=origin,
             )
             thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             thread.start()
@@ -190,28 +194,56 @@ class HeadlessApiContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             artifacts = Path(tmp, "artifacts")
             artifacts.mkdir()
-            (artifacts / "install.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-            (artifacts / "client.pyz").write_bytes(b"PK\x03\x04dummy")
-            (artifacts / "client.pyz.sha256").write_text("deadbeef  client.pyz\n", encoding="utf-8")
+            origin = "https://proofmesh.example.test"
+            shell_template = '#!/bin/sh\nhost="__ORIGIN__"\n'
+            powershell_template = '$hostUrl = "__ORIGIN__"\n'
+            (artifacts / "install.sh").write_text(shell_template, encoding="utf-8")
 
-            schema_ctx, db, httpd, thread, base = self._start_server(client_artifacts_dir=artifacts)
+            source = Path(tmp, "client")
+            source.mkdir()
+            (source / "__main__.py").write_text('print("fixture client")\n', encoding="utf-8")
+            bundle = artifacts / "client.pyz"
+            zipapp.create_archive(source, bundle)
+            bundle_bytes = bundle.read_bytes()
+            # The Client bundle publishes a bare digest for both installers.
+            checksum = hashlib.sha256(bundle_bytes).hexdigest() + "\n"
+            (artifacts / "client.pyz.sha256").write_text(checksum, encoding="ascii", newline="\n")
+
+            with patch.dict("os.environ", {
+                "PROOFMESH_GITHUB_CLIENT_ID": "fixture",
+                "PROOFMESH_GITHUB_CLIENT_SECRET": "fixture",
+            }):
+                schema_ctx, db, httpd, thread, base = self._start_server(
+                    client_artifacts_dir=artifacts, origin=origin,
+                )
             try:
                 status, _, raw = _request(base + "/api/runtime")
                 self.assertEqual(status, 200)
                 self.assertTrue(json.loads(raw)["client_artifacts_hosted"])
 
-                status, headers, raw = _request(base + "/install.sh")
-                self.assertEqual(status, 200)
-                self.assertIn("text/plain", headers.get("Content-Type", ""))
-                self.assertIn(b"echo ok", raw)
+                status, headers, raw = _request(base + "/install.ps1")
+                self.assertEqual(status, 404)
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                self.assertIn("error", json.loads(raw))
 
-                status, headers, raw = _request(base + "/client.pyz")
+                (artifacts / "install.ps1").write_text(powershell_template, encoding="utf-8")
+                for name, template in (("install.sh", shell_template), ("install.ps1", powershell_template)):
+                    with self.subTest(installer=name):
+                        status, headers, raw = _request(f"{base}/{name}")
+                        self.assertEqual(status, 200)
+                        self.assertIn("text/plain", headers.get("Content-Type", ""))
+                        self.assertEqual(raw.decode("utf-8"), template.replace("__ORIGIN__", origin))
+
+                status, headers, downloaded_bundle = _request(base + "/client.pyz")
                 self.assertEqual(status, 200)
                 self.assertEqual(headers.get("Content-Type"), "application/octet-stream")
-                self.assertEqual(raw, b"PK\x03\x04dummy")
+                self.assertEqual(downloaded_bundle, bundle_bytes)
 
-                status, _, _ = _request(base + "/install.ps1")
-                self.assertEqual(status, 404)
+                status, headers, raw = _request(base + "/client.pyz.sha256")
+                self.assertEqual(status, 200)
+                self.assertIn("text/plain", headers.get("Content-Type", ""))
+                downloaded_hash = hashlib.sha256(downloaded_bundle).hexdigest()
+                self.assertEqual(raw.decode("ascii"), downloaded_hash + "\n")
 
                 # Maintenance state (stored in PostgreSQL) returns JSON 503 even with Accept: text/html
                 set_maintenance_state(db, True)

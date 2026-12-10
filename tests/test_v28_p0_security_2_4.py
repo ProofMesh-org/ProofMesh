@@ -15,7 +15,7 @@ from proofmesh.guard import check_lean_source
 from proofmesh.local_config import CACHE_ENV, build_lean_env
 from proofmesh.rpc import dispatch, tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as, spotlight_untrusted
-from proofmesh.verifier import Verifier, build_l1_bwrap_command, build_l1_docker_command
+from proofmesh.verifier import Verifier, build_l1_bwrap_command
 
 
 def peer_value(value):
@@ -50,12 +50,6 @@ def test_lean_env(tmp_path):
 
 def test_sandbox_commands_and_gate(tmp_path, monkeypatch):
     source = tmp_path / "test.lean"
-    cmd = build_l1_docker_command(source, "pinned", timeout=23, memory="12g", cpus=2, pids_limit=32)
-    for option, value in (("--network", "none"), ("--memory", "12g"), ("--memory-swap", "12g"),
-                          ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges"), ("--pids-limit", "32"),
-                          ("--user", "1000:1000"), ("--ulimit", "fsize=67108864:67108864")):
-        assert cmd[cmd.index(option) + 1] == value
-    assert "--read-only" in cmd and "--pull=never" in cmd and "--threads=2" in cmd
     if sys.platform.startswith("linux"):
         cmd = build_l1_bwrap_command(source, lean_bin=None, project_dir=None, memory="6g", pids_limit=32,
                                      use_systemd_scope=False)
@@ -65,18 +59,19 @@ def test_sandbox_commands_and_gate(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(shutil, "which", lambda *args, **kw: None)
         for mode in ("auto", "none"):
-            with pytest.raises(ValueError, match="unsandboxed L1 requires --unsafe-host-l1"):
+            with pytest.raises(ValueError, match="unsandboxed L1 requires --sandbox-external"):
                 Verifier("lean", l1_sandbox=mode, require_l1_sandbox=True)
             assert Verifier("lean", l1_sandbox=mode, unsafe_host_l1=True).active_sandbox == "none"
-        for mode in ("docker", "bwrap"):
-            with pytest.raises(ValueError, match=mode):
-                Verifier("lean", l1_sandbox=mode)
+        with pytest.raises(ValueError, match="docker was removed"):
+            Verifier("lean", l1_sandbox="docker")
+        with pytest.raises(ValueError, match="bwrap"):
+            Verifier("lean", l1_sandbox="bwrap")
         for invalid in ("8", "0m", "8GB", "-1g"):
             with pytest.raises(ValueError, match="l1_memory_limit"):
                 Verifier("lean", l1_memory_limit=invalid)
 
     options = ["--no-auto-discover", "--l1-sandbox", "none"]
-    with pytest.raises(ValueError, match="unsandboxed L1 requires --unsafe-host-l1"):
+    with pytest.raises(ValueError, match="--sandbox-external"):
         server.main(["--db", str(tmp_path / "board.db"), "--verifier-backend", "lean",
                      "--public-dashboard", *options])
     with pytest.raises(SystemExit) as exc:
@@ -165,7 +160,7 @@ def test_approval_catalog_and_dispatch():
 
 
 def test_l1_sandbox_timeout_invariant_for_small_and_large_budgets(tmp_path, monkeypatch):
-    """Inner timeout + kill-after must always finish strictly before outer subprocess timeout."""
+    """In-place compiles pass the configured budget straight to the process wait."""
     calls = []
 
     def fake_run(cmd, *, output, **kwargs):
@@ -174,36 +169,21 @@ def test_l1_sandbox_timeout_invariant_for_small_and_large_budgets(tmp_path, monk
 
     monkeypatch.setattr(
         shutil, "which",
-        lambda name, *a, **kw: "/usr/bin/" + name if name in ("docker", "bwrap", "timeout") else None,
+        lambda name, *a, **kw: "/usr/bin/" + name if name in ("bwrap", "timeout") else None,
     )
     monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
 
     for l1_timeout in [1, 2, 3, 5, 10, 11, 15, 30, 100, 180]:
-        verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="docker", l1_image="pinned:l1",
+        verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True,
                             l1_timeout=l1_timeout)
         result = verifier.verify("theorem goal : True := by trivial", "theorem goal : True", allow_sorry=True)
         (cmd, kwargs), = calls
         calls.clear()
         assert not result.ok and "exit 137" in result.diagnostic
-        assert kwargs["local"] is False and kwargs["temp_home"].name == "home"
-        kill_flag = next(arg for arg in cmd if arg.startswith("--kill-after="))
-        kill_after = int(kill_flag.split("=", 1)[1])
-        inner_timeout = int(cmd[cmd.index(kill_flag) + 1])
-        outer_timeout = kwargs["timeout"]
-        assert inner_timeout >= 1 and kill_after >= 1
-        assert inner_timeout + kill_after < outer_timeout, l1_timeout
-        if l1_timeout == 100:
-            assert (inner_timeout, kill_after, outer_timeout) == (90, 5, 100)
-        if l1_timeout >= 3:
-            assert outer_timeout == l1_timeout
-        if l1_timeout >= 11:
-            assert outer_timeout - (inner_timeout + kill_after) >= 3
-
-        bwrap_cmd = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
-                                           memory="6g", pids_limit=32, timeout=inner_timeout,
-                                           kill_after=kill_after, use_systemd_scope=False)
-        assert f"--kill-after={kill_after}" in bwrap_cmd
-        assert bwrap_cmd[bwrap_cmd.index(f"--kill-after={kill_after}") + 1] == str(inner_timeout)
+        assert kwargs["local"] is True and kwargs["temp_home"].name == "home"
+        assert kwargs["timeout"] == l1_timeout
+        assert cmd[:3] == ["lake", "env", "lean"] and "-M" in cmd and "-j" in cmd
+        assert all(not arg.startswith("--kill-after=") for arg in cmd)
 
     bwrap = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
                                    memory="6g", pids_limit=32, timeout=85, kill_after=5, use_systemd_scope=False)
@@ -237,9 +217,6 @@ def test_l1_commands_bound_lean_threads(tmp_path, monkeypatch):
     overlay = tmp_path / "overlay"
     overlay.mkdir()
 
-    docker_cmd = build_l1_docker_command(source, "pinned", timeout=23, memory="6g", cpus=3, pids_limit=32)
-    assert "--threads=3" in docker_cmd
-
     if sys.platform.startswith("linux"):
         bwrap_cmd = build_l1_bwrap_command(source, lean_bin=None, project_dir=None, memory="6g",
                                            pids_limit=32, cpus=1, use_systemd_scope=False)
@@ -260,4 +237,7 @@ def test_l1_commands_bound_lean_threads(tmp_path, monkeypatch):
     verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", l1_cpus=1, unsafe_host_l1=True)
     res = verifier.verify("theorem goal : True :=\n  by trivial\n", "theorem goal : True", allow_sorry=False)
     assert res.ok and res.compiler_checked
-    assert "--threads=1" in seen_cmds[0]
+    limits = verifier.slot_limits(False)
+    assert seen_cmds[0][seen_cmds[0].index("-M") + 1] == str(limits["memory_mb"])
+    assert seen_cmds[0][seen_cmds[0].index("-j") + 1] == str(limits["threads"])
+    assert limits["memory_mb"] == int(8 * 1024 * 0.85)

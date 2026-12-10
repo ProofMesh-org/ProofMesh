@@ -79,6 +79,7 @@ ON failure_aggregates(task_id,status,updated_at DESC);
 );
 CREATE INDEX IF NOT EXISTS exploration_decision_events ON exploration_events(decision_id,event_id);
 CREATE INDEX IF NOT EXISTS exploration_timeline ON exploration_events(work_id,event_id);
+CREATE INDEX IF NOT EXISTS exploration_claim_attribution ON exploration_events(work_id,epoch) WHERE kind='claimed';
 CREATE INDEX IF NOT EXISTS exploration_delivery ON exploration_events(target_work,event_id);
 """,
 )

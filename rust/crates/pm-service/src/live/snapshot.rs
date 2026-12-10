@@ -1,0 +1,336 @@
+use super::*;
+use pm_domain::ClusterLiveRaw;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone)]
+pub struct LiveSnapshot {
+    pub payload: Value,
+    pub etag: String,
+}
+pub(super) struct Window {
+    pub now: f64,
+    pub started: f64,
+    pub seconds: f64,
+    pub public: bool,
+}
+
+pub(super) fn project<R, S: SystemRepository>(
+    svc: &LiveService<R, S>,
+    raw: ClusterLiveRaw,
+    tasks: Vec<Value>,
+    window: Window,
+) -> Result<Value, DomainError> {
+    let Window {
+        now,
+        started,
+        seconds,
+        public,
+    } = window;
+    let runtime = svc.runtime()?;
+    let mut planners = vec![];
+    let mut planner_ids = BTreeSet::new();
+    let mut provers = BTreeMap::new();
+    for p in &raw.presence {
+        if p.roles.iter().any(|r| r == "planner") {
+            planner_ids.insert(p.member_key.clone());
+            planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":p.last_action}));
+        }
+        if p.roles.iter().any(|r| r == "prover") {
+            provers.insert(p.member_key.clone(),json!({"member":p.member_key,"last_seen_at":p.last_seen_at,"last_action":p.last_action,"harness":p.harness,"model_id":p.model_id,"leased_nodes":0}));
+        }
+    }
+    for lease in &raw.active_leases {
+        if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
+            let member = owner.split(':').next().unwrap_or(owner).trim();
+            let p=provers.entry(member.into()).or_insert_with(||json!({"member":member,"last_seen_at":lease.last_seen_at,"last_action":lease.last_action,"model_id":lease.model_id,"harness":lease.harness,"leased_nodes":0}));
+            p["leased_nodes"] = json!(p["leased_nodes"].as_i64().unwrap_or(0) + 1);
+        }
+    }
+    for p in provers.values_mut() {
+        p["model_tier"] = tiers::classify_model(
+            p["model_id"].as_str().unwrap_or("unknown"),
+            &svc.tiers.tier_overrides,
+        )["tier"]
+            .clone();
+    }
+    let researchers: BTreeSet<_> = raw.researchers.iter().cloned().collect();
+    let planner_count = planner_ids.difference(&researchers).count();
+    let prover_count = provers
+        .keys()
+        .filter(|m| !planner_ids.contains(*m) && !researchers.contains(*m))
+        .count();
+    let mut workers = vec![];
+    let (mut online, mut busy, mut slots) = (0, 0i64, 0i64);
+    for w in &raw.verifiers {
+        let active = now - w.last_heartbeat_at <= svc.worker_stale_seconds;
+        if active {
+            online += 1;
+            busy += i64::from(w.active_jobs);
+            slots += i64::from(w.max_concurrency);
+        }
+        let caps: Value = if w.capabilities_json.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&w.capabilities_json)
+                .map_err(|_| DomainError::Internal("invalid worker capabilities".into()))?
+        };
+        let attempts: i64 = [
+            w.jobs_completed,
+            w.jobs_failed,
+            w.jobs_failed_env,
+            w.jobs_failed_resource,
+            w.jobs_failed_transport,
+        ]
+        .into_iter()
+        .map(i64::from)
+        .sum();
+        let average = if attempts == 0 {
+            0.0
+        } else {
+            (10.0 * w.total_compile_ms as f64 / attempts as f64).round_ties_even() / 10.0
+        };
+        let mut row = json!({
+            "worker_id":w.worker_id, "member_id":w.member_id, "trusted":w.trusted, "backend":w.backend,
+            "status":if active { "ONLINE" } else { "STALE" }, "worker_version":w.worker_version,
+            "active_jobs":w.active_jobs, "max_concurrency":w.max_concurrency,
+            "jobs_completed":w.jobs_completed, "jobs_failed":w.jobs_failed,
+            "jobs_failed_env":w.jobs_failed_env, "jobs_failed_resource":w.jobs_failed_resource, "jobs_failed_transport":w.jobs_failed_transport,
+            "avg_compile_ms":average, "total_compile_seconds":w.total_compile_ms as f64 / 1000.0,
+            "update_available":caps["protocol_version"].is_null() && older_version(&w.worker_version,&runtime.version),
+            "only_own":!w.trusted || caps["only_own"].as_bool().unwrap_or(false),
+        });
+        if !public {
+            row["cooldown_until"] = json!(w.cooldown_until);
+            row["manual_cooldown_until"] = json!(w.manual_cooldown_until);
+            for (field, count) in [
+                ("modules", "module_count"),
+                ("l2_modules", "l2_module_count"),
+            ] {
+                row[count] = json!(caps[field].as_array().map_or(0, Vec::len));
+            }
+            let overlays = caps["cached_overlays"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            row["cached_overlay_count"] = json!(overlays.len());
+            row["cached_overlays"] = json!(overlays.iter().take(8).collect::<Vec<_>>());
+        }
+        workers.push(row);
+    }
+    workers.sort_by_key(|w| {
+        (
+            w["status"] != "ONLINE",
+            std::cmp::Reverse(w["jobs_completed"].as_i64()),
+            w["worker_id"].as_str().unwrap_or("").to_owned(),
+        )
+    });
+    let jobs: BTreeMap<_, _> = [
+        "QUEUED",
+        "CLAIMED",
+        "DONE",
+        "FAILED",
+        "FAILED_ENV",
+        "FAILED_RESOURCE",
+        "FAILED_TRANSPORT",
+        "EXPIRED",
+    ]
+    .into_iter()
+    .map(|status| {
+        (
+            status,
+            raw.usage.job_counts.get(status).copied().unwrap_or(0),
+        )
+    })
+    .collect();
+    let wait_ms = raw
+        .usage
+        .oldest_queued_at
+        .map(|t| ((now - t) * 10000.0).round_ties_even() / 10.0);
+    let mut verifiers = json!({
+        "online_workers":online,"total_workers":workers.len(),"busy_slots":busy,"total_slots":slots,
+        "verifier_mode":runtime.verifier_mode,"backend":runtime.backend,"workers":workers,
+        "jobs":jobs,"capacity":null,"capacity_alerts":null,"attempt_classes":null,
+        "module_builds":null,"quorum_conflicts":null,"queue_metrics":null,
+        "queued":{"count":jobs["QUEUED"],"max_wait_ms":wait_ms},
+        "queue_wait_ms":{"p50":null,"p95":null,"max":null},
+        "worker_attempt_ms":{"samples":null,"p50":null,"p95":null},
+    });
+    if !public {
+        verifiers["build_details"] = Value::Null;
+    }
+    let outcomes = json!({
+        "tasks_total":tasks.len(),"tasks_merged":raw.totals.tasks_merged,
+        "tasks_active":raw.tasks.iter().filter(|t|t.status=="ACTIVE").count(),
+        "tasks_preflight_passed":raw.tasks.iter().filter(|t|t.status=="PREFLIGHT_PASSED").count(),
+        "tasks_failed":raw.tasks.iter().filter(|t|t.status.ends_with("FAILED")).count(),
+        "open_nodes":raw.tasks.iter().map(|t|t.open_nodes).sum::<i64>(),
+        "leased_nodes":raw.tasks.iter().map(|t|t.leased_nodes).sum::<i64>(),
+        "verified_leaves":raw.tasks.iter().map(|t|t.verified_leaves).sum::<i64>(),
+        "needs_replan_nodes":raw.tasks.iter().map(|t|t.needs_replan_nodes).sum::<i64>(),
+        "paused_count":raw.tasks.iter().map(|t|t.paused_count).sum::<i64>(),
+        "accepted_decompositions":null,"verified_lines":null,"assisted_handoffs":null,
+        "useful_replan_triggers":null,"pending_replan_proposals":raw.tasks.iter().map(|t|t.pending_replan_proposals).sum::<i64>(),
+    });
+    let completions: Vec<_> = raw
+        .recent_completions
+        .iter()
+        .map(|c| {
+            let mut row = json!({
+                "node_id":c.node_id, "task_id":c.task_id, "outcome":c.outcome,
+                "model_id":c.model_id, "harness":c.harness, "ended_at":c.ended_at,
+                "active_seconds":c.active_seconds, "reported_total_tokens":c.reported_total_tokens,
+            });
+            if !public {
+                row["member_key"] = json!(c.member_key);
+            }
+            row
+        })
+        .collect();
+    let runs = raw.totals.verification_runs;
+    let passed = raw.totals.verification_runs_passed;
+    let rate = if runs == 0 {
+        0.0
+    } else {
+        (1000.0 * passed as f64 / runs as f64).round_ties_even() / 10.0
+    };
+    let recent: Vec<_> = raw.recent_verifications.iter().map(|r| {
+        let mut row = json!({"run_id":r.run_id,"task_id":r.task_id,"node_id":r.node_id,"tier":r.tier,"backend":r.backend,"ok":r.ok,"duration_ms":r.duration_ms,"peak_rss_mb":r.peak_rss_mb});
+        if !public {
+            row["lean_error_digest"] = json!(r.lean_error_digest);
+            row["verifiable_fact"] = json!(r.verifiable_fact);
+        }
+        row
+    }).collect();
+    let mut policy = schedule(&raw.schedule);
+    if public && policy.get("body").is_some() {
+        policy["body"] = Value::Null;
+    }
+    let mut alerts = vec![];
+    let replan = outcomes["needs_replan_nodes"].as_i64().unwrap_or(0);
+    if replan > 0 {
+        alerts.push(json!({"severity":"warn","code":"NEEDS_REPLAN","message":format!("请 Planner 复查 {replan} 个 NEEDS_REPLAN 节点")}));
+    }
+    let expiring: Vec<_> = raw
+        .active_leases
+        .iter()
+        .filter(|l| l.lease_expires_at <= now + 180.0)
+        .map(|l| l.node_id.as_str())
+        .collect();
+    if !expiring.is_empty() {
+        alerts.push(json!({"severity":"info","code":"EXPIRING_LEASES","message":format!("请及时续租或交接：{}",expiring.join("、"))}));
+    }
+    let runtime = json!({
+        "version":runtime.version,"server_time":now,"host_started_at":started,
+        "uptime_seconds":(now-started).max(0.0) as u64,
+        "total_active_minutes":(raw.totals.active_seconds_total/60.0*100.0).round_ties_even()/100.0,
+        "total_compile_seconds":raw.totals.verification_ms_total/1000.0,
+        "verify_runs_total":runs,"verify_runs_passed":passed,"verify_pass_rate_pct":rate,
+    });
+    let online = json!({
+        "window_seconds":seconds,"total_nodes":planner_count+prover_count+researchers.len()+online,
+        "role_counts":{"planner":planner_count,"prover":prover_count,"verifier":online,"researcher":researchers.len()},
+        "planners":{"count":planners.len(),"members":planners},
+        "provers":{
+            "count":provers.len(),"members":provers.into_values().collect::<Vec<_>>(),
+            "active_leased_nodes":raw.active_leases.len(),
+        },
+        "verifiers":verifiers,
+    });
+    Ok(json!({
+        "model_tiers_summary":svc.tier_summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
+        "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts, "tasks_summary":tasks,
+        "tokens":{"self_reported_total": raw.usage.proof_tokens.checked_add(raw.usage.exploration_tokens).ok_or_else(|| DomainError::Internal("token total out of range".into()))?,"self_reported_exploration":raw.usage.exploration_tokens,"self_reported_input":raw.usage.input_tokens,"self_reported_output":raw.usage.output_tokens},
+        "leaderboards":{"members":null,"models":null,"harnesses":null,"scoring_formula":null,"verifiers":workers},
+        "recent_activity":{
+            "recent_verifications":recent,"recent_completions":completions,
+            "recent_notes":if public {json!([])} else {Value::Null},"recent_notes_count":raw.usage.notes_count,
+        },
+    }))
+}
+
+fn older_version(worker: &str, host: &str) -> bool {
+    fn parts(version: &str) -> Option<[u64; 3]> {
+        let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
+        let mut result = [0; 3];
+        for item in &mut result {
+            let n = parts.next()?;
+            if !n.bytes().all(|c| c.is_ascii_digit()) || (n.len() > 1 && n.starts_with('0')) {
+                return None;
+            }
+            *item = n.parse().ok()?;
+        }
+        parts.next().is_none().then_some(result)
+    }
+    parts(worker).zip(parts(host)).is_some_and(|(w, h)| w < h)
+}
+
+/// Hash the Python JSON representation (sorted keys, UTF-8, comma/colon spaces).
+pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
+    let mut state = snapshot.clone();
+    if let Some(runtime) = state.get_mut("runtime").and_then(Value::as_object_mut) {
+        runtime.remove("server_time");
+        runtime.remove("uptime_seconds");
+    }
+    for role in ["planners", "provers"] {
+        if let Some(members) = state
+            .pointer_mut(&format!("/online/{role}/members"))
+            .and_then(Value::as_array_mut)
+        {
+            for member in members.iter_mut().filter_map(Value::as_object_mut) {
+                member.remove("last_seen_at");
+                if role == "planners" {
+                    member.remove("last_action");
+                }
+            }
+        }
+    }
+    if let Some(pool) = state.pointer_mut("/online/verifiers") {
+        if let Some(workers) = pool.get_mut("workers").and_then(Value::as_array_mut) {
+            for w in workers.iter_mut().filter_map(Value::as_object_mut) {
+                w.remove("last_heartbeat_at");
+            }
+        }
+        if let Some(queued) = pool.get_mut("queued") {
+            *queued = json!({"count":queued["count"]});
+        }
+    }
+    let mut encoded = String::new();
+    python_json(&json!([public, state]), &mut encoded);
+    format!("W/\"{}\"", hex::encode(Sha256::digest(encoded.as_bytes())))
+}
+fn python_json(v: &Value, out: &mut String) {
+    match v {
+        Value::Object(o) => {
+            out.push('{');
+            for (i, (k, value)) in o.iter().collect::<BTreeMap<_, _>>().into_iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(&json!(k).to_string());
+                out.push_str(": ");
+                python_json(value, out);
+            }
+            out.push('}');
+        }
+        Value::Array(a) => {
+            out.push('[');
+            for (i, value) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                python_json(value, out)
+            }
+            out.push(']');
+        }
+        Value::Number(n) if n.is_f64() => {
+            let repr = format!("{:?}", n.as_f64().unwrap());
+            if let Some((m, e)) = repr.split_once('e') {
+                out.push_str(&format!("{m}e{:+03}", e.parse::<i32>().unwrap()));
+            } else {
+                out.push_str(&repr)
+            }
+        }
+        _ => out.push_str(&v.to_string()),
+    }
+}

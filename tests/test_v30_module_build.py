@@ -173,7 +173,7 @@ def test_policy_rotation_prevents_claim_and_completion_on_previous_baseline(buil
             build = take_build(pool)
             heartbeat(pool, ["Lib.Example"])
             finish(pool, build, True)
-            rotated = dict(BASELINE, goldbach_commit="1" * 40)
+            rotated = dict(BASELINE, project_revision="1" * 40)
             _policy(pool.admission_policy, baseline=rotated)
             assert pool.claim_job("builder", backend="lean", member_id="owner", trusted=True)["job"] is None
             _policy(pool.admission_policy)
@@ -255,33 +255,26 @@ def test_worker_claims_and_completes_a_module_build(monkeypatch, tmp_path):
     assert built == [("Lib.Example", IMAGE, BASELINE)]
 
 
-def test_verified_build_layer_used_for_subsequent_builds_and_checks(monkeypatch):
-    import subprocess
-    from proofmesh import verifier_environment, verifier_inventory
+def test_local_module_build_publishes_the_workspace_inventory(monkeypatch):
     from proofmesh.verifier import Verifier
 
-    verifier = Verifier('mock')
+    verifier = Verifier("mock")
     calls = []
-    derived = 'sha256:' + '1' * 64
+    monkeypatch.setattr("proofmesh.verifier.verify_toolchain_baseline", lambda *args: None)
 
-    def output(command, **kwargs):
+    def fake_run(command, **kwargs):
         calls.append(command)
-        return 'container' if command[1] == 'create' else derived
+        return 0, None
 
-    monkeypatch.setattr(verifier_environment, 'verify_image_baseline', lambda *args: None)
-    monkeypatch.setattr(subprocess, 'check_output', output)
-    monkeypatch.setattr(subprocess, 'run', lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0))
-    monkeypatch.setattr(verifier_inventory, 'image_inventory', lambda image: {'modules': ['Lib.Example']})
-    verifier.build_module('Lib.Example', IMAGE, BASELINE)
-    create = calls[0]
-    assert create[create.index('--user')+1] == '1000:1000'
-    assert create[create.index('--network')+1] == 'none'
-    assert IMAGE in create and '--mount' not in create
-    assert verifier.compilation_image(IMAGE) == derived
-    with pytest.raises(ValueError, match='does not contain'):
-        verifier.build_module('Lib.Other', IMAGE, BASELINE)
-    assert derived in calls[2]
-    assert verifier.compilation_image(IMAGE) == derived
+    monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
+    monkeypatch.setattr("proofmesh.verifier_inventory.local_inventory",
+                        lambda *args, **kwargs: {"modules": ["Lib.Example"]})
+    inventory = verifier.build_module("Lib.Example", IMAGE, BASELINE)
+    assert inventory["modules"] == ["Lib.Example"]
+    # A local module build must not gain the per-slot -M/-j flags of a check.
+    assert calls == [["lake", "build", "+Lib.Example:olean"]]
+    with pytest.raises(ValueError, match="does not contain"):
+        verifier.build_module("Lib.Other", IMAGE, BASELINE)
 
 
 def test_blocked_jobs_keep_distinct_overlay_versions_at_member_quota(build_pool):

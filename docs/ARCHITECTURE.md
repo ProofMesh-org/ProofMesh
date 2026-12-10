@@ -22,7 +22,7 @@
 
 HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
 
-默认不设会话时限和草稿验证次数上限。认领时可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000）。Token 预算暂停，旧客户端传入的 `token_budget` 会被忽略。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。
+默认不设会话时限和草稿验证次数上限。认领时可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000）。Token 预算暂停，旧客户端传入的 `token_budget` 会被忽略。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。异步验证回执在与 worker 终态同步时，只有本回执自己的租约仍是 `LEASED`、`claimed_by` 是提交者、`lease_epoch` 未前进且租约未过期，才重算 `budget`；节点已释放、已被他人或同一成员重新领取、已被 planner 预留、或租约已过期时，回执不再携带该字段。
 
 ## 成员提供的 Prover 实例
 
@@ -244,6 +244,9 @@ Verification responses now include `source_map` with inclusive generated line
 ranges for `shared_prelude`, `helpers`, and `proof_body` (`glue_proof` on split
 submissions). `diagnostic_locations` reports relative line/column alongside the
 original generated coordinates. Raw compiler diagnostics remain unchanged.
+A receipt that is later synchronized with a worker verdict drops
+`diagnostic_locations`, because the stored locations were parsed from the parked
+diagnostic and the verdict replaces it.
 The static guard defaults to 32 community imports and accepts a bounded explicit
 `max_community_imports` override for standalone callers.
 

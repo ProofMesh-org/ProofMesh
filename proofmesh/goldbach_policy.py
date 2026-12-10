@@ -1,9 +1,30 @@
 """Exchange the gateway's public candidate pool and the administrator's desired policy."""
 
 import json
+import os
 import re
 
 from .local_config import StaleSetting
+
+
+def import_legacy_settings(conn, state_path):
+    """Seed missing rows from the old Host state files during writable bootstrap."""
+    existing = {row[0] for row in conn.execute(
+        "SELECT name FROM runtime_settings WHERE name IN ('pool','policy')")}
+    for name in ("pool", "policy"):
+        if name in existing:
+            continue
+        path = state_path.with_name(f"{state_path.name}.goldbach-{name}.json")
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            value = json.load(stream)
+        if not isinstance(value, dict):
+            raise ValueError(f"expected a JSON object in {path}")
+        conn.execute("""INSERT INTO runtime_settings(name,value,version) VALUES(?,?,1)
+            ON CONFLICT(name) DO NOTHING""", (name, json.dumps(value)))
 
 
 def read_setting(conn, name, default):

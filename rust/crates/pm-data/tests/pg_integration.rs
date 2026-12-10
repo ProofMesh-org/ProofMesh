@@ -1,0 +1,218 @@
+//! Set PROOFMESH_DATABASE_URL to run against a disposable schema on PostgreSQL 16.
+mod common;
+use pm_data::{DataError, PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository};
+use sqlx::Row;
+use std::{
+    env,
+    path::Path,
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+async fn seed(pool: &PgPoolHandle) {
+    let mut tx = pool.begin_read_write().await.unwrap();
+    for statement in [
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners,tags,merged_source)
+            VALUES ('t','Demo','True','["Mathlib"]','lean','owner','["co"]','["demo"]','merged')"#,
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES ('t','root','VERIFIED','True','[]')",
+        r#"INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,depends_on,lease_expires_at,
+            lease_epoch,claimed_by,model_id,harness,dispatch_paused)
+            VALUES ('t','expired','root','LEASED','True','[]','["root"]',100,1,'Ada:1','model','cli',0),
+            ('t','live','root','LEASED','True','[]','[]',101,2,'Ada:1','model','cli',0),
+            ('t','done','root','VERIFIED','True','[]','[]',NULL,0,NULL,'model','cli',0),
+            ('t','paused','root','NEEDS_REPLAN','True','[]','[]',NULL,0,NULL,'model','cli',1),
+            ('t','pruned','root','PRUNED','True','[]','[]',NULL,0,NULL,'model','cli',0)"#,
+        "INSERT INTO host_maintenance(singleton,enabled,updated_at) VALUES (1,1,65)
+            ON CONFLICT(singleton) DO UPDATE SET enabled=1,updated_at=65",
+        r#"INSERT INTO member_presence(member_key,role,roles,harness,model_id,last_seen_at,last_action)
+            VALUES ('Ada','prover','["prover"]','cli','model',90,'heartbeat'),('old','prover','[]','cli','model',89,'old')"#,
+        "INSERT INTO verifier_workers(worker_id,trusted,member_id,backend,worker_version,max_concurrency,active_jobs,
+            last_heartbeat_at,memory_tier,available_memory_bytes,jobs_completed,jobs_failed,
+            jobs_failed_env,jobs_failed_resource,jobs_failed_transport,total_compile_ms,cooldown_until)
+            VALUES ('worker',1,'Ada','lean','v1',2,1,92,'16g',5000000000,5,1,2,1,0,1234,88)",
+        "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,peak_rss_mb,lean_error_digest,verifiable_fact,compiler_checked)
+            VALUES ('done',2,'L1','lean',1,1,41,128.5,'ok','verified',1)",
+        "INSERT INTO contribution_sessions(task_id,node_id,lease_epoch,agent_id,member_key,model_id,harness,started_at,last_activity_at,ended_at,active_seconds,reported_total_tokens,outcome)
+            VALUES ('t','done',2,'Ada:1','Ada','model','cli',82,88,88,6,1500,'VERIFIED'),
+                   ('t','live',2,'Ada:1','Ada','model','cli',89,92,NULL,3,0,'ACTIVE')",
+        "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,status,child_specs,glue_proof,rationale,target_version,created_at)
+            VALUES ('prop1','t','root','Ada','PENDING','[]','trivial','split',1,85)",
+        "INSERT INTO global_notices(id,publisher,request_key,audience,body,level,public,action,created_at,starts_at,expires_at,revoked_at,task_id,deadline)
+            VALUES (1,'host','one','human','hello','info',1,'inform',80,90,NULL,NULL,NULL,NULL),
+                   (2,'host','two','human','private','info',0,'inform',80,90,NULL,NULL,NULL,NULL),
+                   (3,'host','three','human','expired','info',1,'inform',80,90,100,NULL,NULL,NULL),
+                   (4,'host','four','human','revoked','info',1,'inform',80,90,NULL,95,NULL,NULL),
+                   (5,'host','five','human','future','info',1,'inform',80,101,NULL,NULL,NULL,NULL),
+                   (7,'host','seven','agent','focus','info',0,'focus',80,95,110,NULL,'t',105),
+                   (8,'host','eight','agent','planned','info',0,'pause',80,115,130,NULL,NULL,120)",
+        "INSERT INTO global_receipts(notice_id,member,delivered_at,acknowledged_at)
+            VALUES (1,'Ada',90,91)",
+        r#"INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,roles,created_at,last_used_at,revoked_at)
+            VALUES ('id','token','hint','Ada','prover','["prover"]',50,60,NULL),
+                   ('old','revoked','hint','Ada','prover','["prover"]',50,60,90)"#,
+        "INSERT INTO github_policy(singleton,legacy_deadline) VALUES (1,200)",
+        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at,legacy_blocked)
+            VALUES (42,'ada-gh','Ada','["prover"]',40,1)"#,
+        "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES ('session',42,'session-login',101)",
+        "INSERT INTO github_devices(github_id,name,role,token_hash) VALUES (42,'laptop','prover','device')",
+        "INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
+            VALUES ('Ada',1,'Ada:1',1,'instance','device',90),('Ada',2,'Ada:2',0,'disabled','device',89)"
+    ] {sqlx::query(statement).execute(&mut *tx).await.unwrap();}
+    tx.commit().await.unwrap();
+}
+
+async fn exercise(config: PgPoolConfig) {
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    pool.health_check().await.unwrap();
+    let mut tx = pool.begin_read_only().await.unwrap();
+    let settings = sqlx::query(
+        "SELECT current_schema()::text AS schema_name, setting FROM pg_settings WHERE name=$1",
+    )
+    .bind("statement_timeout")
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        settings.get::<String, _>("schema_name"),
+        config.schema.as_deref().unwrap()
+    );
+    assert_eq!(settings.get::<String, _>("setting"), "5000");
+    tx.commit().await.unwrap();
+    seed(&pool).await;
+    let repo = PgRepositories::new(pool.clone());
+    common::check(&repo).await;
+
+    let mut tx = pool.begin_read_only().await.unwrap();
+    let stored: String = sqlx::query("SELECT status FROM nodes WHERE node_id=$1")
+        .bind("expired")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        .get("status");
+    assert_eq!(stored, "LEASED");
+    let e = sqlx::query("UPDATE nodes SET status='OPEN' WHERE node_id=$1")
+        .bind("expired")
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.as_database_error().unwrap().code().as_deref(),
+        Some("25006")
+    );
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin_read_only().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '10ms'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let e = sqlx::query("SELECT pg_sleep(0.2)")
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.as_database_error().unwrap().code().as_deref(),
+        Some("57014")
+    );
+    assert!(matches!(DataError::from(e), DataError::Unavailable(_)));
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin_read_write().await.unwrap();
+    let e = sqlx::query("INSERT INTO github_policy(singleton) VALUES ($1)")
+        .bind(1)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.as_database_error().unwrap().code().as_deref(),
+        Some("23505")
+    );
+    assert!(matches!(DataError::from(e), DataError::Conflict(_)));
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin_read_write().await.unwrap();
+    sqlx::query("UPDATE tasks SET imports=$1 WHERE task_id=$2")
+        .bind("bad json")
+        .bind("t")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        repo.get_task("t").await,
+        Err(DataError::Decode(_))
+    ));
+    pool.close().await;
+
+    let limited = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 1,
+        acquire_timeout: Duration::from_millis(100),
+        ..config
+    })
+    .await
+    .unwrap();
+    let held = limited.pool().acquire().await.unwrap();
+    assert!(matches!(
+        limited.begin_read_only().await,
+        Err(DataError::PoolTimeout(_))
+    ));
+    drop(held);
+    limited.close().await;
+}
+#[tokio::test]
+async fn postgres_read_contract() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping PostgreSQL contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+    let schema = format!(
+        "pm_data_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    // Create explicitly so even an unexpected name collision never reuses another schema.
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let config = PgPoolConfig {
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..PgPoolConfig::new(dsn).with_schema(schema.clone())
+    };
+    const BOOTSTRAP: &str = "
+import os, sys
+from proofmesh.db import ProofMeshDB
+ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
+";
+    let result = tokio::spawn(async move {
+        let status =
+            Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
+                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .arg("-c")
+                .arg(BOOTSTRAP)
+                .arg(config.schema.as_ref().unwrap())
+                .status()
+                .expect("launch Python schema bootstrapper");
+        assert!(status.success(), "canonical schema bootstrap failed");
+        let schema_name = config.schema.clone().unwrap();
+        exercise(config).await;
+        eprintln!("Verified PostgreSQL 16 contract against schema {schema_name}");
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}

@@ -1,0 +1,108 @@
+use super::*;
+use async_trait::async_trait;
+
+#[async_trait]
+pub trait TaskRepository: Send + Sync {
+    async fn task_summaries(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<Vec<TaskSummaryRecord>, DataError>;
+    async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError>;
+    async fn list_task_nodes(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<NodeSummaryRecord>, DataError>;
+}
+
+#[async_trait]
+impl TaskRepository for PgRepositories {
+    async fn task_summaries(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<Vec<TaskSummaryRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = summaries(&mut tx, now, filter).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+    async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = optional(&mut tx, sqlx::query(TASK).bind(task_id)).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+    async fn list_task_nodes(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<NodeSummaryRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = list(&mut tx, sqlx::query(NODES).bind(now).bind(task_id)).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+}
+
+pub(super) async fn summaries(
+    db: &mut PgConnection,
+    now: f64,
+    filter: &TaskListFilter,
+) -> Result<Vec<TaskSummaryRecord>, DataError> {
+    let query = sqlx::query(SUMMARIES)
+        .bind(now)
+        .bind(&filter.managed_member);
+    let rows = query.fetch_all(db).await.map_err(|e| match &e {
+        sqlx::Error::Database(db) if matches!(db.code().as_deref(), Some("22P02" | "22023")) => {
+            DataError::Decode(e.to_string())
+        }
+        _ => e.into(),
+    })?;
+    rows.iter().map(TaskSummaryRecord::decode).collect()
+}
+
+const TASK: &str = "
+SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
+    dispatch_enabled, frozen_statement, imports, merged_source, merge_error, merge_version,
+    allowed_imports, trusted_module_versions, shared_prelude, overlay_pins
+FROM tasks
+WHERE task_id = $1";
+
+const NODES: &str = "
+SELECT task_id, node_id, parent_node_id, statement, imports, depends_on, version,
+    CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status, dispatch_paused,
+    difficulty, min_tier, preferred_tier, claimed_by, model_id, model_family, harness,
+    lease_expires_at, lease_epoch, seq
+FROM nodes
+WHERE task_id = $2
+ORDER BY seq";
+
+const SUMMARIES: &str = "
+WITH active AS (
+    SELECT task_id, node_id, parent_node_id, dispatch_paused,
+        CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status
+    FROM nodes WHERE status != 'PRUNED'
+), parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
+SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled,
+    count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
+        AND NOT (t.tags::jsonb ? 'goldbach:catalogue-paused') AND p.parent_node_id IS NULL) AS open_nodes,
+    count(*) FILTER (WHERE n.status = 'LEASED') AS leased_nodes,
+    count(*) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
+    count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,
+    count(*) FILTER (WHERE n.status = 'NEEDS_REPLAN') AS needs_replan_nodes,
+    count(*) FILTER (WHERE n.dispatch_paused = 1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count,
+    (SELECT count(*) FROM replan_proposals rp
+        WHERE rp.task_id = t.task_id AND rp.status = 'PENDING') AS pending_replan_proposals,
+    (SELECT max(activity_at) FROM (
+        SELECT created_at AS activity_at FROM task_notes WHERE task_id = t.task_id
+        UNION ALL SELECT last_activity_at FROM contribution_sessions WHERE task_id = t.task_id
+        UNION ALL SELECT d.created_at FROM dispatch_events d JOIN nodes dn USING(node_id) WHERE dn.task_id = t.task_id
+        UNION ALL SELECT created_at FROM replan_proposals WHERE task_id = t.task_id
+        UNION ALL SELECT a.updated_at FROM submission_attempts a JOIN nodes an USING(node_id) WHERE an.task_id = t.task_id
+    ) recent) AS recent_activity_at
+FROM tasks t LEFT JOIN active n USING(task_id) LEFT JOIN parents p ON p.parent_node_id = n.node_id
+WHERE $2::text IS NULL OR t.owner_planner = $2 OR EXISTS (
+    SELECT 1 FROM jsonb_array_elements_text(t.co_planners::jsonb) AS planner WHERE planner = $2)
+GROUP BY t.task_id ORDER BY t.task_id";

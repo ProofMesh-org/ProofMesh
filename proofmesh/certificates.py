@@ -99,9 +99,9 @@ class CertificateQueue:
                      (task_id, merge_version, source_digest(source), policy.baseline_id, json.dumps(policy.baseline), now, *plan))
 
     def schedule(self, conn, task_id, merge_version, source):
-        policy = self.pool.policy()
-        if policy.goldbach:
-            self._schedule(conn, task_id, merge_version, source, policy, time.time())
+        # Every merged Lean task now queues a certificate: the Worker's own heavy
+        # image runs the export locally, so there is no separate Goldbach policy gate.
+        self._schedule(conn, task_id, merge_version, source, self.pool.policy(), time.time())
 
     def claim(self, worker_id, *, member_id, session, paused=False, instance_id=None):
         with self.db.transaction() as conn:
@@ -121,7 +121,7 @@ class CertificateQueue:
                 AND (:target IS NULL OR c.task_id=:target) ORDER BY c.created_at,c.task_id LIMIT 1)
                 RETURNING task_id,merge_version,source_sha256,baseline_id,baseline_json,lease_epoch,overlay_modules,required_imports,
                           overlay_profile,required_profile,required_modules""",
-                dict(target=schedule["task_id"], worker=worker_id, admission=grant['token_hash'], image=grant['image'], expires=now+self.pool.job_lease_ttl,
+                dict(target=schedule["task_id"], worker=worker_id, admission=grant['token_hash'], image=None, expires=now+self.pool.job_lease_ttl,
                      baseline=grant['baseline_id'], environments=json.dumps(environments), now=now,
                      stale=self.pool.worker_stale_seconds)).fetchone()
             if row is None:
@@ -133,7 +133,11 @@ class CertificateQueue:
             required_modules = json.loads(row["required_modules"])
             trusted_image = None
             if required_modules:
-                trusted_image = self.pool.policy().worker_bindings[worker_id]["image"]
+                # worker_bindings was an override list for the removed image
+                # whitelist; the lease is bound by the environment fingerprint now.
+                binding = self.pool.policy().worker_bindings.get(worker_id)
+                if binding:
+                    trusted_image = binding["image"]
             result = dict(task_id=row["task_id"], merge_version=row["merge_version"], source_sha256=row["source_sha256"],
                           overlay_modules=json.loads(row["overlay_modules"]), required_imports=json.loads(row["required_imports"]),
                           overlay_profile=row["overlay_profile"], required_profile=row["required_profile"],
@@ -227,8 +231,9 @@ class CertificateQueue:
             expire_certificate_jobs(conn, now)
             job = conn.execute("SELECT status FROM certificate_jobs WHERE task_id=?", (task_id,)).fetchone()
             policy = self.pool.policy()
-            if not policy.goldbach:
-                raise ValueError("certificate export requires a Goldbach verifier policy")
+            # The queue only exists when admission is configured, and a heavy Worker
+            # has to pass the certificate probe before it may claim one. There is no
+            # separate Goldbach policy gate any more.
             if job and (job["status"] == "CLAIMED" or job["status"] == "READY"):
                 raise FileExistsError("certificate is already running or ready")
             if job is None:

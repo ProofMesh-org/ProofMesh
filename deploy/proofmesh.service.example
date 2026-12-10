@@ -3,7 +3,8 @@ Description=ProofMesh team proving service
 # The blackboard now lives in PostgreSQL (possibly on another host), so wait for
 # the network to come up before the first connection attempt.
 Wants=network-online.target
-After=network-online.target
+# Order after PostgreSQL when its local unit is also starting.
+After=network-online.target postgresql.service
 
 [Service]
 User=proofmesh
@@ -15,12 +16,16 @@ RuntimeDirectoryMode=0700
 # PROOFMESH_DATABASE_URL must hold the PostgreSQL DSN, for example
 # postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh. The server refuses
 # to start without it and never falls back to a local file.
+Environment=PROOFMESH_STATE_DIR=/var/lib/proofmesh
+Environment=PROOFMESH_TOKENS_FILE=/etc/proofmesh/members.json
 EnvironmentFile=/etc/proofmesh/server.env
 # PrivateTmp hides /tmp from the Docker daemon, which resolves bind mounts in its own namespace,
 # so verification sources have to live on a path both sides can see. /var/lib/proofmesh is already
 # the writable state directory (StateDirectory + UMask=0077), so this matches the worker unit.
 Environment=TMPDIR=/var/lib/proofmesh
-ExecStart=/opt/proofmesh/current/bin/proofmesh-server --upgrade-socket /run/proofmesh/upgrade.sock --upgrade-journal /opt/proofmesh/upgrade.json --host 127.0.0.1 --verifier-backend lean --tokens-file /etc/proofmesh/members.json
+# Before starting, provision /etc/proofmesh/host.args from host.args.example
+# if this deployment does not already have an argument file.
+ExecStart=/opt/proofmesh/current/bin/proofmesh-server --upgrade-socket /run/proofmesh/upgrade.sock --upgrade-journal /opt/proofmesh/upgrade.json --host 127.0.0.1 --host-args-file /etc/proofmesh/host.args
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # A cold restart can beat the database to readiness; space retries out so the

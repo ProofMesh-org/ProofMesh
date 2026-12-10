@@ -58,9 +58,17 @@ CREATE INDEX IF NOT EXISTS verifier_inventory_expiry ON verifier_inventory_parts
 """,
     """CREATE TABLE IF NOT EXISTS verifier_admissions (
     token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL, worker_id TEXT NOT NULL,
-    tier TEXT NOT NULL CHECK(tier IN ('shared','advanced')), baseline_id TEXT NOT NULL, image TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK(tier IN ('basic','heavy')), baseline_id TEXT NOT NULL,
     expires_at DOUBLE PRECISION NOT NULL
 );
+""",
+    """CREATE TABLE IF NOT EXISTS verifier_admission_challenges (
+    challenge_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, member_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL, baseline_id TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK(tier IN ('basic','heavy')), probe TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL, consumed_at DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS verifier_admission_challenge_expiry ON verifier_admission_challenges(expires_at);
 """,
     """CREATE TABLE IF NOT EXISTS verification_result_cache (
     baseline_id TEXT NOT NULL, canonical_lean_options TEXT NOT NULL, source_sha256 TEXT NOT NULL,
@@ -111,6 +119,12 @@ CREATE INDEX IF NOT EXISTS verification_result_cache_lru ON verification_result_
     artifact BYTEA, artifact_sha256 TEXT, dependency_json TEXT, image TEXT
 );
 CREATE INDEX IF NOT EXISTS certificate_queue ON certificate_jobs(status,baseline_id,created_at);
+CREATE INDEX IF NOT EXISTS certificate_jobs_queued_claim
+    ON certificate_jobs(baseline_id,created_at,task_id)
+    WHERE status='QUEUED';
+CREATE INDEX IF NOT EXISTS certificate_jobs_claimed_lease
+    ON certificate_jobs(lease_expires_at)
+    WHERE status='CLAIMED';
 """,
     """CREATE TABLE IF NOT EXISTS public_verification_jobs (
     job_id TEXT PRIMARY KEY,
@@ -184,6 +198,12 @@ CREATE INDEX IF NOT EXISTS vjobs_class
 CREATE INDEX IF NOT EXISTS vjobs_claim_id ON verification_jobs(worker_id,claim_id,status);
 CREATE INDEX IF NOT EXISTS vjobs_capacity_request ON verification_jobs(capacity_request_key)
     WHERE expires_at IS NULL AND capacity_request_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS vjobs_queued_claim
+    ON verification_jobs(backend,priority DESC,created_at,seq)
+    WHERE status='QUEUED';
+CREATE INDEX IF NOT EXISTS vjobs_queued_expires
+    ON verification_jobs(expires_at)
+    WHERE status='QUEUED' AND expires_at IS NOT NULL;
 """,
     """CREATE TABLE IF NOT EXISTS verification_attempts (
     job_id TEXT NOT NULL REFERENCES verification_jobs(job_id) ON DELETE CASCADE,
@@ -209,6 +229,12 @@ CREATE INDEX IF NOT EXISTS verification_attempt_member_completion
     seq BIGSERIAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS module_build_queue ON module_build_jobs(status,backend,created_at);
+CREATE INDEX IF NOT EXISTS module_build_jobs_queued_claim
+    ON module_build_jobs(backend,created_at,seq)
+    WHERE status='QUEUED';
+CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
+    ON module_build_jobs(lease_expires_at)
+    WHERE status='CLAIMED';
 """,
     """CREATE TABLE IF NOT EXISTS verifier_host (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), mode TEXT NOT NULL, backend TEXT NOT NULL,
