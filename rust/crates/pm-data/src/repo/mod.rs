@@ -5,6 +5,7 @@ mod nodes;
 mod rows;
 mod tasks;
 mod verifier_jobs;
+mod verifier_workers;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
@@ -14,6 +15,7 @@ use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use tasks::TaskRepository;
 pub use verifier_jobs::VerifierQueueRepository;
+pub use verifier_workers::VerifierWorkerRepository;
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

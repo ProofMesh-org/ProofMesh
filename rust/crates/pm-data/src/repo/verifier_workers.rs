@@ -1,0 +1,551 @@
+//! Phase 2 Verifier worker registry, admission grants, outcome counters, and cooldowns.
+
+use super::*;
+use crate::notify::emit_notify;
+use async_trait::async_trait;
+use sqlx::{postgres::PgRow, Row};
+
+#[async_trait]
+pub trait VerifierWorkerRepository: Send + Sync {
+    async fn upsert_worker_heartbeat(
+        &self,
+        req: &UpsertWorkerHeartbeat,
+    ) -> Result<WorkerControlRecord, DataError>;
+
+    async fn get_worker(
+        &self,
+        worker_id: &str,
+        now: f64,
+    ) -> Result<Option<WorkerControlRecord>, DataError>;
+
+    async fn list_workers(
+        &self,
+        backend: Option<&str>,
+        now: f64,
+    ) -> Result<Vec<WorkerControlRecord>, DataError>;
+
+    async fn get_active_admission(
+        &self,
+        token_hash: &str,
+        now: f64,
+    ) -> Result<Option<WorkerAdmissionGrant>, DataError>;
+
+    async fn get_verification_job_attempts(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<(i32, i32)>, DataError>;
+
+    async fn record_worker_outcome(
+        &self,
+        update: &RecordWorkerOutcome,
+    ) -> Result<WorkerControlRecord, DataError>;
+
+    async fn apply_cooldown(
+        &self,
+        cmd: &ApplyCooldownCommand,
+    ) -> Result<WorkerHealthEventRecord, DataError>;
+
+    async fn list_health_events(
+        &self,
+        after_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<WorkerHealthEventRecord>, DataError>;
+}
+
+fn decode_worker_control(row: &PgRow) -> Result<WorkerControlRecord, DataError> {
+    Ok(WorkerControlRecord {
+        worker_id: row.try_get("worker_id")?,
+        member_id: row.try_get("member_id")?,
+        trusted: row.try_get::<i32, _>("trusted")? != 0,
+        backend: row.try_get("backend")?,
+        worker_version: row.try_get("worker_version")?,
+        max_concurrency: row.try_get("max_concurrency")?,
+        active_jobs: row.try_get("active_jobs")?,
+        capabilities_json: row.try_get("capabilities")?,
+        last_heartbeat_at: row.try_get("last_heartbeat_at")?,
+        memory_tier: row.try_get("memory_tier")?,
+        available_memory_bytes: row.try_get("available_memory_bytes")?,
+        jobs_completed: row.try_get("jobs_completed")?,
+        jobs_failed: row.try_get("jobs_failed")?,
+        jobs_failed_env: row.try_get("jobs_failed_env")?,
+        jobs_failed_resource: row.try_get("jobs_failed_resource")?,
+        jobs_failed_transport: row.try_get("jobs_failed_transport")?,
+        total_compile_ms: row.try_get("total_compile_ms")?,
+        expired_leases: row.try_get("expired_leases")?,
+        cooldown_until: row.try_get("cooldown_until")?,
+        manual_cooldown_until: row.try_get("manual_cooldown_until")?,
+        member_cooldown_until: row.try_get("member_cooldown_until")?,
+        cooldown_reason: row.try_get("cooldown_reason")?,
+        cooldown_note: row.try_get("cooldown_note")?,
+        cooldown_level: row.try_get("cooldown_level")?,
+        env_streak: row.try_get("env_streak")?,
+        selfcheck_interval: row.try_get("selfcheck_interval")?,
+        selfcheck_state_json: row.try_get("selfcheck_state")?,
+    })
+}
+
+async fn fetch_worker_control(
+    db: &mut PgConnection,
+    worker_id: &str,
+) -> Result<Option<WorkerControlRecord>, DataError> {
+    let row = sqlx::query(SELECT_WORKER_BY_ID)
+        .bind(worker_id)
+        .fetch_optional(db)
+        .await?;
+    row.as_ref().map(decode_worker_control).transpose()
+}
+
+async fn insert_health_event(
+    db: &mut PgConnection,
+    event: &NewHealthEvent,
+) -> Result<WorkerHealthEventRecord, DataError> {
+    let id: i64 = sqlx::query_scalar(INSERT_HEALTH_EVENT)
+        .bind(&event.worker_id)
+        .bind(event.at)
+        .bind(&event.event)
+        .bind(&event.payload_json)
+        .fetch_one(db)
+        .await?;
+    Ok(WorkerHealthEventRecord {
+        id,
+        worker_id: event.worker_id.clone(),
+        at: event.at,
+        event: event.event.clone(),
+        payload_json: event.payload_json.clone(),
+    })
+}
+
+#[async_trait]
+impl VerifierWorkerRepository for PgRepositories {
+    async fn upsert_worker_heartbeat(
+        &self,
+        req: &UpsertWorkerHeartbeat,
+    ) -> Result<WorkerControlRecord, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+
+        sqlx::query(BIND_WORKER_OWNER)
+            .bind(&req.worker_id)
+            .bind(&req.member_id)
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await?;
+
+        let owns_worker: Option<i32> = sqlx::query_scalar(CHECK_WORKER_OWNER)
+            .bind(&req.worker_id)
+            .bind(&req.member_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if owns_worker.is_none() {
+            return Err(DataError::Conflict(
+                "worker_id registered to another member".into(),
+            ));
+        }
+
+        let updated = sqlx::query(UPSERT_WORKER)
+            .bind(&req.worker_id)
+            .bind(&req.member_id)
+            .bind(&req.backend)
+            .bind(req.max_concurrency)
+            .bind(req.active_jobs)
+            .bind(&req.capabilities_json)
+            .bind(req.now)
+            .bind(&req.worker_version)
+            .bind(i32::from(req.trusted))
+            .bind(&req.memory_tier)
+            .bind(req.available_memory_bytes)
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() == 0 {
+            return Err(DataError::Conflict(
+                "worker_id registered to another member".into(),
+            ));
+        }
+
+        let record = fetch_worker_control(&mut tx, &req.worker_id)
+            .await?
+            .ok_or_else(|| DataError::NotFound(format!("worker {}", req.worker_id)))?;
+        emit_notify(
+            &mut tx,
+            &self.notify_channel,
+            &format!("worker_heartbeat:{}", req.worker_id),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn get_worker(
+        &self,
+        worker_id: &str,
+        _now: f64,
+    ) -> Result<Option<WorkerControlRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let record = fetch_worker_control(&mut tx, worker_id).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn list_workers(
+        &self,
+        backend: Option<&str>,
+        _now: f64,
+    ) -> Result<Vec<WorkerControlRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = sqlx::query(SELECT_ALL_WORKERS)
+            .bind(backend)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        rows.iter().map(decode_worker_control).collect()
+    }
+
+    async fn get_active_admission(
+        &self,
+        token_hash: &str,
+        now: f64,
+    ) -> Result<Option<WorkerAdmissionGrant>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let row = sqlx::query(SELECT_ACTIVE_ADMISSION)
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        row.map(|r| {
+            Ok(WorkerAdmissionGrant {
+                token_hash: r.try_get("token_hash")?,
+                member_id: r.try_get("member_id")?,
+                worker_id: r.try_get("worker_id")?,
+                tier: r.try_get("tier")?,
+                baseline_id: r.try_get("baseline_id")?,
+                image: r.try_get("image")?,
+                expires_at: r.try_get("expires_at")?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn get_verification_job_attempts(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<(i32, i32)>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let row =
+            sqlx::query("SELECT attempts, max_attempts FROM verification_jobs WHERE job_id = $1")
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        row.map(|r| Ok((r.try_get("attempts")?, r.try_get("max_attempts")?)))
+            .transpose()
+    }
+
+    async fn record_worker_outcome(
+        &self,
+        update: &RecordWorkerOutcome,
+    ) -> Result<WorkerControlRecord, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let lean_diag = i32::from(update.execution_class == Some(ExecutionClass::LeanDiag));
+        let env_fault = i32::from(update.execution_class == Some(ExecutionClass::EnvFault));
+        let resource = i32::from(update.execution_class == Some(ExecutionClass::ResourceLimit));
+        let transport = i32::from(update.execution_class == Some(ExecutionClass::Transport));
+        let normal = update.ok || update.execution_class == Some(ExecutionClass::LeanDiag);
+
+        let result = sqlx::query(UPDATE_WORKER_OUTCOME)
+            .bind(i32::from(update.ok))
+            .bind(lean_diag)
+            .bind(env_fault)
+            .bind(resource)
+            .bind(transport)
+            .bind(update.duration_ms.max(0))
+            .bind(update.now)
+            .bind(env_fault)
+            .bind(&update.worker_id)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(DataError::NotFound(format!("worker {}", update.worker_id)));
+        }
+
+        if normal {
+            // A completion from an earlier claim cannot lift an active cooldown.
+            sqlx::query(RESET_EXPIRED_COOLDOWN_ON_HEALTHY_COMPLETION)
+                .bind(update.now)
+                .bind(&update.worker_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        if let Some(until) = update.auto_cooldown_until {
+            let reason = update
+                .auto_cooldown_reason
+                .as_deref()
+                .unwrap_or("ENV_FAULT_STREAK");
+            let level = update.auto_cooldown_level.unwrap_or(1);
+            sqlx::query(APPLY_AUTO_COOLDOWN)
+                .bind(until)
+                .bind(reason)
+                .bind(level)
+                .bind(&update.worker_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        if let Some(ref event) = update.health_event {
+            insert_health_event(&mut tx, event).await?;
+        }
+
+        let record = fetch_worker_control(&mut tx, &update.worker_id)
+            .await?
+            .ok_or_else(|| DataError::NotFound(format!("worker {}", update.worker_id)))?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn apply_cooldown(
+        &self,
+        cmd: &ApplyCooldownCommand,
+    ) -> Result<WorkerHealthEventRecord, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        match cmd.scope {
+            CooldownScope::Worker => {
+                let manual_reason = cmd.until.map(|_| "MANUAL");
+                let note = cmd.until.map(|_| cmd.reason.as_str());
+                let res = sqlx::query(SET_MANUAL_WORKER_COOLDOWN)
+                    .bind(cmd.until)
+                    .bind(manual_reason)
+                    .bind(note)
+                    .bind(cmd.now)
+                    .bind(&cmd.worker_id)
+                    .execute(&mut *tx)
+                    .await?;
+                if res.rows_affected() == 0 {
+                    return Err(DataError::NotFound(format!("worker {}", cmd.worker_id)));
+                }
+            }
+            CooldownScope::Member => {
+                let Some(member_id) = cmd.member_id.as_deref() else {
+                    return Err(DataError::Query(
+                        "member cooldown requires a member-scoped worker".into(),
+                    ));
+                };
+                let manual_reason = cmd.until.map(|_| "MANUAL");
+                sqlx::query(UPSERT_MEMBER_COOLDOWN)
+                    .bind(member_id)
+                    .bind(cmd.until)
+                    .bind(manual_reason)
+                    .bind(cmd.now)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        let recorded = insert_health_event(&mut tx, &cmd.event).await?;
+        emit_notify(
+            &mut tx,
+            &self.notify_channel,
+            &format!("worker_cooldown:{}", cmd.worker_id),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(recorded)
+    }
+
+    async fn list_health_events(
+        &self,
+        after_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<WorkerHealthEventRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = match after_id {
+            None => {
+                sqlx::query(SELECT_HEALTH_EVENTS_LATEST)
+                    .bind(limit)
+                    .fetch_all(&mut *tx)
+                    .await?
+            }
+            Some(cursor) => {
+                sqlx::query(SELECT_HEALTH_EVENTS_AFTER)
+                    .bind(cursor)
+                    .bind(limit)
+                    .fetch_all(&mut *tx)
+                    .await?
+            }
+        };
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(WorkerHealthEventRecord {
+                    id: r.try_get("id")?,
+                    worker_id: r.try_get("worker_id")?,
+                    at: r.try_get("at")?,
+                    event: r.try_get("event")?,
+                    payload_json: r.try_get("payload")?,
+                })
+            })
+            .collect()
+    }
+}
+
+const BIND_WORKER_OWNER: &str = "
+INSERT INTO verifier_worker_owners(worker_id, member_id, first_seen_at)
+VALUES ($1, $2, $3)
+ON CONFLICT(worker_id) DO NOTHING";
+
+const CHECK_WORKER_OWNER: &str = "
+SELECT 1
+FROM verifier_worker_owners
+WHERE worker_id = $1 AND member_id IS NOT DISTINCT FROM $2";
+
+const UPSERT_WORKER: &str = "
+INSERT INTO verifier_workers(
+    worker_id, member_id, backend, max_concurrency, active_jobs,
+    capabilities, last_heartbeat_at, worker_version, trusted,
+    memory_tier, available_memory_bytes
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT(worker_id) DO UPDATE SET
+    trusted = EXCLUDED.trusted,
+    backend = EXCLUDED.backend,
+    max_concurrency = EXCLUDED.max_concurrency,
+    active_jobs = EXCLUDED.active_jobs,
+    capabilities = EXCLUDED.capabilities,
+    worker_version = EXCLUDED.worker_version,
+    memory_tier = EXCLUDED.memory_tier,
+    available_memory_bytes = EXCLUDED.available_memory_bytes,
+    last_heartbeat_at = EXCLUDED.last_heartbeat_at
+WHERE verifier_workers.member_id IS NOT DISTINCT FROM EXCLUDED.member_id";
+
+const SELECT_WORKER_BY_ID: &str = "
+SELECT
+    w.worker_id, w.member_id, w.trusted, w.backend, w.worker_version,
+    w.max_concurrency, w.active_jobs, w.capabilities, w.last_heartbeat_at,
+    w.memory_tier, w.available_memory_bytes, w.jobs_completed, w.jobs_failed,
+    w.jobs_failed_env, w.jobs_failed_resource, w.jobs_failed_transport,
+    w.total_compile_ms, w.expired_leases, w.cooldown_until, w.manual_cooldown_until,
+    (
+        SELECT mc.until
+        FROM verifier_member_cooldowns mc
+        WHERE mc.member_id = w.member_id
+          AND (
+              mc.reason IS DISTINCT FROM 'WORKER_ID_CHURN'
+              OR NOT EXISTS (
+                  SELECT 1
+                  FROM verifier_worker_owners o
+                  JOIN verifier_workers rw USING(worker_id)
+                  WHERE o.worker_id = w.worker_id
+                    AND (
+                        o.first_seen_at < mc.churn_since
+                        OR (rw.jobs_completed > 0 AND rw.jobs_failed_env = 0)
+                    )
+              )
+          )
+    ) AS member_cooldown_until,
+    w.cooldown_reason, w.cooldown_note, w.cooldown_level, w.env_streak,
+    w.selfcheck_interval, w.selfcheck_state
+FROM verifier_workers w
+WHERE w.worker_id = $1";
+
+const SELECT_ALL_WORKERS: &str = "
+SELECT
+    w.worker_id, w.member_id, w.trusted, w.backend, w.worker_version,
+    w.max_concurrency, w.active_jobs, w.capabilities, w.last_heartbeat_at,
+    w.memory_tier, w.available_memory_bytes, w.jobs_completed, w.jobs_failed,
+    w.jobs_failed_env, w.jobs_failed_resource, w.jobs_failed_transport,
+    w.total_compile_ms, w.expired_leases, w.cooldown_until, w.manual_cooldown_until,
+    (
+        SELECT mc.until
+        FROM verifier_member_cooldowns mc
+        WHERE mc.member_id = w.member_id
+          AND (
+              mc.reason IS DISTINCT FROM 'WORKER_ID_CHURN'
+              OR NOT EXISTS (
+                  SELECT 1
+                  FROM verifier_worker_owners o
+                  JOIN verifier_workers rw USING(worker_id)
+                  WHERE o.worker_id = w.worker_id
+                    AND (
+                        o.first_seen_at < mc.churn_since
+                        OR (rw.jobs_completed > 0 AND rw.jobs_failed_env = 0)
+                    )
+              )
+          )
+    ) AS member_cooldown_until,
+    w.cooldown_reason, w.cooldown_note, w.cooldown_level, w.env_streak,
+    w.selfcheck_interval, w.selfcheck_state
+FROM verifier_workers w
+WHERE ($1::text IS NULL OR w.backend = $1)
+ORDER BY w.worker_id ASC";
+
+const SELECT_ACTIVE_ADMISSION: &str = "
+SELECT token_hash, member_id, worker_id, tier, baseline_id, image, expires_at
+FROM verifier_admissions
+WHERE token_hash = $1 AND expires_at > $2";
+
+const UPDATE_WORKER_OUTCOME: &str = "
+UPDATE verifier_workers
+SET jobs_completed = jobs_completed + $1,
+    jobs_failed = jobs_failed + $2,
+    jobs_failed_env = jobs_failed_env + $3,
+    jobs_failed_resource = jobs_failed_resource + $4,
+    jobs_failed_transport = jobs_failed_transport + $5,
+    total_compile_ms = total_compile_ms + $6,
+    last_heartbeat_at = $7,
+    env_streak = CASE WHEN $8 <> 0 THEN env_streak + 1 ELSE 0 END
+WHERE worker_id = $9";
+
+const RESET_EXPIRED_COOLDOWN_ON_HEALTHY_COMPLETION: &str = "
+UPDATE verifier_workers
+SET expired_leases = 0,
+    cooldown_until = NULL,
+    cooldown_reason = NULL,
+    cooldown_note = NULL,
+    cooldown_level = 0,
+    health_reset_at = CASE WHEN cooldown_until IS NOT NULL THEN $1 ELSE health_reset_at END
+WHERE worker_id = $2
+  AND GREATEST(COALESCE(cooldown_until, 0), COALESCE(manual_cooldown_until, 0)) <= $1";
+
+const APPLY_AUTO_COOLDOWN: &str = "
+UPDATE verifier_workers
+SET cooldown_until = GREATEST(COALESCE(cooldown_until, 0), $1),
+    cooldown_reason = $2,
+    cooldown_level = $3,
+    env_streak = 0
+WHERE worker_id = $4";
+
+const SET_MANUAL_WORKER_COOLDOWN: &str = "
+UPDATE verifier_workers
+SET cooldown_until = $1,
+    manual_cooldown_until = $1,
+    cooldown_reason = $2,
+    cooldown_note = $3,
+    env_streak = 0,
+    cooldown_level = 0,
+    health_reset_at = $4,
+    expired_leases = 0
+WHERE worker_id = $5";
+
+const UPSERT_MEMBER_COOLDOWN: &str = "
+INSERT INTO verifier_member_cooldowns(member_id, until, reason, reset_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT(member_id) DO UPDATE SET
+    until = EXCLUDED.until,
+    reason = EXCLUDED.reason,
+    reset_at = EXCLUDED.reset_at";
+
+const INSERT_HEALTH_EVENT: &str = "
+INSERT INTO verifier_health_events(worker_id, at, event, payload)
+VALUES ($1, $2, $3, $4)
+RETURNING id";
+
+const SELECT_HEALTH_EVENTS_LATEST: &str = "
+SELECT id, worker_id, at, event, payload
+FROM verifier_health_events
+ORDER BY id DESC
+LIMIT $1";
+
+const SELECT_HEALTH_EVENTS_AFTER: &str = "
+SELECT id, worker_id, at, event, payload
+FROM verifier_health_events
+WHERE id > $1
+ORDER BY id ASC
+LIMIT $2";

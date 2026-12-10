@@ -9,9 +9,11 @@
 
 pub mod auth;
 pub mod live;
+pub mod verifier;
 pub mod workbench;
 pub use auth::AuthService;
 pub use live::LiveService;
+pub use verifier::VerifierService;
 pub use workbench::WorkbenchService;
 
 /// Composition for the Phase 1 read services. Production uses separate system metadata.

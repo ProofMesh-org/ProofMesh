@@ -2,6 +2,7 @@
 //! and contribution sessions are stored in insertion order.
 pub mod nodes;
 pub mod queue;
+pub mod verifier_workers;
 use crate::{
     repo::schedule, AuthRepository, ClusterRepository, DataError, SystemRepository, TaskRepository,
 };
@@ -16,6 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, RwLock},
 };
+pub use verifier_workers::{MockVerifierRepo, MockVerifierWorkerState};
 
 #[derive(Default)]
 pub struct MockState {

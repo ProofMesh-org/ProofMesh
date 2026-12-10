@@ -1,0 +1,260 @@
+//! Real PostgreSQL 16 integration contract for Phase 2 `VerifierWorkerRepository` (#347).
+
+use pm_data::{
+    queue_channel_for_schema, DataError, PgPoolConfig, PgPoolHandle, PgRepositories,
+    VerifierWorkerRepository,
+};
+use pm_domain::*;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const BOOTSTRAP: &str = "
+import os, sys
+from proofmesh.db import ProofMeshDB
+ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
+";
+
+fn test_dsn() -> Option<String> {
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
+
+fn bootstrap_schema(dsn: &str, schema: &str) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());
+    let output = Command::new(python)
+        .current_dir(root)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PROOFMESH_DATABASE_URL", dsn)
+        .arg("-c")
+        .arg(BOOTSTRAP)
+        .arg(schema)
+        .output()
+        .expect("launch python canonical schema bootstrap");
+    assert!(
+        output.status.success(),
+        "bootstrap failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn postgres_verifier_worker_repository_contract() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!("pm_w2_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    bootstrap_schema(&dsn, &schema);
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 8,
+        acquire_timeout: Duration::from_secs(5),
+        statement_timeout: Some(Duration::from_secs(10)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+
+    let now = 1_700_000_000.0;
+
+    // 1. Register worker heartbeat + verify owner binding conflict.
+    let rec = repo
+        .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
+            worker_id: "w-pg-1".into(),
+            member_id: Some("alice".into()),
+            trusted: true,
+            backend: "lean".into(),
+            worker_version: "2.14.0".into(),
+            max_concurrency: 4,
+            active_jobs: 0,
+            memory_tier: "16g".into(),
+            available_memory_bytes: Some(16_000_000_000),
+            capabilities_json: r#"{"protocol_version":2,"kinds":["L1","L2"]}"#.into(),
+            now,
+        })
+        .await
+        .expect("upsert worker heartbeat");
+    assert_eq!(rec.worker_id, "w-pg-1");
+    assert_eq!(rec.member_id.as_deref(), Some("alice"));
+    assert_eq!(rec.memory_tier, "16g");
+    assert!(rec.trusted);
+
+    let hijack = repo
+        .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
+            worker_id: "w-pg-1".into(),
+            member_id: Some("bob".into()),
+            trusted: true,
+            backend: "lean".into(),
+            worker_version: "2.14.0".into(),
+            max_concurrency: 4,
+            active_jobs: 0,
+            memory_tier: "16g".into(),
+            available_memory_bytes: None,
+            capabilities_json: "{}".into(),
+            now: now + 1.0,
+        })
+        .await;
+    assert!(
+        matches!(hijack, Err(DataError::Conflict(_))),
+        "expected ownership conflict, got {hijack:?}"
+    );
+
+    // 2. Active vs expired admission grants.
+    sqlx::query(
+        "INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, image, expires_at)
+         VALUES ('hash_live', 'alice', 'w-pg-1', 'advanced', 'base-1', 'img@sha256:111', $1),
+                ('hash_old', 'alice', 'w-pg-1', 'advanced', 'base-1', 'img@sha256:111', $2)",
+    )
+    .bind(now + 600.0)
+    .bind(now - 10.0)
+    .execute(pool.pool())
+    .await
+    .expect("seed admissions");
+
+    let live_grant = repo
+        .get_active_admission("hash_live", now)
+        .await
+        .expect("query live admission")
+        .expect("live grant present");
+    assert_eq!(live_grant.tier, "advanced");
+    assert!(repo
+        .get_active_admission("hash_old", now)
+        .await
+        .expect("query expired admission")
+        .is_none());
+
+    // 3. Outcome counters + auto-cooldown + active cooldown preservation vs expired reset.
+    let after_env = repo
+        .record_worker_outcome(&RecordWorkerOutcome {
+            worker_id: "w-pg-1".into(),
+            now: now + 5.0,
+            ok: false,
+            execution_class: Some(ExecutionClass::EnvFault),
+            duration_ms: 250,
+            auto_cooldown_until: Some(now + 65.0),
+            auto_cooldown_reason: Some("ENV_FAULT_STREAK".into()),
+            auto_cooldown_level: Some(1),
+            health_event: Some(NewHealthEvent {
+                worker_id: "w-pg-1".into(),
+                at: now + 5.0,
+                event: "WORKER_AUTO_COOLDOWN".into(),
+                payload_json: r#"{"event":"WORKER_AUTO_COOLDOWN"}"#.into(),
+            }),
+        })
+        .await
+        .expect("record env fault + auto cooldown");
+    assert_eq!(after_env.jobs_failed_env, 1);
+    assert_eq!(after_env.cooldown_until, Some(now + 65.0));
+    assert_eq!(after_env.cooldown_level, 1);
+
+    // Healthy completion BEFORE cooldown expires must NOT clear cooldown_until.
+    let still_cooled = repo
+        .record_worker_outcome(&RecordWorkerOutcome {
+            worker_id: "w-pg-1".into(),
+            now: now + 20.0,
+            ok: true,
+            execution_class: None,
+            duration_ms: 500,
+            ..Default::default()
+        })
+        .await
+        .expect("record ok during active cooldown");
+    assert_eq!(still_cooled.jobs_completed, 1);
+    assert_eq!(still_cooled.cooldown_until, Some(now + 65.0));
+
+    // Healthy completion AFTER cooldown expires clears cooldown_until and resets level.
+    let recovered = repo
+        .record_worker_outcome(&RecordWorkerOutcome {
+            worker_id: "w-pg-1".into(),
+            now: now + 80.0,
+            ok: true,
+            execution_class: None,
+            duration_ms: 400,
+            ..Default::default()
+        })
+        .await
+        .expect("record ok after cooldown expiry");
+    assert_eq!(recovered.jobs_completed, 2);
+    assert_eq!(recovered.cooldown_until, None);
+    assert_eq!(recovered.cooldown_level, 0);
+
+    // 4. Member-scoped manual cooldown + health events pagination.
+    let cd_event = repo
+        .apply_cooldown(&ApplyCooldownCommand {
+            worker_id: "w-pg-1".into(),
+            member_id: Some("alice".into()),
+            scope: CooldownScope::Member,
+            until: Some(now + 500.0),
+            reason: "pg member cooldown".into(),
+            now: now + 90.0,
+            event: NewHealthEvent {
+                worker_id: "w-pg-1".into(),
+                at: now + 90.0,
+                event: "MANUAL_COOLDOWN".into(),
+                payload_json: r#"{"event":"MANUAL_COOLDOWN"}"#.into(),
+            },
+        })
+        .await
+        .expect("apply member cooldown");
+    assert_eq!(cd_event.event, "MANUAL_COOLDOWN");
+
+    let fetched = repo
+        .get_worker("w-pg-1", now + 95.0)
+        .await
+        .expect("fetch worker")
+        .expect("worker exists");
+    assert_eq!(fetched.member_cooldown_until, Some(now + 500.0));
+
+    let all_events = repo
+        .list_health_events(None, 20)
+        .await
+        .expect("list latest events");
+    assert_eq!(all_events.len(), 2);
+    assert!(all_events[0].id > all_events[1].id);
+    let after = repo
+        .list_health_events(Some(all_events[1].id), 20)
+        .await
+        .expect("list events after cursor");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, cd_event.id);
+
+    // 5. Verification job attempts budget query.
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at, attempts, max_attempts)
+         VALUES ('vj_budget', 'L1', 'lean', 'CLAIMED', 'trivial', $1, 2, 3)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed verification job");
+    assert_eq!(
+        repo.get_verification_job_attempts("vj_budget")
+            .await
+            .expect("query job attempts"),
+        Some((2, 3))
+    );
+
+    // Clean teardown of disposable test schema.
+    pool.close().await;
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .expect("connect admin pool for cleanup");
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .expect("drop test schema");
+    admin.close().await;
+}
