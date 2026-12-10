@@ -126,8 +126,12 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
         alias = config.pop("project_dir")
         if config.setdefault("lean_project", alias) != alias:
             raise ValueError("conflicting lean_project and project_dir")
-    if toolchain.CONFIG_KEY in config and toolchain.normalize(config[toolchain.CONFIG_KEY]) is None:
-        raise ValueError("invalid verifier lean_toolchain")
+    # An unparseable ``lean_toolchain`` is not a load error. The environment
+    # override is ignored with a warning, so the config field follows the same
+    # contract: keep the raw value, let ``toolchain.expected`` fall through to the
+    # next source and report the typo. Failing here used to abort the whole
+    # doctor with no detail while ``PROOFMESH_LEAN_TOOLCHAIN`` only warned, and
+    # it made the config tolerance branch in ``toolchain.expected`` unreachable.
     for key in PATH_KEYS:
         if key in config:
             config[key] = str((path.parent / Path(config[key]).expanduser()).resolve())
@@ -173,7 +177,7 @@ def _project_rank(project, expected_toolchain=toolchain.TOOLCHAIN):
 
 
 def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None,
-                                cwd=None, home=None, env=None, auto_discover=True):
+                                cwd=None, home=None, env=None, auto_discover=True, expected_toolchain=None):
     cwd = Path.cwd() if cwd is None else Path(cwd).resolve()
     home = Path.home() if home is None else Path(home).resolve()
     env = os.environ if env is None else env
@@ -199,12 +203,18 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
             paths["goldbach_repo"] = next((d for d in (cwd, cwd.parent, *trees)
                                            if all((d / m).is_file() for m in REPO_MARKERS)), None)
         if paths["lean_project"] is None:
-            expected_toolchain = toolchain.expected(env=env)[0]
+            # The ranking pin must be the one the deployment actually checks
+            # against (config > env > default); ``resolve_local_paths`` passes the
+            # value the doctor reports so discovery and the compiler cannot
+            # disagree about which project is usable.
+            ranking_pin = expected_toolchain
+            if ranking_pin is None:
+                ranking_pin = toolchain.expected(env=env)[0]
             candidates = [cwd, cwd / "lean", *(tree / "lean" for tree in trees)]
             if paths["goldbach_repo"]:
                 candidates.insert(0, paths["goldbach_repo"] / "lean")
             paths["lean_project"] = max((d for d in dict.fromkeys(candidates) if is_lean_project(d)),
-                                        key=lambda project: _project_rank(project, expected_toolchain),
+                                        key=lambda project: _project_rank(project, ranking_pin),
                                         default=None)
         if paths["toolkit_dir"] is None:
             candidates = (d / "goldbach-grh-circle-toolkit" for d in (home, cwd.parent, cwd))
@@ -237,10 +247,25 @@ def add_local_options(parser):
     parser.add_argument("--toolkit-dir", type=Path)
 
 
-def resolve_local_paths(args, config):
+def resolve_local_paths(args, config, *, expected_toolchain=None):
+    """Resolve operator paths, ranking Lean projects by the deployment's pin.
+
+    The discovery step decides which project the L1 compiler will use, so it has
+    to rank candidates against the same expected toolchain the doctor reports.
+    Ranking by the env/default pin here while the doctor honours the config pin
+    selected a project the doctor then rejected (the config field was silently
+    ignored until after discovery).
+
+    ``doctor`` resolves the expectation once and passes it in, so discovery and
+    the check report share one value. Other callers (``serve``, the Worker) get
+    the same config-aware resolution by default.
+    """
     explicit = {key: getattr(args, key, None) for key in PATH_KEYS}
+    if expected_toolchain is None:
+        expected_toolchain = toolchain.expected(config=config)[0]
     paths = discover_local_verifier_env(**{key: value or config.get(key) for key, value in explicit.items()},
-                                        auto_discover=not args.no_auto_discover)
+                                        auto_discover=not args.no_auto_discover,
+                                        expected_toolchain=expected_toolchain)
     for key, value in explicit.items():
         if value is None and key in config:
             paths["sources"][key] = "config"

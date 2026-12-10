@@ -12,12 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from suite_helpers import case_context, leased_mock_task
 
-from proofmesh import cli, local_config, server
+from proofmesh import cli, local_config, server, toolchain
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -28,6 +29,11 @@ from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
 from test_v20a_multi_planner_dispatch import task
 from test_v20b_decoupled_verifier_pool import rejected
+
+#: A toolchain spelling that is never the pin, for "some other release" fixtures.
+#: Hardcoding e.g. v4.40.0 would change the meaning of the tests once the pin
+#: moves past that release.
+OTHER_TOOLCHAIN = "leanprover/lean4:v0.0.1"
 
 
 @pytest.fixture
@@ -200,7 +206,7 @@ def layout(tmp_path, monkeypatch):
     project = home / "goldbach/lean"
     repo = project.parent
     toolkit = home / "goldbach-grh-circle-toolkit"
-    lean_bin = home / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+    lean_bin = toolchain.pinned_bin_dir(home)
     cache = project / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
     lake_exe = lean_bin / ("lake.cmd" if sys.platform == "win32" else "lake")
     for path in (cwd / "lakefile.toml", project / "lakefile.toml", project / "lean-toolchain", cache,
@@ -208,11 +214,11 @@ def layout(tmp_path, monkeypatch):
                  toolkit / "scripts/check_guards.py", lake_exe, repo / ".git/goldbach-lease.json"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
-    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+    (project / "lean-toolchain").write_text(toolchain.TOOLCHAIN + "\n")
     if sys.platform == "win32":
-        lake_exe.write_text("@echo Lean (version 4.36.0, fixture)\r\n")
+        lake_exe.write_text(f"@echo Lean (version {toolchain.VERSION}, fixture)\r\n")
     else:
-        lake_exe.write_text("#!/bin/sh\necho 'Lean (version 4.36.0, fixture)'\n")
+        lake_exe.write_text(f"#!/bin/sh\necho 'Lean (version {toolchain.VERSION}, fixture)'\n")
         lake_exe.chmod(0o700)
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("HOME", str(home))
@@ -252,6 +258,53 @@ def test_discovery_and_sources(layout, monkeypatch, tmp_path, capsys):
     assert status == 0 and checks["lean_project"]["source"] == "config"
     status, checks = doctor("--config", str(cfg), "--lean-project", str(tmp_path))
     assert status == 1 and checks["lean_project"]["source"] == "cli"
+
+
+def test_discovery_ranks_projects_by_the_config_pinned_toolchain(tmp_path, monkeypatch, capsys):
+    """REF-2, second half: the config pin must decide discovery, not only the doctor.
+
+    The workspace root here is a default-pin project with a warm Mathlib cache and
+    ``workspace/lean`` is a cold project pinned to a different release. Ranking
+    with the env/default pin picks the root; the doctor then reports the active
+    config pin as the expectation and would mark the project it just chose as a
+    mismatch. ``resolve_local_paths`` must hand both consumers the same resolved
+    toolchain.
+    """
+    home = tmp_path / "home"
+    cwd = tmp_path / "work"
+    cwd.mkdir(parents=True)
+    (cwd / "lakefile.toml").touch()
+    (cwd / "lean-toolchain").write_text(toolchain.TOOLCHAIN + "\n", encoding="utf-8")
+    olean = cwd / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+    olean.parent.mkdir(parents=True)
+    olean.touch()
+    pinned = cwd / "lean"
+    pinned.mkdir()
+    (pinned / "lakefile.toml").touch()
+    (pinned / "lean-toolchain").write_text(OTHER_TOOLCHAIN + "\n", encoding="utf-8")
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for key in local_config.PATH_KEYS:
+        monkeypatch.delenv("PROOFMESH_" + key.upper(), raising=False)
+    monkeypatch.delenv(toolchain.OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("GOLDBACH_REPO", raising=False)
+    args = SimpleNamespace(no_auto_discover=False)
+
+    assert local_config.resolve_local_paths(args, {})["lean_project"] == cwd.resolve()
+    config = {toolchain.CONFIG_KEY: toolchain.version(OTHER_TOOLCHAIN)}
+    assert local_config.resolve_local_paths(args, config)["lean_project"] == pinned.resolve()
+
+    # The doctor resolves the same value: config-sourced expectation, and the
+    # project check points at the project discovery just selected.
+    config_path = tmp_path / "verifier.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    config_path.chmod(0o600)
+    monkeypatch.setattr(cli.shutil, "which", lambda *args, **kwargs: None)
+    assert cli.main(["doctor", "--json", "--config", str(config_path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["expected"] == {"toolchain": OTHER_TOOLCHAIN, "source": "config"}
+    assert report["checks"]["lean_project"]["detail"] == str(pinned.resolve())
 
 
 def test_doctor_refuses_to_save_discovered_project_without_cache(layout, tmp_path, capsys):
@@ -305,6 +358,43 @@ def test_doctor_config_and_worker_roundtrip(service, layout, tmp_path, capsys, m
     cli.main(["serve", "--db", str(tmp_path / "local.db"), "--port", "0", "--config", str(path), "--l1-timeout", "7"])
 
 
+def test_doctor_stays_usable_with_an_invalid_toolchain_override(layout, tmp_path, capsys, monkeypatch):
+    """A typo in the config pin must warn, not abort the whole doctor.
+
+    The environment override with the identical typo only warns, so the config
+    field follows the same contract: the bad value is named, ignored, and the
+    default pin still decides the check.
+    """
+    monkeypatch.delenv(toolchain.OVERRIDE_ENV, raising=False)
+    path = tmp_path / "verifier.json"
+    path.write_text(json.dumps({toolchain.CONFIG_KEY: "lean4 v4.40"}), encoding="utf-8")
+    if os.name != "nt":
+        path.chmod(0o600)
+    assert cli.main(["doctor", "--json", "--config", str(path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"]
+    assert report["expected"] == {"toolchain": toolchain.TOOLCHAIN, "source": "default"}
+    item = report["checks"]["lean_toolchain"]
+    assert item["ok"] and item["actual"] == toolchain.VERSION
+    assert "ignoring invalid lean_toolchain='lean4 v4.40'" in item["detail"]
+
+    assert cli.main(["doctor", "--config", str(path)]) == 0
+    output = capsys.readouterr().out
+    assert "WARN" in output and "lean4 v4.40" in output
+
+    # ``--write-config`` must not launder the ignored typo into a fresh config, and
+    # a config pin that was accepted is persisted in canonical form.
+    written = tmp_path / "written.json"
+    assert cli.main(["doctor", "--write-config", str(written), "--config", str(path)]) == 0
+    capsys.readouterr()
+    assert toolchain.CONFIG_KEY not in json.loads(written.read_text())
+    path.write_text(json.dumps({toolchain.CONFIG_KEY: f"v{toolchain.VERSION}"}), encoding="utf-8")
+    written.unlink()
+    assert cli.main(["doctor", "--write-config", str(written), "--config", str(path)]) == 0
+    capsys.readouterr()
+    assert json.loads(written.read_text())[toolchain.CONFIG_KEY] == toolchain.TOOLCHAIN
+
+
 def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
     assert local_config.load_verifier_config() == {}
     first = Path("proofmesh-verifier.json")
@@ -348,10 +438,36 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
         ('{"l1_sandbox":"invalid"}', "l1_sandbox"),
         ('{"l1_memory_limit":"0g"}', "l1_memory_limit"),
         ('{"unsafe_host_l1":"yes"}', "unsafe_host_l1"),
+        # A non-string toolchain is a structural error; an unparseable string is
+        # tolerated and reported by toolchain.expected instead (see above).
+        ('{"lean_toolchain": 440}', "lean_toolchain"),
     ):
         cfg_path.write_text(bad_json, encoding="utf-8")
         with pytest.raises(ValueError, match=match):
             local_config.load_verifier_config(cfg_path, auto_discover=False)
+
+
+def test_config_file_accepts_and_tolerates_the_toolchain_override(tmp_path):
+    config = tmp_path / "verifier.json"
+    config.write_text(json.dumps({toolchain.CONFIG_KEY: "leanprover/lean4:v4.40.0"}), encoding="utf-8")
+    config.chmod(0o600)
+    loaded = local_config.load_verifier_config(config)
+    assert loaded[toolchain.CONFIG_KEY] == "leanprover/lean4:v4.40.0"
+
+    # An unusable value is kept in the loaded config and reported by
+    # ``toolchain.expected``: a single typo must not take the whole doctor down
+    # while the identical environment typo only warns.
+    config.write_text(json.dumps({toolchain.CONFIG_KEY: "lean4 v4.40"}), encoding="utf-8")
+    loaded = local_config.load_verifier_config(config)
+    assert loaded[toolchain.CONFIG_KEY] == "lean4 v4.40"
+    spelling, source, problem = toolchain.expected(config=loaded, env={})
+    assert (spelling, source) == (toolchain.TOOLCHAIN, "default")
+    assert problem and toolchain.CONFIG_KEY in problem and "lean4 v4.40" in problem
+
+    # A non-string value is still a structural config error.
+    config.write_text(json.dumps({toolchain.CONFIG_KEY: 440}), encoding="utf-8")
+    with pytest.raises(ValueError, match="lean_toolchain"):
+        local_config.load_verifier_config(config)
 
 
 def test_config_permissions_cover_unsafe_host_l1_and_parent_ownership(tmp_path, monkeypatch):

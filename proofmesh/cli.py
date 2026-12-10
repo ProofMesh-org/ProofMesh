@@ -61,14 +61,17 @@ def _check_line(name, item, required):
 
 def doctor(args):
     config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
-    paths = resolve_local_paths(args, config)
+    # Resolve the expectation before discovery: the same pinned toolchain must
+    # rank candidate projects and decide the check, otherwise discovery can pick
+    # a project (and a Mathlib cache) the doctor then reports as a mismatch.
+    expected_toolchain, expectation_source, expectation_problem = toolchain.expected(config=config)
+    paths = resolve_local_paths(args, config, expected_toolchain=expected_toolchain)
     sources = paths["sources"]
     checks = {}
 
     def check(name, ok, detail, **extra):
         checks[name] = {"ok": bool(ok), "detail": str(detail), **extra}
 
-    expected_toolchain, expectation_source, expectation_problem = toolchain.expected(config=config)
     expected_version = toolchain.version(expected_toolchain)
     check("python", sys.version_info >= (3, 11), sys.version.split()[0])
     project = paths["lean_project"]
@@ -127,8 +130,11 @@ def doctor(args):
     ok = all(checks[name]["ok"] for name in required)
     if ok and args.write_config:
         template = {**config_paths, "token_env": "PROOFMESH_TOKEN"}
-        if toolchain.CONFIG_KEY in config:
-            template[toolchain.CONFIG_KEY] = config[toolchain.CONFIG_KEY]
+        if expectation_source == "config":
+            # Persist what the doctor accepted, in canonical form. A value that was
+            # ignored as a typo (``expectation_problem``) must not be laundered
+            # into a freshly written config.
+            template[toolchain.CONFIG_KEY] = expected_toolchain
         if image:
             template["l2_image"] = image
         path = args.write_config.expanduser()
