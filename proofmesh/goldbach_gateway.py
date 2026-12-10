@@ -81,24 +81,28 @@ class DeskBusy(GatewayError):
     """The official desk has no account, fleet or network slot available."""
 
 
-def command(cwd, args, env=None, *, label=None):
+def command(cwd, args, env=None, *, label=None, action=None):
     env = dict(os.environ if env is None else env)
     env.pop("PROOFMESH_TOKEN", None)
     env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
-    # A -c bootstrap has no meaningful argv[0]; callers pass a diagnostic label instead.
+    # A -c bootstrap has no meaningful argv[0]/argv[1]; callers pass the label and
+    # the official subcommand explicitly so the diagnostic still names both.
     name = label or Path(args[0]).name
+    step = action or args[1]
     try:
         p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
                            text=True, encoding="utf-8", timeout=300, check=False)
     except subprocess.TimeoutExpired:
-        raise GatewayError(f"{name} timed out") from None
+        raise GatewayError(f"{name} {step} timed out") from None
     if p.returncode:
         refused = re.search(r"Desk (claim|submit|status) failed \(([45][0-9]{2})\): ([a-z_]{2,64})\b", p.stderr)
         if refused:
             if refused[1] == "claim" and refused[3] in {"handle_already_active", "fleet_active_limit", "network_active_limit"}:
                 raise DeskBusy(f"Goldbach claim deferred ({refused[3]})")
             raise GatewayError(f"Goldbach {refused[1]} HTTP {refused[2]} ({refused[3]})")
-        raise GatewayError(f"{name} {args[1]} failed (exit {p.returncode})")
+        detail = (p.stderr or p.stdout or "").strip().splitlines()
+        reason = f": {detail[-1][:200]}" if detail else ""
+        raise GatewayError(f"{name} {step} failed (exit {p.returncode}){reason}")
     return p.stdout.strip()
 
 
@@ -112,11 +116,14 @@ def official(repo, args, env=None, *, certificate=None):
             # own tree off sys.path, hence the explicit package root hop.
             launcher = ["-c", KPROOF_LAUNCHER, str(PACKAGE_ROOT), *map(str, certificate)]
             label = "goldbach_kproof_submit"
-        return command(repo, [sys.executable, "-I", *launcher, *args], env, label=label)
+        return command(repo, [sys.executable, "-I", *launcher, *args], env, label=label, action=args[0])
     except GatewayError as exc:
         if str(exc).startswith("Goldbach "):
             raise
-        raise GatewayError(f"official {args[0]} failed") from exc
+        # Keep the underlying reason: the journal only stores str(exc), and a bare
+        # "official submit failed" cannot tell a safety rejection from a broken
+        # bootstrap in the target interpreter.
+        raise GatewayError(f"official {args[0]} failed: {exc}") from exc
 
 
 def account_env(repo, account):
