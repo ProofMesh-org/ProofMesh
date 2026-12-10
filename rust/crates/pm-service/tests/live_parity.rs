@@ -6,13 +6,33 @@ use pm_service::{
     workbench::TaskImportCoverage,
     ServiceRegistry,
 };
-use serde_json::Value;
-use std::env;
+use serde_json::json;
+use std::{env, path::Path, process::Command};
+
+#[test]
+fn python_live_parity() {
+    if env::var_os("PROOFMESH_DATABASE_URL").is_none() {
+        assert_ne!(
+            env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1"),
+            "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+        );
+        eprintln!("Skipping Python live parity (PROOFMESH_DATABASE_URL unset)");
+        return;
+    }
+    let status =
+        Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_parity.py"))
+            .env("PM_PARITY_TEST_BINARY", env::current_exe().unwrap())
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .status()
+            .expect("launch Python parity fixture");
+    assert!(status.success(), "Python live parity fixture failed");
+}
 
 #[tokio::test]
 #[ignore = "run tests/live_parity.py with PROOFMESH_DATABASE_URL set"]
-async fn live_fields_match_python() {
-    let reference: Value = serde_json::from_str(&env::var("PM_PARITY_EXPECTED").unwrap()).unwrap();
+async fn project_fixture_snapshots() {
     let pool = PgPoolHandle::connect(
         &PgPoolConfig::new(env::var("PROOFMESH_DATABASE_URL").unwrap())
             .with_schema(env::var("PM_PARITY_SCHEMA").unwrap()),
@@ -43,40 +63,42 @@ async fn live_fields_match_python() {
         },
         Default::default(),
     )
-    .with_import_evidence(std::sync::Arc::new(std::collections::HashMap::from([(
-        "extension".to_owned(),
-        TaskImportCoverage {
-            local_compiler: true,
-            indexed_modules: ["Custom.Indexed".to_owned()].into(),
-            ..Default::default()
-        },
-    )])));
-    let now = reference["runtime"]["server_time"].as_f64().unwrap();
-    let actual = svc
-        .live
-        .cluster_live(&AuthContext::default(), now, true, Some(now), 300.)
-        .await
-        .unwrap()
-        .payload;
-    for path in [
-        "/tokens",
-        "/online/total_nodes",
-        "/online/role_counts",
-        "/online/verifiers/jobs",
-        "/online/verifiers/queued",
-        "/recent_activity/recent_notes_count",
-        "/outcomes/pending_replan_proposals",
-        "/tasks_summary/0/task_id",
-        "/tasks_summary/0/solvability/ready_open_nodes",
-        "/tasks_summary/0/solvability/environment_ready",
-        "/tasks_summary/0/solvability/signature_index_ready",
-        "/leaderboards/verifiers/0/jobs_failed_env",
-        "/leaderboards/verifiers/0/only_own",
-        "/leaderboards/verifiers/0/avg_compile_ms",
-        "/leaderboards/verifiers/0/total_compile_seconds",
+    .with_import_evidence(std::sync::Arc::new(std::collections::HashMap::from([
+        (
+            "extension".to_owned(),
+            TaskImportCoverage {
+                local_compiler: true,
+                indexed_modules: ["Custom.Indexed".to_owned()].into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "unindexed".into(),
+            TaskImportCoverage {
+                local_compiler: true,
+                ..Default::default()
+            },
+        ),
+    ])));
+    let now = env::var("PM_PARITY_NOW").unwrap().parse::<f64>().unwrap();
+    let planner = AuthContext {
+        member_id: Some("planner".into()),
+        primary_role: Some("planner".into()),
+        roles: ["planner".into()].into(),
+        ..Default::default()
+    };
+    let mut snapshots = json!({});
+    for (audience, auth, public) in [
+        ("public", &AuthContext::default(), true),
+        ("private", &planner, false),
     ] {
-        let expected = reference.pointer(path).expect(path);
-        assert_eq!(actual.pointer(path), Some(expected), "{path}");
+        snapshots[audience] = svc
+            .live
+            .cluster_live(auth, now, public, Some(now - 30.0), 300.0)
+            .await
+            .unwrap()
+            .payload;
     }
+    std::fs::write(env::var("PM_PARITY_OUTPUT").unwrap(), snapshots.to_string()).unwrap();
     pool.close().await;
 }

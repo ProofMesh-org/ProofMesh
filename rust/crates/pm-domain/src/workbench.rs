@@ -1,7 +1,30 @@
 //! Read models shared by the catalogue and live dashboard.
 use crate::{DomainError, TaskSummaryRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModuleSolvability {
+    pub name: String,
+    pub mounted: bool,
+    pub signature_index_ready: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MissingPrerequisite {
+    pub failure_class: String,
+    pub count: i64,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolvabilityFailureHistory {
+    pub total: i64,
+    pub by_class: BTreeMap<String, i64>,
+    pub latest_failure_class: Option<String>,
+    pub latest_failure_id: Option<i64>,
+    pub same_cause_failure_count: i64,
+    pub known_missing_prerequisites: Vec<MissingPrerequisite>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskSolvability {
@@ -11,6 +34,18 @@ pub struct TaskSolvability {
     pub dependencies_ready: bool,
     pub environment_ready: bool,
     pub signature_index_ready: bool,
+    #[serde(default)]
+    pub signature_index_revision: Option<String>,
+    #[serde(default)]
+    pub modules: Vec<ModuleSolvability>,
+    #[serde(default)]
+    pub missing_modules: Vec<String>,
+    #[serde(default)]
+    pub missing_signature_indexes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blockers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_history: Option<SolvabilityFailureHistory>,
     pub tags: Vec<String>,
 }
 

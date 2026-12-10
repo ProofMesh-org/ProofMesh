@@ -60,10 +60,27 @@ pub(super) fn project<R, S: SystemRepository>(
         .keys()
         .filter(|m| !planner_ids.contains(*m) && !researchers.contains(*m))
         .count();
+    let online_members = planner_ids
+        .iter()
+        .chain(provers.keys())
+        .chain(researchers.iter())
+        .cloned()
+        .collect();
+    let report = super::contribution::aggregate(
+        &raw.contributions,
+        &online_members,
+        &svc.tiers.tier_overrides,
+    )?;
+    let (mode, backend, stale) = raw.capacity.settings(
+        &runtime.verifier_mode,
+        &runtime.backend,
+        svc.worker_stale_seconds,
+    );
+    let mut lanes = super::capacity::Capacity::new(&raw.capacity);
     let mut workers = vec![];
     let (mut online, mut busy, mut slots) = (0, 0i64, 0i64);
     for w in &raw.verifiers {
-        let active = now - w.last_heartbeat_at <= svc.worker_stale_seconds;
+        let active = now - w.last_heartbeat_at <= stale;
         if active {
             online += 1;
             busy += i64::from(w.active_jobs);
@@ -88,7 +105,7 @@ pub(super) fn project<R, S: SystemRepository>(
         let average = if attempts == 0 {
             0.0
         } else {
-            (10.0 * w.total_compile_ms as f64 / attempts as f64).round_ties_even() / 10.0
+            decimal_round(w.total_compile_ms as f64 / attempts as f64, 1)
         };
         let mut row = json!({
             "worker_id":w.worker_id, "member_id":w.member_id, "trusted":w.trusted, "backend":w.backend,
@@ -100,9 +117,9 @@ pub(super) fn project<R, S: SystemRepository>(
             "update_available":caps["protocol_version"].is_null() && older_version(&w.worker_version,&runtime.version),
             "only_own":!w.trusted || caps["only_own"].as_bool().unwrap_or(false),
         });
+        let health = lanes.worker(w, &caps, backend, now, active, !public)?;
         if !public {
-            row["cooldown_until"] = json!(w.cooldown_until);
-            row["manual_cooldown_until"] = json!(w.manual_cooldown_until);
+            row.as_object_mut().unwrap().extend(health);
             for (field, count) in [
                 ("modules", "module_count"),
                 ("l2_modules", "l2_module_count"),
@@ -146,18 +163,33 @@ pub(super) fn project<R, S: SystemRepository>(
     let wait_ms = raw
         .usage
         .oldest_queued_at
-        .map(|t| ((now - t) * 10000.0).round_ties_even() / 10.0);
+        .map(|t| decimal_round((now - t) * 1000.0, 1));
+    let (capacity, capacity_alerts) = lanes.finish();
+    // Dimension keys are worker- or member-supplied identities. Suppress any
+    // credential-bearing key before serializing them as JSON property names.
+    let mut telemetry = raw.telemetry;
+    let groups = &mut telemetry.groups;
+    for dimension in [
+        &mut groups.by_class,
+        &mut groups.by_worker,
+        &mut groups.by_member,
+    ] {
+        dimension.retain(|key, _| scrub(key, &svc.secrets) == *key);
+    }
+    telemetry
+        .attempt_classes
+        .retain(|key, _| scrub(key, &svc.secrets) == *key);
     let mut verifiers = json!({
         "online_workers":online,"total_workers":workers.len(),"busy_slots":busy,"total_slots":slots,
-        "verifier_mode":runtime.verifier_mode,"backend":runtime.backend,"workers":workers,
-        "jobs":jobs,"capacity":null,"capacity_alerts":null,"attempt_classes":null,
-        "module_builds":null,"quorum_conflicts":null,"queue_metrics":null,
+        "verifier_mode":mode,"backend":backend,
+        "jobs":jobs,"capacity":capacity,"capacity_alerts":capacity_alerts,"attempt_classes":telemetry.attempt_classes,
+        "module_builds":raw.capacity.module_builds,"quorum_conflicts":raw.capacity.quorum_conflicts,"queue_metrics":telemetry.groups,
         "queued":{"count":jobs["QUEUED"],"max_wait_ms":wait_ms},
-        "queue_wait_ms":{"p50":null,"p95":null,"max":null},
-        "worker_attempt_ms":{"samples":null,"p50":null,"p95":null},
+        "queue_wait_ms":{"p50":telemetry.wait.p50,"p95":telemetry.wait.p95,"max":telemetry.wait.max},
+        "worker_attempt_ms":{"samples":telemetry.duration.samples,"p50":telemetry.duration.p50,"p95":telemetry.duration.p95},
     });
     if !public {
-        verifiers["build_details"] = Value::Null;
+        verifiers["build_details"] = json!(raw.capacity.build_details);
     }
     let outcomes = json!({
         "tasks_total":tasks.len(),"tasks_merged":raw.totals.tasks_merged,
@@ -166,11 +198,11 @@ pub(super) fn project<R, S: SystemRepository>(
         "tasks_failed":raw.tasks.iter().filter(|t|t.status.ends_with("FAILED")).count(),
         "open_nodes":raw.tasks.iter().map(|t|t.open_nodes).sum::<i64>(),
         "leased_nodes":raw.tasks.iter().map(|t|t.leased_nodes).sum::<i64>(),
-        "verified_leaves":raw.tasks.iter().map(|t|t.verified_leaves).sum::<i64>(),
+        "verified_leaves":report.outcomes["verified_leaves"],
         "needs_replan_nodes":raw.tasks.iter().map(|t|t.needs_replan_nodes).sum::<i64>(),
         "paused_count":raw.tasks.iter().map(|t|t.paused_count).sum::<i64>(),
-        "accepted_decompositions":null,"verified_lines":null,"assisted_handoffs":null,
-        "useful_replan_triggers":null,"pending_replan_proposals":raw.tasks.iter().map(|t|t.pending_replan_proposals).sum::<i64>(),
+        "accepted_decompositions":report.outcomes["accepted_decompositions"],"verified_lines":report.outcomes["verified_lines"],"assisted_handoffs":report.outcomes["assisted_handoffs"],
+        "useful_replan_triggers":report.outcomes["useful_replan_triggers"],"pending_replan_proposals":raw.tasks.iter().map(|t|t.pending_replan_proposals).sum::<i64>(),
     });
     let completions: Vec<_> = raw
         .recent_completions
@@ -179,7 +211,7 @@ pub(super) fn project<R, S: SystemRepository>(
             let mut row = json!({
                 "node_id":c.node_id, "task_id":c.task_id, "outcome":c.outcome,
                 "model_id":c.model_id, "harness":c.harness, "ended_at":c.ended_at,
-                "active_seconds":c.active_seconds, "reported_total_tokens":c.reported_total_tokens,
+                "reported_total_tokens":c.reported_total_tokens,
             });
             if !public {
                 row["member_key"] = json!(c.member_key);
@@ -192,7 +224,7 @@ pub(super) fn project<R, S: SystemRepository>(
     let rate = if runs == 0 {
         0.0
     } else {
-        (1000.0 * passed as f64 / runs as f64).round_ties_even() / 10.0
+        decimal_round(100.0 * passed as f64 / runs as f64, 1)
     };
     let recent: Vec<_> = raw.recent_verifications.iter().map(|r| {
         let mut row = json!({"run_id":r.run_id,"task_id":r.task_id,"node_id":r.node_id,"tier":r.tier,"backend":r.backend,"ok":r.ok,"duration_ms":r.duration_ms,"peak_rss_mb":r.peak_rss_mb});
@@ -207,9 +239,39 @@ pub(super) fn project<R, S: SystemRepository>(
         policy["body"] = Value::Null;
     }
     let mut alerts = vec![];
+    let conflicts = raw.capacity.quorum_conflicts;
+    if conflicts > 0 {
+        alerts.push(json!({"severity":"bad","code":"VERIFIER_QUORUM_CONFLICT","message":format!("{conflicts} 个正式检查的副本结果不一致，请复核")}));
+    }
+    if ["QUEUED", "CLAIMED"]
+        .iter()
+        .any(|s| raw.capacity.module_builds.get(*s).copied().unwrap_or(0) > 0)
+    {
+        alerts.push(json!({"severity":"info","code":"MODULE_BUILD_PENDING","message":"验证作业正在等待依赖模块构建"}));
+    }
+    let outdated: Vec<_> = workers
+        .iter()
+        .filter(|w| w["status"] == "ONLINE" && w["update_available"] == true)
+        .filter_map(|w| w["worker_id"].as_str())
+        .collect();
+    if !outdated.is_empty() {
+        alerts.push(json!({"severity":"info","code":"WORKER_OUTDATED","message":format!("验证节点可升级：{}", outdated.join("、"))}));
+    }
+    let pending = outcomes["pending_replan_proposals"].as_i64().unwrap_or(0);
+    if pending > 0 {
+        alerts.push(json!({"severity":"warn","code":"PENDING_REPLAN_PROPOSALS","message":format!("{pending} 项重拆提案待审批")}));
+    }
     let replan = outcomes["needs_replan_nodes"].as_i64().unwrap_or(0);
     if replan > 0 {
         alerts.push(json!({"severity":"warn","code":"NEEDS_REPLAN","message":format!("请 Planner 复查 {replan} 个 NEEDS_REPLAN 节点")}));
+    }
+    for item in &capacity_alerts {
+        let capability = item["capability"].as_str().unwrap_or_default();
+        let queued = &item["queued"];
+        alerts.push(json!({"severity":"warn","code":"VERIFIER_CAPACITY_EXHAUSTED","message":format!("{capability} 无可派槽位，{queued} 项等待中")}));
+    }
+    if mode == "remote" && online == 0 && jobs["QUEUED"] > 0 {
+        alerts.push(json!({"severity":"bad","code":"VERIFIER_BACKLOG","message":format!("{} 个验证作业等待中，请启动 Verifier Worker", jobs["QUEUED"])}));
     }
     let expiring: Vec<_> = raw
         .active_leases
@@ -223,7 +285,7 @@ pub(super) fn project<R, S: SystemRepository>(
     let runtime = json!({
         "version":runtime.version,"server_time":now,"host_started_at":started,
         "uptime_seconds":(now-started).max(0.0) as u64,
-        "total_active_minutes":(raw.totals.active_seconds_total/60.0*100.0).round_ties_even()/100.0,
+        "total_active_minutes":decimal_round(raw.totals.active_seconds_total/60.0, 2),
         "total_compile_seconds":raw.totals.verification_ms_total/1000.0,
         "verify_runs_total":runs,"verify_runs_passed":passed,"verify_pass_rate_pct":rate,
     });
@@ -237,14 +299,16 @@ pub(super) fn project<R, S: SystemRepository>(
         },
         "verifiers":verifiers,
     });
+    let mut leaderboards = report.leaderboards;
+    leaderboards["verifiers"] = json!(workers);
     Ok(json!({
         "model_tiers_summary":svc.tier_summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
         "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts, "tasks_summary":tasks,
-        "tokens":{"self_reported_total": raw.usage.proof_tokens.checked_add(raw.usage.exploration_tokens).ok_or_else(|| DomainError::Internal("token total out of range".into()))?,"self_reported_exploration":raw.usage.exploration_tokens,"self_reported_input":raw.usage.input_tokens,"self_reported_output":raw.usage.output_tokens},
-        "leaderboards":{"members":null,"models":null,"harnesses":null,"scoring_formula":null,"verifiers":workers},
+        "tokens":report.tokens,
+        "leaderboards":leaderboards,
         "recent_activity":{
             "recent_verifications":recent,"recent_completions":completions,
-            "recent_notes":if public {json!([])} else {Value::Null},"recent_notes_count":raw.usage.notes_count,
+            "recent_notes":if public {json!([])} else {json!(raw.recent_notes)},"recent_notes_count":raw.usage.notes_count,
         },
     }))
 }

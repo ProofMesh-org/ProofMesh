@@ -1,4 +1,6 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
+mod capacity;
+mod contribution;
 mod snapshot;
 pub mod tiers;
 use crate::{
@@ -209,14 +211,19 @@ impl<R: ClusterRepository + TaskRepository, S: SystemRepository> LiveService<R, 
         let public = public || auth.verifier_only();
         let raw = self
             .repo
-            .cluster_live_snapshot(now, online_window_seconds)
+            .live_projection(now, online_window_seconds, !public)
             .await
             .map_err(DataError::into_domain)?;
         let mut tasks = Vec::with_capacity(raw.tasks.len());
         for task in &raw.tasks {
-            let entry =
-                crate::workbench::summary(&self.repo, task.clone(), now, self.evidence.as_ref())
-                    .await?;
+            let entry = crate::workbench::summary(
+                &self.repo,
+                task.clone(),
+                now,
+                self.evidence.as_ref(),
+                !public,
+            )
+            .await?;
             let t = &entry.task;
             let row = json!({
                 "task_id":t.task_id, "module_name":t.module_name, "status":t.status,
@@ -306,4 +313,11 @@ fn redact(value: &mut Value, secrets: &[String]) {
         Value::Object(o) => o.values_mut().for_each(|v| redact(v, secrets)),
         _ => (),
     }
+}
+
+// Decimal formatting rounds the original binary float, matching Python round(x, n).
+fn decimal_round(value: f64, places: usize) -> f64 {
+    format!("{value:.places$}")
+        .parse()
+        .expect("formatted float")
 }

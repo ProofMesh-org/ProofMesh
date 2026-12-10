@@ -478,6 +478,10 @@ async fn notice_feeds_apply_route_audience_privacy_and_time() {
 async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() {
     let db = repo();
     db.seed(|s| {
+        s.telemetry
+            .groups
+            .by_member
+            .insert("member-key".into(), Default::default());
         let mut t = task("demo", "ACTIVE");
         t.tags = vec!["private tag".into()];
         t.module_name = "host-key + member-key".into();
@@ -489,6 +493,14 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
             s.nodes.push(n);
         }
         s.nodes.push(node("demo", "finished", "VERIFIED"));
+        s.contributions.nodes.push(ContributionNode {
+            node_id: "finished".into(),
+            contributor: Some("Ada".into()),
+            status: "VERIFIED".into(),
+            difficulty: "normal".into(),
+            model_id: "unknown".into(),
+            ..Default::default()
+        });
         for (id, roles, time) in [
             ("Ada", vec!["planner", "prover"], 98.),
             ("Bo", vec!["prover"], 90.),

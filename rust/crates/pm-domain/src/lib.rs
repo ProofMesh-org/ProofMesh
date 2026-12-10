@@ -138,7 +138,10 @@ mod record_tests {
 }
 
 mod workbench;
-pub use workbench::{TaskCatalogueEntry, TaskQuery, TaskSolvability};
+pub use workbench::{
+    MissingPrerequisite, ModuleSolvability, SolvabilityFailureHistory, TaskCatalogueEntry,
+    TaskQuery, TaskSolvability,
+};
 
 mod telemetry;
 pub use telemetry::*;

@@ -1005,6 +1005,7 @@ dependencies = [
  "hex",
  "pm-data",
  "pm-domain",
+ "regex-automata",
  "serde",
  "serde_json",
  "sha2",
