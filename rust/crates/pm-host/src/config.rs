@@ -187,9 +187,15 @@ impl HostConfig {
         }
 
         let host_token = lookup("PROOFMESH_RUST_HOST_TOKEN")
-            .or_else(|| lookup("PROOFMESH_TOKEN"))
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                // `PROOFMESH_TOKEN` is the Python Host's `--token` default. An
+                // empty `PROOFMESH_RUST_HOST_TOKEN` must not shadow it.
+                lookup("PROOFMESH_TOKEN")
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            });
         let member_tokens = match lookup("PROOFMESH_RUST_MEMBER_TOKENS") {
             Some(raw) => parse_member_tokens(&raw)?,
             None => load_python_member_tokens(&lookup)?,
@@ -229,21 +235,21 @@ impl HostConfig {
             }
             None => None,
         };
-        // Credentials can come from static tokens, the JSON roster, or rows
-        // enrolled in PostgreSQL (member tokens and GitHub sessions). Only a
-        // deployment with no source at all is rejected.
-        let database_available = database_url.is_some();
-        if host_token.is_none()
+        // A database deployment can authenticate member tokens and GitHub
+        // sessions enrolled in PostgreSQL, so static credentials are optional
+        // there. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database has no
+        // other source, so it still needs one of them.
+        if database_url.is_none()
+            && host_token.is_none()
             && member_tokens.is_empty()
-            && !database_available
-            && !allow_unwired
             && !github_login
         {
-            return Err("configure PROOFMESH_RUST_HOST_TOKEN / PROOFMESH_TOKEN, \
-                 PROOFMESH_RUST_MEMBER_TOKENS or PROOFMESH_TOKENS, set PROOFMESH_DATABASE_URL \
-                 so member tokens and GitHub sessions can authenticate, or enable \
-                 PROOFMESH_RUST_GITHUB_LOGIN; otherwise every authenticated route answers 401"
-                .into());
+            return Err(
+                "PROOFMESH_RUST_ALLOW_UNWIRED=1 leaves no credential source; configure \
+                 PROOFMESH_RUST_HOST_TOKEN / PROOFMESH_TOKEN, PROOFMESH_RUST_MEMBER_TOKENS or \
+                 PROOFMESH_TOKENS, or enable PROOFMESH_RUST_GITHUB_LOGIN"
+                    .into(),
+            );
         }
 
         Ok(Self {

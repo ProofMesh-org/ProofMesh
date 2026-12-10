@@ -65,3 +65,9 @@ Python Host.
 | `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | Enforce the legacy-login allow-list for static and database tokens; GitHub sessions are exempt |
 | `PROOFMESH_RUST_PG_SCHEMA` / `PROOFMESH_RUST_PG_MAX_CONNECTIONS` / `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | — / `8` / — | PostgreSQL pool tuning; `0` keeps the server default statement timeout |
 | `PROOFMESH_RUST_METACOGNITION` / `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | Reported by `/api/runtime` |
+
+A deployment whose `PROOFMESH_DATABASE_URL` is set needs no static credential: member tokens and GitHub sessions enrolled in PostgreSQL authenticate normally. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database still requires one static source.
+
+Forwarded requests keep a 300 s router deadline by default so a hung upstream cannot hold a connection forever; raise `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` (or set it to `0`) if `/mcp` compiles routinely take longer.
+
+If the Host shares an environment file with a Worker, keep the Worker's `PROOFMESH_TOKEN` out of the Host's environment: the Host reads that variable as a planner host token.

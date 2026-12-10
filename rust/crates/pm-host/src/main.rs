@@ -529,8 +529,12 @@ mod tests {
         )]))
         .expect("database only");
 
-        // With no credential source at all the host still fails closed.
+        // No database and no credential source: rejected, because the database
+        // is required unless allow-unwired is set.
         assert!(HostConfig::from_lookup(|_: &str| None).is_err());
+
+        // Allow-unwired without a database still needs one credential source.
+        assert!(HostConfig::from_lookup(lookup(&[("PROOFMESH_RUST_ALLOW_UNWIRED", "1")])).is_err());
     }
 
     #[test]
