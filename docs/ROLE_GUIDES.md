@@ -147,7 +147,7 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 ```text
 请部署团队 ProofMesh。域名=[已解析的域名]，Lean 项目=[含 lakefile 和 Mathlib 缓存的绝对路径]，成员=[planner 成员名和各 prover 成员名]。在本机完成以下操作，凭据仅写入受限文件，不在终端、日志或答复中打印。
 
-1. 由管理员检出目标 Engine 版本，在 Python 3.11+ venv 安装并配置 PROOFMESH_DATABASE_URL。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
+1. 由管理员检出目标 Engine 版本，在 Python 3.11+ venv 安装并配置 PROOFMESH_DATABASE_URL。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
 
 2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
@@ -174,7 +174,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 请帮我接入 ProofMesh 验证池。使用独立客户端的 proofmesh-client worker enroll 完成设备授权。用签发的 Worker 凭据启动 Engine 的 verifier-worker，确认 Lean 环境、节点名称和接单范围。启动后检查心跳并报告节点名称和接单范围。
 ```
 
-升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh-client verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db "$PROOFMESH_DATABASE_URL"` 查看。
+升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1`，用 `proofmesh-client verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db "$PROOFMESH_DATABASE_URL"` 查看。
 
 长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认使用随机 Worker ID。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`，并给 Host 加 `--remote-l2`。将 `--max-concurrency` 设为本机可以同时承载的编译数。
 

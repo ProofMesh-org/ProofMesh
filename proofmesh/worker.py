@@ -1084,7 +1084,8 @@ def main(argv=None):
     token_source.add_argument("--token")
     token_source.add_argument("--token-file", type=Path,
                               help="private file containing the verifier device token")
-    parser.add_argument("--backend", choices=("lean", "mock"))
+    parser.add_argument("--dev-mock", action="store_true",
+                        help="run the mock verifier backend instead of Lean (development and CI only)")
     parser.add_argument("--only-own", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--admission", action="store_true",
                         help="prove the in-place environment before claiming team drafts or certificates")
@@ -1113,6 +1114,8 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=WORKER_VERSION)
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
+    # Lean is the production backend; --dev-mock only exists for development and CI.
+    args.backend = "mock" if args.dev_mock else None
     if args.l1_image or args.l2_image:
         deprecation_warning("worker:image-flags",
                             "--l1-image/--l2-image were removed from the Worker contract and are inert metadata")

@@ -185,7 +185,7 @@ proofmesh init-tokens --planner alice,bob --provers chen,lin --verifiers v1,v2 -
 proofmesh serve --db "$PROOFMESH_DATABASE_URL" --tokens-file pool-members.json --verifier-mode remote --trust-proxy-hops 1
 
 # 可信 Verifier 节点（大内存 Linux 机，配置好 PROOFMESH_TOKEN 与 PROOFMESH_LEAN_PROJECT）
-proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-concurrency 2 --l1-sandbox bwrap --l1-memory-limit 10g
+proofmesh verifier-worker --url "$BASE" --worker-id v1 --max-concurrency 2 --l1-sandbox bwrap --l1-memory-limit 10g
 ```
 
 - L2 默认进入 `LONG` 队列，L1 和公理审计默认进入 `SHORT`。Host 可用 `PROOFMESH_LONG_SOURCE_BYTES` 或 `PROOFMESH_LONG_IMPORT_COUNT` 将达到阈值的作业归入 `LONG`，默认值 `0` 关闭对应阈值。Worker 可用 `--classes SHORT,LONG` 声明接收的队列，并用 `--reserve-short-slot` 为短作业保留一个并发槽。
@@ -202,7 +202,7 @@ Lean Host 默认读取数据库旁的 `trusted_modules.json`，也可用 `--trus
 
 ```sh
 proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
-proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --backend lean --only-own
+proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --only-own
 ```
 
 - `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_memory_limit`、`tier`、`sandbox_external` 等字段（CLI 参数优先于配置文件）。
@@ -333,7 +333,7 @@ proofmesh verifier-worker --url "$BASE" --admission
 3. 成员在本机用邀请得到的 Verifier 令牌运行启动器。镜像缺失时，启动器按批准的摘要直接从镜像仓库拉取。探针实际编译 Mathlib、完整 GRH 的 `Main` 和 `Statements`，以及公开社区样例。高级档再用冻结命题导出并回读一份演示 KProof。编译容器断网、非 root、基线只读，凭据留在启动器。
 
    ```sh
-   proofmesh verifier-worker --url "$BASE" --worker-id member-box --backend lean \
+   proofmesh verifier-worker --url "$BASE" --worker-id member-box \
      --sandbox-external --tier heavy --admission
    proofmesh verifier-check generated.lean --sandbox-external --draft
    ```
