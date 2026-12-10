@@ -280,6 +280,7 @@ pub struct LiveUsage {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterLiveRaw {
+    pub researchers: Vec<String>,
     pub usage: LiveUsage,
     pub maintenance: MaintenanceState,
     pub schedule: SchedulePolicyRecord,
