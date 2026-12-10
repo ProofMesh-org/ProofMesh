@@ -36,15 +36,18 @@ gh workflow run images.yml \
 
 | 产物 | 位置 |
 | :--- | :--- |
-| basic 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-basic`（amd64 + arm64 的 manifest list） |
-| heavy 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-heavy`，由 `-heavy-amd64` 与 `-heavy-arm64` 合并而成 |
+| basic 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-basic-<revision 前 12 位>`（amd64 + arm64 的 manifest list） |
+| heavy 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-heavy-<revision>`，由 `-heavy-amd64-<revision>` 与 `-heavy-arm64-<revision>` 合并而成 |
 | 交接文件 | artifact `verifier-image-handoff`：`runtime.json`、`admission-policy.json`、`summary.md` |
 | 摘要 | Actions Summary 里的 manifest list digest 与每架构 digest |
 
 约定：
 
 - 不使用 `latest`；服务端与 Worker 只引用 `name@sha256:<digest>`。`proofmesh/admission.py` 的镜像正则只接受**小写**路径 + digest，`github.repository_owner` 里有大写时工作流会先转小写。
-- heavy 的每架构 tag 是构建中间物，稳定引用请用 `-heavy` 清单。两个架构的预热产物各自构建，不跨架构复用（DAEMON-9）。
+- **tag 带 revision 后缀**：同一 Lean 版本的不同 baseline 不会互相覆盖；`manifest` 作业只用 `needs.*.outputs.digest` 组装不可变引用，从不使用 tag。
+- 并发组只按「同一 image_name + project_repo + project_ref」串行化；不同 ref 可以并行，因为 tag 已按 revision 区分。
+- `basic` / `heavy` 作业 checkout 的是 `context` 采样到的 `project_revision`，不是可变的 `project_ref`，避免作业间 `main` 前移导致镜像与 baseline 错位。
+- heavy 的每架构 tag 是构建中间物，稳定引用请用合并后的清单。两个架构的预热产物各自构建，不跨架构复用（DAEMON-9）。
 
 ## digest 回填
 

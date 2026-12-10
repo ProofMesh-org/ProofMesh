@@ -63,8 +63,13 @@ def digest(data):
 
 
 def baseline_id(baseline, probes):
-    """Same fingerprint as AdmissionPolicy: compact, sorted JSON of both halves."""
-    payload = {"baseline": baseline, "probes": probes}
+    """Same fingerprint as ``AdmissionPolicy``.
+
+    A Goldbach policy has no ``probes`` key at all, and the Host hashes the
+    baseline alone in that case; wrapping it would produce an id the Host
+    rejects with "image profile baseline_id does not match policy baseline".
+    """
+    payload = baseline if probes is None else {"baseline": baseline, "probes": probes}
     return digest(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
 
 

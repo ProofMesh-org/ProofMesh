@@ -67,7 +67,9 @@ permissions:
   packages: write
 
 concurrency:
-  group: verifier-images-${{ inputs.project_repo }}-${{ inputs.project_ref }}
+  # Tags are revision-scoped, so two runs can only collide on the same target
+  # (same image repo, project and ref). Serialize that combination.
+  group: verifier-images-${{ inputs.image_name }}-${{ inputs.project_repo }}-${{ inputs.project_ref }}
   cancel-in-progress: false
 
 env:
@@ -152,18 +154,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: server
+      # Build the revision the baseline was sampled from, not the mutable input ref.
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.project_repo }}
-          ref: ${{ inputs.project_ref }}
+          ref: ${{ needs.context.outputs.project_revision }}
           path: project
       - name: Resolve the image reference
         id: ref
         shell: bash
         run: |
           set -euo pipefail
-          ref="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-basic"
+          short="${REVISION:0:12}"
+          ref="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-basic-${short}"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
+        env:
+          REVISION: ${{ needs.context.outputs.project_revision }}
       - name: Compose Docker build args
         id: args
         shell: bash
@@ -245,11 +251,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: server
+      # Build the revision the baseline was sampled from, not the mutable input ref.
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.project_repo }}
-          ref: ${{ inputs.project_ref }}
+          ref: ${{ needs.context.outputs.project_revision }}
           path: project
+      - name: Resolve the heavy per-architecture tag
+        id: heavyref
+        shell: bash
+        env:
+          REVISION: ${{ needs.context.outputs.project_revision }}
+        run: |
+          set -euo pipefail
+          short="${REVISION:0:12}"
+          ref="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-heavy-${{ matrix.arch }}-${short}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - name: Compose Docker build args
         id: args
         shell: bash
@@ -309,7 +326,7 @@ jobs:
           target: heavy
           platforms: linux/${{ matrix.arch }}
           push: ${{ inputs.publish }}
-          tags: ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-heavy-${{ matrix.arch }}
+          tags: ${{ steps.heavyref.outputs.ref }}
           build-args: ${{ steps.args.outputs.args }}
           build-contexts: |
             prewarmed=prewarmed
@@ -342,14 +359,17 @@ jobs:
         id: merge
         if: inputs.publish
         shell: bash
+        env:
+          REVISION: ${{ needs.context.outputs.project_revision }}
         run: |
           set -euo pipefail
           image="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}"
           version="${{ needs.context.outputs.toolchain_version }}"
-          ref="${image}:lean4-${version}-heavy"
+          short="${REVISION:0:12}"
+          ref="${image}:lean4-${version}-heavy-${short}"
           docker buildx imagetools create -t "$ref" \
-            "${image}:lean4-${version}-heavy-amd64" \
-            "${image}:lean4-${version}-heavy-arm64"
+            "${image}:lean4-${version}-heavy-amd64-${short}" \
+            "${image}:lean4-${version}-heavy-arm64-${short}"
           docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' \
             | jq -r '.manifests[] | select(.platform.os == "linux") | "\(.platform.architecture)=\(.digest)"' \
             > per-arch.txt
@@ -391,8 +411,12 @@ jobs:
           TOOLCHAIN: ${{ needs.context.outputs.lean_toolchain }}
           MANIFEST_SHA: ${{ needs.context.outputs.lake_manifest_sha256 }}
           REVISION: ${{ needs.context.outputs.project_revision }}
-          BASIC_REF: ${{ needs.basic.outputs.ref }}
-          HEAVY_REF: ${{ needs.heavy-merge.outputs.ref }}
+          OWNER: ${{ needs.context.outputs.owner }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          # Immutable references only: the generator rejects tags, and a tag can be
+          # repointed by a concurrent release of another baseline.
+          BASIC_DIGEST: ${{ needs.basic.outputs.digest }}
+          HEAVY_DIGEST: ${{ needs.heavy-merge.outputs.digest }}
           HEAVY_PER_ARCH: ${{ needs.heavy-merge.outputs.per_arch }}
           BASIC_PER_ARCH: ${{ needs.basic.outputs.per_arch }}
           RUNTIME_TIER: ${{ inputs.runtime_tier }}
@@ -402,16 +426,27 @@ jobs:
           SESSION_SECONDS: ${{ inputs.session_seconds }}
         run: |
           set -euo pipefail
+          owner="${OWNER,,}"
+          base="ghcr.io/${owner}/${IMAGE_NAME}"
+          test -n "$BASIC_DIGEST" || { echo "basic published no digest" >&2; exit 1; }
+          basic_ref="${base}@${BASIC_DIGEST}"
+          heavy_ref=""
+          if [ -n "$HEAVY_DIGEST" ]; then
+            heavy_ref="${base}@${HEAVY_DIGEST}"
+          fi
           args=(--out-dir dist/image
                 --lean-toolchain "$TOOLCHAIN"
                 --lake-manifest-sha256 "$MANIFEST_SHA"
                 --baseline-kind "$BASELINE_KIND"
                 --session-seconds "$SESSION_SECONDS")
+          # Declare a profile only for the image this runtime actually selects:
+          # a profile whose target is not an approved image is rejected.
           if [ "$RUNTIME_TIER" = "heavy" ]; then
-            args+=(--l1 "$HEAVY_REF" --l2 "$HEAVY_REF")
+            test -n "$heavy_ref" || { echo "heavy tier selected but no heavy digest" >&2; exit 1; }
+            args+=(--l1 "$heavy_ref" --l2 "$heavy_ref" --image-profile "$heavy_ref=heavy")
             per_arch="$HEAVY_PER_ARCH"
           else
-            args+=(--l1 "$BASIC_REF")
+            args+=(--l1 "$basic_ref" --image-profile "$basic_ref=basic")
             per_arch="$BASIC_PER_ARCH"
           fi
           if [ "$BASELINE_KIND" = "goldbach" ]; then
@@ -423,8 +458,6 @@ jobs:
               [ -n "$probe" ] && args+=(--probe "$probe")
             done
           fi
-          [ -n "$BASIC_REF" ] && args+=(--image-profile "$BASIC_REF=basic")
-          [ -n "$HEAVY_REF" ] && args+=(--image-profile "$HEAVY_REF=heavy")
           if [ -n "$PREWARMED" ]; then
             IFS=',' read -ra modules <<< "$PREWARMED"
             for module in "${modules[@]}"; do

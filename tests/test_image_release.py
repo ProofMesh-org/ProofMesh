@@ -117,6 +117,56 @@ def test_goldbach_baseline_has_no_probes(tmp_path):
     assert policy.goldbach is True
 
 
+def test_goldbach_policy_with_profiles_matches_the_host(tmp_path):
+    """A Goldbach policy carries no probes key, so the Host hashes the baseline alone."""
+    out, _ = emit(tmp_path, "--baseline-kind", "goldbach", "--goldbach-commit", COMMIT,
+                  "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
+    policy = AdmissionPolicy(out / "admission-policy.json")
+    runtime = json.loads((out / "runtime.json").read_text(encoding="utf-8"))
+    assert policy.goldbach is True
+    assert runtime["baseline_id"] == policy.baseline_id
+    assert policy.image_profiles[L1]["baseline_id"] == policy.baseline_id
+    assert policy.image_profiles[L1]["profile"] == "heavy"
+
+
+def test_manifest_job_references_digests_never_tags():
+    """The generator rejects tags; a concurrent release can repoint a tag."""
+    yaml = pytest.importorskip("yaml")
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    job = document["jobs"]["manifest"]
+    step = next(step for step in job["steps"] if "run" in step)
+    env = step["env"]
+    assert "BASIC_DIGEST" in env and "HEAVY_DIGEST" in env
+    assert "BASIC_REF" not in env and "HEAVY_REF" not in env
+    assert "@${BASIC_DIGEST}" in step["run"]
+    # Only the selected tier contributes a profile: an unapproved target is rejected.
+    assert '--image-profile "$heavy_ref=heavy"' in step["run"]
+    assert '--image-profile "$basic_ref=basic"' in step["run"]
+
+
+def test_release_tags_are_revision_scoped_and_builds_use_the_sampled_revision():
+    yaml = pytest.importorskip("yaml")
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    # Serialize only the same target; different revisions must not share tags.
+    assert "image_name" in document["concurrency"]["group"]
+    for name in ("basic", "heavy"):
+        job = document["jobs"][name]
+        checkouts = [step for step in job["steps"]
+                     if step.get("uses", "").startswith("actions/checkout")
+                     and step.get("with", {}).get("path") == "project"]
+        assert checkouts, f"{name} does not check the project out"
+        for checkout in checkouts:
+            assert checkout["with"]["ref"] == "${{ needs.context.outputs.project_revision }}"
+    heavy_tag = document["jobs"]["heavy"]["steps"]
+    tag_steps = [step for step in heavy_tag if "heavyref" in str(step.get("id"))]
+    assert tag_steps and "${short}" in tag_steps[0]["run"]
+    merge = next(step for step in document["jobs"]["heavy-merge"]["steps"] if step.get("id") == "merge")
+    assert "${short}" in merge["run"]
+    basic_ref = next(step for step in document["jobs"]["basic"]["steps"] if step.get("id") == "ref")
+    assert "${short}" in basic_ref["run"]
+
+
+
 def test_checker_accepts_the_shipped_dockerfile():
     done = subprocess.run([sys.executable, str(CHECKER), str(ROOT / "deploy" / "Dockerfile.verifier")],
                           capture_output=True, text=True, timeout=60)
