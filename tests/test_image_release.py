@@ -15,6 +15,7 @@ Covers the two release scripts and the workflow that drives them:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -144,11 +145,14 @@ def test_manifest_job_references_digests_never_tags():
     assert '--image-profile "$basic_ref=basic"' in step["run"]
 
 
-def test_release_tags_are_revision_scoped_and_builds_use_the_sampled_revision():
+def test_release_tags_are_content_addressed_and_builds_use_the_sampled_revision():
     yaml = pytest.importorskip("yaml")
     document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    # Serialize only the same target; different revisions must not share tags.
-    assert "image_name" in document["concurrency"]["group"]
+    # Serialize the same build target; content hashed into build_key changes the tag.
+    group = document["concurrency"]["group"]
+    for token in ("image_name", "project_repo", "project_ref", "context_subdir",
+                  "baseline_kind", "runtime_tier"):
+        assert token in group, token
     for name in ("basic", "heavy"):
         job = document["jobs"][name]
         checkouts = [step for step in job["steps"]
@@ -157,13 +161,137 @@ def test_release_tags_are_revision_scoped_and_builds_use_the_sampled_revision():
         assert checkouts, f"{name} does not check the project out"
         for checkout in checkouts:
             assert checkout["with"]["ref"] == "${{ needs.context.outputs.project_revision }}"
-    heavy_tag = document["jobs"]["heavy"]["steps"]
-    tag_steps = [step for step in heavy_tag if "heavyref" in str(step.get("id"))]
-    assert tag_steps and "${short}" in tag_steps[0]["run"]
-    merge = next(step for step in document["jobs"]["heavy-merge"]["steps"] if step.get("id") == "merge")
-    assert "${short}" in merge["run"]
     basic_ref = next(step for step in document["jobs"]["basic"]["steps"] if step.get("id") == "ref")
-    assert "${short}" in basic_ref["run"]
+    assert "${{ needs.context.outputs.build_key }}" in basic_ref["run"]
+    heavy_ref = next(step for step in document["jobs"]["heavy"]["steps"] if step.get("id") == "heavyref")
+    assert "${{ needs.context.outputs.build_key }}" in heavy_ref["run"]
+    merge = next(step for step in document["jobs"]["heavy-merge"]["steps"] if step.get("id") == "merge")
+    assert "${{ needs.context.outputs.build_key }}" in merge["run"]
+    # build_key must hash every input that changes the image bytes.
+    read = next(step for step in document["jobs"]["context"]["steps"] if step.get("id") == "read")
+    for token in ("context_subdir", "community_targets", "baseline_kind",
+                  "runtime_tier", "prewarmed_modules"):
+        assert token in read["run"], token
+    assert "build_key=$build_key" in read["run"]
+
+
+def test_project_checkouts_never_persist_credentials():
+    yaml = pytest.importorskip("yaml")
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    project_checkouts = []
+    for name, job in document["jobs"].items():
+        for step in job.get("steps", []):
+            if (step.get("uses", "").startswith("actions/checkout")
+                    and step.get("with", {}).get("path") == "project"):
+                project_checkouts.append((name, step))
+    assert {name for name, _ in project_checkouts} == {"context", "basic", "heavy"}
+    for name, step in project_checkouts:
+        assert step["with"].get("persist-credentials") is False, name
+    # The build jobs also strip the checkout metadata before the context is copied.
+    for name in ("basic", "heavy"):
+        drop = [step for step in document["jobs"][name]["steps"]
+                if "Drop the checkout metadata" in step.get("name", "")]
+        assert drop, f"{name} does not strip .git"
+        script = drop[0]["run"]
+        assert 'rm -rf' in script and "project/.git" in script
+        build = [step for step in document["jobs"][name]["steps"]
+                 if step.get("uses", "").startswith("docker/build-push-action")]
+        assert build, name
+        # The copy happens after the strip: docker build must come later in the list.
+        assert document["jobs"][name]["steps"].index(build[0]) > \
+            document["jobs"][name]["steps"].index(drop[0])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the guard script is POSIX shell")
+def test_pipeline_rejects_a_toolchain_the_image_does_not_ship(tmp_path):
+    """A project pinning a version the Dockerfile does not build must fail up front."""
+    yaml = pytest.importorskip("yaml")
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    read = next(step for step in document["jobs"]["context"]["steps"] if step.get("id") == "read")
+    script = read["run"]
+    for expression, value in (
+        ("${{ inputs.context_subdir }}", "lean"),
+        ("${{ inputs.project_repo }}", "org/project"),
+        ("${{ inputs.project_ref }}", "main"),
+        ("${{ inputs.community_targets }}", ""),
+        ("${{ inputs.baseline_kind }}", "project"),
+        ("${{ inputs.runtime_tier }}", "basic"),
+        ("${{ inputs.prewarmed_modules }}", ""),
+        ("${{ github.repository_owner }}", "Owner"),
+    ):
+        script = script.replace(expression, value)
+
+    def run_case(toolchain: str):
+        project = tmp_path / "project"
+        server = tmp_path / "server"
+        (project / "lean").mkdir(parents=True, exist_ok=True)
+        (server / "deploy").mkdir(parents=True, exist_ok=True)
+        (project / "lean" / "lean-toolchain").write_text(toolchain + "\n", encoding="utf-8")
+        (project / "lean" / "lake-manifest.json").write_text("{}\n", encoding="utf-8")
+        (server / "deploy" / "Dockerfile.verifier").write_text(
+            "ARG LEAN_VERSION=4.36.0\nARG LEAN_SHA256=" + "a" * 64 + "\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+        subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+                        "add", "."], cwd=project, check=True)
+        subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+                        "commit", "-qm", "seed"], cwd=project, check=True)
+        output = tmp_path / "gh_output"
+        output.write_text("", encoding="utf-8")
+        summary = tmp_path / "gh_summary"
+        summary.write_text("", encoding="utf-8")
+        env = {**os.environ, "PROJECT_DIR": "project", "SERVER_DIR": "server",
+               "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+        return subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=tmp_path,
+                              capture_output=True, text=True, timeout=120, env=env), output
+
+    ok, outputs = run_case("leanprover/lean4:v4.36.0")
+    assert ok.returncode == 0, ok.stderr
+    assert "build_key=" in outputs.read_text(encoding="utf-8")
+    mismatch, _ = run_case("leanprover/lean4:v4.40.0")
+    assert mismatch.returncode != 0
+    assert "deploy/Dockerfile.verifier builds v4.36.0" in mismatch.stderr
+    assert "ARG LEAN_VERSION" in mismatch.stderr
+
+
+def test_worker_binding_authorizes_the_heavy_tier(tmp_path):
+    """Without a binding the Host degrades to basic even for a published heavy image."""
+    out, _ = emit(tmp_path, "--probe", "project=Mathlib",
+                  "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}")
+    plain = AdmissionPolicy(out / "admission-policy.json")
+    capabilities = {"modules_image": L1, "modules_baseline_id": plain.baseline_id,
+                    "module_builds": [f"Mathlib.Core@{MANIFEST_SHA}"], "modules": ["Mathlib.Core"]}
+    degraded = plain.authorized_environment("w1", "alice", capabilities)
+    assert degraded["profile"] == "basic" and degraded["modules"] == []
+    assert "退化为 basic" in (out / "summary.md").read_text(encoding="utf-8")
+
+    bound_out = tmp_path / "bound"
+    args = [sys.executable, str(MANIFEST), "--out-dir", str(bound_out),
+            "--lean-toolchain", "leanprover/lean4:v4.36.0",
+            "--lake-manifest-sha256", MANIFEST_SHA, "--project-revision", COMMIT,
+            "--l1", L1, "--probe", "project=Mathlib",
+            "--image-profile", f"{L1}=heavy", "--prewarmed", f"Mathlib.Core@{MANIFEST_SHA}",
+            "--worker-binding", f"w1=alice@{L1}"]
+    done = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    bound = AdmissionPolicy(bound_out / "admission-policy.json")
+    authorized = bound.authorized_environment("w1", "alice", capabilities)
+    assert authorized is not None
+    assert authorized["profile"] == "heavy"
+    assert authorized["modules"] == [f"Mathlib.Core@{MANIFEST_SHA}"]
+    assert authorized["image"] == L1
+    # A different member may not borrow the binding.
+    assert bound.authorized_environment("w1", "bob", capabilities) is None
+
+
+@pytest.mark.parametrize("extra, message", [
+    (("--worker-binding", f"w1=alice@ghcr.io/other/img@sha256:{SHA}"), "not one of the approved"),
+    (("--worker-binding", f"bad worker=alice@{L1}"), "invalid worker id"),
+    (("--worker-binding", f"w1=@{L1}"), "invalid member id"),
+    (("--worker-binding", f"w1=alice@{L1}", "--worker-binding", f"w1=bob@{L1}"), "duplicate worker binding"),
+])
+def test_invalid_worker_bindings_exit_non_zero(tmp_path, extra, message):
+    _, done = emit(tmp_path, "--probe", "project=Mathlib", *extra, expect=2)
+    assert message in done.stderr
 
 
 

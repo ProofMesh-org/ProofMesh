@@ -41,6 +41,12 @@ on:
       prewarmed_modules:
         description: Comma-separated MODULE@sha256 entries describing the heavy profile
         default: ''
+      worker_bindings:
+        description: >-
+          Semicolon-separated WORKER_ID=MEMBER_ID@IMAGE (optional |L2_IMAGE) entries.
+          Without a binding the Host degrades every Worker to profile=basic, modules=[]
+          even when the heavy tier is published.
+        default: ''
       probes:
         description: Semicolon-separated probes (name=Import[,Import]); used for project baselines
         default: project=Mathlib
@@ -67,9 +73,10 @@ permissions:
   packages: write
 
 concurrency:
-  # Tags are revision-scoped, so two runs can only collide on the same target
-  # (same image repo, project and ref). Serialize that combination.
-  group: verifier-images-${{ inputs.image_name }}-${{ inputs.project_repo }}-${{ inputs.project_ref }}
+  # Tags are content-addressed (build_key), so two runs can only race on the same
+  # target. Build-affecting inputs are in the group; inputs that are hashed into
+  # build_key (community_targets, prewarmed_modules) change the tag, not the group.
+  group: verifier-images-${{ inputs.image_name }}-${{ inputs.project_repo }}-${{ inputs.project_ref }}-${{ inputs.context_subdir }}-${{ inputs.baseline_kind }}-${{ inputs.runtime_tier }}
   cancel-in-progress: false
 
 env:
@@ -100,12 +107,18 @@ jobs:
       toolchain_version: ${{ steps.read.outputs.toolchain_version }}
       lake_manifest_sha256: ${{ steps.read.outputs.lake_manifest_sha256 }}
       owner: ${{ steps.read.outputs.owner }}
+      build_key: ${{ steps.read.outputs.build_key }}
     steps:
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.project_repo }}
           ref: ${{ inputs.project_ref }}
           path: project
+          # The build must never see the token, even if the context is later reused.
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: server
       - name: Read the baseline triple
         id: read
         shell: bash
@@ -120,6 +133,27 @@ jobs:
           [[ "$toolchain" =~ ^leanprover/lean4:v([0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?)$ ]] \
             || { echo "unsupported lean-toolchain: $toolchain" >&2; exit 1; }
           version="${BASH_REMATCH[1]}"
+          # The image only ships the toolchain the Dockerfile pins: its ARGs carry the
+          # release digests for that version. Fail here, with an actionable message,
+          # instead of letting the build die inside the Dockerfile assertion.
+          pinned=$(sed -n 's/^ARG LEAN_VERSION=//p' "${SERVER_DIR}/deploy/Dockerfile.verifier" | head -n1)
+          if [ -z "$pinned" ]; then
+            echo "deploy/Dockerfile.verifier does not declare ARG LEAN_VERSION" >&2
+            exit 1
+          fi
+          if [ "$version" != "$pinned" ]; then
+            echo "the project pins leanprover/lean4:v${version}, but deploy/Dockerfile.verifier builds v${pinned}." >&2
+            echo "this pipeline only publishes the Dockerfile's pinned toolchain." >&2
+            echo "to release v${version}: update ARG LEAN_VERSION, LEAN_SHA256 and LEAN_ARM64_SHA256 in deploy/Dockerfile.verifier, then re-run." >&2
+            exit 1
+          fi
+          # Every input that changes the image bytes goes into the tag, so two runs for
+          # the same commit but different targets can never overwrite or merge into
+          # each other's manifest list.
+          build_key=$(printf '%s\n' "$revision" "${{ inputs.context_subdir }}" \
+            "${{ inputs.community_targets }}" "${{ inputs.baseline_kind }}" \
+            "${{ inputs.runtime_tier }}" "${{ inputs.prewarmed_modules }}" \
+            | sha256sum | cut -c1-8)
           manifest=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
           owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           {
@@ -128,6 +162,7 @@ jobs:
             echo "toolchain_version=$version"
             echo "lake_manifest_sha256=$manifest"
             echo "owner=$owner"
+            echo "build_key=$build_key"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Build context"
@@ -139,6 +174,7 @@ jobs:
             echo "| project_revision | \`$revision\` |"
             echo "| lean_toolchain | \`$toolchain\` |"
             echo "| lake_manifest_sha256 | \`$manifest\` |"
+            echo "| build_key | \`$build_key\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   basic:
@@ -160,16 +196,21 @@ jobs:
           repository: ${{ inputs.project_repo }}
           ref: ${{ needs.context.outputs.project_revision }}
           path: project
+          persist-credentials: false
+      # Never bake a checkout's .git (remote URL, credential header) into the image.
+      - name: Drop the checkout metadata from the build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "project/.git" "project/${{ inputs.context_subdir }}/.git"
       - name: Resolve the image reference
         id: ref
         shell: bash
         run: |
           set -euo pipefail
-          short="${REVISION:0:12}"
-          ref="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-basic-${short}"
+          key="${{ needs.context.outputs.build_key }}"
+          ref="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-basic-${key}"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
-        env:
-          REVISION: ${{ needs.context.outputs.project_revision }}
       - name: Compose Docker build args
         id: args
         shell: bash
@@ -257,15 +298,20 @@ jobs:
           repository: ${{ inputs.project_repo }}
           ref: ${{ needs.context.outputs.project_revision }}
           path: project
+          persist-credentials: false
+      # Never bake a checkout's .git (remote URL, credential header) into the image.
+      - name: Drop the checkout metadata from the build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "project/.git" "project/${{ inputs.context_subdir }}/.git"
       - name: Resolve the heavy per-architecture tag
         id: heavyref
         shell: bash
-        env:
-          REVISION: ${{ needs.context.outputs.project_revision }}
         run: |
           set -euo pipefail
-          short="${REVISION:0:12}"
-          ref="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-heavy-${{ matrix.arch }}-${short}"
+          key="${{ needs.context.outputs.build_key }}"
+          ref="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-heavy-${{ matrix.arch }}-${key}"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - name: Compose Docker build args
         id: args
@@ -359,17 +405,15 @@ jobs:
         id: merge
         if: inputs.publish
         shell: bash
-        env:
-          REVISION: ${{ needs.context.outputs.project_revision }}
         run: |
           set -euo pipefail
           image="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}"
           version="${{ needs.context.outputs.toolchain_version }}"
-          short="${REVISION:0:12}"
-          ref="${image}:lean4-${version}-heavy-${short}"
+          key="${{ needs.context.outputs.build_key }}"
+          ref="${image}:lean4-${version}-heavy-${key}"
           docker buildx imagetools create -t "$ref" \
-            "${image}:lean4-${version}-heavy-amd64-${short}" \
-            "${image}:lean4-${version}-heavy-arm64-${short}"
+            "${image}:lean4-${version}-heavy-amd64-${key}" \
+            "${image}:lean4-${version}-heavy-arm64-${key}"
           docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' \
             | jq -r '.manifests[] | select(.platform.os == "linux") | "\(.platform.architecture)=\(.digest)"' \
             > per-arch.txt
@@ -423,6 +467,7 @@ jobs:
           BASELINE_KIND: ${{ inputs.baseline_kind }}
           PROBES: ${{ inputs.probes }}
           PREWARMED: ${{ inputs.prewarmed_modules }}
+          WORKER_BINDINGS: ${{ inputs.worker_bindings }}
           SESSION_SECONDS: ${{ inputs.session_seconds }}
         run: |
           set -euo pipefail
@@ -462,6 +507,12 @@ jobs:
             IFS=',' read -ra modules <<< "$PREWARMED"
             for module in "${modules[@]}"; do
               [ -n "$module" ] && args+=(--prewarmed "$module")
+            done
+          fi
+          if [ -n "$WORKER_BINDINGS" ]; then
+            IFS=';' read -ra bindings <<< "$WORKER_BINDINGS"
+            for binding in "${bindings[@]}"; do
+              [ -n "$binding" ] && args+=(--worker-binding "$binding")
             done
           fi
           while IFS= read -r line; do

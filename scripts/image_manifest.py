@@ -6,6 +6,9 @@ The image owner publishes three artefacts that other parts of the cluster consum
   ``--backend lean --l1-sandbox docker --l1-image ... --l2-image ...`` into the
   Worker bundle, and embedded verbatim as ``runtime`` in ``worker-bundle.json``.
 * ``admission-policy.json`` — loaded by ``proofmesh.admission.AdmissionPolicy``.
+  ``--worker-binding`` adds the ``worker_bindings`` the Host needs to authorize a
+  Worker above ``profile="basic"``; without it a heavy image is published but never
+  authorized (``authorized_environment()`` degrades to basic with no modules).
 * ``summary.md`` — the Markdown block appended to ``$GITHUB_STEP_SUMMARY``.
 
 Everything is deterministic: keys are sorted, no timestamps are written, and the
@@ -33,6 +36,7 @@ COMMIT = re.compile(r"[a-f0-9]{40}")
 IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]{0,254}@sha256:[a-f0-9]{64}")
 TOOLCHAIN = re.compile(r"leanprover/lean4:v[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?")
 WORKER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+MEMBER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
 PROBE_MODULE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
 MODULE_BUILD = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*@[a-f0-9]{64}")
 ARCHES = ("amd64", "arm64")
@@ -123,6 +127,41 @@ def parse_profiles(specs, images):
     return profiles
 
 
+def parse_worker_bindings(specs, images):
+    """Parse ``WORKER_ID=MEMBER_ID@IMAGE[|L2_IMAGE]`` entries.
+
+    ``@`` separates the member from the image because an image reference itself
+    contains ``@`` only once (``name@sha256:...``), while a member id cannot
+    contain ``@`` at all; ``|`` introduces the optional ``l2_image`` override.
+    The result has exactly the shape ``AdmissionPolicy`` validates: without a
+    binding the Host degrades every Worker to ``profile="basic", modules=[]``.
+    """
+    bindings = {}
+    for spec in specs or ():
+        worker, sep, rest = spec.partition("=")
+        if not sep:
+            raise Error(f"worker binding must look like WORKER_ID=MEMBER_ID@IMAGE: {spec!r}")
+        worker = _match(worker, WORKER, "worker id")
+        member, sep, target = rest.partition("@")
+        if not sep:
+            raise Error(f"worker binding must look like WORKER_ID=MEMBER_ID@IMAGE: {spec!r}")
+        member = _match(member, MEMBER, f"member id of {worker}")
+        image_spec, _, l2_spec = target.partition("|")
+        image = _image_arg(image_spec, f"binding image of {worker}")
+        if image not in images:
+            raise Error(f"binding image of {worker} is not one of the approved images: {image}")
+        binding = {"member_id": member, "image": image}
+        if l2_spec:
+            l2_image = _image_arg(l2_spec, f"binding l2 image of {worker}")
+            if l2_image not in images:
+                raise Error(f"binding l2 image of {worker} is not one of the approved images: {l2_image}")
+            binding["l2_image"] = l2_image
+        if worker in bindings:
+            raise Error(f"duplicate worker binding for {worker}")
+        bindings[worker] = binding
+    return bindings
+
+
 def parse_modules(specs):
     modules = []
     for spec in specs or ():
@@ -163,6 +202,7 @@ def build(args):
     approved = list(dict.fromkeys(images))
 
     profiles = parse_profiles(args.image_profile, images)
+    bindings = parse_worker_bindings(args.worker_binding, images)
     modules = parse_modules(args.prewarmed)
     if modules and "heavy" not in profiles.values():
         raise Error("--prewarmed requires at least one image profiled as heavy")
@@ -192,6 +232,8 @@ def build(args):
             }
             for image in approved
         }
+    if bindings:
+        policy["worker_bindings"] = bindings
 
     summary = ["## Verifier image hand-off", ""]
     summary.extend([
@@ -220,6 +262,21 @@ def build(args):
         for arch in ARCHES:
             if arch in digests:
                 summary.append(f"| {arch} | `{digests[arch]}` |")
+    if bindings:
+        summary.extend(["", "| worker | member | image | l2 image |", "| :--- | :--- | :--- | :--- |"])
+        for worker in sorted(bindings):
+            binding = bindings[worker]
+            l2_image = binding.get("l2_image", "—")
+            summary.append(f"| `{worker}` | `{binding['member_id']}` | `{binding['image']}` | `{l2_image}` |")
+    elif "heavy" in profiles.values():
+        summary.extend([
+            "",
+            "> **未提供 `--worker-binding`：heavy 授权会退化为 basic。**",
+            "> `AdmissionPolicy.authorized_environment()` 在没有绑定记录时固定返回",
+            '> `profile="basic", modules=[]`，即使策略声明了 heavy 档与预热模块。',
+            "> Host 管理员必须在策略里为每个受信 Worker 补 `worker_bindings`，否则",
+            "> 预热模块与 heavy 档不会被授权。",
+        ])
     summary.append("")
     return runtime, policy, "\n".join(summary), digests
 
@@ -248,6 +305,10 @@ def main(argv=None):
                         help="declare a published image tier, repeatable")
     parser.add_argument("--prewarmed", action="append", metavar="MODULE@sha256",
                         help="module baked into the heavy image, repeatable")
+    parser.add_argument("--worker-binding", action="append",
+                        metavar="WORKER_ID=MEMBER_ID@IMAGE[|L2_IMAGE]",
+                        help="authorize one Worker for an approved image; without it the "
+                             "Host degrades every Worker to profile=basic, modules=[], repeatable")
     parser.add_argument("--session-seconds", type=int, default=3600)
     parser.add_argument("--digest", action="append", metavar="ARCH=sha256:HEX",
                         help="optional per-arch digest for the summary, repeatable")
