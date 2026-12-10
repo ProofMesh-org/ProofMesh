@@ -1248,7 +1248,10 @@ def test_type_normalization_and_canonical_checksum_equivalence():
         mig.normalize_value_for_pg("bad\x00text", text_col, table="t")
 
 
-def test_sqlite_preflight_missing_and_corrupt_file(tmp_path):
+def test_sqlite_preflight_missing_and_corrupt_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("PROOFMESH_DB_SCHEMA", raising=False)
     missing = tmp_path / "does_not_exist.sqlite3"
     code, report = mig.run_migration(sqlite_path=missing, dry_run=True)
     assert code == 1
@@ -1262,7 +1265,10 @@ def test_sqlite_preflight_missing_and_corrupt_file(tmp_path):
     assert report["errors"]
 
 
-def test_dry_run_offline_and_with_non_empty_pg_never_mutates(tmp_path):
+def test_dry_run_offline_and_with_non_empty_pg_never_mutates(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("PROOFMESH_DB_SCHEMA", raising=False)
     sq_path = build_realistic_sqlite_db(tmp_path / "team.sqlite3")
     mtime_before = sq_path.stat().st_mtime_ns
 
@@ -1574,7 +1580,10 @@ def test_legacy_state_dir_sidecars_and_json_report_redaction(tmp_path):
     assert parsed_report["status"] == "ok"
 
 
-def test_sqlite_runtime_settings_precedence_and_missing_required_column(tmp_path):
+def test_sqlite_runtime_settings_precedence_and_missing_required_column(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("PROOFMESH_DB_SCHEMA", raising=False)
     # 1. SQLite already has runtime_settings('pool'), sidecar has both pool & policy:
     #    SQLite's 'pool' must win, sidecar's 'policy' is imported, and verify-only passes.
     sq_path = build_realistic_sqlite_db(tmp_path / "with_rt.sqlite3")
@@ -1643,7 +1652,10 @@ def test_sqlite_runtime_settings_precedence_and_missing_required_column(tmp_path
     assert "module_name" in rep_bad["schema_diff"]["blocking_missing_required"]["tasks"]
 
 
-def test_cli_main_dry_run_and_json_report(tmp_path, capsys):
+def test_cli_main_dry_run_and_json_report(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("PROOFMESH_DB_SCHEMA", raising=False)
     sq_path = build_realistic_sqlite_db(tmp_path / "cli.sqlite3")
     report_path = tmp_path / "dry_report.json"
     rc = mig.main(
