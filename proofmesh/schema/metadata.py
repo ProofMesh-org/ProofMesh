@@ -7,7 +7,8 @@ DDL = (
     f"""CREATE TABLE IF NOT EXISTS {MIGRATION_TABLE} (
     version INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
-    applied_at DOUBLE PRECISION NOT NULL
+    applied_at DOUBLE PRECISION NOT NULL,
+    checksum TEXT NOT NULL DEFAULT ''
 );
 """,
 )

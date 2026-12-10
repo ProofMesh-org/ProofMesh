@@ -36,6 +36,29 @@ column already present) and are the actual change on an old one. Prefer plain DD
 use ``apply=`` only when the change needs Python (for example a data backfill that
 must read and rewrite rows inside the same transaction).
 
+Migration SQL is *native PostgreSQL*: it is handed to the server verbatim and does
+**not** pass through the service layer's ``translate_sql``. The ``?`` placeholder
+that the rest of the code base uses is therefore a syntax error here, while a
+literal ``%`` is safe (``executescript`` binds no parameters, so psycopg never
+interprets it as a placeholder).
+
+Applied migrations are immutable
+--------------------------------
+
+Every applied version is fingerprinted with ``sha256(name + "\\0" + sql)`` and
+stored in ``schema_migrations.checksum``. On startup a recorded version whose
+fingerprint no longer matches the current definition makes the Host fail fast
+(:class:`MigrationDriftError`) instead of silently serving a database that never
+received the edited change. Rewriting or renaming an applied migration is
+therefore forbidden — append a new, higher version instead.
+
+Two deliberate gaps: the fingerprint covers the version's ``name`` and ``sql``, not
+the ``apply`` callable (a Python function cannot be hashed stably across releases),
+so put the meaning of an ``apply`` step in the migration name; and the baseline row
+keeps an empty fingerprint because it tracks the base DDL, which changes every
+release by design. An empty fingerprint is treated as unknown: a schema recorded by
+a build without checksums still starts and upgrades its rows in place.
+
 Concurrency and failure semantics
 ---------------------------------
 
@@ -59,6 +82,7 @@ leaves the database for the newer build to finish.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import time
 from typing import Any, Callable
 
@@ -67,10 +91,29 @@ from .schema.metadata import DDL as _METADATA_DDL, MIGRATION_TABLE
 #: Version recorded when the base DDL is in place. Migrations start at 1.
 BASELINE_VERSION = 0
 BASELINE_NAME = "base-ddl"
+#: The baseline follows the current base DDL, so it has no stable fingerprint.
+BASELINE_CHECKSUM = ""
 
 #: Idempotent DDL for the version table itself, taken from the bootstrap schema so
 #: ``schema.SCHEMA`` stays the single description of every table this build creates.
 MIGRATION_TABLE_SQL = _METADATA_DDL[0]
+
+#: Idempotent in-place upgrade for a version table created before checksums existed.
+MIGRATION_TABLE_UPGRADE_SQL = (
+    f"ALTER TABLE IF EXISTS {MIGRATION_TABLE} "
+    "ADD COLUMN IF NOT EXISTS checksum TEXT NOT NULL DEFAULT '';")
+
+#: Column added by :data:`MIGRATION_TABLE_UPGRADE_SQL`.
+CHECKSUM_COLUMN_DEFAULT = ""
+
+
+class MigrationDriftError(RuntimeError):
+    """An already applied migration was rewritten or renamed in this build."""
+
+
+def checksum_for(name: str, sql: str) -> str:
+    """Return the fingerprint recorded for one migration definition."""
+    return hashlib.sha256((name + "\0" + sql).encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -81,13 +124,19 @@ class Migration:
     increasing across :data:`MIGRATIONS`. ``sql`` is executed as a script (``;``
     separated, no parameters — use ``apply`` when you need to bind values).
     ``apply`` is called with the connection after the ``sql`` script, so a single
-    entry can both reshape tables and backfill data.
+    entry can both reshape tables and backfill data. ``name`` and ``sql`` are the
+    identity of an applied migration: they are fingerprinted, so once a version has
+    been released its ``name`` and ``sql`` must never change.
     """
 
     version: int
     name: str
     sql: str = ""
     apply: Callable[[Any], None] | None = None
+
+    def checksum(self) -> str:
+        """Return the fingerprint that :func:`apply_pending` records and verifies."""
+        return checksum_for(self.name, self.sql or "")
 
     def run(self, conn) -> None:
         if self.sql.strip():
@@ -122,6 +171,10 @@ def validate_migrations(migrations) -> tuple[Migration, ...]:
             raise ValueError(f"duplicate migration version {migration.version}")
         if not isinstance(migration.name, str) or not migration.name.strip():
             raise ValueError(f"migration {migration.version} needs a non-empty name")
+        if not isinstance(migration.sql, str):
+            raise TypeError(
+                f"migration {migration.version} ({migration.name!r}) sql must be a str, "
+                f"got {type(migration.sql).__name__}")
         if not migration.sql.strip() and migration.apply is None:
             raise ValueError(f"migration {migration.version} ({migration.name!r}) does nothing")
         previous = migration.version
@@ -136,17 +189,46 @@ def applied_versions(conn) -> tuple[int, ...]:
     return tuple(int(row[0]) for row in rows)
 
 
+def recorded_migrations(conn) -> dict[int, tuple[str, str]]:
+    """Return ``{version: (name, checksum)}`` for this schema."""
+    rows = conn.execute(
+        f"SELECT version,name,checksum FROM {MIGRATION_TABLE} ORDER BY version").fetchall()
+    return {int(row[0]): (str(row[1]), str(row[2] or CHECKSUM_COLUMN_DEFAULT)) for row in rows}
+
+
 def current_version(conn) -> int:
     """Return the highest recorded version (``BASELINE_VERSION`` when untracked)."""
     versions = applied_versions(conn)
     return max(versions) if versions else BASELINE_VERSION
 
 
-def _record(conn, version: int, name: str, stamp: float) -> None:
+def _record(conn, version: int, name: str, checksum: str, stamp: float) -> None:
     conn.execute(
-        f"INSERT INTO {MIGRATION_TABLE}(version,name,applied_at) VALUES(%s,%s,%s) "
+        f"INSERT INTO {MIGRATION_TABLE}(version,name,applied_at,checksum) VALUES(%s,%s,%s,%s) "
         "ON CONFLICT(version) DO NOTHING",
-        (version, name, stamp))
+        (version, name, stamp, checksum))
+
+
+def _verify_recorded(conn, migration: Migration, recorded: tuple[str, str]) -> None:
+    """Refuse to continue when an applied version was rewritten or renamed."""
+    name, stored = recorded
+    current = migration.checksum()
+    if not stored:
+        # Recorded by a build without checksums: unknown, so adopt this fingerprint
+        # without re-running anything.
+        conn.execute(
+            f"UPDATE {MIGRATION_TABLE} SET checksum=%s WHERE version=%s AND checksum=''",
+            (current, migration.version))
+        return
+    if stored == current:
+        return
+    raise MigrationDriftError(
+        f"schema_migrations version {migration.version} was applied as {name!r} "
+        f"(checksum {stored}) but this build defines it as {migration.name!r} "
+        f"(checksum {current}). An applied migration must never be edited or renamed: "
+        f"the database already has the old change and would never receive the new one. "
+        f"Restore version {migration.version} to its released definition and add a new "
+        f"migration with a higher version instead.")
 
 
 def apply_pending(conn, *, migrations=None, now=None) -> tuple[Migration, ...]:
@@ -158,22 +240,31 @@ def apply_pending(conn, *, migrations=None, now=None) -> tuple[Migration, ...]:
 
     ``migrations`` defaults to :data:`MIGRATIONS` and is read at call time, which
     lets tests inject a temporary list.
+
+    Raises :class:`MigrationDriftError` when a version recorded by an earlier run
+    no longer matches this build's definition of that version.
     """
     ordered = validate_migrations(MIGRATIONS if migrations is None else migrations)
     stamp = time.time() if now is None else float(now)
     conn.executescript(MIGRATION_TABLE_SQL)
-    recorded = set(applied_versions(conn))
+    # A version table created by a build without checksums gains the column before
+    # the first read below, so an existing schema upgrades in place.
+    conn.executescript(MIGRATION_TABLE_UPGRADE_SQL)
+    recorded = recorded_migrations(conn)
     if BASELINE_VERSION not in recorded:
         # The base DDL of this build is in place by the time bootstrap calls us,
         # so recording the baseline is factual even for a pre-framework database.
-        _record(conn, BASELINE_VERSION, BASELINE_NAME, stamp)
-        recorded.add(BASELINE_VERSION)
+        _record(conn, BASELINE_VERSION, BASELINE_NAME, BASELINE_CHECKSUM, stamp)
+        recorded[BASELINE_VERSION] = (BASELINE_NAME, BASELINE_CHECKSUM)
     applied: list[Migration] = []
     for migration in ordered:
-        if migration.version in recorded:
+        known = recorded.get(migration.version)
+        if known is not None:
+            _verify_recorded(conn, migration, known)
             continue
         migration.run(conn)
-        _record(conn, migration.version, migration.name, stamp)
-        recorded.add(migration.version)
+        checksum = migration.checksum()
+        _record(conn, migration.version, migration.name, checksum, stamp)
+        recorded[migration.version] = (migration.name, checksum)
         applied.append(migration)
     return tuple(applied)

@@ -370,6 +370,9 @@ class ProofMeshDB:
                 # A migration may have reshaped a table a trigger references, so
                 # refresh the trigger definitions against the final shape.
                 conn.executescript(TRIGGERS)
+            logging.getLogger(__name__).debug(
+                "schema version %s; %s migration(s) applied on this start",
+                migrations.current_version(conn), len(applied_migrations))
             conn.execute("""INSERT INTO verifier_worker_owners(worker_id,member_id)
                 SELECT worker_id,member_id FROM verifier_workers ON CONFLICT DO NOTHING""")
             conn.execute("""UPDATE replan_proposals SET status='SUPERSEDED'
