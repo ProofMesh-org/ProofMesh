@@ -855,4 +855,55 @@ mod tests {
         let (status, _, _) = call(all_fallback, request("/api/health")).await;
         assert_eq!(status, StatusCode::IM_A_TEAPOT);
     }
+
+    #[tokio::test]
+    async fn startup_schema_migrations_check_passes_healthy_and_fails_fast_on_missing_or_drift() {
+        let repo = pm_data::MockAccountRepo::new();
+        // Empty schema_migrations -> missing baseline must fail fast
+        let err = verify_startup_schema_migrations(repo.clone(), &[])
+            .await
+            .unwrap_err();
+        assert!(err.contains("baseline"));
+
+        // Healthy baseline + migration 1
+        let def1 = pm_domain::MigrationDefinition {
+            version: 1,
+            name: "verifier-hot-partial-indexes".into(),
+            sql: "CREATE INDEX IF NOT EXISTS x ON y(z);".into(),
+        };
+        let c1 = pm_service::account::migration_checksum(&def1.name, &def1.sql);
+        repo.seed(|s| {
+            s.migrations.insert(
+                0,
+                pm_domain::RecordedMigrationRecord {
+                    version: 0,
+                    name: pm_domain::SCHEMA_MIGRATION_BASELINE_NAME.into(),
+                    applied_at: 10.0,
+                    checksum: String::new(),
+                },
+            );
+            s.migrations.insert(
+                1,
+                pm_domain::RecordedMigrationRecord {
+                    version: 1,
+                    name: def1.name.clone(),
+                    applied_at: 11.0,
+                    checksum: c1,
+                },
+            );
+        });
+        let report = verify_startup_schema_migrations(repo.clone(), std::slice::from_ref(&def1))
+            .await
+            .expect("healthy migrations");
+        assert!(report.baseline_recorded);
+        assert_eq!(report.highest_version, 1);
+
+        // Checksum drift -> fail fast
+        let mut drifted = def1;
+        drifted.sql = "DROP TABLE oops;".into();
+        let drift_err = verify_startup_schema_migrations(repo, &[drifted])
+            .await
+            .unwrap_err();
+        assert!(drift_err.contains("version 1"));
+    }
 }

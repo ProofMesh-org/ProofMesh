@@ -3,6 +3,7 @@
 //! Each handler answers from the service layer only; it never touches storage
 //! or the upstream Host directly.
 
+pub mod account;
 pub mod health;
 pub mod live;
 pub mod runtime;

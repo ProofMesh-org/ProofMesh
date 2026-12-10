@@ -23,7 +23,7 @@ pub use extract::{
 };
 pub use fallback::{proxy, FallbackHandler};
 pub use routes::endpoint_directory;
-pub use service::ReadService;
+pub use service::{AccountControlService, ReadService, UnwiredAccountControlService};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -61,10 +61,16 @@ pub enum RouteGroup {
     ModelsTiers,
     SiteNotices,
     Tasks,
+    /// Phase 4 opt-in: `POST /api/invites/redeem`.
+    Invites,
+    /// Phase 4 opt-in: `/api/me/agents` and sub-routes.
+    ProverAgents,
+    /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance}`.
+    AdminControl,
 }
 
 impl RouteGroup {
-    /// Every group in the Phase 1 routing table.
+    /// Default Phase 1 read route groups enabled when `PROOFMESH_RUST_ROUTES` is unset.
     pub const ALL: [Self; 6] = [
         Self::Health,
         Self::Runtime,
@@ -73,6 +79,9 @@ impl RouteGroup {
         Self::SiteNotices,
         Self::Tasks,
     ];
+
+    /// Phase 4 opt-in control-plane route groups (enabled explicitly via `PROOFMESH_RUST_ROUTES`).
+    pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
 
     /// Path owned by this route group.
     pub fn path(self) -> &'static str {
@@ -83,6 +92,9 @@ impl RouteGroup {
             Self::ModelsTiers => "/api/models/tiers",
             Self::SiteNotices => "/api/site-notices",
             Self::Tasks => "/api/tasks",
+            Self::Invites => "/api/invites/redeem",
+            Self::ProverAgents => "/api/me/agents",
+            Self::AdminControl => "/api/admin/invites",
         }
     }
 
@@ -96,6 +108,9 @@ impl RouteGroup {
             Self::ModelsTiers => "tiers",
             Self::SiteNotices => "notices",
             Self::Tasks => "tasks",
+            Self::Invites => "invites",
+            Self::ProverAgents => "agents",
+            Self::AdminControl => "admin-control",
         }
     }
 
@@ -108,6 +123,9 @@ impl RouteGroup {
             "tiers" | "models-tiers" => Ok(Self::ModelsTiers),
             "notices" | "site-notices" => Ok(Self::SiteNotices),
             "tasks" => Ok(Self::Tasks),
+            "invites" => Ok(Self::Invites),
+            "agents" | "me-agents" => Ok(Self::ProverAgents),
+            "admin-control" | "admin" => Ok(Self::AdminControl),
             other => Err(format!("unknown route group {other:?}")),
         }
     }
@@ -137,6 +155,7 @@ pub const WIRED_GROUPS: [RouteGroup; 6] = RouteGroup::ALL;
 #[derive(Clone)]
 pub struct AppState {
     service: Arc<dyn ReadService>,
+    account_service: Arc<dyn AccountControlService>,
     fallback: Option<Arc<dyn FallbackHandler>>,
     routes: BTreeSet<RouteGroup>,
     timeout: Duration,
@@ -150,6 +169,7 @@ impl AppState {
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
+            account_service: Arc::new(UnwiredAccountControlService),
             fallback: None,
             routes: RouteGroup::ALL.into_iter().collect(),
             timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -158,6 +178,12 @@ impl AppState {
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
         }
+    }
+
+    /// Attaches the Phase 4 account/admin service boundary.
+    pub fn with_account_service(mut self, account_service: Arc<dyn AccountControlService>) -> Self {
+        self.account_service = account_service;
+        self
     }
 
     /// Routes un-taken-over requests to the upstream Python Host.
@@ -210,6 +236,10 @@ impl AppState {
         self.service.as_ref()
     }
 
+    pub fn account_service(&self) -> &dyn AccountControlService {
+        self.account_service.as_ref()
+    }
+
     pub fn fallback(&self) -> Option<&dyn FallbackHandler> {
         self.fallback.as_deref()
     }
@@ -228,12 +258,59 @@ impl AppState {
 
     /// True when this request is answered by a Rust handler instead of the
     /// Python upstream proxy.
-    ///
-    /// Mirrors the routing in [`build_router`]: only `GET`/`HEAD` reach a read
-    /// handler, every other method already falls back.
     pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
-        (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
-            && self.routes.iter().any(|group| group.path() == path)
+        if (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+            && RouteGroup::ALL
+                .iter()
+                .any(|g| self.routes.contains(g) && g.path() == path)
+        {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::Invites)
+            && method == axum::http::Method::POST
+            && path == "/api/invites/redeem"
+        {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::ProverAgents) {
+            if path == "/api/me/agents"
+                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
+            {
+                return true;
+            }
+            if method == axum::http::Method::POST
+                && matches!(
+                    path,
+                    "/api/me/agents/attach"
+                        | "/api/me/agents/revoke"
+                        | "/api/me/agents/heartbeat"
+                        | "/api/me/agents/disconnect"
+                )
+            {
+                return true;
+            }
+        }
+        if self.routes.contains(&RouteGroup::AdminControl) {
+            if path == "/api/admin/invites"
+                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
+            {
+                return true;
+            }
+            if path == "/api/admin/tokens" && method == axum::http::Method::GET {
+                return true;
+            }
+            if method == axum::http::Method::POST
+                && (matches!(
+                    path,
+                    "/api/admin/notices" | "/api/admin/notices/revoke" | "/api/admin/maintenance"
+                ) || (path.starts_with("/api/admin/invites/") && path.ends_with("/revoke"))
+                    || (path.starts_with("/api/admin/tokens/")
+                        && (path.ends_with("/revoke") || path.ends_with("/trust"))))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn runtime_flags(&self) -> &RuntimeFlags {
@@ -308,6 +385,55 @@ pub fn build_router(state: AppState) -> Router {
             RouteGroup::Tasks.path(),
             read_route!(routes::tasks::handler),
         );
+    }
+    if routes.contains(&RouteGroup::Invites) {
+        app = app.route("/api/invites/redeem", any(routes::account::redeem_invite));
+    }
+    if routes.contains(&RouteGroup::ProverAgents) {
+        app = app
+            .route("/api/me/agents", any(routes::account::me_agents))
+            .route(
+                "/api/me/agents/attach",
+                any(routes::account::me_agents_attach),
+            )
+            .route(
+                "/api/me/agents/revoke",
+                any(routes::account::me_agents_revoke),
+            )
+            .route(
+                "/api/me/agents/heartbeat",
+                any(routes::account::me_agents_heartbeat),
+            )
+            .route(
+                "/api/me/agents/disconnect",
+                any(routes::account::me_agents_disconnect),
+            );
+    }
+    if routes.contains(&RouteGroup::AdminControl) {
+        app = app
+            .route("/api/admin/invites", any(routes::account::admin_invites))
+            .route(
+                "/api/admin/invites/{invite_id}/revoke",
+                any(routes::account::admin_invite_revoke),
+            )
+            .route("/api/admin/tokens", any(routes::account::admin_tokens))
+            .route(
+                "/api/admin/tokens/{token_id}/revoke",
+                any(routes::account::admin_token_revoke),
+            )
+            .route(
+                "/api/admin/tokens/{token_id}/trust",
+                any(routes::account::admin_token_trust),
+            )
+            .route("/api/admin/notices", any(routes::account::admin_notices))
+            .route(
+                "/api/admin/notices/revoke",
+                any(routes::account::admin_notices_revoke),
+            )
+            .route(
+                "/api/admin/maintenance",
+                any(routes::account::admin_maintenance),
+            );
     }
 
     let middleware_state = state.clone();
@@ -913,5 +1039,56 @@ mod tests {
         let narrowed = state().with_routes([RouteGroup::Health].into_iter().collect());
         assert!(narrowed.serves_natively(&axum::http::Method::GET, "/api/health"));
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
+    }
+
+    #[tokio::test]
+    async fn phase_four_routes_default_to_fallback_and_enforce_opt_in_and_rbac() {
+        // Default Phase 1 route set forwards Phase 4 endpoints to fallback.
+        let default_app = build_router(state().with_fallback(Some(Arc::new(StubFallback))));
+        let post_redeem = Request::builder()
+            .method("POST")
+            .uri("/api/invites/redeem")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, _, _) = call(default_app, post_redeem).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // Opting in enables Phase 4 routes natively with RBAC & validation.
+        let phase4_routes: BTreeSet<RouteGroup> = RouteGroup::PHASE_FOUR.into_iter().collect();
+        let phase4_state = state().with_routes(phase4_routes);
+        assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/invites/redeem"));
+        assert!(phase4_state.serves_natively(&axum::http::Method::GET, "/api/me/agents"));
+        assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/maintenance"));
+        assert!(!phase4_state.serves_natively(&axum::http::Method::GET, "/api/invites/redeem"));
+
+        let app = build_router(phase4_state);
+
+        // Malformed JSON on POST /api/invites/redeem -> 400
+        let bad_json = Request::builder()
+            .method("POST")
+            .uri("/api/invites/redeem")
+            .body(Body::from("{not-json"))
+            .unwrap();
+        let (status, _, _) = call(app.clone(), bad_json).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Non-admin member calling /api/admin/maintenance -> 403
+        let non_admin = Request::builder()
+            .method("POST")
+            .uri("/api/admin/maintenance")
+            .header(header::AUTHORIZATION, "Bearer member")
+            .body(Body::from(r#"{"enabled":true}"#))
+            .unwrap();
+        let (status, _, _) = call(app.clone(), non_admin).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Missing bearer on /api/me/agents/heartbeat -> 401
+        let no_auth = Request::builder()
+            .method("POST")
+            .uri("/api/me/agents/heartbeat")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = call(app, no_auth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }
