@@ -21,6 +21,7 @@ pm-data = { path = "crates/pm-data" }
 pm-service = { path = "crates/pm-service" }
 pm-router = { path = "crates/pm-router" }
 async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 axum = "0.8"
 hex = "0.4"
 http-body-util = "0.1"
