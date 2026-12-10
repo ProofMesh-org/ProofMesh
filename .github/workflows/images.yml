@@ -1,0 +1,447 @@
+name: Verifier images
+
+# Builds the two verifier tiers from an external Lean project and publishes them to
+# GHCR as immutable digest references (issue #274 / plan DAEMON-3 + DAEMON-9).
+#
+#   basic: one multi-arch build (linux/amd64 + linux/arm64) of `--target basic`.
+#   heavy: one build per architecture, because the audited prewarmed artifact tree is
+#          architecture-specific and must not be reused across architectures. Each leg
+#          prewarms from the basic image of its own architecture, then publishes a
+#          per-arch tag; `heavy-merge` joins those into the manifest list users pin.
+#
+# The build context is the Lean project, not this repository, so the workflow checks
+# the project out first and passes this repository's Dockerfile via `file:`.
+#
+# There is no push/schedule trigger: a full run downloads the Lean release per
+# architecture and compiles the project twice, so publishing is an explicit act.
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_repo:
+        description: Lean project repository (owner/name) used as the build context
+        default: CGandGameEngineLearner/goldbach-proofs
+        required: true
+      project_ref:
+        description: Branch, tag or commit of the Lean project
+        default: main
+        required: true
+      context_subdir:
+        description: Directory inside the project holding lean-toolchain and lake-manifest.json
+        default: lean
+        required: true
+      baseline_kind:
+        description: goldbach builds the official targets; project builds a generic Lake project
+        type: choice
+        options: [goldbach, project]
+        default: goldbach
+      community_targets:
+        description: Space-separated Conjectures.* modules to bake into the image
+        default: ''
+      prewarmed_modules:
+        description: Comma-separated MODULE@sha256 entries describing the heavy profile
+        default: ''
+      probes:
+        description: Semicolon-separated probes (name=Import[,Import]); used for project baselines
+        default: project=Mathlib
+      session_seconds:
+        description: Admission session lifetime advertised in the policy
+        default: '3600'
+        required: true
+      runtime_tier:
+        description: Tier written into runtime.json for Worker argv injection
+        type: choice
+        options: [heavy, basic]
+        default: heavy
+      image_name:
+        description: Repository name under ghcr.io/<owner>
+        default: proofmesh-verifier
+        required: true
+      publish:
+        description: Push to GHCR (disable for a dry build)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: verifier-images-${{ inputs.project_repo }}-${{ inputs.project_ref }}
+  cancel-in-progress: false
+
+env:
+  SERVER_DIR: server
+  PROJECT_DIR: project
+
+jobs:
+  check:
+    name: Static image contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: server
+      - name: Check deploy/Dockerfile.verifier against the image contract
+        run: python server/scripts/check_verifier_image.py server/deploy/Dockerfile.verifier
+      - name: Byte-compile the release scripts
+        run: python -m py_compile server/scripts/image_manifest.py server/scripts/check_verifier_image.py
+
+  context:
+    name: Baseline triple from the build context
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      project_revision: ${{ steps.read.outputs.project_revision }}
+      lean_toolchain: ${{ steps.read.outputs.lean_toolchain }}
+      toolchain_version: ${{ steps.read.outputs.toolchain_version }}
+      lake_manifest_sha256: ${{ steps.read.outputs.lake_manifest_sha256 }}
+      owner: ${{ steps.read.outputs.owner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.project_repo }}
+          ref: ${{ inputs.project_ref }}
+          path: project
+      - name: Read the baseline triple
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          context="${PROJECT_DIR}/${{ inputs.context_subdir }}"
+          test -f "$context/lean-toolchain"
+          test -f "$context/lake-manifest.json"
+          revision=$(git -C "${PROJECT_DIR}" rev-parse --verify HEAD)
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || { echo "HEAD is not a 40-hex commit: $revision" >&2; exit 1; }
+          toolchain=$(tr -d '\r\n' < "$context/lean-toolchain")
+          [[ "$toolchain" =~ ^leanprover/lean4:v([0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?)$ ]] \
+            || { echo "unsupported lean-toolchain: $toolchain" >&2; exit 1; }
+          version="${BASH_REMATCH[1]}"
+          manifest=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          {
+            echo "project_revision=$revision"
+            echo "lean_toolchain=$toolchain"
+            echo "toolchain_version=$version"
+            echo "lake_manifest_sha256=$manifest"
+            echo "owner=$owner"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Build context"
+            echo ""
+            echo "| field | value |"
+            echo "| :--- | :--- |"
+            echo "| project | \`${{ inputs.project_repo }}\` |"
+            echo "| ref | \`${{ inputs.project_ref }}\` |"
+            echo "| project_revision | \`$revision\` |"
+            echo "| lean_toolchain | \`$toolchain\` |"
+            echo "| lake_manifest_sha256 | \`$manifest\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  basic:
+    name: Build and publish basic
+    needs: [check, context]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+      digest: ${{ steps.build.outputs.digest }}
+      per_arch: ${{ steps.collect.outputs.per_arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: server
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.project_repo }}
+          ref: ${{ inputs.project_ref }}
+          path: project
+      - name: Resolve the image reference
+        id: ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-basic"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Compose Docker build args
+        id: args
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "args<<EOF"
+            echo "PROJECT_REVISION=${{ needs.context.outputs.project_revision }}"
+            if [ "${{ inputs.baseline_kind }}" = "goldbach" ]; then
+              echo "GOLDBACH_COMMIT=${{ needs.context.outputs.project_revision }}"
+              echo "GOLDBACH_MANIFEST_SHA256=${{ needs.context.outputs.lake_manifest_sha256 }}"
+              echo "COMMUNITY_TARGETS=${{ inputs.community_targets }}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: inputs.publish
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build basic for linux/amd64 and linux/arm64
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: project/${{ inputs.context_subdir }}
+          file: server/deploy/Dockerfile.verifier
+          target: basic
+          platforms: linux/amd64,linux/arm64
+          push: ${{ inputs.publish }}
+          tags: ${{ steps.ref.outputs.ref }}
+          build-args: ${{ steps.args.outputs.args }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.proofmesh.verifier.profile=basic
+          cache-from: type=gha,scope=basic
+          cache-to: type=gha,mode=max,scope=basic
+          provenance: true
+          sbom: true
+      - name: Collect per-architecture digests
+        id: collect
+        if: inputs.publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${{ steps.ref.outputs.ref }}" --format '{{json .Manifest}}' \
+            | jq -r '.manifests[] | select(.platform.os == "linux") | "\(.platform.architecture)=\(.digest)"' \
+            > per-arch.txt
+          cat per-arch.txt
+          {
+            echo "per_arch<<EOF"
+            cat per-arch.txt
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### basic published"
+            echo ""
+            echo "\`${{ steps.ref.outputs.ref }}\`"
+            echo ""
+            echo "| arch | digest |"
+            echo "| :--- | :--- |"
+            while IFS= read -r line; do
+              echo "| ${line%%=*} | \`${line#*=}\` |"
+            done < per-arch.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  heavy:
+    name: Build heavy (${{ matrix.arch }})
+    needs: [check, context]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: server
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.project_repo }}
+          ref: ${{ inputs.project_ref }}
+          path: project
+      - name: Compose Docker build args
+        id: args
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "args<<EOF"
+            echo "PROJECT_REVISION=${{ needs.context.outputs.project_revision }}"
+            if [ "${{ inputs.baseline_kind }}" = "goldbach" ]; then
+              echo "GOLDBACH_COMMIT=${{ needs.context.outputs.project_revision }}"
+              echo "GOLDBACH_MANIFEST_SHA256=${{ needs.context.outputs.lake_manifest_sha256 }}"
+              echo "COMMUNITY_TARGETS=${{ inputs.community_targets }}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: inputs.publish
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the basic tier for this architecture
+        uses: docker/build-push-action@v6
+        with:
+          context: project/${{ inputs.context_subdir }}
+          file: server/deploy/Dockerfile.verifier
+          target: basic
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: local-basic:${{ github.run_id }}-${{ matrix.arch }}
+          build-args: ${{ steps.args.outputs.args }}
+          cache-from: type=gha,scope=basic-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=basic-${{ matrix.arch }}
+      - name: Extract this architecture's prewarmed artifact tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          container=$(docker create --platform "linux/${{ matrix.arch }}" \
+            "local-basic:${{ github.run_id }}-${{ matrix.arch }}")
+          mkdir -p prewarmed
+          if ! docker cp "${container}:/project/.lake/build/lib/lean/." prewarmed/; then
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            echo "the basic stage did not produce .lake/build/lib/lean" >&2
+            exit 1
+          fi
+          docker rm -f "$container" >/dev/null
+          test -n "$(find prewarmed -mindepth 1 -print -quit)"
+          du -sh prewarmed
+      - name: Build and publish heavy for this architecture
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: project/${{ inputs.context_subdir }}
+          file: server/deploy/Dockerfile.verifier
+          target: heavy
+          platforms: linux/${{ matrix.arch }}
+          push: ${{ inputs.publish }}
+          tags: ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}:lean4-${{ needs.context.outputs.toolchain_version }}-heavy-${{ matrix.arch }}
+          build-args: ${{ steps.args.outputs.args }}
+          build-contexts: |
+            prewarmed=prewarmed
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.proofmesh.verifier.profile=heavy
+          cache-from: type=gha,scope=heavy-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=heavy-${{ matrix.arch }}
+          provenance: true
+          sbom: true
+
+  heavy-merge:
+    name: Join the heavy manifest list
+    needs: [context, heavy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      ref: ${{ steps.merge.outputs.ref }}
+      digest: ${{ steps.merge.outputs.digest }}
+      per_arch: ${{ steps.merge.outputs.per_arch }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: inputs.publish
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create the manifest list
+        id: merge
+        if: inputs.publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${{ needs.context.outputs.owner }}/${{ inputs.image_name }}"
+          version="${{ needs.context.outputs.toolchain_version }}"
+          ref="${image}:lean4-${version}-heavy"
+          docker buildx imagetools create -t "$ref" \
+            "${image}:lean4-${version}-heavy-amd64" \
+            "${image}:lean4-${version}-heavy-arm64"
+          docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' \
+            | jq -r '.manifests[] | select(.platform.os == "linux") | "\(.platform.architecture)=\(.digest)"' \
+            > per-arch.txt
+          cat per-arch.txt
+          manifest_digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
+          {
+            echo "ref=$ref"
+            echo "digest=$manifest_digest"
+            echo "per_arch<<EOF"
+            cat per-arch.txt
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### heavy published"
+            echo ""
+            echo "\`$ref\` @ \`${manifest_digest}\`"
+            echo ""
+            echo "| arch | digest |"
+            echo "| :--- | :--- |"
+            while IFS= read -r line; do
+              echo "| ${line%%=*} | \`${line#*=}\` |"
+            done < per-arch.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  manifest:
+    name: Emit runtime.json and the admission policy
+    needs: [context, basic, heavy-merge]
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: server
+      - name: Generate the hand-off documents
+        shell: bash
+        working-directory: server
+        env:
+          TOOLCHAIN: ${{ needs.context.outputs.lean_toolchain }}
+          MANIFEST_SHA: ${{ needs.context.outputs.lake_manifest_sha256 }}
+          REVISION: ${{ needs.context.outputs.project_revision }}
+          BASIC_REF: ${{ needs.basic.outputs.ref }}
+          HEAVY_REF: ${{ needs.heavy-merge.outputs.ref }}
+          HEAVY_PER_ARCH: ${{ needs.heavy-merge.outputs.per_arch }}
+          BASIC_PER_ARCH: ${{ needs.basic.outputs.per_arch }}
+          RUNTIME_TIER: ${{ inputs.runtime_tier }}
+          BASELINE_KIND: ${{ inputs.baseline_kind }}
+          PROBES: ${{ inputs.probes }}
+          PREWARMED: ${{ inputs.prewarmed_modules }}
+          SESSION_SECONDS: ${{ inputs.session_seconds }}
+        run: |
+          set -euo pipefail
+          args=(--out-dir dist/image
+                --lean-toolchain "$TOOLCHAIN"
+                --lake-manifest-sha256 "$MANIFEST_SHA"
+                --baseline-kind "$BASELINE_KIND"
+                --session-seconds "$SESSION_SECONDS")
+          if [ "$RUNTIME_TIER" = "heavy" ]; then
+            args+=(--l1 "$HEAVY_REF" --l2 "$HEAVY_REF")
+            per_arch="$HEAVY_PER_ARCH"
+          else
+            args+=(--l1 "$BASIC_REF")
+            per_arch="$BASIC_PER_ARCH"
+          fi
+          if [ "$BASELINE_KIND" = "goldbach" ]; then
+            args+=(--goldbach-commit "$REVISION")
+          else
+            args+=(--project-revision "$REVISION")
+            IFS=';' read -ra probes <<< "$PROBES"
+            for probe in "${probes[@]}"; do
+              [ -n "$probe" ] && args+=(--probe "$probe")
+            done
+          fi
+          [ -n "$BASIC_REF" ] && args+=(--image-profile "$BASIC_REF=basic")
+          [ -n "$HEAVY_REF" ] && args+=(--image-profile "$HEAVY_REF=heavy")
+          if [ -n "$PREWARMED" ]; then
+            IFS=',' read -ra modules <<< "$PREWARMED"
+            for module in "${modules[@]}"; do
+              [ -n "$module" ] && args+=(--prewarmed "$module")
+            done
+          fi
+          while IFS= read -r line; do
+            [ -n "$line" ] && args+=(--digest "$line")
+          done <<< "$per_arch"
+          python scripts/image_manifest.py "${args[@]}"
+          cat dist/image/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the hand-off documents
+        uses: actions/upload-artifact@v4
+        with:
+          name: verifier-image-handoff
+          path: |
+            server/dist/image/runtime.json
+            server/dist/image/admission-policy.json
+            server/dist/image/summary.md
+          if-no-files-found: error
