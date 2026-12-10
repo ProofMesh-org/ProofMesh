@@ -73,6 +73,7 @@ impl DecodeRow for ActiveLeaseRecord {
             lease_expires_at: row.try_get("lease_expires_at")?,
             lease_epoch: row.try_get("lease_epoch")?,
             member_key: row.try_get("member_key")?,
+            last_seen_at: row.try_get("last_seen_at")?,
             last_action: row.try_get("last_action")?,
         })
     }
@@ -93,6 +94,10 @@ impl DecodeRow for VerifierWorkerRecord {
             available_memory_bytes: row.try_get("available_memory_bytes")?,
             jobs_completed: row.try_get("jobs_completed")?,
             jobs_failed: row.try_get("jobs_failed")?,
+            jobs_failed_env: row.try_get("jobs_failed_env")?,
+            jobs_failed_resource: row.try_get("jobs_failed_resource")?,
+            jobs_failed_transport: row.try_get("jobs_failed_transport")?,
+            total_compile_ms: row.try_get("total_compile_ms")?,
             cooldown_until: row.try_get("cooldown_until")?,
             manual_cooldown_until: row.try_get("manual_cooldown_until")?,
         })
@@ -109,7 +114,9 @@ impl DecodeRow for RecentVerificationRecord {
             ok: row.try_get::<i32, _>("ok")? != 0,
             guard_ok: row.try_get::<i32, _>("guard_ok")? != 0,
             duration_ms: row.try_get("duration_ms")?,
-            created_at: row.try_get("created_at")?,
+            peak_rss_mb: row.try_get("peak_rss_mb")?,
+            lean_error_digest: row.try_get("lean_error_digest")?,
+            verifiable_fact: row.try_get("verifiable_fact")?,
         })
     }
 }
@@ -124,6 +131,7 @@ impl DecodeRow for RecentCompletionRecord {
             harness: row.try_get("harness")?,
             ended_at: row.try_get("ended_at")?,
             active_seconds: row.try_get("active_seconds")?,
+            reported_total_tokens: row.try_get("reported_total_tokens")?,
         })
     }
 }
@@ -132,6 +140,7 @@ impl DecodeRow for ClusterTotalsRecord {
         Ok(Self {
             tasks_merged: row.try_get("tasks_merged")?,
             verification_runs: row.try_get("verification_runs")?,
+            verification_runs_passed: row.try_get("verification_runs_passed")?,
             verification_ms_total: row.try_get("verification_ms_total")?,
             active_seconds_total: row.try_get("active_seconds_total")?,
         })
@@ -155,6 +164,7 @@ impl DecodeRow for TaskSummaryRecord {
             total_leaves: row.try_get("total_leaves")?,
             needs_replan_nodes: row.try_get("needs_replan_nodes")?,
             paused_count: row.try_get("paused_count")?,
+            pending_replan_proposals: row.try_get("pending_replan_proposals")?,
             recent_activity_at: row.try_get("recent_activity_at")?,
         })
     }

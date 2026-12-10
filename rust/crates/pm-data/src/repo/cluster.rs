@@ -3,13 +3,13 @@ use async_trait::async_trait;
 
 #[async_trait]
 pub trait ClusterRepository: Send + Sync {
+    async fn health_check(&self) -> Result<(), DataError>;
     async fn maintenance(&self) -> Result<MaintenanceState, DataError>;
     async fn schedule_policy(&self, now: f64) -> Result<SchedulePolicyRecord, DataError>;
-    async fn active_notices(
+    async fn notice_feed(
         &self,
         now: f64,
-        audience: &str,
-        public_only: bool,
+        query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError>;
     async fn cluster_live_snapshot(
         &self,
@@ -20,6 +20,9 @@ pub trait ClusterRepository: Send + Sync {
 
 #[async_trait]
 impl ClusterRepository for PgRepositories {
+    async fn health_check(&self) -> Result<(), DataError> {
+        self.pool.health_check().await
+    }
     async fn maintenance(&self) -> Result<MaintenanceState, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let value = maintenance(&mut tx).await?;
@@ -32,19 +35,35 @@ impl ClusterRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
-    async fn active_notices(
+    async fn notice_feed(
         &self,
         now: f64,
-        audience: &str,
-        public_only: bool,
+        query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
+        let state = policy(&mut tx, now).await?;
+        let sql = if query.latest {
+            NOTICE_FEED_DESC
+        } else {
+            NOTICE_FEED_ASC
+        };
+        let limit: i64 = if query.unread_only && query.latest {
+            8
+        } else {
+            100
+        };
         let value = list(
             &mut tx,
-            sqlx::query(ACTIVE_NOTICES)
+            sqlx::query(sql)
+                .bind(query.after_id)
+                .bind(&query.audience)
+                .bind(state.generation)
+                .bind(&state.mode)
                 .bind(now)
-                .bind(audience)
-                .bind(public_only),
+                .bind(query.public_only)
+                .bind(query.unread_only)
+                .bind(&query.member)
+                .bind(limit),
         )
         .await?;
         tx.commit().await?;
@@ -94,17 +113,59 @@ async fn snapshot(
     })
 }
 
-const ACTIVE_NOTICES: &str = "
-SELECT id, publisher, request_key, audience, body, level, public, action, task_id,
-       created_at, starts_at, expires_at, deadline
-FROM global_notices
-WHERE revoked_at IS NULL AND starts_at <= $1 AND (expires_at IS NULL OR expires_at > $1)
-  AND audience = $2 AND (NOT $3 OR public != 0)
-  AND (action = 'inform' OR id = (
-      SELECT max(id) FROM global_notices
-      WHERE action != 'inform' AND starts_at <= $1 AND revoked_at IS NULL
-  ))
-ORDER BY id DESC LIMIT 100";
+const NOTICE_FEED_DESC: &str = "
+SELECT n.id, n.publisher, n.request_key, n.audience, n.body, n.level, n.public, n.action,
+       n.task_id, n.created_at, n.starts_at, n.expires_at, n.deadline
+FROM global_notices n
+WHERE n.id > $1
+  AND n.audience = $2
+  AND n.revoked_at IS NULL
+  AND (
+      n.action = 'inform'
+      OR (n.id = $3 AND n.action = $4)
+      OR (n.id > $3 AND n.starts_at > $5)
+  )
+  AND (n.audience = 'agent' OR n.starts_at <= $5)
+  AND (n.expires_at IS NULL OR n.expires_at > $5)
+  AND (NOT $6 OR n.public != 0)
+  AND (
+      NOT $7
+      OR NOT EXISTS (
+          SELECT 1 FROM global_receipts r
+          WHERE r.notice_id = n.id
+            AND r.member = $8
+            AND r.acknowledged_at IS NOT NULL
+      )
+  )
+ORDER BY n.id DESC
+LIMIT $9";
+
+const NOTICE_FEED_ASC: &str = "
+SELECT n.id, n.publisher, n.request_key, n.audience, n.body, n.level, n.public, n.action,
+       n.task_id, n.created_at, n.starts_at, n.expires_at, n.deadline
+FROM global_notices n
+WHERE n.id > $1
+  AND n.audience = $2
+  AND n.revoked_at IS NULL
+  AND (
+      n.action = 'inform'
+      OR (n.id = $3 AND n.action = $4)
+      OR (n.id > $3 AND n.starts_at > $5)
+  )
+  AND (n.audience = 'agent' OR n.starts_at <= $5)
+  AND (n.expires_at IS NULL OR n.expires_at > $5)
+  AND (NOT $6 OR n.public != 0)
+  AND (
+      NOT $7
+      OR NOT EXISTS (
+          SELECT 1 FROM global_receipts r
+          WHERE r.notice_id = n.id
+            AND r.member = $8
+            AND r.acknowledged_at IS NOT NULL
+      )
+  )
+ORDER BY n.id ASC
+LIMIT $9";
 
 const LATEST_GENERATION: &str = "
 SELECT id, publisher, request_key, audience, body, level, public, action, task_id, created_at,
@@ -117,6 +178,7 @@ LIMIT 1";
 const TOTALS: &str = "
 SELECT (SELECT count(merged_source) FROM tasks) AS tasks_merged,
        count(*) AS verification_runs,
+       coalesce(sum(ok), 0)::bigint AS verification_runs_passed,
        coalesce(sum(duration_ms::float8), 0) AS verification_ms_total,
        (SELECT coalesce(sum(active_seconds), 0) FROM contribution_sessions) AS active_seconds_total
 FROM verifications";
@@ -130,6 +192,7 @@ ORDER BY member_key";
 const ACTIVE_LEASES: &str = "
 SELECT n.node_id, n.task_id, n.claimed_by, n.model_id, n.model_family, n.harness,
     n.lease_expires_at, n.lease_epoch, s.member_key,
+    coalesce(p.last_seen_at, s.last_activity_at) AS last_seen_at,
     coalesce(p.last_action, 'claim_node') AS last_action
 FROM nodes n
 LEFT JOIN contribution_sessions s ON s.node_id = n.node_id AND s.lease_epoch = n.lease_epoch
@@ -141,19 +204,21 @@ ORDER BY n.node_id";
 const VERIFIERS: &str = "
 SELECT worker_id, trusted, member_id, backend, worker_version, max_concurrency, active_jobs,
     capabilities AS capabilities_json, last_heartbeat_at, memory_tier, available_memory_bytes,
-    jobs_completed, jobs_failed, cooldown_until, manual_cooldown_until
+    jobs_completed, jobs_failed, jobs_failed_env, jobs_failed_resource, jobs_failed_transport,
+    total_compile_ms, cooldown_until, manual_cooldown_until
 FROM verifier_workers
 ORDER BY worker_id";
 
 const RECENT_VERIFICATIONS: &str = "
 SELECT v.run_id, v.node_id, n.task_id, v.tier, v.backend, v.ok, v.guard_ok, v.duration_ms,
-    NULL::float8 AS created_at
+    v.peak_rss_mb, v.lean_error_digest, v.verifiable_fact
 FROM verifications v JOIN nodes n USING(node_id)
 ORDER BY v.run_id DESC
 LIMIT 12";
 
 const RECENT_COMPLETIONS: &str = "
-SELECT node_id, task_id, member_key, outcome, model_id, harness, ended_at, active_seconds
+SELECT node_id, task_id, member_key, outcome, model_id, harness, ended_at, active_seconds,
+    reported_total_tokens::bigint AS reported_total_tokens
 FROM contribution_sessions
 WHERE outcome IN ('VERIFIED','DECOMPOSED')
 ORDER BY ended_at DESC, session_id DESC

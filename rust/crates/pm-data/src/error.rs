@@ -28,6 +28,13 @@ impl DataError {
     }
 }
 
+fn is_unavailable_sqlstate(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("08000" | "08003" | "08006" | "53300" | "57014" | "57P01" | "57P02" | "57P03")
+    )
+}
+
 impl From<sqlx::Error> for DataError {
     fn from(err: sqlx::Error) -> Self {
         use sqlx::Error::*;
@@ -41,6 +48,9 @@ impl From<sqlx::Error> for DataError {
             }
             Database(e) if matches!(e.code().as_deref(), Some("23505" | "40001" | "40P01")) => {
                 Self::Conflict(message)
+            }
+            Database(e) if is_unavailable_sqlstate(e.code().as_deref()) => {
+                Self::Unavailable(message)
             }
             _ => Self::Query(message),
         }

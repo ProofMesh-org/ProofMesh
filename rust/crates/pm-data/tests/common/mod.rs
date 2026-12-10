@@ -3,6 +3,7 @@ use pm_data::{AuthRepository, ClusterRepository, TaskRepository};
 use pm_domain::*;
 
 pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskRepository)) {
+    repo.health_check().await.unwrap();
     let summary = TaskSummaryRecord {
         task_id: "t".into(),
         module_name: "Demo".into(),
@@ -19,6 +20,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         total_leaves: 4,
         needs_replan_nodes: 1,
         paused_count: 1,
+        pending_replan_proposals: 1,
         recent_activity_at: Some(92.),
     };
     for member in [None, Some("owner"), Some("co")] {
@@ -63,6 +65,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         ClusterTotalsRecord {
             tasks_merged: 1,
             verification_runs: 1,
+            verification_runs_passed: 1,
             verification_ms_total: 41.,
             active_seconds_total: 9.
         }
@@ -115,6 +118,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             lease_expires_at: 101.,
             lease_epoch: 2,
             member_key: Some("Ada".into()),
+            last_seen_at: Some(90.),
             last_action: "heartbeat".into(),
             model_family: None
         }]
@@ -135,6 +139,10 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             available_memory_bytes: Some(5000000000),
             jobs_completed: 5,
             jobs_failed: 1,
+            jobs_failed_env: 2,
+            jobs_failed_resource: 1,
+            jobs_failed_transport: 0,
+            total_compile_ms: 1234,
             cooldown_until: Some(88.),
             manual_cooldown_until: None
         }]
@@ -150,7 +158,9 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             ok: true,
             guard_ok: true,
             duration_ms: 41,
-            created_at: None
+            peak_rss_mb: Some(128.5),
+            lean_error_digest: "ok".into(),
+            verifiable_fact: "verified".into()
         }]
     );
     assert_eq!(
@@ -163,10 +173,20 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             model_id: "model".into(),
             harness: "cli".into(),
             ended_at: Some(88.),
-            active_seconds: 6.
+            active_seconds: 6.,
+            reported_total_tokens: 1500
         }]
     );
-    let notices = repo.active_notices(100., "human", true).await.unwrap();
+    let notices = repo
+        .notice_feed(
+            100.,
+            &NoticeFeedQuery {
+                public_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(
         notices,
         vec![SiteNoticeRecord {
@@ -185,17 +205,59 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             deadline: None
         }]
     );
-    assert_eq!(
-        repo.active_notices(100., "human", false)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_eq!(
-        repo.active_notices(100., "agent", false).await.unwrap()[0].id,
-        7
-    );
+    let all_human: Vec<i64> = repo
+        .notice_feed(100., &NoticeFeedQuery::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(all_human, vec![2, 1]);
+    let after_one: Vec<i64> = repo
+        .notice_feed(
+            100.,
+            &NoticeFeedQuery {
+                after_id: 1,
+                latest: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(after_one, vec![2]);
+    let unread_ada: Vec<i64> = repo
+        .notice_feed(
+            100.,
+            &NoticeFeedQuery {
+                unread_only: true,
+                member: Some("Ada".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(unread_ada, vec![2]);
+    let agent_feed: Vec<i64> = repo
+        .notice_feed(
+            100.,
+            &NoticeFeedQuery {
+                audience: "agent".into(),
+                latest: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(agent_feed, vec![7, 8]);
     assert_eq!(
         repo.member_token("token").await.unwrap(),
         Some(MemberTokenRecord {
@@ -273,4 +335,5 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             last_seen_at: Some(89.)
         })
     );
+    assert!(repo.prover_instance("missing").await.unwrap().is_none());
 }

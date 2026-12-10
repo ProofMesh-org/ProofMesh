@@ -93,6 +93,8 @@ SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_plan
     count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,
     count(*) FILTER (WHERE n.status = 'NEEDS_REPLAN') AS needs_replan_nodes,
     count(*) FILTER (WHERE n.dispatch_paused = 1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count,
+    (SELECT count(*) FROM replan_proposals rp
+        WHERE rp.task_id = t.task_id AND rp.status = 'PENDING') AS pending_replan_proposals,
     (SELECT max(activity_at) FROM (
         SELECT created_at AS activity_at FROM task_notes WHERE task_id = t.task_id
         UNION ALL SELECT last_activity_at FROM contribution_sessions WHERE task_id = t.task_id

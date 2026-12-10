@@ -17,6 +17,29 @@ pub struct SchedulePolicyRecord {
     pub expires_at: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeFeedQuery {
+    pub audience: String,
+    pub after_id: i64,
+    pub public_only: bool,
+    pub unread_only: bool,
+    pub member: Option<String>,
+    pub latest: bool,
+}
+
+impl Default for NoticeFeedQuery {
+    fn default() -> Self {
+        Self {
+            audience: "human".into(),
+            after_id: 0,
+            public_only: false,
+            unread_only: false,
+            member: None,
+            latest: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SiteNoticeRecord {
     pub id: i64,
@@ -56,6 +79,7 @@ pub struct ActiveLeaseRecord {
     pub lease_expires_at: f64,
     pub lease_epoch: i32,
     pub member_key: Option<String>,
+    pub last_seen_at: Option<f64>,
     pub last_action: String,
 }
 
@@ -74,6 +98,10 @@ pub struct VerifierWorkerRecord {
     pub available_memory_bytes: Option<i64>,
     pub jobs_completed: i32,
     pub jobs_failed: i32,
+    pub jobs_failed_env: i32,
+    pub jobs_failed_resource: i32,
+    pub jobs_failed_transport: i32,
+    pub total_compile_ms: i64,
     pub cooldown_until: Option<f64>,
     pub manual_cooldown_until: Option<f64>,
 }
@@ -88,8 +116,9 @@ pub struct RecentVerificationRecord {
     pub ok: bool,
     pub guard_ok: bool,
     pub duration_ms: i64,
-    /// Unix seconds when available; `None` because the canonical `verifications` table has no timestamp column.
-    pub created_at: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
+    pub lean_error_digest: String,
+    pub verifiable_fact: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -102,12 +131,14 @@ pub struct RecentCompletionRecord {
     pub harness: String,
     pub ended_at: Option<f64>,
     pub active_seconds: f64,
+    pub reported_total_tokens: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterTotalsRecord {
     pub tasks_merged: i64,
     pub verification_runs: i64,
+    pub verification_runs_passed: i64,
     pub verification_ms_total: f64,
     pub active_seconds_total: f64,
 }
@@ -134,6 +165,7 @@ pub struct TaskSummaryRecord {
     pub total_leaves: i64,
     pub needs_replan_nodes: i64,
     pub paused_count: i64,
+    pub pending_replan_proposals: i64,
     pub recent_activity_at: Option<f64>,
 }
 

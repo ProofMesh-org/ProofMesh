@@ -86,6 +86,7 @@ async fn mock_read_contract() {
             merged_source: Some("merged".into()),
             ..Default::default()
         });
+        s.pending_replan_proposals.insert("t".into(), 1);
         for (seq, (id, status)) in [
             ("root", "VERIFIED"),
             ("expired", "LEASED"),
@@ -146,6 +147,10 @@ async fn mock_read_contract() {
             available_memory_bytes: Some(5000000000),
             jobs_completed: 5,
             jobs_failed: 1,
+            jobs_failed_env: 2,
+            jobs_failed_resource: 1,
+            jobs_failed_transport: 0,
+            total_compile_ms: 1234,
             cooldown_until: Some(88.),
             manual_cooldown_until: None,
         });
@@ -158,11 +163,13 @@ async fn mock_read_contract() {
             ok: true,
             guard_ok: true,
             duration_ms: 41,
-            created_at: None,
+            peak_rss_mb: Some(128.5),
+            lean_error_digest: "ok".into(),
+            verifiable_fact: "verified".into(),
         });
-        for (node, outcome, end, last, active) in [
-            ("done", "VERIFIED", Some(88.), 88., 6.),
-            ("live", "ACTIVE", None, 92., 3.),
+        for (node, outcome, end, last, active, tokens) in [
+            ("done", "VERIFIED", Some(88.), 88., 6., 1500),
+            ("live", "ACTIVE", None, 92., 3., 0),
         ] {
             s.sessions.push(MockContributionSession {
                 lease_epoch: 2,
@@ -176,6 +183,7 @@ async fn mock_read_contract() {
                     harness: "cli".into(),
                     ended_at: end,
                     active_seconds: active,
+                    reported_total_tokens: tokens,
                 },
             })
         }
@@ -214,10 +222,25 @@ async fn mock_read_contract() {
                 starts_at: 95.,
                 deadline: Some(105.),
                 expires_at: Some(110.),
+                ..notice.clone()
+            },
+            None,
+        ));
+        s.notices.push((
+            SiteNoticeRecord {
+                id: 8,
+                audience: "agent".into(),
+                action: "pause".into(),
+                body: "planned".into(),
+                task_id: None,
+                starts_at: 115.,
+                deadline: Some(120.),
+                expires_at: Some(130.),
                 ..notice
             },
             None,
         ));
+        s.acknowledged_notices.insert((1, "Ada".into()));
         let token = MemberTokenRecord {
             token_id: "id".into(),
             member_id: "Ada".into(),

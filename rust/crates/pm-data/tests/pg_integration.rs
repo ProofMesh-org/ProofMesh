@@ -27,20 +27,26 @@ async fn seed(pool: &PgPoolHandle) {
         r#"INSERT INTO member_presence(member_key,role,roles,harness,model_id,last_seen_at,last_action)
             VALUES ('Ada','prover','["prover"]','cli','model',90,'heartbeat'),('old','prover','[]','cli','model',89,'old')"#,
         "INSERT INTO verifier_workers(worker_id,trusted,member_id,backend,worker_version,max_concurrency,active_jobs,
-            last_heartbeat_at,memory_tier,available_memory_bytes,jobs_completed,jobs_failed,cooldown_until)
-            VALUES ('worker',1,'Ada','lean','v1',2,1,92,'16g',5000000000,5,1,88)",
-        "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,lean_error_digest,verifiable_fact,compiler_checked)
-            VALUES ('done',2,'L1','lean',1,1,41,'','',1)",
-        "INSERT INTO contribution_sessions(task_id,node_id,lease_epoch,agent_id,member_key,model_id,harness,started_at,last_activity_at,ended_at,active_seconds,outcome)
-            VALUES ('t','done',2,'Ada:1','Ada','model','cli',82,88,88,6,'VERIFIED'),
-                   ('t','live',2,'Ada:1','Ada','model','cli',89,92,NULL,3,'ACTIVE')",
+            last_heartbeat_at,memory_tier,available_memory_bytes,jobs_completed,jobs_failed,
+            jobs_failed_env,jobs_failed_resource,jobs_failed_transport,total_compile_ms,cooldown_until)
+            VALUES ('worker',1,'Ada','lean','v1',2,1,92,'16g',5000000000,5,1,2,1,0,1234,88)",
+        "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,peak_rss_mb,lean_error_digest,verifiable_fact,compiler_checked)
+            VALUES ('done',2,'L1','lean',1,1,41,128.5,'ok','verified',1)",
+        "INSERT INTO contribution_sessions(task_id,node_id,lease_epoch,agent_id,member_key,model_id,harness,started_at,last_activity_at,ended_at,active_seconds,reported_total_tokens,outcome)
+            VALUES ('t','done',2,'Ada:1','Ada','model','cli',82,88,88,6,1500,'VERIFIED'),
+                   ('t','live',2,'Ada:1','Ada','model','cli',89,92,NULL,3,0,'ACTIVE')",
+        "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,status,child_specs,glue_proof,rationale,target_version,created_at)
+            VALUES ('prop1','t','root','Ada','PENDING','[]','trivial','split',1,85)",
         "INSERT INTO global_notices(id,publisher,request_key,audience,body,level,public,action,created_at,starts_at,expires_at,revoked_at,task_id,deadline)
             VALUES (1,'host','one','human','hello','info',1,'inform',80,90,NULL,NULL,NULL,NULL),
                    (2,'host','two','human','private','info',0,'inform',80,90,NULL,NULL,NULL,NULL),
                    (3,'host','three','human','expired','info',1,'inform',80,90,100,NULL,NULL,NULL),
                    (4,'host','four','human','revoked','info',1,'inform',80,90,NULL,95,NULL,NULL),
                    (5,'host','five','human','future','info',1,'inform',80,101,NULL,NULL,NULL,NULL),
-                   (7,'host','seven','agent','focus','info',0,'focus',80,95,110,NULL,'t',105)",
+                   (7,'host','seven','agent','focus','info',0,'focus',80,95,110,NULL,'t',105),
+                   (8,'host','eight','agent','planned','info',0,'pause',80,115,130,NULL,NULL,120)",
+        "INSERT INTO global_receipts(notice_id,member,delivered_at,acknowledged_at)
+            VALUES (1,'Ada',90,91)",
         r#"INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,roles,created_at,last_used_at,revoked_at)
             VALUES ('id','token','hint','Ada','prover','["prover"]',50,60,NULL),
                    ('old','revoked','hint','Ada','prover','["prover"]',50,60,90)"#,
@@ -95,6 +101,22 @@ async fn exercise(config: PgPoolConfig) {
     );
     tx.rollback().await.unwrap();
 
+    let mut tx = pool.begin_read_only().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '10ms'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let e = sqlx::query("SELECT pg_sleep(0.2)")
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.as_database_error().unwrap().code().as_deref(),
+        Some("57014")
+    );
+    assert!(matches!(DataError::from(e), DataError::Unavailable(_)));
+    tx.rollback().await.unwrap();
+
     let mut tx = pool.begin_read_write().await.unwrap();
     let e = sqlx::query("INSERT INTO github_policy(singleton) VALUES ($1)")
         .bind(1)
@@ -140,6 +162,9 @@ async fn exercise(config: PgPoolConfig) {
 #[tokio::test]
 async fn postgres_read_contract() {
     let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
         eprintln!("Skipping PostgreSQL contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
@@ -179,7 +204,9 @@ ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close(
                 .status()
                 .expect("launch Python schema bootstrapper");
         assert!(status.success(), "canonical schema bootstrap failed");
+        let schema_name = config.schema.clone().unwrap();
         exercise(config).await;
+        eprintln!("Verified PostgreSQL 16 contract against schema {schema_name}");
     })
     .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))

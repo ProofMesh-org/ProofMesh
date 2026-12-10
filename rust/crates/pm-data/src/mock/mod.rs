@@ -6,7 +6,7 @@ use crate::{
 use async_trait::async_trait;
 use pm_domain::*;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, RwLock},
 };
 
@@ -14,6 +14,8 @@ use std::{
 pub struct MockState {
     pub tasks: Vec<TaskRecord>,
     pub nodes: Vec<NodeSummaryRecord>,
+    /// Pending replan proposal counts per task.
+    pub pending_replan_proposals: BTreeMap<String, i64>,
     /// Latest task note, proposal, dispatch, or submission timestamp per task.
     pub activity: BTreeMap<String, f64>,
     pub maintenance: MaintenanceState,
@@ -23,12 +25,15 @@ pub struct MockState {
     pub sessions: Vec<MockContributionSession>,
     /// Notice and optional revocation timestamp.
     pub notices: Vec<(SiteNoticeRecord, Option<f64>)>,
+    /// Acknowledged `(notice_id, member)` receipts.
+    pub acknowledged_notices: BTreeSet<(i64, String)>,
     /// Token and optional revocation timestamp.
     pub tokens: BTreeMap<String, (MemberTokenRecord, Option<f64>)>,
     pub github_policy: GitHubPolicyRecord,
     pub github_members: Vec<GitHubMemberRecord>,
     pub github_sessions: BTreeMap<String, GitHubSessionRecord>,
     pub github_devices: BTreeMap<String, GitHubDeviceRecord>,
+    /// Active prover instance sessions keyed by session hash (includes stopping slots).
     pub prover_instances: BTreeMap<String, ProverInstanceRecord>,
     fault: Option<DataError>,
 }
@@ -120,6 +125,11 @@ impl MockState {
                 priority: t.priority,
                 tags: t.tags.clone(),
                 dispatch_enabled: t.dispatch_enabled,
+                pending_replan_proposals: self
+                    .pending_replan_proposals
+                    .get(&t.task_id)
+                    .copied()
+                    .unwrap_or(0),
                 recent_activity_at: self
                     .sessions
                     .iter()
@@ -168,7 +178,7 @@ impl MockState {
             else {
                 continue;
             };
-            let mut members = self
+            let mut matching = self
                 .sessions
                 .iter()
                 .filter(|s| {
@@ -176,15 +186,17 @@ impl MockState {
                         && s.lease_epoch == n.lease_epoch
                         && s.record.outcome == "ACTIVE"
                 })
-                .map(|s| Some(&s.record.member_key))
+                .map(|s| Some((&s.record.member_key, s.last_activity_at)))
                 .peekable();
-            let unowned = members.peek().is_none().then_some(None);
-            for member in members.chain(unowned) {
-                let action = self
-                    .presence
-                    .iter()
-                    .find(|p| Some(&p.member_key) == member)
-                    .map_or("claim_node", |p| &p.last_action);
+            let unowned = matching.peek().is_none().then_some(None);
+            for entry in matching.chain(unowned) {
+                let (member, session_last_activity) = match entry {
+                    Some((member, last)) => (Some(member), Some(last)),
+                    None => (None, None),
+                };
+                let presence = self.presence.iter().find(|p| Some(&p.member_key) == member);
+                let action = presence.map_or("claim_node", |p| &p.last_action);
+                let last_seen_at = presence.map(|p| p.last_seen_at).or(session_last_activity);
                 leases.push(ActiveLeaseRecord {
                     node_id: n.node_id.clone(),
                     task_id: n.task_id.clone(),
@@ -195,6 +207,7 @@ impl MockState {
                     lease_expires_at: end,
                     lease_epoch: n.lease_epoch,
                     member_key: member.cloned(),
+                    last_seen_at,
                     last_action: action.into(),
                 });
             }
@@ -239,6 +252,7 @@ impl MockState {
                     .filter(|t| t.merged_source.is_some())
                     .count() as i64,
                 verification_runs: self.verifications.len() as i64,
+                verification_runs_passed: self.verifications.iter().filter(|r| r.ok).count() as i64,
                 verification_ms_total: self
                     .verifications
                     .iter()
@@ -262,35 +276,53 @@ impl MockState {
 }
 #[async_trait]
 impl ClusterRepository for MockRepo {
+    async fn health_check(&self) -> Result<(), DataError> {
+        self.read(|_| ())
+    }
     async fn maintenance(&self) -> Result<MaintenanceState, DataError> {
         self.read(|s| s.maintenance.clone())
     }
     async fn schedule_policy(&self, now: f64) -> Result<SchedulePolicyRecord, DataError> {
         self.read(|s| s.schedule(now))
     }
-    async fn active_notices(
+    async fn notice_feed(
         &self,
         now: f64,
-        audience: &str,
-        public_only: bool,
+        query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError> {
         self.read(|s| {
-            let latest = s.schedule(now).generation;
+            let state = s.schedule(now);
             let mut notices: Vec<_> = s
                 .notices
                 .iter()
                 .filter(|(n, revoked)| {
                     revoked.is_none()
-                        && n.starts_at <= now
+                        && n.id > query.after_id
+                        && n.audience == query.audience
+                        && (n.action == "inform"
+                            || (n.id == state.generation && n.action == state.mode)
+                            || (n.id > state.generation && n.starts_at > now))
+                        && (n.audience == "agent" || n.starts_at <= now)
                         && !n.expires_at.is_some_and(|e| e <= now)
-                        && n.audience == audience
-                        && (!public_only || n.public)
-                        && (n.action == "inform" || n.id == latest)
+                        && (!query.public_only || n.public)
+                        && (!query.unread_only
+                            || !query.member.as_ref().is_some_and(|member| {
+                                s.acknowledged_notices.contains(&(n.id, member.clone()))
+                            }))
                 })
                 .map(|(n, _)| n.clone())
                 .collect();
-            notices.sort_by_key(|n| std::cmp::Reverse(n.id));
-            notices.truncate(100);
+            if query.latest {
+                notices.sort_by_key(|n| std::cmp::Reverse(n.id));
+            } else {
+                notices.sort_by_key(|n| n.id);
+            }
+            let limit = if query.unread_only && query.latest {
+                8
+            } else {
+                100
+            };
+            notices.truncate(limit);
             notices
         })
     }

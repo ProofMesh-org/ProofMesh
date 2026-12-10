@@ -99,6 +99,8 @@ impl PgPoolConfig {
     }
 }
 
+const READ_ONLY_BEGIN: &str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
 #[derive(Clone, Debug)]
 pub struct PgPoolHandle(PgPool);
 impl PgPoolHandle {
@@ -117,11 +119,7 @@ impl PgPoolHandle {
         Ok(())
     }
     pub async fn begin_read_only(&self) -> Result<Transaction<'_, Postgres>, DataError> {
-        let mut tx = self.0.begin().await?;
-        sqlx::query("SET TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *tx)
-            .await?;
-        Ok(tx)
+        Ok(self.0.begin_with(READ_ONLY_BEGIN).await?)
     }
     pub async fn begin_read_write(&self) -> Result<Transaction<'_, Postgres>, DataError> {
         Ok(self.0.begin().await?)
