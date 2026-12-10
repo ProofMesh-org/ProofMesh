@@ -41,3 +41,40 @@ def test_worker_help_advertises_token_file(tmp_path):
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert "--token-file" in result.stdout
+
+
+def test_runtime_json_injects_image_args(tmp_path):
+    runtime = {
+        "backend": "docker",
+        "lean_toolchain": "leanprover/lean4:v4.36.0",
+        "images": {
+            "l1": "ghcr.io/proofmesh/verifier@sha256:" + "a" * 64,
+            "l2": "ghcr.io/proofmesh/verifier-l2@sha256:" + "b" * 64,
+        },
+    }
+    runtime_path = tmp_path / "runtime.json"
+    runtime_path.write_text(json.dumps(runtime), encoding="utf-8")
+    result = subprocess.run([sys.executable, str(ROOT / "scripts" / "build_worker.py"),
+                             "--out", str(tmp_path / "dist"), "--runtime-json", str(runtime_path)],
+                            cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = json.loads((tmp_path / "dist" / "worker-bundle.json").read_text(encoding="utf-8"))
+    assert manifest["runtime"] == runtime
+    assert "--l1-image" in manifest["argv"]
+    assert runtime["images"]["l1"] in manifest["argv"]
+    assert "--l2-image" in manifest["argv"]
+    assert runtime["images"]["l2"] in manifest["argv"]
+    assert "--admission" in manifest["argv"]
+
+
+def test_argv_json_overrides_default(tmp_path):
+    argv = ["{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}",
+            "--backend", "lean", "--admission", "auto"]
+    argv_path = tmp_path / "argv.json"
+    argv_path.write_text(json.dumps(argv), encoding="utf-8")
+    result = subprocess.run([sys.executable, str(ROOT / "scripts" / "build_worker.py"),
+                             "--out", str(tmp_path / "dist"), "--argv-json", str(argv_path)],
+                            cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = json.loads((tmp_path / "dist" / "worker-bundle.json").read_text(encoding="utf-8"))
+    assert manifest["argv"] == argv
