@@ -268,7 +268,19 @@ pub struct ProverInstanceRecord {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveUsage {
+    pub proof_tokens: i64,
+    pub exploration_tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub notes_count: i64,
+    pub job_counts: std::collections::BTreeMap<String, i64>,
+    pub oldest_queued_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterLiveRaw {
+    pub usage: LiveUsage,
     pub maintenance: MaintenanceState,
     pub schedule: SchedulePolicyRecord,
     pub tasks: Vec<TaskSummaryRecord>,
