@@ -36,7 +36,9 @@
         max_size 16777216
     }
     route {
-        @engine path /api/* /mcp /metrics /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
+        # Scrape metrics on the Host listener from the same machine.
+        respond /metrics 404
+        @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
         handle @engine {
             reverse_proxy 127.0.0.1:8765
         }

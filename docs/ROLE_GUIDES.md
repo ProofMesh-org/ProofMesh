@@ -151,9 +151,8 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 
 2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
-3. 按 deploy/proofmesh.service.example 安装并启动 systemd 服务。将 ExecStart 指向 venv 里的程序，参数使用：
-proofmesh-server --host 127.0.0.1 --port 8765 --tokens-file /etc/proofmesh/tokens.json --verifier-backend lean
-数据库由服务环境文件里的 PROOFMESH_DATABASE_URL 指定（PostgreSQL DSN，例如 postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh）。在服务环境设置 PATH（含锁定版 lake、lean）、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_ORIGIN=https://实际域名。保持多成员鉴权，仅在用于建题的客户端进程设置 planner 的 PROOFMESH_TOKEN。
+3. 按 deploy/proofmesh.service.example 安装并启动 systemd 服务。将 ExecStart 中的程序路径指向 venv 里的 proofmesh-server，保留 --host-args-file。首次部署从 deploy/host.args.example 创建服务账户可读的 /etc/proofmesh/host.args。仅有 Caddy 一层反代时，在参数文件加入 --trust-proxy-hops=1。
+在 /etc/proofmesh/server.env 设置 PROOFMESH_TOKENS_FILE=/etc/proofmesh/tokens.json 及 PROOFMESH_DATABASE_URL（PostgreSQL DSN，例如 postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh）。在服务环境设置 PATH（含锁定版 lake、lean）、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_ORIGIN=https://实际域名。保持多成员鉴权，仅在用于建题的客户端进程设置 planner 的 PROOFMESH_TOKEN。
 
 4. 按 deploy/Caddyfile.example 将 Engine API 和客户端制品路由到 127.0.0.1:8765，将页面路由到独立 Web 服务。将模板的 PROOFMESH_DOMAIN 设在 Caddy 服务环境，或把域名直接写入站点块。保留已有站点，验证配置后重载 Caddy。先测 http://127.0.0.1:8765/api/health，再测 https://实际域名/api/health：带成员 Bearer 令牌须返回 200、ok=true、backend="lean"，无令牌须返回 401。给我团队 MCP 地址 https://实际域名/mcp。
 
