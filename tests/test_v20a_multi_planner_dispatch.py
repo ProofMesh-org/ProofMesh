@@ -357,6 +357,18 @@ def test_cli_api_and_console(service, tmp_path, capsys):
         assert all(field in listing for field in ("owner=alice", "priority=10", "open=1", "leased=0"))
 
 
+def test_cli_dispatch_queue_limit_caps_captured_nodes(tmp_path, capsys):
+    # DEL-10 删除 dispatch-replay 时丢掉了唯一一条覆盖活体 dispatch-queue --limit 的断言。
+    board = tmp_path / "board.db"
+    with mock_service(board) as service:
+        for task_id in ("one", "two"):
+            service.create_task(**task(task_id))
+    for limit in (1, 2):
+        assert cli.main(["dispatch-queue", "--db", str(board), "--model-id", "gpt-5.4",
+                         "--limit", str(limit), "--json"]) == 0
+        assert len(json.loads(capsys.readouterr().out)["queue"]) == limit
+
+
 def test_managed_rest_catalogue_combines_readiness_and_identity(service):
     keys, tokens = roster(alice="planner", bob="planner", pat="prover")
     for owner in ("alice", "bob"):
