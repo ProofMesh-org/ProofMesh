@@ -104,8 +104,12 @@ def test_bootstrap_records_the_baseline_and_restarts_cleanly(tmp_path):
         with db.transaction(write=False) as conn:
             rows = [tuple(row) for row in conn.execute(
                 f"SELECT version,name FROM {migrations.MIGRATION_TABLE} ORDER BY version")]
-            assert rows == [(migrations.BASELINE_VERSION, migrations.BASELINE_NAME)]
-            assert migrations.current_version(conn) == migrations.BASELINE_VERSION
+            expected_rows = [
+                (migrations.BASELINE_VERSION, migrations.BASELINE_NAME),
+                *((m.version, m.name) for m in migrations.MIGRATIONS),
+            ]
+            assert rows == expected_rows
+            assert migrations.current_version(conn) == expected_rows[-1][0]
 
 
 def test_recorded_migrations_are_not_replayed(tmp_path, monkeypatch):
@@ -265,6 +269,7 @@ def test_migrations_apply_in_version_order(tmp_path, monkeypatch):
 
 def test_read_only_open_never_migrates(tmp_path, monkeypatch):
     path = tmp_path / "board.db"
+    monkeypatch.setattr(migrations, "MIGRATIONS", ())
     with closing(ProofMeshDB(path)):
         pass
     monkeypatch.setattr(migrations, "MIGRATIONS", (
@@ -277,6 +282,7 @@ def test_read_only_open_never_migrates(tmp_path, monkeypatch):
 
 def test_migrations_live_in_the_isolated_test_schema(tmp_path):
     """pg_test_helpers maps each test database path to its own PostgreSQL schema."""
+    expected = (migrations.BASELINE_VERSION, *(m.version for m in migrations.MIGRATIONS))
     with closing(ProofMeshDB(tmp_path / "first.db")) as db:
         with db.transaction(write=False) as conn:
             first_schema = conn.execute("SELECT current_schema()").fetchone()[0]
@@ -285,7 +291,7 @@ def test_migrations_live_in_the_isolated_test_schema(tmp_path):
     with closing(ProofMeshDB(tmp_path / "second.db")) as db:
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT current_schema()").fetchone()[0] != first_schema
-            assert migrations.applied_versions(conn) == (0,)
+            assert migrations.applied_versions(conn) == expected
 
 
 @pytest.mark.parametrize("bad", [
@@ -346,6 +352,7 @@ READ_ONLY_CALLS = (
 def test_read_only_commands_never_apply_pending_migrations(tmp_path, monkeypatch, capsys, name, build):
     """A read-only reporting command must not run a pending DROP TABLE migration."""
     path = tmp_path / f"{name}.db"
+    monkeypatch.setattr(migrations, "MIGRATIONS", ())
     board_with_victim(path)
     db_arg = ["--db", str(path)]
     monkeypatch.setattr(migrations, "MIGRATIONS", (
@@ -360,6 +367,7 @@ def test_read_only_commands_never_apply_pending_migrations(tmp_path, monkeypatch
 
 def test_export_merged_does_not_migrate_and_the_write_path_still_does(tmp_path, monkeypatch, capsys):
     path = tmp_path / "board.db"
+    monkeypatch.setattr(migrations, "MIGRATIONS", ())
     board_with_victim(path)
     db_arg = ["--db", str(path)]
     monkeypatch.setattr(migrations, "MIGRATIONS", (

@@ -147,10 +147,34 @@ class Migration:
 
 #: Ordered list of migrations this build knows about.
 #:
-#: This batch introduces the framework only, so the list is intentionally empty:
-#: the next batches (legacy table/column drops, verifier hardware columns) append
-#: entries here instead of editing the bootstrap.
-MIGRATIONS: tuple[Migration, ...] = ()
+#: Every entry must be strictly idempotent against the current base DDL so a fresh
+#: schema stays unchanged when replaying the migration list.
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        1,
+        "verifier-hot-partial-indexes",
+        sql="""
+CREATE INDEX IF NOT EXISTS vjobs_queued_claim
+    ON verification_jobs(backend,priority DESC,created_at,seq)
+    WHERE status='QUEUED';
+CREATE INDEX IF NOT EXISTS vjobs_queued_expires
+    ON verification_jobs(expires_at)
+    WHERE status='QUEUED' AND expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS certificate_jobs_queued_claim
+    ON certificate_jobs(baseline_id,created_at,task_id)
+    WHERE status='QUEUED';
+CREATE INDEX IF NOT EXISTS certificate_jobs_claimed_lease
+    ON certificate_jobs(lease_expires_at)
+    WHERE status='CLAIMED';
+CREATE INDEX IF NOT EXISTS module_build_jobs_queued_claim
+    ON module_build_jobs(backend,created_at,seq)
+    WHERE status='QUEUED';
+CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
+    ON module_build_jobs(lease_expires_at)
+    WHERE status='CLAIMED';
+""",
+    ),
+)
 
 
 def validate_migrations(migrations) -> tuple[Migration, ...]:
