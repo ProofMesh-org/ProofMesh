@@ -144,23 +144,27 @@ fn capped_expiry(policy: &SchedulePolicyRecord, task_id: &str, raw_expiry: f64) 
     }
 }
 
+struct ReceiptKey<'a> {
+    operation: &'a str,
+    member_id: &'a str,
+    agent_id: &'a str,
+    node_id: &'a str,
+    lease_epoch: i32,
+    submission_id: &'a str,
+}
+
 async fn check_receipt_replay(
     db: &mut PgConnection,
-    operation: &str,
-    member_id: &str,
-    agent_id: &str,
-    node_id: &str,
-    lease_epoch: i32,
-    submission_id: &str,
+    key: &ReceiptKey<'_>,
     request_digest: &str,
 ) -> Result<Option<String>, DataError> {
     let row = sqlx::query(SELECT_SUBMISSION_RECEIPT)
-        .bind(operation)
-        .bind(member_id)
-        .bind(agent_id)
-        .bind(node_id)
-        .bind(lease_epoch)
-        .bind(submission_id)
+        .bind(key.operation)
+        .bind(key.member_id)
+        .bind(key.agent_id)
+        .bind(key.node_id)
+        .bind(key.lease_epoch)
+        .bind(key.submission_id)
         .fetch_optional(db)
         .await?;
     let Some(row) = row else {
@@ -178,22 +182,17 @@ async fn check_receipt_replay(
 
 async fn insert_receipt(
     db: &mut PgConnection,
-    operation: &str,
-    member_id: &str,
-    agent_id: &str,
-    node_id: &str,
-    lease_epoch: i32,
-    submission_id: &str,
+    key: &ReceiptKey<'_>,
     request_digest: &str,
     result_json: &str,
 ) -> Result<(), DataError> {
     sqlx::query(INSERT_SUBMISSION_RECEIPT)
-        .bind(operation)
-        .bind(member_id)
-        .bind(agent_id)
-        .bind(node_id)
-        .bind(lease_epoch)
-        .bind(submission_id)
+        .bind(key.operation)
+        .bind(key.member_id)
+        .bind(key.agent_id)
+        .bind(key.node_id)
+        .bind(key.lease_epoch)
+        .bind(key.submission_id)
         .bind(request_digest)
         .bind(result_json)
         .execute(db)
@@ -633,19 +632,15 @@ impl NodeWriteRepository for PgRepositories {
 
         // Check disconnect-replay receipt BEFORE lease status check so a released retry replays cleanly.
         if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-            let receipt_epoch = req.lease_epoch.unwrap_or(current_epoch);
-            if let Some(cached_json) = check_receipt_replay(
-                &mut tx,
-                "save_checkpoint",
-                &req.member_key,
-                &req.agent_id,
-                &req.node_id,
-                receipt_epoch,
-                sub_id,
-                digest,
-            )
-            .await?
-            {
+            let receipt_key = ReceiptKey {
+                operation: "save_checkpoint",
+                member_id: &req.member_key,
+                agent_id: &req.agent_id,
+                node_id: &req.node_id,
+                lease_epoch: req.lease_epoch.unwrap_or(current_epoch),
+                submission_id: sub_id,
+            };
+            if let Some(cached_json) = check_receipt_replay(&mut tx, &receipt_key, digest).await? {
                 let mut replayed: SaveCheckpointOutcome = serde_json::from_str(&cached_json)
                     .map_err(|e| DataError::Decode(format!("corrupt checkpoint receipt: {e}")))?;
                 replayed.replayed = true;
@@ -729,18 +724,15 @@ impl NodeWriteRepository for PgRepositories {
         if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
             let encoded = serde_json::to_string(&outcome)
                 .map_err(|e| DataError::Decode(format!("encode checkpoint receipt: {e}")))?;
-            insert_receipt(
-                &mut tx,
-                "save_checkpoint",
-                &req.member_key,
-                &req.agent_id,
-                &req.node_id,
-                current_epoch,
-                sub_id,
-                digest,
-                &encoded,
-            )
-            .await?;
+            let receipt_key = ReceiptKey {
+                operation: "save_checkpoint",
+                member_id: &req.member_key,
+                agent_id: &req.agent_id,
+                node_id: &req.node_id,
+                lease_epoch: current_epoch,
+                submission_id: sub_id,
+            };
+            insert_receipt(&mut tx, &receipt_key, digest, &encoded).await?;
         }
 
         tx.commit().await?;
@@ -771,19 +763,15 @@ impl NodeWriteRepository for PgRepositories {
         let lease_expires_at: Option<f64> = row.try_get("lease_expires_at")?;
 
         if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-            let receipt_epoch = req.lease_epoch.unwrap_or(current_epoch);
-            if let Some(cached_json) = check_receipt_replay(
-                &mut tx,
-                "report_failure",
-                &req.member_key,
-                &req.agent_id,
-                &req.node_id,
-                receipt_epoch,
-                sub_id,
-                digest,
-            )
-            .await?
-            {
+            let receipt_key = ReceiptKey {
+                operation: "report_failure",
+                member_id: &req.member_key,
+                agent_id: &req.agent_id,
+                node_id: &req.node_id,
+                lease_epoch: req.lease_epoch.unwrap_or(current_epoch),
+                submission_id: sub_id,
+            };
+            if let Some(cached_json) = check_receipt_replay(&mut tx, &receipt_key, digest).await? {
                 let mut replayed: ReportFailureOutcome = serde_json::from_str(&cached_json)
                     .map_err(|e| DataError::Decode(format!("corrupt failure receipt: {e}")))?;
                 replayed.replayed = true;
@@ -851,18 +839,15 @@ impl NodeWriteRepository for PgRepositories {
         if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
             let encoded = serde_json::to_string(&outcome)
                 .map_err(|e| DataError::Decode(format!("encode failure receipt: {e}")))?;
-            insert_receipt(
-                &mut tx,
-                "report_failure",
-                &req.member_key,
-                &req.agent_id,
-                &req.node_id,
-                current_epoch,
-                sub_id,
-                digest,
-                &encoded,
-            )
-            .await?;
+            let receipt_key = ReceiptKey {
+                operation: "report_failure",
+                member_id: &req.member_key,
+                agent_id: &req.agent_id,
+                node_id: &req.node_id,
+                lease_epoch: current_epoch,
+                submission_id: sub_id,
+            };
+            insert_receipt(&mut tx, &receipt_key, digest, &encoded).await?;
         }
 
         tx.commit().await?;
@@ -892,18 +877,17 @@ impl NodeWriteRepository for PgRepositories {
             return Ok(SubmissionReceiptOutcome::Recorded);
         }
 
-        let cached = check_receipt_replay(
-            &mut tx,
-            &key.operation,
-            &key.member_id,
-            &key.agent_id,
-            &key.node_id,
-            key.lease_epoch,
-            &key.submission_id,
-            request_digest,
-        )
-        .await?
-        .ok_or_else(|| DataError::Conflict("submission receipt disappeared".into()))?;
+        let receipt_key = ReceiptKey {
+            operation: &key.operation,
+            member_id: &key.member_id,
+            agent_id: &key.agent_id,
+            node_id: &key.node_id,
+            lease_epoch: key.lease_epoch,
+            submission_id: &key.submission_id,
+        };
+        let cached = check_receipt_replay(&mut tx, &receipt_key, request_digest)
+            .await?
+            .ok_or_else(|| DataError::Conflict("submission receipt disappeared".into()))?;
         tx.commit().await?;
         Ok(SubmissionReceiptOutcome::Replayed(cached))
     }

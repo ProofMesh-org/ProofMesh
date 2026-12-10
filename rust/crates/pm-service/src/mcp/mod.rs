@@ -715,10 +715,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let after_note_id = optional_i64(args, "after_note_id")?.unwrap_or(0).max(0);
                 let limit = optional_i64(args, "limit")?.unwrap_or(50).clamp(1, 200);
                 let kind = optional_str(args, "kind");
-                if let Some(k) = kind {
-                    if !NOTE_KINDS.contains(&k) {
-                        return Err(DomainError::BadRequest("invalid note kind".into()).into());
-                    }
+                if kind.is_some_and(|k| !NOTE_KINDS.contains(&k)) {
+                    return Err(DomainError::BadRequest("invalid note kind".into()).into());
                 }
                 let notes = self
                     .repo
