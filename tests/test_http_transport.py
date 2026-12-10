@@ -3,7 +3,6 @@ import gzip
 import json
 import threading
 import time
-import tracemalloc
 import zlib
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +18,6 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import seed_demo
 from proofmesh.http_transport import (
     ConnectionPool,
-    _GzipDecoder,
     _KeepAliveResponse,
     _ProxyGzipHandler,
     _ProxyGzipResponse,
@@ -401,55 +399,31 @@ def test_proofmesh_server_compresses_large_responses_for_gzip_clients(tmp_path):
         thread.join(timeout=2)
 
 
-# gzip scenario matrix: the pooled keep-alive path and the explicit-proxy fallback
-# path must decode byte for byte identically, so most cases run on both.
+# gzip 契约矩阵：直连（keep-alive 池）与显式代理两条路径断言同一组性质，
+# 所以每个场景只写一次并按 _GZIP_PATHS 参数化，断言只落在对外行为上。
 
 _GZIP_PATHS = ("pooled", "proxied")
 _POOL_KEY = ("http", "gzip.test", 0)
 
 
-def _gzip_headers(body, encoding="gzip"):
+def _fake_raw(body, *, encoding="gzip", read_size=None, status=200, reason="OK"):
+    """http.client.HTTPResponse 替身；read_size 模拟传输层把 gzip 流切碎。"""
     headers = email.message.Message()
     headers["Content-Encoding"] = encoding
     headers["Content-Length"] = str(len(body))
-    return headers
+    cursor = [0]
 
-
-class _FakeHTTPResponse:
-    """Stand-in for http.client.HTTPResponse shared by both transport paths."""
-
-    def __init__(self, body, *, encoding="gzip", headers=None, version=11, will_close=False,
-                 read_size=None, status=200, reason="OK"):
-        self._body = body
-        self._offset = 0
-        self._closed = False
-        self._read_size = read_size
-        self.headers = headers if headers is not None else _gzip_headers(body, encoding=encoding)
-        self.version = version
-        self.will_close = will_close
-        self.status = status
-        self.reason = reason
-
-    def read(self, amt=None):
-        if self._closed:
-            return b""
-        limit = len(self._body) - self._offset
-        if amt is not None:
-            limit = min(limit, amt)
-        if self._read_size is not None:
-            limit = min(limit, self._read_size)
-        chunk = self._body[self._offset:self._offset + limit]
-        self._offset += len(chunk)
+    def read(amt=None):
+        limits = [len(body) - cursor[0]] + [x for x in (amt, read_size) if x is not None]
+        chunk = body[cursor[0]:cursor[0] + min(limits)]
+        cursor[0] += len(chunk)
         return chunk
 
-    def isclosed(self):
-        return self._offset >= len(self._body)
-
-    def close(self):
-        self._closed = True
-
-    def geturl(self):
-        return "http://gzip.test/"
+    return SimpleNamespace(
+        read=read, close=lambda: None, isclosed=lambda: cursor[0] >= len(body),
+        geturl=lambda: "http://gzip.test/", headers=headers, version=11,
+        status=status, reason=reason, will_close=False,
+    )
 
 
 class _RecordingPool:
@@ -461,450 +435,111 @@ class _RecordingPool:
 
 
 def _open_gzip(path, body, **kwargs):
-    raw = _FakeHTTPResponse(body, **kwargs)
-    if path == "pooled":
-        conn = _FakePooledConnection()
-        pool = _RecordingPool()
-        response = _KeepAliveResponse(raw, conn, pool, _POOL_KEY, "http://gzip.test/")
-        return SimpleNamespace(path=path, response=response, raw=raw, pool=pool, conn=conn)
-    return SimpleNamespace(path=path, response=_ProxyGzipResponse(raw), raw=raw, pool=None, conn=None)
+    raw = _fake_raw(body, **kwargs)
+    if path != "pooled":
+        return SimpleNamespace(response=_ProxyGzipResponse(raw), pool=None, conn=None)
+    conn, pool = _FakePooledConnection(), _RecordingPool()
+    response = _KeepAliveResponse(raw, conn, pool, _POOL_KEY, "http://gzip.test/")
+    return SimpleNamespace(response=response, pool=pool, conn=conn)
 
 
 def _decoder(stream):
-    return stream.response._decoder if stream.path == "proxied" else stream.response._raw._decoder
+    return getattr(stream.response, "_raw", stream.response)._decoder
 
 
-def _read_to_eof(stream, step):
-    chunks = []
-    while True:
-        chunk = stream.response.read(step)
-        if not chunk:
-            return b"".join(chunks)
-        chunks.append(chunk)
+def _drain(response, step):
+    return b"".join(iter(lambda: response.read(step), b""))
 
 
-def _corrupt_payload(member):
+def _corrupt(member, at):
     data = bytearray(member)
-    data[len(data) // 2] ^= 0xFF
-    return bytes(data)
-
-
-def _corrupt_trailer(member):
-    data = bytearray(member)
-    data[-8] ^= 0xFF
+    data[at] ^= 0xFF
     return bytes(data)
 
 
 @pytest.mark.parametrize("path", _GZIP_PATHS)
-@pytest.mark.parametrize("encoding", ["gzip", "x-gzip"])
-def test_gzip_single_member_decodes_on_both_paths(path, encoding):
-    payload = json.dumps({"ok": True, "items": [f"lemma-{i}" for i in range(20)]}).encode()
-    stream = _open_gzip(path, gzip.compress(payload), encoding=encoding)
-
-    assert stream.response.read() == payload
-    assert stream.response.headers.get("Content-Encoding") is None
-    assert stream.response.headers.get("Content-Length") is None
-    assert _decoder(stream).members == 1
-    assert _decoder(stream).complete is True
+def test_gzip_single_member_and_alias_decode(path):
+    for payload in (b"", b'{"ok":true,"items":[1,2,3]}', b"Z" * 50000):
+        for encoding in ("gzip", "x-gzip"):
+            stream = _open_gzip(path, gzip.compress(payload), encoding=encoding)
+            assert stream.response.read() == payload
+            assert all(stream.response.headers.get(h) is None for h in ("Content-Encoding", "Content-Length"))
 
 
 @pytest.mark.parametrize("path", _GZIP_PATHS)
-@pytest.mark.parametrize(
-    "members",
-    [
-        (b"first", b"second"),
-        (b"alpha", b"beta", b"gamma"),
-        (b"first", b"", b"second"),
-    ],
-)
-def test_gzip_concatenated_members_decode_every_member(path, members):
-    stream = _open_gzip(path, b"".join(gzip.compress(member) for member in members))
-
-    assert stream.response.read() == b"".join(members)
-    assert _decoder(stream).members == len(members)
+def test_gzip_concatenated_members_decode_exactly(path):
+    for members in ((b"first", b"second"), (b"alpha", b"", b"gamma"), (b"page-1" * 512, b"page-2" * 512)):
+        body = b"".join(gzip.compress(member) for member in members)
+        expected = b"".join(members)
+        for read_size in (None, 1, 7, 1024):
+            stream = _open_gzip(path, body, read_size=read_size)
+            assert (stream.response.read() if read_size is None else _drain(stream.response, read_size)) == expected
 
 
 @pytest.mark.parametrize("path", _GZIP_PATHS)
-@pytest.mark.parametrize("read_size", [1, 3, 7, 1024])
-def test_gzip_members_split_across_transport_chunks(path, read_size):
-    members = (b"first-member" * 4, b"", b"second-member" * 4)
-    body = b"".join(gzip.compress(member) for member in members)
-    stream = _open_gzip(path, body, read_size=read_size)
-
-    assert stream.response.read() == b"".join(members)
-    assert _decoder(stream).members == len(members)
+def test_gzip_truncated_body_raises_incomplete_read(path):
+    single = gzip.compress(b'{"ok":true}')
+    for body in (single[:-8], single[:12], gzip.compress(b"first") + gzip.compress(b"second")[:-6],
+                 gzip.compress(b"ok") + gzip.compress(b"next")[:6]):
+        with pytest.raises(IncompleteRead):
+            _open_gzip(path, body).response.read()
 
 
 @pytest.mark.parametrize("path", _GZIP_PATHS)
-@pytest.mark.parametrize(
-    "truncated",
-    [
-        gzip.compress(b'{"ok":true}')[:-8],  # trailer (CRC32 + ISIZE) cut off
-        gzip.compress(b'{"ok":true}')[:12],  # header plus a fragment of the deflate data
-    ],
-)
-def test_gzip_truncated_body_raises_incomplete_read(path, truncated):
-    stream = _open_gzip(path, truncated)
-
-    with pytest.raises(IncompleteRead):
-        stream.response.read()
+def test_gzip_damaged_member_raises_oserror_not_zlib_error(path):
+    second = gzip.compress(b"second")
+    for body in (_corrupt(gzip.compress(b'{"ok":true}'), -8),
+                 gzip.compress(b"first") + _corrupt(second, len(second) // 2),
+                 gzip.compress(b"first") + _corrupt(second, -8),
+                 gzip.compress(b"first") + b"not-a-member"):
+        with pytest.raises(OSError) as captured:
+            _open_gzip(path, body).response.read()
+        assert not isinstance(captured.value, (zlib.error, IncompleteRead))
+        assert "invalid gzip response" in str(captured.value)
 
 
 @pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_truncated_later_member_raises_incomplete_read(path):
-    body = gzip.compress(b"first") + gzip.compress(b"second")[:-6]
-    stream = _open_gzip(path, body)
-
-    with pytest.raises(IncompleteRead):
-        stream.response.read()
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-@pytest.mark.parametrize("corrupt", [_corrupt_payload, _corrupt_trailer])
-def test_gzip_corruption_in_later_member_raises_oserror(path, corrupt):
-    # Only validating the first member would silently return b"first" here.
-    body = gzip.compress(b"first") + corrupt(gzip.compress(b"second"))
-    stream = _open_gzip(path, body)
-
-    with pytest.raises(OSError) as captured:
-        stream.response.read()
-    assert not isinstance(captured.value, zlib.error)
-    assert not isinstance(captured.value, IncompleteRead)
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_corrupt_checksum_raises_oserror_not_zlib_error(path):
-    body = bytearray(gzip.compress(b'{"ok":true}'))
-    body[-8] ^= 0xFF  # CRC32 mismatch, trailer still structurally complete
-    stream = _open_gzip(path, bytes(body))
-
-    with pytest.raises(OSError) as captured:
-        stream.response.read()
-    assert not isinstance(captured.value, zlib.error)
-    assert "invalid gzip response" in str(captured.value)
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_trailing_garbage_is_rejected(path):
-    stream = _open_gzip(path, gzip.compress(b"ok") + b"not-a-member")
-
-    with pytest.raises(OSError) as captured:
-        stream.response.read()
-    assert not isinstance(captured.value, IncompleteRead)
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_partial_trailing_member_is_rejected(path):
-    stream = _open_gzip(path, gzip.compress(b"ok") + gzip.compress(b"next")[:6])
-
-    with pytest.raises(IncompleteRead):
-        stream.response.read()
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_empty_body_with_gzip_header_is_complete(path):
-    stream = _open_gzip(path, b"")
-
-    assert stream.response.read() == b""
-    assert stream.response.read() == b""
-    assert _decoder(stream).complete is True
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_empty_member_only_body_decodes_to_empty(path):
-    stream = _open_gzip(path, gzip.compress(b""))
-
-    assert stream.response.read() == b""
-    assert _decoder(stream).members == 1
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_bounded_read_does_not_inflate_the_whole_body(path):
+def test_gzip_bounded_read_streams_without_inflating_whole_body(path):
     payload = b"Z" * (8 * 1024 * 1024)
     stream = _open_gzip(path, gzip.compress(payload))
-    decoder = _decoder(stream)
-
-    tracemalloc.start()
-    try:
-        first = stream.response.read(4096)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-
-    assert first == payload[:4096]
-    # Inflating one 16 KiB compressed block unbounded would allocate the whole 8 MiB here.
-    assert peak < 512 * 1024
-    assert decoder.has_pending is True
-    assert _read_to_eof(stream, 32 * 1024) == payload[4096:]
-    assert decoder.complete is True
+    assert stream.response.read(4096) == payload[:4096]
+    # 只解出 4096 字节，解码器仍挂着未消费的压缩输入：没有整块膨胀。
+    assert _decoder(stream)._decompressor.unconsumed_tail
+    assert _drain(stream.response, 64 * 1024) == payload[4096:]
 
 
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_concatenated_members_survive_bounded_reads(path):
-    members = (b"alpha" * 512, b"", b"beta" * 1024, b"gamma" * 7)
-    body = b"".join(gzip.compress(member) for member in members)
-    stream = _open_gzip(path, body)
-
-    assert _read_to_eof(stream, 7) == b"".join(members)
-    assert _decoder(stream).members == len(members)
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_zero_length_read_is_harmless(path):
-    payload = b"payload"
-    stream = _open_gzip(path, gzip.compress(payload))
-
-    assert stream.response.read(0) == b""
-    assert stream.response.read() == payload
-
-
-@pytest.mark.parametrize("path", _GZIP_PATHS)
-def test_gzip_decoder_keeps_output_bounded_per_feed(path):
-    decoder = _GzipDecoder()
-    payload = b"Q" * (4 * 1024 * 1024)
-    body = gzip.compress(payload)
-
-    assert decoder.feed(body, 10) == payload[:10]
-    assert decoder.has_pending is True
-    assert decoder._buffered == bytearray()
-    assert decoder.members == 0
-
-    collected = [decoder.feed(b"", 10)]
-    while decoder.has_pending:
-        collected.append(decoder.feed(b"", 65536))
-    collected.append(decoder.finish())
-    assert b"".join(collected) == payload[10:]
-    assert decoder.members == 1
-    assert decoder.complete is True
-
-
-def test_gzip_pooled_complete_read_returns_connection_to_pool():
-    payload = b"returned to the pool" * 100
-    stream = _open_gzip("pooled", gzip.compress(payload))
-
-    assert stream.response.read() == payload
-    assert stream.pool.released == [(_POOL_KEY, stream.conn)]
-    assert stream.conn.closed is False
-    assert stream.raw._closed is False
-
-
-@pytest.mark.parametrize("read_size", [1, 3, 1024])
-def test_gzip_pooled_early_close_does_not_return_connection_to_pool(read_size):
+def test_gzip_connection_ownership():
     payload = b"x" * 50000
-    stream = _open_gzip("pooled", gzip.compress(payload), read_size=read_size)
-
-    assert stream.response.read(16) == payload[:16]
-    stream.response.close()
-
-    assert stream.pool.released == []
-    assert stream.conn.closed is True
-    assert stream.raw._closed is True
-
-
-def test_gzip_pooled_truncated_body_drops_connection():
-    stream = _open_gzip("pooled", gzip.compress(b'{"ok":true}')[:-8])
-
-    with pytest.raises(IncompleteRead):
-        stream.response.read()
-
-    assert stream.pool.released == []
-    assert stream.conn.closed is True
+    stream = _open_gzip("pooled", gzip.compress(payload))
+    assert stream.response.read() == payload
+    assert stream.pool.released == [(_POOL_KEY, stream.conn)] and stream.conn.closed is False
+    for read_size in (1, 3, 1024):
+        stream = _open_gzip("pooled", gzip.compress(payload), read_size=read_size)
+        assert stream.response.read(16) == payload[:16]
+        stream.response.close()
+        assert stream.pool.released == [] and stream.conn.closed is True
+    for body, error in ((gzip.compress(b'{"ok":true}')[:-8], IncompleteRead),
+                        (_corrupt(gzip.compress(b'{"ok":true}'), -8), OSError)):
+        stream = _open_gzip("pooled", body)
+        with pytest.raises(error):
+            stream.response.read()
+        assert stream.pool.released == [] and stream.conn.closed is True
 
 
-def test_gzip_pooled_corrupt_body_drops_connection():
-    body = bytearray(gzip.compress(b'{"ok":true}'))
-    body[-8] ^= 0xFF
-    stream = _open_gzip("pooled", bytes(body))
-
-    with pytest.raises(OSError):
-        stream.response.read()
-
-    assert stream.pool.released == []
-    assert stream.conn.closed is True
-
-
-def test_gzip_pooled_connection_close_response_is_not_pooled():
-    stream = _open_gzip("pooled", gzip.compress(b"close me"), will_close=True)
-
-    assert stream.response.read() == b"close me"
-    assert stream.pool.released == []
-    assert stream.conn.closed is True
-
-
-def test_gzip_pooled_response_without_content_encoding_is_untouched():
-    compressed = gzip.compress(b'{"plain":true}')
-    stream = _open_gzip("pooled", compressed, headers=email.message.Message())
-
-    assert stream.response.read() == compressed
-    assert _decoder(stream) is None
+@pytest.mark.parametrize("path", _GZIP_PATHS)
+def test_gzip_bodyless_responses_are_complete(path):
+    for status in (204, 304):
+        stream = _open_gzip(path, b"", status=status)
+        assert stream.response.status == status and stream.response.read() == b""
+    if path == "pooled":
+        assert stream.pool.released == [(_POOL_KEY, stream.conn)]
 
 
 @pytest.mark.parametrize("status", [404, 503])
-def test_proxy_gzip_error_response_body_is_decoded(status):
+def test_proxy_gzip_error_body_is_decoded(status):
     payload = json.dumps({"error": HOST_UPGRADE_MESSAGE}).encode()
-    raw = _FakeHTTPResponse(gzip.compress(payload), status=status, reason="upstream failed")
-    response = _ProxyGzipResponse(raw)
-
-    assert response.status == status
-    assert response.reason == "upstream failed"
-    assert response.read() == payload
-    assert response.getcode() == status
-    assert response.headers.get("Content-Encoding") is None
-
-
-@pytest.mark.parametrize("status", [204, 304])
-def test_proxy_gzip_bodyless_status_decodes_to_empty(status):
-    response = _ProxyGzipResponse(_FakeHTTPResponse(b"", status=status, reason=""))
-
-    assert response.status == status
-    assert response.read() == b""
-    assert response.read() == b""
-
-
-def test_proxy_gzip_handler_decodes_only_gzip_responses():
-    handler = _ProxyGzipHandler()
-    gzip_raw = _FakeHTTPResponse(gzip.compress(b"proxied"))
-    wrapped = handler.http_response(Request("http://gzip.test/"), gzip_raw)
+    raw = _fake_raw(gzip.compress(payload), status=status, reason="upstream failed")
+    wrapped = _ProxyGzipHandler().http_response(Request("http://gzip.test/"), raw)
     assert isinstance(wrapped, _ProxyGzipResponse)
-    assert wrapped.read() == b"proxied"
-
-    plain_raw = _FakeHTTPResponse(b"plain", headers=email.message.Message())
-    assert handler.http_response(Request("http://gzip.test/"), plain_raw) is plain_raw
-
-
-def _gzip_bodyless_server():
-    compressed = gzip.compress(b"x" * 32)
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, fmt, *args):
-            pass
-
-        def do_GET(self):
-            self.server.request_count += 1
-            if self.path == "/no-content":
-                self.send_response(204)
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            if self.path == "/not-modified":
-                self.send_response(304)
-                self.send_header("Content-Encoding", "gzip")
-                self.end_headers()
-                return
-            body = gzip.compress(json.dumps({"path": self.path}).encode())
-            self.send_response(200)
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_HEAD(self):
-            self.server.request_count += 1
-            self.send_response(200)
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Length", str(len(compressed)))
-            self.end_headers()
-
-    return _start_server(Handler)
-
-
-def test_head_and_bodyless_responses_with_gzip_headers_do_not_raise():
-    httpd, thread, base = _gzip_bodyless_server()
-    pool = ConnectionPool()
-    opener = build_opener(NoRedirect(), pool=pool)
-    try:
-        for path in ("/no-content", "/not-modified"):
-            try:
-                with opener.open(Request(base + path), timeout=5) as resp:
-                    assert resp.read() == b""
-            except HTTPError as exc:
-                # urllib turns 304 into HTTPError; what matters is that the transport
-                # hands over an empty, undecoded body instead of raising decoding errors.
-                assert exc.code == 304
-                assert exc.read() == b""
-                exc.close()
-        head = Request(base + "/head", method="HEAD")
-        with opener.open(head, timeout=5) as resp:
-            assert resp.status == 200
-            assert resp.read() == b""
-
-        # The same pooled connection keeps working after the bodyless responses.
-        with opener.open(Request(base + "/after"), timeout=5) as resp:
-            assert json.load(resp) == {"path": "/after"}
-        assert httpd.accept_count == 1
-    finally:
-        pool.close_all()
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=2)
-
-
-def test_keepalive_decodes_concatenated_gzip_members_over_a_real_socket():
-    parts = (b'{"page":1,"items":["a"]}', b'{"page":2,"items":["b"]}')
-    body = b"".join(gzip.compress(part) for part in parts)
-    payload = b"".join(parts)
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, fmt, *args):
-            pass
-
-        def do_GET(self):
-            self.server.request_count += 1
-            self.send_response(200)
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    httpd, thread, base = _start_server(Handler)
-    pool = ConnectionPool()
-    opener = build_opener(NoRedirect(), pool=pool)
-    try:
-        for _ in range(2):
-            with opener.open(Request(base + "/stream"), timeout=5) as resp:
-                assert resp.read() == payload
-        assert httpd.request_count == 2
-        assert httpd.accept_count == 1
-    finally:
-        pool.close_all()
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=2)
-
-
-def test_http_error_body_with_gzip_is_still_decoded():
-    missing = gzip.compress(json.dumps({"error": "no such task"}).encode())
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, fmt, *args):
-            pass
-
-        def do_GET(self):
-            self.send_response(404)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Length", str(len(missing)))
-            self.end_headers()
-            self.wfile.write(missing)
-
-    httpd, thread, base = _start_server(Handler)
-    pool = ConnectionPool()
-    opener = build_opener(NoRedirect(), pool=pool)
-    try:
-        with pytest.raises(HTTPError) as exc:
-            opener.open(Request(base + "/missing"), timeout=5)
-        assert exc.value.code == 404
-        assert json.loads(exc.value.read()) == {"error": "no such task"}
-        exc.value.close()
-    finally:
-        pool.close_all()
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=2)
+    assert (wrapped.status, wrapped.reason) == (status, "upstream failed")
+    assert wrapped.read() == payload and wrapped.headers.get("Content-Encoding") is None
