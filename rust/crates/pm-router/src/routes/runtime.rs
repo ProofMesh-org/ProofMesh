@@ -1,12 +1,17 @@
 //! `GET /api/runtime` — public metadata with a validator.
+//!
+//! Mirrors the Python Host: anonymous access is allowed only while the public
+//! dashboard is enabled, and verifier credentials are rejected by the worker
+//! route rule.
 
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use pm_domain::RuntimeInfo;
+use pm_service::auth::{Credentials, ReadRoute};
 use serde_json::{json, Value};
 
 use crate::error::ApiError;
-use crate::extract::weak_etag;
+use crate::extract::{credentials, now_seconds, weak_etag};
 use crate::routes::{conditional_response, endpoint_directory};
 use crate::{AppState, RuntimeFlags};
 
@@ -30,10 +35,23 @@ pub fn runtime_payload(runtime: RuntimeInfo, flags: RuntimeFlags) -> Value {
 }
 
 pub async fn handler(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    let credential = credentials(request.headers());
     let runtime = match state.service().runtime() {
         Ok(runtime) => runtime,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let anonymous_allowed =
+        runtime.public_dashboard && matches!(&credential, Credentials::Anonymous);
+    if !anonymous_allowed {
+        if let Err(error) = state
+            .service()
+            .authorize(credential, ReadRoute::Runtime, now)
+            .await
+        {
+            return ApiError::from(error).into_response();
+        }
+    }
     let payload = runtime_payload(runtime, *state.runtime_flags());
     let body = match serde_json::to_vec(&payload) {
         Ok(body) => body,

@@ -53,11 +53,17 @@ fn valid_session_cookie(value: &str) -> bool {
     })
 }
 
-/// Resolves the request credential exactly like the Python Host: header first,
-/// then the web session cookie.
+/// Resolves the request credential exactly like the Python Host: an
+/// `Authorization` header suppresses the cookie fallback, then the web session
+/// cookie.
 pub fn credentials(headers: &HeaderMap) -> Credentials<'_> {
-    if let Some(token) = bearer_token(headers) {
-        return Credentials::Bearer(token);
+    if headers.contains_key(header::AUTHORIZATION) {
+        // Python ignores the session cookie whenever Authorization is present,
+        // even when its scheme is not Bearer.
+        return match bearer_token(headers) {
+            Some(token) => Credentials::Bearer(token),
+            None => Credentials::Anonymous,
+        };
     }
     match session_cookie(headers) {
         Some(cookie) => Credentials::Bearer(cookie),
@@ -102,6 +108,15 @@ pub fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
+/// Returns the first value for `key`. Python reads `model_id` with `[0]` and
+/// passes an empty value through, so the service rejects it with `400`.
+pub fn query_value_first<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -132,12 +147,13 @@ pub fn if_none_match(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::IF_NONE_MATCH)?.to_str().ok()
 }
 
-/// Rejects query strings on endpoints that accept no parameters.
-pub fn reject_query(uri: &Uri) -> Result<(), ApiError> {
-    match uri.query() {
-        None | Some("") => Ok(()),
-        Some(_) => Err(ApiError::bad_request("unexpected_query_parameter")),
-    }
+/// Matches every `If-None-Match` header value against the resource `ETag`.
+pub fn etag_matches_headers(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|raw| etag_matches(Some(raw), etag))
 }
 
 /// Builds a deterministic weak `ETag` over the serialized payload.
@@ -160,10 +176,12 @@ pub fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
     let Some(raw) = if_none_match else {
         return false;
     };
-    let target = etag.trim_start_matches("W/");
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
     raw.split(',').any(|candidate| {
         let candidate = candidate.trim();
-        candidate == "*" || candidate == etag || candidate.trim_start_matches("W/") == target
+        candidate == "*"
+            || candidate == etag
+            || candidate.strip_prefix("W/").unwrap_or(candidate) == target
     })
 }
 
@@ -279,14 +297,6 @@ mod tests {
         let uri: Uri = "/api/cluster/live?public=0&public=1".parse().expect("uri");
         let pairs = parse_pairs(&uri).expect("pairs");
         assert_eq!(query_value(&pairs, "public"), Some("1"));
-    }
-
-    #[test]
-    fn query_parameters_are_rejected_only_when_present() {
-        assert!(reject_query(&"/api/runtime".parse().unwrap()).is_ok());
-        assert!(reject_query(&"/api/runtime?".parse().unwrap()).is_ok());
-        let error = reject_query(&"/api/runtime?verbose=1".parse().unwrap()).unwrap_err();
-        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[test]

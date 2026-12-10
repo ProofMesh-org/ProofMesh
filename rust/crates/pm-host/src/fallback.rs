@@ -79,17 +79,68 @@ impl Upstream {
 
     /// Resolves an incoming path/query onto the upstream base URL.
     ///
-    /// `..` segments are rejected so a crafted request cannot escape the
-    /// configured prefix.
+    /// The path is appended to the configured prefix instead of resolved with
+    /// `Url::join`: an absolute or protocol-relative request target would
+    /// replace the upstream origin and leak member credentials. Encoded
+    /// `%2e%2e`, `..?x=1` and backslash escapes are rejected, and the resolved
+    /// URL must stay on the configured origin and prefix.
     pub fn target(&self, path_and_query: &str) -> Result<reqwest::Url, String> {
-        let relative = path_and_query.trim_start_matches('/');
-        if relative.split('/').any(|segment| segment == "..") {
-            return Err("upstream path must not contain '..' segments".into());
+        let (raw_path, query) = match path_and_query.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (path_and_query, None),
+        };
+        if !raw_path.starts_with('/') {
+            return Err("upstream path must be absolute".into());
         }
-        self.base
-            .join(relative)
-            .map_err(|error| format!("invalid upstream path {relative:?}: {error}"))
+        let decoded = percent_decode_path(raw_path);
+        if decoded.contains('\\') {
+            return Err("upstream path must not contain backslashes".into());
+        }
+        if decoded
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
+        {
+            return Err("upstream path must not contain '.' or '..' segments".into());
+        }
+        let origin = self.base.origin().ascii_serialization();
+        let base_path = self.base.path().trim_end_matches('/');
+        let trimmed = raw_path.trim_start_matches('/');
+        let mut raw_target = format!("{origin}{base_path}/{trimmed}");
+        if let Some(query) = query {
+            raw_target.push('?');
+            raw_target.push_str(query);
+        }
+        let target = reqwest::Url::parse(&raw_target)
+            .map_err(|error| format!("invalid upstream path {path_and_query:?}: {error}"))?;
+        if target.scheme() != self.base.scheme()
+            || target.host_str() != self.base.host_str()
+            || target.port_or_known_default() != self.base.port_or_known_default()
+            || !target.path().starts_with(self.base.path())
+        {
+            return Err("upstream path escaped the configured prefix".into());
+        }
+        Ok(target)
     }
+}
+
+/// Decodes `%XX` escapes so segment checks see the real path.
+fn percent_decode_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(value) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// [`FallbackHandler`] implementation backed by the Python Host.
@@ -154,9 +205,9 @@ async fn forward(upstream: &Upstream, request: Request) -> Response {
     let response = match builder.send().await {
         Ok(response) => response,
         Err(error) => {
-            return ApiError::bad_gateway("upstream_unreachable")
-                .with_message(error.to_string())
-                .into_response()
+            // Do not echo the upstream URL/port back to callers.
+            tracing::warn!(%error, "fallback upstream request failed");
+            return ApiError::bad_gateway("upstream_unreachable").into_response();
         }
     };
 
@@ -235,9 +286,28 @@ mod tests {
     #[test]
     fn targets_reject_parent_directory_escapes() {
         let upstream = Upstream::parse("http://127.0.0.1:8080/base").expect("upstream");
-        assert!(upstream.target("/../admin").is_err());
-        assert!(upstream.target("/api/../../admin").is_err());
-        assert!(upstream.target("/api/./tasks").is_ok());
+        for escaped in [
+            "/../admin",
+            "/api/../../admin",
+            "/..?x=1",
+            "/%2e%2e/admin",
+            "/.%2e/admin",
+            "/api\\..\\..\\admin",
+            "http://attacker.example/x",
+            "api/tasks",
+        ] {
+            assert!(
+                upstream.target(escaped).is_err(),
+                "{escaped:?} must not escape the configured prefix"
+            );
+        }
+        // Protocol-relative input stays on the configured origin: the doubled
+        // slash is just a path segment here, not a new authority.
+        let doubled = upstream
+            .target("//attacker.example/x")
+            .expect("double slash stays on the upstream");
+        assert!(doubled.as_str().starts_with("http://127.0.0.1:8080/base/"));
+        assert!(upstream.target("/api/tasks").is_ok());
     }
 
     #[test]

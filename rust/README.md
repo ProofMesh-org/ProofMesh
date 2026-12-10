@@ -30,12 +30,33 @@ cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D war
 cargo test --manifest-path rust/Cargo.toml --workspace
 ```
 
-## Running the Phase 0 Skeleton
+## Running the Host
 
 ```bash
-PROOFMESH_RUST_BIND=127.0.0.1:8787 cargo run --manifest-path rust/Cargo.toml -p pm-host
+PROOFMESH_DATABASE_URL=postgresql:///proofmesh \
+PROOFMESH_RUST_HOST_TOKEN=host-key \
+PROOFMESH_FALLBACK_UPSTREAM=http://127.0.0.1:8080 \
+cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
 
-In Phase 0 (`#313`), `GET /api/health` returns `200 OK` with `"db_wired": false`, while
-`GET /api/runtime` returns `503 Service Unavailable` until `#314` (`pm-data` PostgreSQL 16)
-and `#315` (`pm-service`) wire live state.
+The host serves the routes listed in `PROOFMESH_RUST_ROUTES` (default: all six
+Phase 1 read routes) and forwards every other request to
+`PROOFMESH_FALLBACK_UPSTREAM`. Setting it to `none` hands every route back to the
+Python Host.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PROOFMESH_RUST_BIND` | `127.0.0.1:8787` | Listen address (loopback unless `PROOFMESH_RUST_ALLOW_PUBLIC_BIND=1`) |
+| `PROOFMESH_DATABASE_URL` | — | PostgreSQL 16 DSN; startup fails without it unless `PROOFMESH_RUST_ALLOW_UNWIRED=1` |
+| `PROOFMESH_FALLBACK_UPSTREAM` | — | Python Host base URL the proxy forwards to (loopback unless `PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM=1`) |
+| `PROOFMESH_RUST_ROUTES` | all six | Comma-separated take-over set: `health,runtime,live,tiers,notices,tasks`; `none` falls back entirely (legacy alias `PROOFMESH_RUST_TAKEOVER`) |
+| `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Per-request timeout |
+| `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_RUST_MEMBER_TOKENS` | — | Static credentials; members use `member_id:token:role[,role];...` |
+| `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | Anonymous `/api/cluster/live` snapshot cache in seconds, `0` disables it (max 3600) |
+| `PROOFMESH_RUST_L1_SANDBOX` | `remote` | Reported by `/api/health`: `auto`, `docker`, `bwrap`, `none` or `remote` |
+| `PROOFMESH_RUST_UNSAFE_HOST_L1` | `false` | Reported by `/api/health` |
+| `PROOFMESH_RUST_TIER_OVERRIDES` | — | `pattern=tier;...` with canonical keys and tiers `S/A/B/C` |
+| `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | — | `member:pattern=tier\|pattern=tier;...` with exact model names |
+| `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | Public dashboard; `false` makes `/api/runtime`, `/api/cluster/live`, `/api/models/tiers` and `/api/site-notices` require credentials. `/api/health` always requires credentials |
+| `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | Reported by `/api/runtime` |
+| `PROOFMESH_RUST_METACOGNITION` / `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | Reported by `/api/runtime` |

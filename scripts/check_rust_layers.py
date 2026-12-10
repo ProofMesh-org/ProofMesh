@@ -5,7 +5,7 @@ Rules:
 - pm-domain : zero I/O / framework deps and zero internal crate deps
 - pm-data   : may depend on pm-domain; forbids pm-service, pm-router, pm-host, axum, tower, http
 - pm-service: may depend on pm-domain & pm-data; forbids pm-router, pm-host, axum, tower, http, sqlx, tokio-postgres, deadpool-postgres
-- pm-router : may depend on pm-domain & pm-service; forbids pm-data, pm-host, sqlx, tokio-postgres, deadpool-postgres
+- pm-router : may depend on pm-domain & pm-service; forbids pm-data, pm-host, sqlx, tokio-postgres, deadpool-postgres, reqwest
 - pm-host   : composition root (only crate allowed to assemble all three layers)
 """
 

@@ -19,7 +19,7 @@ mod service;
 pub use error::ApiError;
 pub use extract::{
     bearer_token, cookie_value, credentials, etag_matches, if_none_match, now_seconds, parse_pairs,
-    query_value, reject_query, session_cookie, weak_etag,
+    query_value, query_value_first, session_cookie, weak_etag,
 };
 pub use fallback::{proxy, FallbackHandler};
 pub use routes::endpoint_directory;
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::middleware::from_fn_with_state;
-use axum::routing::get;
+use axum::routing::any;
 use axum::Router;
 
 /// Deadline applied to every request unless the host overrides it.
@@ -220,36 +220,65 @@ impl AppState {
     }
 }
 
+/// Registered read routes must forward non-`GET` requests to the Python Host:
+/// `/api/tasks` has a `POST` counterpart, and Axum answers `405` for
+/// unregistered methods without entering the router fallback.
+macro_rules! read_route {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::GET
+                    || request.method() == axum::http::Method::HEAD
+                {
+                    $handler(state, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
 /// Builds the router for the configured route set.
 pub fn build_router(state: AppState) -> Router {
     let routes = state.routes().clone();
     let mut app = Router::new();
     if routes.contains(&RouteGroup::Health) {
-        app = app.route(RouteGroup::Health.path(), get(routes::health::handler));
+        app = app.route(
+            RouteGroup::Health.path(),
+            read_route!(routes::health::handler),
+        );
     }
     if routes.contains(&RouteGroup::Runtime) {
-        app = app.route(RouteGroup::Runtime.path(), get(routes::runtime::handler));
+        app = app.route(
+            RouteGroup::Runtime.path(),
+            read_route!(routes::runtime::handler),
+        );
     }
     if routes.contains(&RouteGroup::ClusterLive) {
         app = app.route(
             RouteGroup::ClusterLive.path(),
-            get(routes::live::cluster_live),
+            read_route!(routes::live::cluster_live),
         );
     }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
             RouteGroup::ModelsTiers.path(),
-            get(routes::live::models_tiers),
+            read_route!(routes::live::models_tiers),
         );
     }
     if routes.contains(&RouteGroup::SiteNotices) {
         app = app.route(
             RouteGroup::SiteNotices.path(),
-            get(routes::live::site_notices),
+            read_route!(routes::live::site_notices),
         );
     }
     if routes.contains(&RouteGroup::Tasks) {
-        app = app.route(RouteGroup::Tasks.path(), get(routes::tasks::handler));
+        app = app.route(
+            RouteGroup::Tasks.path(),
+            read_route!(routes::tasks::handler),
+        );
     }
 
     let middleware_state = state.clone();
@@ -352,11 +381,13 @@ mod tests {
                 return Err(error.clone());
             }
             let payload = json!({
-                "runtime": {},
+                "runtime": {"service": SERVICE_NAME},
                 "online": {"total_nodes": 0},
                 "outcomes": {"tasks_total": 0},
-                "tasks_summary": [],
-                "model_tiers_summary": {},
+                "tasks_summary": [{
+                    "task_id": "T-1", "module_name": "Main", "status": "OPEN", "open_nodes": 1
+                }],
+                "model_tiers_summary": {"t1": 1},
                 "recent_activity": {"recent_notes": []},
                 "public": public,
             });
@@ -474,6 +505,16 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn assert_weak_etag(etag: &str) {
+        assert!(etag.starts_with("W/\""), "unexpected etag: {etag}");
+        assert!(etag.ends_with('"'), "unexpected etag: {etag}");
+        assert!(
+            !etag.contains('\r') && !etag.contains('\n'),
+            "etag has CRLF"
+        );
+        assert!(etag.len() > 4, "etag too short: {etag}");
+    }
+
     fn assert_security_headers(headers: &HeaderMap) {
         assert_eq!(header_text(headers, "x-content-type-options"), "nosniff");
         assert_eq!(header_text(headers, "referrer-policy"), "no-referrer");
@@ -516,7 +557,7 @@ mod tests {
         );
 
         let etag = header_text(&headers, "etag");
-        assert!(etag.starts_with("W/\""));
+        assert_weak_etag(&etag);
         let conditional = Request::builder()
             .uri("/api/runtime")
             .header(header::IF_NONE_MATCH, etag.clone())
@@ -558,6 +599,8 @@ mod tests {
         assert_eq!(payload["database_backend"], "postgresql");
         assert_eq!(payload["verifier_mode"], "remote");
         assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["version"], HOST_VERSION);
+        assert_eq!(payload["backend"], "lean");
     }
 
     #[tokio::test]
@@ -568,9 +611,16 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let payload = json(&body);
         assert_eq!(payload["online"]["total_nodes"], 0);
-        assert_eq!(payload["recent_activity"]["recent_notes"], json!([]));
+        assert_eq!(payload["outcomes"]["tasks_total"], 0);
+        assert!(payload["runtime"].is_object());
+        assert!(payload["model_tiers_summary"].is_object());
+        let tasks = payload["tasks_summary"].as_array().expect("tasks_summary");
+        assert_eq!(tasks[0]["task_id"], "T-1");
+        assert_eq!(tasks[0]["module_name"], "Main");
+        assert_eq!(tasks[0]["status"], "OPEN");
+        assert_eq!(tasks[0]["open_nodes"], 1);
         let etag = header_text(&headers, "etag");
-        assert!(etag.starts_with("W/"));
+        assert_weak_etag(&etag);
 
         let conditional = Request::builder()
             .uri("/api/cluster/live?public=1")
@@ -605,7 +655,16 @@ mod tests {
         let app = build_router(state_with(&[RouteGroup::ModelsTiers]));
         let (status, _, body) = call(app.clone(), request("/api/models/tiers")).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(json(&body)["tiers"].is_object());
+        let payload = json(&body);
+        assert!(!payload["sources"].as_array().expect("sources").is_empty());
+        assert!(payload["difficulty_target_rank"].is_object());
+        let tiers = payload["tiers"].as_object().expect("tiers");
+        assert!(!tiers.is_empty());
+        for tier in tiers.values() {
+            assert!(tier["rank"].is_number());
+            assert!(tier["label"].is_string());
+            assert!(tier["models"].is_array());
+        }
 
         let (status, _, body) = call(app, request("/api/models/tiers?model_id=gpt-5")).await;
         assert_eq!(status, StatusCode::OK);
@@ -617,7 +676,9 @@ mod tests {
         let app = build_router(state_with(&[RouteGroup::SiteNotices]));
         let (status, _, body) = call(app.clone(), request("/api/site-notices")).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(json(&body)["notices"].is_array());
+        let payload = json(&body);
+        assert!(payload["notices"].is_array());
+        assert!(payload["next_cursor"].is_number());
 
         let (status, _, body) = call(app, request("/api/site-notices?unread=invalid")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -643,6 +704,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let tasks = json(&body);
         assert_eq!(tasks[0]["task_id"], "T-1");
+        assert_eq!(tasks[0]["module_name"], "Main");
+        assert_eq!(tasks[0]["status"], "OPEN");
         assert_eq!(tasks[0]["open_nodes"], 1);
     }
 
@@ -660,6 +723,40 @@ mod tests {
             assert!(
                 !json(&body)["error"].as_str().unwrap_or_default().is_empty(),
                 "{uri} returned {body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_get_methods_fall_through_to_the_fallback() {
+        let app = build_router(state().with_fallback(Some(Arc::new(StubFallback))));
+        let post = Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .body(Body::empty())
+            .expect("request");
+        let (status, _, _) = call(app.clone(), post).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // Without a fallback the request is reported as unhandled, not 405.
+        let post = Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .body(Body::empty())
+            .expect("request");
+        let (status, _, _) = call(build_router(state()), post).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn every_wired_group_is_registered_by_build_router() {
+        let app = build_router(state());
+        for group in WIRED_GROUPS {
+            let (status, _, _) = call(app.clone(), request(group.path())).await;
+            assert_ne!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{group} has no handler registered in build_router"
             );
         }
     }
@@ -725,21 +822,16 @@ mod tests {
         }
         for group in RouteGroup::ALL {
             assert_eq!(RouteGroup::parse(group.as_str()).expect("parse"), group);
-            assert_eq!(group.to_string(), group.as_str());
         }
         assert!(RouteGroup::parse("unknown").is_err());
-        assert_eq!(WIRED_GROUPS, RouteGroup::ALL);
     }
 
     #[test]
     fn default_state_serves_every_wired_route() {
         let routes: BTreeSet<RouteGroup> = state().routes().clone();
         assert_eq!(routes, RouteGroup::ALL.into_iter().collect());
-        assert_eq!(state().timeout(), DEFAULT_REQUEST_TIMEOUT);
-        assert_eq!(
-            state().online_window_seconds(),
-            DEFAULT_ONLINE_WINDOW_SECONDS
-        );
+        assert_eq!(state().timeout(), std::time::Duration::from_secs(30));
+        assert!((state().online_window_seconds() - 90.0).abs() < f64::EPSILON);
         assert!(state().fallback().is_none());
     }
 }

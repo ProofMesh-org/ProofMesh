@@ -1,4 +1,7 @@
 //! Live dashboard, model catalogue and broadcast feeds.
+//!
+//! Credentials are checked before the query string so anonymous callers get
+//! `401` even with a malformed query, matching the Python Host's ordering.
 
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
@@ -6,28 +9,41 @@ use pm_service::auth::ReadRoute;
 use pm_service::live::LiveSnapshot;
 
 use crate::error::ApiError;
-use crate::extract::{credentials, now_seconds, parse_pairs, query_value};
+use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
 use crate::routes::{conditional_response, json_response};
 use crate::AppState;
 
 /// `GET /api/cluster/live?public=1`
 pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Response {
     let now = now_seconds();
+    let credential = credentials(request.headers());
+    // `PublicLive` covers the anonymous dashboard check; a private request is
+    // re-checked after the query is understood.
+    let mut auth = match state
+        .service()
+        .authorize(credential, ReadRoute::PublicLive, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
     let pairs = match parse_pairs(request.uri()) {
         Ok(pairs) => pairs,
         Err(error) => return error.into_response(),
     };
     let public = query_value(&pairs, "public") != Some("0");
-    let credential = credentials(request.headers());
-    let route = if public {
-        ReadRoute::PublicLive
-    } else {
-        ReadRoute::PrivateLive
-    };
-    let auth = match state.service().authorize(credential, route, now).await {
-        Ok(auth) => auth,
-        Err(error) => return ApiError::from(error).into_response(),
-    };
+    // Authenticated callers already passed the public check; only anonymous
+    // private requests need the second (database-free) lookup.
+    if !public && !auth.authenticated() {
+        auth = match state
+            .service()
+            .authorize(credentials(request.headers()), ReadRoute::PrivateLive, now)
+            .await
+        {
+            Ok(auth) => auth,
+            Err(error) => return ApiError::from(error).into_response(),
+        };
+    }
     match state
         .service()
         .cluster_live(
@@ -47,11 +63,6 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
 /// `GET /api/models/tiers`
 pub async fn models_tiers(State(state): State<AppState>, request: Request) -> Response {
     let now = now_seconds();
-    let pairs = match parse_pairs(request.uri()) {
-        Ok(pairs) => pairs,
-        Err(error) => return error.into_response(),
-    };
-    let model_id = query_value(&pairs, "model_id").filter(|value| !value.is_empty());
     let credential = credentials(request.headers());
     let auth = match state
         .service()
@@ -61,6 +72,11 @@ pub async fn models_tiers(State(state): State<AppState>, request: Request) -> Re
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let model_id = query_value_first(&pairs, "model_id");
     match state.service().model_tiers(&auth, model_id) {
         Ok(payload) => json_response(&payload),
         Err(error) => ApiError::from(error).into_response(),
@@ -70,12 +86,6 @@ pub async fn models_tiers(State(state): State<AppState>, request: Request) -> Re
 /// `GET /api/site-notices`
 pub async fn site_notices(State(state): State<AppState>, request: Request) -> Response {
     let now = now_seconds();
-    let pairs = match parse_pairs(request.uri()) {
-        Ok(pairs) => pairs,
-        Err(error) => return error.into_response(),
-    };
-    let unread = query_value(&pairs, "unread");
-    let after_id = query_value(&pairs, "after_id");
     let credential = credentials(request.headers());
     let auth = match state
         .service()
@@ -85,6 +95,12 @@ pub async fn site_notices(State(state): State<AppState>, request: Request) -> Re
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let unread = query_value(&pairs, "unread");
+    let after_id = query_value(&pairs, "after_id");
     match state
         .service()
         .site_notices(&auth, now, after_id, unread)

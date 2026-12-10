@@ -5,7 +5,7 @@
 
 mod fallback;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -19,10 +19,9 @@ use pm_domain::{
 };
 use pm_router::{
     build_router, now_seconds, AppState, FallbackHandler, ReadService, RouteGroup, RuntimeFlags,
-    WIRED_GROUPS,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute, StaticMember, StaticTokenConfig};
-use pm_service::live::tiers::TierConfig;
+use pm_service::live::tiers::{canonical_model_name, TierConfig, TierRules};
 use pm_service::live::LiveSnapshot;
 use pm_service::ServiceRegistry;
 use serde_json::Value;
@@ -33,6 +32,10 @@ use crate::fallback::{ProxyFallback, Upstream};
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Mirrors Python's `public_live_cache_seconds`: anonymous `/api/cluster/live`
+/// snapshots are reused for this long.
+const DEFAULT_PUBLIC_LIVE_CACHE_SECS: u64 = 2;
+const DEFAULT_L1_SANDBOX: &str = "remote";
 
 /// A static member credential declared on the command line/environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +43,15 @@ pub struct StaticMemberToken {
     pub member_id: String,
     pub token: String,
     pub roles: Vec<String>,
+}
+
+/// Values the Python Host exposes from verifier configuration but that the
+/// Phase 1 `pm-service` health payload does not carry yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthExtras {
+    pub l1_sandbox: String,
+    pub unsafe_host_l1: bool,
+    pub metacognition: bool,
 }
 
 /// Host configuration resolved from the environment.
@@ -50,6 +62,11 @@ pub struct HostConfig {
     pub fallback_upstream: Option<String>,
     pub routes: BTreeSet<RouteGroup>,
     pub timeout: Duration,
+    pub public_live_cache: Duration,
+    pub l1_sandbox: String,
+    pub unsafe_host_l1: bool,
+    pub tier_overrides: TierRules,
+    pub member_tier_overrides: BTreeMap<String, TierRules>,
     pub allow_unwired: bool,
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
@@ -109,13 +126,61 @@ impl HostConfig {
             return Err("PROOFMESH_RUST_TIMEOUT_SECS must be positive".into());
         }
 
+        let public_live_cache_secs = match lookup("PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<f64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS {raw:?}: {error}")
+                })?;
+                if !value.is_finite() || !(0.0..=3600.0).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS {raw:?} must be between 0 and 3600"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_PUBLIC_LIVE_CACHE_SECS as f64,
+        };
+
+        let l1_sandbox = match lookup("PROOFMESH_RUST_L1_SANDBOX")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => {
+                if !matches!(
+                    value.as_str(),
+                    "auto" | "docker" | "bwrap" | "none" | "remote"
+                ) {
+                    return Err(format!(
+                        "invalid PROOFMESH_RUST_L1_SANDBOX {value:?}; \
+                         expected auto, docker, bwrap, none or remote"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_L1_SANDBOX.to_string(),
+        };
+        let tier_overrides = match lookup("PROOFMESH_RUST_TIER_OVERRIDES") {
+            Some(raw) => parse_tier_rules(&raw, "PROOFMESH_RUST_TIER_OVERRIDES", ';')?,
+            None => Vec::new(),
+        };
+        let member_tier_overrides = match lookup("PROOFMESH_RUST_MEMBER_TIER_OVERRIDES") {
+            Some(raw) => parse_member_tier_rules(&raw)?,
+            None => BTreeMap::new(),
+        };
+
         // `PROOFMESH_RUST_TAKEOVER` stays supported as the pre-#316 spelling.
         let routes = match (
             lookup("PROOFMESH_RUST_ROUTES"),
             lookup("PROOFMESH_RUST_TAKEOVER"),
         ) {
-            (Some(raw), _) => parse_routes(&raw)?,
-            (None, Some(raw)) => parse_routes(&raw)?,
+            (Some(raw), Some(_)) => {
+                tracing::warn!(
+                    "PROOFMESH_RUST_TAKEOVER is deprecated; PROOFMESH_RUST_ROUTES takes precedence"
+                );
+                parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)?
+            }
+            (Some(raw), None) => parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)?,
+            (None, Some(raw)) => parse_routes(&raw, "PROOFMESH_RUST_TAKEOVER", true)?,
             (None, None) => RouteGroup::ALL.into_iter().collect(),
         };
 
@@ -126,7 +191,9 @@ impl HostConfig {
             );
         }
 
-        let host_token = lookup("PROOFMESH_RUST_HOST_TOKEN").filter(|value| !value.is_empty());
+        let host_token = lookup("PROOFMESH_RUST_HOST_TOKEN")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let member_tokens = match lookup("PROOFMESH_RUST_MEMBER_TOKENS") {
             Some(raw) => parse_member_tokens(&raw)?,
             None => Vec::new(),
@@ -145,11 +212,30 @@ impl HostConfig {
             fallback_upstream,
             routes,
             timeout: Duration::from_secs(timeout_secs),
+            public_live_cache: Duration::from_secs_f64(public_live_cache_secs),
+            l1_sandbox,
+            unsafe_host_l1: flag(&lookup, "PROOFMESH_RUST_UNSAFE_HOST_L1"),
+            tier_overrides,
+            member_tier_overrides,
             allow_unwired,
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),
             github_login: flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN"),
-            public_dashboard: !flag_equals(&lookup, "PROOFMESH_RUST_PUBLIC_DASHBOARD", "false"),
+            public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
+                .map(|value| value.trim().to_lowercase())
+            {
+                None => true,
+                Some(value) => match value.as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => {
+                        return Err(format!(
+                            "invalid PROOFMESH_RUST_PUBLIC_DASHBOARD {value:?}; \
+                             expected 1/0, true/false, yes/no or on/off"
+                        ))
+                    }
+                },
+            },
             host_token,
             member_tokens,
         })
@@ -166,27 +252,43 @@ fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
     })
 }
 
-fn flag_equals(lookup: &impl Fn(&str) -> Option<String>, key: &str, expected: &str) -> bool {
-    lookup(key).is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
 fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
+    // `Url::host_str()` keeps the brackets around IPv6 literals.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn parse_routes(raw: &str) -> Result<BTreeSet<RouteGroup>, String> {
+fn parse_routes(
+    raw: &str,
+    source: &str,
+    allow_empty: bool,
+) -> Result<BTreeSet<RouteGroup>, String> {
     let raw = raw.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+    if raw.eq_ignore_ascii_case("none") {
         return Ok(BTreeSet::new());
     }
+    if raw.is_empty() {
+        if allow_empty {
+            return Ok(BTreeSet::new());
+        }
+        return Err(format!(
+            "{source} is empty; set `none` to hand every route back"
+        ));
+    }
+    let parts: Vec<&str> = raw.split(',').collect();
     let mut routes = BTreeSet::new();
-    for part in raw.split(',') {
+    for (index, part) in parts.iter().enumerate() {
         let part = part.trim();
         if part.is_empty() {
-            continue;
+            // A trailing comma is a common template artefact; empty entries in
+            // the middle are configuration mistakes.
+            if index + 1 == parts.len() {
+                continue;
+            }
+            return Err(format!("invalid {source} {raw:?}; empty route name"));
         }
         routes.insert(RouteGroup::parse(part)?);
     }
@@ -203,6 +305,13 @@ fn parse_member_tokens(raw: &str) -> Result<Vec<StaticMemberToken>, String> {
                 "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; expected member_id:token:roles"
             ));
         }
+        let member_id = fields[0].trim();
+        let token = fields[1].trim();
+        if member_id.is_empty() || token.is_empty() {
+            return Err(format!(
+                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; member_id and token must not be empty"
+            ));
+        }
         let roles: Vec<String> = fields[2]
             .split(',')
             .map(str::trim)
@@ -215,30 +324,223 @@ fn parse_member_tokens(raw: &str) -> Result<Vec<StaticMemberToken>, String> {
             ));
         }
         members.push(StaticMemberToken {
-            member_id: fields[0].trim().to_string(),
-            token: fields[1].trim().to_string(),
+            member_id: member_id.to_string(),
+            token: token.to_string(),
             roles,
         });
     }
     Ok(members)
 }
 
-/// Phase 1 serves only the wired route groups; anything else must fail at
-/// startup instead of silently answering 501.
-fn validate_routes(routes: &BTreeSet<RouteGroup>) -> Result<(), String> {
-    for group in routes {
-        if !WIRED_GROUPS.contains(group) {
+/// Mirrors `model_tiers._ALIASES` so override keys resolve like the Python host.
+const TIER_ALIASES: &[(&str, &str)] = &[
+    ("gemini-neon", "gemini-4-neon"),
+    ("big-fat-fish-v4.1-flash", "deepseek-v4.1-flash"),
+    ("k3.1-pro", "kimi-k3.1-pro"),
+    ("tencent-hunyuan-hy", "hy4"),
+    ("hy4-preview", "hy4"),
+    ("deepseek-flash", "deepseek-v4.1-flash"),
+    ("gpt-6.2astra", "gpt-6.2-astra"),
+];
+
+/// Mirrors `model_tiers._normalize_name`: lowercase, collapse whitespace and
+/// underscores, strip gateway prefixes and normalise `claude-x-1.2`.
+fn normalize_model_form(value: &str) -> String {
+    let mut out = String::new();
+    let mut separator = false;
+    for ch in value.trim().to_lowercase().chars() {
+        if ch == '_' || ch.is_whitespace() {
+            separator = true;
+            continue;
+        }
+        if separator {
+            out.push('-');
+        }
+        separator = false;
+        out.push(ch);
+    }
+    for prefix in [
+        "openai/",
+        "codex/",
+        "anthropic/",
+        "google/",
+        "deepseek/",
+        "moonshot/",
+        "minimax/",
+    ] {
+        while let Some(stripped) = out.strip_prefix(prefix) {
+            out = stripped.to_string();
+        }
+    }
+    if separator {
+        out.push('-');
+    }
+    // `claude-sonnet-4.6` -> `claude-sonnet-4-6`; `claude-4.6` stays as-is,
+    // exactly like `model_tiers.canonical_model_name`.
+    if let Some((head, tail)) = out.split_once('.') {
+        let mut parts = head.split('-');
+        if parts.next() == Some("claude") {
+            let family: Vec<&str> = parts.collect();
+            if family.len() == 2
+                && !family[0].is_empty()
+                && family[0].chars().all(|ch| ch.is_ascii_lowercase())
+                && !family[1].is_empty()
+                && family[1].chars().all(|ch| ch.is_ascii_digit())
+                && !tail.is_empty()
+                && tail.chars().all(|ch| ch.is_ascii_digit())
+            {
+                return format!("{head}-{tail}");
+            }
+        }
+    }
+    out
+}
+
+fn apply_tier_alias(name: &str) -> String {
+    TIER_ALIASES
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Mirrors `model_tiers.override_pattern`: canonicalises the key but keeps
+/// effort suffixes, so `deepseek-*-max` keeps matching only that variant.
+fn override_pattern(value: &str) -> String {
+    apply_tier_alias(&normalize_model_form(value))
+}
+
+/// `[a-z0-9*?][a-z0-9.*?+:/-]{0,95}`.
+fn valid_override_pattern(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit() || first == '*' || first == '?') {
+        return false;
+    }
+    if pattern.chars().count() > 96 {
+        return false;
+    }
+    chars.all(|ch| {
+        ch.is_ascii_lowercase()
+            || ch.is_ascii_digit()
+            || matches!(ch, '.' | '*' | '?' | '+' | ':' | '/' | '-')
+    })
+}
+
+/// `[A-Za-z0-9][A-Za-z0-9._-]{0,31}`.
+fn valid_member_id(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() || value.chars().count() > 32 {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+/// `PROOFMESH_RUST_TIER_OVERRIDES` format: `pattern=tier;pattern=tier`.
+///
+/// Mirrors `model_tiers.validate_tier_overrides`: canonical keys, `S/A/B/C`
+/// tiers, no duplicates, and exact keys must already be canonical.
+fn parse_tier_rules(raw: &str, source: &str, separator: char) -> Result<TierRules, String> {
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "{source} is empty; omit it to keep the built-in catalogue"
+        ));
+    }
+    let mut rules: TierRules = Vec::new();
+    for entry in raw
+        .split(separator)
+        .filter(|entry| !entry.trim().is_empty())
+    {
+        let (pattern, tier) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("invalid {source} entry {entry:?}; expected pattern=tier"))?;
+        let pattern = override_pattern(pattern.trim());
+        let tier = tier.trim();
+        if !matches!(tier, "S" | "A" | "B" | "C") {
             return Err(format!(
-                "route group `{group}` is not wired in this build; wired groups: {}",
-                WIRED_GROUPS
-                    .iter()
-                    .map(|group| group.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "invalid {source} entry {entry:?}; tier must be S, A, B or C"
+            ));
+        }
+        if !valid_override_pattern(&pattern) {
+            return Err(format!(
+                "invalid {source} entry {entry:?}; invalid model pattern {pattern:?}"
+            ));
+        }
+        if rules.iter().any(|(existing, _)| existing == &pattern) {
+            return Err(format!(
+                "invalid {source} entry {entry:?}; duplicate model pattern {pattern:?}"
+            ));
+        }
+        let has_glob = pattern.contains(['*', '?']);
+        if !has_glob && canonical_model_name(&pattern) != pattern {
+            return Err(format!(
+                "invalid {source} entry {entry:?}; {pattern:?} is not a canonical model \
+                 name and would never match; drop the effort suffix"
+            ));
+        }
+        rules.push((pattern, tier.to_string()));
+    }
+    if rules.is_empty() {
+        return Err(format!(
+            "{source} has no rules; remove it to keep the built-in catalogue"
+        ));
+    }
+    Ok(rules)
+}
+
+/// `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` format: `member:rule|rule;member:...`.
+///
+/// Mirrors `model_tiers.validate_member_tier_overrides`: bounded member ids,
+/// at most 1024 members, and exact model names only.
+fn parse_member_tier_rules(raw: &str) -> Result<BTreeMap<String, TierRules>, String> {
+    if raw.trim().is_empty() {
+        return Err("PROOFMESH_RUST_MEMBER_TIER_OVERRIDES is empty; omit it instead".into());
+    }
+    let mut overrides: BTreeMap<String, TierRules> = BTreeMap::new();
+    for entry in raw.split(';').filter(|entry| !entry.trim().is_empty()) {
+        let (member, rules_raw) = entry.split_once(':').ok_or_else(|| {
+            format!(
+                "invalid PROOFMESH_RUST_MEMBER_TIER_OVERRIDES entry {entry:?}; expected member:pattern=tier"
+            )
+        })?;
+        let member = member.trim();
+        if !valid_member_id(member) {
+            return Err(format!(
+                "invalid PROOFMESH_RUST_MEMBER_TIER_OVERRIDES entry {entry:?}; invalid member id"
+            ));
+        }
+        if rules_raw.trim().is_empty() {
+            return Err(format!(
+                "invalid PROOFMESH_RUST_MEMBER_TIER_OVERRIDES entry {entry:?}; \
+                 at least one pattern=tier rule is required"
+            ));
+        }
+        let rules = parse_tier_rules(rules_raw, "PROOFMESH_RUST_MEMBER_TIER_OVERRIDES", '|')?;
+        if rules
+            .iter()
+            .any(|(pattern, _)| pattern.contains(['*', '?']))
+        {
+            return Err(format!(
+                "invalid PROOFMESH_RUST_MEMBER_TIER_OVERRIDES entry {entry:?}; \
+                 member rules require exact model names"
+            ));
+        }
+        if overrides.insert(member.to_string(), rules).is_some() {
+            return Err(format!(
+                "invalid PROOFMESH_RUST_MEMBER_TIER_OVERRIDES entry {entry:?}; \
+                 duplicate member {member:?}"
             ));
         }
     }
-    Ok(())
+    if overrides.len() > 1024 {
+        return Err("PROOFMESH_RUST_MEMBER_TIER_OVERRIDES accepts at most 1024 members".into());
+    }
+    Ok(overrides)
 }
 
 fn runtime_info(config: &HostConfig) -> RuntimeInfo {
@@ -283,14 +585,47 @@ fn token_config(config: &HostConfig) -> StaticTokenConfig {
 /// [`ReadService`] boundary.
 pub struct RegistryService<R, S> {
     registry: Arc<ServiceRegistry<R, S>>,
-    host_started_at: Option<f64>,
+    /// Short-lived cache for the anonymous public snapshot; the Python host
+    /// serves the same snapshot for `public_live_cache_seconds`.
+    public_live_cache: SnapshotCache,
+    health_extras: HealthExtras,
+}
+
+/// Anonymous public snapshot cache mirroring Python's `public_live_cache_seconds`.
+struct SnapshotCache {
+    ttl: Duration,
+    slot: tokio::sync::Mutex<Option<(std::time::Instant, LiveSnapshot)>>,
+}
+
+impl SnapshotCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            slot: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn cached(&self) -> Option<LiveSnapshot> {
+        let guard = self.slot.lock().await;
+        let (stored_at, snapshot) = guard.as_ref()?;
+        (stored_at.elapsed() < self.ttl).then(|| snapshot.clone())
+    }
+
+    async fn store(&self, snapshot: LiveSnapshot) {
+        *self.slot.lock().await = Some((std::time::Instant::now(), snapshot));
+    }
 }
 
 impl<R, S> RegistryService<R, S> {
-    pub fn new(registry: Arc<ServiceRegistry<R, S>>, host_started_at: Option<f64>) -> Self {
+    pub fn new(
+        registry: Arc<ServiceRegistry<R, S>>,
+        public_live_cache_ttl: Duration,
+        health_extras: HealthExtras,
+    ) -> Self {
         Self {
             registry,
-            host_started_at,
+            public_live_cache: SnapshotCache::new(public_live_cache_ttl),
+            health_extras,
         }
     }
 }
@@ -321,7 +656,22 @@ where
     }
 
     async fn health(&self, auth: &AuthContext) -> Result<Value, DomainError> {
-        self.registry.live.health_for(auth).await
+        let mut payload = self.registry.live.health_for(auth).await?;
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "l1_sandbox".to_string(),
+                Value::String(self.health_extras.l1_sandbox.clone()),
+            );
+            object.insert(
+                "unsafe_host_l1".to_string(),
+                Value::Bool(self.health_extras.unsafe_host_l1),
+            );
+            object.insert(
+                "metacognition".to_string(),
+                Value::Bool(self.health_extras.metacognition),
+            );
+        }
+        Ok(payload)
     }
 
     fn model_tiers(
@@ -340,16 +690,21 @@ where
         host_started_at: Option<f64>,
         online_window_seconds: f64,
     ) -> Result<LiveSnapshot, DomainError> {
-        self.registry
+        let cacheable = public && !auth.authenticated();
+        if cacheable {
+            if let Some(snapshot) = self.public_live_cache.cached().await {
+                return Ok(snapshot);
+            }
+        }
+        let snapshot = self
+            .registry
             .live
-            .cluster_live(
-                auth,
-                now,
-                public,
-                host_started_at.or(self.host_started_at),
-                online_window_seconds,
-            )
-            .await
+            .cluster_live(auth, now, public, host_started_at, online_window_seconds)
+            .await?;
+        if cacheable {
+            self.public_live_cache.store(snapshot.clone()).await;
+        }
+        Ok(snapshot)
     }
 
     async fn site_notices(
@@ -456,11 +811,19 @@ pub async fn build_host_service(config: &HostConfig) -> Result<Arc<dyn ReadServi
                 repositories,
                 system,
                 token_config(config),
-                TierConfig::default(),
+                TierConfig {
+                    tier_overrides: config.tier_overrides.clone(),
+                    member_tier_overrides: config.member_tier_overrides.clone(),
+                },
             );
             Ok(Arc::new(RegistryService::new(
                 Arc::new(registry),
-                Some(now_seconds()),
+                config.public_live_cache,
+                HealthExtras {
+                    l1_sandbox: config.l1_sandbox.clone(),
+                    unsafe_host_l1: config.unsafe_host_l1,
+                    metacognition: config.metacognition,
+                },
             )))
         }
         None if config.allow_unwired => Ok(Arc::new(UnwiredReadService)),
@@ -471,13 +834,20 @@ pub async fn build_host_service(config: &HostConfig) -> Result<Arc<dyn ReadServi
 }
 
 /// Builds the fully wired router used by both `main` and the host tests.
+///
+/// Every `RouteGroup` has a handler in this build (`pm_router::WIRED_GROUPS`
+/// equals `RouteGroup::ALL`); adding a seventh group means adding its handler
+/// and its `WIRED_GROUPS` entry together, and
+/// `every_wired_group_is_registered_by_build_router` in `pm-router` fails if
+/// the handler is missing.
 pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
-    validate_routes(&config.routes)?;
-    let service = build_host_service(config).await?;
+    // Validate the upstream before opening a pool so a typo cannot cost a
+    // database connection attempt first.
     let fallback: Option<Arc<dyn FallbackHandler>> = match &config.fallback_upstream {
         Some(raw) => Some(Arc::new(ProxyFallback::new(Upstream::parse(raw)?))),
         None => None,
     };
+    let service = build_host_service(config).await?;
     let state = AppState::new(service)
         .with_fallback(fallback)
         .with_routes(config.routes.clone())
@@ -527,6 +897,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         routes = ?config.routes.iter().map(|group| group.as_str()).collect::<Vec<_>>(),
         fallback = ?config.fallback_upstream,
         db_wired = config.database_url.is_some(),
+        timeout_secs = config.timeout.as_secs(),
+        public_dashboard = config.public_dashboard,
+        github_login = config.github_login,
+        metacognition = config.metacognition,
+        client_artifacts_hosted = config.client_artifacts_hosted,
+        public_live_cache_secs = config.public_live_cache.as_secs(),
         "pm-host listening"
     );
 
@@ -565,6 +941,11 @@ mod tests {
             fallback_upstream: None,
             routes: RouteGroup::ALL.into_iter().collect(),
             timeout: Duration::from_secs(5),
+            public_live_cache: Duration::from_secs(2),
+            l1_sandbox: "remote".to_string(),
+            unsafe_host_l1: false,
+            tier_overrides: Vec::new(),
+            member_tier_overrides: BTreeMap::new(),
             allow_unwired: true,
             metacognition: false,
             client_artifacts_hosted: false,
@@ -573,6 +954,74 @@ mod tests {
             host_token: None,
             member_tokens: Vec::new(),
         }
+    }
+
+    fn prover_auth() -> AuthContext {
+        AuthContext {
+            member_id: Some("Ada".to_string()),
+            roles: ["prover".to_string()].into_iter().collect(),
+            primary_role: Some("prover".to_string()),
+            trusted_verifier: false,
+            instance_enabled: None,
+            agent_id: None,
+        }
+    }
+
+    fn mock_registry_service(
+        ttl: Duration,
+        health_extras: HealthExtras,
+    ) -> Arc<RegistryService<pm_data::MockRepo, pm_data::MockSystemRepository>> {
+        let info = runtime_info(&unwired_config());
+        let registry = ServiceRegistry::new(
+            pm_data::MockRepo::new(info.clone()),
+            pm_data::MockSystemRepository::new(info),
+            token_config(&unwired_config()),
+            TierConfig::default(),
+        );
+        Arc::new(RegistryService::new(Arc::new(registry), ttl, health_extras))
+    }
+
+    #[tokio::test]
+    async fn health_reports_verifier_extras() {
+        let service = mock_registry_service(
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "docker".to_string(),
+                unsafe_host_l1: true,
+                metacognition: true,
+            },
+        );
+        let payload = service
+            .health(&prover_auth())
+            .await
+            .expect("health payload");
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["l1_sandbox"], "docker");
+        assert_eq!(payload["unsafe_host_l1"], true);
+        assert_eq!(payload["metacognition"], true);
+    }
+
+    #[tokio::test]
+    async fn anonymous_live_snapshot_cache_honours_ttl() {
+        let cache = SnapshotCache::new(Duration::from_secs(60));
+        assert!(cache.cached().await.is_none());
+        cache
+            .store(LiveSnapshot {
+                payload: serde_json::json!({"online": {"total_nodes": 0}}),
+                etag: "W/\"cached\"".to_string(),
+            })
+            .await;
+        assert!(cache.cached().await.is_some());
+
+        let disabled = SnapshotCache::new(Duration::ZERO);
+        disabled
+            .store(LiveSnapshot {
+                payload: serde_json::json!({}),
+                etag: "W/\"disabled\"".to_string(),
+            })
+            .await;
+        assert!(disabled.cached().await.is_none());
     }
 
     fn request(uri: &str) -> Request<Body> {
@@ -624,6 +1073,8 @@ mod tests {
                 .header("x-upstream", "python")
                 .header("set-cookie", "a=1")
                 .header("set-cookie", "b=2")
+                // Expires values contain a comma; a merging proxy would corrupt them.
+                .header("set-cookie", "c=3; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
                 .header("content-type", "application/json")
                 .body(Body::from(payload.to_string()))
                 .expect("upstream response")
@@ -632,13 +1083,27 @@ mod tests {
     }
 
     async fn spawn_redirecting_upstream() -> String {
-        let app = Router::new().fallback(|| async {
-            Response::builder()
-                .status(StatusCode::FOUND)
-                .header("location", "/somewhere-else")
-                .body(Body::empty())
-                .expect("redirect response")
-        });
+        use axum::routing::get;
+        let app = Router::new()
+            .route(
+                "/start",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", "/elsewhere")
+                        .body(Body::empty())
+                        .expect("redirect response")
+                }),
+            )
+            .route(
+                "/elsewhere",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from("landed"))
+                        .expect("landing response")
+                }),
+            );
         spawn(app).await
     }
 
@@ -699,6 +1164,60 @@ mod tests {
         assert!(!config.metacognition);
         assert!(!config.client_artifacts_hosted);
         assert!(!config.github_login);
+        assert_eq!(config.l1_sandbox, "remote");
+        assert_eq!(config.public_live_cache, Duration::from_secs(2));
+        assert!(!config.unsafe_host_l1);
+        assert!(config.tier_overrides.is_empty());
+        assert!(config.member_tier_overrides.is_empty());
+    }
+
+    #[test]
+    fn tier_overrides_and_verifier_flags_are_parsed() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            (
+                "PROOFMESH_RUST_TIER_OVERRIDES",
+                "claude-*=S; deepseek-v4.1-flash=A",
+            ),
+            (
+                "PROOFMESH_RUST_MEMBER_TIER_OVERRIDES",
+                "Ada:claude-sonnet-4-6=S",
+            ),
+            ("PROOFMESH_RUST_L1_SANDBOX", "docker"),
+            ("PROOFMESH_RUST_UNSAFE_HOST_L1", "1"),
+        ]))
+        .expect("config");
+        assert_eq!(
+            config.tier_overrides,
+            vec![
+                ("claude-*".to_string(), "S".to_string()),
+                ("deepseek-v4.1-flash".to_string(), "A".to_string()),
+            ]
+        );
+        assert_eq!(
+            config.member_tier_overrides.get("Ada").map(Vec::as_slice),
+            Some(&[("claude-sonnet-4-6".to_string(), "S".to_string())][..])
+        );
+        assert_eq!(config.l1_sandbox, "docker");
+        assert!(config.unsafe_host_l1);
+
+        for raw in [
+            "claude",
+            "=S",
+            "claude=",
+            "",
+            "claude-*=Z",
+            "claude-*=S;Claude-*=A",
+            "deepseek-v4.1-flash-max=S",
+        ] {
+            let rejected = HostConfig::from_lookup(lookup(&[
+                ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+                ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+                ("PROOFMESH_RUST_TIER_OVERRIDES", raw),
+            ]));
+            assert!(rejected.is_err(), "{raw:?} should be rejected");
+        }
     }
 
     #[test]
@@ -752,19 +1271,24 @@ mod tests {
             vec!["draft_verifier", "trusted_verifier"]
         );
 
-        for raw in ["Ada:member-key", "Ada::prover", "Ada:member-key:", ";"] {
+        for raw in ["Ada:member-key", "Ada::prover", "Ada:member-key:"] {
             let result = HostConfig::from_lookup(lookup(&[
                 ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
                 ("PROOFMESH_RUST_MEMBER_TOKENS", raw),
             ]));
-            let _ = result;
+            assert!(result.is_err(), "{raw:?} should be rejected");
         }
+        assert!(parse_member_tokens(";").expect("empty list").is_empty());
+        assert!(parse_tier_rules(";", "PROOFMESH_RUST_TIER_OVERRIDES", ';').is_err());
     }
 
     #[test]
     fn invalid_configuration_is_rejected_instead_of_silently_degrading() {
         let rejected = [
             ("PROOFMESH_RUST_ROUTES", "runtime,nope"),
+            ("PROOFMESH_RUST_ROUTES", ""),
+            ("PROOFMESH_RUST_ROUTES", ","),
+            ("PROOFMESH_RUST_L1_SANDBOX", "nope"),
             ("PROOFMESH_RUST_TIMEOUT_SECS", "0"),
             ("PROOFMESH_RUST_TIMEOUT_SECS", "abc"),
             ("PROOFMESH_RUST_BIND", "not-a-socket"),
@@ -831,6 +1355,9 @@ mod tests {
         assert_eq!(public_allowed.bind.to_string(), "0.0.0.0:8787");
     }
 
+    // Without PostgreSQL the host answers 503 before authentication, which
+    // deliberately diverges from the anonymous-401 health contract; this mode
+    // is only for local debugging (`PROOFMESH_RUST_ALLOW_UNWIRED=1`).
     #[tokio::test]
     async fn unwired_host_fails_closed_on_every_route() {
         let router = build_host_router(&unwired_config()).await.expect("router");
@@ -908,7 +1435,14 @@ mod tests {
             .iter()
             .map(|value| value.to_str().unwrap().to_string())
             .collect();
-        assert_eq!(cookies, vec!["a=1".to_string(), "b=2".to_string()]);
+        assert_eq!(
+            cookies,
+            vec![
+                "a=1".to_string(),
+                "b=2".to_string(),
+                "c=3; Expires=Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -916,13 +1450,15 @@ mod tests {
         let upstream = spawn_redirecting_upstream().await;
         let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
         let router = build_host_router(&config).await.expect("router");
-        let (status, headers, _) = call(router, request("/auth/github/start")).await;
+        // A follow-through would land on `/elsewhere` and answer 200, so
+        // asserting the passthrough 302 proves the redirect was not followed.
+        let (status, headers, _) = call(router, request("/start")).await;
         assert_eq!(status, StatusCode::FOUND);
         assert_eq!(
             headers
                 .get("location")
                 .and_then(|value| value.to_str().ok()),
-            Some("/somewhere-else")
+            Some("/elsewhere")
         );
     }
 
@@ -966,13 +1502,46 @@ mod tests {
         assert_eq!(echoed["body_len"], 1024 * 1024);
     }
 
-    #[test]
-    fn the_forwarded_body_limit_matches_the_deployment_contract() {
-        assert_eq!(crate::fallback::MAX_REQUEST_BODY, 16 * 1024 * 1024);
+    #[tokio::test]
+    async fn fallback_rejects_bodies_above_the_forwarded_limit() {
+        let upstream = spawn_upstream().await;
+        let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        config.timeout = Duration::from_secs(60);
+        let router = build_host_router(&config).await.expect("router");
+        let oversized = vec![b'x'; crate::fallback::MAX_REQUEST_BODY + 1];
+        let post = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(Body::from(oversized))
+            .expect("request");
+        let (status, _, body) = call(router, post).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["error"], "request_body_too_large");
     }
 
     #[tokio::test]
-    async fn route_switching_is_immediate() {
+    async fn fallback_forwards_a_body_at_the_forwarded_limit() {
+        let upstream = spawn_upstream().await;
+        let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        config.timeout = Duration::from_secs(60);
+        let router = build_host_router(&config).await.expect("router");
+        let exact = vec![b'x'; crate::fallback::MAX_REQUEST_BODY];
+        let post = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(Body::from(exact))
+            .expect("request");
+        let (status, _, body) = call(router, post).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(echoed["body_len"], crate::fallback::MAX_REQUEST_BODY);
+    }
+
+    #[tokio::test]
+    // The route set is parsed at startup; this pins "the set decides which
+    // handler serves", not runtime hot-switching.
+    async fn route_set_decides_which_handler_serves() {
         let upstream = spawn_upstream().await;
         let taken_over = {
             let mut config = unwired_config();

@@ -1,4 +1,7 @@
 //! `GET /api/tasks` — authenticated task catalogue.
+//!
+//! Credentials are checked before the query string is parsed so anonymous
+//! callers get `401` even with a malformed query, matching the Python Host.
 
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
@@ -12,6 +15,15 @@ use crate::AppState;
 
 pub async fn handler(State(state): State<AppState>, request: Request) -> Response {
     let now = now_seconds();
+    let credential = credentials(request.headers());
+    let auth = match state
+        .service()
+        .authorize(credential, ReadRoute::Tasks, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
     let pairs = match parse_pairs(request.uri()) {
         Ok(pairs) => pairs,
         Err(error) => return error.into_response(),
@@ -22,15 +34,6 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
             .map(|(key, value)| (key.as_str(), value.as_str())),
     ) {
         Ok(query) => query,
-        Err(error) => return ApiError::from(error).into_response(),
-    };
-    let credential = credentials(request.headers());
-    let auth = match state
-        .service()
-        .authorize(credential, ReadRoute::Tasks, now)
-        .await
-    {
-        Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
     match state.service().list_tasks(&auth, now, query).await {
