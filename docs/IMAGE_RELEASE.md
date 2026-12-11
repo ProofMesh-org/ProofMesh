@@ -170,6 +170,8 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 - [ ] Host 的 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`（缺了心跳会被转发给 2.14.0 fallback，症状与版本不兼容相同）。`verifiers` 在 Rust Host 上是可选组：变量未设置时只接管 Phase 1 只读路由；按 [pm-host 环境变量模板](../deploy/pm-host.env.example)部署时已包含它。
 - [ ] Host 版本线支持 `protocol_version`（dev / `pm-host` 可以；2.14.0 生产 Host 不行，报错见下）。
 
+### 判断对面是哪条线：看 `component`，不看 `version`
+
 `/api/health` 的 `version` 不能用来判断版本线：Rust Host 为了兼容也上报 `version: "2.14.0"`
 （`rust/crates/pm-domain/src/lib.rs:9` 的 `HOST_VERSION` 注释就写着「aligned with proofmesh/__init__.py」）。
 要看 `component`：
