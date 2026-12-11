@@ -198,6 +198,8 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             last_heartbeat_at: 92.,
             memory_tier: "16g".into(),
             available_memory_bytes: Some(5000000000),
+            hardware: None,
+            hardware_at: None,
             jobs_completed: 5,
             jobs_failed: 1,
             jobs_failed_env: 2,

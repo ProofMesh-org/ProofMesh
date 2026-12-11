@@ -5,6 +5,7 @@ use pm_data::{
     PgRepositories, VerifierWorkerRepository,
 };
 use pm_domain::*;
+use serde_json::json;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -83,6 +84,8 @@ async fn postgres_verifier_worker_repository_contract() {
             memory_tier: "16g".into(),
             available_memory_bytes: Some(16_000_000_000),
             capabilities_json: r#"{"protocol_version":2,"kinds":["L1","L2"]}"#.into(),
+            hardware: Some(json!({"collected_at": now, "cpu": {"model": "EPYC"}})),
+            hardware_at: Some(now),
             now,
         })
         .await
@@ -90,7 +93,44 @@ async fn postgres_verifier_worker_repository_contract() {
     assert_eq!(rec.worker_id, "w-pg-1");
     assert_eq!(rec.member_id.as_deref(), Some("alice"));
     assert_eq!(rec.memory_tier, "16g");
+    assert_eq!(rec.hardware.as_ref().unwrap()["cpu"]["model"], "EPYC");
+    assert_eq!(rec.hardware_at, Some(now));
     assert!(rec.trusted);
+
+    // The service sanitizer rejects a NUL in a whitelisted text field before
+    // constructing the repository request, so JSONB never receives it.
+    let bad_hardware_payload = json!({
+        "collected_at": now + 1.0,
+        "cpu": {"model": "bad\0cpu", "arch": "x86_64", "logical_cores": 2},
+        "memory": {"total_bytes": 1024},
+        "disk": {"total_bytes": 1024, "free_bytes": 1024},
+        "system": {"kernel": "6.8", "os": "Linux"}
+    });
+    assert!(sanitize_hardware(&bad_hardware_payload, now + 1.0).is_none());
+    let bad_hardware = repo
+        .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
+            worker_id: "w-pg-1".into(),
+            member_id: Some("alice".into()),
+            trusted: true,
+            backend: "lean".into(),
+            worker_version: "2.14.0".into(),
+            max_concurrency: 4,
+            active_jobs: 1,
+            memory_tier: "16g".into(),
+            available_memory_bytes: Some(15_000_000_000),
+            capabilities_json: r#"{"protocol_version":2}"#.into(),
+            hardware: None,
+            hardware_at: None,
+            now: now + 1.0,
+        })
+        .await
+        .expect("invalid hardware must not fail heartbeat");
+    assert_eq!(bad_hardware.last_heartbeat_at, now + 1.0);
+    assert_eq!(
+        bad_hardware.hardware.as_ref().unwrap()["cpu"]["model"],
+        "EPYC"
+    );
+    assert_eq!(bad_hardware.hardware_at, Some(now));
 
     let hijack = repo
         .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
@@ -104,6 +144,8 @@ async fn postgres_verifier_worker_repository_contract() {
             memory_tier: "16g".into(),
             available_memory_bytes: None,
             capabilities_json: "{}".into(),
+            hardware: None,
+            hardware_at: None,
             now: now + 1.0,
         })
         .await;
@@ -217,6 +259,8 @@ async fn postgres_verifier_worker_repository_contract() {
         .expect("fetch worker")
         .expect("worker exists");
     assert_eq!(fetched.member_cooldown_until, Some(now + 500.0));
+    assert_eq!(fetched.hardware.as_ref().unwrap()["cpu"]["model"], "EPYC");
+    assert_eq!(fetched.hardware_at, Some(now));
 
     let all_events = repo
         .list_health_events(None, 20)

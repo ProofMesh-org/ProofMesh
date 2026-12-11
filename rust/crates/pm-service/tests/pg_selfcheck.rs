@@ -421,3 +421,37 @@ async fn postgres_claim_uses_current_role_after_trusted_heartbeat() {
         "auth"
     );
 }
+
+#[tokio::test]
+async fn postgres_heartbeat_keeps_last_hardware_when_new_sample_contains_nul() {
+    let Some(repo) = fixture("hardware", "SELECT 1").await else {
+        return;
+    };
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = WorkerCaller {
+        member_id: Some("alice".into()),
+        trusted_verifier: true,
+        roles: vec!["trusted_verifier".into()],
+    };
+    let now = 5_000.0;
+    let heartbeat = |model: &str, collected_at: f64| {
+        WorkerHeartbeatInput {
+        worker_id: "inventory".into(), backend: "lean".into(), worker_version: "2.14.0".into(), max_concurrency: 1, memory_tier: "8g".into(),
+        capabilities_json: json!({"protocol_version":2,"hardware": {"collected_at":collected_at,"cpu":{"model":model,"arch":"x86_64","logical_cores":2},"memory":{"total_bytes":1024},"disk":{"total_bytes":1024,"free_bytes":512},"system":{"kernel":"6.8","os":"Linux"}}}).to_string(), ..Default::default()
+    }
+    };
+    svc.record_heartbeat(&caller, &heartbeat("EPYC", now - 2.0), now)
+        .await
+        .unwrap();
+    svc.record_heartbeat(&caller, &heartbeat("bad\0cpu", now), now + 1.0)
+        .await
+        .unwrap();
+    let stored = repo
+        .get_worker("inventory", now + 1.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.last_heartbeat_at, now + 1.0);
+    assert_eq!(stored.hardware_at, Some(now - 2.0));
+    assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
+}

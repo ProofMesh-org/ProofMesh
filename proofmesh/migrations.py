@@ -229,6 +229,10 @@ CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
               AND s.lease_epoch=n.lease_epoch AND s.outcome='ACTIVE'
         );
     """),
+    Migration(7, "verifier-hardware", sql="""
+        ALTER TABLE IF EXISTS verifier_workers ADD COLUMN IF NOT EXISTS hardware JSONB;
+        ALTER TABLE IF EXISTS verifier_workers ADD COLUMN IF NOT EXISTS hardware_at DOUBLE PRECISION;
+    """),
 )
 
 

@@ -13,6 +13,8 @@ pub(super) struct Window {
     pub started: f64,
     pub seconds: f64,
     pub public: bool,
+    pub viewer_member: Option<String>,
+    pub admin: bool,
 }
 
 pub(super) fn project<R, S: SystemRepository>(
@@ -26,6 +28,8 @@ pub(super) fn project<R, S: SystemRepository>(
         started,
         seconds,
         public,
+        viewer_member,
+        admin,
     } = window;
     let runtime = svc.runtime()?;
     let mut planners = vec![];
@@ -117,6 +121,11 @@ pub(super) fn project<R, S: SystemRepository>(
             "update_available":caps["protocol_version"].is_null() && older_version(&w.worker_version,&runtime.version),
             "only_own":!w.trusted || caps["only_own"].as_bool().unwrap_or(false),
         });
+        let owner = w.member_id.is_some() && w.member_id == viewer_member;
+        if !public && (admin || owner) {
+            row["hardware"] = w.hardware.clone().unwrap_or(Value::Null);
+            row["hardware_at"] = json!(w.hardware_at);
+        }
         let health = lanes.worker(w, &caps, backend, now, active, !public)?;
         if !public {
             row.as_object_mut().unwrap().extend(health);

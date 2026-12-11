@@ -272,6 +272,7 @@ ORDER BY n.node_id";
 const VERIFIERS: &str = "
 SELECT worker_id, trusted, member_id, backend, worker_version, max_concurrency, active_jobs,
     capabilities AS capabilities_json, last_heartbeat_at, memory_tier, available_memory_bytes,
+    hardware, hardware_at,
     jobs_completed, jobs_failed, jobs_failed_env, jobs_failed_resource, jobs_failed_transport,
     total_compile_ms, cooldown_until, manual_cooldown_until
 FROM verifier_workers

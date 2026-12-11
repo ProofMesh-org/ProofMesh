@@ -27,6 +27,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from .http_transport import build_opener
+from .hardware import sample_hardware
 from .admission import AdmissionPolicy, deprecation_warning, validate_host_url
 from .capacity import MemoryPressure, sample_memory
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
@@ -56,6 +57,7 @@ SELFCHECK_RETRY_MAX = 300
 ONCE_ADMISSION_RETRIES = 6
 ONCE_CLAIM_ATTEMPTS = 4
 MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
+HARDWARE_SAMPLE_INTERVAL = 60.0
 INVENTORY_HEARTBEAT_TIMEOUT = 30
 CERTIFICATE_PROBE_MODULE = "Conjectures.Demo.ProofMeshCertificateProbe"
 
@@ -227,6 +229,9 @@ class VerifierWorker:
         self._in_flight = 0  # Includes long polls that may still return a leased job.
         self._lock = threading.Condition()
         self._heartbeat_lock = threading.Lock()
+        self._hardware_lock = threading.Lock()
+        self._hardware_sample = None
+        self._hardware_sampled_at = float("-inf")
         self._opener = build_opener(NoRedirect)
         self.overlay_cache = Path(overlay_cache or Path.home() / ".cache/proofmesh/overlays").absolute()
         self._grant_lock = threading.Lock()
@@ -370,11 +375,28 @@ class VerifierWorker:
         with self._heartbeat_lock:
             self._send_heartbeat(start_selfcheck=start_selfcheck)
 
+    def _hardware_for_heartbeat(self):
+        now = time.monotonic()
+        with self._hardware_lock:
+            if self._hardware_sample is None or now - self._hardware_sampled_at >= HARDWARE_SAMPLE_INTERVAL:
+                try:
+                    sample = sample_hardware()
+                    # Cache only a complete mapping; malformed probes are retried next heartbeat.
+                    if isinstance(sample, dict):
+                        self._hardware_sample = sample
+                        self._hardware_sampled_at = now
+                except (OSError, ValueError, TypeError):
+                    LOG.warning("Could not sample worker hardware")
+            return self._hardware_sample
+
     def _send_heartbeat(self, *, start_selfcheck=False):
         hb_started = time.monotonic()
         capabilities = {"kinds": self.kinds, "image_tier": self.tier, "only_own": self.only_own,
                         "classes": list(self.classes), "reserve_short_slot": self.reserve_short_slot,
                         "build": self.build_enabled}
+        hardware = self._hardware_for_heartbeat()
+        if hardware is not None:
+            capabilities["hardware"] = hardware
         if self.selfcheck_interval:
             with self._lock:
                 result = self._selfcheck_result

@@ -154,6 +154,7 @@ mod tests {
 
 mod account;
 pub mod checkpoint;
+mod hardware;
 mod metrics;
 mod planner;
 mod proof;
@@ -162,6 +163,7 @@ mod records;
 mod verifier;
 pub use account::*;
 pub use checkpoint::*;
+pub use hardware::*;
 pub use metrics::*;
 pub use planner::*;
 pub use proof::*;

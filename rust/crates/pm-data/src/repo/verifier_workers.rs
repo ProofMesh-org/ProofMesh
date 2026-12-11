@@ -121,6 +121,8 @@ fn decode_worker_control(row: &PgRow) -> Result<WorkerControlRecord, DataError> 
         last_heartbeat_at: row.try_get("last_heartbeat_at")?,
         memory_tier: row.try_get("memory_tier")?,
         available_memory_bytes: row.try_get("available_memory_bytes")?,
+        hardware: row.try_get("hardware")?,
+        hardware_at: row.try_get("hardware_at")?,
         jobs_completed: row.try_get("jobs_completed")?,
         jobs_failed: row.try_get("jobs_failed")?,
         jobs_failed_env: row.try_get("jobs_failed_env")?,
@@ -256,6 +258,8 @@ impl VerifierWorkerRepository for PgRepositories {
             .bind(i32::from(req.trusted))
             .bind(&req.memory_tier)
             .bind(req.available_memory_bytes)
+            .bind(&req.hardware)
+            .bind(req.hardware_at)
             .execute(&mut *tx)
             .await?;
         if updated.rows_affected() == 0 {
@@ -662,8 +666,8 @@ const UPSERT_WORKER: &str = "
 INSERT INTO verifier_workers(
     worker_id, member_id, backend, max_concurrency, active_jobs,
     capabilities, last_heartbeat_at, worker_version, trusted,
-    memory_tier, available_memory_bytes
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    memory_tier, available_memory_bytes, hardware, hardware_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 ON CONFLICT(worker_id) DO UPDATE SET
     trusted = EXCLUDED.trusted,
     backend = EXCLUDED.backend,
@@ -673,6 +677,8 @@ ON CONFLICT(worker_id) DO UPDATE SET
     worker_version = EXCLUDED.worker_version,
     memory_tier = EXCLUDED.memory_tier,
     available_memory_bytes = EXCLUDED.available_memory_bytes,
+    hardware = COALESCE(EXCLUDED.hardware, verifier_workers.hardware),
+    hardware_at = COALESCE(EXCLUDED.hardware_at, verifier_workers.hardware_at),
     last_heartbeat_at = EXCLUDED.last_heartbeat_at
 WHERE verifier_workers.member_id IS NOT DISTINCT FROM EXCLUDED.member_id";
 
@@ -680,7 +686,8 @@ const SELECT_WORKER_BY_ID: &str = "
 SELECT
     w.worker_id, w.member_id, w.trusted, w.backend, w.worker_version,
     w.max_concurrency, w.active_jobs, w.capabilities, w.last_heartbeat_at,
-    w.memory_tier, w.available_memory_bytes, w.jobs_completed, w.jobs_failed,
+    w.memory_tier, w.available_memory_bytes, w.hardware, w.hardware_at,
+    w.jobs_completed, w.jobs_failed,
     w.jobs_failed_env, w.jobs_failed_resource, w.jobs_failed_transport,
     w.total_compile_ms, w.expired_leases, w.cooldown_until, w.manual_cooldown_until,
     (
@@ -710,7 +717,8 @@ const SELECT_ALL_WORKERS: &str = "
 SELECT
     w.worker_id, w.member_id, w.trusted, w.backend, w.worker_version,
     w.max_concurrency, w.active_jobs, w.capabilities, w.last_heartbeat_at,
-    w.memory_tier, w.available_memory_bytes, w.jobs_completed, w.jobs_failed,
+    w.memory_tier, w.available_memory_bytes, w.hardware, w.hardware_at,
+    w.jobs_completed, w.jobs_failed,
     w.jobs_failed_env, w.jobs_failed_resource, w.jobs_failed_transport,
     w.total_compile_ms, w.expired_leases, w.cooldown_until, w.manual_cooldown_until,
     (

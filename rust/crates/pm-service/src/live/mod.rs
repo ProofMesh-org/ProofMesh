@@ -281,6 +281,8 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 started: host_started_at.unwrap_or(now),
                 seconds: online_window_seconds,
                 public,
+                viewer_member: auth.member_id.clone(),
+                admin: auth.is_host_admin(),
             },
         )?;
         redact(&mut value, &self.secrets);

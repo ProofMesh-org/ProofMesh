@@ -554,6 +554,11 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
                 max_concurrency: 3,
                 active_jobs: 2,
                 capabilities_json: r#"{"only_own":true,"secret":"capability data"}"#.into(),
+                member_id: (id == "online").then(|| "Ada".to_string()),
+                hardware: (id == "online").then(|| {
+                    json!({"collected_at":99.,"cpu":{"model":"EPYC","arch":"x86_64","logical_cores":32,"physical_cores":16,"mhz":2800.0},"memory":{"total_bytes":64000000000u64,"available_bytes":32000000000u64},"container":null,"cpu_throttle":null,"disk":{"total_bytes":1000000000000u64,"free_bytes":500000000000u64},"system":{"kernel":"6.8.0","os":"Linux"}})
+                }),
+                hardware_at: (id == "online").then_some(99.),
                 ..Default::default()
             });
         }
@@ -645,6 +650,14 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
             "public snapshot contained {private}"
         );
     }
+    let public_worker = p["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "online")
+        .unwrap();
+    assert!(public_worker.get("hardware").is_none());
+    assert!(public_worker.get("hardware_at").is_none());
     let private = svc
         .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
         .await
@@ -654,6 +667,68 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         private.payload["tasks_summary"][0]["tags"],
         json!(["private tag"])
     );
+    let private_worker = private.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "online")
+        .unwrap();
+    assert!(private_worker.get("hardware").is_none());
+    let unbound = AuthContext {
+        member_id: None,
+        ..member("prover", "unused")
+    };
+    let unbound_snapshot = svc
+        .cluster_live(&unbound, 100., false, Some(80.), 10.)
+        .await
+        .unwrap();
+    let unowned_worker = unbound_snapshot.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "stale")
+        .unwrap();
+    assert!(unowned_worker.get("hardware").is_none());
+    assert!(unowned_worker.get("hardware_at").is_none());
+    let admin = svc
+        .cluster_live(&member("admin", "ops"), 100., false, Some(80.), 10.)
+        .await
+        .unwrap();
+    let admin_worker = admin.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "online")
+        .unwrap();
+    assert_eq!(admin_worker["hardware"]["cpu"]["model"], "EPYC");
+    assert_eq!(admin_worker["hardware_at"], 99.);
+    let host_operator = AuthContext {
+        primary_role: Some("planner".into()),
+        roles: ["planner".into()].into(),
+        ..Default::default()
+    };
+    let operator = svc
+        .cluster_live(&host_operator, 100., false, Some(80.), 10.)
+        .await
+        .unwrap();
+    let operator_worker = operator.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "online")
+        .unwrap();
+    assert_eq!(operator_worker["hardware"]["cpu"]["model"], "EPYC");
+    let ada = svc
+        .cluster_live(&member("prover", "Ada"), 100., false, Some(80.), 10.)
+        .await
+        .unwrap();
+    let ada_worker = ada.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "online")
+        .unwrap();
+    assert_eq!(ada_worker["hardware"]["cpu"]["logical_cores"], 32);
     let verifier = svc
         .cluster_live(
             &member("trusted_verifier", "V"),
