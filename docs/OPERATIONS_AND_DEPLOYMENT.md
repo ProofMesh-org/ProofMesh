@@ -200,6 +200,7 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 ```
 
 - `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_memory_limit`、`tier`、`sandbox_external` 等字段（CLI 参数优先于配置文件）。
+- 可在 `verifier.json` 中持久化调度选项。`classes` 接受由 `SHORT` 和 `LONG` 组成的非空数组或逗号分隔字符串。`reserve_short_slot` 和 `build` 使用 JSON 布尔值，`memory_tier` 可设为 `8g`、`16g` 或 `32g`。启用 `build` 仍需提供 `policy`，显式指定的 `memory_tier` 不得超过 L1 内存上限。
 
 ### Verifier 节点自检与冷静期
 

@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from . import toolchain
+from .worker_protocol import MEMORY_TIERS, worker_job_classes
 
 
 DEFAULT_CONFIG_PATHS = [Path.home() / ".config/proofmesh/verifier.json"]
@@ -25,7 +26,8 @@ CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", 
                "l1_sandbox", "l1_memory_limit", "sandbox_external", "tier",
                "l1_image", "l2_image",
                "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval",
-               "only_own", "selfcheck_interval", toolchain.CONFIG_KEY}
+               "only_own", "selfcheck_interval", "classes", "reserve_short_slot", "build",
+               "memory_tier", toolchain.CONFIG_KEY}
 # verifier.json conformance (BRK-14): the image is the deployment environment, so
 # the digest keys are inert metadata for one release and the renamed keys are
 # rejected outright (they have a direct replacement with different semantics).
@@ -130,8 +132,16 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
         elif key in ("poll_wait", "heartbeat_interval"):
             valid = type(value) in (int, float) and math.isfinite(value)
             valid = valid and (0 <= value <= 30 if key == "poll_wait" else value > 0)
-        elif key in ("only_own", "sandbox_external"):
+        elif key in ("only_own", "sandbox_external", "reserve_short_slot", "build"):
             valid = type(value) is bool
+        elif key == "classes":
+            try:
+                config[key] = worker_job_classes(value)
+                valid = True
+            except ValueError:
+                valid = False
+        elif key == "memory_tier":
+            valid = value in MEMORY_TIERS
         else:
             valid = isinstance(value, str) and bool(value.strip())
         if not valid:

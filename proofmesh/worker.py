@@ -42,7 +42,7 @@ from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, 
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
 from .verifier_inventory import local_environment_id, local_inventory, project_inventory
 from .verifier_modules import (BUILD_REF, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, inventory_pages)
-from .worker_protocol import JOB_CLASSES, worker_identity
+from .worker_protocol import JOB_CLASSES, MEMORY_TIERS, worker_identity, worker_job_classes
 from .worker_version import WORKER_PROTOCOL, WORKER_VERSION
 
 
@@ -123,14 +123,7 @@ class VerifierWorker:
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
         self.only_own = only_own
-        if isinstance(classes, str):
-            classes = [part.strip().upper() for part in classes.split(",") if part.strip()]
-        if classes is None:
-            classes = JOB_CLASSES
-        if (not isinstance(classes, (list, tuple)) or not classes
-                or any(c not in JOB_CLASSES for c in classes)):
-            raise ValueError("job classes must be a non-empty subset of SHORT, LONG")
-        self.classes = tuple(dict.fromkeys(classes))
+        self.classes = worker_job_classes(JOB_CLASSES if classes is None else classes)
         if type(reserve_short_slot) is not bool:
             raise ValueError("reserve_short_slot must be boolean")
         self.reserve_short_slot = reserve_short_slot
@@ -172,8 +165,7 @@ class VerifierWorker:
         self._memory_pressure = MemoryPressure()
         limit = self.verifier.l1_memory_limit.lower()
         limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
-        tiers = ("8g", "16g", "32g")
-        actual_tier = next((tier for tier in reversed(tiers)
+        actual_tier = next((tier for tier in reversed(MEMORY_TIERS)
                             if int(tier[:-1]) * 1024**3 <= limit_bytes), None)
         if actual_tier is None:
             if memory_tier is not None:
@@ -181,9 +173,9 @@ class VerifierWorker:
             # Sub-8g sandboxes use the entry tier without changing the operator's limit.
             actual_tier = "8g"
         if memory_tier is not None:
-            if memory_tier not in tiers:
+            if memory_tier not in MEMORY_TIERS:
                 raise ValueError("worker memory tier must be 8g, 16g or 32g")
-            if tiers.index(memory_tier) > tiers.index(actual_tier):
+            if MEMORY_TIERS.index(memory_tier) > MEMORY_TIERS.index(actual_tier):
                 raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
         self.memory_tier = memory_tier or actual_tier
         self.baseline_policy = baseline_policy or os.getenv("PROOFMESH_WORKER_BASELINE_POLICY")
@@ -1270,7 +1262,7 @@ def worker_parser():
     parser.add_argument("--build", action=argparse.BooleanOptionalAction, default=None,
                         help="claim module build jobs for imports no online verifier can provide")
     parser.add_argument("--l1-timeout", type=int)
-    parser.add_argument("--memory-tier", choices=("8g", "16g", "32g"),
+    parser.add_argument("--memory-tier", choices=MEMORY_TIERS,
                         help="memory capacity tier advertised to the Host (defaults to the L1 sandbox limit)")
     parser.add_argument("--l2-timeout", type=int)
     parser.add_argument("--poll-wait", type=float)

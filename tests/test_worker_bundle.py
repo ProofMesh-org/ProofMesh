@@ -197,6 +197,48 @@ def test_worker_main_normalizes_backend_flag(monkeypatch, tmp_path, fake_worker,
     assert ("deprecation warning" in capsys.readouterr().err) is deprecated
 
 
+@pytest.mark.parametrize(
+    ("classes", "extra", "expected"),
+    [
+        (["LONG", "SHORT", "LONG"], [], (("LONG", "SHORT"), True, False, "16g")),
+        (" long , short ", [], (("LONG", "SHORT"), True, False, "16g")),
+        (["LONG"], ["--classes", "SHORT", "--no-reserve-short-slot", "--build", "--memory-tier", "8g"],
+         (("SHORT",), False, True, "8g")),
+    ],
+)
+def test_worker_main_uses_configured_scheduling_options(monkeypatch, tmp_path, classes, extra, expected):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({
+        "baseline": {"lean_toolchain": "leanprover/lean4:v4.36.0",
+                     "lake_manifest_sha256": "0" * 64, "project_revision": "0" * 40},
+        "probes": {"project": ["Std"]},
+    }), encoding="utf-8")
+    config = _config_file(tmp_path, {"classes": classes, "reserve_short_slot": True,
+                                     "build": False, "memory_tier": "16g", "l1_memory_limit": "16g",
+                                     "policy": str(policy)})
+    started = []
+
+    def heartbeat(worker):
+        started.append((worker.classes, worker.reserve_short_slot, worker.build_enabled, worker.memory_tier))
+
+    monkeypatch.setattr(worker_module.VerifierWorker, "_heartbeat", heartbeat)
+    monkeypatch.setattr(worker_module.VerifierWorker, "_drain_and_upgrade", lambda self: None)
+    monkeypatch.setattr(worker_module.VerifierWorker, "run_once", lambda self: None)
+    assert worker_module.main(["--url", "http://127.0.0.1:9", "--config", str(config),
+                               "--no-auto-discover", "--dev-mock", "--once", *extra]) == 0
+    assert started == [expected]
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("classes", []), ("classes", ["UNKNOWN"]), ("classes", None),
+    ("reserve_short_slot", "false"), ("build", 1), ("memory_tier", "64g"),
+])
+def test_worker_rejects_invalid_scheduling_config(tmp_path, field, value):
+    config = _config_file(tmp_path, {field: value})
+    with pytest.raises(ValueError, match=f"invalid verifier config field {field}"):
+        worker_module.load_verifier_config(config)
+
+
 def test_worker_config_mock_backend_is_forced_lean(monkeypatch, tmp_path, fake_worker, capsys):
     monkeypatch.setattr(admission_module, "_WARNED", set())
     config = _config_file(tmp_path, {"backend": "mock"})
