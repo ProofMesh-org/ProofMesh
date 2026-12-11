@@ -1,0 +1,57 @@
+name: Promote production artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful main build run ID
+        type: string
+        required: true
+      engine_sha:
+        description: Full Engine commit to deploy
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: ${{ inputs.build_run }}
+      ENGINE_SHA: ${{ inputs.engine_sha }}
+    steps:
+      - name: Identify the exact main build
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ && "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg sha "$ENGINE_SHA" '.head_sha == $sha and .head_branch == "main" and .path == ".github/workflows/deploy-staging.yml" and .conclusion == "success"'
+          gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -n pm-host-staging-release -D release
+          tar -xOf release/pm-host-release.tar.gz ./worker/worker-bundle.json |
+            jq -e --arg sha "$ENGINE_SHA" '.engine_commit == $sha and (.engine_version | type == "string")'
+          echo "Engine commit: `$ENGINE_SHA` from [build $BUILD_RUN]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN)." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: production-candidate
+          path: release/pm-host-release.tar.gz
+          retention-days: 30
+  promote:
+    name: Approve Engine for production
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: production-candidate
+      - name: Publish the approved production package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pm-host-production-release
+          path: pm-host-release.tar.gz
+          retention-days: 30
