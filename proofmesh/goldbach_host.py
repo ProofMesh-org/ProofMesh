@@ -8,8 +8,10 @@ import json
 import random
 import re
 import subprocess
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from urllib.error import HTTPError, URLError
@@ -44,6 +46,9 @@ DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_BASE_BACKOFF_SECONDS = 2.0
 DEFAULT_MAX_BACKOFF_SECONDS = 300.0
 DEFAULT_JITTER_RATIO = 0.25
+
+_memory_dispatch_lock = threading.Lock()
+_memory_dispatches: set[tuple[int, str, str]] = set()
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([1-5][0-9]{2})\b")
 _PRIORITY_HIGH_THRESHOLD = 50
@@ -492,6 +497,28 @@ class GoldbachOutboxStore:
         entry = doc["entries"].get(idempotency_key)
         return copy.deepcopy(entry) if entry is not None else None
 
+    @contextmanager
+    def try_dispatch_lock(self, idempotency_key: str):
+        """Hold dispatch ownership across reconciliation and external I/O."""
+        try_session_lock = getattr(self.db, "try_session_lock", None)
+        if try_session_lock is not None:
+            with try_session_lock(f"goldbach-outbox:{self.setting_name}", idempotency_key) as acquired:
+                yield acquired
+            return
+
+        # In-memory ledgers share ownership across stores wrapping the same database.
+        identity = (id(self.db), self.setting_name, idempotency_key)
+        with _memory_dispatch_lock:
+            acquired = identity not in _memory_dispatches
+            if acquired:
+                _memory_dispatches.add(identity)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with _memory_dispatch_lock:
+                    _memory_dispatches.remove(identity)
+
     def list_entries(
         self,
         *,
@@ -785,6 +812,17 @@ class OutboxReconciler:
             max_attempts=max_attempts,
             now=stamp,
         )
+        key = entry["idempotency_key"]
+        with self.store.try_dispatch_lock(key) as acquired:
+            if not acquired:
+                return entry, "deferred"
+            # The previous owner may have advanced the entry after our enqueue.
+            current = self.store.get(key)
+            if current is None:
+                return entry, "deferred"  # The terminal entry was pruned.
+            return self._execute_locked(current, dispatch, local_commit, probe_remote, stamp)
+
+    def _execute_locked(self, entry, dispatch, local_commit, probe_remote, stamp) -> tuple[dict, str]:
         key = entry["idempotency_key"]
         state = entry["state"]
 

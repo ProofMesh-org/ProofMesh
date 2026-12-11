@@ -506,6 +506,27 @@ class ProofMeshDB:
         finally:
             self.pool.release(raw, discard=discard)
 
+    @contextmanager
+    def try_session_lock(self, namespace: str, key: str):
+        """Try a schema-scoped lock on a separate session without opening a transaction."""
+        raw = self.pool.acquire()
+        lock_id = "hashtextextended(json_build_array(current_schema(), %s::text, %s::text)::text, 0)"
+        params = (namespace, key)
+        discard = True
+        try:
+            acquired = raw.execute(f"SELECT pg_try_advisory_lock({lock_id})", params).fetchone()[0]
+            if not acquired:
+                discard = False
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                unlocked = raw.execute(f"SELECT pg_advisory_unlock({lock_id})", params).fetchone()[0]
+                discard = not unlocked
+        finally:
+            self.pool.release(raw, discard=discard)
+
     def reclaim_expired_leases(self, now=None):
         """Expire leases, jobs and explorations whose deadlines have passed.
 
