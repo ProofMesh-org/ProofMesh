@@ -28,8 +28,7 @@ python -m proofmesh.github_auth --db "$PROOFMESH_DATABASE_URL" --github-id 12345
 
 ## 管理员控制台
 
-控制台和实时大屏由独立的 proofmesh-web 提供。按 [Caddy 示例](../deploy/Caddyfile.example) 部署同域路由，并通过 `--client-artifacts-dir` 指定独立 Client 发布目录。
-将 Client 发布包中的 `client-bundle.json` 与同版本的 `client.pyz` 放在该目录。Caddy 将清单请求交给 Engine，缺少清单的旧发布目录会返回 404，供客户端回退到 SHA-256 检查。
+控制台和实时大屏由独立的 proofmesh-web 提供。Caddy 将安装脚本、`client-bundle.json` 与 `client.pyz` 等下载请求送到 Engine 入口。提供下载的部署应确认该入口能转发到托管同一版本 Client 制品的服务。见下文的[同域部署与切换](#caddy-与-pm-host-的同域部署)。
 
 在 Host 的 `/admin` 打开控制台，或在大屏导航选择「管理员」。使用具名 Admin 或 Host 单令牌连接。远程浏览器使用 HTTPS，本机可使用回环地址。经过反向代理时，将 `PROOFMESH_ORIGIN` 设为浏览器访问的完整来源，例如 `https://proof.example.org`，以便保存配置。浏览器在本地存储中按 Host 保存连接令牌，有效期从连接时起算七天。刷新后通过 Bearer 请求恢复身份，过期后需要重新连接。点击「清除令牌」或「退出管理」可清除保存的令牌和页面中的管理数据。
 
@@ -454,17 +453,34 @@ proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 
 Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/zhu-chen/ProofMesh.git` 安装对应的 `vX.Y.Z` 标签，也可用 `--source` / `--update-source` 指定可信来源。Worker 自动升级默认关闭；开启后会等待在途认领、编译和回传全部完成后再升级并重启，失败则冷却后恢复领单。
 
-## Rust pm-host 灰度占位（未启用）
+## Caddy 与 pm-host 的同域部署
 
-[pm-host.service.example](../deploy/pm-host.service.example) 与 [pm-host.env.example](../deploy/pm-host.env.example) 为后续 Rust `pm-host` 灰度预留的部署模板占位；[Caddyfile.example](../deploy/Caddyfile.example) 中标出了对应的双上游切换位置注释。
+同机部署时，Caddy 接收公网 HTTPS，并为 `/api/cluster/live` 和 `/api/verifiers` 启用 Zstandard 和 gzip 压缩。将 [pm-host.service.example](../deploy/pm-host.service.example)、[pm-host.env.example](../deploy/pm-host.env.example) 和 [Caddyfile.example](../deploy/Caddyfile.example) 配套使用。服务单元读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`；启动前准备已迁移的 PostgreSQL 16 数据库和 Host 凭据。
 
-当前 `dev` 上的 `pm-host` 仍为 Phase 0 骨架，预发与生产继续直连 Python Host（`127.0.0.1:8765`）。实际安装路径、环境变量、鉴权/超时对齐及切换回退步骤，待 `#316` 合入并完成 `#317` 双跑验收（见[验收 runbook](317-parity-runbook.md)）后按最终实现补全。
+| 请求 | Caddy 的默认目标 | 如何核验 |
+| --- | --- | --- |
+| `/api/*`、`/mcp`、GitHub 登录和账户 JSON、Client 下载 | `127.0.0.1:8788`，对应环境样例的 `PROOFMESH_RUST_BIND` | 使用测试成员凭据请求 `/api/health`；确认 `/client-bundle.json` 对应待发布的版本 |
+| 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`，可用 `PROOFMESH_WEB_UPSTREAM` 指向实际 Web 服务 | 从同一域名打开账户页面，并单独验证账户 JSON |
+| `/metrics` | Caddy 直接响应 404 | 本机采集器直连 `http://127.0.0.1:8788/metrics`，按 Host 配置认证 |
+
+`pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。
+
+**需要外部上游的功能。** 当前 `dev` 的 `pm-host` 原生处理 `submit_proof`，默认将 `submit_skeleton`、`submit_refinement` 和未接管的 GitHub OAuth 路径转发给兼容上游。需要这些功能时，先运行确实实现对应协议的可信服务，再在 **pm-host 的环境**中设置 `PROOFMESH_FALLBACK_UPSTREAM`，例如 `http://127.0.0.1:8765`。这里填写上游的直接地址；指回 Caddy 公网入口或 pm-host 本身会产生转发循环。未配置上游时，需转发的请求返回 404。当前仓库不再提供旧 Python HTTP Host 启动命令。
+
+**切换和回滚。** 已有 Caddy 配置从旧模板升级时，先将 `PROOFMESH_ENGINE_UPSTREAM` 显式设为当前健康入口，避免加载模板即切流。在隔离的预发域名指向候选 `pm-host`，用测试账户从 Caddy 外侧完成登录、一次原生证明提交和一次受控骨架提交，核对回执及实际处理服务，再切生产入口；单独的健康检查无法验证 fallback。已退役的旧实例须先验证版本与当前库兼容，才可用作回滚目标。
+
+在能读取站点配置并重载 Caddy 的账户下执行以下命令。先导出实际站点的 `PROOFMESH_DOMAIN` 和自定义的 `PROOFMESH_WEB_UPSTREAM`。Caddy 在适配 Caddyfile 时展开变量，所以下面的目标地址也要保存到 Caddy 的服务环境，以便重启后继续生效。
+
+```sh
+export PROOFMESH_ENGINE_UPSTREAM=127.0.0.1:8788
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile &&
+caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+```
+
+回滚时将 `PROOFMESH_ENGINE_UPSTREAM` 恢复为切换前记录的健康地址，重复校验与重载，再验证同一组请求。流量切换本身不会回退数据库或已提交作业；若更换写入端，先按[切流验收 runbook](317-parity-runbook.md)完成排空与交接。
 
 ## 团队部署与 Goldbach 协作边界
 
-- systemd、Caddy 与 L2 Docker 镜像模板位于 [deploy/](../deploy/)；反代场景下建议配置 `--trust-proxy-hops` 并先配置凭据再暴露公网端口。
-- **Caddy 模板**：`deploy/Caddyfile.example` 为 `/api/cluster/live` 和 `/api/verifiers` 启用 Zstandard 和 gzip 压缩。站点对 `/metrics` 返回 404。本机采集器可访问 `http://127.0.0.1:8765/metrics`，Host 启用鉴权时使用管理员凭据。模板不改写转发头，因为 Caddy 默认就忽略客户端自带的 `X-Forwarded-*` 值并按自己的判断重设，伪造来源 IP 无法穿透。`--trust-proxy-hops` 应等于 Host 前实际可信的代理层数。仅 Caddy 一层时在 `host.args` 加入 `--trust-proxy-hops=1`。不确定时取 0（退化为回环地址，兑换限流共用一个桶）。前面还有 CDN 或其他代理时，用全局 `trusted_proxies` 声明这些网段并把跳数提高到链条长度。Caddy 标准构建没有限流指令，边缘限流需要带 `rate_limit` 模块的构建或在 Caddy 之前做。
-- **协调服务单元**：`deploy/proofmesh.service.example` 与 worker 单元使用同一套加固（`ProtectSystem=strict` 配合 `ReadWritePaths=/var/lib/proofmesh`，令牌文件所在 `/etc/proofmesh` 保持只读可读）。Host 等待网络在线，本机 `postgresql.service` 也在启动时，Host 会等该单元启动完成。若要让 Host 同时启动本机数据库，在 systemd drop-in 中增加 `Wants=postgresql.service`，并按实际服务名配置依赖和启动顺序。若启用 `--l1-sandbox docker` 或 `--remote-l2`，模板通过 `Environment=TMPDIR=/var/lib/proofmesh` 将验证源码放在 Docker 守护进程可见的路径。
 - **构建 verifier 镜像**：`deploy/Dockerfile.verifier` 用 `sha256sum -c` 校验 Lean 发行包。默认哈希对应 `LEAN_VERSION=4.36.0` 的 GitHub 发布资产 digest；换版本时必须同时传 `--build-arg LEAN_SHA256=<digest>`，否则校验失败即构建失败。digest 可从 `https://api.github.com/repos/leanprover/lean4/releases/tags/v<版本>` 的资产 `digest` 字段或你信任的发布渠道取得。
 - **构建上下文**：Docker 只读取**上下文根目录**的 `.dockerignore`。仓库根的 `.dockerignore` 仅在上下文是本仓库时生效；`docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"` 的上下文是外部 Lake 项目，请把同名文件放进 `$PUBLIC_LAKE_CONTEXT/` 并按项目需要调整（尤其确认是否要保留 `.lake/`），否则 `.git`、本地 `*.sqlite3`、令牌文件与 `.venv` 都会被 `COPY . .` 烘进镜像。
 - 网关使用 Planner 令牌导入真实题目（导入器仅提取 gap ID、模块、命题与导入，支持 `--skeleton skeleton.json`）：
