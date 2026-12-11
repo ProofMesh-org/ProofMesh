@@ -57,6 +57,8 @@ def check(binary):
                "PROOFMESH_RUST_PG_SCHEMA": schema, "PROOFMESH_DATABASE_URL": dsn,
                "PROOFMESH_RUST_BACKGROUND_TASKS": "0",
                "PROOFMESH_FALLBACK_UPSTREAM": f"http://127.0.0.1:{upstream.server_port}"}
+        # Upgrade the legacy fixture using the same binary that will serve it.
+        subprocess.run([binary, "--migrate"], env=env, check=True, timeout=60)
         host = stack.enter_context(subprocess.Popen([binary], env=env))
         stack.callback(host.kill)
         deadline = time.monotonic() + 15
