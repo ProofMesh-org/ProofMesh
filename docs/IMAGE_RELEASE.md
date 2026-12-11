@@ -132,10 +132,10 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 | dev / `pm-host`（Rust Host） | 可以 | 心跳带 `protocol_version` 即按协议放行，`effective_worker_kinds` 不会把 L1 剥掉，`update_available` 也为 `false` |
 | 2.14.0 生产 Host（Python Host） | 不可以 | 自检字段与 worker 版本门槛都是旧 schema，心跳或认领直接 400 |
 
-`verifiers` 路由组在 Rust Host 上是可选组：`PROOFMESH_RUST_ROUTES` 没设置时只接管 Phase 1 只读
-路由。按 [pm-host 环境变量模板](../deploy/pm-host.env.example)部署时已包含 `verifiers`；自己改过
-这个变量的要确认里面仍然有它，否则 `/api/verifiers/heartbeat` 会被转发给 Python fallback（2.14.0），
-症状和上表一样。
+接入与发布前按下面两项自检，缺一项就等于 Host 不兼容：
+
+- [ ] Host 的 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`（缺了心跳会被转发给 2.14.0 fallback，症状与版本不兼容相同）。`verifiers` 在 Rust Host 上是可选组：变量未设置时只接管 Phase 1 只读路由；按 [pm-host 环境变量模板](../deploy/pm-host.env.example)部署时已包含它。
+- [ ] Host 版本线支持 `protocol_version`（dev / `pm-host` 可以；2.14.0 生产 Host 不行，报错见下）。
 
 2.14.0 上的两条具体报错：
 

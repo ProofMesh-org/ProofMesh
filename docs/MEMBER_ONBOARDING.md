@@ -10,7 +10,7 @@
 
 ### 三步部署
 
-部署方式是 [proofmesh-client](https://github.com/ProofMesh-org/proofmesh-client) 的 `deploy/verifier/compose.yml`：客户端只负责签发令牌，容器由你自己用 compose 管，没有受管状态。该目录随客户端安装器定稿一起合入，尚未在客户端 `main` 上，见 [proofmesh-client#27](https://github.com/ProofMesh-org/proofmesh-client/pull/27)。
+部署方式是 [proofmesh-client](https://github.com/ProofMesh-org/proofmesh-client) 的 `deploy/verifier/compose.yml`：客户端只负责签发令牌，容器由你自己用 compose 管，没有受管状态。该目录随客户端 PR [#27](https://github.com/ProofMesh-org/proofmesh-client/pull/27) 合入后生效，当前尚未在客户端 `main` 上。
 
 ```sh
 # 1) 生成设备令牌（客户端只做这一步）
@@ -32,6 +32,7 @@ docker compose ps        # STATUS 出现 (healthy) 即就绪
 
 ### 接入前确认
 
+- [ ] Host 的 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`（缺了心跳会被转发给 2.14.0 fallback，症状与版本不兼容相同）。
 - **Host 版本**：见上面的「Host 版本前提」。拿不准就问团队 Host 管理员，别直接在 2.14.0 生产 Host 上试。
 - **角色与信任**：`worker enroll --role` 有两档——`draft_verifier`（默认，只接本人草稿）与 `trusted_verifier`（先证明运行环境，再领团队任务与证书）。AUTHORITATIVE 档作业还要 Host 管理员分别授予 Worker 信任与调用方权限；准入通过本身不解锁，「接上了但领不到活」不是接入失败。
 - **网络**：Host 必须从容器网络可达（反代和防火墙别只放行宿主机 IP），healthcheck 本身就是打 Host 的 `/api/verifiers`。镜像 3 GB 以上，受限网络先读[受限网络下的大镜像限速](IMAGE_RELEASE.md#受限网络下的大镜像限速)。
