@@ -8,13 +8,16 @@ use super::{
 };
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
+use serde_json::json;
 use sqlx::Row;
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 pub(super) async fn claim_node(
     repo: &PgRepositories,
     req: &ClaimNodeRequest,
 ) -> Result<ClaimedNodeLease, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     let policy = current_schedule_policy(&mut tx, req.now).await?;
 
@@ -141,6 +144,29 @@ pub(super) async fn claim_node(
     )
     .await?;
     tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.claim.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .task_id(Some(lease.task_id.as_str()))
+            .node_id(Some(lease.node_id.as_str()))
+            .lease_epoch(Some(lease.lease_epoch))
+            .member_id(Some(req.member_key.as_str()))
+            .transition(Some(node_status.as_str()), Some("LEASED"))
+            .anomaly_if(
+                lease.lease_expires_at > init_deadline + 1.0,
+                "init_deadline_uncapped",
+            )
+            .anomaly_if(expired_lease, "expired_takeover_budget_risk")
+            .detail_kv("mode", json!("claim_node"))
+            .detail_kv("expired_lease", json!(expired_lease))
+            .detail_kv("next_expiry", json!(next_expiry))
+            .detail_kv("init_deadline", json!(init_deadline));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(lease)
 }
 
@@ -148,30 +174,27 @@ pub(super) async fn claim_next_node(
     repo: &PgRepositories,
     req: &ClaimNextNodeRequest,
 ) -> Result<Option<ClaimedNodeLease>, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     let policy = current_schedule_policy(&mut tx, req.now).await?;
     if policy.mode == "pause" {
         tx.commit().await?;
         return Ok(None);
     }
-    let effective_task_id = if policy.mode == "focus" {
-        match (&req.task_id, &policy.task_id) {
-            (Some(wanted), Some(focused)) if wanted != focused => {
-                tx.commit().await?;
-                return Ok(None);
-            }
-            (_, Some(focused)) => Some(focused.clone()),
-            _ => req.task_id.clone(),
+    let mut task_ids = req.task_ids.as_deref();
+    if let ("focus", Some(focused)) = (policy.mode.as_str(), policy.task_id.as_ref()) {
+        if task_ids.is_some_and(|ids| !ids.contains(focused)) {
+            tx.commit().await?;
+            return Ok(None);
         }
-    } else {
-        req.task_id.clone()
-    };
+        task_ids = Some(std::slice::from_ref(focused));
+    }
 
     let next_expiry = req.now + req.lease_ttl_seconds;
     let init_deadline = (req.now + req.initial_activity_ttl_seconds).min(next_expiry);
 
     let row = sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
-        .bind(&effective_task_id)
+        .bind(task_ids)
         .bind(PAUSED_TAG)
         .bind(req.allowed_tiers.as_slice())
         .bind(&req.agent_id)
@@ -211,6 +234,28 @@ pub(super) async fn claim_next_node(
     )
     .await?;
     tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.claim.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .task_id(Some(lease.task_id.as_str()))
+            .node_id(Some(lease.node_id.as_str()))
+            .lease_epoch(Some(lease.lease_epoch))
+            .member_id(Some(req.member_key.as_str()))
+            .transition(Some("OPEN"), Some("LEASED"))
+            .anomaly_if(
+                lease.lease_expires_at > init_deadline + 1.0,
+                "init_deadline_uncapped",
+            )
+            .detail_kv("mode", json!("claim_next_node"))
+            .detail_kv("schedule_mode", json!(policy.mode))
+            .detail_kv("next_expiry", json!(next_expiry))
+            .detail_kv("init_deadline", json!(init_deadline));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(Some(lease))
 }
 
@@ -218,6 +263,7 @@ pub(super) async fn renew_lease(
     repo: &PgRepositories,
     req: &RenewLeaseRequest,
 ) -> Result<LeaseStatusRecord, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     let policy = current_schedule_policy(&mut tx, req.now).await?;
 
@@ -232,6 +278,7 @@ pub(super) async fn renew_lease(
         return Err(DataError::NotFound(format!("node {}", req.node_id)));
     };
     let task_id: String = existing.try_get("task_id")?;
+    let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
     let mut next_expiry = capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds);
     if let Some(init_dl) = initial_deadline {
@@ -273,6 +320,23 @@ pub(super) async fn renew_lease(
     };
 
     tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let shrunk = old_expiry.is_some_and(|old| final_expiry < old - 0.01);
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.renew.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .task_id(Some(task_id.as_str()))
+            .node_id(Some(req.node_id.as_str()))
+            .lease_epoch(Some(lease_epoch))
+            .anomaly_if(shrunk, "lease_shrunk_on_renew")
+            .detail_kv("old_expiry", json!(old_expiry))
+            .detail_kv("final_expiry", json!(final_expiry))
+            .detail_kv("initial_deadline", json!(initial_deadline));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(LeaseStatusRecord {
         node_id: req.node_id.clone(),
         task_id,
@@ -423,6 +487,7 @@ pub(super) async fn save_checkpoint(
     repo: &PgRepositories,
     req: &SaveCheckpointRequest,
 ) -> Result<SaveCheckpointOutcome, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
     // Lock the target node row first to serialize retries against original execution.
@@ -548,6 +613,24 @@ pub(super) async fn save_checkpoint(
     }
 
     tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.checkpoint_or_fail.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .node_id(Some(req.node_id.as_str()))
+            .lease_epoch(Some(current_epoch))
+            .submission_id(req.submission_id.as_deref())
+            .member_id(Some(req.member_key.as_str()))
+            .transition(Some(status.as_str()), Some(outcome.status.as_str()))
+            .anomaly_if(draft.is_none(), "blank_checkpoint_marked_saved")
+            .detail_kv("op", json!("save_checkpoint"))
+            .detail_kv("release", json!(req.release))
+            .detail_kv("draft_present", json!(draft.is_some()));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(outcome)
 }
 
@@ -555,6 +638,7 @@ pub(super) async fn report_failure(
     repo: &PgRepositories,
     req: &ReportFailureRequest,
 ) -> Result<ReportFailureOutcome, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
     let row = sqlx::query(
@@ -663,6 +747,28 @@ pub(super) async fn report_failure(
     }
 
     tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.checkpoint_or_fail.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .node_id(Some(req.node_id.as_str()))
+            .lease_epoch(Some(current_epoch))
+            .submission_id(req.submission_id.as_deref())
+            .member_id(Some(req.member_key.as_str()))
+            .transition(Some(status.as_str()), Some(outcome.status.as_str()))
+            .anomaly_if(
+                req.failure_class == "STATEMENT_FALSE",
+                "failed_false_missing",
+            )
+            .detail_kv("op", json!("report_failure"))
+            .detail_kv("failure_class", json!(req.failure_class))
+            .detail_kv("release", json!(req.release))
+            .detail_kv("failure_id", json!(failure_id));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(outcome)
 }
 
@@ -864,7 +970,7 @@ WITH candidate AS (
     WHERE t.status = 'ACTIVE'
       AND t.dispatch_enabled = 1
       AND NOT (t.tags::jsonb ? $2)
-      AND ($1::text IS NULL OR n.task_id = $1)
+      AND ($1::text[] IS NULL OR n.task_id = ANY($1))
       AND n.status = 'OPEN'
       AND n.dispatch_paused = 0
       AND (

@@ -1,6 +1,10 @@
 //! Read-only credential resolution. Transport adapters select the route before authorization.
 use pm_data::{AuthRepository, DataError};
-use pm_domain::{DomainError, GitHubMemberRecord, GitHubPolicyRecord};
+use pm_domain::{
+    CheckpointEvent, CheckpointOutcome, DomainError, GitHubMemberRecord, GitHubPolicyRecord,
+    CHECKPOINT_TARGET,
+};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -350,6 +354,32 @@ impl<R: AuthRepository> AuthService<R> {
                 if issuer.as_ref().map(|m| &m.member_id) != Some(&slot.member_id) {
                     return Ok(None);
                 }
+                // A dynamic member token only backs a Prover instance when the issuer
+                // itself holds a Prover-capable role; a verifier-only issuer must not
+                // escalate into a prover session.
+                let issuer_has_prover = issuer.as_ref().is_some_and(|m| {
+                    m.roles
+                        .iter()
+                        .any(|r| matches!(r.as_str(), "prover" | "planner" | "admin"))
+                });
+                if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO)
+                    && !issuer_has_prover
+                {
+                    let ev = CheckpointEvent::new("service", "account_auth", "auth.resolve.done")
+                        .outcome(CheckpointOutcome::Ok)
+                        .member_id(Some(slot.member_id.as_str()))
+                        .anomaly("instance_non_prover_issuer")
+                        .detail_kv("auth_kind", json!("prover_instance"))
+                        .detail_kv("agent_id", json!(slot.agent_id))
+                        .detail_kv("issuer_roles", json!(issuer.as_ref().map(|m| &m.roles)));
+                    tracing::info!(
+                        target: CHECKPOINT_TARGET,
+                        checkpoint_json = %ev.to_json_line()
+                    );
+                }
+                if !issuer_has_prover {
+                    return Ok(None);
+                }
             }
         }
         let mut ctx = identity(Some(slot.member_id), &["prover".into()])?;
@@ -447,6 +477,17 @@ impl<R: AuthRepository> AuthService<R> {
             && !self.members.contains_key(&hash)
             && self.host_hash.as_ref() != Some(&hash)
         {
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("service", "account_auth", "auth.resolve.done")
+                    .outcome(CheckpointOutcome::Dropped)
+                    .error_code(Some("pmx_restricted_to_mcp"))
+                    .anomaly("pmx_non_mcp_rejected")
+                    .detail_kv("auth_kind", json!("pmx_delegation"));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
             return Err(DomainError::Forbidden(
                 "research credential restricted to MCP".into(),
             ));
@@ -500,5 +541,107 @@ impl<R: AuthRepository> AuthService<R> {
             return Err(unauthorized());
         }
         Ok(ctx)
+    }
+}
+
+#[cfg(test)]
+mod instance_role_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use pm_domain::*;
+
+    struct FakeAuthRepo {
+        issuer_roles: Vec<String>,
+    }
+
+    #[async_trait]
+    impl AuthRepository for FakeAuthRepo {
+        async fn member_token(
+            &self,
+            _token_hash: &str,
+        ) -> Result<Option<MemberTokenRecord>, DataError> {
+            Ok(Some(MemberTokenRecord {
+                token_id: "tok".into(),
+                member_id: "m1".into(),
+                role: self.issuer_roles.first().cloned().unwrap_or_default(),
+                roles: self.issuer_roles.clone(),
+                created_at: 0.0,
+                last_used_at: None,
+            }))
+        }
+        async fn github_policy(&self) -> Result<GitHubPolicyRecord, DataError> {
+            Ok(GitHubPolicyRecord::default())
+        }
+        async fn github_member(
+            &self,
+            _member_id: &str,
+        ) -> Result<Option<GitHubMemberRecord>, DataError> {
+            Ok(None)
+        }
+        async fn github_session(
+            &self,
+            _session_hash: &str,
+            _now: f64,
+        ) -> Result<Option<GitHubSessionRecord>, DataError> {
+            Ok(None)
+        }
+        async fn github_device(
+            &self,
+            _token_hash: &str,
+        ) -> Result<Option<GitHubDeviceRecord>, DataError> {
+            Ok(None)
+        }
+        async fn prover_instance(
+            &self,
+            _session_hash: &str,
+        ) -> Result<Option<ProverInstanceRecord>, DataError> {
+            Ok(Some(ProverInstanceRecord {
+                member_id: "m1".into(),
+                slot: 1,
+                agent_id: "agent-1".into(),
+                enabled: true,
+                issuer_hash: Some("issuer".into()),
+                last_seen_at: Some(100.0),
+            }))
+        }
+    }
+
+    fn service(issuer_roles: &[&str]) -> AuthService<FakeAuthRepo> {
+        AuthService::new(
+            FakeAuthRepo {
+                issuer_roles: issuer_roles.iter().map(|r| r.to_string()).collect(),
+            },
+            StaticTokenConfig::default(),
+        )
+    }
+
+    // #410 §3: a dynamic member token must only back a Prover instance when the
+    // issuer itself holds a Prover-capable role; a verifier-only issuer must not
+    // escalate into a prover session.
+    #[tokio::test]
+    async fn verifier_only_dynamic_issuer_cannot_back_prover_instance() {
+        let svc = service(&["verifier", "trusted_verifier"]);
+        let ctx = svc
+            .instance("sess", 100.0, &GitHubPolicyRecord::default())
+            .await
+            .unwrap();
+        assert!(
+            ctx.is_none(),
+            "verifier-only issuer escalated to a prover session"
+        );
+    }
+
+    #[tokio::test]
+    async fn prover_capable_dynamic_issuer_backs_prover_instance() {
+        let svc = service(&["prover"]);
+        let ctx = svc
+            .instance("sess", 100.0, &GitHubPolicyRecord::default())
+            .await
+            .unwrap()
+            .expect("prover-capable issuer should resolve");
+        assert_eq!(ctx.member_id.as_deref(), Some("m1"));
+        assert!(ctx.roles.contains("prover"));
+        assert_eq!(ctx.agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(ctx.instance_enabled, Some(true));
     }
 }

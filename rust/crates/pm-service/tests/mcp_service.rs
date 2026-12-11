@@ -9,7 +9,7 @@ use pm_service::{
             COLD_FALLBACK_TOOLS, DEFAULT_NATIVE_RUST_TOOLS, PLANNER_TOOLS, PROVER_TOOLS,
             RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS, SCOPED_RESEARCH_TOOLS,
         },
-        skeleton::{check_scoped_fragment, validate_module_names},
+        skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source},
         submission_payload_digest, validate_token_usage, McpConfig, McpOutcome, McpService,
         McpSession,
     },
@@ -243,6 +243,77 @@ async fn jsonrpc_protocol_errors_rbac_and_fallback_routing() {
         .await,
     );
     assert_eq!(spoof["error"]["code"], -32003);
+}
+
+#[tokio::test]
+async fn native_claim_next_matches_provider_contract_and_task_scope() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|state| {
+        for (task_id, node_id, priority) in [("toy-A", "leaf-A", 10), ("toy-B", "leaf-B", 50)] {
+            state.tasks.insert(
+                task_id.into(),
+                MockProofTask {
+                    task_id: task_id.into(),
+                    priority,
+                    ..Default::default()
+                },
+            );
+            state.nodes.insert(
+                node_id.into(),
+                MockProofNode {
+                    node_id: node_id.into(),
+                    task_id: task_id.into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let claim = |mut args: Value| {
+        args["agent_id"] = json!("ada:1");
+        args["model_id"] = json!("gpt-6.2-astra");
+        args["harness"] = json!("codex");
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "claim_next_node", "arguments": args},
+        });
+        let svc = &svc;
+        let prover = &prover;
+        async move { unwrap_reply(svc.dispatch(prover, &request, 2_000.0).await) }
+    };
+
+    let malformed = claim(json!({"task_ids": "toy-A"})).await;
+    assert_eq!(malformed["result"]["isError"], true);
+    for args in [
+        json!({"task_ids": []}),
+        json!({"task_ids": ["toy-A"], "task_id": "toy-B"}),
+        json!({"task_ids": ["unknown-task"]}),
+    ] {
+        let response = claim(args).await;
+        assert_eq!(response["result"]["isError"], false);
+        let idle = tool_json(&response);
+        assert_eq!(idle["dispatched"], false);
+        assert_eq!(idle["claimed"], false);
+        assert_eq!(idle["node_id"], Value::Null);
+    }
+
+    let response = claim(json!({"task_ids": ["unknown-task", "toy-A"]})).await;
+    assert_eq!(response["result"]["isError"], false);
+    let leased = tool_json(&response);
+    assert_eq!(leased["dispatched"], true);
+    assert_eq!(leased["task_id"], "toy-A");
+    assert_eq!(leased["node_id"], "leaf-A");
+    assert_eq!(leased["lease_epoch"], 1);
+
+    let scoped_idle = tool_json(&claim(json!({"task_ids": ["toy-A"]})).await);
+    assert_eq!(scoped_idle["dispatched"], false);
+    let legacy = tool_json(&claim(json!({"task_id": "toy-B"})).await);
+    assert_eq!(legacy["dispatched"], true);
+    assert_eq!(legacy["node_id"], "leaf-B");
+    assert_eq!(legacy["lease_epoch"], 1);
+    let empty = tool_json(&claim(json!({})).await);
+    assert_eq!(empty["dispatched"], false);
 }
 
 #[tokio::test]
@@ -773,6 +844,35 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
     assert!(check_scoped_fragment("by exact ProofMeshHelpers.foo", "proof_body", false).is_err());
     assert!(check_scoped_fragment("namespace ProofMesh\nend ProofMesh", "helpers", false).is_err());
     assert!(check_scoped_fragment("/- unclosed", "proof_body", false).is_err());
+    // #410 §4 addenda: a `local` modifier anywhere in the command prefix scopes the
+    // instance, and orphan block-comment terminators are rejected like Python does.
+    assert!(check_scoped_fragment(
+        "local noncomputable instance : Inhabited Unit := ⟨()⟩",
+        "helpers",
+        false
+    )
+    .is_ok());
+    assert!(check_scoped_fragment(
+        "noncomputable local instance : Inhabited Unit := ⟨()⟩",
+        "helpers",
+        false
+    )
+    .is_ok());
+    assert!(check_scoped_fragment(
+        "noncomputable instance : Inhabited Unit := ⟨()⟩",
+        "helpers",
+        false
+    )
+    .is_err());
+    assert!(check_scoped_fragment(
+        "local instance : Inhabited Unit := ⟨()⟩\ninstance : Inhabited Foo := ⟨()⟩",
+        "helpers",
+        false
+    )
+    .is_err());
+    assert!(visible_lean_source("a -/ b").is_err());
+    assert!(visible_lean_source("/- ok -/ b").is_ok());
+    assert!(visible_lean_source("-- -/ inside a line comment\nb").is_ok());
 
     // 3. Lean module name validation (`proofmesh/service.py::module_names`).
     assert_eq!(

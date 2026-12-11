@@ -1,27 +1,51 @@
 # Phase 1 Rust Host vs Python Host 契约对拍与读热面压测报告（#317 DoD 1）
 
-状态：**本地已实测**。工具面 #360（pm-bench）、#365（验收指标）已合；前置 #357
-（router HTTP 层）、#336（runtime settings 迁 PG）已合，#316 CLOSED。2026-12-11
-在 dev c98a810 完成 Rust 侧真双跑（release 口径），结果见第 4 节，Go/No-Go
-结论见第 5 节。剩余：pm-router 的 Content-Type 对齐（§4.2）与预发 DoD 项
-（web 联调 / client e2e / 灰度切流 + 回滚演练）。
+在 `c98a810` 完成了本地双跑和 release 口径压测。当时对拍记录了 9 处
+`Content-Type` 差异，旧比较器因此跳过了这些响应的 JSON 比较。响应头经 #384
+对齐后，在 `d5cd8cf6` 的两轮独立复测中确认 18 个响应头均符合预期，同时观察到
+3 条路由的 11 处 JSON 差异。Phase 2 仍为条件性 No-Go，详见第 4、5 节。
+[#381 预发响应头验收](https://github.com/ProofMesh-org/ProofMesh/issues/381#issuecomment-7596020210) ·
+[独立复测记录](https://github.com/ProofMesh-org/ProofMesh/issues/317#issuecomment-7597089331)
 
 ## 1. 复现命令
 
+历史脚本 `scripts/run_parity_acceptance.py` 自举两套 Python fixture Host，
+适用于 §3 的基线。请在对应的历史检出中运行，并将 `PROOFMESH_DATABASE_URL`
+设为隔离的 PostgreSQL 16 测试库。
+
 ```bash
-# 全链验收（双 fixture Host + 契约 sanity×2 + 基线 + 对拍 + 指标）
-PROOFMESH_DATABASE_URL=postgresql://…/… python scripts/run_parity_acceptance.py
+# 双 fixture Host 的契约检查、基线、对拍和资源指标
+python scripts/run_parity_acceptance.py
 # release 口径基线
-BENCH_RELEASE=1 PROOFMESH_DATABASE_URL=… python scripts/run_parity_acceptance.py
-# 单项
-BENCH_BASE_URL=http://127.0.0.1:<port> cargo run -p pm-bench --bin read_load
-BENCH_PYTHON_BASE=… BENCH_RUST_BASE=… cargo run -p pm-bench --bin parity_run
+BENCH_RELEASE=1 python scripts/run_parity_acceptance.py
 ```
 
-throwaway schema 用后即 drop；token 为随机本地 fixture（与
-`tests/test_host_http_contract.py` 同约定）。
+Python 与 Rust 双跑时，让两端连接同一临时 schema，并共用随机生成的成员和 Verifier
+测试令牌。将两个 Host 的回环地址记为 `PYTHON_BASE_URL` 和 `RUST_BASE_URL`。
+对两端分别运行 `python scripts/check_host_contract.py --base-url <地址>`，
+并通过 `PROOFMESH_CONTRACT_MEMBER_TOKEN` 和 `PROOFMESH_CONTRACT_VERIFIER_TOKEN`
+传入测试令牌。随后在仓库根目录运行对拍，将同一组令牌传给 `BENCH_MEMBER_TOKEN`
+和 `BENCH_VERIFIER_TOKEN`。
 
-Rust 侧双跑的编排（本次实测；驱动为本地一次性脚本，不入仓）：throwaway schema
+```bash
+BENCH_PYTHON_BASE="$PYTHON_BASE_URL" BENCH_RUST_BASE="$RUST_BASE_URL" \
+  cargo run --manifest-path rust/Cargo.toml -p pm-bench --bin parity_run
+```
+
+复现 §4 的 release 压测时，对两个地址各运行一次匿名轮和成员鉴权轮。成员鉴权轮设置
+`BENCH_MEMBER_TOKEN`，匿名轮清除该变量。结束后删除临时 schema。
+
+```bash
+BENCH_BASE_URL="$RUST_BASE_URL" BENCH_OPS=10 BENCH_WORKERS=4 \
+  cargo run --manifest-path rust/Cargo.toml --release -p pm-bench --bin read_load
+```
+
+#387 已从 `dev` 删除 Python Host 和历史脚本。复跑 §4.2 可固定历史版本
+`d5cd8cf6`，该版本仍包含旧 Host，也已合入 #384 的响应头修复。
+[#387 清理记录](https://github.com/ProofMesh-org/ProofMesh/pull/387) ·
+[历史源码](https://github.com/ProofMesh-org/ProofMesh/tree/d5cd8cf6d7ba554a85d2e77cdfd0425d8bea4862)
+
+§4 的 release 压测编排使用本地驱动。临时 schema
 经 `proofmesh.db` bootstrap 并 seed_demo → Python fixture Host A 进程内起
 （public_dashboard=True、live cache 30s）→ pm-host B 子进程起（release；
 `PROOFMESH_RUST_PG_SCHEMA` 同 schema、`PROOFMESH_FALLBACK_UPSTREAM` 指 A、
@@ -88,9 +112,10 @@ live 152.5/200.2、tiers 9.7/18.9、notices 30.4/61.8、tasks 86.4/95.6。
 6 路由 PARITY OK + 3 probe（400 匿名 / 400 member / 403 verifier）OK +
 ETag/304 往返双侧 OK + 凭据不泄漏。checker 对两 Host 各跑一遍均 PASS。
 
-## 4. Rust 侧双跑（2026-12-11 实测，dev c98a810，release 口径）
+## 4. Rust 侧双跑
 
-双跑拓扑：throwaway schema 单库（`proofmesh.db` bootstrap + seed_demo）；Python
+历史压测使用 `c98a810`（2026-12-11，release 口径）。双跑共用
+一个临时 schema（`proofmesh.db` bootstrap + seed_demo），Python
 fixture Host A 进程内（public_dashboard=True、live cache 30s）；Rust pm-host B
 子进程（release，`PROOFMESH_RUST_ROUTES` 缺省全六——启动日志确认
 routes=[health,runtime,live,tiers,notices,tasks]、db_wired=true，
@@ -99,25 +124,44 @@ routes=[health,runtime,live,tiers,notices,tasks]、db_wired=true，
 
 ### 4.1 判定汇总
 
-| 项 | Python Host | Rust pm-host | 判定 |
-| --- | --- | --- | --- |
-| 契约 sanity（#326） | PASS | PASS | 0 语义差异 |
-| 对拍 6 路由 + 3 probe | OK | 9 diff | 全部为 Content-Type charset 参数（§4.2） |
-| ETag/304 往返 | OK | OK | 一致 |
-| 读热面基线（release） | §4.3 | §4.4 | 见 §4.5 |
-| pg_write_delta | 0 | 0 | 读窗口零写事务 |
+| 项 | `c98a810` 历史双跑 | `d5cd8cf6` 独立复测 |
+| --- | --- | --- |
+| #326 黑盒契约 | 两端各通过 6 条路由的检查 | 两端各通过 6 条路由的检查 |
+| `Content-Type` | 9 处差异，涉及 6 条正常路由和 3 条错误探针 | 两端共 18 个响应通过精确响应头检查 |
+| JSON 对拍 | 响应头不同后提前返回，相关响应体未参与比较 | 3 条路由共 11 处字段差异（§4.2） |
+| 错误探针状态码及 ETag/304 往返 | 两端通过 | 两端通过 |
+| 读热面基线（release）及 PG 写计数 | 见 §4.3–§4.5，读窗口 `pg_write_delta=0` | §4.2 的复测范围为本地读接口契约 |
 
-### 4.2 对拍 diff 明细（排查清单）
+### 4.2 响应头与 JSON 差异
 
-9 处 diff，单一根因：Python Host 的 JSON 响应带
-`Content-Type: application/json; charset=utf-8`（proofmesh/server.py 的默认类型），
-Rust pm-host 发 `Content-Type: application/json`（无 charset）。6 条路由 + 3 条
-probe（2×400、1×403）全部命中该项；状态码、JSON 键集、字段类型、值与 ETag
-往返均一致。修复点（pm-router / pm-host，不在本报告领地）：
-`rust/crates/pm-router/src/routes/mod.rs:71,97`（json_response /
-conditional_response）、`rust/crates/pm-router/src/lib.rs:561`、
-`rust/crates/pm-host/src/main.rs:250,685`。按 runbook「任一 diff → No-Go」
-如实记录；parity 侧不放宽校验掩盖。
+在 `c98a810`，Python 返回 `application/json; charset=utf-8`，Rust 返回
+`application/json`。比较器记录 `Content-Type` 差异后立即返回。旧的 9 处
+是当时记录的响应头差异，从该次输出无法判断同一批响应的 JSON 键、类型或值是否一致。
+[旧比较器](https://github.com/ProofMesh-org/ProofMesh/blob/c98a810/rust/crates/pm-bench/src/parity.rs#L259-L283)
+
+#384 将 Rust JSON 响应头对齐为 `application/json; charset=utf-8`。维护者在预发
+验收后关闭 #381。此后的两轮本地复测在 Windows 使用同一 `d5cd8cf6` 检出中的 Python
+Host 和编译出的 Rust `pm-host`，共用 PostgreSQL 16.16 临时 schema、同一演示任务和
+临时成员/Verifier 身份。Python 版本为 3.12.6，验证后端为 mock，配置为 remote，
+测试库中无在线 L1 Worker。Rust 接管六条读路由。
+[#384 响应头修复](https://github.com/ProofMesh-org/ProofMesh/pull/384) ·
+[#381 预发验收](https://github.com/ProofMesh-org/ProofMesh/issues/381#issuecomment-7596020210) ·
+[独立复测记录](https://github.com/ProofMesh-org/ProofMesh/issues/317#issuecomment-7597089331)
+
+两端各 9 个响应精确匹配预期响应头，两个 400 探针、一个 403 探针和两端各自的
+ETag/304 往返全通过。严格对拍两轮均返回 11 处 JSON 差异，退出码为 `1`。
+`/api/runtime`、`/api/models/tiers`、`/api/site-notices` 的响应对拍一致。
+
+| 路由 | JSON 差异数 | 本地实测 |
+| --- | ---: | --- |
+| `/api/health` | 1 | Python 返回 `tools_fingerprint`，Rust 省略该字段。 |
+| `/api/cluster/live?public=1` | 2 | Rust 公开快照包含 `maintenance` 和 `schedule`，Python 省略这两个字段。 |
+| `/api/tasks` | 8 | 在无在线 L1 Worker 的测试库中，Python 的 `environment_ready=false`、`ready_open_nodes=0`，Rust 的值为 `true`、`2`。其余差异体现在同一次就绪判定产生的 `ready`、`blockers` 和标签。 |
+
+#359 已明确将 `maintenance` 和 `schedule` 列为 Phase 1 中 Rust 快照有意保留的
+差异。当前严格对拍器仍会计入这两个字段。切流复评时应在 #317 记清已约定的差异，
+并单独核对 `tools_fingerprint` 与任务就绪性。
+[#359 快照契约](https://github.com/ProofMesh-org/ProofMesh/pull/359)
 
 ### 4.3 读热面基线重测 — Python Host（release，新测量点 c98a810）
 
@@ -153,18 +197,20 @@ live 71.7/162.3、tiers 6.7/20.8、notices 21.3/62.3、tasks 31.4/55.2。
 
 ## 5. Go / No-Go 结论（Phase 2 #347 门禁）
 
-准则：Go = 对拍 0 diff + probe 全 OK + 0 写事务 + 基线达阈值 + 灰度切流与
-<10s 回滚演练留痕（DoD 4）；No-Go = 任一 diff / 契约违反 / 不可达 / 写事务
-非零且归因读路径 / 回滚超时。
+Go 要求对拍 0 差异、探针全通过、读路径零写事务、性能基线达阈值，并在预发留存
+灰度切流和小于 10 秒回滚的演练记录。按当前门禁，任一对拍差异、契约违反、端点
+不可达、读路径产生写事务或回滚超时均为 No-Go。
+[#317 验收标准](https://github.com/ProofMesh-org/ProofMesh/issues/317)
 
 **本轮结论：No-Go（条件性）。**
 
-- 阻塞项：对拍 9 diff，全部为同一 Content-Type charset 参数根因（§4.2）。按
-  准则「任一 diff → No-Go」；修复点对齐后重跑 parity 确认 0 diff 再复评。
-- 未完成（依赖预发）：DoD 2 的 proofmesh-web 预发联调与 proofmesh-client 端到
-  端回归、DoD 3 的灰度切流 + <10s 回滚演练——本地运行不覆盖，如实记录。
-- 绿项：#326 契约 sanity 双侧全绿、ETag/304 一致、pg_write_delta=0、四轮
-  mismatch/transport=0、Rust 侧匿名读基线显著优于 Python（§4.4）。
+- #381 已完成响应头验收。§4.2 的严格对拍仍有差异。应确认尚待核对的字段契约，
+  处理差异后重跑对拍并复评。
+- #317 已勾选黑盒套件、Web 预发联调和 Client 端到端回归项目。灰度切流和回滚演练
+  仍待预发留痕。§4.2 的结果来自本地回环、mock Verifier 和无在线 L1 Worker 的数据集。
+  [#317 验收进度](https://github.com/ProofMesh-org/ProofMesh/issues/317)
+- 两轮复测的契约检查、错误探针及 ETag/304 均通过。§4.3–§4.5 记录了 `c98a810`
+  的读热面性能和资源指标，含四轮 mismatch/transport=0 及 `pg_write_delta=0`。
 
 ## 6. 已知局限
 
@@ -174,10 +220,8 @@ live 71.7/162.3、tiers 6.7/20.8、notices 21.3/62.3、tasks 31.4/55.2。
 另：Rust Host（#357 收敛项）的 401 响应带 `WWW-Authenticate: Bearer` 头；
 parity 不比对该头、#326 契约也不断言它，不构成双跑 diff。
 
-本次实测新增：parity 的 Content-Type 比对为字符串全等，无 charset 参数豁免。
-Rust pm-host 的 JSON 响应缺 Python Host 所带的 `; charset=utf-8`（§4.2）；在
-Rust 侧对齐还是调整 checker 豁免清单，属 #326 契约维护者与 pm-router owner 的
-决定，本报告不放宽校验掩盖。
+对拍要求 `Content-Type` 字符串全等。#317 记录了 §4.2 中定位的提前返回行为和
+对应的回归测试方案。[对拍器讨论](https://github.com/ProofMesh-org/ProofMesh/issues/317#issuecomment-7607097766)
 
 分工：#287 的运维模板与切流操作文档（pm-host systemd、双上游灰度切换、
 回滚演练条目）已由 zhaojianqing93 认领（范围 deploy/ 与 docs/）；本报告与

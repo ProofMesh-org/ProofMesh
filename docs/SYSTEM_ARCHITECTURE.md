@@ -1,7 +1,8 @@
 # 系统架构真相源（四仓边界 · 冷热分界 · 数据与门禁）
 
 > 本文只写**跨仓刚性边界与已定决策**，不写实现细节。黑板状态机、租约、MCP 工具与
-> 验证/合并契约见 [ARCHITECTURE.md](ARCHITECTURE.md)（原文保留，勿删改）。
+> 验证/合并契约见 [ARCHITECTURE.md](ARCHITECTURE.md)（保留原有契约细节，仅把已随 #387
+> 删除的命令与模块改标为退役）。
 > 路线图编号以 #312 当前正文为准；本文对应 `dev`，改动需随中控地图同步。
 
 ## 1. 拓扑
@@ -10,31 +11,35 @@
 浏览器 React 19 静态产物 / 成员 CLI / MCP stdio / 独立 worker.pyz
         │  前两者经 Nginx/Caddy；worker.pyz 以 --url 直连 Host
         ▼
-ProofMesh Host = rust/crates/pm-host（唯一装配点 + 灰度代理）
+ProofMesh Host = rust/crates/pm-host（唯一装配点）
      ├── pm-router   Axum 路由、鉴权提取、ETag、错误映射
      ├── pm-service  分域业务编排、权限守卫、MCP 状态机（零 SQL / 零 HTTP）
      └── pm-data     sqlx 0.8 连接池、Repository、SKIP LOCKED 队列
         │
-        ├──(已迁路由)──► PostgreSQL 16（唯一 Schema 真相源）
-        └──(未迁路由)──► Python Host（server.py / service.py，逐步退役）
-                              └── 同一 PostgreSQL 16；goldbach_gateway.py（出站提交）→ 官方平台
+        ├──► PostgreSQL 16（唯一 Schema 真相源）
+        └──► goldbach_gateway.py（出站提交网关，Python 运行时）→ 官方平台
 ```
 
-灰度共存期，同一路由组在任一时刻只由 Rust 或 Python 一侧承接；禁止双端对同一批队列混写。
+`proofmesh/server.py`、`service.py` 等 Python 控制面已随 #387 删除，控制面只有 `pm-host` 一套实现，
+不存在与 Python Host 并行的第二条写入路径。`pm-host` 仍保留可选的上游代理：设置
+`PROOFMESH_FALLBACK_UPSTREAM`（仅回环地址）时把未接管路由转发给该上游，未配置时返回
+404 `route_not_taken_over`；冷域与 GitHub OAuth 允许托管在本仓之外（见 `deploy/pm-host.env.example`）。
 对外 HTTP/MCP 契约不因迁移改变，验收以 `scripts/check_host_contract.py` 黑盒对拍为准（#326）。
 
 ## 2. 四仓职责
 
 | 仓 | 承担 | 明确不做 |
 | :--- | :--- | :--- |
-| `ProofMesh`（本仓） | 无头控制面：HTTP/MCP、鉴权、租约、验证队列与合并；Python Host 逐步迁往 `rust/crates/pm-host`；产出 `worker.pyz`、Verifier 镜像契约与 `goldbach-gateway` | 页面渲染；成员安装器；不得把冷域分析塞进热路径 |
+| `ProofMesh`（本仓） | 无头控制面：HTTP/MCP、鉴权、租约、验证队列与合并，实现为 `rust/crates/pm-host`（Python Host 已于 #387 删除）；产出 `worker.pyz`、Verifier 镜像契约与 `goldbach-gateway` | 页面渲染；成员安装器；不得把冷域分析塞进热路径 |
 | `proofmesh-web` | React 19 + TypeScript，构建为**纯静态产物**，由 Nginx/Caddy 托管 | 不做 BFF/SSR，不持有会话真相，不直连数据库 |
 | `proofmesh-client` | 成员 CLI、MCP stdio 代理、安装器、本机 Worker 服务编排 | 不实现业务状态机，不自行发放租约，不绕过 `/mcp` 直连 DB |
 | `proofmesh-daemon` | 无：**已决定归档/停用**（空仓 `size=0`） | Worker 制品与镜像契约统一归 `ProofMesh`（#274），不再新增代码或发布物 |
 
 ## 3. Rust / Python 冷热分界
 
-热面（控制面）按阶段迁入 Rust，冷域（计算与外部集成）长期留在 Python：
+热面（控制面）现由 Rust `pm-host` 提供；冷域（计算与外部集成）留在 Python 的只剩 Worker 闭环与
+Goldbach 外联/网关（见 `AGENTS.md`）。下表是迁移历史：Phase 1–3 的路由已由 `pm-host` 原生提供，
+Phase 4 的账号/管理面与 GitHub OAuth 尚无原生路由，按 fallback 处理。
 
 | 阶段 | 迁入 Rust 的热面 | 中控单号 |
 | :--- | :--- | :--- |
@@ -42,11 +47,13 @@ ProofMesh Host = rust/crates/pm-host（唯一装配点 + 灰度代理）
 | Phase 1 | 6 条只读热路由 `/api/health`、`/api/runtime`、`/api/cluster/live`、`/api/models/tiers`、`/api/site-notices`、`/api/tasks` + 统一鉴权/ETag，其余透明 fallback（#316 实现已由 #357 合入 `dev`；#317 闭环验收进行中）；独立 `pm-bench` 黑盒压测/对拍 crate（#317，见 §5） | #316 / #317 |
 | Phase 2 | Verifier 写热面：`/api/verifiers/*`、`/metrics`、`SKIP LOCKED` 队列、`LISTEN/NOTIFY`、单活回收（原 #285 已关闭并收编至此） | #346 / #347 |
 | Phase 3 | MCP 核心状态机：`/mcp` 按工具粒度路由/Fallback、`lease_epoch` 乐观锁 CAS、升序行锁 | #348 |
-| Phase 4 | 账号/管理面迁移、Schema 迁移交接、`server.py`/`service.py` 退役 | #349 |
+| Phase 4 | 账号/管理面迁移、Schema 迁移交接、`server.py`/`service.py` 退役（后两者已由 #387 删除，账号/管理面仍按 fallback 处理） | #349 / #387 |
 
 **不提前重写**（Phase 1–3 禁止顺手 Rust 化）：`worker.py`/`verifier.py`（打包为 `worker.pyz`）、
-`reflector.py`、`redteam.py`、`exploration.py`、`goldbach_gateway.py`、`goldbach_sync.py`。
+`goldbach_gateway.py`、`goldbach_sync.py`。
 判断标准：读热面与状态机才迁；编译、分析、外部同步只在 Python 侧演进。
+`reflector.py`、`redteam.py`、`exploration.py` 等冷域分析实现已随 #387 从本仓删除，不再是
+"留在 Python"的对象；`pm-service` 对这些 MCP 工具只保留 fallback 路由。
 
 ## 4. 单一 PostgreSQL 16 Schema 真相源
 
@@ -82,9 +89,9 @@ pm-bench：独立黑盒压测/对拍 crate，只走 HTTP，不依赖任何内部
 
 | 工作流 | 覆盖 | 阻断条件 |
 | :--- | :--- | :--- |
-| `ci.yml` | Python 3.11/3.13（另跑 Windows 3.12）+ PostgreSQL 16 服务 + HTTP 契约计时 + `skeleton-lean`（Lean 4.36.0 真实编译 skeleton、导入签名与探索用例） | pytest、演示、smoke 或 Lean 用例失败 |
+| `ci.yml` | Python 3.11/3.13（另跑 Windows 3.12）+ PostgreSQL 16 服务：`pytest -q`、`scripts/build_worker.py` 打包、`check_verifier_image.py`、`check_rust_layers.py`（含 `--self-test`）、`python -m proofmesh.cli --version` | pytest、打包、Verifier 镜像契约或分层检查失败 |
 | `ci-rust.yml` | `check_rust_layers.py`（含 `--self-test`）、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（含 PG 16 契约）、按 workspace `rust-version` 用 `cargo +<msrv> check --locked` 校验 MSRV（#368） | 分层越界、格式、lint、PG 契约或 MSRV 任一失败 |
-| `deploy-staging.yml` | 仅 `dev` push：先 smoke + demo 验证，再 SSH 部署预发 | 冒烟或演示失败 |
+| `deploy-staging.yml` | `dev` push / PR / 手动：先在 PostgreSQL 16 上跑 `pytest` 与分层、镜像检查，再构建静态 `pm-host`（musl）与 `worker.pyz` 发布包；仅非 PR 的 `dev` push 用 SSH 部署预发，最后对 `/api/runtime`、`/api/cluster/live` 做外部健康检查 | 契约、分层、构建或部署后健康检查失败 |
 | `images.yml` | 手动触发：构建 `basic`/`heavy` 镜像并推送 GHCR 不可变 digest | 仅显式触发，不随 push 发布 |
 
 结论：能改 schema 的只有 Python 迁移；能改分层规则的只有 `scripts/check_rust_layers.py`；

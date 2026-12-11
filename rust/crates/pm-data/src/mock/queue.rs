@@ -18,6 +18,12 @@ pub struct MockVerificationJob {
     pub expected_signature: Option<String>,
     pub allow_sorry: bool,
     pub target_module: Option<String>,
+    pub allowed_imports: Vec<String>,
+    pub required_imports: Vec<String>,
+    pub required_modules: Vec<String>,
+    pub overlay_modules: Vec<String>,
+    pub overlay_profile: Option<String>,
+    pub audit_target: Option<String>,
     pub task_id: Option<String>,
     pub node_id: Option<String>,
     pub status: String,
@@ -49,6 +55,12 @@ impl Default for MockVerificationJob {
             expected_signature: None,
             allow_sorry: false,
             target_module: None,
+            allowed_imports: Vec::new(),
+            required_imports: Vec::new(),
+            required_modules: Vec::new(),
+            overlay_modules: Vec::new(),
+            overlay_profile: None,
+            audit_target: None,
             task_id: None,
             node_id: None,
             status: "QUEUED".into(),
@@ -75,6 +87,15 @@ pub struct MockCertificateJob {
     pub task_id: String,
     pub merge_version: i32,
     pub source_sha256: String,
+    pub source: String,
+    pub module: String,
+    pub statement: String,
+    pub allowed_imports: Vec<String>,
+    pub overlay_modules: Vec<String>,
+    pub required_imports: Vec<String>,
+    pub overlay_profile: Option<String>,
+    pub required_profile: Option<String>,
+    pub required_modules: Vec<String>,
     pub baseline_id: String,
     pub baseline_json: String,
     pub status: String,
@@ -85,6 +106,7 @@ pub struct MockCertificateJob {
     pub attempts: i32,
     pub lease_expires_at: Option<f64>,
     pub diagnostic: Option<String>,
+    pub artifact: Option<pm_domain::CertificateArtifact>,
 }
 
 impl Default for MockCertificateJob {
@@ -93,6 +115,15 @@ impl Default for MockCertificateJob {
             task_id: String::new(),
             merge_version: 1,
             source_sha256: String::new(),
+            source: String::new(),
+            module: String::new(),
+            statement: String::new(),
+            allowed_imports: Vec::new(),
+            overlay_modules: Vec::new(),
+            required_imports: Vec::new(),
+            overlay_profile: None,
+            required_profile: None,
+            required_modules: Vec::new(),
             baseline_id: String::new(),
             baseline_json: "{}".into(),
             status: "QUEUED".into(),
@@ -103,6 +134,7 @@ impl Default for MockCertificateJob {
             attempts: 0,
             lease_expires_at: None,
             diagnostic: None,
+            artifact: None,
         }
     }
 }
@@ -289,6 +321,12 @@ impl VerifierQueueRepository for MockQueueRepo {
                 expected_signature: job.expected_signature.clone(),
                 allow_sorry: job.allow_sorry,
                 target_module: job.target_module.clone(),
+                allowed_imports: job.allowed_imports.clone(),
+                required_imports: job.required_imports.clone(),
+                required_modules: job.required_modules.clone(),
+                overlay_modules: job.overlay_modules.clone(),
+                overlay_profile: job.overlay_profile.clone(),
+                audit_target: job.audit_target.clone(),
                 task_id: job.task_id.clone(),
                 node_id: job.node_id.clone(),
                 worker_id: req.worker_id.clone(),
@@ -402,6 +440,15 @@ impl VerifierQueueRepository for MockQueueRepo {
                 task_id: cert.task_id.clone(),
                 merge_version: cert.merge_version,
                 source_sha256: cert.source_sha256.clone(),
+                source: cert.source.clone(),
+                module: cert.module.clone(),
+                statement: cert.statement.clone(),
+                allowed_imports: cert.allowed_imports.clone(),
+                overlay_modules: cert.overlay_modules.clone(),
+                required_imports: cert.required_imports.clone(),
+                overlay_profile: cert.overlay_profile.clone(),
+                required_profile: cert.required_profile.clone(),
+                required_modules: cert.required_modules.clone(),
                 baseline_id: cert.baseline_id.clone(),
                 baseline_json: cert.baseline_json.clone(),
                 worker_id: req.worker_id.clone(),
@@ -416,17 +463,22 @@ impl VerifierQueueRepository for MockQueueRepo {
         })
     }
 
-    async fn heartbeat_certificate_job(&self, req: &HeartbeatJobRequest) -> Result<f64, DataError> {
+    async fn heartbeat_certificate_job(
+        &self,
+        req: &HeartbeatCertificateJobRequest,
+    ) -> Result<f64, DataError> {
         self.with_state(|s| {
             let cert = s
                 .certificate_jobs
                 .iter_mut()
                 .find(|c| {
-                    c.task_id == req.job_id
+                    c.task_id == req.task_id
                         && c.status == "CLAIMED"
                         && c.worker_id.as_deref() == Some(req.worker_id.as_str())
+                        && c.merge_version == req.merge_version
                         && c.lease_epoch == req.lease_epoch
                         && c.lease_expires_at.is_some_and(|exp| exp > req.now)
+                        && c.worker_admission.as_deref() == Some(req.admission_token_hash.as_str())
                 })
                 .ok_or_else(|| stale_lease("certificate job"))?;
             let next_expiry = req.now + req.lease_ttl_seconds;
@@ -447,18 +499,28 @@ impl VerifierQueueRepository for MockQueueRepo {
                     c.task_id == req.task_id
                         && c.status == "CLAIMED"
                         && c.worker_id.as_deref() == Some(req.worker_id.as_str())
+                        && c.merge_version == req.merge_version
                         && c.lease_epoch == req.lease_epoch
                         && c.lease_expires_at.is_some_and(|exp| exp > req.now)
+                        && c.worker_admission.as_deref() == Some(req.admission_token_hash.as_str())
                 })
                 .ok_or_else(|| stale_lease("certificate job"))?;
             let old_worker = s.certificate_jobs[idx].worker_id.clone();
             let cert = &mut s.certificate_jobs[idx];
-            if req.ok {
-                cert.status = "READY".into();
-                cert.diagnostic = None;
-            } else {
-                cert.status = "FAILED".into();
-                cert.diagnostic = req.diagnostic.clone();
+            match &req.outcome {
+                pm_domain::CertificateJobOutcome::Ready(artifact) => {
+                    if artifact.source_sha256 != cert.source_sha256 {
+                        return Err(stale_lease("certificate job"));
+                    }
+                    cert.status = "READY".into();
+                    cert.diagnostic = None;
+                    cert.artifact = Some(artifact.clone());
+                }
+                pm_domain::CertificateJobOutcome::Failed(diagnostic) => {
+                    cert.status = "FAILED".into();
+                    cert.diagnostic = diagnostic.clone();
+                    cert.artifact = None;
+                }
             }
             s.dec_worker_slot(old_worker.as_deref());
             s.emitted_events
