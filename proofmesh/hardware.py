@@ -22,7 +22,7 @@ def _meminfo(path=Path("/proc/meminfo")):
 
 def _cpuinfo(path=Path("/proc/cpuinfo")):
     try:
-        return path.read_text(errors="replace").split("\n\n")[0]
+        return path.read_text(errors="replace")
     except OSError:
         return ""
 

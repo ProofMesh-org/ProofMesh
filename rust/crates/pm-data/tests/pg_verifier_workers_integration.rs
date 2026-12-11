@@ -126,7 +126,10 @@ async fn postgres_verifier_worker_repository_contract() {
         .await
         .expect("invalid hardware must not fail heartbeat");
     assert_eq!(bad_hardware.last_heartbeat_at, now + 1.0);
-    assert_eq!(bad_hardware.hardware.as_ref().unwrap()["cpu"]["model"], "EPYC");
+    assert_eq!(
+        bad_hardware.hardware.as_ref().unwrap()["cpu"]["model"],
+        "EPYC"
+    );
     assert_eq!(bad_hardware.hardware_at, Some(now));
 
     let hijack = repo
