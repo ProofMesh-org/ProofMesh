@@ -35,6 +35,15 @@ fn unique_schema(prefix: &str) -> String {
     )
 }
 
+async fn cleanup_schema(dsn: &str, schema: &str) {
+    if let Ok(admin) = PgPoolHandle::connect(&PgPoolConfig::new(dsn)).await {
+        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .execute(admin.pool())
+            .await;
+        admin.close().await;
+    }
+}
+
 async fn recorded_versions(pool: &PgPoolHandle) -> Vec<(i32, String, String)> {
     sqlx::query(
         "SELECT version, name, COALESCE(checksum, '') AS checksum \
@@ -54,20 +63,19 @@ async fn recorded_versions(pool: &PgPoolHandle) -> Vec<(i32, String, String)> {
     .collect()
 }
 
-#[tokio::test]
-async fn postgres_schema_migrations_contract() {
-    let Some(dsn) = dsn_or_skip() else {
-        return;
-    };
-    let bundle = load_schema_bundle().unwrap();
-    let schema = unique_schema("pm_migrate");
-    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+async fn run_contract(
+    dsn: &str,
+    bundle: &pm_domain::SchemaMigrationBundle,
+    schema: &str,
+    race_schema: &str,
+) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
         .await
         .unwrap();
 
     // Do not pre-create this schema: PgPoolHandle must create it before setting
     // search_path so a deployment never depends on an out-of-band CREATE SCHEMA.
-    let config = PgPoolConfig::new(&dsn).with_schema(schema.clone());
+    let config = PgPoolConfig::new(dsn).with_schema(schema);
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let current_schema: String = sqlx::query_scalar("SELECT current_schema()::text")
         .fetch_one(pool.pool())
@@ -76,7 +84,7 @@ async fn postgres_schema_migrations_contract() {
     assert_eq!(current_schema, schema);
 
     // An empty database bootstraps the current base shape and every migration.
-    let fresh = apply_schema_migrations(&pool, &bundle, 1234.5)
+    let fresh = apply_schema_migrations(&pool, bundle, 1234.5)
         .await
         .expect("fresh apply");
     assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5]);
@@ -110,7 +118,14 @@ async fn postgres_schema_migrations_contract() {
         assert!(found.is_some(), "missing relation {relation}");
     }
     let trigger_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'summary_on_insert' AND NOT tgisinternal",
+        "SELECT COUNT(*) \
+           FROM pg_trigger t \
+           JOIN pg_class c ON c.oid = t.tgrelid \
+           JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE t.tgname = 'summary_on_insert' \
+            AND NOT t.tgisinternal \
+            AND n.nspname = current_schema() \
+            AND c.relname = 'nodes'",
     )
     .fetch_one(pool.pool())
     .await
@@ -118,7 +133,7 @@ async fn postgres_schema_migrations_contract() {
     assert_eq!(trigger_count, 1, "base trigger was not installed");
 
     // A second run observes every recorded version and is a no-op.
-    let second = apply_schema_migrations(&pool, &bundle, 2000.0)
+    let second = apply_schema_migrations(&pool, bundle, 2000.0)
         .await
         .expect("second apply");
     assert!(second.applied_versions.is_empty());
@@ -131,7 +146,7 @@ async fn postgres_schema_migrations_contract() {
         .execute(pool.pool())
         .await
         .unwrap();
-    let adopted = apply_schema_migrations(&pool, &bundle, 3000.0)
+    let adopted = apply_schema_migrations(&pool, bundle, 3000.0)
         .await
         .expect("adopt apply");
     assert!(adopted.applied_versions.is_empty());
@@ -144,7 +159,7 @@ async fn postgres_schema_migrations_contract() {
         .execute(pool.pool())
         .await
         .unwrap();
-    let error = apply_schema_migrations(&pool, &bundle, 4000.0)
+    let error = apply_schema_migrations(&pool, bundle, 4000.0)
         .await
         .expect_err("drift must fail");
     match error {
@@ -171,17 +186,16 @@ async fn postgres_schema_migrations_contract() {
 
     // Two pools racing on one fresh schema serialize on the advisory lock and
     // together apply each version exactly once.
-    let race_schema = unique_schema("pm_migrate_race");
     sqlx::query(&format!("CREATE SCHEMA {race_schema}"))
         .execute(admin.pool())
         .await
         .unwrap();
-    let race_config = PgPoolConfig::new(&dsn).with_schema(race_schema.clone());
+    let race_config = PgPoolConfig::new(dsn).with_schema(race_schema);
     let first_pool = PgPoolHandle::connect(&race_config).await.unwrap();
     let second_pool = PgPoolHandle::connect(&race_config).await.unwrap();
     let (first, second) = tokio::join!(
-        apply_schema_migrations(&first_pool, &bundle, 5000.0),
-        apply_schema_migrations(&second_pool, &bundle, 5000.0),
+        apply_schema_migrations(&first_pool, bundle, 5000.0),
+        apply_schema_migrations(&second_pool, bundle, 5000.0),
     );
     let first = first.expect("first concurrent apply");
     let second = second.expect("second concurrent apply");
@@ -200,15 +214,32 @@ async fn postgres_schema_migrations_contract() {
     assert_eq!(race_rows.len(), 6, "baseline plus five migrations");
     first_pool.close().await;
     second_pool.close().await;
-
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {race_schema} CASCADE"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
     admin.close().await;
-    eprintln!("Verified PostgreSQL 16 schema migration contract");
+}
+
+#[test]
+fn postgres_schema_migrations_contract() {
+    let Some(dsn) = dsn_or_skip() else {
+        return;
+    };
+    let bundle = load_schema_bundle().unwrap();
+    let schema = unique_schema("pm_migrate");
+    let race_schema = unique_schema("pm_migrate_race");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build test runtime");
+
+    // Clean up on failure as well as on success: a failed assertion must not
+    // leave a `pm_migrate_*` schema behind to pollute later runs.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(run_contract(&dsn, &bundle, &schema, &race_schema))
+    }));
+    runtime.block_on(async {
+        cleanup_schema(&dsn, &race_schema).await;
+        cleanup_schema(&dsn, &schema).await;
+    });
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
