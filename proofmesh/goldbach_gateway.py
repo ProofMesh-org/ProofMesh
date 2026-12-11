@@ -43,6 +43,7 @@ from .goldbach_host import (
     validate_gateway_transition,
 )
 from .goldbach_runtime import atomic_write, clean_peer_text, request_json
+from .goldbach_sources import submission_sources
 from .http_transport import build_opener
 from .import_gap import NoRedirect, public_gap
 from .local_config import StaleSetting
@@ -383,6 +384,47 @@ def command(cwd, args, env=None, *, label=None, action=None):
         reason = f": {detail[-1][:200]}" if detail else ""
         raise GatewayError(f"{name} {step} failed (exit {p.returncode}){reason}")
     return p.stdout.strip()
+
+
+def _prepare_submission_tree(repo, target, sources, *, pending):
+    """Stage only the leased entry and generated helpers; check a pending tree verbatim."""
+    folder = target.removesuffix(".lean")
+    if (repo / target).resolve() != repo / target or (repo / folder).resolve() != repo / folder:
+        raise GatewayError("invalid proof destination")
+    lease = read(repo / ".git/goldbach-lease.json", {})
+    base = lease.get("base")
+    if base and not re.fullmatch(r"[a-fA-F0-9]{40}", base):
+        raise GatewayError("invalid proof checkout baseline")
+    if base and command(repo, ["git", "ls-tree", "-r", "--name-only", base, "--", *sources]):
+        raise GatewayError("proof destination already exists in the lease baseline")
+    if not pending and len(sources) > 1 and (repo / ".git/info/sparse-checkout").is_file():
+        command(repo, ["git", "sparse-checkout", "add", "--", "/" + folder + "/"])
+    # A revised merge can shrink back to a single file. Retire only helper blobs
+    # added on this lease, never a library that was already in the checkout.
+    stale = set()
+    if base:
+        added = command(repo, ["git", "diff", "--cached", "--diff-filter=A", "--name-only", "-z",
+                               base, "--", folder])
+        stale = {name for name in added.split("\0") if name and name not in sources}
+    if any(not re.fullmatch(re.escape(folder) + r"/Part[1-9][0-9]*\.lean", name) for name in stale):
+        raise GatewayError("unexpected files in proof helper directory")
+    if pending and stale:
+        raise GatewayError("pending submission helper set changed")
+    for name, content in sources.items():
+        path = repo / name
+        if path.resolve() != path or not path.is_relative_to(repo):
+            raise GatewayError("invalid proof destination")
+        if pending:
+            if not path.is_file() or path.read_bytes() != content:
+                raise GatewayError("pending submission source changed")
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+    if pending:
+        return
+    if stale:
+        command(repo, ["git", "rm", "--", *sorted(stale)])
+    command(repo, ["git", "add", "--", *sources])
 
 
 def official(repo, args, env=None, *, certificate=None):
@@ -1326,22 +1368,20 @@ class Gateway:
         account = job["account"]
         submit_format = task.get("submit_format", "source")
         target = entry["gap"]["file"]
-        path = repo / target
-        if path.resolve() != path or not path.is_relative_to(repo):
-            raise GatewayError("invalid proof destination")
+        try:
+            sources = submission_sources(target, task["source"], submit_format)
+        except ValueError as exc:
+            raise GatewayError(str(exc)) from exc
         rejected_format = job.get("submit_format", "source")
-        if job["state"] == "submitting":
-            if (
-                task["merge_version"] != job["version"]
-                or command(repo, ["git", "rev-parse", "HEAD"]) != job["head"]
-                or path.read_bytes() != task["source"].encode()
-            ):
-                raise GatewayError("pending submission version changed")
+        pending = job["state"] == "submitting"
+        if pending and (task["merge_version"] != job["version"]
+                        or command(repo, ["git", "rev-parse", "HEAD"]) != job["head"]):
+            raise GatewayError("pending submission version changed")
+        _prepare_submission_tree(repo, target, sources, pending=pending)
+        proof_paths = [target, target.removesuffix(".lean")]
+        if pending:
             model, harness = job["model"], job["harness"]
         else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(task["source"].encode())
-            command(repo, ["git", "add", "--", target])
             commit = [
                 "git",
                 "-c",
@@ -1350,8 +1390,9 @@ class Gateway:
                 "user.email=" + account + "@users.noreply.github.com",
                 "commit",
             ]
-            if command(repo, ["git", "diff", "--cached", "--name-only"]):
-                command(repo, [*commit, "-m", "Prove " + ident, "--", target])
+            changed = command(repo, ["git", "diff", "--cached", "--name-only", "-z", "--", *proof_paths])
+            if changed:
+                command(repo, [*commit, "-m", "Prove " + ident, "--", *changed.rstrip("\0").split("\0")])
             credits = request_json(self.args, "/api/tasks/" + ident + "/credits")
             model, harness = credits["primary_model"], credits["primary_harness"]
             choices = re.search(r"--harness \{([^}]+)\}", official(repo, ["submit", "--help"], env))
@@ -1398,7 +1439,7 @@ class Gateway:
                 and (
                     current["merge_version"] == job["version"]
                     or job["head"]
-                    and not command(repo, ["git", "diff", "--name-only", job["head"], head, "--", target])
+                    and not command(repo, ["git", "diff", "--name-only", job["head"], head, "--", *proof_paths])
                 )
             ):
                 contents = "源码和证书" if kproof_sha256 else "源码"
