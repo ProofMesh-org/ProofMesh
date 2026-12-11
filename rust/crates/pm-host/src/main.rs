@@ -7,6 +7,7 @@ mod background;
 mod checkpoint_sink;
 mod config;
 mod fallback;
+mod migrate_cli;
 mod wiring;
 
 use std::error::Error;
@@ -45,6 +46,19 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    match migrate_cli::parse_args(std::env::args().skip(1)) {
+        Ok(migrate_cli::CliCommand::Serve) => run_server().await,
+        Ok(migrate_cli::CliCommand::Migrate) => {
+            std::process::exit(migrate_cli::run_migration_from_env().await);
+        }
+        Err(error) => {
+            eprintln!("{error}\n{}", migrate_cli::USAGE);
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_server() -> Result<(), Box<dyn Error>> {
     let mut env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
         env_filter = env_filter.add_directive(directive);
@@ -593,6 +607,19 @@ mod tests {
             Some(Duration::from_millis(1500))
         );
 
+        let legacy = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+        ]))
+        .expect("legacy Python schema config");
+        assert_eq!(legacy.pg_schema.as_deref(), Some("tenant_legacy"));
+        assert!(HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_PG_SCHEMA", "tenant_rust"),
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+        ]))
+        .is_err());
+
         assert!(HostConfig::from_lookup(lookup(&[
             ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
             ("PROOFMESH_RUST_PG_MAX_CONNECTIONS", "0"),
@@ -902,8 +929,7 @@ mod tests {
         let check = |repo| verify_startup_schema_migrations(repo);
         assert!(check(repo.clone()).await.unwrap_err().contains("baseline"));
 
-        let definitions: Vec<pm_domain::MigrationDefinition> =
-            serde_json::from_str(include_str!("schema_migrations.json")).unwrap();
+        let definitions = pm_data::load_schema_bundle().unwrap().migrations;
         repo.seed(|s| {
             s.migrations.insert(
                 0,
@@ -966,7 +992,8 @@ mod tests {
             .await
             .expect("connect to the test database");
         let test_schema = schema.clone();
-        let result = tokio::spawn(async move {
+        let local = tokio::task::LocalSet::new();
+        let result = local.run_until(local.spawn_local(async move {
             let status = Command::new(
                 env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()),
             )
@@ -986,6 +1013,12 @@ mod tests {
                 ("PROOFMESH_RUST_MEMBER_TOKENS", "StopFixture:member-fixture:prover"),
             ]))
             .expect("test host configuration");
+            let fixture = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn).with_schema(&test_schema)).await.unwrap();
+            sqlx::query("DELETE FROM schema_migrations WHERE version=6").execute(fixture.pool()).await.unwrap();
+            let err = build_host_router(&config).await.err().expect("missing required version 6");
+            assert!(err.contains("missing required versions [6]"), "{err}");
+            pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
+            fixture.close().await;
             assert!(config.pg_statement_timeout.is_none());
             let app = build_host_router(&config).await.expect("test host router");
             let get_slots = Request::builder()
@@ -1067,8 +1100,7 @@ mod tests {
             let heartbeat = post_agent("/api/me/agents/heartbeat", &attached.token, "{}");
             assert_eq!(call(app, heartbeat).await.0, StatusCode::FORBIDDEN);
             fixture.close().await;
-        })
-        .await;
+        })).await;
         sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
             .execute(admin.pool())
             .await

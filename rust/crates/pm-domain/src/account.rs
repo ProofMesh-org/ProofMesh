@@ -42,6 +42,55 @@ pub struct MigrationCheckReport {
     pub missing_versions: Vec<i32>,
 }
 
+/// One ordered migration embedded in the Rust schema bundle.
+///
+/// `checksum` is the Python-compatible `sha256(name + "\0" + sql)` fingerprint;
+/// the Rust migrator recomputes it before trusting the bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaMigrationDefinition {
+    pub version: i32,
+    pub name: String,
+    pub sql: String,
+    pub checksum: String,
+}
+
+/// The baseline row recorded when the base DDL is installed (version 0).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaMigrationBaseline {
+    pub version: i32,
+    pub name: String,
+    pub checksum: String,
+}
+
+/// Portable snapshot of the Python PostgreSQL schema and migration history.
+///
+/// Exported by `scripts/export_pg_schema_bundle.py` from `proofmesh.schema`,
+/// `proofmesh.broadcasts`, `proofmesh.pg`, `proofmesh.db` and
+/// `proofmesh.migrations`; committed at `pm-data/src/schema_bundle.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaMigrationBundle {
+    pub format: u32,
+    pub base_schema: String,
+    pub triggers: String,
+    pub migration_table_sql: String,
+    pub migration_table_upgrade_sql: String,
+    pub baseline: SchemaMigrationBaseline,
+    pub migrations: Vec<SchemaMigrationDefinition>,
+}
+
+/// Outcome of one `apply_schema_migrations` run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationApplyReport {
+    /// Versions applied by this run, in ascending order (empty for a no-op).
+    pub applied_versions: Vec<i32>,
+    /// Versions whose empty checksum was adopted by this run.
+    pub adopted_versions: Vec<i32>,
+    /// Highest version recorded after the run.
+    pub highest_version: i32,
+    /// Whether the baseline row already existed when the run started.
+    pub baseline_recorded: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Prover instances (/api/me/agents/*) — proofmesh/instances.py
 // ---------------------------------------------------------------------------

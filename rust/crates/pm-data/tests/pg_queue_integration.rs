@@ -221,6 +221,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             for _ in 0..20 {
                 let job = repo
                     .claim_verification_job(&ClaimVerificationJobRequest {
+                        caller_trusted: true,
                         instance_id: None,
                         worker_id: worker_id.clone(),
                         worker_member_id: Some("ada".into()),
@@ -250,6 +251,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     // Queue is now drained.
     assert!(repo
         .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
             instance_id: None,
             worker_id: "worker-0".into(),
             backend: "lean".into(),
@@ -339,6 +341,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     assert_eq!(requeued, ("QUEUED".into(), None));
     let reclaimed = repo
         .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
             worker_id: sample_worker.clone(),
             worker_member_id: Some("ada".into()),
             backend: "lean".into(),
@@ -507,6 +510,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     };
     let old_instance = Some("a".repeat(32));
     let verification_claim = ClaimVerificationJobRequest {
+        caller_trusted: true,
         instance_id: old_instance.clone(),
         worker_id: "worker-0".into(),
         worker_member_id: Some("ada".into()),
@@ -1201,4 +1205,143 @@ async fn postgres_phase2_queue_and_bench_contract() {
         .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_claim_respects_trust_tier() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping trust-tier claim contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("pm_tt_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let dsn_for_task = dsn.clone();
+    let schema_for_task = schema.clone();
+    let result = tokio::spawn(async move {
+        bootstrap_schema(&dsn_for_task, &schema_for_task);
+        exercise_trust_tier_claim(&dsn_for_task, &schema_for_task).await;
+        eprintln!("Verified trust-tier claim gating ({schema_for_task})");
+    })
+    .await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+async fn exercise_trust_tier_claim(dsn: &str, schema: &str) {
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(dsn).with_schema(schema)
+    })
+    .await
+    .unwrap();
+    let channel = queue_channel_for_schema(Some(schema));
+    let repo = PgRepositories::new(pool.clone()).with_notify_channel(channel.clone());
+
+    {
+        let mut tx = pool.begin_read_write().await.unwrap();
+        sqlx::query(
+            "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+             VALUES ('t-tt', 'Demo.TrustTier', 'True', '[]', 'lean')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes(task_id, node_id, status, statement, imports)
+             VALUES ('t-tt', 'n-tt', 'OPEN', 'True', '[]')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
+             VALUES ('w-trusted', 1, 'ada', 'lean', 8, 100.0),
+                    ('w-draft', 0, 'bob', 'lean', 8, 100.0)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at,
+             priority, task_id, node_id, allowed_imports, audit_target, trust_tier)
+             VALUES ('vj-auth', 'L1', 'lean', 'QUEUED', 'theorem x : True := trivial', 100.0,
+                     5, 't-tt', 'n-tt', '[\"Init\"]', 'x', 'AUTHORITATIVE'),
+                    ('vj-draft', 'L1', 'lean', 'QUEUED', 'theorem y : True := trivial', 99.0,
+                     5, 't-tt', 'n-tt', '[\"Init\"]', 'y', 'DRAFT')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Untrusted worker: only the DRAFT-tier job is claimable.
+    let draft = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
+            worker_id: "w-draft".into(),
+            worker_member_id: Some("bob".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("untrusted worker must still claim DRAFT-tier jobs");
+    assert_eq!(draft.job_id, "vj-draft");
+    assert!(
+        repo.claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
+            worker_id: "w-draft".into(),
+            worker_member_id: Some("bob".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "untrusted worker must not claim AUTHORITATIVE-tier jobs"
+    );
+
+    // Trusted worker: the AUTHORITATIVE job remains claimable.
+    let auth = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
+            worker_id: "w-trusted".into(),
+            worker_member_id: Some("ada".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("trusted worker must claim AUTHORITATIVE-tier jobs");
+    assert_eq!(auth.job_id, "vj-auth");
+    pool.close().await;
 }

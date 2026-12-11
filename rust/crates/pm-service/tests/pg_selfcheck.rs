@@ -365,3 +365,59 @@ async fn postgres_legacy_worker_dispatches_until_replacement_passes_required_pro
         .unwrap();
     assert_eq!(job.job_id, "new-claim");
 }
+
+#[tokio::test]
+async fn postgres_claim_uses_current_role_after_trusted_heartbeat() {
+    let Some(repo) = fixture("claim_role", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, trust_tier, priority)
+         VALUES ('auth', 'L1', 'mock', '', 1, 'AUTHORITATIVE', 10), ('draft', 'L1', 'mock', '', 2, 'DRAFT', 1)").await else { return; };
+    let svc = VerifierService::new(repo, "mock", HealthPolicyConfig::default());
+    let trusted = WorkerCaller {
+        member_id: Some("alice".into()),
+        roles: vec!["trusted_verifier".into()],
+        trusted_verifier: true,
+    };
+    let ordinary = WorkerCaller {
+        roles: vec!["verifier".into()],
+        trusted_verifier: false,
+        ..trusted.clone()
+    };
+    let now = 1_700_000_000.0;
+    let heartbeat = WorkerHeartbeatInput {
+        worker_id: "role-worker".into(),
+        backend: "mock".into(),
+        worker_version: "2.13.0".into(),
+        max_concurrency: 2,
+        memory_tier: "8g".into(),
+        capabilities_json: json!({"protocol_version": 2, "kinds": ["L1"]}).to_string(),
+        ..Default::default()
+    };
+    svc.record_heartbeat(&trusted, &heartbeat, now)
+        .await
+        .unwrap();
+    let claim = ClaimJobInput {
+        worker_id: heartbeat.worker_id,
+        backend: heartbeat.backend,
+        ..Default::default()
+    };
+    assert_eq!(
+        svc.claim_verification_job(&ordinary, &claim, now)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "draft"
+    );
+    assert!(svc
+        .claim_verification_job(&ordinary, &claim, now)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        svc.claim_verification_job(&trusted, &claim, now)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "auth"
+    );
+}

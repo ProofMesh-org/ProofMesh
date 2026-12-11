@@ -1103,9 +1103,16 @@ where
 pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
     repo: R,
 ) -> Result<MigrationCheckReport, String> {
-    let expected: Vec<MigrationDefinition> =
-        serde_json::from_str(include_str!("schema_migrations.json"))
-            .map_err(|err| format!("invalid embedded schema migration definitions: {err}"))?;
+    let expected: Vec<_> = pm_data::load_schema_bundle()
+        .map_err(|err| format!("invalid embedded migration bundle: {err}"))?
+        .migrations
+        .into_iter()
+        .map(|m| MigrationDefinition {
+            version: m.version,
+            name: m.name,
+            sql: m.sql,
+        })
+        .collect();
     let service = SchemaMigrationService::new(repo);
     let report = service
         .verify_startup_migrations(&expected, false)
@@ -1119,7 +1126,7 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
     }
     if !report.missing_versions.is_empty() {
         return Err(format!(
-            "schema_migrations is missing required versions {:?}; run Python migrations before starting pm-host",
+            "schema_migrations is missing required versions {:?}; run pm-host --migrate before starting pm-host",
             report.missing_versions
         ));
     }

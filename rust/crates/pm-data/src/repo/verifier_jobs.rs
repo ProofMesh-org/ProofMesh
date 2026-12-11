@@ -84,6 +84,7 @@ impl VerifierQueueRepository for PgRepositories {
             .bind(&req.worker_admission)
             .bind(&req.claim_id)
             .bind(expires_at)
+            .bind(req.caller_trusted)
             .fetch_optional(&mut *tx)
             .await?;
 
@@ -531,6 +532,7 @@ WITH candidate AS (
               WHEN job.requires_mathlib <> 0 AND job.backend = 'lean' THEN '$.L1_MATHLIB'
               ELSE '$.L1' END AS path) probe
           WHERE worker.worker_id = $7
+            AND (job.trust_tier = 'DRAFT' OR ($11 AND worker.trusted = 1))
             AND (worker.selfcheck_interval IS NULL OR (
                 pm_json_bool_int(worker.selfcheck_state, probe.path || '.ok') = 1
                 AND pm_json_num(worker.selfcheck_state, probe.path || '.due_at') > $5

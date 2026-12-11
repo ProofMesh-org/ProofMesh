@@ -23,6 +23,7 @@ pm-host  (composition root: config, pool wiring, DI, graceful shutdown)
 ## Verification Commands
 
 ```bash
+python3 scripts/export_pg_schema_bundle.py --check
 python3 scripts/check_rust_layers.py
 python3 scripts/check_rust_layers.py --self-test
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
@@ -30,26 +31,66 @@ cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D war
 cargo test --manifest-path rust/Cargo.toml --workspace
 ```
 
+## Schema Migrations
+
+`pm-host` embeds a JSON snapshot of the Python PostgreSQL schema and ordered
+migrations at compile time (`crates/pm-data/src/schema_bundle.json`). The file
+is generated from `proofmesh/schema`, `proofmesh/broadcasts`,
+`proofmesh/pg.py`, `proofmesh/db.py` and `proofmesh/migrations.py`; never edit
+it by hand. After changing any of those sources, run:
+
+```bash
+python3 scripts/export_pg_schema_bundle.py
+```
+
+CI runs `python3 scripts/export_pg_schema_bundle.py --check` and fails when the
+committed bundle is stale.
+
+Normal `pm-host` startup **does not** run migrations. Apply them explicitly
+before switching a deployment to the new binary:
+
+```bash
+pm-host --migrate          # or: pm-host migrate
+```
+
+The migration command reads `PROOFMESH_DATABASE_URL` (falling back to
+`DATABASE_URL`) plus the PostgreSQL pool variables below. It bootstraps an
+empty schema directly to the current shape, applies missing ordered migrations,
+adopts legacy rows that predate checksums, and is a no-op when everything is
+already recorded. The whole run is one transaction under the same
+`schema_migrations` advisory lock as the Python Host, so concurrent migrators
+serialize.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Migrations applied or already up to date (no-op) |
+| `2` | Migration drift: an applied migration was edited or renamed |
+| `3` | Database connection failure |
+| `1` | Any other SQL or configuration error |
+
 ## Running the Host
 
 ```bash
 PROOFMESH_DATABASE_URL=postgresql:///proofmesh \
 PROOFMESH_RUST_HOST_TOKEN=host-key \
-PROOFMESH_FALLBACK_UPSTREAM=http://127.0.0.1:8080 \
 cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
 
 The host serves the routes listed in `PROOFMESH_RUST_ROUTES` (default: all six
-Phase 1 read routes) and forwards every other request to
-`PROOFMESH_FALLBACK_UPSTREAM`. Setting it to `none` hands every route back to the
-Python Host.
+Phase 1 read routes). Every other request answers `404 route_not_taken_over`
+unless `PROOFMESH_FALLBACK_UPSTREAM` names a loopback Host to proxy to. That
+variable is optional: this repository no longer ships the Python Host, so there
+is no default upstream. The deployment templates fix the listener at
+`127.0.0.1:8788` (`deploy/pm-host.env.example`, matched by
+`deploy/Caddyfile.example`); the bare-cargo default below stays `8787` so a
+local run cannot collide with a deployed instance.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PROOFMESH_RUST_BIND` | `127.0.0.1:8787` | Listen address (loopback unless `PROOFMESH_RUST_ALLOW_PUBLIC_BIND=1`) |
+| `PROOFMESH_RUST_BIND` | `127.0.0.1:8787` | Listen address (loopback unless `PROOFMESH_RUST_ALLOW_PUBLIC_BIND=1`); `deploy/pm-host.env.example` pins `127.0.0.1:8788` to match the Caddy template |
 | `PROOFMESH_DATABASE_URL` | — | PostgreSQL 16 DSN; startup fails without it unless `PROOFMESH_RUST_ALLOW_UNWIRED=1` |
-| `PROOFMESH_FALLBACK_UPSTREAM` | — | Python Host base URL the proxy forwards to (loopback unless `PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM=1`) |
-| `PROOFMESH_RUST_ROUTES` | all six | Comma-separated take-over set: `health,runtime,live,tiers,notices,tasks`; `none` falls back entirely (legacy alias `PROOFMESH_RUST_TAKEOVER`) |
+| `PROOFMESH_FALLBACK_UPSTREAM` | — | Optional loopback Host base URL for requests no route group takes over (loopback unless `PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM=1`); unset answers `404 route_not_taken_over` |
+| `PROOFMESH_RUST_ROUTES` | all six | Comma-separated take-over set; unset enables only `health,runtime,live,tiers,notices,tasks`, while the full native set also accepts `metrics,verifiers,mcp,planner`; `none` leaves every request to the proxy, which answers `route_not_taken_over` without `PROOFMESH_FALLBACK_UPSTREAM` (legacy alias `PROOFMESH_RUST_TAKEOVER`) |
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Deadline for the Rust-native read routes |
 | `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` | `300` | Deadline for requests forwarded to the Python Host; `0` removes it |
 | `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_TOKEN` | — | Host token (planner); `PROOFMESH_TOKEN` is the Python Host's `--token` default |

@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimVerificationJobRequest {
+    #[serde(skip)]
+    pub caller_trusted: bool,
     pub worker_id: String,
     pub instance_id: Option<String>,
     pub worker_member_id: Option<String>,
