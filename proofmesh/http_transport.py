@@ -263,6 +263,15 @@ class _GzipDecoder:
         return out
 
 
+def _read_http_body_chunk(response, amount):
+    chunk = response.read(amount)
+    # A bounded HTTPResponse.read() can return b"" on early EOF even when the
+    # Content-Length still has bytes outstanding. The standard library gives
+    # bodyless responses a remaining length of zero and chunked bodies None.
+    if not chunk and (remaining := getattr(response, "length", None)):
+        raise http.client.IncompleteRead(b"", remaining)
+    return chunk
+
 class _PooledRawStream(io.RawIOBase):
     """Streaming reader over an HTTPResponse that transparently gunzips and returns healthy connections."""
 
@@ -315,41 +324,44 @@ class _PooledRawStream(io.RawIOBase):
         want = len(view)
         if want == 0:
             return 0
-        if not self._gunzip:
-            if self._eof:
-                return 0
-            chunk = self._response.read(want)
-            if not chunk:
-                self._eof = True
-                self._finish_connection(completed=True)
-                return 0
-            view[:len(chunk)] = chunk
-            if self._response.isclosed():
-                self._eof = True
-                self._finish_connection(completed=True)
-            return len(chunk)
         try:
-            while not self._buf and not self._eof:
-                if self._decoder.has_pending:
-                    # Draining deferred output must not pull from the socket: the
-                    # body may already be complete and handed back to the pool.
-                    self._buf.extend(self._decoder.feed(b"", want))
-                    continue
-                if self._body_done:
-                    self._buf.extend(self._decoder.finish())
-                    self._eof = True
-                    break
-                raw = self._response.read(_GZIP_CHUNK)
-                if not raw:
-                    self._body_done = True
-                    continue
-                self._buf.extend(self._decoder.feed(raw, want))
-                if self._response.isclosed():
-                    self._body_done = True
+            if self._gunzip:
+                return self._read_gzip(view)
+            return self._read_plain(view)
         except (http.client.IncompleteRead, OSError):
             self._eof = True
             self._finish_connection(completed=False)
             raise
+
+    def _read_plain(self, view):
+        if self._eof:
+            return 0
+        chunk = _read_http_body_chunk(self._response, len(view))
+        if not chunk or self._response.isclosed():
+            self._eof = True
+            self._finish_connection(completed=True)
+        view[:len(chunk)] = chunk
+        return len(chunk)
+
+    def _read_gzip(self, view):
+        want = len(view)
+        while not self._buf and not self._eof:
+            if self._decoder.has_pending:
+                # Draining deferred output must not pull from the socket: the
+                # body may already be complete and handed back to the pool.
+                self._buf.extend(self._decoder.feed(b"", want))
+                continue
+            if self._body_done:
+                self._buf.extend(self._decoder.finish())
+                self._eof = True
+                break
+            raw = _read_http_body_chunk(self._response, _GZIP_CHUNK)
+            if not raw:
+                self._body_done = True
+                continue
+            self._buf.extend(self._decoder.feed(raw, want))
+            if self._response.isclosed():
+                self._body_done = True
         if self._decoder.complete:
             self._finish_connection(completed=True)
         if not self._buf:
@@ -553,7 +565,7 @@ class _ProxyGzipResponse:
                 self._buf.extend(self._decoder.finish())
                 self._done = True
                 continue
-            raw = self._response.read(_GZIP_CHUNK)
+            raw = _read_http_body_chunk(self._response, _GZIP_CHUNK)
             if not raw:
                 self._body_done = True
                 continue

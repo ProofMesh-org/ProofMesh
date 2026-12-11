@@ -160,6 +160,7 @@ mod tests {
             pg_max_connections: 8,
             pg_statement_timeout: None,
             backend: "lean".to_string(),
+            verifier_baseline_policy: None,
             reclaim_interval: Duration::from_secs(5),
             queue_poll_interval: Duration::from_secs(1),
             background_tasks: false,

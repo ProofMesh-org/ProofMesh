@@ -7,7 +7,7 @@
 //!   `release_verifier_slot`, `release_certificate_slot`, and `release_build_slot`
 //!   decrement it automatically whenever `status` leaves `'CLAIMED'`.
 
-use super::*;
+use super::{verifier_workers::lock_claim_instance, *};
 use crate::notify::emit_notify;
 use async_trait::async_trait;
 use sqlx::{types::Json, Row};
@@ -69,6 +69,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_VERIFICATION_JOB)
             .bind(&req.backend)
@@ -240,6 +243,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimCertificateJobRequest,
     ) -> Result<Option<ClaimedCertificateJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_CERTIFICATE_JOB)
             .bind(&req.baseline_id)
@@ -393,6 +399,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimModuleBuildJobRequest,
     ) -> Result<Option<ClaimedModuleBuildJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_MODULE_BUILD_JOB)
             .bind(&req.backend)
@@ -507,7 +516,7 @@ WHERE worker_id = $1";
 const CLAIM_VERIFICATION_JOB: &str = "
 WITH candidate AS (
     SELECT job_id
-    FROM verification_jobs
+    FROM verification_jobs AS job
     WHERE status = 'QUEUED'
       AND backend = $1
       AND (cardinality($2::text[]) = 0 OR kind = ANY($2))
@@ -515,6 +524,21 @@ WITH candidate AS (
       AND (cardinality($4::text[]) = 0 OR memory_tier = ANY($4))
       AND (expires_at IS NULL OR expires_at > $5)
       AND (affinity_until IS NULL OR affinity_until <= $5 OR preferred_member_id = $6)
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers AS worker
+          CROSS JOIN LATERAL (SELECT CASE
+              WHEN job.kind = 'L2' THEN '$.L2'
+              WHEN job.requires_mathlib <> 0 AND job.backend = 'lean' THEN '$.L1_MATHLIB'
+              ELSE '$.L1' END AS path) probe
+          WHERE worker.worker_id = $7
+            AND (worker.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(worker.selfcheck_state, probe.path || '.ok') = 1
+                AND pm_json_num(worker.selfcheck_state, probe.path || '.due_at') > $5
+                AND (job.kind <> 'L2' OR job.requires_mathlib = 0 OR job.backend = 'mock'
+                     OR EXISTS(SELECT 1 FROM pm_json_each(worker.selfcheck_state, '$.L2.environment.imports')
+                               WHERE value = 'Mathlib'))
+            ))
+      )
     ORDER BY priority DESC, created_at ASC, seq ASC
     FOR UPDATE SKIP LOCKED
     LIMIT 1
@@ -622,6 +646,13 @@ WITH candidate AS (
       ON a.token_hash = $3 AND a.worker_id = $2 AND a.baseline_id = c.baseline_id
       AND a.member_id = $6 AND a.tier = 'heavy' AND a.expires_at > $7
     WHERE c.status = 'QUEUED'
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers w WHERE w.worker_id = $2
+            AND (w.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(w.selfcheck_state, '$.CERTIFICATE.ok') = 1
+                AND pm_json_num(w.selfcheck_state, '$.CERTIFICATE.due_at') > $7
+            ))
+      )
       AND c.baseline_id = $1
       AND t.merged_source IS NOT NULL
       AND encode(sha256(convert_to(t.merged_source, 'UTF8')), 'hex') = c.source_sha256
@@ -722,6 +753,13 @@ WITH candidate AS (
     SELECT build_key
     FROM module_build_jobs
     WHERE status = 'QUEUED'
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers w WHERE w.worker_id = $3
+            AND (w.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(w.selfcheck_state, '$.L1.ok') = 1
+                AND pm_json_num(w.selfcheck_state, '$.L1.due_at') > $5
+            ))
+      )
       AND backend = $1
       AND ($2::text IS NULL OR baseline_id = $2)
       AND (assigned_worker IS NULL OR assigned_worker = $3)
