@@ -133,7 +133,12 @@ async fn exercise_reclaim_race(pool: &PgPoolHandle, repo: &PgRepositories, compl
         .unwrap();
 }
 
-async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
+async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories, agree: bool) {
+    let job_id = if agree {
+        "quorum_agree"
+    } else {
+        "quorum_conflict"
+    };
     {
         let mut tx = pool.begin_read_write().await.unwrap();
         for (worker, member) in [
@@ -142,7 +147,7 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
         ] {
             sqlx::query(
                 "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
-                 VALUES ($1, 1, $2, 'lean', 1, 100.0)",
+                 VALUES ($1, 1, $2, 'lean', 1, 100.0) ON CONFLICT(worker_id) DO NOTHING",
             )
             .bind(worker)
             .bind(member)
@@ -152,8 +157,10 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
         }
         sqlx::query(
             "INSERT INTO verification_jobs(job_id,kind,backend,status,source,created_at,required_replicas,max_attempts)
-             VALUES ('quorum_job','AXIOMS','lean','QUEUED','theorem quorum : True := by trivial',100.0,2,2)",
+             VALUES ($1,'AXIOMS','lean','QUEUED','theorem quorum : True := by trivial',100.0,2,$2)",
         )
+        .bind(job_id)
+        .bind(if agree { 3 } else { 2 })
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -163,6 +170,7 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
     let first = repo
         .claim_verification_job(&ClaimVerificationJobRequest {
             worker_id: "quorum-worker-1".into(),
+            caller_trusted: true,
             worker_member_id: Some("quorum-member-1".into()),
             backend: "lean".into(),
             kinds: vec!["AXIOMS".into()],
@@ -173,6 +181,39 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
         .await
         .unwrap()
         .unwrap();
+    if agree {
+        repo.complete_verification_job(&CompleteVerificationJobRequest {
+            job_id: first.job_id.clone(),
+            worker_id: first.worker_id.clone(),
+            lease_epoch: first.lease_epoch,
+            terminal_status: VerificationTerminalStatus::Requeue,
+            result_json: Some(r#"{"ok":false}"#.into()),
+            completion_digest: Some("prior-transport".into()),
+            execution_class: Some("TRANSPORT".into()),
+            retryable: Some(true),
+            counts_toward_job_outcome: Some(false),
+            now: 101.25,
+        })
+        .await
+        .unwrap();
+    }
+    let first = if agree {
+        repo.claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "quorum-worker-1".into(),
+            caller_trusted: true,
+            worker_member_id: Some("quorum-member-1".into()),
+            backend: "lean".into(),
+            kinds: vec!["AXIOMS".into()],
+            lease_ttl_seconds: 60.0,
+            now: 101.5,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    } else {
+        first
+    };
     repo.complete_verification_job(&CompleteVerificationJobRequest {
         job_id: first.job_id.clone(),
         worker_id: first.worker_id.clone(),
@@ -191,8 +232,9 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
     let first_vote = sqlx::query(
         "SELECT status, source, jsonb_array_length(replicas::jsonb) AS votes,
                 jsonb_array_length(replica_members::jsonb) AS members
-         FROM verification_jobs WHERE job_id = 'quorum_job'",
+         FROM verification_jobs WHERE job_id = $1",
     )
+    .bind(job_id)
     .fetch_one(pool.pool())
     .await
     .unwrap();
@@ -217,6 +259,7 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
     assert!(repo
         .claim_verification_job(&ClaimVerificationJobRequest {
             worker_id: "quorum-worker-1".into(),
+            caller_trusted: true,
             worker_member_id: Some("quorum-member-1".into()),
             backend: "lean".into(),
             kinds: vec!["AXIOMS".into()],
@@ -231,6 +274,7 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
     let second = repo
         .claim_verification_job(&ClaimVerificationJobRequest {
             worker_id: "quorum-worker-2".into(),
+            caller_trusted: true,
             worker_member_id: Some("quorum-member-2".into()),
             backend: "lean".into(),
             kinds: vec!["AXIOMS".into()],
@@ -258,6 +302,7 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
     let second = repo
         .claim_verification_job(&ClaimVerificationJobRequest {
             worker_id: "quorum-worker-2".into(),
+            caller_trusted: true,
             worker_member_id: Some("quorum-member-2".into()),
             backend: "lean".into(),
             kinds: vec!["AXIOMS".into()],
@@ -268,14 +313,21 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(second.attempts, 3);
+    assert_eq!(second.attempts, if agree { 4 } else { 3 });
     let competing_votes = [
         CompleteVerificationJobRequest {
             job_id: second.job_id.clone(),
             worker_id: second.worker_id.clone(),
             lease_epoch: second.lease_epoch,
             terminal_status: VerificationTerminalStatus::Done,
-            result_json: Some(r#"{"ok":true,"verifiable_fact":"different fact"}"#.into()),
+            result_json: Some(
+                if agree {
+                    r#"{"ok":true,"duration_ms":42}"#
+                } else {
+                    r#"{"ok":true,"artifact_sha256":"other"}"#
+                }
+                .into(),
+            ),
             completion_digest: Some("digest-b".into()),
             execution_class: Some("LEAN_DIAG".into()),
             retryable: Some(false),
@@ -286,8 +338,19 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
             job_id: second.job_id.clone(),
             worker_id: second.worker_id.clone(),
             lease_epoch: second.lease_epoch,
-            terminal_status: VerificationTerminalStatus::Failed,
-            result_json: Some(r#"{"ok":false}"#.into()),
+            terminal_status: if agree {
+                VerificationTerminalStatus::Done
+            } else {
+                VerificationTerminalStatus::Failed
+            },
+            result_json: Some(
+                if agree {
+                    r#"{"ok":true,"duration_ms":90}"#
+                } else {
+                    r#"{"ok":false}"#
+                }
+                .into(),
+            ),
             completion_digest: Some("digest-c".into()),
             execution_class: Some("LEAN_DIAG".into()),
             retryable: Some(false),
@@ -314,13 +377,17 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
     let conflict = sqlx::query(
         "SELECT status, quorum_conflict, jsonb_array_length(replicas::jsonb) AS votes,
                 jsonb_array_length(replica_members::jsonb) AS members
-         FROM verification_jobs WHERE job_id = 'quorum_job'",
+         FROM verification_jobs WHERE job_id = $1",
     )
+    .bind(job_id)
     .fetch_one(pool.pool())
     .await
     .unwrap();
-    assert_eq!(conflict.get::<String, _>("status"), "FAILED");
-    assert_eq!(conflict.get::<i32, _>("quorum_conflict"), 1);
+    assert_eq!(
+        conflict.get::<String, _>("status"),
+        if agree { "DONE" } else { "FAILED" }
+    );
+    assert_eq!(conflict.get::<i32, _>("quorum_conflict"), i32::from(!agree));
     assert_eq!(conflict.get::<i32, _>("votes"), 2);
     assert_eq!(conflict.get::<i32, _>("members"), 2);
     let conflict_count: i64 =
@@ -419,7 +486,8 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         tx.commit().await.unwrap();
     }
 
-    exercise_pg_quorum(&pool, &repo).await;
+    exercise_pg_quorum(&pool, &repo, false).await;
+    exercise_pg_quorum(&pool, &repo, true).await;
 
     // 1. 8x20 concurrent FOR UPDATE SKIP LOCKED contention test.
     let mut set = JoinSet::new();
@@ -431,6 +499,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             for _ in 0..20 {
                 let job = repo
                     .claim_verification_job(&ClaimVerificationJobRequest {
+                        caller_trusted: true,
                         instance_id: None,
                         worker_id: worker_id.clone(),
                         worker_member_id: Some("ada".into()),
@@ -460,6 +529,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     // Queue is now drained.
     assert!(repo
         .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
             instance_id: None,
             worker_id: "worker-0".into(),
             backend: "lean".into(),
@@ -549,6 +619,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     assert_eq!(requeued, ("QUEUED".into(), None));
     let reclaimed = repo
         .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
             worker_id: sample_worker.clone(),
             worker_member_id: Some("ada".into()),
             backend: "lean".into(),
@@ -717,6 +788,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     };
     let old_instance = Some("a".repeat(32));
     let verification_claim = ClaimVerificationJobRequest {
+        caller_trusted: true,
         instance_id: old_instance.clone(),
         worker_id: "worker-0".into(),
         worker_member_id: Some("ada".into()),
@@ -1411,4 +1483,143 @@ async fn postgres_phase2_queue_and_bench_contract() {
         .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_claim_respects_trust_tier() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping trust-tier claim contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("pm_tt_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let dsn_for_task = dsn.clone();
+    let schema_for_task = schema.clone();
+    let result = tokio::spawn(async move {
+        bootstrap_schema(&dsn_for_task, &schema_for_task);
+        exercise_trust_tier_claim(&dsn_for_task, &schema_for_task).await;
+        eprintln!("Verified trust-tier claim gating ({schema_for_task})");
+    })
+    .await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+async fn exercise_trust_tier_claim(dsn: &str, schema: &str) {
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(dsn).with_schema(schema)
+    })
+    .await
+    .unwrap();
+    let channel = queue_channel_for_schema(Some(schema));
+    let repo = PgRepositories::new(pool.clone()).with_notify_channel(channel.clone());
+
+    {
+        let mut tx = pool.begin_read_write().await.unwrap();
+        sqlx::query(
+            "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+             VALUES ('t-tt', 'Demo.TrustTier', 'True', '[]', 'lean')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes(task_id, node_id, status, statement, imports)
+             VALUES ('t-tt', 'n-tt', 'OPEN', 'True', '[]')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
+             VALUES ('w-trusted', 1, 'ada', 'lean', 8, 100.0),
+                    ('w-draft', 0, 'bob', 'lean', 8, 100.0)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at,
+             priority, task_id, node_id, allowed_imports, audit_target, trust_tier)
+             VALUES ('vj-auth', 'L1', 'lean', 'QUEUED', 'theorem x : True := trivial', 100.0,
+                     5, 't-tt', 'n-tt', '[\"Init\"]', 'x', 'AUTHORITATIVE'),
+                    ('vj-draft', 'L1', 'lean', 'QUEUED', 'theorem y : True := trivial', 99.0,
+                     5, 't-tt', 'n-tt', '[\"Init\"]', 'y', 'DRAFT')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Untrusted worker: only the DRAFT-tier job is claimable.
+    let draft = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
+            worker_id: "w-draft".into(),
+            worker_member_id: Some("bob".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("untrusted worker must still claim DRAFT-tier jobs");
+    assert_eq!(draft.job_id, "vj-draft");
+    assert!(
+        repo.claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
+            worker_id: "w-draft".into(),
+            worker_member_id: Some("bob".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "untrusted worker must not claim AUTHORITATIVE-tier jobs"
+    );
+
+    // Trusted worker: the AUTHORITATIVE job remains claimable.
+    let auth = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
+            worker_id: "w-trusted".into(),
+            worker_member_id: Some("ada".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("trusted worker must claim AUTHORITATIVE-tier jobs");
+    assert_eq!(auth.job_id, "vj-auth");
+    pool.close().await;
 }
