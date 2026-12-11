@@ -694,8 +694,11 @@ class VerifierWorker:
             errors.append("backend (must be lean or mock)")
         if "source" in job and not isinstance(job["source"], str):
             errors.append("source (must be text)")
-        if "allowed_imports" in job and not isinstance(job["allowed_imports"], (list, tuple, set)):
-            errors.append("allowed_imports (must be a list)")
+        if "allowed_imports" in job:
+            if not isinstance(job["allowed_imports"], (list, tuple, set)):
+                errors.append("allowed_imports (must be a list)")
+            elif any(not isinstance(item, str) for item in job["allowed_imports"]):
+                errors.append("allowed_imports (must contain only strings)")
         for field in ("target_module", "expected_signature"):
             if field in job and job[field] is not None and not isinstance(job[field], str):
                 errors.append(f"{field} (must be text or null)")
@@ -704,6 +707,10 @@ class VerifierWorker:
         if kind == "AXIOMS" and "audit_target" in job and (
                 not isinstance(job["audit_target"], str) or not job["audit_target"].strip()):
             errors.append("audit_target (must be a non-empty string)")
+        remaining = job.get("remaining_seconds")
+        if remaining is not None and (type(remaining) not in (int, float)
+                                      or not 0 <= remaining <= threading.TIMEOUT_MAX):
+            errors.append("remaining_seconds (must be a non-negative, supported timeout or null)")
 
         # Overlay metadata is optional only when no profile was negotiated.  If
         # a profile is present, all lists consumed by ``_job_overlays`` must be
@@ -715,6 +722,24 @@ class VerifierWorker:
                 elif not isinstance(job[field], (list, tuple, set)):
                     errors.append(f"{field} (must be a list)")
         return list(dict.fromkeys(errors))
+
+    @staticmethod
+    def _claim_wire_errors(job, *, certificate=False, build=False):
+        """Check ownership before logging, constructing paths, or starting a lease."""
+        if not isinstance(job, dict):
+            return ["job must be an object"]
+        errors = []
+        identity = "task_id" if certificate else ("build_key" if build else "job_id")
+        if not isinstance(job.get(identity), str) or not job[identity].strip():
+            errors.append(identity + " (must be a non-empty string)")
+        for field in ("lease_epoch", "merge_version") if certificate else ("lease_epoch",):
+            if type(job.get(field)) is not int or job[field] < 0:
+                errors.append(field + " (must be a non-negative integer)")
+        ttl = job.get("lease_ttl")
+        # The bound also excludes NaN/infinity and avoids overflowing Event.wait.
+        if type(ttl) not in (int, float) or not 0 < ttl <= threading.TIMEOUT_MAX:
+            errors.append("lease_ttl (must be a positive, supported timeout)")
+        return errors
 
     def _wire_failure(self, errors):
         detail = ", ".join(errors)
@@ -856,12 +881,20 @@ class VerifierWorker:
         claim_started = time.monotonic()
         try:
             if tier == "heavy" and claim_id is None and certificate_allowed:
-                job = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant, **generation))["job"]
+                response = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant, **generation))
+                if not isinstance(response, dict) or "job" not in response:
+                    LOG.warning("Ignoring malformed certificate claim response")
+                    return False
+                job = response["job"]
                 certificate_job = job is not None
                 wait_seconds = min(wait_seconds, 5)
             if job is None and build_allowed and claim_id is None:
-                job = self._post("builds/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                                                      wait_seconds=0, **generation), timeout=10)["build"]
+                response = self._post("builds/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
+                                                               wait_seconds=0, **generation), timeout=10)
+                if not isinstance(response, dict) or "build" not in response:
+                    LOG.warning("Ignoring malformed build claim response")
+                    return False
+                job = response["build"]
                 build_job = job is not None
             if job is None:
                 if not kinds:
@@ -873,6 +906,10 @@ class VerifierWorker:
                                       kinds=kinds, classes=list(self.classes), wait_seconds=wait_seconds,
                                       only_own=self.only_own, claim_id=claim_id, **grant, **generation),
                                       timeout=wait_seconds + 10)
+                if not isinstance(response, dict) or "job" not in response:
+                    self._claim_ids.value = None
+                    LOG.warning("Ignoring malformed verification claim response")
+                    return False
                 job = response["job"]
                 until = response.get("cooldown_until")
                 with self._lock:
@@ -899,6 +936,11 @@ class VerifierWorker:
         if job is None:
             return False
         queue_kind = "certificate" if certificate_job else ("module_build" if build_job else "verification")
+        if errors := self._claim_wire_errors(job, certificate=certificate_job, build=build_job):
+            # Without usable ownership no receipt or heartbeat can be addressed
+            # safely. Let the Host reclaim its lease and keep this slot alive.
+            LOG.warning("Ignoring malformed %s claim: %s", queue_kind, ", ".join(errors))
+            return False
         if is_checkpoint_enabled():
             wire_flags = []
             if certificate_job and not job.get("source"):
@@ -952,8 +994,7 @@ class VerifierWorker:
             elif certificate_job:
                 completion = self._certificate_result(job)
             else:
-                with compile_lease(lease_lost, job.get("remaining_seconds")):
-                    completion = self._verification_result(job)
+                completion = self._verification_result(job, lease_lost)
             if lease_lost.is_set():
                 if is_checkpoint_enabled():
                     emit_checkpoint(
@@ -1047,7 +1088,7 @@ class VerifierWorker:
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return {"ok": False, "diagnostic": (str(exc) or type(exc).__name__).encode()[:8192].decode(errors="ignore")}
 
-    def _verification_result(self, job):
+    def _verification_result(self, job, lease_lost=None):
         if errors := self._job_wire_errors(job):
             result = self._wire_failure(errors)
             is_wire_object = isinstance(job, dict)
@@ -1065,7 +1106,10 @@ class VerifierWorker:
         memory = sample_memory() if self.verifier.backend == "lean" else None
         confirmed = None
         try:
-            result = self._execute(job)
+            with ExitStack() as stack:
+                if lease_lost is not None:
+                    stack.enter_context(compile_lease(lease_lost, job.get("remaining_seconds")))
+                result = self._execute(job)
             confirmed = job.get("_environment_confirmed")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             backend = "docker" if job["kind"] == "L2" else self.verifier.backend

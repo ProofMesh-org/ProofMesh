@@ -173,6 +173,170 @@ def test_worker_non_object_wire_returns_retryable_transport_receipt():
     assert "job must be an object" in result["diagnostic"]
 
 
+def _leased_verification_job():
+    return {
+        "job_id": "job-1",
+        "lease_epoch": 1,
+        "lease_ttl": 60,
+        "kind": "L1",
+        "backend": "mock",
+        "source": "theorem goal : True := by trivial\n",
+        "target_module": None,
+        "expected_signature": "theorem goal : True",
+        "allow_sorry": False,
+        "allowed_imports": [],
+        "supports_failure_provenance": True,
+        "supports_execution_classes": True,
+    }
+
+
+@pytest.fixture
+def claim_worker(monkeypatch):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    responses, posts = [], []
+
+    def post(path, payload, timeout=10):
+        posts.append((path, payload))
+        if path == "jobs/claim":
+            return responses.pop(0)
+        assert path == "jobs/job-1/complete"
+        return {}
+
+    def unexpected_execution(job):
+        pytest.fail("malformed wire job reached compiler execution")
+
+    monkeypatch.setattr(worker, "_post", post)
+    monkeypatch.setattr(worker, "_execute", unexpected_execution)
+    return worker, responses, posts
+
+
+@pytest.mark.parametrize("field", ["job_id", "lease_epoch", "lease_ttl"])
+def test_run_once_discards_claim_without_lease_fields(claim_worker, field):
+    worker, responses, posts = claim_worker
+    job = _leased_verification_job()
+    del job[field]
+    responses.extend([{"job": job}, {"job": None}])
+    assert worker.run_once() is False
+    assert worker.run_once() is False
+    assert [path for path, _ in posts] == ["jobs/claim", "jobs/claim"]
+    assert worker._active == worker._in_flight == 0
+    assert worker._claim_ids.value is None
+
+
+@pytest.mark.parametrize("job", [False, 1, "bad job", [], ["bad job"]])
+def test_run_once_discards_non_object_job(claim_worker, job):
+    worker, responses, posts = claim_worker
+    responses.extend([{"job": job}, {"job": None}])
+    assert worker.run_once() is False
+    assert worker.run_once() is False
+    assert [path for path, _ in posts] == ["jobs/claim", "jobs/claim"]
+    assert worker._active == worker._in_flight == 0
+
+
+@pytest.mark.parametrize("response", [None, False, 1, "bad response", [], {}])
+def test_run_once_discards_invalid_claim_response(claim_worker, response):
+    worker, responses, posts = claim_worker
+    responses.extend([response, {"job": None}])
+    assert worker.run_once() is False
+    assert worker.run_once() is False
+    assert [path for path, _ in posts] == ["jobs/claim", "jobs/claim"]
+    assert worker._active == worker._in_flight == 0
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("job_id", None), ("job_id", ""), ("job_id", 1),
+    ("lease_epoch", None), ("lease_epoch", "1"),
+    ("lease_epoch", True), ("lease_epoch", -1),
+    ("lease_ttl", None), ("lease_ttl", "60"), ("lease_ttl", True),
+    ("lease_ttl", 0), ("lease_ttl", -1),
+    ("lease_ttl", float("inf")), ("lease_ttl", float("nan")),
+    ("lease_ttl", 10 ** 1000),
+])
+def test_run_once_discards_unusable_lease(claim_worker, field, value):
+    worker, responses, posts = claim_worker
+    job = {**_leased_verification_job(), field: value}
+    responses.append({"job": job})
+    assert worker.run_once() is False
+    assert [path for path, _ in posts] == ["jobs/claim"]
+    assert worker._active == worker._in_flight == 0
+
+
+@pytest.mark.parametrize("imports", [None, "Mathlib", [None], [1], [{}], [[]], ["Mathlib", None]])
+def test_run_once_returns_transport_for_malformed_imports(claim_worker, imports):
+    worker, responses, posts = claim_worker
+    responses.append({"job": {**_leased_verification_job(), "allowed_imports": imports}})
+    assert worker.run_once() is True
+    path, completion = posts[-1]
+    assert path == "jobs/job-1/complete"
+    assert completion["lease_epoch"] == 1
+    result = completion["result"]
+    assert result["execution_class"] == "TRANSPORT"
+    assert result["retryable"] is True
+    assert result["counts_toward_job_outcome"] is False
+    assert result["compiler_checked"] is False
+    assert "allowed_imports" in result["diagnostic"]
+    assert worker._active == worker._in_flight == 0
+
+
+@pytest.mark.parametrize(("kind", "field"), [("L1", "allowed_imports"), ("AXIOMS", "audit_target")])
+def test_run_once_returns_transport_for_missing_verification_input(claim_worker, kind, field):
+    worker, responses, posts = claim_worker
+    job = {**_leased_verification_job(), "kind": kind, "audit_target": "goal"}
+    del job[field]
+    responses.append({"job": job})
+    assert worker.run_once() is True
+    result = posts[-1][1]["result"]
+    assert result["execution_class"] == "TRANSPORT"
+    assert result["compiler_checked"] is False
+    assert field in result["diagnostic"]
+
+
+@pytest.mark.parametrize("remaining", ["60", True, [], {}, -1, float("inf"), float("nan"), 10 ** 1000])
+def test_run_once_returns_transport_for_malformed_budget(claim_worker, remaining):
+    worker, responses, posts = claim_worker
+    job = {**_leased_verification_job(), "remaining_seconds": remaining}
+    responses.extend([{"job": job}, {"job": None}])
+    assert worker.run_once() is True
+    result = posts[-1][1]["result"]
+    assert result["execution_class"] == "TRANSPORT"
+    assert result["counts_toward_job_outcome"] is False
+    assert result["compiler_checked"] is False
+    assert "remaining_seconds" in result["diagnostic"]
+    assert worker.run_once() is False
+    assert worker._active == worker._in_flight == 0
+
+
+@pytest.mark.parametrize(("queue", "identity", "result_method"), [
+    ("jobs", "job_id", "_verification_result"),
+    ("certificates", "task_id", "_certificate_result"),
+    ("builds", "build_key", "_module_build_result"),
+])
+def test_run_once_preserves_valid_claim_routing(monkeypatch, queue, identity, result_method):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    monkeypatch.setattr(worker, "_claim_session", lambda: ({}, "heavy" if queue == "certificates" else "basic"))
+    worker.build_enabled = queue == "builds"
+    job = {identity: "leased-1", "lease_epoch": 1, "lease_ttl": 60, "merge_version": 2}
+    result = {"test_result": True}
+    monkeypatch.setattr(worker, result_method, lambda job, *args: result)
+    posts = []
+
+    def post(path, payload, timeout=10):
+        posts.append((path, payload))
+        if path == queue + "/claim":
+            return {"build" if queue == "builds" else "job": job}
+        assert path == queue + "/leased-1/complete"
+        return {}
+
+    monkeypatch.setattr(worker, "_post", post)
+    assert worker.run_once() is True
+    assert [path for path, _ in posts] == [queue + "/claim", queue + "/leased-1/complete"]
+    ownership = {"worker_id": worker.worker_id, "lease_epoch": 1}
+    if queue == "certificates":
+        ownership["merge_version"] = 2
+    assert posts[-1][1] == {**ownership, **result}
+    assert worker._active == worker._in_flight == 0
+
+
 def test_repo_gates_rust_layers_and_verifier_image():
     for cmd in (
         [sys.executable, str(ROOT / "scripts" / "check_rust_layers.py")],
