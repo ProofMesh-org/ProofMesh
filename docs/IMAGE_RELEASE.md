@@ -20,13 +20,14 @@
 
 ## 发布参与者的一键安装镜像
 
-将本工作流合入 `main` 后，在 Engine 仓库执行：
+在包含发布工作流的 Engine 提交上创建唯一的镜像版本标签，然后推送该标签：
 
 ```sh
-gh workflow run images.yml --ref main -f runtime_tier=basic -f publish=true
+git tag verifier-image-v1-YYYYMMDD.N
+git push origin verifier-image-v1-YYYYMMDD.N
 ```
 
-保留默认 Goldbach 项目和分支。工作流为官方 basic 镜像设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。首次发布后在 GHCR 将包可见性设为 Public，并在没有 GHCR 登录信息的机器上验收：
+工作流固定同一个 Goldbach 提交，用原生 amd64 和 arm64 runner 构建 basic 镜像，再设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。首次发布后在 GHCR 将包可见性设为 Public，并在没有 GHCR 登录信息的机器上验收：
 
 ```sh
 docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
