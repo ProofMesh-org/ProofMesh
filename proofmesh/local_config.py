@@ -45,6 +45,26 @@ def write_private_json(path, changes):
     write_atomic_json(path, changes)
 
 
+def atomic_write(path, content, *, replace=True):
+    # mkstemp creates a private file. Publish only after writing and closing it.
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            # os.fchmod is POSIX-only: on Windows the attribute does not exist at all,
+            # which made every CLI path raise AttributeError. mkstemp already hands back
+            # a 0600 file on POSIX, and Windows has no descriptor-level mode to set, so
+            # only tighten where the call exists.
+            if hasattr(os, "fchmod"):
+                os.fchmod(out.fileno(), 0o600)
+            out.write(content)
+        if replace:
+            os.replace(temp, path)
+        else:
+            os.link(temp, path)  # Atomic no-clobber, including concurrent invocations.
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
 def write_atomic_json(path, changes, *, prepare=None):
     temp = None
     try:

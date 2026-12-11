@@ -30,7 +30,7 @@ from .http_transport import build_opener
 from .admission import AdmissionPolicy, deprecation_warning, validate_host_url
 from .capacity import MemoryPressure, sample_memory
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
-from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options, add_local_options,
+from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options, add_local_options, atomic_write,
                            load_verifier_config, resolve_local_paths)
 from .redirect import NoRedirect
 from . import goldbach
@@ -1102,22 +1102,6 @@ class VerifierWorker:
 
     def __exit__(self, *exc):
         self.stop()
-
-
-def atomic_write(path, content, *, replace=True):
-    import tempfile
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            if hasattr(os, "fchmod"):
-                os.fchmod(stream.fileno(), 0o600)
-            stream.write(content)
-        if replace:
-            os.replace(temporary, path)
-        else:
-            os.link(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 def request_host_json(url, token, path):
