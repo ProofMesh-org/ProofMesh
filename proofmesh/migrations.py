@@ -218,13 +218,13 @@ CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
         INSERT INTO contribution_sessions(task_id,node_id,node_version,lease_epoch,
             agent_id,member_key,model_id,model_family,harness,harness_version,started_at,last_activity_at)
         SELECT n.task_id,n.node_id,n.version,n.lease_epoch,n.claimed_by,
-            split_part(btrim(n.claimed_by), ':', 1),n.model_id,
+            btrim(split_part(n.claimed_by, ':', 1)),COALESCE(n.model_id,'unknown'),
             COALESCE(NULLIF(n.model_family,''),'unknown'),COALESCE(NULLIF(n.harness,''),'unknown'),
             COALESCE(NULLIF(n.harness_version,''),'unknown'),
             LEAST(EXTRACT(EPOCH FROM clock_timestamp()),n.lease_expires_at),
             LEAST(EXTRACT(EPOCH FROM clock_timestamp()),n.lease_expires_at)
         FROM nodes n
-        WHERE n.status='LEASED' AND NOT EXISTS (
+        WHERE n.status='LEASED' AND n.claimed_by IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM contribution_sessions s WHERE s.node_id=n.node_id
               AND s.lease_epoch=n.lease_epoch AND s.outcome='ACTIVE'
         );
