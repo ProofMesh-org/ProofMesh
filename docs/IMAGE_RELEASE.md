@@ -44,7 +44,7 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 
 ### 前提
 
-- **版本兼容**：参与者镜像要与团队 Host 处于兼容的版本线——自检 schema 与 Worker 版本门槛不一致时，心跳或认领会被 Host 拒绝（见 [ProofMesh#481](https://github.com/ProofMesh-org/ProofMesh/issues/481)）。接入前与团队 Host 管理员确认镜像版本受支持。
+- **版本兼容**：`participant-v1` 只能接入 Rust `pm-host` 发布线（3.0.0 起，含 `dev`），不能接入 2.14.0 的旧 Python Host；判据、拒绝症状与升级/回滚步骤见 [Host 版本兼容](#host-版本兼容)（背景见 [ProofMesh#481](https://github.com/ProofMesh-org/ProofMesh/issues/481)）。
 - **令牌与 URL**：参与者经团队对外域名下的加入页与安装入口登录，获取 verifier 设备令牌并记下团队 Host 的 URL。安装向导与设备登录客户端由 [proofmesh-client](https://github.com/ProofMesh-org/proofmesh-client) 维护，成员侧说明见 [MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)。
 
 ### 一键运行
@@ -93,6 +93,34 @@ docker run --rm --env-file <含 PROOFMESH_TOKEN 的环境文件> \
 | `--selfcheck-interval` | Lean 自检间隔秒数，`0` 关闭 |
 
 完整参数以 `proofmesh/worker.py` 的 `worker_parser()` 或 `--help` 为准。
+
+### Host 版本兼容
+
+`participant-v1` 镜像内的 Worker 走独立 Worker 协议线（`protocol_version = 1`），自检结果按**恰好**下面 6 个字段上报：
+
+```text
+ok, execution_class, duration_ms, local_environment_id, lean_version, reported_toolchain
+```
+
+Host 侧对同一份测量做**精确字段匹配**。因此 Host 与 Worker 必须来自同一条发布线：Rust `pm-host`（3.0.0 起的发布线，含 `dev`）实现了这套协议与字段集；2.14.0 的 Python Host 仍只接受 `{ok, execution_class, duration_ms, image_id, lean_version}`，并按 `worker_version` 的 semver 判定 Lean 作业资格，会拒绝 `participant-v1`。
+
+不要用 `/api/health` 的 `version` 判断发布线——Rust Host 为兼容仍上报 `2.14.0`。看 `component`：值为 `pm-host` 表示 Rust Host；不是 `pm-host` 时按旧 Python Host 处理。拿不准就问 Host 管理员实际部署的是哪条线。
+
+旧 Python Host 上会出现两种拒绝，按顺序出现：
+
+| 现象 | 原因 | 处理 |
+| :--- | :--- | :--- |
+| 默认启动时心跳返回 HTTP 400 `invalid verifier self-check measurement` | Host 只接受 `image_id` 五字段，Worker 上报的是 `local_environment_id` + `reported_toolchain` 六字段 | 把 Host 升级到 `pm-host` 3.0.0+，或改用与 2.14.0 同线构建的镜像 |
+| 加 `--selfcheck-interval 0` 后心跳通过，`jobs/claim` 返回 HTTP 400 `Lean L1 requires a heartbeat from a v2.10.0 or newer worker` | 2.14.0 只看 `worker_version`；独立 Worker 报告 `0.1.0`，旧 Host 也不读 `capabilities.protocol_version` | 同上。`--selfcheck-interval 0` 只是跳过自检，不解除版本门槛，不是修复手段 |
+
+升级和回滚都要 Host 与 Worker 同步：自检字段是双向精确匹配，新 Host 配旧 Worker（或反过来）会在心跳阶段失败。回滚 Host 时同时换回对应发布线的镜像，不要把 `participant-v1` 留在旧 Host 上。
+
+发布 `participant-v1` 前，建议对目标 Host 做一次最小冒烟，失败即阻止发布：
+
+1. `curl -fsS https://<团队 Host>/api/health`，确认 `component` 为 `pm-host`；
+2. 用测试 `--worker-id` 启动一个 `participant-v1` 容器，确认心跳不再返回上面的 400；
+3. 观察 Worker 日志里的 `jobs/claim` 请求，确认没有 `v2.10.0 or newer worker` 的 400；
+4. 清理测试 Worker 记录。
 
 ### 准入与信任前提
 
