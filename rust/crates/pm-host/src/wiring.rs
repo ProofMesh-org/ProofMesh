@@ -3,6 +3,7 @@
 //! Only this module wires the layers together; `pm-router` never sees a
 //! database or an HTTP client.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -814,10 +815,24 @@ fn require_admin_role(auth: &AuthContext) -> Result<(), DomainError> {
     }
 }
 
-fn attach_prover_broadcasts(
+// A stopped instance has already released its lease. Give the optional feed
+// a short grace period without inheriting the pool or HTTP request timeout.
+const STOP_BROADCAST_BUDGET: Duration = Duration::from_millis(100);
+
+async fn attach_prover_broadcasts(
     mut pulse: ProverPulseResult,
-    feed: Result<Value, DomainError>,
+    feed: impl Future<Output = Result<Value, DomainError>>,
 ) -> Result<ProverPulseResult, DomainError> {
+    let feed = if pulse.stop {
+        match tokio::time::timeout(STOP_BROADCAST_BUDGET, feed).await {
+            Ok(feed) => feed,
+            Err(_) => Err(DomainError::ServiceUnavailable(
+                "prover broadcast time budget elapsed".into(),
+            )),
+        }
+    } else {
+        feed.await
+    };
     let feed = match feed {
         Ok(feed) => feed,
         Err(error) if pulse.stop => {
@@ -838,8 +853,8 @@ fn attach_prover_broadcasts(
 }
 
 #[cfg(test)]
-#[test]
-fn stopped_prover_keeps_committed_result_if_broadcasts_fail() {
+#[tokio::test]
+async fn stopped_prover_keeps_committed_result_if_broadcasts_fail_or_stall() {
     let pulse = ProverPulseResult {
         agent_id: "test-agent".into(),
         stop: true,
@@ -849,17 +864,44 @@ fn stopped_prover_keeps_committed_result_if_broadcasts_fail() {
     };
     let error = DomainError::ServiceUnavailable("broadcast query timed out".into());
     assert_eq!(
-        attach_prover_broadcasts(pulse.clone(), Err(error.clone())).unwrap(),
+        attach_prover_broadcasts(pulse.clone(), std::future::ready(Err(error.clone())))
+            .await
+            .unwrap(),
         pulse,
     );
+    assert_eq!(
+        attach_prover_broadcasts(pulse.clone(), std::future::pending())
+            .await
+            .unwrap(),
+        pulse,
+    );
+    let feed = serde_json::json!({"notices": [], "schedule": {"generation": 1}});
+    let stopped_pulse =
+        attach_prover_broadcasts(pulse.clone(), std::future::ready(Ok(feed.clone())))
+            .await
+            .unwrap();
+    assert_eq!(stopped_pulse.broadcasts, Some(feed.clone()));
+
     let running_pulse = ProverPulseResult {
         stop: false,
         ..pulse
     };
     assert_eq!(
-        attach_prover_broadcasts(running_pulse, Err(error.clone())).unwrap_err(),
+        attach_prover_broadcasts(
+            running_pulse.clone(),
+            std::future::ready(Err(error.clone()))
+        )
+        .await
+        .unwrap_err(),
         error,
     );
+    let running_pulse = attach_prover_broadcasts(running_pulse, async {
+        tokio::time::sleep(STOP_BROADCAST_BUDGET * 2).await;
+        Ok(feed.clone())
+    })
+    .await
+    .unwrap();
+    assert_eq!(running_pulse.broadcasts, Some(feed));
 }
 
 #[async_trait]
@@ -937,12 +979,9 @@ where
     ) -> Result<ProverPulseResult, DomainError> {
         let session_hash = sha256_hex(session_token);
         let result = self.provers.pulse(&session_hash, disconnect, now).await?;
-        let feed = self
-            .registry
-            .live
-            .prover_broadcasts(&result.agent_id, now)
-            .await;
-        attach_prover_broadcasts(result, feed)
+        let agent_id = result.agent_id.clone();
+        let feed = self.registry.live.prover_broadcasts(&agent_id, now);
+        attach_prover_broadcasts(result, feed).await
     }
 
     async fn list_invites(
