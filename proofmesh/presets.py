@@ -8,17 +8,24 @@ that stays an explicit opt-in).
 
 ``--print-command`` is the debug companion.  It renders the fully expanded command
 line of the process that is about to run, so an issue report, a systemd unit or a
-container command can reproduce the same configuration.  Credentials are redacted.
+container command can reproduce the same configuration.  Credentials are redacted:
+a secret becomes a fixed placeholder, and a URL keeps its scheme, host, port, path
+and query but loses any userinfo.
 """
 
 import argparse
 import shlex
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 REDACTED = "REDACTED"
 
 # Options whose value must never reach a log, an issue report or a unit file.
 SECRET_DESTS = frozenset({"token", "db"})
+
+# Options that carry a URL.  ``https://user:pass@host`` puts a credential in the
+# URL itself, so the renderer replaces that part and leaves the rest untouched.
+URL_DESTS = frozenset({"url", "update_source"})
 
 WORKER_PRESETS = {
     # A contributor node: one compile at a time and no operator-only job classes
@@ -90,6 +97,41 @@ def _text(value):
     return str(value)
 
 
+def redact_url(value):
+    """Return ``value`` with any URL userinfo replaced by ``REDACTED``.
+
+    The scheme, host, port, path, query and fragment survive, so a rendered
+    command still describes the deployment.  A value without userinfo is returned
+    unchanged, byte for byte: a local ``--update-source`` directory, or an HTTPS
+    repository URL that carries no credentials, must stay replayable.
+    """
+    text = _text(value)
+    try:
+        parts = urlsplit(text)
+        if parts.username is None and parts.password is None:
+            return text
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        # Not a parseable URL.  If it still looks like it embeds userinfo, drop it
+        # wholesale rather than risk echoing a credential.
+        return REDACTED if "@" in text else text
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None:
+        host = f"{host}:{port}"
+    return urlunsplit((parts.scheme, f"{REDACTED}@{host}", parts.path, parts.query, parts.fragment))
+
+
+def _display(dest, value):
+    """Return one option's argv value with credentials removed."""
+    if dest in SECRET_DESTS:
+        return REDACTED
+    if dest in URL_DESTS:
+        return redact_url(value)
+    return _text(value)
+
+
 def _rendered(action, value, default):
     """Return the argv fragment for one option, or None when it is at its default."""
     if action.dest in ("help",) or action.help is argparse.SUPPRESS:
@@ -114,13 +156,17 @@ def _rendered(action, value, default):
             return None
         out = []
         for item in value:
-            out += [positive[0], REDACTED if action.dest in SECRET_DESTS else _text(item)]
+            out += [positive[0], _display(action.dest, item)]
         return out
-    return [positive[0], REDACTED if action.dest in SECRET_DESTS else _text(value)]
+    return [positive[0], _display(action.dest, value)]
 
 
 def render_command(parser, namespace, *, prog):
-    """Render the expanded command line of a parsed namespace as one string."""
+    """Render the expanded command line of a parsed namespace as one string.
+
+    The result is meant to be replayed by a shell and every credential in it is
+    redacted.
+    """
     parts = [prog]
     for action in actions(parser):
         fragment = _rendered(action, getattr(namespace, action.dest, None), action.default)

@@ -1131,6 +1131,17 @@ def main(argv=None):
     # expanded command without starting anything differently.
     apply_preset(parser, args, argv, WORKER_PRESETS, args.preset)
     if args.print_command:
+        # What --print-command writes is a log line, an issue report or a unit file,
+        # so the URL-bearing options are validated *before* anything is rendered: an
+        # invalid URL fails the run instead of being echoed.  The renderer also
+        # strips userinfo, which covers a URL that slipped past this check.
+        try:
+            if args.url is not None:
+                validate_host_url(args.url, secure_for="verifier admission" if args.admission else None)
+            if args.update_source is not None:
+                build_upgrade_spec(WORKER_VERSION, args.update_source)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         print(render_command(parser, args, prog="proofmesh verifier-worker"), file=sys.stderr)
     # Lean is the production backend; --dev-mock is the only way to ask for mock.
     # Normalize once, here, so no later config merge can silently re-enable mock.
