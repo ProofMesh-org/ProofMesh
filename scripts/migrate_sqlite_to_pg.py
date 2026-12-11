@@ -55,6 +55,7 @@ from proofmesh.pg import (
     validate_schema_name,
 )
 from proofmesh.schema import SCHEMA
+from proofmesh.schema.verification import BACKFILL_WORKER_OWNERS
 
 #: Tables owned by ProofMesh's migration framework and never copied/truncated.
 BOOKKEEPING_TABLES: frozenset[str] = frozenset({migrations.MIGRATION_TABLE})
@@ -1328,6 +1329,7 @@ def compute_table_checksum_sqlite(
     common_cols: tuple[str, ...],
     *,
     batch_size: int = 500,
+    source_query: str | None = None,
 ) -> tuple[int, str, tuple[str, ...]]:
     """Stream a SQLite table in canonical order and compute its SHA-256 digest."""
     order_cols, is_unique = choose_order_columns(table_spec, common_cols)
@@ -1337,7 +1339,8 @@ def compute_table_checksum_sqlite(
         if order_cols
         else ""
     )
-    sql = f"SELECT {select_cols} FROM {quote_ident(table_spec.name)}{order_clause}"
+    relation = f"({source_query})" if source_query else quote_ident(table_spec.name)
+    sql = f"SELECT {select_cols} FROM {relation}{order_clause}"
 
     def batches():
         cur = sq_conn.execute(sql)
@@ -1959,6 +1962,23 @@ def _bootstrap_pg_schema(pg_adapter) -> tuple[migrations.Migration, ...]:
     return applied
 
 
+def _expected_worker_owners(sqlite_tables: dict[str, SqliteTableInfo]) -> str:
+    """Project the source rows that should exist in PG after backfill."""
+    workers = sqlite_tables["verifier_workers"]
+    member = "member_id" if "member_id" in workers.columns else "NULL"
+    derived = f"SELECT worker_id, {member} AS member_id, NULL AS first_seen_at FROM verifier_workers"
+    owners = sqlite_tables.get("verifier_worker_owners")
+    if not owners or not owners.row_count:
+        return derived
+    owner_member = "member_id" if "member_id" in owners.columns else "NULL"
+    first_seen = "first_seen_at" if "first_seen_at" in owners.columns else "NULL"
+    return f"""SELECT worker_id, {owner_member} AS member_id, {first_seen} AS first_seen_at
+               FROM verifier_worker_owners
+               UNION ALL {derived}
+               WHERE NOT EXISTS (SELECT 1 FROM verifier_worker_owners o
+                   WHERE o.worker_id COLLATE BINARY = verifier_workers.worker_id)"""
+
+
 def _run_verification(
     sq_conn: sqlite3.Connection,
     pg_cur,
@@ -1983,11 +2003,24 @@ def _run_verification(
         }
         sidecar_extra_keys = sorted(k for k in sidecars if k not in sq_rt_keys)
 
-    for tname in diff.migrated_tables:
+    tables_to_verify = set(diff.migrated_tables)
+    workers = sqlite_tables.get("verifier_workers")
+    verify_backfill = workers is not None and workers.row_count > 0
+    if verify_backfill:
+        if "verifier_worker_owners" not in pg_schema.tables:
+            raise MigrationError("target PostgreSQL schema is missing verifier_worker_owners")
+        tables_to_verify.add("verifier_worker_owners")
+
+    for tname in sorted(tables_to_verify):
         tspec = pg_schema.tables[tname]
-        common_cols = diff.column_diffs[tname].common
+        source_query = None
+        if tname == "verifier_worker_owners" and verify_backfill:
+            common_cols = ("worker_id", "member_id", "first_seen_at")
+            source_query = _expected_worker_owners(sqlite_tables)
+        else:
+            common_cols = diff.column_diffs[tname].common
         sq_count, sq_sha, order_cols = compute_table_checksum_sqlite(
-            sq_conn, tspec, common_cols, batch_size=batch_size
+            sq_conn, tspec, common_cols, batch_size=batch_size, source_query=source_query
         )
         exclude_filter = None
         if tname == "runtime_settings" and sidecar_extra_keys:
@@ -2386,6 +2419,7 @@ def run_migration(
                         f"ALTER TABLE {quote_ident(tname)} ENABLE TRIGGER USER"
                     )
 
+                cur.execute(BACKFILL_WORKER_OWNERS)
                 sequences_reset = reset_pg_sequences(cur, pg_schema)
 
                 if sidecars:

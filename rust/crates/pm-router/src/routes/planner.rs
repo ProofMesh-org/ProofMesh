@@ -1,7 +1,8 @@
-//! Phase 4 Planner control-plane write routes:
+//! Planner control-plane routes:
 //! - `POST /api/tasks` (`201 Created`)
 //! - `POST /api/tasks/{task_id}/policy` (`200 OK`)
 //! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release}` (`200 OK`)
+//! - `GET /api/admin/goldbach/catalogue` (`200 OK`)
 //! - `POST /api/admin/goldbach/catalogue` (`201 Created`)
 //! - `POST /api/admin/goldbach/catalogue/{task_id}` (`200 OK`)
 //!
@@ -391,6 +392,28 @@ fn parse_create_task_input(
 /// `POST /api/tasks` -> `201 Created`.
 pub async fn create_task(State(state): State<AppState>, request: Request) -> Response {
     handle_create_task_inner(state, request, false).await
+}
+
+/// `GET /api/admin/goldbach/catalogue` -> `200 OK` (admin or Host token).
+pub async fn catalogue_get(State(state): State<AppState>, request: Request) -> Response {
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    let auth = match planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
+    }
+    match planner.goldbach_catalogue().await {
+        Ok(catalogue) => json_response(&json!(catalogue)),
+        Err(err) => ApiError::from(err).into_response(),
+    }
 }
 
 /// `POST /api/admin/goldbach/catalogue` -> `201 Created` (admin or Host token).

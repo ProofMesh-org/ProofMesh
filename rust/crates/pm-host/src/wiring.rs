@@ -17,7 +17,7 @@ use pm_domain::{
     ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
     ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
-    CreateTaskInput, DomainError, ForceReleaseNodeResult, HealthPolicyConfig,
+    CreateTaskInput, DomainError, ForceReleaseNodeResult, GoldbachCatalogue, HealthPolicyConfig,
     HeartbeatCertificateInput, PlannerActor, RuntimeInfo, SetNodeGuidanceResult,
     SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, TaskPolicyMetadata,
     TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
@@ -595,6 +595,10 @@ where
         now: f64,
     ) -> Result<AuthContext, DomainError> {
         self.auth.authenticate_strict(credentials, now).await
+    }
+
+    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
+        self.planner.goldbach_catalogue().await
     }
 
     async fn create_task(

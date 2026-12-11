@@ -220,7 +220,7 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 - Planner 可通过 `POST /api/tasks/<task_id>/nodes/<node_id>/guidance` 传入 `guidance`，或通过同一路径下的 `release` 传入可选 `reason` 回收租约。
 - `GET /api/leaderboard` 允许 Prover 和 Planner 读取全榜。CLI 使用 `proofmesh-client leaderboard --url "$BASE"`，可加 `--json`（本地 `proofmesh leaderboard --db` 离线模式已随 #387 退役）。
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
-- 邀请码兑换最多签发 `draft_verifier`。`trusted_verifier` 只能由管理员通过 `POST /api/admin/tokens/<token_id>/trust` 显式授予（`proofmesh tokens trust` 已随 #387 退役）；已入库的 `trusted_verifier` 令牌继续有效。
+- 兼容服务的邀请码兑换最多签发 `draft_verifier`。管理员可通过该服务的 `POST /api/admin/tokens/<token_id>/trust` 调整动态令牌的验证信任；已入库的 `trusted_verifier` 令牌继续有效。
 - `PROOFMESH_TOKENS_FILE` 指向的令牌文件在 POSIX 上必须为私有（原 `--tokens-file` 已随 #387 退役）（group/world 可访问会被拒绝并提示 `chmod 600`）；Windows 没有 POSIX 权限位，故跳过该检查。`PROOFMESH_TOKENS` 环境变量不做文件权限校验。容器部署需自行保证挂载后的权限位：Kubernetes Secret 卷默认 `0644`、Docker Swarm secret 默认 `0444`，都会被拒绝，需改用 `defaultMode`/`mode` 或改传 `PROOFMESH_TOKENS`。
 - 成员客户端仓的 `proofmesh-mcp-stdio --url http://127.0.0.1:8765/mcp` 把本地 stdio 会话逐条代理到远端 Host。stdio 与 Streamable HTTP 传输使用相同的 JSON-RPC 输入和输出。
 
@@ -355,11 +355,11 @@ Host 启用远程 L2 后（原 `--remote-l2` 开关未随 `pm-host` 保留），
 
 ### 自助邀请与动态身份
 
-邀请与令牌的文本 CLI（`proofmesh invite` / `proofmesh tokens`）已随 #387 退役。HTTP 管理入口位于 `/api/admin/invites`、`/api/admin/tokens`（登记见 [INTERFACE_CONTRACT.md](INTERFACE_CONTRACT.md) §2.3），接受已认证的 Admin 和无成员名的兼容单令牌 Planner。没有管理凭据的本地开发 Host 需要先用部署侧的静态名册（`PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE`）准备首枚邀请，原 `proofmesh invite --db` 的本地建码入口已随 #387 退役。HTTP 令牌列表包含 Host 加载的静态身份；直读数据库时只列动态身份。控制台通过片段 `/join#invite?code=…` 预填邀请码，随后从地址栏移除该片段参数。
+邀请与令牌的文本 CLI（`proofmesh invite` / `proofmesh tokens`）已随 [#387](https://github.com/ProofMesh-org/ProofMesh/pull/387) 退役。当前 Rust Host 将 `/api/admin/invites`、`/api/admin/tokens`、`POST /api/invites/redeem` 转发给 `PROOFMESH_FALLBACK_UPSTREAM` 指定的兼容服务；默认没有上游时返回 HTTP 404（`route_not_taken_over`）。兼容服务的管理入口接受已认证的 Admin 和无成员名的兼容单令牌 Planner。HTTP 令牌列表同时包含该服务加载的静态身份与数据库中的动态身份。纯 Rust 部署可使用静态名册配置成员，操作见[邀请与令牌运维说明](OPERATIONS_AND_DEPLOYMENT.md#两档自由组合邀请与令牌治理)。Web 加入页面通过片段 `/join#invite?code=…` 预填邀请码，随后从地址栏移除该片段参数。
 
-`POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。兑换请求上限 4096 字节，每个来源 IP 每 60 秒最多尝试 20 次。回环反代可用 `--trust-proxy-hops 1` 选择转发链最右地址，默认使用直连地址。Host 最多并发 128 个连接，套接字超时 30 秒。PostgreSQL 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
+兼容服务的 `POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。兑换请求上限 4096 字节，每个来源 IP 每 60 秒最多尝试 20 次。回环反代可用 `--trust-proxy-hops 1` 选择转发链最右地址，默认使用直连地址。Host 最多并发 128 个连接，套接字超时 30 秒。PostgreSQL 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
 
-每次请求先核对静态凭据，再查未吊销的动态令牌。作废邀请保留已签发身份，吊销个人令牌在下一次请求生效。首次签发动态令牌后，吊销最后一枚也会保留鉴权要求。房主可用本地数据库重新签发邀请。
+每次请求先核对静态凭据，再查未吊销的动态令牌。作废邀请保留已签发身份，吊销个人令牌在下一次请求生效。首次签发动态令牌后，吊销最后一枚也会保留鉴权要求。需要补发邀请时，由管理员通过兼容服务支持的团队 Web 或管理 HTTP API 签发。
 
 合并文件在导入和共享前置声明后定义私有命题 `proofMeshRootFrozenContract`。所有节点拼装完成后，Lean 用根定理常量检查该冻结类型。服务在写入证明、辅助声明和草稿前检查片段作用域及系统保留名。
 
