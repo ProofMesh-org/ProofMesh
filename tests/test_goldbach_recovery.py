@@ -141,7 +141,8 @@ def _http_error(url: str, code: int, reason: str) -> HTTPError:
 # ---------------------------------------------------------------------------
 
 
-def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("retry_case", ["automatic", "dead-claim", "dead-submit", "saved-receipt"])
+def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db, tmp_path, monkeypatch, retry_case):
     """远端接受上传后网络超时，重启后按官方状态对账成 accepted，全程只 claim/submit 一次。
 
     来源：``tests/test_v286_goldbach_sync_outbox.py::
@@ -194,6 +195,8 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
     def fake_official(repo, argv, env=None, *, certificate=None):
         lease = repo / ".git/goldbach-lease.json"
         if argv[0] == "claim":
+            if retry_case == "dead-claim" and repo.name == ident:
+                raise gw.GatewayError("claim rejected")
             claims.append(env["login"])
             _git(repo, "switch", "-qc", "proof")
             gw.save(lease, {"handle": env["login"], "branch": "proof", "gap": _GAP})
@@ -222,6 +225,16 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
     # 第 1 个 tick：claim 成功，submit 在远端接受后抛超时。
     gw.Gateway(args).cycle()
     job = backend.read_jobs()[ident]
+    if retry_case == "dead-claim":
+        old_key = host.make_idempotency_key("claim", ident, attempt_scope="attempt-0:team")
+        assert job["state"] == "blocked"
+        assert backend.outbox.get(old_key)["state"] == "FAILED_TERMINAL"
+        gw.Gateway(args).manual_retry(ident)
+        gw.Gateway(args).cycle()
+        job = backend.read_jobs()[ident]
+        assert job["attempt"] == 1
+        assert job["claim_outbox_key"] == host.make_idempotency_key("claim", ident, attempt_scope="attempt-1:team")
+        assert backend.outbox.get(old_key)["attempts"] == 1
     assert job["state"] == "submitting"
     assert claims == ["Team"]
     assert uploads == [_SOURCE]
@@ -231,6 +244,20 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
     assert failed["state"] == host.OutboxState.FAILED_RETRYABLE.value
     assert failed["attempts"] == 1
     uuid_before_restart = failed["submission_uuid"]
+
+    if retry_case == "dead-submit":
+        # A later terminal failure blocks the same upload while its receipt is in flight.
+        backend.outbox.record_failure(submit_key, ValueError("terminal error"))
+        gw.Gateway(args).record(ident, state="blocked", resume_state="submitting", failures=3)
+        gw.Gateway(args).manual_retry(ident)
+        assert backend.read_jobs()[ident]["attempt"] == job["attempt"]
+        assert backend.outbox.get(submit_key)["attempts"] == 0
+    elif retry_case == "saved-receipt":
+        backend.outbox.record_remote_accepted(submit_key, remote_ref="sub-99", recovered=True)
+        gw.Gateway(args).record(ident, state="blocked", resume_state="submitting", failures=3)
+        gw.Gateway(args).manual_retry(ident)
+        assert backend.read_jobs()[ident]["state"] == "submitted"
+        assert backend.read_jobs()[ident]["submission_id"] == "sub-99"
 
     # 第 2 个 tick（模拟网关进程重启）：只靠官方 status 对账，不重新上传。
     remote.update(state="accepted", published_sha="b" * 40)
@@ -1245,3 +1272,43 @@ def test_sync_tiers_keep_grace_paused_while_focus_disabled(pg_db, alternating_sy
         assert [row[0] for row in conn.execute("SELECT kind FROM task_notes WHERE task_id=?", (paused_id,))] == [
             "goldbach_created",
         ]
+
+
+@pytest.mark.parametrize("marker", gw.LEASE_FILES)
+def test_manual_retry_preserves_bound_claim_checkout(tmp_path, marker):
+    args = SimpleNamespace(state=tmp_path, db=_MemorySettingsDB())
+    backend = gw.PgGatewayStateBackend(args.db)
+    backend.save_catalogue({})
+    ident = "L-bound-claim"
+    agent = gw.Gateway(args)
+    agent.record(ident, state="claiming", account="Team", attempt=2, submission_id="")
+    git_dir = agent.checkout_path(ident) / ".git"
+    git_dir.mkdir(parents=True)
+    (git_dir / marker).touch()
+    outbox, _ = backend.outbox.enqueue_intent("claim", ident, attempt_scope="attempt-2:team")
+    key = outbox["idempotency_key"]
+    backend.outbox.begin_dispatch(key)
+    backend.outbox.record_failure(key, ValueError("claim failed"))
+    agent.record(ident, state="blocked", resume_state="claiming")
+    gw.Gateway(args).manual_retry(ident)
+    assert backend.read_jobs()[ident]["attempt"] == 2
+    assert (git_dir / marker).exists()
+    reopened = backend.outbox.get(key)
+    assert reopened["state"] == "FAILED_RETRYABLE"
+    assert reopened["submission_uuid"] == outbox["submission_uuid"]
+
+
+def test_manual_retry_allows_failed_upload_with_same_uuid_once():
+    store = host.GoldbachOutboxStore(_MemorySettingsDB())
+    entry, _ = store.enqueue_intent("submit", "L-retry-upload", artifact_sha256="artifact", max_attempts=1)
+    key = entry["idempotency_key"]
+    store.begin_dispatch(key)
+    assert store.record_failure(key, TimeoutError())["state"] == "FAILED_TERMINAL"
+    store.reopen_for_manual_retry(key)
+    retried, acquired = store.begin_dispatch(key)
+    assert acquired and retried["attempts"] == 1
+    assert retried["submission_uuid"] == entry["submission_uuid"]
+    store.record_remote_accepted(key, remote_ref="receipt")
+    store.reopen_for_manual_retry(key)
+    accepted, acquired = store.begin_dispatch(key)
+    assert not acquired and accepted["remote_ref"] == "receipt"

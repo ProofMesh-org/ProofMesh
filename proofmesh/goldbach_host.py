@@ -658,6 +658,29 @@ class GoldbachOutboxStore:
             )
         return updated
 
+    def reopen_for_manual_retry(self, idempotency_key: str) -> None:
+        """Grant a fresh retry budget on the same intent, preserving receipt recovery."""
+        stamp = time.time()
+
+        def _apply(doc):
+            entry = doc["entries"][idempotency_key]
+            if entry["state"] != OutboxState.FAILED_TERMINAL.value:
+                return False, None
+            entry.update(
+                state=OutboxState.FAILED_RETRYABLE.value,
+                attempts=0,
+                next_retry_at=0.0,
+                last_error="",
+                error_class="",
+                updated_at=stamp,
+            )
+            history = list(entry.get("history") or [])
+            history.append({"state": entry["state"], "at": stamp, "reason": "manual_retry"})
+            entry["history"] = history[-MAX_OUTBOX_HISTORY:]
+            return True, None
+
+        self._mutate(_apply)
+
     def begin_dispatch(self, idempotency_key: str, *, now: float | None = None, reason: str = "dispatch") -> tuple[dict, bool]:
         """Atomically move a ready ``PENDING``/``FAILED_RETRYABLE`` entry to ``DISPATCHING``."""
         stamp = time.time() if now is None else float(now)
