@@ -3,8 +3,8 @@
 use pm_data::{DataError, HeartbeatTransition, SelfcheckSnapshot, SelfcheckUpdate};
 use pm_domain::{DomainError, NewHealthEvent, WorkerControlRecord};
 use regex_automata::meta::Regex;
-use sha2::{Digest, Sha256};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 

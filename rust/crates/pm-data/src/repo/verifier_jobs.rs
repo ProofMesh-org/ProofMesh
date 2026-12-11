@@ -646,6 +646,13 @@ WITH candidate AS (
       ON a.token_hash = $3 AND a.worker_id = $2 AND a.baseline_id = c.baseline_id
       AND a.member_id = $6 AND a.tier = 'heavy' AND a.expires_at > $7
     WHERE c.status = 'QUEUED'
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers w WHERE w.worker_id = $2
+            AND (w.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(w.selfcheck_state, '$.CERTIFICATE.ok') = 1
+                AND pm_json_num(w.selfcheck_state, '$.CERTIFICATE.due_at') > $7
+            ))
+      )
       AND c.baseline_id = $1
       AND t.merged_source IS NOT NULL
       AND encode(sha256(convert_to(t.merged_source, 'UTF8')), 'hex') = c.source_sha256
@@ -746,6 +753,13 @@ WITH candidate AS (
     SELECT build_key
     FROM module_build_jobs
     WHERE status = 'QUEUED'
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers w WHERE w.worker_id = $3
+            AND (w.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(w.selfcheck_state, '$.L1.ok') = 1
+                AND pm_json_num(w.selfcheck_state, '$.L1.due_at') > $5
+            ))
+      )
       AND backend = $1
       AND ($2::text IS NULL OR baseline_id = $2)
       AND (assigned_worker IS NULL OR assigned_worker = $3)

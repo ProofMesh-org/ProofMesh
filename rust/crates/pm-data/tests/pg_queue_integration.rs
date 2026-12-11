@@ -526,7 +526,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     };
     sqlx::query(
         r#"UPDATE verifier_workers SET selfcheck_interval = 1800,
-             selfcheck_state = '{"L1":{"ok":true,"due_at":900}}'
+             selfcheck_state = '{"L1":{"ok":true,"due_at":900},"CERTIFICATE":{"ok":true,"due_at":900}}'
          WHERE worker_id = 'worker-0'"#,
     )
     .execute(pool.pool())
@@ -602,6 +602,38 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     })
     .await
     .unwrap();
+
+    // The same instance invalidates CERTIFICATE and expires L1 while both claims wait.
+    let update = "UPDATE verifier_workers SET selfcheck_state = $1 WHERE worker_id = 'worker-0'";
+    let mut heartbeat = pool.begin_read_write().await.unwrap();
+    sqlx::query(update)
+        .bind(r#"{"L1":{"ok":true,"due_at":300},"CERTIFICATE":{"ok":false,"due_at":900}}"#)
+        .execute(&mut *heartbeat)
+        .await
+        .unwrap();
+    {
+        let claims = async {
+            tokio::join!(
+                repo.claim_certificate_job(&certificate_claim),
+                repo.claim_module_build_job(&build_claim),
+            )
+        };
+        tokio::pin!(claims);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut claims)
+                .await
+                .is_err()
+        );
+        heartbeat.commit().await.unwrap();
+        let (certificate, build) = claims.await;
+        assert!(certificate.unwrap().is_none());
+        assert!(build.unwrap().is_none());
+    }
+    sqlx::query(update)
+        .bind(r#"{"L1":{"ok":true,"due_at":900},"CERTIFICATE":{"ok":true,"due_at":900}}"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
 
     for rejected_claim in [
         ClaimCertificateJobRequest {
