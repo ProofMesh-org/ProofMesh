@@ -368,7 +368,7 @@ proofmesh-client certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
 
 ### Goldbach 拆题导入与自动提交
 
-用独立的 POSIX 网关运行 `proofmesh goldbach-gateway`。每台 Host 配一个网关和一个持久化的私有状态目录。网关需要 Git、已授权的 GitHub CLI、当前官方仓库的可信检出、可访问 Host 的管理员令牌，以及指向 Host 数据库的 `PROOFMESH_DATABASE_URL`。先以网关的系统用户完成目标账号的 `gh auth login` 和官方 `python tools/goldbach.py auth`。舰队凭证（如有）按官方约定通过环境变量传入。网关状态统一保存在 PostgreSQL 的 `runtime_settings`：候选池、选题策略、提交任务记录、幂等 outbox 和同步游标都在库里，`--state` 目录只保留进程锁。网关不再读写 `catalogue.json`、`jobs.json` 等 JSON sidecar；旧 sidecar 需用 `scripts/migrate_sqlite_to_pg.py` 手动导入（`--legacy-state-dir` 只覆盖 `*.goldbach-pool.json` / `*.goldbach-policy.json`，旧的 `jobs.json` / `catalogue.json` 没有自动导入路径，不会被网关读取）。候选池和策略各自以数据库中已有的值为准。
+用独立的 POSIX 网关运行 `proofmesh goldbach-gateway`。每台 Host 配一个网关和一个持久化的私有状态目录。网关需要 Git、已授权的 GitHub CLI、当前官方仓库的可信检出、可访问 Host 的管理员令牌，以及指向 Host 数据库的 `PROOFMESH_DATABASE_URL`。先以网关的系统用户完成目标账号的 `gh auth login` 和官方 `python tools/goldbach.py auth`。舰队凭证（如有）按官方约定通过环境变量传入。网关状态统一保存在 PostgreSQL 的 `runtime_settings`：候选池、选题策略、提交任务记录、幂等 outbox 和同步游标都在库里，`--state` 目录只保留进程锁。网关不再读写 JSON sidecar；旧状态的导入范围和切换前提见[历史 SQLite 黑板一次性迁移到 PostgreSQL](#历史-sqlite-黑板一次性迁移到-postgresql)。候选池和策略各自以数据库中已有的值为准。
 
 在网关环境中设置 `PROOFMESH_TOKEN`、`PROOFMESH_URL`、`PROOFMESH_DATABASE_URL`、`GOLDBACH_CHECKOUT` 和 `GATEWAY_STATE`。状态目录应位于项目检出之外，权限为 0700。网关分页读取各分站的 `/api/tasks` 活跃题台，用官方清单、发布版本的 Git 登记和公开详情补齐题面。人工非 cut 题可直接入库。标记为 `generated=true` 或题号含 `-cut-` 的派生题须有整数 `depth ≥ 2`。同步前先核对既有任务的冻结命题、模块、导入和共享前置代码。契约冲突或详情获取失败时，网关报告题号，保留该任务的派发设置。
 
@@ -386,7 +386,8 @@ proofmesh goldbach-gateway sync --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOU
 # 常驻网关用相同的筛选条件定期同步并处理提交
 proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE" \
   --db "$PROOFMESH_DATABASE_URL" --problem goldbach --problem twin-primes --max-points 500 \
-  --non-cut-only --limit 20 --delist-existing
+  --non-cut-only --limit 20 --delist-existing \
+  --sync-interval 86400 --priority-sync-interval 15 --interval 15
 ```
 
 `sync`、`sync-priority`、`run`、`once` 和 `retry` 都需要数据库连接：省略 `--database-url`/`--db` 时读 `PROOFMESH_DATABASE_URL`，两者都没有时网关直接报错退出。`--allow-file-state` 仅用于离线测试，此时 outbox 和同步游标留在进程内存中，进程崩溃会丢幂等账本，不要用于生产。
@@ -395,7 +396,7 @@ proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT
 
 首次发现不足 24 小时或分数 ≤ 500 的入选题使用优先级 60 和 `fresh` 标签，其他新建任务使用优先级 10。首次发现超过 48 小时且分数缺失或高于 1000 的入选题，网关移除已有的 `fresh` 标签并将优先级降至 10，保留人工标签。
 
-暂停新增题目期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`，继续对账 Host 已有任务。常驻网关首次启动时同步目录，之后默认每天刷新。使用 `--sync-interval 0` 可在初次同步后改为手动刷新。`delist-all`、显式 `sync` 与网关处理周期共享同一把文件锁。下次同步会重新启用入选题，部署时应同步更新常驻服务的筛选参数。
+暂停新增题目期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`，继续对账 Host 已有任务。常驻网关首次启动时同步目录，之后默认每天刷新。使用 `--sync-interval 0` 可在初次同步后改为手动刷新。高频轻量同步由 `--priority-sync-interval` 单独开启，默认 `0`（关闭）；上例设置为 15 秒，并将处理循环的 `--interval` 从默认 60 秒改为 15 秒，才能按该频率检查。手动执行一轮轻量同步可用 `sync-priority`，携带与 `run` 相同的连接和目录参数。`delist-all`、显式 `sync` 与网关处理周期共享同一把文件锁。下次同步会重新启用入选题，部署时应同步更新常驻服务的筛选参数。
 
 常驻部署可使用 [systemd 服务示例](../deploy/proofmesh-goldbach-gateway.service.example)，保持同一网关用户、GitHub CLI 配置目录和状态目录。示例单元通过 `/etc/proofmesh/server.env` 读取 `PROOFMESH_DATABASE_URL`。在 Host 管理员面板填写 **Goldbach 提交账号**，再选择 **Goldbach 自动认领与提交**。
 
@@ -486,11 +487,11 @@ proofmesh-import-gap .git/goldbach-lease.json --url https://proof.example.org/ap
 
 在 `/admin` 的「无 Planner 自动攻关」中可以启用或暂停攻关、设置同时攻关题数（1–100），以及切换选题方式。「自动从候选池补位」按网关候选池顺序选题。「仅攻关手动指定的题目」可以按优先顺序粘贴题号，每行一个。网关首次同步前即可保存；载入候选池后也可以从下拉列表添加。只从这份清单补位，可领题不足时保留空余名额。新题及其专用 checkout 通过网关配置的 `targets` 登记。
 
-点击「保存攻关设置」后，网关在下一轮同步时应用设置。暂停后仍同步主站已证题。点击「恢复网关默认值」可恢复自动补位和网关配置的题数。Host 与网关使用同一数据库，网关在其中发布候选题号，候选池和攻关策略保存在 `runtime_settings` 的 `pool` 与 `policy` 记录中，重启后仍有效。
+点击「保存攻关设置」后，网关在下一轮全量同步时应用设置。暂停后仍同步主站已证题。点击「恢复网关默认值」可恢复自动补位和网关配置的题数。Host 与网关使用同一 PostgreSQL 数据库和 schema，网关在 `runtime_settings.pool` 中发布候选题号，管理员选择保存在 `runtime_settings.policy`。同一张表的 `goldbach_outbox` 记录外部操作的幂等意图与回执，`goldbach_sync_state` 保存全量/轻量同步时间、限流重试时间和计数；这些状态均随数据库持久化，重启后继续使用。
 
-Host 和网关以不同 Unix 用户运行时，将两者加入数据库的共享组，并确保数据库对组可读写（0660）、目录对组可读写和进入（例如 2770）。发布方原子替换文件时向该组授予读权限，已有的 0600 文件会在所属账号下次读取时更新权限。交换文件只含选题配置，官方租约和令牌留在各自的私有位置。
+Host 和网关通过各自的 PostgreSQL 角色访问同一数据库；使用自定义 schema 时，两端的 `PROOFMESH_DB_SCHEMA` 也须一致。角色需要数据库连接、schema 使用、相关表读写和序列使用权限。当前 Python 同步器启动时还会初始化或迁移 schema，连接角色须具备相应 DDL 权限及对象所有权。按 PostgreSQL 角色授权，并将 DSN 凭据、官方租约和令牌保存在受控的私有位置。
 
-候选池或选题策略文件不可读时，网关在同步报告的 `errors` 中记录错误，继续核对主站裁决并将已证题退队。其余在途工作保留，自动补位等到后续同步成功读取配置时恢复。
+发布候选池或读取选题策略发生 PostgreSQL 错误或状态值无效时，网关在同步报告的 `errors` 中记录错误，仍尝试核对主站裁决并将已证题退队。其余在途工作保留，自动补位等到后续全量同步成功读取策略时恢复。历史状态的导入范围和切换步骤见[历史 SQLite 黑板一次性迁移到 PostgreSQL](#历史-sqlite-黑板一次性迁移到-postgresql)。
 
 私有配置文件示例（题号和路径替换成实际值）：
 
@@ -506,13 +507,18 @@ Host 和网关以不同 Unix 用户运行时，将两者加入数据库的共享
 }
 ```
 
-`owner` 使用 Host 已登记的具名 Admin 或 Planner，可以离线。静态成员部署将与 Host 相同的 `PROOFMESH_TOKENS_FILE` 提供给网关进程。启动命令为：
+`owner` 使用 Host 已登记的具名 Admin 或 Planner，可以离线。静态成员部署将与 Host 相同的 `PROOFMESH_TOKENS_FILE` 提供给网关进程。将上述配置保存为 `/etc/proofmesh/goldbach-focus.json`，设置与 Host 相同的 `PROOFMESH_DATABASE_URL` 后，启用两层同步：
 
 ```sh
-proofmesh-goldbach-sync --db "$PROOFMESH_DATABASE_URL" --config /etc/proofmesh/goldbach-focus.json --interval 300
+: "${PROOFMESH_DATABASE_URL:?请先设置 Host 使用的 PostgreSQL DSN}"
+proofmesh-goldbach-sync --db "$PROOFMESH_DATABASE_URL" \
+  --config /etc/proofmesh/goldbach-focus.json \
+  --mode two-tier --interval 300 --priority-interval 15
 ```
 
-省略 `--interval` 执行一次同步。使用与 Host 相同的 backend，默认 `lean`。网关逐轮重读配置。每个入选 checkout 优先复用对应的官方证明租约；为空时，使用官方 CLI 按指定题号领取一次。首次领取前先读取主站公开详情，确认课题尚未证明。若 Host 已有同号课题，网关核对其模块名、冻结命题与后端，激活时再核对租约。只有官方租约状态为 `working` 时才启动该题。对仍在攻关范围内的现有重点题，若 checkout 或 Git 目录暂时不可用、本地租约文件无法读取或解码，或官方状态查询超时，网关会保留名额和在途租约，并在下轮重查。网关在提交名单时重查本地状态；同步期间已经完成的题，以及同时关闭证明派发和探索的题，均让出名额供后续候选补位。竞争失败或回复丢失会留下本地领取记录，下一轮尝试后续目标；操作者可在该 checkout 中通过官方流程核对、恢复或领取租约，同步器随后会复用它。
+独立同步器默认 `--mode full`，两层模式须显式启用。上例每 300 秒进行全量同步、发布候选池并应用攻关策略；其间每 15 秒对高优先级、已领租约或正在攻关的任务进行轻量状态核对，及时处理宽限期暂停和已解决题退队，不扫描完整目录。两层都到期时优先全量同步，并遵守库中保存的限流重试时间。`--priority-interval` 默认 15 秒、最小 5 秒。省略 `--interval` 只执行一轮，即使指定 `--mode two-tier` 也会退出。提交网关 `proofmesh goldbach-gateway run` 使用的是另一组参数：`--sync-interval` 与 `--priority-sync-interval`（默认 `0`，关闭），示例见前文「Goldbach 拆题导入与自动提交」。
+
+同步器逐轮重读配置，默认使用真实 `lean` 后端，应与 Host 一致；`--dev-mock` 仅供开发和 CI 使用。每个入选 checkout 优先复用对应的官方证明租约；为空时，使用官方 CLI 按指定题号领取一次。首次领取前先读取主站公开详情，确认课题尚未证明。若 Host 已有同号课题，网关核对其模块名、冻结命题与后端，激活时再核对租约。只有官方租约状态为 `working` 时才启动该题。对仍在攻关范围内的现有重点题，若 checkout 或 Git 目录暂时不可用、本地租约文件无法读取或解码，或官方状态查询超时，网关会保留名额和在途租约，并在下轮重查。网关在提交名单时重查本地状态；同步期间已经完成的题，以及同时关闭证明派发和探索的题，均让出名额供后续候选补位。竞争失败或回复丢失会留下本地领取记录，下一轮尝试后续目标；操作者可在该 checkout 中通过官方流程核对、恢复或领取租约，同步器随后会复用它。
 
 网关应使用与 Host 验证端一致的 Lean 项目、依赖或 L1 镜像。公开详情含导入列表时，网关在官方认领前按常规建题流程检查冻结模板。详情缺少导入且 Host 尚无本题时，网关用工作租约中的导入在发布根节点前检查。编译确认失败时，下一候选在同一轮补位。入选名单与派工状态一同提交。已有 Planner 课题即使只开放证明派发，checkout 短暂不可用时也能保留名额。
 
@@ -555,6 +561,8 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 `error.data` 中保留 `host_maintenance`。
 
 ## 历史 SQLite 黑板一次性迁移到 PostgreSQL
+
+从旧版 Goldbach JSON 状态切换前，先停止新认领和新上传，让旧网关完成对账并排空在途提交，再停止旧 Host 和网关写入。迁移脚本的 `--legacy-state-dir` 只导入 `*.goldbach-pool.json` / `*.goldbach-policy.json`；支持此前以 SQLite 文件名或 `proofmesh.state` 为前缀的文件，写入 `runtime_settings` 的 `pool` / `policy`。旧的 `jobs.json`、`catalogue.json`、`public-details/`、`sync-retry-at.json` 没有导入路径，新版网关也不会读取它们；必须确认没有在途提交后再切换，避免丢失提交回执和幂等记录。该选项配合下面的 `--sqlite` 一次性迁移命令使用，不是向已运行的 PostgreSQL 库追加导入状态。
 
 旧版 SQLite 黑板文件（如 `team.sqlite3`）迁移至 PostgreSQL 16 时，应先停止旧 Host 写入，再使用仓库内置的一次性迁移与全表校验脚本 `scripts/migrate_sqlite_to_pg.py` 完成导入与核验。脚本以严格只读方式打开 SQLite（`file:...?mode=ro`）并执行 `PRAGMA integrity_check`，通过 `proofmesh/migrations.py` 初始化目标库结构与 `schema_migrations` 校验和（同时满足 Python Host 与 Rust `pm-host` 启动检查），在单事务内按外键拓扑顺序（含自引用表父行优先）迁移数据并重置全部 `SERIAL`/`IDENTITY` 序列，提交后再逐表比对行数与规范化 SHA-256 校验和。
 
