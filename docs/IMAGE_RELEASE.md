@@ -170,6 +170,19 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 - [ ] Host 的 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`（缺了心跳会被转发给 2.14.0 fallback，症状与版本不兼容相同）。`verifiers` 在 Rust Host 上是可选组：变量未设置时只接管 Phase 1 只读路由；按 [pm-host 环境变量模板](../deploy/pm-host.env.example)部署时已包含它。
 - [ ] Host 版本线支持 `protocol_version`（dev / `pm-host` 可以；2.14.0 生产 Host 不行，报错见下）。
 
+**第 2 步（准入策略）404 要分两种原因**：可能是 Rust Host 尚未接管 `/api/verifiers/admission`
+（这条路由仍回落到 Python Host），而不是版本线错配。区分方法：
+
+- 看探针 JSON 的 `steps.admission.http_status` 与 `body`：404 且 body 含 `route_not_taken_over`
+  （Rust Host 没有可用 fallback 时就是这条，见 `pm-router/src/fallback.rs:20-25`），或直接是空 404，
+  说明这条路由没人应答；真错配时 `heartbeat` 或 `claim` 会给出 400 与 schema / 版本门槛的错误文本。
+- 看该 Host 是否设置了 `PROOFMESH_FALLBACK_UPSTREAM`：设了才会把未接管的 `/api/verifiers/admission`
+  转给 Python Host；**纯 Rust 部署要么等这条路由被接管，要么配上 fallback，`--admission` 模式才可用。**
+
+`/api/verifiers/admission` 的接管状态和 `/api/verifiers/heartbeat`、`/api/verifiers/jobs/claim` 不同：
+后两者在 `verifiers` 路由组启用后就是原生实现，admission 目前仍走回退。所以「`heartbeat`/`claim`
+绿、只有 `admission` 404」是纯 Rust 部署的典型形态，不是镜像的问题。
+
 ### 判断对面是哪条线：看 `component`，不看 `version`
 
 `/api/health` 的 `version` 不能用来判断版本线：Rust Host 为了兼容也上报 `version: "2.14.0"`
@@ -257,6 +270,12 @@ docker run --rm \
 判据与副作用：
 
 - 退出码 0 **且** `"ok": true`、`steps` 里三步都是 `ok`，才算通过；只看退出码不够。
+- **覆盖面有限，别当成全量兼容性证明**：探针只覆盖心跳 / 准入 / 认领三步，**不跑自检**。它证明的
+  是「这个 Host 会应答这三类请求、版本门槛放行」，不覆盖自检 schema：`invalid verifier
+  self-check measurement` 这类错配（镜像发 `local_environment_id`/`reported_toolchain`，旧 Host 要
+  `image_id`）只有在目标 Host 上**真实运行、默认开启自检并完成第一轮自检上报**之后才会暴露。
+  所以发布验收是两件事：探针全绿 **+** 在目标 Host 上跑一个真 Worker 观察首轮自检被接受（或确认该
+  Host 不校验自检 schema）。
 - `--probe-host` 与 `--admission`、`--once` 互斥：它自己做准入策略读取和一次性认领。
 - 认领固定 `only_own=true`、`wait_seconds=0`，探针不会执行任何作业；但如果 Host 仍返回一个作业，
   JSON 里 `claimed_job` 为 `true` 并带 `warning`，租约由 Host 到期回收。所以在预发 Host 上跑，或用
@@ -266,9 +285,9 @@ docker run --rm \
   `leaderboards.verifiers[]`。注意 verifier-only 令牌拿到的是脱敏视图（没有 `worker_id`），纯 Rust
   部署也没接管 GET `/api/verifiers`（`proofmesh-client` 的 compose healthcheck 走这条）。
 
-发布门禁顺序固定为：构建候选 → 记录候选 digest → **对该 digest 跑 `--probe-host`** → 通过后才提升
-`participant-v1`。任一步失败都是阻断项：不能只跑 `--version` 放行，也不要把已知的 Host 错配写进
-发布说明后继续发。
+发布门禁顺序固定为：构建候选 → 记录候选 digest → **对该 digest 跑 `--probe-host`** → **在目标 Host
+上真跑一个 Worker，确认首轮自检被接受** → 通过后才提升 `participant-v1`。任一步失败都是阻断项：不能只跑
+`--version` 放行，也不要把已知的 Host 错配写进发布说明后继续发。
 
 ## 参与者接入
 
