@@ -87,15 +87,15 @@ async fn run_contract(
     let fresh = apply_schema_migrations(&pool, bundle, 1234.5)
         .await
         .expect("fresh apply");
-    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5, 6]);
     assert!(fresh.adopted_versions.is_empty());
-    assert_eq!(fresh.highest_version, 5);
+    assert_eq!(fresh.highest_version, 6);
     assert!(!fresh.baseline_recorded);
 
     let recorded = recorded_versions(&pool).await;
     assert_eq!(
         recorded.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![0, 1, 2, 3, 4, 5]
+        vec![0, 1, 2, 3, 4, 5, 6]
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
@@ -138,7 +138,7 @@ async fn run_contract(
         .expect("second apply");
     assert!(second.applied_versions.is_empty());
     assert!(second.adopted_versions.is_empty());
-    assert_eq!(second.highest_version, 5);
+    assert_eq!(second.highest_version, 6);
     assert!(second.baseline_recorded);
 
     // A row recorded by an older build without checksums is adopted in place.
@@ -151,7 +151,7 @@ async fn run_contract(
         .expect("adopt apply");
     assert!(adopted.applied_versions.is_empty());
     assert_eq!(adopted.adopted_versions, vec![2]);
-    assert_eq!(adopted.highest_version, 5);
+    assert_eq!(adopted.highest_version, 6);
 
     // Drift: editing an applied migration must fail with version and both
     // checksums, and must roll the attempt back untouched.
@@ -201,20 +201,96 @@ async fn run_contract(
     let second = second.expect("second concurrent apply");
     assert_eq!(
         first.applied_versions.len() + second.applied_versions.len(),
-        5,
+        6,
         "exactly one racer must apply every migration"
     );
     assert!(
         first.applied_versions.is_empty() || second.applied_versions.is_empty(),
         "one racer must observe the other's committed rows"
     );
-    assert_eq!(first.highest_version, 5);
-    assert_eq!(second.highest_version, 5);
+    assert_eq!(first.highest_version, 6);
+    assert_eq!(second.highest_version, 6);
     let race_rows = recorded_versions(&first_pool).await;
-    assert_eq!(race_rows.len(), 6, "baseline plus five migrations");
+    assert_eq!(race_rows.len(), 7, "baseline plus six migrations");
     first_pool.close().await;
     second_pool.close().await;
     admin.close().await;
+}
+
+async fn run_legacy_repair_contract(
+    dsn: &str,
+    bundle: &pm_domain::SchemaMigrationBundle,
+    schema: &str,
+) {
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(schema))
+        .await
+        .unwrap();
+    sqlx::raw_sql(&bundle.base_schema)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::raw_sql(&bundle.migration_table_sql)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::raw_sql(&bundle.migration_table_upgrade_sql)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO schema_migrations(version,name,applied_at,checksum) VALUES(0,'base-ddl',1.0,'')")
+        .execute(pool.pool()).await.unwrap();
+    for migration in &bundle.migrations[..5] {
+        sqlx::query(
+            "INSERT INTO schema_migrations(version,name,applied_at,checksum) VALUES($1,$2,1.0,$3)",
+        )
+        .bind(migration.version)
+        .bind(&migration.name)
+        .bind(&migration.checksum)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES('repair_task','Demo','True','[]','lean')")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status,version,claimed_by,lease_epoch,lease_expires_at,model_id,model_family,harness,harness_version) VALUES('repair_node','repair_task','True','[]','LEASED',3,'agent:session',7,9999999999,'model-x','family-x','codex','v1')")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES('repair_proposal','repair_task','repair_node','member','[]','by trivial','old version',2,1.0)")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('repair_worker','worker-owner','lean',1.0)")
+        .execute(pool.pool()).await.unwrap();
+    let applied = apply_schema_migrations(&pool, bundle, 2.0).await.unwrap();
+    assert_eq!(applied.applied_versions, vec![6]);
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT member_id FROM verifier_worker_owners WHERE worker_id='repair_worker'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(owner.as_deref(), Some("worker-owner"));
+    let proposal_status: String = sqlx::query_scalar(
+        "SELECT status FROM replan_proposals WHERE proposal_id='repair_proposal'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(proposal_status, "SUPERSEDED");
+    let session: (String, String, i32, String, String) = sqlx::query_as("SELECT agent_id,member_key,lease_epoch,model_family,harness FROM contribution_sessions WHERE node_id='repair_node' AND outcome='ACTIVE'")
+        .fetch_one(pool.pool()).await.unwrap();
+    assert_eq!(
+        session,
+        (
+            "agent:session".into(),
+            "agent".into(),
+            7,
+            "family-x".into(),
+            "codex".into()
+        )
+    );
+    apply_schema_migrations(&pool, bundle, 3.0).await.unwrap();
+    let session_count: i64 = sqlx::query_scalar("SELECT count(*) FROM contribution_sessions WHERE node_id='repair_node' AND lease_epoch=7 AND outcome='ACTIVE'")
+        .fetch_one(pool.pool()).await.unwrap();
+    assert_eq!(session_count, 1, "repair migration must be idempotent");
+    pool.close().await;
 }
 
 #[test]
@@ -225,6 +301,7 @@ fn postgres_schema_migrations_contract() {
     let bundle = load_schema_bundle().unwrap();
     let schema = unique_schema("pm_migrate");
     let race_schema = unique_schema("pm_migrate_race");
+    let repair_schema = unique_schema("pm_migrate_repair");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -233,11 +310,15 @@ fn postgres_schema_migrations_contract() {
     // Clean up on failure as well as on success: a failed assertion must not
     // leave a `pm_migrate_*` schema behind to pollute later runs.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(run_contract(&dsn, &bundle, &schema, &race_schema))
+        runtime.block_on(async {
+            run_contract(&dsn, &bundle, &schema, &race_schema).await;
+            run_legacy_repair_contract(&dsn, &bundle, &repair_schema).await;
+        })
     }));
     runtime.block_on(async {
         cleanup_schema(&dsn, &race_schema).await;
         cleanup_schema(&dsn, &schema).await;
+        cleanup_schema(&dsn, &repair_schema).await;
     });
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);

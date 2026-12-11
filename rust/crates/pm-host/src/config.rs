@@ -230,9 +230,20 @@ impl HostConfig {
             // upstream still cannot hold a connection forever.
             None => Some(DEFAULT_FALLBACK_TIMEOUT),
         };
-        let pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
+        let rust_pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        let legacy_pg_schema = lookup("PROOFMESH_DB_SCHEMA")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let (Some(rust), Some(legacy)) = (&rust_pg_schema, &legacy_pg_schema) {
+            if rust != legacy {
+                return Err(format!(
+                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
+                ));
+            }
+        }
+        let pg_schema = rust_pg_schema.or(legacy_pg_schema);
         let pg_max_connections = match lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS") {
             Some(raw) => raw.trim().parse::<u32>().map_err(|error| {
                 format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")

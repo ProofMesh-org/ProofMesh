@@ -73,10 +73,20 @@ impl MigrationConfig {
             })?;
 
         let mut pool = PgPoolConfig::new(&dsn);
-        if let Some(schema) = lookup("PROOFMESH_RUST_PG_SCHEMA")
+        let rust_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
+            .filter(|value| !value.is_empty());
+        let legacy_schema = lookup("PROOFMESH_DB_SCHEMA")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let (Some(rust), Some(legacy)) = (&rust_schema, &legacy_schema) {
+            if rust != legacy {
+                return Err(format!(
+                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
+                ));
+            }
+        }
+        if let Some(schema) = rust_schema.or(legacy_schema) {
             pool = pool.with_schema(schema);
         }
         if let Some(raw) = lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS")
@@ -224,5 +234,27 @@ mod tests {
         assert_eq!(parse_args(args(&[])), Ok(CliCommand::Serve));
         assert_eq!(parse_args(args(&["--migrate"])), Ok(CliCommand::Migrate));
         assert_eq!(parse_args(args(&["migrate"])), Ok(CliCommand::Migrate));
+    }
+
+    #[test]
+    fn migration_schema_matches_host_and_accepts_legacy_environment() {
+        let config = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_DB_SCHEMA" => Some("tenant_legacy".into()),
+            _ => None,
+        })
+        .expect("legacy schema config");
+        assert_eq!(config.pool.schema.as_deref(), Some("tenant_legacy"));
+
+        let error = match MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_RUST_PG_SCHEMA" => Some("tenant_rust".into()),
+            "PROOFMESH_DB_SCHEMA" => Some("tenant_legacy".into()),
+            _ => None,
+        }) {
+            Ok(_) => panic!("conflicting schemas must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("conflicting PostgreSQL schemas"));
     }
 }
