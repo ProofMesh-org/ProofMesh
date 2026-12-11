@@ -4,4 +4,4 @@
 
 ### 发布参与者 Docker Verifier
 
-在 `main` 上运行 GitHub Actions 的 Verifier 镜像发布工作流，选择官方 Goldbach 项目、`main`、`lean`、`goldbach`、`proofmesh-verifier` 并启用发布。basic 镜像包含 Worker、Lean 和预编译库。参与者安装向导使用 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。包需要允许匿名拉取；部署前从未登录 GHCR 的 Docker 环境拉取该标签并运行 `--version`。Host 安装端点还需提供支持 Docker 模式的 Client。
+按[参与者镜像发布流程](IMAGE_RELEASE.md#发布参与者的一键安装镜像)发布 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`，并确认 `verify-anonymous` 作业通过。参与者安装向导使用该标签，镜像内含 Worker、Lean 和预编译库。Host 安装端点还需提供支持 Docker 模式的 Client。

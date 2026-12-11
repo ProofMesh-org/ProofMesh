@@ -27,7 +27,9 @@ git tag verifier-image-v1-YYYYMMDD.N
 git push origin verifier-image-v1-YYYYMMDD.N
 ```
 
-工作流固定同一个 Goldbach 提交，用原生 amd64 和 arm64 runner 构建 Lean + Mathlib L1 参与者镜像，断网编译 `Nat.prime_two` 后再设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。首次发布后在 GHCR 将包可见性设为 Public，并在没有 GHCR 登录信息的机器上验收：
+工作流固定同一个 Goldbach 提交，用原生 amd64 和 arm64 runner 构建 Lean + Mathlib L1 参与者镜像，断网编译 `Nat.prime_two` 后再设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。发布后，`verify-anonymous` 作业在独立 runner 上匿名读取该标签的 manifest，验收 `linux/amd64` 和 `linux/arm64`。
+
+GHCR 首次创建包时默认为 Private。如果匿名验收报 `unauthorized` 或 `denied`，由具备包管理权限的维护者到 [proofmesh-verifier 包设置](https://github.com/orgs/ProofMesh-org/packages/container/proofmesh-verifier/settings) 核实可见性，按组织发布流程将包设为 Public，然后在该次 Actions 运行中单独重跑 `verify-anonymous` 作业。作业通过后，再从没有 GHCR 登录信息的机器验证当前平台的安装：
 
 ```sh
 docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1

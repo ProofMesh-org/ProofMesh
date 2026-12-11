@@ -100,8 +100,21 @@ jobs:
         run: |
           docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" -t "$IMAGE:participant-v1" \
             "$IMAGE@$(cat digest-amd64/digest)" "$IMAGE@$(cat digest-arm64/digest)"
+
+  verify-anonymous:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
       - name: Confirm anonymous access to both architectures
         run: |
           export DOCKER_CONFIG=$(mktemp -d)
-          docker manifest inspect "$IMAGE:participant-v1" | jq -e \
-            '([.manifests[].platform | select(.os == "linux") | .architecture] | unique) == ["amd64","arm64"]'
+          ref="$IMAGE:participant-v1"
+          if ! manifest=$(docker manifest inspect "$ref"); then
+            echo "::error::Anonymous manifest inspection failed for $ref. On unauthorized or denied, ask a package admin to verify that the GHCR package is Public, then re-run this job."
+            exit 1
+          fi
+          if ! jq -e '([.manifests[].platform | select(.os == "linux") | .architecture] | unique) == ["amd64","arm64"]' <<< "$manifest"; then
+            echo "::error::$ref must publish an image index for linux/amd64 and linux/arm64."
+            exit 1
+          fi
