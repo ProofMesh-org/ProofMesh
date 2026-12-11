@@ -4,10 +4,10 @@
 
 ## 开关：默认关闭
 
-元认知层是**可选功能，默认关闭**。Host 侧用 `PROOFMESH_RUST_METACOGNITION` 开启（原 `--metacognition` 与 `PROOFMESH_METACOGNITION` 已随 #387 退役）。数据库 DSN 从 `PROOFMESH_DATABASE_URL` 读取：
+元认知层是**可选功能，默认关闭**。Host 侧用 `PROOFMESH_RUST_METACOGNITION` 开启（原 `--metacognition` 与 `PROOFMESH_METACOGNITION` 已随 #387 退役）。本地示例使用 `pm-host` 默认监听地址 `127.0.0.1:8787`，数据库 DSN 从 `PROOFMESH_DATABASE_URL` 读取。
 
 ```sh
-PROOFMESH_RUST_METACOGNITION=1 PROOFMESH_RUST_BIND=0.0.0.0:8765 \
+PROOFMESH_RUST_METACOGNITION=1 \
   cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
 
