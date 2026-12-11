@@ -2621,7 +2621,10 @@ function buildInvite() {
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
     const spec = PM_CLIENTS.find(item => item.id === client);
     if (useWizard) {
-      const linux = el('install-linux').textContent, windows = el('install-windows').textContent;
+      const release = 'https://github.com/ProofMesh-org/proofmesh-client/releases/download/v2.16.0';
+      const standalone = verifier && !participant;
+      const linux = standalone ? 'curl -fsSL ' + release + '/install-verifier.sh | sh -s -- ' + shellQuote(base) : el('install-linux').textContent;
+      const windows = standalone ? "& ([scriptblock]::Create((irm " + release + "/install-verifier.ps1))) -TeamUrl '" + base.replaceAll("'", "''") + "'" : el('install-windows').textContent;
       el('join-command').textContent = linux;
       el('windows-command').textContent = windows;
       el('client-config').textContent = '';
@@ -2629,7 +2632,10 @@ function buildInvite() {
       el('provide-command').textContent = /Win/i.test(navigator.platform) ? windows : linux;
       el('attach-field').hidden = el('join-command-section').hidden = el('windows-command-section').hidden =
         el('client-config-section').hidden = el('manual-token-note').hidden = true;
-      el('provide-help').textContent = '在本机运行安装向导，选择 Prover 和实际使用的模型。';
+      if (standalone) {
+        el('join-command-section').hidden = el('windows-command-section').hidden = false;
+      }
+      el('provide-help').textContent = standalone ? '启动 Docker 后运行命令，按提示完成 GitHub 授权。首次拉取约 3 GiB，只启动一个 Verifier。' : '在本机运行安装向导，选择 Prover 和实际使用的模型。';
     } else {
       buildLegacyCommands({base, mcp, usingInvite, member, model, task, client, spec,
         verifier: verifier && !onInstallerHost, participant, participantTools});
@@ -2725,7 +2731,8 @@ function buildInvite() {
     }
     if (verifier && !onInstallerHost) lines.push('在运行 Worker 的 Linux 环境设置 ' + (usingInvite ? 'PROOFMESH_INVITE_TOKEN' : 'PROOFMESH_TOKEN') + '，执行 Worker 命令。用成员令牌检查 ' + base + '/api/health 中的身份和 ' + base + '/api/verifiers 中的 Worker 心跳。', __SHARED_WORKER_GUIDANCE__);
     if (verifier && onInstallerHost && !useWizard) lines.push('Verifier 请在本机运行安装向导（Linux / WSL：' + el('install-linux').textContent + '；Windows PowerShell：' + el('install-windows').textContent + '）并选择 Verifier。');
-    if (useWizard) lines.unshift(el('join-prompt').textContent, '');
+    if (useWizard && verifier && !participant) lines.unshift(el('provide-help').textContent, el('provide-command').textContent, '');
+    else if (useWizard) lines.unshift(el('join-prompt').textContent, '');
     el('agent-prompt').textContent = participant && !model ? '' : lines.join('\n');
     const flags = {admin:'--admins',planner:'--planner',prover:'--provers',verifier:'--verifiers'};
     el('admin-command').textContent = 'proofmesh init-tokens ' + roles.map(r => flags[r] + ' ' + shellQuote(member)).join(' ') +
