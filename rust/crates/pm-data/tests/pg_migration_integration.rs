@@ -355,7 +355,7 @@ async fn run_legacy_repair_contract(
     }
     sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES('repair_task','Demo','True','[]','lean')")
         .execute(pool.pool()).await.unwrap();
-    sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status,version,claimed_by,lease_epoch,lease_expires_at,model_id,model_family,harness,harness_version) VALUES('repair_node','repair_task','True','[]','LEASED',3,'agent:session',7,9999999999,'model-x','family-x','codex','v1')")
+    sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status,version,claimed_by,lease_epoch,lease_expires_at,model_id,model_family,harness,harness_version) VALUES('repair_node','repair_task','True','[]','LEASED',3,'agent :session',7,9999999999,'model-x','family-x','codex','v1')")
         .execute(pool.pool()).await.unwrap();
     sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES('repair_proposal','repair_task','repair_node','member','[]','by trivial','old version',2,1.0)")
         .execute(pool.pool()).await.unwrap();
@@ -382,7 +382,7 @@ async fn run_legacy_repair_contract(
     assert_eq!(
         session,
         (
-            "agent:session".into(),
+            "agent :session".into(),
             "agent".into(),
             7,
             "family-x".into(),

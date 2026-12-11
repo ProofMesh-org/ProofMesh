@@ -17,6 +17,7 @@ WORKER_RELEASES_DIR="${BASE_DIR}/worker/releases"
 LOCK_FILE="${BASE_DIR}/.deploy-host.lock"
 VENV_PYTHON="${BASE_DIR}/venv/bin/python"
 SERVER_ENV="/etc/proofmesh/server.env"
+HOST_ENV="/etc/proofmesh/pm-host.env"
 SERVICE_NAME="pm-host.service"
 SERVICE_USER="proofmesh"
 SERVICE_GROUP="proofmesh"
@@ -83,7 +84,7 @@ if [ ! -f "$SERVER_ENV" ]; then
   echo "Missing ${SERVER_ENV}; cannot run schema migrations" >&2
   exit 1
 fi
-su -s /bin/bash "$SERVICE_USER" -c "set -a; source '${SERVER_ENV}'; set +a; '${stage}/bin/pm-host' --migrate"
+su -s /bin/bash "$SERVICE_USER" -c "set -ea; source '${SERVER_ENV}'; source '${HOST_ENV}'; exec '${stage}/bin/pm-host' --migrate"
 
 # 3. Install binary and worker artifacts atomically (never touch /opt/proofmesh/current fallback).
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
