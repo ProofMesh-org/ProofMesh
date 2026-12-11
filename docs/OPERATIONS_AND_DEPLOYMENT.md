@@ -192,7 +192,7 @@ proofmesh verifier-worker --url "$BASE" --worker-id v1 --max-concurrency 2 --l1-
 
 Lean Host 默认读取数据库旁的 `trusted_modules.json`，也可用 `--trusted-module-registry` 指定路径。扩展导入需要预先通过运维侧 `proofmesh audit-module MODULE --project DIR --baseline-id ID --profile basic|heavy --registry trusted_modules.json --artifact-dir DIR`。任务冻结已审计的传递依赖和签名索引。保留历史任务引用的产物目录，并让 Host 服务账号读取该目录及清单。
 
-构建 `heavy` 镜像时，用 `--target heavy --build-context prewarmed=DIR` 提供按 Lean 模块路径排列的审计产物及配套文件。准入策略只声明 `baseline`、`probes` 与 `session_seconds`：heavy 授权由 Worker 上报的 tier 加探针证据推导，不再有按镜像摘要的 `image_profiles` 或按 Worker ID 的 `worker_bindings`。Worker 通过 `--baseline-policy`（等价环境变量 `PROOFMESH_WORKER_BASELINE_POLICY`）加载同一份基线策略。
+构建 `heavy` 镜像时，用 `--target heavy --build-context prewarmed=DIR` 提供按 Lean 模块路径排列的审计产物及配套文件。准入策略只声明 `baseline`、`probes` 与 `session_seconds`：heavy 授权由 Worker 上报的 tier 加探针证据推导，不再有按镜像摘要的 `image_profiles` 或按 Worker ID 的 `worker_bindings`。Worker 通过 `--baseline-policy`（等价环境变量 `PROOFMESH_WORKER_BASELINE_POLICY`）加载同一份基线策略。 Rust Host 可通过 `PROOFMESH_VERIFIER_BASELINE_POLICY` 指向同一份 JSON 文件。Worker 上报的基线 ID 匹配时，自检挑战使用策略指定的工具链和探针导入。
 
 ```sh
 proofmesh doctor --write-config ~/.config/proofmesh/verifier.json

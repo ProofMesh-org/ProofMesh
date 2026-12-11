@@ -3,6 +3,7 @@
 use pm_data::{DataError, HeartbeatTransition, SelfcheckSnapshot, SelfcheckUpdate};
 use pm_domain::{DomainError, NewHealthEvent, WorkerControlRecord};
 use regex_automata::meta::Regex;
+use sha2::{Digest, Sha256};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -95,6 +96,44 @@ fn validate_measurement(check: &Value) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ProbeBaseline {
+    id: String,
+    toolchain: String,
+    imports: BTreeSet<String>,
+}
+
+impl ProbeBaseline {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let policy: Value = serde_json::from_str(raw).map_err(|err| err.to_string())?;
+        let invalid = || "invalid verifier baseline policy".to_string();
+        let baseline = &policy["baseline"];
+        let toolchain = baseline["lean_toolchain"].as_str().ok_or_else(invalid)?;
+        let probes = policy["probes"].as_object().ok_or_else(invalid)?;
+        let mut imports = BTreeSet::new();
+        for probe in probes.values() {
+            let modules = probe
+                .as_array()
+                .filter(|items| !items.is_empty())
+                .ok_or_else(invalid)?;
+            for module in modules {
+                imports.insert(module.as_str().ok_or_else(invalid)?.to_owned());
+            }
+        }
+        if probes.is_empty() {
+            imports.insert("Mathlib".into());
+        }
+        // Match AdmissionPolicy.baseline_id so the same policy file identifies
+        // the same environment on both sides of the heartbeat.
+        let identity = super::canonicalize_json(&json!({"baseline": baseline, "probes": probes}));
+        Ok(Self {
+            id: hex::encode(Sha256::digest(identity.to_string())),
+            toolchain: toolchain.into(),
+            imports,
+        })
+    }
+}
+
 pub(super) struct Selfcheck {
     pub instance: Option<String>,
     interval: Option<f64>,
@@ -105,7 +144,11 @@ pub(super) struct Selfcheck {
 }
 
 impl Selfcheck {
-    pub fn parse(caps: &mut Map<String, Value>, backend: &str) -> Result<Self, DomainError> {
+    pub fn parse(
+        caps: &mut Map<String, Value>,
+        backend: &str,
+        baseline: Option<&ProbeBaseline>,
+    ) -> Result<Self, DomainError> {
         let invalid = || DomainError::BadRequest("invalid verifier self-check".into());
         let (interval, result) = match caps.remove("selfcheck") {
             None => (None, None),
@@ -150,7 +193,7 @@ impl Selfcheck {
             result,
             starting,
             running: running.as_str().map(str::to_owned),
-            plan: probe_plan(caps, backend),
+            plan: probe_plan(caps, backend, baseline),
         })
     }
 
@@ -327,7 +370,7 @@ impl Selfcheck {
     }
 }
 
-fn probe_plan(caps: &Map<String, Value>, backend: &str) -> Value {
+fn probe_plan(caps: &Map<String, Value>, backend: &str, policy: Option<&ProbeBaseline>) -> Value {
     let cap = |key| caps.get(key).unwrap_or(&Value::Null);
     let sandbox = match cap("selfcheck_sandbox").as_str() {
         Some("bwrap") => "bwrap",
@@ -372,6 +415,13 @@ fn probe_plan(caps: &Map<String, Value>, backend: &str) -> Value {
         if contains(cap(modules), "Batteries") {
             imports.insert("Batteries");
         }
+        let baseline = cap(baseline).as_str();
+        let mut toolchain = cap(toolchain).as_str();
+        if let Some(policy) = policy.filter(|policy| baseline == Some(policy.id.as_str())) {
+            toolchain = Some(&policy.toolchain);
+            imports.extend(policy.imports.iter().map(String::as_str));
+        }
+        imports.remove("Lean");
         if path == "L1_MATHLIB" && (backend != "lean" || !imports.contains("Mathlib")) {
             continue;
         }
@@ -380,8 +430,8 @@ fn probe_plan(caps: &Map<String, Value>, backend: &str) -> Value {
         }
         plan.insert(path.into(), json!({
             "backend": backend, "instance": cap("selfcheck_instance").as_str(), "sandbox": sandbox,
-            "environment_id": cap("local_environment_id").as_str(), "toolchain": cap(toolchain).as_str(),
-            "mathlib_rev": cap(mathlib).as_str(), "baseline": cap(baseline).as_str(),
+            "environment_id": cap("local_environment_id").as_str(), "toolchain": toolchain,
+            "mathlib_rev": cap(mathlib).as_str(), "baseline": baseline,
             "imports": std::iter::once("Lean").chain(imports).collect::<Vec<_>>(),
         }));
     }
@@ -408,4 +458,65 @@ fn matches_measurement(check: &Value, env: &Value) -> bool {
         && (check["reported_toolchain"].is_null()
             || check["reported_toolchain"] == env["toolchain"])
         && pinned.is_none_or(|pinned| pinned == actual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_policy_overrides_reported_toolchain_and_adds_probes() {
+        let policy = ProbeBaseline::parse(r#"{
+            "baseline": {
+                "lean_toolchain": "leanprover/lean4:v4.36.0",
+                "lake_manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "project_revision": "2222222222222222222222222222222222222222"
+            },
+            "probes": {
+                "custom": [
+                    "Mathlib",
+                    "Lean",
+                    "Custom.Probe"
+                ]
+            }
+        }"#).unwrap();
+        // Produced by Python AdmissionPolicy for the same policy.
+        assert_eq!(
+            policy.id,
+            "452f3210ac3e5939432944928edfb613b99e9507994a37561d936346fdd6a337"
+        );
+        let mut caps = json!({
+            "kinds": ["L1", "L2"],
+            "selfcheck_certificate": true,
+            "modules_baseline_id": policy.id,
+            "l2_modules_baseline_id": "different-baseline",
+            "toolchain": "leanprover/lean4:v4.35.0",
+            "selfcheck_l2_toolchain": "leanprover/lean4:v4.34.0",
+            "modules": ["Batteries"]
+        });
+        let plan = probe_plan(caps.as_object().unwrap(), "lean", Some(&policy));
+        assert_eq!(plan["L1"]["toolchain"], "leanprover/lean4:v4.36.0");
+        assert_eq!(plan["L1"]["imports"], json!(["Lean"]));
+        for path in ["L1_MATHLIB", "CERTIFICATE"] {
+            assert_eq!(plan[path]["toolchain"], "leanprover/lean4:v4.36.0");
+            assert_eq!(
+                plan[path]["imports"],
+                json!(["Lean", "Batteries", "Custom.Probe", "Mathlib"])
+            );
+        }
+        assert_eq!(plan["L2"]["toolchain"], "leanprover/lean4:v4.34.0");
+        assert_eq!(plan["L2"]["imports"], json!(["Lean"]));
+        caps["l2_modules_baseline_id"] = json!(policy.id);
+        let plan = probe_plan(caps.as_object().unwrap(), "lean", Some(&policy));
+        assert_eq!(plan["L2"]["toolchain"], "leanprover/lean4:v4.36.0");
+        assert_eq!(
+            plan["L2"]["imports"],
+            json!(["Lean", "Custom.Probe", "Mathlib"])
+        );
+
+        let wrong = json!({"ok": true, "reported_toolchain": "leanprover/lean4:v4.35.0", "lean_version": "4.35.0"});
+        let right = json!({"ok": true, "reported_toolchain": "leanprover/lean4:v4.36.0", "lean_version": "4.36.0"});
+        assert!(!matches_measurement(&wrong, &plan["L1"]));
+        assert!(matches_measurement(&right, &plan["L1"]));
+    }
 }

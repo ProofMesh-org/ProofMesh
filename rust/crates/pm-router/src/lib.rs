@@ -1496,6 +1496,9 @@ mod tests {
             input: &pm_domain::ClaimJobInput,
             now: f64,
         ) -> Result<Option<pm_domain::ClaimedVerificationJob>, DomainError> {
+            if input.instance_id.as_deref() == Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                return Err(DomainError::SelfcheckRetired);
+            }
             Ok(Some(pm_domain::ClaimedVerificationJob {
                 job_id: "vj_001".to_string(),
                 kind: "L1".to_string(),
@@ -1694,6 +1697,29 @@ mod tests {
         );
         assert_eq!(header_text(&headers, "cache-control"), "no-store");
         assert!(String::from_utf8_lossy(&body).contains("proofmesh_verification_jobs 0"));
+    }
+
+    #[tokio::test]
+    async fn retired_verification_claim_returns_worker_flag() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+        let (status, _, body) = call(
+            app,
+            post_json(
+                "/api/verifiers/jobs/claim",
+                Some("verifier"),
+                json!({"worker_id": "old", "backend": "lean", "wait_seconds": 30,
+                   "instance_id": "a".repeat(32)}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"job": null, "selfcheck_retired": true})
+        );
     }
 
     #[tokio::test]

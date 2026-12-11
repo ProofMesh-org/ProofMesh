@@ -24,6 +24,8 @@ pub enum DomainError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("self-check instance retired")]
+    SelfcheckRetired,
     #[error("{0}")]
     ServiceUnavailable(String),
     #[error("{0}")]

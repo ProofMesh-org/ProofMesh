@@ -218,6 +218,11 @@ db.close()",
     assert_eq!(replaced.selfcheck["selfcheck_generation"], 2);
     assert_eq!(replaced.health_status, "SELFCHECK_PENDING");
     assert!(replaced.selfcheck.get("selfcheck_accepted").is_none());
+    assert!(matches!(
+        svc.claim_verification_job(&caller, &claim, confirmed_at + 2.0)
+            .await,
+        Err(DomainError::SelfcheckRetired)
+    ));
     let retired = svc
         .record_heartbeat(&caller, &answer, confirmed_at + 3.0)
         .await

@@ -76,6 +76,7 @@ pub struct VerifierService<R> {
     repo: R,
     backend: String,
     policy: HealthPolicyConfig,
+    selfcheck_baseline: Option<selfcheck::ProbeBaseline>,
 }
 
 impl<R> VerifierService<R> {
@@ -84,7 +85,14 @@ impl<R> VerifierService<R> {
             repo,
             backend: backend.into(),
             policy,
+            selfcheck_baseline: None,
         }
+    }
+
+    /// Load the same baseline policy JSON used by the Python Worker.
+    pub fn with_selfcheck_baseline(mut self, policy: &str) -> Result<Self, String> {
+        self.selfcheck_baseline = Some(selfcheck::ProbeBaseline::parse(policy)?);
+        Ok(self)
     }
 
     pub fn backend(&self) -> &str {
@@ -169,7 +177,11 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let mut capabilities: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&caps.sanitized_json)
                 .map_err(|err| DomainError::Internal(err.to_string()))?;
-        let probe = selfcheck::Selfcheck::parse(&mut capabilities, &input.backend)?;
+        let probe = selfcheck::Selfcheck::parse(
+            &mut capabilities,
+            &input.backend,
+            self.selfcheck_baseline.as_ref(),
+        )?;
         let (record, selfcheck) = self
             .repo
             .transition_worker_heartbeat(
@@ -249,6 +261,10 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         };
         check_worker_ownership(caller, &worker)?;
         if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            self.repo
+                .check_claim_instance(&input.worker_id, input.instance_id.as_deref())
+                .await
+                .map_err(DataError::into_domain)?;
             return Ok(None);
         }
 
@@ -310,6 +326,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         let worker_trusted = worker.trusted;
         let req = ClaimVerificationJobRequest {
+            instance_id: input.instance_id.clone(),
             worker_id: worker.worker_id,
             worker_member_id: worker.member_id,
             worker_admission: input.admission_token_hash.clone(),
@@ -576,6 +593,10 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             })?;
         check_worker_ownership(caller, &worker)?;
         if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            self.repo
+                .check_claim_instance(&input.worker_id, input.instance_id.as_deref())
+                .await
+                .map_err(DataError::into_domain)?;
             return Ok(None);
         }
 
@@ -619,6 +640,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let claimed = self
             .repo
             .claim_certificate_job(&ClaimCertificateJobRequest {
+                instance_id: input.instance_id.clone(),
                 worker_id: worker.worker_id,
                 worker_member_id: grant.member_id,
                 worker_admission: token_hash.to_string(),
@@ -768,6 +790,10 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             })?;
         check_worker_ownership(caller, &worker)?;
         if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            self.repo
+                .check_claim_instance(&input.worker_id, input.instance_id.as_deref())
+                .await
+                .map_err(DataError::into_domain)?;
             return Ok(None);
         }
 
@@ -780,6 +806,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let claimed = self
             .repo
             .claim_module_build_job(&ClaimModuleBuildJobRequest {
+                instance_id: input.instance_id.clone(),
                 worker_id: worker.worker_id,
                 backend: input.backend.clone(),
                 baseline_id: input.baseline_id.clone(),

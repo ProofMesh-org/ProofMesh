@@ -89,6 +89,35 @@ impl MockVerifierRepo {
 
 #[async_trait]
 impl VerifierWorkerRepository for MockVerifierRepo {
+    async fn check_claim_instance(
+        &self,
+        worker_id: &str,
+        instance: Option<&str>,
+    ) -> Result<bool, DataError> {
+        self.with_workers(|state| {
+            let Some(worker) = state.workers.get(worker_id) else {
+                return Ok(false);
+            };
+            if worker.selfcheck_interval.is_none() {
+                return Ok(instance.is_none());
+            }
+            let caps: serde_json::Value =
+                serde_json::from_str(&worker.capabilities_json).unwrap_or_default();
+            if caps["selfcheck_instance"].as_str() == instance {
+                return Ok(true);
+            }
+            if instance.is_none()
+                || state
+                    .instances
+                    .get(worker_id)
+                    .is_some_and(|instances| instance.is_some_and(|id| instances.contains_key(id)))
+            {
+                return Err(DataError::SelfcheckRetired);
+            }
+            Ok(false)
+        })
+    }
+
     async fn transition_worker_heartbeat(
         &self,
         req: &UpsertWorkerHeartbeat,
@@ -412,6 +441,12 @@ impl VerifierQueueRepository for MockVerifierRepo {
         &self,
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        if !self
+            .check_claim_instance(&req.worker_id, req.instance_id.as_deref())
+            .await?
+        {
+            return Ok(None);
+        }
         self.queue.claim_verification_job(req).await
     }
 
@@ -433,6 +468,12 @@ impl VerifierQueueRepository for MockVerifierRepo {
         &self,
         req: &ClaimCertificateJobRequest,
     ) -> Result<Option<ClaimedCertificateJob>, DataError> {
+        if !self
+            .check_claim_instance(&req.worker_id, req.instance_id.as_deref())
+            .await?
+        {
+            return Ok(None);
+        }
         self.queue.claim_certificate_job(req).await
     }
 
@@ -451,6 +492,12 @@ impl VerifierQueueRepository for MockVerifierRepo {
         &self,
         req: &ClaimModuleBuildJobRequest,
     ) -> Result<Option<ClaimedModuleBuildJob>, DataError> {
+        if !self
+            .check_claim_instance(&req.worker_id, req.instance_id.as_deref())
+            .await?
+        {
+            return Ok(None);
+        }
         self.queue.claim_module_build_job(req).await
     }
 

@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use pm_domain::{
     ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
     ClaimedModuleBuildJob, ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
-    CompleteModuleBuildJobRequest, CooldownScope, SetWorkerCooldownInput, VerifyResultReport,
-    WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    CompleteModuleBuildJobRequest, CooldownScope, DomainError, SetWorkerCooldownInput,
+    VerifyResultReport, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
 };
 use pm_service::verifier::{hash_admission_session, hash_completion_payload};
 use serde_json::{json, Map, Value};
@@ -455,13 +455,22 @@ async fn claim_job_inner(state: AppState, request: Request) -> Result<Response, 
 
     loop {
         let attempt_now = now_seconds();
-        if let Some(job) = service
+        match service
             .claim_verification_job(&caller, &input, attempt_now)
-            .await?
+            .await
         {
-            return Ok(json_response(&json!({
-                "job": job_wire_json(&job, attempt_now)
-            })));
+            Ok(Some(job)) => {
+                return Ok(json_response(&json!({
+                    "job": job_wire_json(&job, attempt_now)
+                })))
+            }
+            Ok(None) => {}
+            Err(DomainError::SelfcheckRetired) => {
+                return Ok(json_response(&json!({
+                    "job": Value::Null, "selfcheck_retired": true
+                })))
+            }
+            Err(err) => return Err(err.into()),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -565,13 +574,22 @@ async fn claim_build_inner(state: AppState, request: Request) -> Result<Response
 
     loop {
         let attempt_now = now_seconds();
-        if let Some(build) = service
+        match service
             .claim_module_build_job(&caller, &input, attempt_now)
-            .await?
+            .await
         {
-            return Ok(json_response(&json!({
-                "build": build_wire_json(&build, attempt_now)
-            })));
+            Ok(Some(build)) => {
+                return Ok(json_response(&json!({
+                    "build": build_wire_json(&build, attempt_now)
+                })))
+            }
+            Ok(None) => {}
+            Err(DomainError::SelfcheckRetired) => {
+                return Ok(json_response(&json!({
+                    "build": Value::Null, "selfcheck_retired": true
+                })))
+            }
+            Err(err) => return Err(err.into()),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -677,9 +695,13 @@ async fn claim_certificate_inner(state: AppState, request: Request) -> Result<Re
         image: optional_string(&map, "image")?,
         lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
     };
-    let payload = match service.claim_certificate_job(&caller, &input, now).await? {
-        Some(cert) => json!({ "job": certificate_wire_json(&cert, now) }),
-        None => json!({ "job": Value::Null }),
+    let payload = match service.claim_certificate_job(&caller, &input, now).await {
+        Ok(Some(cert)) => json!({ "job": certificate_wire_json(&cert, now) }),
+        Ok(None) => json!({ "job": Value::Null }),
+        Err(DomainError::SelfcheckRetired) => {
+            json!({ "job": Value::Null, "selfcheck_retired": true })
+        }
+        Err(err) => return Err(err.into()),
     };
     Ok(json_response(&payload))
 }

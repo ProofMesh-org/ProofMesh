@@ -59,6 +59,12 @@ pub trait VerifierWorkerRepository: Send + Sync {
               + Sync),
     ) -> Result<HeartbeatResult, DataError>;
 
+    async fn check_claim_instance(
+        &self,
+        worker_id: &str,
+        instance: Option<&str>,
+    ) -> Result<bool, DataError>;
+
     async fn get_worker(
         &self,
         worker_id: &str,
@@ -164,6 +170,17 @@ async fn insert_health_event(
 
 #[async_trait]
 impl VerifierWorkerRepository for PgRepositories {
+    async fn check_claim_instance(
+        &self,
+        worker_id: &str,
+        instance: Option<&str>,
+    ) -> Result<bool, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let allowed = lock_claim_instance(&mut tx, worker_id, instance).await?;
+        tx.commit().await?;
+        Ok(allowed)
+    }
+
     async fn transition_worker_heartbeat(
         &self,
         req: &UpsertWorkerHeartbeat,
@@ -461,6 +478,51 @@ impl VerifierWorkerRepository for PgRepositories {
             })
             .collect()
     }
+}
+
+// Heartbeat updates the worker row before writing its generation. Lock that
+// row first, then read the generation in a fresh READ COMMITTED snapshot.
+pub(super) async fn lock_claim_instance(
+    db: &mut PgConnection,
+    worker_id: &str,
+    instance: Option<&str>,
+) -> Result<bool, DataError> {
+    let Some(row) = sqlx::query(
+        "SELECT selfcheck_interval, pm_json_text(capabilities, '$.selfcheck_instance') AS legacy_instance
+         FROM verifier_workers WHERE worker_id = $1 FOR UPDATE",
+    )
+    .bind(worker_id)
+    .fetch_optional(&mut *db)
+    .await?
+    else {
+        return Ok(false);
+    };
+    if row
+        .try_get::<Option<f64>, _>("selfcheck_interval")?
+        .is_none()
+    {
+        return Ok(instance.is_none());
+    }
+
+    let row_generation = sqlx::query(
+        "SELECT (SELECT instance_id FROM verifier_worker_instances
+                 WHERE worker_id = $1 ORDER BY generation DESC LIMIT 1) AS active,
+                EXISTS(SELECT 1 FROM verifier_worker_instances
+                       WHERE worker_id = $1 AND instance_id = $2) AS known",
+    )
+    .bind(worker_id)
+    .bind(instance)
+    .fetch_one(db)
+    .await?;
+    let active: Option<String> = row_generation.try_get("active")?;
+    let active = active.or(row.try_get("legacy_instance")?);
+    if active.as_deref() == instance {
+        return Ok(true);
+    }
+    if instance.is_none() || row_generation.try_get::<bool, _>("known")? {
+        return Err(DataError::SelfcheckRetired);
+    }
+    Ok(false)
 }
 
 async fn read_selfcheck(

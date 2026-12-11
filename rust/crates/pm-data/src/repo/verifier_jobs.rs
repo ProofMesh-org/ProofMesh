@@ -7,7 +7,7 @@
 //!   `release_verifier_slot`, `release_certificate_slot`, and `release_build_slot`
 //!   decrement it automatically whenever `status` leaves `'CLAIMED'`.
 
-use super::*;
+use super::{verifier_workers::lock_claim_instance, *};
 use crate::notify::emit_notify;
 use async_trait::async_trait;
 use sqlx::{types::Json, Row};
@@ -66,6 +66,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_VERIFICATION_JOB)
             .bind(&req.backend)
@@ -237,6 +240,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimCertificateJobRequest,
     ) -> Result<Option<ClaimedCertificateJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_CERTIFICATE_JOB)
             .bind(&req.baseline_id)
@@ -353,6 +359,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimModuleBuildJobRequest,
     ) -> Result<Option<ClaimedModuleBuildJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_MODULE_BUILD_JOB)
             .bind(&req.backend)
