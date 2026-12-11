@@ -9,7 +9,6 @@
 #   worker/worker.pyz
 #   worker/worker.pyz.sha256
 #   worker/worker-bundle.json
-#   proofmesh/                  (Python PG 16 schema/migrations package)
 set -euo pipefail
 
 BASE_DIR="/opt/proofmesh"
@@ -45,7 +44,7 @@ trap cleanup EXIT
 tar -xzf - -C "$stage" --no-same-owner --no-same-permissions
 
 # 1. Verify release archive contents and SHA-256 digests.
-for req in "bin/pm-host" "bin/pm-host.sha256" "worker/worker.pyz" "worker/worker.pyz.sha256" "worker/worker-bundle.json" "proofmesh/db.py"; do
+for req in "bin/pm-host" "bin/pm-host.sha256" "worker/worker.pyz" "worker/worker.pyz.sha256" "worker/worker-bundle.json"; do
   if [ ! -f "${stage}/${req}" ]; then
     echo "Rejected archive: missing ${req}" >&2
     exit 1
@@ -67,20 +66,24 @@ if [ -z "$expected_worker_sha" ] || [ "$expected_worker_sha" != "$actual_worker_
 fi
 
 chmod 0755 "${stage}/bin/pm-host"
-chmod -R a+rX "${stage}/proofmesh" "${stage}/worker"
+chmod -R a+rX "${stage}/worker"
+if [ -d "${stage}/proofmesh" ]; then
+  chmod -R a+rX "${stage}/proofmesh"
+fi
 chmod 0755 "$stage"
 
 echo "==> Pre-switch check: worker.pyz self-check..."
 worker_ver="$("$VENV_PYTHON" -I "${stage}/worker/worker.pyz" --version)"
 echo "    worker.pyz version=${worker_ver}"
 
-# 2. Run idempotent PostgreSQL 16 schema/migration check before switching pm-host.
-echo "==> Pre-switch check: PostgreSQL 16 schema/migrations (proofmesh db-init)..."
+# 2. Run idempotent PostgreSQL 16 schema/migrations with the staged pm-host binary
+# before switching the live symlink. This replaces the former Python `db-init`.
+echo "==> Pre-switch check: PostgreSQL 16 schema/migrations (pm-host --migrate)..."
 if [ ! -f "$SERVER_ENV" ]; then
-  echo "Missing ${SERVER_ENV}; cannot run db-init" >&2
+  echo "Missing ${SERVER_ENV}; cannot run schema migrations" >&2
   exit 1
 fi
-su -s /bin/bash "$SERVICE_USER" -c "set -a; source '${SERVER_ENV}'; set +a; PYTHONPATH='${stage}' '${VENV_PYTHON}' -m proofmesh.cli db-init"
+su -s /bin/bash "$SERVICE_USER" -c "set -a; source '${SERVER_ENV}'; set +a; '${stage}/bin/pm-host' --migrate"
 
 # 3. Install binary and worker artifacts atomically (never touch /opt/proofmesh/current fallback).
 ts="$(date -u +%Y%m%dT%H%M%SZ)"

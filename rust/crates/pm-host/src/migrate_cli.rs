@@ -1,0 +1,228 @@
+//! `pm-host --migrate` (alias `pm-host migrate`): one-shot PostgreSQL schema
+//! migration entrypoint.
+//!
+//! Normal `pm-host` startup never runs migrations; the deploy script invokes
+//! this mode as an explicit pre-switch step. Exit codes are part of the
+//! deploy contract:
+//!
+//! * `0` — migrations applied or already up to date;
+//! * `2` — recorded migration drift (an applied migration was edited/renamed);
+//! * `3` — database connection failure;
+//! * `1` — any other SQL or configuration error.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use pm_data::{
+    apply_schema_migrations, load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle,
+};
+use pm_domain::MigrationApplyReport;
+
+use crate::config::DEFAULT_PG_MAX_CONNECTIONS;
+
+/// Command selected by the process arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CliCommand {
+    Serve,
+    Migrate,
+}
+
+pub(crate) const USAGE: &str = "usage: pm-host [--migrate|migrate]";
+
+/// Parse `pm-host` arguments. The default (no arguments) is the server.
+pub(crate) fn parse_args<I>(args: I) -> Result<CliCommand, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut command = CliCommand::Serve;
+    let mut saw_argument = false;
+    for argument in args {
+        saw_argument = true;
+        match argument.as_str() {
+            "--migrate" | "migrate" if command == CliCommand::Serve => {
+                command = CliCommand::Migrate;
+            }
+            _ => {
+                return Err(format!("unknown argument {argument:?}"));
+            }
+        }
+    }
+    if !saw_argument {
+        return Ok(CliCommand::Serve);
+    }
+    Ok(command)
+}
+
+/// Connection settings for the migration run.
+#[derive(Clone)]
+pub(crate) struct MigrationConfig {
+    pub pool: PgPoolConfig,
+}
+
+impl MigrationConfig {
+    pub(crate) fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let dsn = lookup("PROOFMESH_DATABASE_URL")
+            .or_else(|| lookup("DATABASE_URL"))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                "PROOFMESH_DATABASE_URL (or DATABASE_URL) is required for --migrate".to_string()
+            })?;
+
+        let mut pool = PgPoolConfig::new(&dsn);
+        if let Some(schema) = lookup("PROOFMESH_RUST_PG_SCHEMA")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            pool = pool.with_schema(schema);
+        }
+        if let Some(raw) = lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            let value = raw.parse::<u32>().map_err(|error| {
+                format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
+            })?;
+            pool.max_connections = value;
+        } else {
+            pool.max_connections = DEFAULT_PG_MAX_CONNECTIONS;
+        }
+        if let Some(raw) = lookup("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            let millis = raw.parse::<u64>().map_err(|error| {
+                format!("invalid PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS {raw:?}: {error}")
+            })?;
+            pool.statement_timeout = Some(Duration::from_millis(millis));
+        }
+        pool.validate().map_err(|error| error.to_string())?;
+        Ok(Self { pool })
+    }
+}
+
+/// Failure carrying the process exit code required by the deploy contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MigrationFailure {
+    pub exit_code: i32,
+    pub message: String,
+}
+
+impl MigrationFailure {
+    fn new(exit_code: i32, message: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            message: message.into(),
+        }
+    }
+}
+
+fn migration_timestamp() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn failure_from_error(error: MigrationError) -> MigrationFailure {
+    let exit_code = match &error {
+        MigrationError::Drift(_) => 2,
+        MigrationError::Connect(_) => 3,
+        MigrationError::Execute(_) | MigrationError::InvalidBundle(_) => 1,
+    };
+    // The error's Display text already carries the stable category prefix.
+    MigrationFailure::new(exit_code, error.to_string())
+}
+
+/// Run the migration against `config`.
+pub(crate) async fn run_migration(
+    config: &MigrationConfig,
+) -> Result<MigrationApplyReport, MigrationFailure> {
+    let bundle = load_schema_bundle().map_err(failure_from_error)?;
+    let pool = match PgPoolHandle::connect(&config.pool).await {
+        Ok(pool) => pool,
+        Err(pm_data::DataError::Query(message)) => {
+            return Err(MigrationFailure::new(
+                1,
+                format!("migration configuration error: {message}"),
+            ));
+        }
+        Err(error) => {
+            return Err(MigrationFailure::new(
+                3,
+                format!("database connection failed: {error}"),
+            ));
+        }
+    };
+    let result = apply_schema_migrations(&pool, &bundle, migration_timestamp()).await;
+    pool.close().await;
+    result.map_err(failure_from_error)
+}
+
+/// Human-readable one-line summary of a completed migration run.
+pub(crate) fn format_report(report: &MigrationApplyReport) -> String {
+    let mut summary = String::from("schema migrations: ");
+    if report.applied_versions.is_empty() {
+        summary.push_str("no-op");
+    } else {
+        let versions = report
+            .applied_versions
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        summary.push_str(&format!("applied versions {versions}"));
+    }
+    if !report.adopted_versions.is_empty() {
+        let versions = report
+            .adopted_versions
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        summary.push_str(&format!("; adopted checksums for versions {versions}"));
+    }
+    summary.push_str(&format!("; highest version {}", report.highest_version));
+    summary
+}
+
+/// Environment-driven entrypoint used by `main`; prints the summary/error and
+/// returns the process exit code.
+pub(crate) async fn run_migration_from_env() -> i32 {
+    let config = match MigrationConfig::from_env() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("configuration error: {message}");
+            return 1;
+        }
+    };
+    match run_migration(&config).await {
+        Ok(report) => {
+            println!("{}", format_report(&report));
+            0
+        }
+        Err(failure) => {
+            eprintln!("{}", failure.message);
+            failure.exit_code
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_migrate_flag_and_alias() {
+        assert_eq!(parse_args(args(&[])), Ok(CliCommand::Serve));
+        assert_eq!(parse_args(args(&["--migrate"])), Ok(CliCommand::Migrate));
+        assert_eq!(parse_args(args(&["migrate"])), Ok(CliCommand::Migrate));
+    }
+}

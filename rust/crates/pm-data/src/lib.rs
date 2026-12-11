@@ -7,6 +7,7 @@ use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
+pub mod migrate;
 pub mod mock;
 pub mod notify;
 pub mod pool;
@@ -14,6 +15,10 @@ pub mod reclaim;
 pub mod repo;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
+pub use migrate::{
+    apply_schema_migrations, embedded_schema_bundle, load_schema_bundle, migration_checksum,
+    MigrationError, SCHEMA_BUNDLE_FORMAT,
+};
 pub use mock::{
     MockAccountRepo, MockNodeWriteRepo, MockPlannerRepo, MockQueueRepo, MockRepo, MockVerifierRepo,
 };

@@ -69,6 +69,7 @@ impl PgPoolConfig {
     }
     fn options(&self) -> Result<(PgPoolOptions, PgConnectOptions), DataError> {
         self.validate()?;
+        let schema = self.schema.clone();
         let path = self.schema.as_ref().map(|s| format!("\"{s}\", public"));
         let timeout = self
             .statement_timeout
@@ -79,8 +80,19 @@ impl PgPoolConfig {
             .idle_timeout(self.idle_timeout)
             .acquire_timeout(self.acquire_timeout)
             .after_connect(move |conn, _| {
-                let (path, timeout) = (path.clone(), timeout.clone());
+                let (schema, path, timeout) = (schema.clone(), path.clone(), timeout.clone());
                 Box::pin(async move {
+                    // The schema name was validated above, so interpolating it as a
+                    // quoted identifier is safe. The pool may open connections
+                    // concurrently on first use; duplicate_schema/unique_violation
+                    // normalize that race to "already exists".
+                    if let Some(schema) = schema {
+                        let sql = format!(
+                            "DO $$ BEGIN CREATE SCHEMA IF NOT EXISTS \"{schema}\"; \
+                             EXCEPTION WHEN duplicate_schema OR unique_violation THEN NULL; END $$"
+                        );
+                        sqlx::query(&sql).execute(&mut *conn).await?;
+                    }
                     // set_config(..., false) is the bindable form of session-level SET.
                     for (setting, value) in [("search_path", path), ("statement_timeout", timeout)]
                     {

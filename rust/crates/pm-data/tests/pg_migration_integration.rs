@@ -1,0 +1,214 @@
+//! PostgreSQL 16 schema-migration integration coverage for `pm-data`.
+//!
+//! Set `PROOFMESH_DATABASE_URL` to run against a disposable schema on
+//! PostgreSQL 16. `PROOFMESH_REQUIRE_PG_TEST=1` turns a missing DSN into a
+//! failure instead of a skip.
+
+use std::{env, time::SystemTime, time::UNIX_EPOCH};
+
+use pm_data::{
+    apply_schema_migrations, load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle,
+};
+use sqlx::Row;
+
+fn dsn_or_skip() -> Option<String> {
+    match env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) => Some(dsn),
+        Err(_) => {
+            if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+                panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+            }
+            eprintln!("Skipping PostgreSQL migration contract (PROOFMESH_DATABASE_URL unset)");
+            None
+        }
+    }
+}
+
+fn unique_schema(prefix: &str) -> String {
+    format!(
+        "{prefix}_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+async fn recorded_versions(pool: &PgPoolHandle) -> Vec<(i32, String, String)> {
+    sqlx::query(
+        "SELECT version, name, COALESCE(checksum, '') AS checksum \
+         FROM schema_migrations ORDER BY version",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        (
+            row.get::<i32, _>("version"),
+            row.get::<String, _>("name"),
+            row.get::<String, _>("checksum"),
+        )
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn postgres_schema_migrations_contract() {
+    let Some(dsn) = dsn_or_skip() else {
+        return;
+    };
+    let bundle = load_schema_bundle().unwrap();
+    let schema = unique_schema("pm_migrate");
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+
+    // Do not pre-create this schema: PgPoolHandle must create it before setting
+    // search_path so a deployment never depends on an out-of-band CREATE SCHEMA.
+    let config = PgPoolConfig::new(&dsn).with_schema(schema.clone());
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let current_schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(current_schema, schema);
+
+    // An empty database bootstraps the current base shape and every migration.
+    let fresh = apply_schema_migrations(&pool, &bundle, 1234.5)
+        .await
+        .expect("fresh apply");
+    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5]);
+    assert!(fresh.adopted_versions.is_empty());
+    assert_eq!(fresh.highest_version, 5);
+    assert!(!fresh.baseline_recorded);
+
+    let recorded = recorded_versions(&pool).await;
+    assert_eq!(
+        recorded.iter().map(|row| row.0).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4, 5]
+    );
+    assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
+
+    // Base DDL really did create the current shape, including migration-added
+    // tables and the partial index from migration 1.
+    for relation in [
+        "nodes",
+        "tasks",
+        "schema_migrations",
+        "verifier_admission_challenges",
+        "runtime_settings",
+        "global_notices",
+        "vjobs_queued_claim",
+    ] {
+        let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(relation)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert!(found.is_some(), "missing relation {relation}");
+    }
+    let trigger_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'summary_on_insert' AND NOT tgisinternal",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(trigger_count, 1, "base trigger was not installed");
+
+    // A second run observes every recorded version and is a no-op.
+    let second = apply_schema_migrations(&pool, &bundle, 2000.0)
+        .await
+        .expect("second apply");
+    assert!(second.applied_versions.is_empty());
+    assert!(second.adopted_versions.is_empty());
+    assert_eq!(second.highest_version, 5);
+    assert!(second.baseline_recorded);
+
+    // A row recorded by an older build without checksums is adopted in place.
+    sqlx::query("UPDATE schema_migrations SET checksum='' WHERE version=2")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let adopted = apply_schema_migrations(&pool, &bundle, 3000.0)
+        .await
+        .expect("adopt apply");
+    assert!(adopted.applied_versions.is_empty());
+    assert_eq!(adopted.adopted_versions, vec![2]);
+    assert_eq!(adopted.highest_version, 5);
+
+    // Drift: editing an applied migration must fail with version and both
+    // checksums, and must roll the attempt back untouched.
+    sqlx::query("UPDATE schema_migrations SET checksum='corrupted-checksum' WHERE version=1")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let error = apply_schema_migrations(&pool, &bundle, 4000.0)
+        .await
+        .expect_err("drift must fail");
+    match error {
+        MigrationError::Drift(message) => {
+            assert!(message.contains('1'), "drift message: {message}");
+            assert!(
+                message.contains("corrupted-checksum"),
+                "drift message: {message}"
+            );
+            assert!(
+                message.contains(&bundle.migrations[0].checksum),
+                "drift message: {message}"
+            );
+        }
+        other => panic!("expected drift, got {other:?}"),
+    }
+    let still_corrupted: String =
+        sqlx::query_scalar("SELECT checksum FROM schema_migrations WHERE version=1")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(still_corrupted, "corrupted-checksum");
+    pool.close().await;
+
+    // Two pools racing on one fresh schema serialize on the advisory lock and
+    // together apply each version exactly once.
+    let race_schema = unique_schema("pm_migrate_race");
+    sqlx::query(&format!("CREATE SCHEMA {race_schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let race_config = PgPoolConfig::new(&dsn).with_schema(race_schema.clone());
+    let first_pool = PgPoolHandle::connect(&race_config).await.unwrap();
+    let second_pool = PgPoolHandle::connect(&race_config).await.unwrap();
+    let (first, second) = tokio::join!(
+        apply_schema_migrations(&first_pool, &bundle, 5000.0),
+        apply_schema_migrations(&second_pool, &bundle, 5000.0),
+    );
+    let first = first.expect("first concurrent apply");
+    let second = second.expect("second concurrent apply");
+    assert_eq!(
+        first.applied_versions.len() + second.applied_versions.len(),
+        5,
+        "exactly one racer must apply every migration"
+    );
+    assert!(
+        first.applied_versions.is_empty() || second.applied_versions.is_empty(),
+        "one racer must observe the other's committed rows"
+    );
+    assert_eq!(first.highest_version, 5);
+    assert_eq!(second.highest_version, 5);
+    let race_rows = recorded_versions(&first_pool).await;
+    assert_eq!(race_rows.len(), 6, "baseline plus five migrations");
+    first_pool.close().await;
+    second_pool.close().await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {race_schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    eprintln!("Verified PostgreSQL 16 schema migration contract");
+}

@@ -6,6 +6,7 @@
 mod background;
 mod config;
 mod fallback;
+mod migrate_cli;
 mod wiring;
 
 use std::error::Error;
@@ -41,6 +42,19 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    match migrate_cli::parse_args(std::env::args().skip(1)) {
+        Ok(migrate_cli::CliCommand::Serve) => run_server().await,
+        Ok(migrate_cli::CliCommand::Migrate) => {
+            std::process::exit(migrate_cli::run_migration_from_env().await);
+        }
+        Err(error) => {
+            eprintln!("{error}\n{}", migrate_cli::USAGE);
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_server() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
