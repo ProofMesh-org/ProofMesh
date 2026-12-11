@@ -26,7 +26,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | [成员接入指南](docs/MEMBER_ONBOARDING.md) | 团队邀请、独立客户端与设备接入 |
 | [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
 | [红队审计](docs/RED_TEAM.md) | 确定性只读审查：冻结陈述一致性、拆题形状、依赖环、胶水覆盖与证明卫生 |
-| [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`--metacognition`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
+| [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`PROOFMESH_RUST_METACOGNITION=1`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
 | [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
 | [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界与 Phase 1–4、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |
 | [黑板与验证契约](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
@@ -40,16 +40,18 @@ export PROOFMESH_DATABASE_URL=postgresql://proofmesh:proofmesh@127.0.0.1:5432/pr
 python -m pip install -e .
 proofmesh db-init
 
-# 2. 启动 Rust Host 控制面
+# 2. 启动 Rust Host 控制面（需要静态令牌；裸跑默认只开 Phase 1 六组）
+export PROOFMESH_RUST_HOST_TOKEN=<dev-token>
+export PROOFMESH_RUST_ROUTES=health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner
 cargo run --manifest-path rust/Cargo.toml -p pm-host
 
 # 3. 构建独立 Verifier Worker 制品
 python scripts/build_worker.py --out dist/worker
 ```
 
-本地健康检查为 `GET http://127.0.0.1:8765/api/health`，MCP 使用 `POST /mcp`。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
+本地健康检查为 `GET http://127.0.0.1:8787/api/health`（`cargo run -p pm-host` 的默认监听；部署模板 `deploy/pm-host.env.example` 用 8788）。裸跑默认只启用 Phase 1 六组（`health,runtime,live,tiers,notices,tasks`），`/mcp` 与 `metrics`、`verifiers`、`planner` 组需要显式设置 `PROOFMESH_RUST_ROUTES`；`pm-host` 没有匿名模式，启动前需提供 `PROOFMESH_RUST_HOST_TOKEN`（或 `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE`）。建题、邀请兑换等仍依赖 fallback 上游。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
 
-同域部署时，将 `PROOFMESH_WEB_UPSTREAM` 指向独立 Web 服务。需要成员安装入口时，将同一 Client 发布版的两个安装脚本、zipapp 与摘要放在同一目录，通过 Host 的 `--client-artifacts-dir` 提供。GitHub 登录的 `PROOFMESH_ORIGIN` 使用团队对外 HTTPS 来源。参见 [Caddy 配置](deploy/Caddyfile.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
+同域部署时，将 `PROOFMESH_WEB_UPSTREAM` 指向独立 Web 服务。GitHub 登录与客户端安装制品尚未迁到 `pm-host`：需要这些能力时按 [pm-host.env.example](deploy/pm-host.env.example) 的说明配置回环 fallback 上游，否则相应路径返回 `route_not_taken_over`。参见 [Caddy 配置](deploy/Caddyfile.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
 
 ## 核心架构
 

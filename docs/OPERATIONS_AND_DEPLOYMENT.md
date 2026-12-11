@@ -454,17 +454,19 @@ proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 
 Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/zhu-chen/ProofMesh.git` 安装对应的 `vX.Y.Z` 标签，也可用 `--source` / `--update-source` 指定可信来源。Worker 自动升级默认关闭；开启后会等待在途认领、编译和回传全部完成后再升级并重启，失败则冷却后恢复领单。
 
-## Rust pm-host 灰度占位（未启用）
+## Rust pm-host 部署拓扑（单一 Host）
 
-[pm-host.service.example](../deploy/pm-host.service.example) 与 [pm-host.env.example](../deploy/pm-host.env.example) 为后续 Rust `pm-host` 灰度预留的部署模板占位；[Caddyfile.example](../deploy/Caddyfile.example) 中标出了对应的双上游切换位置注释。
-
-当前 `dev` 上的 `pm-host` 仍为 Phase 0 骨架，预发与生产继续直连 Python Host（`127.0.0.1:8765`）。实际安装路径、环境变量、鉴权/超时对齐及切换回退步骤，待 `#316` 合入并完成 `#317` 双跑验收（见[验收 runbook](317-parity-runbook.md)）后按最终实现补全。
+- 拓扑只有一条链路：Caddy → Rust `pm-host`。[Caddyfile.example](../deploy/Caddyfile.example) 把所有 Host 路径转发到 `{$PROOFMESH_HOST_UPSTREAM:127.0.0.1:8788}`；[pm-host.env.example](../deploy/pm-host.env.example) 的 `PROOFMESH_RUST_BIND` 必须等于同一个监听地址，不一致会让 `/api/*` 与 `/mcp` 全部 502。
+- 本仓库已移除 Python HTTP 控制面（#387），因此**没有默认 fallback 上游**。未接管的路由返回 `404 {"error":"route_not_taken_over"}`，不会建立新的代理连接。
+- 原生覆盖只有 `PROOFMESH_RUST_ROUTES` 里的 10 个路由组（`health`、`runtime`、`live`、`tiers`、`notices`、`tasks`、`metrics`、`verifiers`、`mcp`、`planner`）与 `DEFAULT_NATIVE_RUST_TOOLS` 的 14 个 MCP 工具，其余路径与工具都走 fallback。未配置上游时它们返回 `404 {"error":"route_not_taken_over"}`，包括 `/api/leaderboard`、`/api/tasks/<id>/merged`、`/api/tasks/<id>/credits`、`/api/invites/redeem`、`/api/admin/tokens/*`、`/auth/github/*`、客户端制品，以及 `get_decomposition_guide`、`get_model_tiers`、`create_task`、`replan_node`、`set_node_guidance`、`get_merged_proof`、`get_task_credits`、`submit_skeleton`、`submit_refinement` 等工具。**无上游不是完整可用的单 Host**：建题、邀请兑换、榜单与合并证明都要配置 `PROOFMESH_FALLBACK_UPSTREAM` 才能工作，不要把这一形态写进成员文档承诺可用。
+- 回滚：在 Caddy 服务环境把 `PROOFMESH_HOST_UPSTREAM` 指回上一版 Host 的监听地址（该变量由 Caddyfile 读取，`pm-host.env.example` 不读它），不需要改任何 `reverse_proxy` 块。`/api/health`、`/api/runtime`、`/api/cluster/live` 等 Phase 1 热读路由与 `/mcp` 高频工具由 Rust 原生提供，回滚目标是旧 Host 进程本身。
+- 文档中仍保留的 Python Host 命令示例（`proofmesh serve ...`、`host.args`、`--trust-proxy-hops`）已不适用于 `pm-host`，只作迁移参照；当前部署一律以 [pm-host.env.example](../deploy/pm-host.env.example) 的环境变量与 [rust/README.md](../rust/README.md) 的变量表为准，#349 Phase 4 收尾时统一替换。
 
 ## 团队部署与 Goldbach 协作边界
 
-- systemd、Caddy 与 L2 Docker 镜像模板位于 [deploy/](../deploy/)；反代场景下建议配置 `--trust-proxy-hops` 并先配置凭据再暴露公网端口。
-- **Caddy 模板**：`deploy/Caddyfile.example` 为 `/api/cluster/live` 和 `/api/verifiers` 启用 Zstandard 和 gzip 压缩。站点对 `/metrics` 返回 404。本机采集器可访问 `http://127.0.0.1:8765/metrics`，Host 启用鉴权时使用管理员凭据。模板不改写转发头，因为 Caddy 默认就忽略客户端自带的 `X-Forwarded-*` 值并按自己的判断重设，伪造来源 IP 无法穿透。`--trust-proxy-hops` 应等于 Host 前实际可信的代理层数。仅 Caddy 一层时在 `host.args` 加入 `--trust-proxy-hops=1`。不确定时取 0（退化为回环地址，兑换限流共用一个桶）。前面还有 CDN 或其他代理时，用全局 `trusted_proxies` 声明这些网段并把跳数提高到链条长度。Caddy 标准构建没有限流指令，边缘限流需要带 `rate_limit` 模块的构建或在 Caddy 之前做。
-- **协调服务单元**：`deploy/proofmesh.service.example` 与 worker 单元使用同一套加固（`ProtectSystem=strict` 配合 `ReadWritePaths=/var/lib/proofmesh`，令牌文件所在 `/etc/proofmesh` 保持只读可读）。Host 等待网络在线，本机 `postgresql.service` 也在启动时，Host 会等该单元启动完成。若要让 Host 同时启动本机数据库，在 systemd drop-in 中增加 `Wants=postgresql.service`，并按实际服务名配置依赖和启动顺序。若启用 `--l1-sandbox docker` 或 `--remote-l2`，模板通过 `Environment=TMPDIR=/var/lib/proofmesh` 将验证源码放在 Docker 守护进程可见的路径。
+- systemd、Caddy 与 L2 Docker 镜像模板位于 [deploy/](../deploy/)；先配置凭据再暴露公网端口。pm-host 不解析 `X-Forwarded-*`，需要按客户端 IP 限流时放在 Caddy 或更前面。
+- **Caddy 模板**：`deploy/Caddyfile.example` 为 `/api/cluster/live` 和 `/api/verifiers` 启用 Zstandard 和 gzip 压缩，站点对 `/metrics` 返回 404；本机采集器直接访问 `http://127.0.0.1:8788/metrics`，Host 启用鉴权时使用管理员凭据。Caddy 默认忽略客户端自带的 `X-Forwarded-*` 值并按自己的判断重设，伪造来源 IP 无法穿透；pm-host 目前不消费这些头，原生处理看到的都是回环对端地址，所以按客户端 IP 的限流要放在 Caddy 或更前面。前面还有 CDN 或其他代理时，用全局 `trusted_proxies` 声明这些网段。Caddy 标准构建没有限流指令，边缘限流需要带 `rate_limit` 模块的构建或在 Caddy 之前做。
+- **协调服务单元**：[pm-host.service.example](../deploy/pm-host.service.example) 与 worker 单元使用同一套加固（`ProtectSystem=strict`、`ProtectHome=read-only`、`PrivateTmp`，令牌文件所在 `/etc/proofmesh` 保持只读可读）。Host 等待网络在线与本机 `postgresql.service`；模板用 `EnvironmentFile` 读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`。L1 沙箱形态由 `PROOFMESH_RUST_L1_SANDBOX`（`auto`/`docker`/`bwrap`/`none`/`remote`）选择，模板默认 `remote`。
 - **构建 verifier 镜像**：`deploy/Dockerfile.verifier` 用 `sha256sum -c` 校验 Lean 发行包。默认哈希对应 `LEAN_VERSION=4.36.0` 的 GitHub 发布资产 digest；换版本时必须同时传 `--build-arg LEAN_SHA256=<digest>`，否则校验失败即构建失败。digest 可从 `https://api.github.com/repos/leanprover/lean4/releases/tags/v<版本>` 的资产 `digest` 字段或你信任的发布渠道取得。
 - **构建上下文**：Docker 只读取**上下文根目录**的 `.dockerignore`。仓库根的 `.dockerignore` 仅在上下文是本仓库时生效；`docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"` 的上下文是外部 Lake 项目，请把同名文件放进 `$PUBLIC_LAKE_CONTEXT/` 并按项目需要调整（尤其确认是否要保留 `.lake/`），否则 `.git`、本地 `*.sqlite3`、令牌文件与 `.venv` 都会被 `COPY . .` 烘进镜像。
 - 网关使用 Planner 令牌导入真实题目（导入器仅提取 gap ID、模块、命题与导入，支持 `--skeleton skeleton.json`）：

@@ -91,7 +91,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 ```sh
 proofmesh tiers --json                       # 完整目录 + 三份来源与快照日期
 proofmesh tiers gpt-6.2-sol deepseek-v4-pro --json
-curl 'http://127.0.0.1:8765/api/models/tiers?model_id=gemini-4-carbon'
+curl 'http://127.0.0.1:8788/api/models/tiers?model_id=gemini-4-carbon'
 ```
 
 ### Pending models and member exceptions

@@ -224,7 +224,7 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
 - 邀请码兑换最多签发 `draft_verifier`。`trusted_verifier` 只能由管理员通过 `POST /api/admin/tokens/<token_id>/trust` 或 `proofmesh tokens trust` 显式授予；已入库的 `trusted_verifier` 令牌继续有效。
 - `--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指向的令牌文件在 POSIX 上必须为私有（group/world 可访问会被拒绝并提示 `chmod 600`）；Windows 没有 POSIX 权限位，故跳过该检查。`PROOFMESH_TOKENS` 环境变量不做文件权限校验。容器部署需自行保证挂载后的权限位：Kubernetes Secret 卷默认 `0644`、Docker Swarm secret 默认 `0444`，都会被拒绝，需改用 `defaultMode`/`mode` 或改传 `PROOFMESH_TOKENS`。
-- 成员客户端仓的 `proofmesh-mcp-stdio --url http://127.0.0.1:8765/mcp` 把本地 stdio 会话逐条代理到远端 Host。stdio 与 Streamable HTTP 传输使用相同的 JSON-RPC 输入和输出。
+- 成员客户端仓的 `proofmesh-mcp-stdio --url http://127.0.0.1:8788/mcp` 把本地 stdio 会话逐条代理到远端 Host。stdio 与 Streamable HTTP 传输使用相同的 JSON-RPC 输入和输出。
 
 [Streamable HTTP 与 stdio 传输规范](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 

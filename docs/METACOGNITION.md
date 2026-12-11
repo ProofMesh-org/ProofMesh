@@ -4,18 +4,20 @@
 
 ## 开关：默认关闭
 
-元认知层是**可选功能，默认关闭**。Host 启动时加 `--metacognition`（或设 `PROOFMESH_METACOGNITION=1`）才会启用。数据库 DSN 从 `PROOFMESH_DATABASE_URL` 读取（`serve` 省略 `--db` 时），也可用 `--db` 显式传入：
+元认知层是**可选功能，默认关闭**。Host 启动前设置 `PROOFMESH_RUST_METACOGNITION=1`，`/api/health` 与 `/api/runtime` 的 `metacognition` 字段随之为 `true`。数据库 DSN 从 `PROOFMESH_DATABASE_URL` 读取：
 
 ```sh
-proofmesh serve --metacognition --host 0.0.0.0 --port 8765 --db "$PROOFMESH_DATABASE_URL"
+PROOFMESH_RUST_METACOGNITION=1 PROOFMESH_RUST_BIND=127.0.0.1:8788 cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
+
+> `#387` 之后 Python 控制面已删除，`pm-host` 只保留该开关与上述字段。`get_metacognition_report` 仍是 fallback 工具（见 `rust/crates/pm-service/src/mcp/catalog.rs` 的 `COLD_FALLBACK_TOOLS`），Rust 侧没有原生报告实现；未配置 `PROOFMESH_FALLBACK_UPSTREAM` 时它返回 `route_not_taken_over`。本文其余实现细节按已退役的 Python 实现记录。
 
 | 状态 | 行为 |
 | :--- | :--- |
-| 默认（关闭） | 不执行任何监控 SQL；`get_metacognition_report` 返回 `enabled:false` 的一行降级载荷；邀请页生成的 Planner 提示词不含元认知段 |
-| 开启 | 工具按 `detail` 返回真实报告；提示词包含 A–F 元认知层；CLI/REST 正常工作 |
+| 默认（关闭） | `/api/health` 与 `/api/runtime` 的 `metacognition` 为 `false`；报告工具仍走 fallback 上游 |
+| 开启（`PROOFMESH_RUST_METACOGNITION=1`） | 两个字段为 `true`；报告工具同样走 fallback 上游，原生实现待接入 |
 
-关闭时工具仍保留在目录里（客户端工具列表保持稳定），但调用不会产生任何数据库开销。`proofmesh metacognition --db` 是显式运维命令，阅读本地库时会自行启用监控器。
+关闭时工具仍保留在目录里（客户端工具列表保持稳定）。原显式运维命令 `proofmesh metacognition --db` 已随 Python Host 退役。
 
 ## 它是不是"一个盯着主 Agent 和子 Agent 的子代理"？
 
