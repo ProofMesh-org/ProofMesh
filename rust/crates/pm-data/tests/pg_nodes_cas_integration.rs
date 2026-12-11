@@ -109,15 +109,19 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         }
     }
 
-    // 1. Multi-task concurrent `claim_next_node` (8 provers x 4 claims = 32 claims, ZERO duplicates).
+    // 1. Eight concurrent provers claim 32 nodes from two disjoint four-task scopes.
     let mut set = JoinSet::new();
     for p in 0..8_usize {
         let r = repo.clone();
         set.spawn(async move {
+            let task_ids: Vec<_> = (p % 2..8)
+                .step_by(2)
+                .map(|task| format!("task_{task}"))
+                .collect();
             let mut claimed = Vec::new();
             for step in 0..5_usize {
                 let req = ClaimNextNodeRequest {
-                    task_id: None,
+                    task_ids: Some(task_ids.clone()),
                     agent_id: format!("prover_{p}:slot1"),
                     member_key: format!("prover_{p}"),
                     model_id: "gpt-6.2-astra".into(),
@@ -130,6 +134,10 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                     now: now + step as f64 * 0.01,
                 };
                 if let Some(lease) = r.claim_next_node(&req).await.expect("claim_next_node") {
+                    assert!(
+                        task_ids.contains(&lease.task_id),
+                        "claim escaped request scope"
+                    );
                     claimed.push(lease.node_id);
                 }
             }

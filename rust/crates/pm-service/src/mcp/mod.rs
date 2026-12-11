@@ -910,11 +910,21 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .member_id
                     .clone()
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-                let task_id = optional_str(args, "task_id").map(str::to_string);
+                let mut task_ids = match args.get("task_ids") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(optional_str_list(args, "task_ids")?),
+                };
+                if args.get("task_id").is_some_and(|value| !value.is_null()) {
+                    let task_id = required_str(args, "task_id")?;
+                    match &mut task_ids {
+                        Some(ids) => ids.retain(|id| id == task_id),
+                        None => task_ids = Some(vec![task_id.to_string()]),
+                    }
+                }
                 let lease = self
                     .repo
                     .claim_next_node(&ClaimNextNodeRequest {
-                        task_id,
+                        task_ids,
                         agent_id,
                         member_key,
                         model_id: optional_str(args, "model_id").unwrap_or("unknown").into(),
@@ -933,8 +943,17 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .await
                     .map_err(DataError::into_domain)?;
                 Ok(match lease {
-                    Some(item) => json!(item),
-                    None => json!({"node_id": null, "claimed": false}),
+                    Some(lease) => {
+                        let mut reply = json!(lease);
+                        reply["dispatched"] = json!(true);
+                        reply
+                    }
+                    None => json!({
+                        "node_id": null,
+                        "claimed": false,
+                        "dispatched": false,
+                        "reason": "no claimable open nodes"
+                    }),
                 })
             }
             "renew_lease" => {

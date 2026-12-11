@@ -342,10 +342,12 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             }
             let mut candidates: Vec<(i32, i64, String)> = Vec::new();
             for node in state.nodes.values() {
-                if let Some(ref wanted) = req.task_id {
-                    if &node.task_id != wanted {
-                        continue;
-                    }
+                if req
+                    .task_ids
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&node.task_id))
+                {
+                    continue;
                 }
                 if !Self::schedule_permits(state, &node.task_id) {
                     continue;

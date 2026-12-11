@@ -42,7 +42,8 @@ pub struct ClaimNodeRequest {
 /// Request to claim the next ranked eligible open node via `FOR UPDATE SKIP LOCKED`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimNextNodeRequest {
-    pub task_id: Option<String>,
+    /// When present, only these tasks are eligible. An empty list matches no tasks.
+    pub task_ids: Option<Vec<String>>,
     pub agent_id: String,
     pub member_key: String,
     pub model_id: String,
