@@ -1,22 +1,30 @@
-"""Run the pinned Goldbach compiler and certificate checker in disposable containers."""
+"""Run the pinned Goldbach compiler and certificate checker in this process.
+
+The Worker already runs inside the verifier image, so certificate export uses the
+local project instead of spawning a sibling container.  The export still runs in
+the verifier's compile domain (sandbox, compile lock, slots, ``-M``/``-j``): see
+:meth:`proofmesh.verifier.Verifier.certificate_export`.
+"""
 
 import base64
 import hashlib
+import os
 import re
 import tempfile
 from pathlib import Path
 
-from .admission import PROBES, digest
+from .admission import digest
+from .goldbach_contract import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .guard import check_lean_source
-from .verifier import LEAN_OPTIONS
-from .verifier_environment import compile_probes, run_container, verify_image_baseline
-
+from .verifier import admission_probe, compile_probes, verify_toolchain_baseline
 
 COMMUNITY_PROBE = "Conjectures.Demo.ProofMeshBaseline"
+# The Host policy now supplies the probe import sets; the Goldbach in-place
+# probe keeps its own default table so a Goldbach deployment can still prove
+# the same three imports (Mathlib, the project, the community module).
+PROBES = ("mathlib", "grh", "community")
+PROBE_IMPORTS = (("Mathlib",), ("Main", "Statements"), (COMMUNITY_PROBE,))
 CERT_MODULE = re.compile(r"Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*")
-DEPENDENCY = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
-KPROOF_MAGIC = b"KPRF\x01"
-MAX_KPROOF_BYTES = 8 * 1024 * 1024
 
 
 _CERTIFICATE = """
@@ -25,31 +33,33 @@ umask 022
 module=$1
 relative=$2
 overlays=$3
-shift 3
+inputs=$4
+outputs=$5
+build=$6
+shift 6
 if [ -n "$overlays" ]; then export LEAN_PATH="$overlays${LEAN_PATH:+:$LEAN_PATH}"; fi
-build=/tmp/proofmesh-build
 mkdir -p "$build/$(dirname "$relative")"
-cp /proofmesh-in/source.lean "$build/$relative.lean"
+cp "$inputs/source.lean" "$build/$relative.lean"
 lean "$@" -R "$build" -o "$build/$relative.olean" "$build/$relative.lean"
 export LEAN_PATH="$build${LEAN_PATH:+:$LEAN_PATH}"
 checker=.lake/build/bin/checklemma
-statement=/proofmesh-in/statement.txt
-if ! "$checker" "$module" "$statement" check >/proofmesh-out/check.log 2>&1; then
-    cat /proofmesh-out/check.log
+statement=$inputs/statement.txt
+if ! "$checker" "$module" "$statement" check >"$outputs/check.log" 2>&1; then
+    cat "$outputs/check.log"
     exit 1
 fi
-grep -q '^MODULES ' /proofmesh-out/check.log
-dependencies=$(sed -n 's/^MODULES //p' /proofmesh-out/check.log)
+grep -q '^MODULES ' "$outputs/check.log"
+dependencies=$(sed -n 's/^MODULES //p' "$outputs/check.log")
 set --
 for dependency in $dependencies; do
     test "$dependency" != "$module" || continue
     case "$dependency" in ''|*[!A-Za-z0-9_.]*) exit 1;; esac
-    dep_path="/proofmesh-out/$dependency.kproof"
+    dep_path="$outputs/$dependency.kproof"
     "$checker" --export-kproof "$dependency" "$dep_path"
     printf '%s\\n' "$dependency"
     set -- "$@" "$dep_path"
-done >/proofmesh-out/dependencies
-leaf=/proofmesh-out/leaf.kproof
+done >"$outputs/dependencies"
+leaf=$outputs/leaf.kproof
 "$checker" --export-kproof "$module" "$leaf"
 "$checker" --check-kproof "$module" "$statement" check "$leaf" "$@"
 """
@@ -82,21 +92,24 @@ def certificate(verifier, source, module, statement, allowed_imports, *, overlay
     if not guard.ok:
         raise ValueError("merged source failed certificate guard: " + ", ".join(guard.errors)[:600])
     with tempfile.TemporaryDirectory(prefix="proofmesh-kproof-") as temporary:
-        inputs, outputs = (Path(temporary).resolve() / name for name in ("input", "output"))
-        inputs.mkdir(mode=0o755)
-        inputs.chmod(0o755)
-        outputs.mkdir()
-        outputs.chmod(0o777)
+        root = Path(temporary).resolve()
+        inputs, outputs, build = (root / name for name in ("input", "output", "build"))
+        for directory in (inputs, outputs, build):
+            directory.mkdir()
         for name, value in (("source.lean", source), ("statement.txt", statement)):
-            path = inputs / name
-            path.write_bytes(value.encode("utf-8"))
-            path.chmod(0o644)
-        mounts = [(path, f"/tmp/proofmesh-overlay-{i}") for i, path in enumerate(overlays)]
-        run_container(verifier.l1_image, ["lake", "env", "sh", "-c", _CERTIFICATE, "proofmesh-certificate", module,
-                                  module.replace(".", "/"), ":".join(guest for _, guest in mounts),
-                                  f"--threads={verifier.l1_cpus}", *LEAN_OPTIONS],
-                timeout=verifier.l2_timeout, memory=verifier.l1_memory_limit, cpus=verifier.l1_cpus,
-                mounts=((inputs, "/proofmesh-in", True), (outputs, "/proofmesh-out", False)), overlays=mounts)
+            (inputs / name).write_bytes(value.encode("utf-8"))
+        search = os.pathsep.join(str(Path(path).resolve()) for path in overlays)
+        # The export payload is the shell script argument vector. The verifier
+        # appends the shared ``--threads``/``-M``/``-j`` budget and runs it in the
+        # same sandbox and slot domain as an L1/L2 compile.
+        payload = ["sh", "-c", _CERTIFICATE, "proofmesh-certificate", module,
+                   module.replace(".", "/"), search, str(inputs), str(outputs), str(build)]
+        with tempfile.TemporaryFile() as log:
+            code = verifier.certificate_export(payload, root=root, log=log, timeout=verifier.l2_timeout)
+            if code:
+                log.seek(0)
+                raise ValueError("certificate export failed: "
+                                 + log.read(2048).decode("utf-8", errors="replace").strip())
         proof = _read_artifact(outputs / "leaf.kproof")
         listing = outputs / "dependencies"
         if listing.is_symlink() or not listing.is_file() or listing.stat().st_size > 128 * 1024:
@@ -111,13 +124,13 @@ def certificate(verifier, source, module, statement, allowed_imports, *, overlay
 
 
 def probe(verifier, baseline, *, advanced=False):
-    if verifier.active_sandbox != "docker":
-        raise ValueError("admission requires a Docker sandbox")
-    verify_image_baseline(verifier, verifier.l1_image, baseline)
-    imports = (("Mathlib",), ("Main", "Statements"), (COMMUNITY_PROBE,))
-    passed = compile_probes(verifier, dict(zip(PROBES, imports, strict=True)))
+    with admission_probe("baseline"):
+        verify_toolchain_baseline(verifier, baseline)
+    passed = compile_probes(verifier, dict(zip(PROBES, PROBE_IMPORTS, strict=True)))
     if advanced:
         module = "Conjectures.Demo.ProofMeshCertificateProbe"
-        certificate(verifier, f"import Mathlib\n\ntheorem {module} : True := by trivial\n", module, "True", ["Mathlib"])
+        with admission_probe("certificate export"):
+            certificate(verifier, f"import Mathlib\n\ntheorem {module} : True := by trivial\n", module, "True",
+                        ["Mathlib"])
         passed["kproof"] = True
     return passed

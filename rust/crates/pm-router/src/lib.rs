@@ -1,0 +1,2871 @@
+//! HTTP/MCP router layer (`pm-router`) for the ProofMesh Rust Host.
+//!
+//! Strictly forbidden from depending on `pm-data`, `sqlx`, or `reqwest`; every
+//! request flows through `pm_service` (directly or via the [`ReadService`]
+//! boundary) and un-taken-over routes are forwarded by the injected
+//! [`FallbackHandler`].
+//!
+//! Phase 1 serves six read routes and forwards the rest to the existing Python
+//! Host, so a takeover can be rolled out and rolled back per route by
+//! configuration alone.
+
+mod error;
+mod extract;
+mod fallback;
+mod middleware;
+mod routes;
+mod service;
+
+pub use error::ApiError;
+pub use extract::{
+    bearer_token, cookie_value, credentials, etag_matches, if_none_match, now_seconds, parse_pairs,
+    query_value, query_value_first, session_cookie, weak_etag,
+};
+pub use fallback::{proxy, FallbackHandler};
+pub use middleware::RouterTelemetry;
+pub use routes::endpoint_directory;
+pub use service::{
+    AccountControlService, McpAuthOutcome, McpControlService, MetricsService,
+    PlannerControlService, ReadService, UnwiredAccountControlService, VerifierControlService,
+};
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::middleware::from_fn_with_state;
+use axum::routing::any;
+use axum::Router;
+
+/// Deadline applied to every request unless the host overrides it.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default presence window used by the live dashboard.
+///
+/// Mirrors Python `service.get_cluster_live(online_window_seconds=300)`; the
+/// `90s` figure is the worker-stale threshold and must not drive presence.
+pub const DEFAULT_ONLINE_WINDOW_SECONDS: f64 = 300.0;
+
+/// Runtime flags the Python Host derives from its own configuration.
+///
+/// The Rust Host cannot infer these before the service layer exposes them, so
+/// they are configured explicitly instead of being hard-coded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuntimeFlags {
+    pub metacognition: bool,
+    pub client_artifacts_hosted: bool,
+}
+
+/// Route groups the Rust Host can take over from the Python Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RouteGroup {
+    Health,
+    Runtime,
+    ClusterLive,
+    ModelsTiers,
+    SiteNotices,
+    Tasks,
+    /// Phase 4 opt-in: `POST /api/invites/redeem`.
+    Invites,
+    /// Phase 4 opt-in: `/api/me/agents` and sub-routes.
+    ProverAgents,
+    /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance}`.
+    AdminControl,
+    Metrics,
+    Verifiers,
+    Mcp,
+    Planner,
+}
+
+impl RouteGroup {
+    /// Phase 1 read-only route groups enabled by default when `PROOFMESH_RUST_ROUTES`
+    /// is unset. Phase 2-4 write routes stay opt-in for staged cutover.
+    pub const PHASE_ONE: [Self; 6] = [
+        Self::Health,
+        Self::Runtime,
+        Self::ClusterLive,
+        Self::ModelsTiers,
+        Self::SiteNotices,
+        Self::Tasks,
+    ];
+
+    /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
+    /// verifiers, Phase 3 `/mcp` & verification jobs, and Phase 4 Planner writes).
+    pub const ALL: [Self; 13] = [
+        Self::Health,
+        Self::Runtime,
+        Self::ClusterLive,
+        Self::ModelsTiers,
+        Self::SiteNotices,
+        Self::Tasks,
+        Self::Metrics,
+        Self::Verifiers,
+        Self::Mcp,
+        Self::Planner,
+        Self::Invites,
+        Self::ProverAgents,
+        Self::AdminControl,
+    ];
+
+    pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
+
+    /// Primary path owned by this route group.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Health => "/api/health",
+            Self::Runtime => "/api/runtime",
+            Self::ClusterLive => "/api/cluster/live",
+            Self::ModelsTiers => "/api/models/tiers",
+            Self::SiteNotices => "/api/site-notices",
+            Self::Tasks => "/api/tasks",
+            Self::Invites => "/api/invites/redeem",
+            Self::ProverAgents => "/api/me/agents",
+            Self::AdminControl => "/api/admin/invites",
+            Self::Metrics => "/metrics",
+            Self::Verifiers => "/api/verifiers/heartbeat",
+            Self::Mcp => "/mcp",
+            Self::Planner => "/api/tasks",
+        }
+    }
+
+    /// Configuration token for this route group, matching
+    /// `PROOFMESH_RUST_ROUTES`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Health => "health",
+            Self::Runtime => "runtime",
+            Self::ClusterLive => "live",
+            Self::ModelsTiers => "tiers",
+            Self::SiteNotices => "notices",
+            Self::Tasks => "tasks",
+            Self::Invites => "invites",
+            Self::ProverAgents => "agents",
+            Self::AdminControl => "admin-control",
+            Self::Metrics => "metrics",
+            Self::Verifiers => "verifiers",
+            Self::Mcp => "mcp",
+            Self::Planner => "planner",
+        }
+    }
+
+    /// Parses a configuration token.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "health" => Ok(Self::Health),
+            "runtime" => Ok(Self::Runtime),
+            "live" => Ok(Self::ClusterLive),
+            "tiers" | "models-tiers" => Ok(Self::ModelsTiers),
+            "notices" | "site-notices" => Ok(Self::SiteNotices),
+            "tasks" => Ok(Self::Tasks),
+            "invites" => Ok(Self::Invites),
+            "agents" | "me-agents" => Ok(Self::ProverAgents),
+            "admin-control" | "admin" => Ok(Self::AdminControl),
+            "metrics" => Ok(Self::Metrics),
+            "verifiers" => Ok(Self::Verifiers),
+            "mcp" => Ok(Self::Mcp),
+            "planner" => Ok(Self::Planner),
+            other => Err(format!("unknown route group {other:?}")),
+        }
+    }
+}
+
+impl std::str::FromStr for RouteGroup {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl std::fmt::Display for RouteGroup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Route groups that have a real handler in this build.
+///
+/// Single source of truth shared by `build_router` and the `pm-host`
+/// configuration check, so a group cannot be "declared but unwired".
+pub const WIRED_GROUPS: [RouteGroup; 13] = RouteGroup::ALL;
+
+/// Shared router state holding the service boundaries and proxy configuration.
+#[derive(Clone)]
+pub struct AppState {
+    service: Arc<dyn ReadService>,
+    account_service: Arc<dyn AccountControlService>,
+    trust_proxy_hops: usize,
+    invite_attempts: Arc<std::sync::Mutex<routes::account::InviteAttempts>>,
+    metrics: Option<Arc<dyn MetricsService>>,
+    verifier: Option<Arc<dyn VerifierControlService>>,
+    mcp: Option<Arc<dyn McpControlService>>,
+    planner: Option<Arc<dyn PlannerControlService>>,
+    telemetry: Arc<RouterTelemetry>,
+    fallback: Option<Arc<dyn FallbackHandler>>,
+    routes: BTreeSet<RouteGroup>,
+    timeout: Duration,
+    fallback_timeout: Option<Duration>,
+    flags: RuntimeFlags,
+    host_started_at: Option<f64>,
+    online_window_seconds: f64,
+}
+
+impl AppState {
+    pub fn new(service: Arc<dyn ReadService>) -> Self {
+        Self {
+            service,
+            account_service: Arc::new(UnwiredAccountControlService),
+            invite_attempts: Default::default(),
+            trust_proxy_hops: 0,
+            metrics: None,
+            verifier: None,
+            mcp: None,
+            planner: None,
+            telemetry: Arc::new(RouterTelemetry::new()),
+            fallback: None,
+            routes: RouteGroup::PHASE_ONE.into_iter().collect(),
+            timeout: DEFAULT_REQUEST_TIMEOUT,
+            fallback_timeout: None,
+            flags: RuntimeFlags::default(),
+            host_started_at: None,
+            online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
+        }
+    }
+
+    /// Attaches the Phase 4 account/admin service boundary.
+    pub fn with_account_service(mut self, account_service: Arc<dyn AccountControlService>) -> Self {
+        self.account_service = account_service;
+        self
+    }
+
+    /// Trusts the specified number of forwarding hops from a loopback peer.
+    pub fn with_trust_proxy_hops(mut self, hops: usize) -> Self {
+        self.trust_proxy_hops = hops;
+        self
+    }
+
+    /// Wires the Prometheus `/metrics` exposition service.
+    pub fn with_metrics_service(mut self, metrics: Option<Arc<dyn MetricsService>>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Wires the Phase 2 Verifier control-plane service.
+    pub fn with_verifier_service(
+        mut self,
+        verifier: Option<Arc<dyn VerifierControlService>>,
+    ) -> Self {
+        self.verifier = verifier;
+        self
+    }
+
+    /// Wires the Phase 3 MCP JSON-RPC 2.0 and verification-job service.
+    pub fn with_mcp_service(mut self, mcp: Option<Arc<dyn McpControlService>>) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    /// Wires the Phase 4 Planner write control-plane service.
+    pub fn with_planner_service(mut self, planner: Option<Arc<dyn PlannerControlService>>) -> Self {
+        self.planner = planner;
+        self
+    }
+
+    /// Shares a router telemetry collector with the host runtime for `/metrics`.
+    pub fn with_telemetry(mut self, telemetry: Arc<RouterTelemetry>) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// Routes un-taken-over requests to the upstream Python Host.
+    pub fn with_fallback(mut self, fallback: Option<Arc<dyn FallbackHandler>>) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    /// Limits the route groups the Rust Host serves itself.
+    pub fn with_routes(mut self, routes: BTreeSet<RouteGroup>) -> Self {
+        self.routes = routes;
+        self
+    }
+
+    /// Overrides the per-request deadline.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Overrides the deadline applied to requests forwarded to the Python Host.
+    ///
+    /// `None` leaves the fallback path without a router deadline so long `/mcp`
+    /// calls are not cut off mid-flight; the upstream client keeps its own
+    /// connect timeout.
+    pub fn with_fallback_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.fallback_timeout = timeout;
+        self
+    }
+
+    /// Supplies the flags the Python Host derives from its configuration.
+    pub fn with_runtime_flags(mut self, flags: RuntimeFlags) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    /// Start timestamp reported by the live dashboard.
+    pub fn with_host_started_at(mut self, started: Option<f64>) -> Self {
+        self.host_started_at = started;
+        self
+    }
+
+    /// Presence window used when building the live snapshot.
+    pub fn with_online_window_seconds(mut self, seconds: f64) -> Self {
+        self.online_window_seconds = seconds;
+        self
+    }
+
+    pub fn service(&self) -> &dyn ReadService {
+        self.service.as_ref()
+    }
+
+    pub fn account_service(&self) -> &dyn AccountControlService {
+        self.account_service.as_ref()
+    }
+
+    pub fn metrics(&self) -> Option<&dyn MetricsService> {
+        self.metrics.as_deref()
+    }
+
+    pub fn verifier(&self) -> Option<&dyn VerifierControlService> {
+        self.verifier.as_deref()
+    }
+
+    pub fn mcp(&self) -> Option<&dyn McpControlService> {
+        self.mcp.as_deref()
+    }
+
+    pub fn planner(&self) -> Option<&dyn PlannerControlService> {
+        self.planner.as_deref()
+    }
+
+    pub fn telemetry(&self) -> &RouterTelemetry {
+        self.telemetry.as_ref()
+    }
+
+    pub fn fallback(&self) -> Option<&dyn FallbackHandler> {
+        self.fallback.as_deref()
+    }
+
+    pub fn routes(&self) -> &BTreeSet<RouteGroup> {
+        &self.routes
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn fallback_timeout(&self) -> Option<Duration> {
+        self.fallback_timeout
+    }
+
+    /// True when this request is answered by a Rust handler instead of the
+    /// Python upstream proxy.
+    ///
+    /// Mirrors the routing in [`build_router`]: only registered methods/paths
+    /// reach a native Rust handler; every other method or route falls back.
+    pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
+        let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+        if is_read {
+            if self.routes.iter().any(|group| {
+                !matches!(
+                    group,
+                    RouteGroup::Verifiers
+                        | RouteGroup::Mcp
+                        | RouteGroup::Planner
+                        | RouteGroup::Invites
+                        | RouteGroup::ProverAgents
+                        | RouteGroup::AdminControl
+                ) && group.path() == path
+            }) {
+                return true;
+            }
+            if self.routes.contains(&RouteGroup::SiteNotices) && path == "/api/notices" {
+                return true;
+            }
+            if self.routes.contains(&RouteGroup::Tasks)
+                && is_single_segment_suffix(path, "/api/tasks/")
+            {
+                return true;
+            }
+        }
+        if self.routes.contains(&RouteGroup::Verifiers) && is_verifier_native_route(method, path) {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::Mcp) && is_mcp_native_route(method, path) {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::Planner) && is_planner_native_route(method, path) {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::Invites)
+            && method == axum::http::Method::POST
+            && path == "/api/invites/redeem"
+        {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::ProverAgents) {
+            if path == "/api/me/agents"
+                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
+            {
+                return true;
+            }
+            if method == axum::http::Method::POST
+                && matches!(
+                    path,
+                    "/api/me/agents/attach"
+                        | "/api/me/agents/revoke"
+                        | "/api/me/agents/heartbeat"
+                        | "/api/me/agents/disconnect"
+                )
+            {
+                return true;
+            }
+        }
+        if self.routes.contains(&RouteGroup::AdminControl) {
+            if path == "/api/admin/invites"
+                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
+            {
+                return true;
+            }
+            if path == "/api/admin/tokens" && method == axum::http::Method::GET {
+                return true;
+            }
+            if method == axum::http::Method::POST
+                && (matches!(
+                    path,
+                    "/api/admin/notices" | "/api/admin/notices/revoke" | "/api/admin/maintenance"
+                ) || is_single_segment_suffix(
+                    path.strip_suffix("/revoke").unwrap_or(""),
+                    "/api/admin/invites/",
+                ) || is_single_segment_suffix(
+                    path.strip_suffix("/revoke")
+                        .or_else(|| path.strip_suffix("/trust"))
+                        .unwrap_or(""),
+                    "/api/admin/tokens/",
+                ))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn runtime_flags(&self) -> &RuntimeFlags {
+        &self.flags
+    }
+
+    pub fn host_started_at(&self) -> Option<f64> {
+        self.host_started_at
+    }
+
+    pub fn online_window_seconds(&self) -> f64 {
+        self.online_window_seconds
+    }
+}
+
+/// Registered read routes must forward non-`GET` requests to the Python Host:
+/// `/api/tasks` has a `POST` counterpart, and Axum answers `405` for
+/// unregistered methods without entering the router fallback.
+macro_rules! read_route {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::GET
+                    || request.method() == axum::http::Method::HEAD
+                {
+                    $handler(state, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
+fn is_single_segment_suffix(path: &str, prefix: &str) -> bool {
+    let Some(seg) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    !seg.is_empty() && !seg.contains('/')
+}
+
+fn is_single_segment_action(path: &str, prefix: &str) -> bool {
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((id, action)) = rest.split_once('/') else {
+        return false;
+    };
+    !id.is_empty() && !id.contains('/') && matches!(action, "heartbeat" | "complete")
+}
+
+fn is_mcp_native_route(method: &axum::http::Method, path: &str) -> bool {
+    let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+    if path == "/mcp" {
+        return is_read || method == axum::http::Method::POST;
+    }
+    if method == axum::http::Method::POST && path == "/api/verification-jobs" {
+        return true;
+    }
+    is_read && is_single_segment_suffix(path, "/api/verification-jobs/")
+}
+
+fn is_planner_native_route(method: &axum::http::Method, path: &str) -> bool {
+    if path == "/api/admin/goldbach/catalogue" {
+        return matches!(*method, axum::http::Method::GET | axum::http::Method::POST);
+    }
+    if method != axum::http::Method::POST {
+        return false;
+    }
+    if path == "/api/tasks" || is_single_segment_suffix(path, "/api/admin/goldbach/catalogue/") {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/tasks/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        [task_id, "policy"] => !task_id.is_empty(),
+        [task_id, "nodes", node_id, action] => {
+            !task_id.is_empty()
+                && !node_id.is_empty()
+                && matches!(*action, "guidance" | "routing" | "release")
+        }
+        _ => false,
+    }
+}
+
+fn is_verifier_native_route(method: &axum::http::Method, path: &str) -> bool {
+    if (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+        && path == "/api/admin/verifiers/health-events"
+    {
+        return true;
+    }
+    if method != axum::http::Method::POST {
+        return false;
+    }
+    matches!(
+        path,
+        "/api/verifiers/heartbeat"
+            | "/api/verifiers/jobs/claim"
+            | "/api/verifiers/builds/claim"
+            | "/api/verifiers/certificates/claim"
+            | "/api/admin/verifiers/cooldown"
+    ) || is_single_segment_action(path, "/api/verifiers/jobs/")
+        || is_single_segment_action(path, "/api/verifiers/builds/")
+        || is_single_segment_action(path, "/api/verifiers/certificates/")
+}
+
+/// Registered write routes forward non-`POST` requests to the Python Host rather
+/// than answering `405` before entering the fallback handler.
+macro_rules! post_route {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::POST {
+                    $handler(state, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
+macro_rules! post_route_with_path {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  path: axum::extract::Path<String>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::POST {
+                    $handler(state, path, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
+macro_rules! read_route_with_path {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  path: axum::extract::Path<String>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::GET
+                    || request.method() == axum::http::Method::HEAD
+                {
+                    $handler(state, path, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
+macro_rules! post_route_with_pair {
+    ($handler:path) => {
+        any(
+            move |state: axum::extract::State<AppState>,
+                  path: axum::extract::Path<(String, String)>,
+                  request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::POST {
+                    $handler(state, path, request).await
+                } else {
+                    crate::fallback::proxy(state, request).await
+                }
+            },
+        )
+    };
+}
+
+/// Builds the router for the configured route set.
+pub fn build_router(state: AppState) -> Router {
+    let routes = state.routes().clone();
+    let mut app = Router::new();
+    if routes.contains(&RouteGroup::Health) {
+        app = app.route(
+            RouteGroup::Health.path(),
+            read_route!(routes::health::handler),
+        );
+    }
+    if routes.contains(&RouteGroup::Runtime) {
+        app = app.route(
+            RouteGroup::Runtime.path(),
+            read_route!(routes::runtime::handler),
+        );
+    }
+    if routes.contains(&RouteGroup::ClusterLive) {
+        app = app.route(
+            RouteGroup::ClusterLive.path(),
+            read_route!(routes::live::cluster_live),
+        );
+    }
+    if routes.contains(&RouteGroup::ModelsTiers) {
+        app = app.route(
+            RouteGroup::ModelsTiers.path(),
+            read_route!(routes::live::models_tiers),
+        );
+    }
+    if routes.contains(&RouteGroup::SiteNotices) {
+        app = app
+            .route(
+                RouteGroup::SiteNotices.path(),
+                read_route!(routes::live::site_notices),
+            )
+            .route("/api/notices", read_route!(routes::live::agent_notices));
+    }
+    let has_tasks_read = routes.contains(&RouteGroup::Tasks);
+    let has_planner = routes.contains(&RouteGroup::Planner);
+    if has_tasks_read && has_planner {
+        app = app.route(
+            "/api/tasks",
+            any(
+                |state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
+                    if request.method() == axum::http::Method::GET
+                        || request.method() == axum::http::Method::HEAD
+                    {
+                        routes::tasks::handler(state, request).await
+                    } else if request.method() == axum::http::Method::POST {
+                        routes::planner::create_task(state, request).await
+                    } else {
+                        crate::fallback::proxy(state, request).await
+                    }
+                },
+            ),
+        );
+    } else if has_tasks_read {
+        app = app.route("/api/tasks", read_route!(routes::tasks::handler));
+    } else if has_planner {
+        app = app.route("/api/tasks", post_route!(routes::planner::create_task));
+    }
+    if has_tasks_read {
+        app = app.route(
+            "/api/tasks/{task_id}",
+            read_route_with_path!(routes::tasks::overview),
+        );
+    }
+    if routes.contains(&RouteGroup::Metrics) {
+        app = app.route(
+            RouteGroup::Metrics.path(),
+            read_route!(routes::metrics::handler),
+        );
+    }
+    if routes.contains(&RouteGroup::Verifiers) {
+        app = app
+            .route(
+                "/api/verifiers/heartbeat",
+                post_route!(routes::verifiers::heartbeat),
+            )
+            .route(
+                "/api/verifiers/jobs/claim",
+                post_route!(routes::verifiers::claim_job),
+            )
+            .route(
+                "/api/verifiers/jobs/{job_id}/heartbeat",
+                post_route_with_path!(routes::verifiers::heartbeat_job),
+            )
+            .route(
+                "/api/verifiers/jobs/{job_id}/complete",
+                post_route_with_path!(routes::verifiers::complete_job),
+            )
+            .route(
+                "/api/verifiers/builds/claim",
+                post_route!(routes::verifiers::claim_build),
+            )
+            .route(
+                "/api/verifiers/builds/{build_key}/heartbeat",
+                post_route_with_path!(routes::verifiers::heartbeat_build),
+            )
+            .route(
+                "/api/verifiers/builds/{build_key}/complete",
+                post_route_with_path!(routes::verifiers::complete_build),
+            )
+            .route(
+                "/api/verifiers/certificates/claim",
+                post_route!(routes::verifiers::claim_certificate),
+            )
+            .route(
+                "/api/verifiers/certificates/{task_id}/heartbeat",
+                post_route_with_path!(routes::verifiers::heartbeat_certificate),
+            )
+            .route(
+                "/api/verifiers/certificates/{task_id}/complete",
+                post_route_with_path!(routes::verifiers::complete_certificate),
+            )
+            .route(
+                "/api/admin/verifiers/cooldown",
+                post_route!(routes::verifiers::set_cooldown),
+            )
+            .route(
+                "/api/admin/verifiers/health-events",
+                read_route!(routes::verifiers::list_health_events),
+            );
+    }
+    if routes.contains(&RouteGroup::Mcp) {
+        app = app
+            .route("/mcp", any(routes::mcp::mcp_handler))
+            .route(
+                "/api/verification-jobs",
+                post_route!(routes::mcp::enqueue_verification_job),
+            )
+            .route(
+                "/api/verification-jobs/{job_id}",
+                read_route_with_path!(routes::mcp::get_verification_job),
+            );
+    }
+    if has_planner {
+        app = app
+            .route(
+                "/api/tasks/{task_id}/policy",
+                post_route_with_path!(routes::planner::update_task_policy),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/guidance",
+                post_route_with_pair!(routes::planner::set_node_guidance),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/routing",
+                post_route_with_pair!(routes::planner::set_node_routing),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/release",
+                post_route_with_pair!(routes::planner::force_release_node),
+            )
+            .route(
+                "/api/admin/goldbach/catalogue",
+                any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
+                    match *request.method() {
+                        axum::http::Method::GET => routes::planner::catalogue_get(state, request).await,
+                        axum::http::Method::POST => routes::planner::catalogue_create(state, request).await,
+                        _ => crate::fallback::proxy(state, request).await,
+                    }
+                }),
+            )
+            .route(
+                "/api/admin/goldbach/catalogue/{task_id}",
+                post_route_with_path!(routes::planner::catalogue_policy),
+            );
+    }
+    if routes.contains(&RouteGroup::Invites) {
+        app = app.route("/api/invites/redeem", any(routes::account::redeem_invite));
+    }
+    if routes.contains(&RouteGroup::ProverAgents) {
+        app = app
+            .route("/api/me/agents", any(routes::account::me_agents))
+            .route(
+                "/api/me/agents/attach",
+                any(routes::account::me_agents_attach),
+            )
+            .route(
+                "/api/me/agents/revoke",
+                any(routes::account::me_agents_revoke),
+            )
+            .route(
+                "/api/me/agents/heartbeat",
+                any(routes::account::me_agents_heartbeat),
+            )
+            .route(
+                "/api/me/agents/disconnect",
+                any(routes::account::me_agents_disconnect),
+            );
+    }
+    if routes.contains(&RouteGroup::AdminControl) {
+        app = app
+            .route("/api/admin/invites", any(routes::account::admin_invites))
+            .route(
+                "/api/admin/invites/{invite_id}/revoke",
+                any(routes::account::admin_invite_revoke),
+            )
+            .route("/api/admin/tokens", any(routes::account::admin_tokens))
+            .route(
+                "/api/admin/tokens/{token_id}/revoke",
+                any(routes::account::admin_token_revoke),
+            )
+            .route(
+                "/api/admin/tokens/{token_id}/trust",
+                any(routes::account::admin_token_trust),
+            )
+            .route("/api/admin/notices", any(routes::account::admin_notices))
+            .route(
+                "/api/admin/notices/revoke",
+                any(routes::account::admin_notices_revoke),
+            )
+            .route(
+                "/api/admin/maintenance",
+                any(routes::account::admin_maintenance),
+            );
+    }
+
+    let middleware_state = state.clone();
+    app.fallback(fallback::proxy)
+        .layer(from_fn_with_state(
+            middleware_state,
+            middleware::request_context,
+        ))
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, Request, StatusCode};
+    use axum::response::Response;
+    use http_body_util::BodyExt;
+    use pm_domain::{
+        DomainError, RuntimeEndpoints, RuntimeInfo, TaskQuery, HOST_VERSION, SERVICE_NAME,
+    };
+    use pm_service::auth::{AuthContext, Credentials, ReadRoute};
+    use pm_service::live::LiveSnapshot;
+    use serde_json::{json, Value};
+    use std::collections::BTreeSet;
+    use tower::ServiceExt;
+
+    struct StubService {
+        runtime_result: Result<RuntimeInfo, DomainError>,
+        live_error: Option<DomainError>,
+    }
+
+    fn context(member: Option<&str>, role: &str) -> AuthContext {
+        AuthContext {
+            member_id: member.map(str::to_string),
+            roles: [role.to_string()].into_iter().collect(),
+            primary_role: Some(role.to_string()),
+            trusted_verifier: role.contains("verifier"),
+            ..Default::default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReadService for StubService {
+        fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
+            self.runtime_result.clone()
+        }
+
+        async fn authorize(
+            &self,
+            credentials: Credentials<'_>,
+            route: ReadRoute,
+            _now: f64,
+        ) -> Result<AuthContext, DomainError> {
+            let auth = match credentials {
+                Credentials::Bearer("member") => context(Some("Ada"), "prover"),
+                Credentials::Bearer("verifier") => context(Some("Vera"), "draft_verifier"),
+                Credentials::Bearer("planner") => context(None, "planner"),
+                Credentials::Bearer("admin") => context(Some("Ops"), "admin"),
+                _ => AuthContext::default(),
+            };
+            auth.authorize(route)?;
+            Ok(auth)
+        }
+
+        async fn health(&self, auth: &AuthContext) -> Result<Value, DomainError> {
+            Ok(json!({
+                "ok": true,
+                "version": HOST_VERSION,
+                "backend": "lean",
+                "api_mode": "headless",
+                "database_backend": "postgresql",
+                "verifier_mode": "remote",
+                "role": auth.primary_role,
+                "member_id": auth.member_id,
+            }))
+        }
+
+        fn model_tiers(
+            &self,
+            _auth: &AuthContext,
+            model_id: Option<&str>,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "sources": ["fixture"],
+                "tiers": {"t1": {"rank": 1, "label": "T1", "models": []}},
+                "difficulty_target_rank": {},
+                "model_id": model_id,
+            }))
+        }
+
+        async fn cluster_live(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            public: bool,
+            _host_started_at: Option<f64>,
+            _online_window_seconds: f64,
+        ) -> Result<LiveSnapshot, DomainError> {
+            if let Some(error) = &self.live_error {
+                return Err(error.clone());
+            }
+            let payload = json!({
+                "runtime": {"service": SERVICE_NAME},
+                "online": {"total_nodes": 0},
+                "outcomes": {"tasks_total": 0},
+                "tasks_summary": [{
+                    "task_id": "T-1", "module_name": "Main", "status": "OPEN", "open_nodes": 1
+                }],
+                "model_tiers_summary": {"t1": 1},
+                "recent_activity": {"recent_notes": []},
+                "public": public,
+            });
+            Ok(LiveSnapshot {
+                etag: weak_etag(b"live-fixture"),
+                payload,
+            })
+        }
+
+        async fn site_notices(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            after_id: Option<&str>,
+            unread: Option<&str>,
+        ) -> Result<Value, DomainError> {
+            match unread.unwrap_or("0") {
+                "1" | "0" => Ok(json!({"notices": [], "next_cursor": 0, "after_id": after_id})),
+                _ => Err(DomainError::BadRequest("unread must be 0 or 1".into())),
+            }
+        }
+
+        async fn agent_notices(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            after_id: Option<&str>,
+            unread: Option<&str>,
+        ) -> Result<Value, DomainError> {
+            match unread.unwrap_or("0") {
+                "1" | "0" => Ok(json!({
+                    "notices": [],
+                    "next_cursor": 0,
+                    "after_id": after_id,
+                    "audience": "agent"
+                })),
+                _ => Err(DomainError::BadRequest("unread must be 0 or 1".into())),
+            }
+        }
+
+        async fn list_tasks(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            query: TaskQuery,
+        ) -> Result<Vec<Value>, DomainError> {
+            Ok(vec![json!({
+                "task_id": "T-1",
+                "module_name": "Main",
+                "status": "OPEN",
+                "open_nodes": 1,
+                "ready_only": query.ready_only,
+            })])
+        }
+
+        async fn task_overview(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            task_id: &str,
+        ) -> Result<Value, DomainError> {
+            if task_id == "missing" {
+                return Err(DomainError::NotFound(task_id.to_string()));
+            }
+            Ok(json!({
+                "task_id": task_id,
+                "module_name": "Conjectures.Test.Demo",
+                "status": "ACTIVE",
+                "nodes": [],
+            }))
+        }
+    }
+
+    struct StubFallback;
+
+    #[async_trait::async_trait]
+    impl FallbackHandler for StubFallback {
+        async fn forward(&self, request: Request<Body>) -> Response {
+            Response::builder()
+                .status(StatusCode::IM_A_TEAPOT)
+                .header("x-upstream", "python")
+                .body(Body::from(request.uri().path().to_string()))
+                .expect("fallback response")
+        }
+    }
+
+    fn runtime_info() -> RuntimeInfo {
+        RuntimeInfo {
+            service: SERVICE_NAME.to_string(),
+            version: HOST_VERSION.to_string(),
+            api_mode: "headless".to_string(),
+            database_backend: "postgresql".to_string(),
+            backend: "lean".to_string(),
+            verifier_mode: "remote".to_string(),
+            public_dashboard: true,
+            auth_required: true,
+            github_login: true,
+            endpoints: RuntimeEndpoints::default(),
+        }
+    }
+
+    fn state() -> AppState {
+        let service: Arc<dyn ReadService> = Arc::new(StubService {
+            runtime_result: Ok(runtime_info()),
+            live_error: None,
+        });
+        AppState::new(service)
+    }
+
+    fn state_with(routes: &[RouteGroup]) -> AppState {
+        state().with_routes(routes.iter().copied().collect())
+    }
+
+    fn request(uri: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    fn request_with_token(uri: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    async fn call(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, headers, body.to_vec())
+    }
+
+    fn json(body: &[u8]) -> Value {
+        serde_json::from_slice(body).expect("json payload")
+    }
+
+    fn header_text(headers: &HeaderMap, name: &str) -> String {
+        headers
+            .get(name)
+            .map(|value| value.to_str().unwrap_or_default().to_string())
+            .unwrap_or_default()
+    }
+
+    fn assert_weak_etag(etag: &str) {
+        assert!(etag.starts_with("W/\""), "unexpected etag: {etag}");
+        assert!(etag.ends_with('"'), "unexpected etag: {etag}");
+        assert!(
+            !etag.contains('\r') && !etag.contains('\n'),
+            "etag has CRLF"
+        );
+        assert!(etag.len() > 4, "etag too short: {etag}");
+    }
+
+    fn assert_security_headers(headers: &HeaderMap) {
+        assert_eq!(header_text(headers, "x-content-type-options"), "nosniff");
+        assert_eq!(header_text(headers, "referrer-policy"), "no-referrer");
+        assert_eq!(header_text(headers, "x-frame-options"), "DENY");
+        assert!(!header_text(headers, "x-request-id").is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_serves_the_full_python_payload_with_etag_and_304() {
+        let app = build_router(state_with(&[RouteGroup::Runtime]));
+        let (status, headers, body) = call(app.clone(), request("/api/runtime")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).unwrap(),
+            "private, no-cache"
+        );
+        assert_eq!(headers.get(header::VARY).unwrap(), "Authorization, Cookie");
+        assert_security_headers(&headers);
+
+        let payload = json(&body);
+        assert_eq!(payload["service"], SERVICE_NAME);
+        assert_eq!(payload["version"], HOST_VERSION);
+        assert_eq!(payload["api_mode"], "headless");
+        assert_eq!(payload["database_backend"], "postgresql");
+        assert_eq!(payload["backend"], "lean");
+        assert_eq!(payload["verifier_mode"], "remote");
+        assert_eq!(payload["public_dashboard"], true);
+        assert_eq!(payload["auth_required"], true);
+        assert_eq!(payload["github_login"], true);
+        assert_eq!(payload["metacognition"], false);
+        assert_eq!(payload["client_artifacts_hosted"], false);
+        assert_eq!(payload["endpoints"]["runtime"], "/api/runtime");
+        assert_eq!(
+            payload["endpoints"]["auth_github_device_activate"],
+            "/auth/github/device/activate"
+        );
+
+        let etag = header_text(&headers, "etag");
+        assert_weak_etag(&etag);
+        let conditional = Request::builder()
+            .uri("/api/runtime")
+            .header(header::IF_NONE_MATCH, etag.clone())
+            .body(Body::empty())
+            .expect("request");
+        let (status, headers, body) = call(app, conditional).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(header_text(&headers, "etag"), etag);
+        assert_security_headers(&headers);
+    }
+
+    #[tokio::test]
+    async fn runtime_flags_are_projected() {
+        let state = state()
+            .with_routes([RouteGroup::Runtime].into_iter().collect())
+            .with_runtime_flags(RuntimeFlags {
+                metacognition: true,
+                client_artifacts_hosted: true,
+            });
+        let (_, _, body) = call(build_router(state), request("/api/runtime")).await;
+        let payload = json(&body);
+        assert_eq!(payload["metacognition"], true);
+        assert_eq!(payload["client_artifacts_hosted"], true);
+    }
+
+    #[tokio::test]
+    async fn health_requires_a_credential_and_reports_the_member() {
+        let app = build_router(state_with(&[RouteGroup::Health]));
+        let (status, _, body) = call(app.clone(), request("/api/health")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json(&body)["error"], "bearer token required");
+
+        let (status, _, body) = call(app, request_with_token("/api/health", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["api_mode"], "headless");
+        assert_eq!(payload["database_backend"], "postgresql");
+        assert_eq!(payload["verifier_mode"], "remote");
+        assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["version"], HOST_VERSION);
+        assert_eq!(payload["backend"], "lean");
+    }
+
+    #[tokio::test]
+    async fn cluster_live_serves_public_snapshots_with_etag_and_hides_private_ones() {
+        let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+        let (status, headers, body) =
+            call(app.clone(), request("/api/cluster/live?public=1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["online"]["total_nodes"], 0);
+        assert_eq!(payload["outcomes"]["tasks_total"], 0);
+        assert!(payload["runtime"].is_object());
+        assert!(payload["model_tiers_summary"].is_object());
+        let tasks = payload["tasks_summary"].as_array().expect("tasks_summary");
+        assert_eq!(tasks[0]["task_id"], "T-1");
+        assert_eq!(tasks[0]["module_name"], "Main");
+        assert_eq!(tasks[0]["status"], "OPEN");
+        assert_eq!(tasks[0]["open_nodes"], 1);
+        let etag = header_text(&headers, "etag");
+        assert_weak_etag(&etag);
+
+        let conditional = Request::builder()
+            .uri("/api/cluster/live?public=1")
+            .header(header::IF_NONE_MATCH, etag.clone())
+            .body(Body::empty())
+            .expect("request");
+        let (status, headers, body) = call(app.clone(), conditional).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(header_text(&headers, "etag"), etag);
+
+        let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn cluster_live_view_follows_identity_not_the_query() {
+        let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+
+        // A prover without `?public=0` must still receive the private view.
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/cluster/live", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["public"], false);
+
+        // Verifier-only members get the redacted snapshot, like Python.
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/cluster/live", "verifier"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["public"], true);
+
+        // Anonymous callers keep the public view unless they ask to be private.
+        let (status, _, body) = call(app.clone(), request("/api/cluster/live")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["public"], true);
+        let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn cluster_live_maps_service_errors() {
+        let service: Arc<dyn ReadService> = Arc::new(StubService {
+            runtime_result: Ok(runtime_info()),
+            live_error: Some(DomainError::ServiceUnavailable("dead pool".into())),
+        });
+        let app = build_router(
+            AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
+        );
+        let (status, _, body) = call(app, request("/api/cluster/live?public=1")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json(&body)["error"], "dead pool");
+    }
+
+    #[tokio::test]
+    async fn models_tiers_is_public_and_forwards_the_model_id() {
+        let app = build_router(state_with(&[RouteGroup::ModelsTiers]));
+        let (status, _, body) = call(app.clone(), request("/api/models/tiers")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert!(!payload["sources"].as_array().expect("sources").is_empty());
+        assert!(payload["difficulty_target_rank"].is_object());
+        let tiers = payload["tiers"].as_object().expect("tiers");
+        assert!(!tiers.is_empty());
+        for tier in tiers.values() {
+            assert!(tier["rank"].is_number());
+            assert!(tier["label"].is_string());
+            assert!(tier["models"].is_array());
+        }
+
+        let (status, _, body) = call(app, request("/api/models/tiers?model_id=gpt-5")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["model_id"], "gpt-5");
+    }
+
+    #[tokio::test]
+    async fn site_notices_validates_the_unread_flag() {
+        let app = build_router(state_with(&[RouteGroup::SiteNotices]));
+        let (status, _, body) = call(app.clone(), request("/api/site-notices")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert!(payload["notices"].is_array());
+        assert!(payload["next_cursor"].is_number());
+
+        let (status, _, body) = call(app, request("/api/site-notices?unread=invalid")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], "unread must be 0 or 1");
+    }
+
+    #[tokio::test]
+    async fn tasks_enforces_the_401_403_200_boundary() {
+        let app = build_router(state_with(&[RouteGroup::Tasks]));
+        let (status, _, body) = call(app.clone(), request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json(&body)["error"], "bearer token required");
+
+        let (status, _, body) =
+            call(app.clone(), request_with_token("/api/tasks", "verifier")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            json(&body)["error"],
+            "verifier role restricted to worker endpoints"
+        );
+
+        let (status, _, body) = call(app, request_with_token("/api/tasks", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        let tasks = json(&body);
+        assert_eq!(tasks[0]["task_id"], "T-1");
+        assert_eq!(tasks[0]["module_name"], "Main");
+        assert_eq!(tasks[0]["status"], "OPEN");
+        assert_eq!(tasks[0]["open_nodes"], 1);
+    }
+
+    #[tokio::test]
+    async fn tasks_rejects_unknown_and_malformed_query_parameters() {
+        let app = build_router(state_with(&[RouteGroup::Tasks]));
+        for uri in [
+            "/api/tasks?ready_only=invalid",
+            "/api/tasks?unknown=1",
+            "/api/tasks?ready_only=true&ready_only=false",
+            "/api/tasks?ready_only=%zz",
+        ] {
+            let (status, _, body) = call(app.clone(), request_with_token(uri, "member")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} should be rejected");
+            assert!(
+                !json(&body)["error"].as_str().unwrap_or_default().is_empty(),
+                "{uri} returned {body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_get_methods_fall_through_to_the_fallback() {
+        let app = build_router(state().with_fallback(Some(Arc::new(StubFallback))));
+        let post = Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .body(Body::empty())
+            .expect("request");
+        let (status, _, _) = call(app.clone(), post).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // Without a fallback the request is reported as unhandled, not 405.
+        let post = Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .body(Body::empty())
+            .expect("request");
+        let (status, _, _) = call(build_router(state()), post).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn every_wired_group_is_registered_by_build_router() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+        for group in WIRED_GROUPS {
+            let req = if matches!(
+                group,
+                RouteGroup::Verifiers
+                    | RouteGroup::Mcp
+                    | RouteGroup::Planner
+                    | RouteGroup::Invites
+                    | RouteGroup::ProverAgents
+                    | RouteGroup::AdminControl
+            ) {
+                Request::builder()
+                    .method("POST")
+                    .uri(group.path())
+                    .body(Body::empty())
+                    .expect("post probe")
+            } else {
+                request(group.path())
+            };
+            let (status, _, _) = call(app.clone(), req).await;
+            assert_ne!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{group} has no handler registered in build_router"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_outside_the_route_set_fall_back() {
+        let app = build_router(state_with(&[RouteGroup::Runtime]));
+        let (status, _, body) = call(app, request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json(&body)["error"], "route_not_taken_over");
+    }
+
+    #[tokio::test]
+    async fn an_injected_fallback_handles_un_taken_over_routes() {
+        let state = state_with(&[RouteGroup::Runtime]).with_fallback(Some(Arc::new(StubFallback)));
+        let app = build_router(state);
+        let (status, headers, body) = call(app, request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(header_text(&headers, "x-upstream"), "python");
+        assert_eq!(String::from_utf8_lossy(&body), "/api/tasks");
+    }
+
+    #[tokio::test]
+    async fn responses_carry_security_headers_and_request_ids() {
+        let app = build_router(state_with(&[RouteGroup::Runtime]));
+        let echoed = Request::builder()
+            .uri("/api/runtime")
+            .header("x-request-id", "abc-123")
+            .body(Body::empty())
+            .expect("request");
+        let (_, headers, _) = call(app.clone(), echoed).await;
+        assert_eq!(header_text(&headers, "x-request-id"), "abc-123");
+        assert_security_headers(&headers);
+
+        let invalid = Request::builder()
+            .uri("/api/runtime")
+            .header("x-request-id", "bad value with spaces")
+            .body(Body::empty())
+            .expect("request");
+        let (_, headers, _) = call(app.clone(), invalid).await;
+        assert!(header_text(&headers, "x-request-id").starts_with("pm-"));
+
+        let (_, headers, _) = call(app, request("/api/tasks")).await;
+        assert_security_headers(&headers);
+    }
+
+    #[test]
+    fn route_group_tokens_match_the_public_directory() {
+        let endpoints = endpoint_directory();
+        let expected = [
+            (RouteGroup::Runtime, "runtime"),
+            (RouteGroup::Health, "health"),
+            (RouteGroup::ClusterLive, "live"),
+            (RouteGroup::ModelsTiers, "models_tiers"),
+            (RouteGroup::SiteNotices, "site_notices"),
+            (RouteGroup::Tasks, "tasks"),
+            (RouteGroup::Metrics, "metrics"),
+            (RouteGroup::Mcp, "mcp"),
+            (RouteGroup::Planner, "tasks"),
+        ];
+        for (group, key) in expected {
+            assert_eq!(
+                group.path(),
+                endpoints[key].as_str().expect("endpoint path")
+            );
+        }
+        assert!(RouteGroup::Verifiers
+            .path()
+            .starts_with(endpoints["verifiers"].as_str().expect("verifiers path")));
+        for group in RouteGroup::ALL {
+            assert_eq!(RouteGroup::parse(group.as_str()).expect("parse"), group);
+        }
+        assert!(RouteGroup::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn default_state_serves_every_phase_one_route() {
+        let routes: BTreeSet<RouteGroup> = state().routes().clone();
+        assert_eq!(routes, RouteGroup::PHASE_ONE.into_iter().collect());
+        assert_eq!(state().timeout(), std::time::Duration::from_secs(30));
+        assert!((state().online_window_seconds() - 300.0).abs() < f64::EPSILON);
+        assert!(state().fallback().is_none());
+    }
+
+    #[test]
+    fn native_and_forwarded_paths_match_the_routing_table() {
+        let full = state_with(&RouteGroup::ALL);
+        for group in RouteGroup::PHASE_ONE {
+            assert!(
+                full.serves_natively(&axum::http::Method::GET, group.path()),
+                "{} should be native",
+                group.as_str()
+            );
+            assert!(full.serves_natively(&axum::http::Method::HEAD, group.path()));
+            if group == RouteGroup::Tasks {
+                assert!(full.serves_natively(&axum::http::Method::POST, group.path()));
+            } else {
+                assert!(!full.serves_natively(&axum::http::Method::POST, group.path()));
+            }
+        }
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/notices"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/notes"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/metrics"));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/metrics"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/mcp"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/mcp"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/verification-jobs"));
+        assert!(full.serves_natively(
+            &axum::http::Method::GET,
+            "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/policy"));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/tasks/T-1/nodes/n-1/guidance"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/tasks/T-1/nodes/n-1/routing"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/tasks/T-1/nodes/n-1/release"
+        ));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/nodes/n-1/replan"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/catalogue"));
+        assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/goldbach/catalogue"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach/catalogue"));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/admin/goldbach/catalogue/L-test"
+        ));
+
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/jobs/claim"));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/jobs/vj_1/heartbeat"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/jobs/vj_1/complete"
+        ));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/builds/claim"));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/builds/abc/complete"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/certificates/claim"
+        ));
+        assert!(full.serves_natively(
+            &axum::http::Method::POST,
+            "/api/verifiers/certificates/t1/heartbeat"
+        ));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/verifiers/cooldown"));
+        assert!(full.serves_natively(
+            &axum::http::Method::GET,
+            "/api/admin/verifiers/health-events"
+        ));
+        // Admission stays on Python fallback until migrated.
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/verifiers/admission"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/unknown"));
+
+        // Phase-one default leaves POST /api/tasks and /mcp on fallback.
+        let phase_one = state();
+        assert!(!phase_one.serves_natively(&axum::http::Method::POST, "/api/tasks"));
+        assert!(!phase_one.serves_natively(&axum::http::Method::POST, "/mcp"));
+        assert!(!phase_one.serves_natively(&axum::http::Method::GET, "/mcp"));
+
+        // Dropping a route hands its path to the proxy.
+        let narrowed = state().with_routes([RouteGroup::Health].into_iter().collect());
+        assert!(narrowed.serves_natively(&axum::http::Method::GET, "/api/health"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
+    }
+
+    struct StubMetrics;
+
+    #[async_trait::async_trait]
+    impl MetricsService for StubMetrics {
+        async fn render_metrics(&self, _now: f64) -> Result<String, DomainError> {
+            Ok(
+                "# TYPE proofmesh_verification_jobs gauge\nproofmesh_verification_jobs 0\n"
+                    .to_string(),
+            )
+        }
+    }
+
+    struct StubVerifier;
+
+    const CERTIFICATE_SESSION_FIXTURE: &str = "certificate-test-session";
+
+    #[async_trait::async_trait]
+    impl VerifierControlService for StubVerifier {
+        async fn authenticate(
+            &self,
+            credentials: Credentials<'_>,
+            _now: f64,
+        ) -> Result<AuthContext, DomainError> {
+            match credentials {
+                Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
+                Credentials::Bearer("verifier") => Ok(context(Some("Vera"), "trusted_verifier")),
+                Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
+                _ => Err(DomainError::Unauthorized("bearer token required".into())),
+            }
+        }
+
+        async fn record_heartbeat(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            input: &pm_domain::WorkerHeartbeatInput,
+            now: f64,
+        ) -> Result<pm_domain::WorkerHeartbeatResponse, DomainError> {
+            Ok(pm_domain::WorkerHeartbeatResponse {
+                ok: true,
+                worker_id: input.worker_id.clone(),
+                server_time: now,
+                host_version: HOST_VERSION.to_string(),
+                update_available: false,
+                target_tag: format!("v{HOST_VERSION}"),
+                health_status: "LEGACY".to_string(),
+                protocol_version: Some(2),
+                effective_kinds: vec!["L1".to_string(), "AXIOMS".to_string()],
+                selfcheck: Default::default(),
+            })
+        }
+
+        async fn claim_verification_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            input: &pm_domain::ClaimJobInput,
+            now: f64,
+        ) -> Result<Option<pm_domain::ClaimedVerificationJob>, DomainError> {
+            if input.instance_id.as_deref() == Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                return Err(DomainError::SelfcheckRetired);
+            }
+            Ok(Some(pm_domain::ClaimedVerificationJob {
+                job_id: "vj_001".to_string(),
+                kind: "L1".to_string(),
+                backend: input.backend.clone(),
+                job_class: "SHORT".to_string(),
+                memory_tier: "8g".to_string(),
+                source: "import Init\ntheorem t : True := trivial".to_string(),
+                allowed_imports: vec!["Init".to_string()],
+                audit_target: Some("t".to_string()),
+                worker_id: input.worker_id.clone(),
+                lease_epoch: 1,
+                lease_expires_at: now + 60.0,
+                attempts: 1,
+                max_attempts: 3,
+                trust_tier: "AUTHORITATIVE".to_string(),
+                ..Default::default()
+            }))
+        }
+
+        async fn heartbeat_verification_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _job_id: &str,
+            _worker_id: &str,
+            lease_epoch: i32,
+            _lease_ttl_seconds: Option<f64>,
+            now: f64,
+        ) -> Result<f64, DomainError> {
+            if lease_epoch != 1 {
+                return Err(DomainError::Conflict("stale lease".into()));
+            }
+            Ok(now + 60.0)
+        }
+
+        async fn complete_verification_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _input: &pm_domain::CompleteJobInput,
+            _now: f64,
+        ) -> Result<pm_domain::ClassifiedOutcome, DomainError> {
+            Ok(pm_domain::ClassifiedOutcome {
+                effective_ok: true,
+                execution_class: None,
+                retryable: false,
+                counts_toward_job_outcome: true,
+                confirmed_oom: false,
+                suggested_action: String::new(),
+            })
+        }
+
+        async fn claim_module_build_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _input: &pm_domain::ClaimBuildInput,
+            _now: f64,
+        ) -> Result<Option<pm_domain::ClaimedModuleBuildJob>, DomainError> {
+            Ok(None)
+        }
+
+        async fn heartbeat_module_build_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _build_key: &str,
+            _worker_id: &str,
+            _lease_epoch: i32,
+            _lease_ttl_seconds: Option<f64>,
+            now: f64,
+        ) -> Result<f64, DomainError> {
+            Ok(now + 3600.0)
+        }
+
+        async fn complete_module_build_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _req: &pm_domain::CompleteModuleBuildJobRequest,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn claim_certificate_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            input: &pm_domain::ClaimCertificateInput,
+            now: f64,
+        ) -> Result<Option<pm_domain::ClaimedCertificateJob>, DomainError> {
+            let expected =
+                pm_service::verifier::hash_admission_session(CERTIFICATE_SESSION_FIXTURE);
+            if input.admission_token_hash.as_deref() != Some(expected.as_str()) {
+                return Err(DomainError::Forbidden("heavy admission required".into()));
+            }
+            Ok(Some(pm_domain::ClaimedCertificateJob {
+                task_id: "t1".into(),
+                merge_version: 2,
+                source_sha256: "fixture-digest".into(),
+                source: "theorem Conjectures.Demo.Probe : True := by trivial\n".into(),
+                module: "Conjectures.Demo.Probe".into(),
+                statement: "True".into(),
+                allowed_imports: vec!["Mathlib".into()],
+                baseline_id: input.baseline_id.clone(),
+                baseline_json: r#"{"lean_toolchain":"leanprover/lean4:v4.36.0"}"#.into(),
+                worker_id: input.worker_id.clone(),
+                lease_epoch: 1,
+                lease_expires_at: now + 300.0,
+                attempts: 1,
+                ..Default::default()
+            }))
+        }
+
+        async fn heartbeat_certificate_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            input: &pm_domain::HeartbeatCertificateInput,
+            now: f64,
+        ) -> Result<f64, DomainError> {
+            let expected =
+                pm_service::verifier::hash_admission_session(CERTIFICATE_SESSION_FIXTURE);
+            if input.admission_token_hash != expected {
+                return Err(DomainError::Forbidden("heavy admission required".into()));
+            }
+            if input.task_id != "t1"
+                || input.worker_id != "w-1"
+                || input.lease_epoch != 1
+                || input.merge_version != 2
+            {
+                return Err(DomainError::Conflict("certificate lease mismatch".into()));
+            }
+            Ok(now + 300.0)
+        }
+
+        async fn complete_certificate_job(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _req: pm_domain::CompleteCertificateJobRequest,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn set_worker_cooldown(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            input: &pm_domain::SetWorkerCooldownInput,
+            now: f64,
+        ) -> Result<pm_domain::WorkerHealthEventRecord, DomainError> {
+            Ok(pm_domain::WorkerHealthEventRecord {
+                id: 7,
+                worker_id: input.worker_id.clone(),
+                at: now,
+                event: "MANUAL_COOLDOWN".to_string(),
+                payload_json: json!({
+                    "worker_id": input.worker_id,
+                    "event": "MANUAL_COOLDOWN",
+                    "reason": input.reason,
+                })
+                .to_string(),
+            })
+        }
+
+        async fn list_health_events(
+            &self,
+            _caller: &pm_domain::WorkerCaller,
+            _after_id: Option<i64>,
+            _limit: i64,
+        ) -> Result<Vec<pm_domain::WorkerHealthEventRecord>, DomainError> {
+            Ok(vec![pm_domain::WorkerHealthEventRecord {
+                id: 7,
+                worker_id: "w-1".to_string(),
+                at: 100.0,
+                event: "MANUAL_COOLDOWN".to_string(),
+                payload_json: json!({"worker_id": "w-1", "event": "MANUAL_COOLDOWN"}).to_string(),
+            }])
+        }
+    }
+
+    fn post_json(uri: &str, token: Option<&str>, payload: Value) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        builder
+            .body(Body::from(payload.to_string()))
+            .expect("json request")
+    }
+
+    #[tokio::test]
+    async fn metrics_route_requires_admin_and_returns_prometheus_text() {
+        let app = build_router(
+            state_with(&[RouteGroup::Metrics]).with_metrics_service(Some(Arc::new(StubMetrics))),
+        );
+        let (status, _, _) = call(app.clone(), request("/metrics")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        for token in ["member", "verifier", "planner"] {
+            let (status, _, _) = call(app.clone(), request_with_token("/metrics", token)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "token {token} must get 403");
+        }
+
+        let (status, headers, body) = call(app, request_with_token("/metrics", "admin")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            header_text(&headers, "content-type"),
+            pm_domain::PROMETHEUS_CONTENT_TYPE
+        );
+        assert_eq!(header_text(&headers, "cache-control"), "no-store");
+        assert!(String::from_utf8_lossy(&body).contains("proofmesh_verification_jobs 0"));
+    }
+
+    #[tokio::test]
+    async fn retired_verification_claim_returns_worker_flag() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+        let (status, _, body) = call(
+            app,
+            post_json(
+                "/api/verifiers/jobs/claim",
+                Some("verifier"),
+                json!({"worker_id": "old", "backend": "lean", "wait_seconds": 30,
+                   "instance_id": "a".repeat(32)}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"job": null, "selfcheck_retired": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn certificate_claim_returns_worker_payload_without_overlays() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+        let path = "/api/verifiers/certificates/claim";
+        let payload = json!({
+            "worker_id": "w-1",
+            "baseline_id": "base1",
+            "session": CERTIFICATE_SESSION_FIXTURE,
+        });
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(path, Some("member"), payload.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                path,
+                Some("verifier"),
+                json!({
+                    "worker_id": "w-1",
+                    "baseline_id": "base1",
+                    "admission_token_hash": pm_service::verifier::hash_admission_session(
+                        CERTIFICATE_SESSION_FIXTURE,
+                    ),
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(app, post_json(path, Some("verifier"), payload)).await;
+        assert_eq!(status, StatusCode::OK);
+        let response = json(&body);
+        let job = &response["job"];
+        assert_eq!(job["task_id"], "t1");
+        assert_eq!(job["merge_version"], 2);
+        assert_eq!(job["source_sha256"], "fixture-digest");
+        assert_eq!(
+            job["source"],
+            "theorem Conjectures.Demo.Probe : True := by trivial\n"
+        );
+        assert_eq!(job["module"], "Conjectures.Demo.Probe");
+        assert_eq!(job["statement"], "True");
+        assert_eq!(job["allowed_imports"], json!(["Mathlib"]));
+        assert_eq!(
+            job["baseline"]["lean_toolchain"],
+            "leanprover/lean4:v4.36.0"
+        );
+        assert_eq!(job["overlay_modules"], json!([]));
+        assert_eq!(job["required_imports"], json!([]));
+        assert_eq!(job["required_modules"], json!([]));
+        assert_eq!(job.get("overlay_profile"), Some(&Value::Null));
+        assert_eq!(job.get("required_profile"), Some(&Value::Null));
+        assert_eq!(job["lease_epoch"], 1);
+        assert_eq!(job["lease_ttl"], 300.0);
+    }
+
+    #[tokio::test]
+    async fn certificate_heartbeat_requires_the_session_and_merge_version() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+        let path = "/api/verifiers/certificates/t1/heartbeat";
+        let payload = json!({
+            "worker_id": "w-1",
+            "lease_epoch": 1,
+            "merge_version": 2,
+            "session": CERTIFICATE_SESSION_FIXTURE,
+        });
+        for key in ["session", "merge_version"] {
+            let mut missing = payload.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            let (status, _, _) =
+                call(app.clone(), post_json(path, Some("verifier"), missing)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let mut stale = payload.clone();
+        stale["merge_version"] = json!(1);
+        let (status, _, _) = call(app.clone(), post_json(path, Some("verifier"), stale)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _, body) = call(app, post_json(path, Some("verifier"), payload)).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["ok"], true);
+        assert!(response["lease_expires_at"].as_f64().is_some());
+    }
+
+    #[tokio::test]
+    async fn verifier_routes_enforce_auth_and_execute_lifecycle() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier)))
+                .with_fallback(Some(Arc::new(StubFallback))),
+        );
+
+        // Anonymous -> 401; non-verifier member -> 403.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/heartbeat",
+                None,
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("member"),
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Non-JSON content type -> 415.
+        let non_json = Request::builder()
+            .method("POST")
+            .uri("/api/verifiers/heartbeat")
+            .header(header::AUTHORIZATION, "Bearer verifier")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("{}"))
+            .expect("req");
+        let (status, _, _) = call(app.clone(), non_json).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Spoofed member_id/trusted fields -> 400.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "backend": "lean", "trusted": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Heartbeat -> 200.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "backend": "lean", "worker_version": "2.14.0"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["ok"], true);
+        assert_eq!(json(&body)["worker_id"], "w-1");
+
+        // Claim -> 200 with lease_ttl; heartbeat -> 200; stale epoch -> 409; complete -> 200.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/jobs/claim",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "backend": "lean", "kinds": ["L1"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["job"]["job_id"], "vj_001");
+        assert_eq!(json(&body)["job"]["allowed_imports"], json!(["Init"]));
+        assert_eq!(json(&body)["job"]["required_imports"], json!([]));
+        assert_eq!(json(&body)["job"]["overlay_modules"], json!([]));
+        assert_eq!(json(&body)["job"]["audit_target"], "t");
+        assert!(json(&body)["job"]["lease_ttl"].as_f64().unwrap_or(0.0) >= 1.0);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/jobs/vj_001/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "lease_epoch": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["ok"], true);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/jobs/vj_001/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "lease_epoch": 99}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verifiers/jobs/vj_001/complete",
+                Some("verifier"),
+                json!({
+                    "worker_id": "w-1",
+                    "lease_epoch": 1,
+                    "result": {
+                        "ok": true,
+                        "guard_ok": true,
+                        "backend": "lean",
+                        "compiler_checked": true,
+                        "duration_ms": 42
+                    }
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["ok"], true);
+
+        // Admin cooldown & health events: verifier gets 403, admin gets 200.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/verifiers/cooldown",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "duration_seconds": 60, "reason": "maint"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/verifiers/cooldown",
+                Some("admin"),
+                json!({"worker_id": "w-1", "duration_seconds": 60, "reason": "maint"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["id"], 7);
+
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/admin/verifiers/health-events", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["events"][0]["id"], 7);
+
+        // Unmigrated `/api/verifiers/admission` transparently falls back to Python.
+        let (status, _, _) = call(
+            app,
+            post_json("/api/verifiers/admission", Some("verifier"), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    }
+
+    #[tokio::test]
+    async fn verifier_routes_fall_back_when_route_group_disabled() {
+        let app = build_router(
+            state_with(&RouteGroup::PHASE_ONE)
+                .with_verifier_service(Some(Arc::new(StubVerifier)))
+                .with_fallback(Some(Arc::new(StubFallback))),
+        );
+        let (status, headers, _) = call(
+            app,
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("verifier"),
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(header_text(&headers, "x-upstream"), "python");
+    }
+
+    struct EchoFallback;
+
+    #[async_trait::async_trait]
+    impl FallbackHandler for EchoFallback {
+        async fn forward(&self, request: Request<Body>) -> Response {
+            let path = request.uri().path().to_string();
+            let auth = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = request
+                .into_body()
+                .collect()
+                .await
+                .expect("echo body")
+                .to_bytes();
+            let payload = json!({
+                "upstream": "python",
+                "path": path,
+                "auth": auth,
+                "body": String::from_utf8_lossy(&body),
+            });
+            Response::builder()
+                .status(StatusCode::IM_A_TEAPOT)
+                .header("x-upstream", "python")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("echo response")
+        }
+    }
+
+    struct StubMcp;
+
+    #[async_trait::async_trait]
+    impl McpControlService for StubMcp {
+        async fn authenticate_mcp(
+            &self,
+            credentials: Credentials<'_>,
+            _now: f64,
+        ) -> Result<McpAuthOutcome, DomainError> {
+            match credentials {
+                Credentials::Bearer("member") => Ok(McpAuthOutcome::Session(
+                    pm_service::mcp::McpSession::from_auth(context(Some("Ada"), "prover")),
+                )),
+                Credentials::Bearer("pm_inst_slot1") => {
+                    let mut ctx = context(Some("Ada"), "prover");
+                    ctx.instance_enabled = Some(true);
+                    ctx.agent_id = Some("Ada:1".to_string());
+                    let mut session = pm_service::mcp::McpSession::from_auth(ctx);
+                    session.instance_session = Some("inst_hash_1".to_string());
+                    Ok(McpAuthOutcome::Session(session))
+                }
+                Credentials::Bearer(tok) if tok.starts_with("pmx_") => {
+                    Ok(McpAuthOutcome::FallbackResearchDelegation)
+                }
+                Credentials::Bearer("verifier") => Err(DomainError::Forbidden(
+                    "verifier role restricted to worker endpoints".into(),
+                )),
+                _ => Err(DomainError::Unauthorized("bearer token required".into())),
+            }
+        }
+
+        async fn authenticate_verification_job(
+            &self,
+            credentials: Credentials<'_>,
+            now: f64,
+        ) -> Result<pm_service::mcp::McpSession, DomainError> {
+            match self.authenticate_mcp(credentials, now).await? {
+                McpAuthOutcome::Session(session) => Ok(session),
+                McpAuthOutcome::FallbackResearchDelegation => Err(DomainError::Forbidden(
+                    "research credential restricted to MCP".into(),
+                )),
+            }
+        }
+
+        async fn dispatch_mcp(
+            &self,
+            _session: &pm_service::mcp::McpSession,
+            message: &Value,
+            _now: f64,
+        ) -> pm_service::mcp::McpOutcome {
+            if message.get("id").is_none() {
+                return pm_service::mcp::McpOutcome::NotificationAccepted;
+            }
+            if message.get("method").and_then(Value::as_str) == Some("tools/call")
+                && message.pointer("/params/name").and_then(Value::as_str)
+                    == Some("list_exploration")
+            {
+                return pm_service::mcp::McpOutcome::FallbackPython {
+                    tool_name: "list_exploration".to_string(),
+                };
+            }
+            pm_service::mcp::McpOutcome::Reply(json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"ok": true, "native": true},
+            }))
+        }
+
+        async fn enqueue_verification_job(
+            &self,
+            _session: &pm_service::mcp::McpSession,
+            args: &Value,
+            _now: f64,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "job_id": "vj_0123456789abcdef0123456789abcdef",
+                "status": "QUEUED",
+                "pending": true,
+                "operation": args["operation"],
+            }))
+        }
+
+        async fn get_verification_job(
+            &self,
+            _session: &pm_service::mcp::McpSession,
+            job_id: &str,
+            _now: f64,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "job_id": job_id,
+                "status": "QUEUED",
+                "pending": true,
+            }))
+        }
+    }
+
+    struct StubPlanner;
+
+    #[async_trait::async_trait]
+    impl PlannerControlService for StubPlanner {
+        fn default_backend(&self) -> &str {
+            "lean"
+        }
+
+        async fn authenticate(
+            &self,
+            credentials: Credentials<'_>,
+            _now: f64,
+        ) -> Result<AuthContext, DomainError> {
+            match credentials {
+                Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
+                Credentials::Bearer("planner") => Ok(context(None, "planner")),
+                Credentials::Bearer("named-planner") => Ok(context(Some("PlanA"), "planner")),
+                Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
+                _ => Err(DomainError::Unauthorized("bearer token required".into())),
+            }
+        }
+
+        async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
+            Ok(Default::default())
+        }
+
+        async fn create_task(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            input: pm_domain::CreateTaskInput,
+        ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+            Ok(pm_domain::TaskPolicyMetadata {
+                task_id: input.task_id,
+                module_name: input.module_name,
+                status: "ACTIVE".to_string(),
+                backend: input.backend,
+                owner_planner: input.owner_planner,
+                co_planners: input.co_planners,
+                priority: input.priority,
+                tags: input.tags,
+                dispatch_enabled: input.dispatch_enabled,
+            })
+        }
+
+        async fn update_task_policy(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            input: pm_domain::UpdateTaskPolicyInput,
+        ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+            let mut tags = input.tags.unwrap_or_default();
+            if input.catalogue_paused == Some(true) {
+                tags.push(pm_domain::CATALOGUE_PAUSE_TAG.to_string());
+            }
+            Ok(pm_domain::TaskPolicyMetadata {
+                task_id: input.task_id,
+                module_name: "Conjectures.Test.Demo".to_string(),
+                status: "ACTIVE".to_string(),
+                backend: "lean".to_string(),
+                owner_planner: input.owner_planner.flatten(),
+                co_planners: input.co_planners.unwrap_or_default(),
+                priority: input.priority.unwrap_or(10),
+                tags,
+                dispatch_enabled: input.dispatch_enabled.unwrap_or(true),
+            })
+        }
+
+        async fn verify_node_in_task(
+            &self,
+            task_id: &str,
+            node_id: &str,
+        ) -> Result<(), DomainError> {
+            if task_id == "T-1" && node_id == "N-1" {
+                Ok(())
+            } else {
+                Err(DomainError::NotFound(node_id.to_string()))
+            }
+        }
+
+        async fn set_node_guidance(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            node_id: &str,
+            guidance: &str,
+        ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
+            Ok(pm_domain::SetNodeGuidanceResult {
+                node_id: node_id.to_string(),
+                planner_guidance: guidance.to_string(),
+            })
+        }
+
+        async fn set_node_routing(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            input: pm_domain::SetNodeRoutingInput,
+        ) -> Result<pm_domain::SetNodeRoutingResult, DomainError> {
+            Ok(pm_domain::SetNodeRoutingResult {
+                node_id: input.node_id,
+                difficulty: input.difficulty.unwrap_or_else(|| "normal".to_string()),
+                min_tier: input.min_tier.flatten(),
+                preferred_tier: input.preferred_tier.flatten(),
+            })
+        }
+
+        async fn force_release_node(
+            &self,
+            _actor: &pm_domain::PlannerActor,
+            node_id: &str,
+            reason: &str,
+            _now: f64,
+        ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
+            Ok(pm_domain::ForceReleaseNodeResult {
+                node_id: node_id.to_string(),
+                status: "OPEN".to_string(),
+                released: true,
+                reason: reason.to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_route_serves_native_replays_fallback_and_handles_verification_jobs() {
+        let app = build_router(
+            state_with(&RouteGroup::ALL)
+                .with_mcp_service(Some(Arc::new(StubMcp)))
+                .with_fallback(Some(Arc::new(EchoFallback))),
+        );
+
+        // GET /mcp -> 405 Method Not Allowed with Allow: POST.
+        let (status, headers, _) = call(app.clone(), request("/mcp")).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(header_text(&headers, "allow"), "POST");
+
+        // Anonymous POST /mcp -> 401; verifier -> 403.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/mcp",
+                None,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/mcp",
+                Some("verifier"),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Native JSON-RPC reply & notification acceptance.
+        let (status, headers, body) = call(
+            app.clone(),
+            post_json(
+                "/mcp",
+                Some("pm_inst_slot1"),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "x-proofmesh-version"), HOST_VERSION);
+        assert_eq!(json(&body)["result"]["native"], true);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/mcp",
+                Some("member"),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(body.is_empty());
+
+        // Per-tool FallbackPython replays the exact buffered JSON body to Python.
+        let cold_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "list_exploration", "arguments": {"task_id": "T-1"}}
+        });
+        let (status, _, body) = call(
+            app.clone(),
+            post_json("/mcp", Some("member"), cold_req.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed = json(&body);
+        assert_eq!(echoed["path"], "/mcp");
+        assert_eq!(echoed["auth"], "Bearer member");
+        assert_eq!(
+            serde_json::from_str::<Value>(echoed["body"].as_str().expect("body")).expect("json"),
+            cold_req
+        );
+
+        // `pmx_*` research delegation bypasses straight to Python fallback with body intact.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json("/mcp", Some("pmx_secret_scope"), cold_req.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(json(&body)["auth"], "Bearer pmx_secret_scope");
+
+        // Invalid JSON on POST /mcp returns JSON-RPC -32700 Parse error.
+        let bad_json = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer member")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not-json"))
+            .expect("req");
+        let (status, _, body) = call(app.clone(), bad_json).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"]["code"], -32700);
+
+        // REST verification-jobs enqueue (202 + Location) & poll (200), invalid id (404).
+        let (status, headers, body) = call(
+            app.clone(),
+            post_json(
+                "/api/verification-jobs",
+                Some("pm_inst_slot1"),
+                json!({"operation": "verify_draft", "node_id": "N-1", "proof_body": "trivial"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            header_text(&headers, "location"),
+            "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(json(&body)["status"], "QUEUED");
+
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token(
+                "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef",
+                "pm_inst_slot1",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["job_id"], "vj_0123456789abcdef0123456789abcdef");
+
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/verification-jobs/not-a-valid-id", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // `pmx_*` is forbidden on REST verification-jobs.
+        let (status, _, _) = call(
+            app,
+            post_json(
+                "/api/verification-jobs",
+                Some("pmx_secret_scope"),
+                json!({"operation": "verify_draft"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
+        let app = build_router(
+            state_with(&RouteGroup::ALL)
+                .with_planner_service(Some(Arc::new(StubPlanner)))
+                .with_fallback(Some(Arc::new(EchoFallback))),
+        );
+
+        // GET /api/notices & GET /api/tasks/{task_id} served natively.
+        let (status, _, body) =
+            call(app.clone(), request_with_token("/api/notices", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["audience"], "agent");
+
+        let (status, _, body) =
+            call(app.clone(), request_with_token("/api/tasks/T-1", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["task_id"], "T-1");
+
+        // GET /api/tasks and POST /api/tasks coexist cleanly on the same path.
+        let (status, _, _) = call(app.clone(), request_with_token("/api/tasks", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks",
+                Some("member"),
+                json!({"module_name": "Conjectures.Test.Demo", "frozen_statement": "theorem t : True"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks",
+                Some("planner"),
+                json!({
+                    "task_id": "T-new",
+                    "module_name": "Conjectures.Test.Demo",
+                    "frozen_statement": "theorem t : True"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(json(&body)["task_id"], "T-new");
+
+        // Decomposed task creation with `child_specs` replays to Python fallback.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks",
+                Some("planner"),
+                json!({
+                    "module_name": "Conjectures.Test.Demo",
+                    "frozen_statement": "theorem t : True",
+                    "child_specs": [{"node_id": "c1", "statement": "theorem c1 : True"}],
+                    "glue_proof": "exact c1"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(json(&body)["path"], "/api/tasks");
+
+        // Task policy update strips internal pause tag & sets `catalogue_paused`.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/policy",
+                Some("planner"),
+                json!({"priority": 42, "tags": ["goldbach"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["priority"], 42);
+        assert_eq!(json(&body)["catalogue_paused"], false);
+
+        // Policy update with `exploration_enabled` replays to Python fallback.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/policy",
+                Some("planner"),
+                json!({"exploration_enabled": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // Node mutations enforce task ownership (404 on wrong task_id, 200 on match).
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/WRONG/nodes/N-1/guidance",
+                Some("planner"),
+                json!({"guidance": "try simp"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/nodes/N-1/guidance",
+                Some("planner"),
+                json!({"guidance": "try simp"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["planner_guidance"], "try simp");
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/nodes/N-1/routing",
+                Some("planner"),
+                json!({"difficulty": "hard", "min_tier": "A", "preferred_tier": ""}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["difficulty"], "hard");
+        assert_eq!(json(&body)["min_tier"], "A");
+        assert!(json(&body)["preferred_tier"].is_null());
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/nodes/N-1/release",
+                Some("planner"),
+                json!({"reason": "stuck"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["released"], true);
+
+        // Goldbach catalogue endpoints admit admin AND Host token ("planner", None), reject named planner.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/catalogue/L-test",
+                Some("named-planner"),
+                json!({"catalogue_paused": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/catalogue/L-test",
+                Some("planner"),
+                json!({"catalogue_paused": true, "priority": 5}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["catalogue_paused"], true);
+        assert_eq!(json(&body)["tags"], json!([]));
+
+        // Non-Goldbach task ID returns 404 on catalogue policy route.
+        let (status, _, _) = call(
+            app,
+            post_json(
+                "/api/admin/goldbach/catalogue/not-a-gap",
+                Some("admin"),
+                json!({"catalogue_paused": false}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn invite_rate_limit_is_shared_across_requests_and_scoped_by_peer() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let app = build_router(state_with(&[RouteGroup::Invites]));
+        let request = |ip: &str| {
+            let mut request = post_json("/api/invites/redeem", None, json!({}));
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(ip.parse::<SocketAddr>().unwrap()));
+            request
+        };
+        for _ in 0..20 {
+            let (status, _, _) = call(app.clone(), request("192.0.2.1:1000")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, _, _) = call(app.clone(), request("192.0.2.1:2000")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let (status, _, _) = call(app, request("192.0.2.2:2000")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn phase_four_routes_default_to_fallback_and_enforce_opt_in_and_rbac() {
+        // Default Phase 1 route set forwards Phase 4 endpoints to fallback.
+        let default_app = build_router(state().with_fallback(Some(Arc::new(StubFallback))));
+        let post_redeem = Request::builder()
+            .method("POST")
+            .uri("/api/invites/redeem")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, _, _) = call(default_app, post_redeem).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // Opting in enables Phase 4 routes natively with RBAC & validation.
+        let phase4_routes: BTreeSet<RouteGroup> = RouteGroup::PHASE_FOUR.into_iter().collect();
+        let phase4_state = state().with_routes(phase4_routes);
+        assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/invites/redeem"));
+        assert!(phase4_state.serves_natively(&axum::http::Method::GET, "/api/me/agents"));
+        assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/maintenance"));
+        assert!(!phase4_state.serves_natively(&axum::http::Method::GET, "/api/invites/redeem"));
+
+        for path in [
+            "/api/admin/invites/a/b/revoke",
+            "/api/admin/tokens/a/b/trust",
+            "/api/admin/tokens//revoke",
+        ] {
+            assert!(!phase4_state.serves_natively(&axum::http::Method::POST, path));
+        }
+        assert!(
+            phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/tokens/a/trust")
+        );
+
+        let app = build_router(phase4_state);
+
+        // Malformed JSON on POST /api/invites/redeem -> 400
+        let bad_json = Request::builder()
+            .method("POST")
+            .uri("/api/invites/redeem")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not-json"))
+            .unwrap();
+        let (status, _, _) = call(app.clone(), bad_json).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let missing_type = Request::builder()
+            .method("POST")
+            .uri("/api/invites/redeem")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, _, _) = call(app.clone(), missing_type).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let oversized = post_json(
+            "/api/invites/redeem",
+            None,
+            json!({"code": "x".repeat(4096)}),
+        );
+        let (status, _, _) = call(app.clone(), oversized).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/tokens", "planner"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE); // Host token reaches the unwired service.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/me/agents/disconnect",
+                Some("member"),
+                json!({"unexpected": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Non-admin member calling /api/admin/maintenance -> 403
+        let non_admin = Request::builder()
+            .method("POST")
+            .uri("/api/admin/maintenance")
+            .header(header::AUTHORIZATION, "Bearer member")
+            .body(Body::from(r#"{"enabled":true}"#))
+            .unwrap();
+        let (status, _, _) = call(app.clone(), non_admin).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Missing bearer on /api/me/agents/heartbeat -> 401
+        let no_auth = Request::builder()
+            .method("POST")
+            .uri("/api/me/agents/heartbeat")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = call(app, no_auth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}

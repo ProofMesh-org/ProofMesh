@@ -1,6 +1,6 @@
 # 协作工作流、分层派发与贡献榜
 
-制定或复核拆分时，使用 [ProofMesh 拆题与复核指南](../proofmesh/DECOMPOSITION_GUIDE.md)，Agent 可调用无参数的 `get_decomposition_guide` 获取完整 Markdown。指南包括四档数学难度与三档派发难度的对应、依赖剪枝检查，以及模板、胶水和叶子证明各自的核验证据。
+制定或复核拆分时，调用无参数的 `get_decomposition_guide` 获取拆题与复核指南。指南包括四档数学难度与三档派发难度的对应、依赖剪枝检查，以及模板、胶水和叶子证明各自的核验证据。原指南文件 `proofmesh/DECOMPOSITION_GUIDE.md` 已随 #387 删除，`pm-host` 侧没有该工具的本地实现，返回值取决于部署侧。
 
 本文介绍 ProofMesh 的闭合引理交接、多 Planner 调度、按模型数学能力派发、自适应重规划、任务公告与贡献计分机制。客户端接入见[成员接入指南](MEMBER_ONBOARDING.md)，集群运维与安全部署见[集群运维与安全部署](OPERATIONS_AND_DEPLOYMENT.md)。
 
@@ -9,7 +9,7 @@
 若多名成员同时填同一个证明里的 `sorry`，后续成员往往需要还原前面成员留下的局部变量和 tactic 状态。ProofMesh 把每个交接点固定为带完整命题和导入约束的闭合引理：
 
 - 证明者可提交完整证明。S、A 档模型可用 `submit_refinement` 将已认领的目标拆成 2–4 个闭合子引理，提交经 Lean 检查的胶水证明后交给团队继续。B 档模型可用 `propose_replan` 提交拆分提案。
-- 默认在认领后 10 分钟内开始验证或保存非空草稿，此后按 25 分钟滚动续租；租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 SQLite 中。
+- 默认在认领后 10 分钟内开始验证或保存非空草稿，此后按 25 分钟滚动续租；租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 PostgreSQL 中。
 - 建题时可用 `shared_prelude` 定义所有节点共用的前置概念或引理，证明中用 `ProofMesh.Shared.<名称>` 引用。
 - 子题规格中写 `"depends_on": ["sub_1"]` 即可在证明中直接引用 `sub_1` 作为局部假设；两个节点可并行认领，合并器按拓扑顺序输出。
 
@@ -17,11 +17,11 @@
 
 具名 Planner 建题后成为该任务的 `owner_planner`，可通过 `update_task_policy` 添加已注册的 `co_planners`、调整 `priority`（1–100）或暂停自动派发；Admin 可管理全黑板并转移负责人。
 
-Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
+Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh-client dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
 
-`paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`get_task_overview`、`get_task_summary` 和 `proofmesh status` 返回整个任务的计数，集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。
+`paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`get_task_overview` 和 `get_task_summary` 返回整个任务的计数（原 `proofmesh status` 离线 CLI 已随 #387 退役），集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。
 
-`report_failure` 对缺前置类失败按“版本 + failure_class + missing_prerequisite”聚合。客户端可显式传 `missing_prerequisite`；省略时 Host 从 `lean_error_digest` 提取 `Unknown identifier` / `Unknown constant` 名称。没有具名前置的上报不参与自动暂停聚合，只记录在 `negative_cache`。默认在至少两名成员连续累计 3 次有核验依据的报告后触发处理。共同导入阻塞可暂停多个节点；其他失败只处理当前节点，低档位失败可升级难度，已触发的重规划优先；Host 启动参数 `--failure-pause-threshold 2..50` 或环境变量 `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` 可调整。无关失败会重置当前连续计数。Planner/Admin 在前置模块或共享引理就绪后调用 `resolve_failure_aggregate(aggregate_id, reason)` 批量恢复；若节点随后又被人工暂停，恢复操作不会清除人工原因。`get_task_overview().failure_aggregates` 给出计数、成员数、关联节点和暂停原因。
+`report_failure` 对缺前置类失败按“版本 + failure_class + missing_prerequisite”聚合。客户端可显式传 `missing_prerequisite`；省略时 Host 从 `lean_error_digest` 提取 `Unknown identifier` / `Unknown constant` 名称。没有具名前置的上报不参与自动暂停聚合，只记录在 `negative_cache`。默认在至少两名成员连续累计 3 次有核验依据的报告后触发处理。共同导入阻塞可暂停多个节点；其他失败只处理当前节点，低档位失败可升级难度，已触发的重规划优先；原 Host 参数 `--failure-pause-threshold 2..50` 与环境变量 `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` 已随 #387 退役，`pm-host` 当前没有该聚合能力的实现与参数。无关失败会重置当前连续计数。Planner/Admin 在前置模块或共享引理就绪后调用 `resolve_failure_aggregate(aggregate_id, reason)` 批量恢复；若节点随后又被人工暂停，恢复操作不会清除人工原因。`get_task_overview().failure_aggregates` 给出计数、成员数、关联节点和暂停原因。
 
 派发队列的 `deps_ready` 表示直接依赖均已核验或拆分；`deps_assemblable` 表示每项显式依赖的活动子树与递归依赖都已有可拼装的证明。任务概览还给出每个节点自身的 `assemblable`。Prover 可在前置证明完成之前领取节点，在依赖命题作为假设的条件下并行研究。
 
@@ -34,10 +34,11 @@ Lean Host 在发布时用冻结的 imports、前置声明、依赖与占位证�
 Host 以 **FrontierMath v2 Tiers 1-3（Epoch AI，2026-11-27）**、**MathArena（ETH Zurich，2026-12-01）** 和 **Artificial Analysis HLE-Diamond（2026-12-02）** 为数学能力参考，内置 `S / A / B / C` 四档目录，以 `deepseek-v4.1-flash` 作为 `C` 档下限，低于下限及未分类模型归 `U` 档，与 C 档共用最低档位门槛和派单排序。逐模型的分数、日期与入选理由见 [模型能力分档证据表](MODEL_TIERS.md)：
 
 ```sh
-proofmesh tiers                                      # 查看完整目录与参考来源
-proofmesh tiers gpt-6.2-sol deepseek-v4-pro --json     # 查询指定模型归档
-proofmesh tiers --url "$BASE"                        # 查询运行中的 Host 目录与覆盖规则
+proofmesh-client tiers --url "$BASE"                        # 查询运行中的 Host 目录与覆盖规则
+curl "$BASE/api/models/tiers?model_id=gpt-6.2-sol"           # 查询单个模型的分级依据
 ```
+
+原 `proofmesh tiers` 离线目录查询（含 `--json` 全量导出）已随 #387 退役。
 
 - Planner 可在 `child_specs` 中用 `{"difficulty":"hard","min_tier":"A"}` 标记攻坚节点，或在工作台点击「调整分级」；机械展开可标为 `chore`。
 - 只有 S、A 档模型可以用 `submit_refinement` 或 `submit_skeleton` 拆分已认领的节点。用 `submit_refinement` 拆分节点时，未单独指定门槛的 `hard` 子节点继承父节点当前的 `min_tier`。`normal` 和 `chore` 子节点保留各自的设置。任务 Planner 或 Admin 可用 `set_node_routing` 调整门槛，传入 `min_tier=null` 即可清除。
@@ -48,25 +49,23 @@ proofmesh tiers --url "$BASE"                        # 查询运行中的 Host �
 可保存某一模型在派单时刻的**可领取队列**，在不写数据库、不领取节点的情况下，比较 Host 当前顺序与一个“先处理能解锁更多依赖的节点”顺序。两种顺序只使用同一批已通过模型门槛、骨架孔范围和 Lean 环境筛选的节点；回放结果不能证明另一种策略会更快完成证明。
 
 ```sh
-proofmesh dispatch-queue --url "$BASE" --token "$TOKEN" --model-id gpt-5.4 --limit 1000 --json > queue.json
-proofmesh dispatch-replay --snapshot queue.json --task-id my-task --budget 2
+proofmesh-client dispatch-queue --url "$BASE" --token "$TOKEN" --model-id gpt-5.4 --limit 1000 --json > queue.json
 ```
+
+> **状态（#387）**：离线回放器 `proofmesh dispatch-replay` 已退役（`proofmesh/dispatch_replay.py` 删除）。
+> 本小节以下的比较口径、`baseline`/`critical_path` 与 `coverage` 字段只作为历史实验记录保留。
 
 输出的 `baseline` 与 `critical_path` 是同一快照的前两项选择，`reasons` 列出可复核的排序信号。`coverage=captured_queue_only` 表示只比较文件中的候选：如果 `--limit` 截断了队列，增大该值重新采集。多会话回放须分别保存每次派单时对应模型的队列；租约变化后的下一次真实派单、核验等待和整题完成时间均不在这一静态回放中。此功能只评估 Prover 顺序，角色授权、Researcher 和 Verifier 派单仍按现有机制运行。
 
 ### 多会话与多角色回放
 
-管理员可在一次派单机会到来时，用 `dispatch-capture` 采集一个课题、一个角色的候选。`sessions.json` 按实际请求或观察到的可用顺序列出愿意接单的会话。模型会话提供当时上报的 `agent_id` 和 `model_id`，例如 `[ {"agent_id":"ada:desktop","model_id":"gpt-5.4"}, {"agent_id":"lin:cli","model_id":"gpt-6-astra"} ]`。设备队列使用 `[ {"worker_id":"lean-box"} ]`。`verifier` 采集可在每台设备上指定 `claim_mode`。默认 `default` 表示普通领取，未受信 Worker 只能领取本人草稿。`personal` 表示只领本人草稿，`admitted` 表示本次使用有效准入会话领取当前基线的草稿。同一条记录可填写本次请求的 `kinds` 和 `classes`。省略时使用领取接口的默认类型 `L1, AXIOMS` 和全部作业类别，再与心跳声明的能力取交集。记录模式即可，勿填写凭据。同一成员可以有多个会话。切换模型后要在下一次采集中更新该会话的模型。Host 根据当前成员权限筛选每个会话，普通会话所属成员有多种凭据时取其共同权限。登记的 Prover 实例只能获得证明候选。Host 检查该实例的签发凭据、连接、启用状态及在手租约，并按实例和节点排除刚交接的工单。同成员其他空闲实例可以接手。
+管理员可在一次派单机会到来时，用 `dispatch-capture`（已退役，见下方状态说明）采集一个课题、一个角色的候选。`sessions.json` 按实际请求或观察到的可用顺序列出愿意接单的会话。模型会话提供当时上报的 `agent_id` 和 `model_id`，例如 `[ {"agent_id":"ada:desktop","model_id":"gpt-5.4"}, {"agent_id":"lin:cli","model_id":"gpt-6-astra"} ]`。设备队列使用 `[ {"worker_id":"lean-box"} ]`。`verifier` 采集可在每台设备上指定 `claim_mode`。默认 `default` 表示普通领取，未受信 Worker 只能领取本人草稿。`personal` 表示只领本人草稿，`admitted` 表示本次使用有效准入会话领取当前基线的草稿。同一条记录可填写本次请求的 `kinds` 和 `classes`。省略时使用领取接口的默认类型 `L1, AXIOMS` 和全部作业类别，再与心跳声明的能力取交集。记录模式即可，勿填写凭据。同一成员可以有多个会话。切换模型后要在下一次采集中更新该会话的模型。Host 根据当前成员权限筛选每个会话，普通会话所属成员有多种凭据时取其共同权限。登记的 Prover 实例只能获得证明候选。Host 检查该实例的签发凭据、连接、启用状态及在手租约，并按实例和节点排除刚交接的工单。同成员其他空闲实例可以接手。
 
-```sh
-# PROOFMESH_TOKEN 为管理员令牌。每个文件对应一个真实的候选观察时刻。
-proofmesh dispatch-capture --url "$BASE" --task-id my-task --role prover --sessions sessions.json > first.json
-proofmesh dispatch-capture --url "$BASE" --task-id my-task --role researcher --sessions sessions.json > second.json
-proofmesh dispatch-capture --url "$BASE" --task-id my-task --role verifier --sessions workers.json > third.json
-proofmesh dispatch-replay --task-id my-task --budget 3 --capture first.json --capture second.json --capture third.json
-```
+> **状态（#387）**：`proofmesh dispatch-capture` 与 `proofmesh dispatch-replay` 已退役
+> （`proofmesh/dispatch_replay.py` 删除），`POST /api/admin/dispatch/capture` 也没有原生路由。
+> 本小节以下的 `sessions.json` 结构、`--role` 语义与 `baseline`/`recommended` 说明只作为历史记录保留。
 
-每次采集在一个 SQLite 读事务中执行。参与许可来自 Host，只有管理员或已认证的 Host 令牌可调用 `POST /api/admin/dispatch/capture`。文件中保存排序信号和工单 ID。真实认领仍需持有相应凭据并通过认领时的检查。
+每次采集在一个 PostgreSQL 读事务中执行。参与许可来自 Host，只有管理员或已认证的 Host 令牌可调用 `POST /api/admin/dispatch/capture`。文件中保存排序信号和工单 ID。真实认领仍需持有相应凭据并通过认领时的检查。
 
 | `--role` | 候选与推荐依据 |
 | --- | --- |
@@ -82,7 +81,7 @@ proofmesh dispatch-replay --task-id my-task --budget 3 --capture first.json --ca
 
 ### 实际配对试点记录分析
 
-回放只验证“会选谁”。现场验收另用一次受控运行的两组**实际记录**：同一 `task_id`、同一预算，分别标记 `baseline` 和 `recommended`。`proofmesh dispatch-trial` 不模拟缺失结果，也不把自报值换算成反事实数据；缺少实测字段或采集证据时直接报错。
+回放只验证“会选谁”。现场验收另用一次受控运行的两组**实际记录**：同一 `task_id`、同一预算，分别标记 `baseline` 和 `recommended`。原 `proofmesh dispatch-trial`（已随 #387 退役）不模拟缺失结果，也不把自报值换算成反事实数据；缺少实测字段或采集证据时直接报错。
 
 记录文件的 `format` 为 `proofmesh-dispatch-field-trial-v1`。顶层包含 `trial_id`、`task_id` 和 `{ "kind": "<预算类型>", "value": <正数> }`。每个 arm 必须有唯一 `run_id`、带时区的 `started_at`/`finished_at`、`completed`、`accepted_nodes`、`duplicate_attempts`，以及 `tokens_used` 或 `compute_seconds` 中至少一项。`verifier_queue_wait_ms` 保存实际核验作业的原始等待样本；样本为空时 P95 保持 `null`。`observations` 按时间顺序保存 `capture_id`、`captured_at` 和可为空的 `actual_claim`（含 `node_id`、`claimed_at`、`dispatch_reason`）。`tier_c_sessions` 用 `first_eligible_capture_id` 和可空的 `first_claim_capture_id` 记录 C 档会话：已领取的等待是从首次观察到合格工单到实际领取的下界；试点结束仍未领取的会话标为右删失，并以 `last_observed_at`（省略时取 arm 结束时间）计算已观察时长。
 
@@ -104,11 +103,9 @@ proofmesh dispatch-replay --task-id my-task --budget 3 --capture first.json --ca
 
 上段是字段模板，不是实测结果；`...` 和尖括号必须由现场记录替换。每个 `capture_id` 应来自既有 `dispatch-capture` 输出，并在命令行用 `--capture` 提供原文件。分析器会核对每个采集文件的格式、课题、ID、时间戳与记录完全一致，并输出两组指标及 `recommended - baseline` 差值。
 
-```sh
-proofmesh dispatch-trial --records trial.json \
-  --capture baseline-01.json --capture baseline-02.json \
-  --capture recommended-01.json --capture recommended-02.json
-```
+> **状态（#387）**：`proofmesh dispatch-trial` 已退役（`proofmesh/dispatch_trial.py` 删除）。
+> `proofmesh-dispatch-field-trial-v1` 的记录格式、字段模板与分析口径只作为历史实验记录保留，
+> 当前没有可执行的核对器。
 
 输出包含 `completion_seconds`（未完成的 arm 仅报告 `observed_seconds` 和 `completion_censored=true`）、已验收节点数、每千 Token 或每算力小时的已验收节点数、核验队列 P95、实际重复尝试数、C 档等待下界与删失标记，以及所有运行和采集 provenance ID。它只汇总输入记录，不自动宣布试点通过；负责人需核对模型、预算、环境、作业队列和数据来源一致后再作决定。
 
@@ -123,9 +120,9 @@ proofmesh dispatch-trial --records trial.json \
 Prover 可通过 `propose_replan` 提交经 Lean L1 核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或房主在工作台或 CLI 审批（在管理页切换为 Planner 审批后，任务 Planner 可通过 MCP 审批；选择无需审批后，新提案校验成功即应用。已有待审提案继续保留，按当前权限处理）。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
 
 ```sh
-proofmesh planner-watch --url "$BASE" --once --json
-proofmesh proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json
-proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
+proofmesh-client planner-watch --url "$BASE" --once --json
+proofmesh-client proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json
+proofmesh-client proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
   --small-case "$CHECK_INPUT_AND_RESULT" --review-note "$DISPOSITION"
 ```
 
@@ -138,7 +135,7 @@ proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
 应用重拆时，Host 临时保留目标节点及将剪除的子树。如有成员正在处理这些节点，等其交接或租约到期后再重试。`keep_children` 保留的兄弟子树可继续认领、验证和提交。编译失败释放占用，Host 异常退出后占用按限时自动失效。
 
 - `planner-watch` 默认每 15 秒检查一次，可用 `--on-event-cmd` 触发本地程序（事件 JSON 经环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入）。默认每轮提醒当前阻塞。加 `--changes-only` 时，首次轮询报告全部阻塞，之后只报告新出现的节点版本或待审提案 ID。解除后再次出现的阻塞会重新提醒，重启监听器会重新读取当前状态。
-- 离线用 `--db team.sqlite3` 执行 `proposals approve` 时，Lean 任务默认同样强制 L1 沙箱（可用 `--l1-sandbox` / `--l1-image` 指定，或显式 `--unsafe-host-l1`）。
+- 离线用 `--db "$PROOFMESH_DATABASE_URL"` 执行 `proposals approve` 时，Lean 任务默认同样强制 L1 沙箱（可用 `--l1-sandbox` 指定，或显式 `--sandbox-external`）。
 
 ## 任务公告与共享经验板
 
@@ -147,8 +144,8 @@ proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
 成员可在任务工作台、MCP 或 CLI 发布 Mathlib 引理（`mathlib_tip`）、证明思路（`proof_idea`）、阻塞（`blocker`）或问题（`question`），并可关联具体节点：
 
 ```sh
-proofmesh notes post --url "$PROOFMESH_URL" --task-id "$TASK_ID" --kind question --content "两个子节点是否都需要自然数假设？"
-proofmesh notes list --url "$PROOFMESH_URL" --task-id "$TASK_ID" --since-id 0 --limit 10 --json
+proofmesh-client notes post --url "$PROOFMESH_URL" --task-id "$TASK_ID" --kind question --content "两个子节点是否都需要自然数假设？"
+proofmesh-client notes list --url "$PROOFMESH_URL" --task-id "$TASK_ID" --since-id 0 --limit 10 --json
 ```
 
 - 只有 Admin 及本任务的 `owner_planner` / `co_planners` 可发布 `planner_broadcast` 与权威公告（`authoritative`）；其他成员（包括非本任务 Planner）发布的笔记一律标为 `untrusted_peer`。
@@ -160,9 +157,9 @@ proofmesh notes list --url "$PROOFMESH_URL" --task-id "$TASK_ID" --since-id 0 --
 任务合并后，Planner / Admin 可通过工作台、MCP `get_merged_proof` 或 CLI 导出经过公理审计的最终证明文件：
 
 ```sh
-proofmesh status --url "$BASE"
-proofmesh export-merged "$TASK_ID" --url "$BASE" --check-axioms --out Proof.lean
-proofmesh leaderboard --url "$BASE"
+proofmesh-client status --url "$BASE"
+proofmesh-client export-merged "$TASK_ID" --url "$BASE" --out Proof.lean
+proofmesh-client leaderboard --url "$BASE"
 ```
 
 - 控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子（按难度计分）、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的鸣谢 Markdown。

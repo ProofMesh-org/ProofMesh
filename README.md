@@ -16,70 +16,54 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 </details>
 
-纯 **Python 3.11+ 标准库**零运行时依赖，内置 SQLite WAL 黑板、HTTP 实时大屏、按角色提供的 MCP 工具，以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。连接 ProofMesh 后，可通过 MCP 的 `tools/list` 查看当前会话的工具列表。
+本仓发布核心控制面与验证运行时：控制面采用 Rust (`rust/crates/pm-host`) + PostgreSQL 16，Python 侧仅保留独立 Verifier Worker (`worker.pyz`)、PostgreSQL 16 Schema/迁移引导与 Goldbach 外联同步网关。浏览器页面由 [proofmesh-web](https://github.com/ProofMesh-org/proofmesh-web) 承接，成员安装器、Agent 配置和远程 stdio 代理由 [proofmesh-client](https://github.com/ProofMesh-org/ProofMesh-client) 承接。
 
 ## 文档导航
 
 | 文档 | 内容 |
 | :--- | :--- |
 | [五分钟角色指南](docs/ROLE_GUIDES.md) | 单人模式、Prover、Planner、独立 Verifier 与 Host 的开箱提示词和速查表 |
-| [成员接入指南](docs/MEMBER_ONBOARDING.md) | 管理员发普通或高级邀请链接、成员一键复制加入提示词、51 种 Agent 客户端配置 |
+| [成员接入指南](docs/MEMBER_ONBOARDING.md) | 团队邀请、独立客户端与设备接入 |
 | [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
 | [红队审计](docs/RED_TEAM.md) | 确定性只读审查：冻结陈述一致性、拆题形状、依赖环、胶水覆盖与证明卫生 |
-| [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`--metacognition`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
+| [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`PROOFMESH_RUST_METACOGNITION=1`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
 | [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
-| [架构与接口](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
+| [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界与 Phase 1–4、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |
+| [黑板与验证契约](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
 
-## 加入 ProofMesh
-
-**Linux / WSL**
+## 运行引擎
 
 ```sh
-curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
-```
-
-**Windows PowerShell**
-
-```powershell
-irm https://proofmesh.goldbach.tech/install.ps1 | iex
-```
-
-在向导中完成 GitHub 设备授权，按需选择 Prover、Planner 和 Verifier。首次加入时输入团队邀请码。选择 Planner 会为 Codex 或 Claude Code 注册 MCP。
-
-## 五分钟快速体验
-
-在仓库根目录直接运行三客户端协作演示（默认 `mock` 后端，已有 Lean 4 / Lake 时可加 `--verifier-backend lean`）：
-
-```sh
-python3 examples/run_demo.py
-```
-
-长期运行演示黑板并打开浏览器看板 <http://127.0.0.1:8765/>（MCP 端点为 `http://127.0.0.1:8765/mcp`）：
-
-```sh
-python3 -m proofmesh.server --db demo.sqlite3 --seed-demo --verifier-backend mock
-```
-
-安装命令行入口（`proofmesh` / `proofmesh-mcp-stdio` / `proofmesh-import-gap`）：
-
-```sh
-python3 -m venv .venv && . .venv/bin/activate
+# 1. 初始化 PostgreSQL 16 Schema（需建 schema 和表的权限）
+export PROOFMESH_DATABASE_URL=postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
 python -m pip install -e .
-proofmesh doctor && proofmesh smoke-test
+proofmesh db-init
+
+# 2. 启动 Rust Host 控制面（需要静态令牌；裸跑默认只开 Phase 1 六组）
+: "${PROOFMESH_TOKEN:?请先设置本地 Host 令牌}"
+export PROOFMESH_RUST_ROUTES=health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner
+cargo run --manifest-path rust/Cargo.toml -p pm-host
+
+# 3. 构建独立 Verifier Worker 制品
+python scripts/build_worker.py --out dist/worker
 ```
+
+本地健康检查为 `GET http://127.0.0.1:8787/api/health`（`cargo run -p pm-host` 的默认监听；部署模板 `deploy/pm-host.env.example` 用 8788）。裸跑默认只启用 Phase 1 六组（`health,runtime,live,tiers,notices,tasks`），`/mcp` 与 `metrics`、`verifiers`、`planner` 组需要显式设置 `PROOFMESH_RUST_ROUTES`；`pm-host` 没有匿名模式，启动前需提供 `PROOFMESH_RUST_HOST_TOKEN`（或 `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE`）。建题、邀请兑换等仍依赖 fallback 上游。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
+
+同域部署时，将 `PROOFMESH_WEB_UPSTREAM` 指向独立 Web 服务。GitHub 登录与客户端安装制品尚未迁到 `pm-host`：需要这些能力时按 [pm-host.env.example](deploy/pm-host.env.example) 的说明配置回环 fallback 上游，否则相应路径返回 `route_not_taken_over`。参见 [Caddy 配置](deploy/Caddyfile.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
 
 ## 核心架构
 
 ```mermaid
 flowchart LR
-    A[51 种 Agent 客户端] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
-    B <--> D[(SQLite WAL 黑板)]
+    A[成员 Agent] -->|MCP over HTTP| B[ProofMesh 服务]
+    B <--> D[(PostgreSQL 黑板)]
     B --> V[L1 沙箱单节点检查与公理审计]
     V -->|证明或已检查的拆分| D
     D -->|叶子全部完成| M[命名空间合并器与根契约检查]
     M -->|配置预装镜像| L[L2 Docker 全文件预检]
-    D --> W[实时大屏与工作台]
+    W[独立 Web] -->|HTTP API| B
 ```
 
 每个节点都是闭合命题，认领后默认有 10 分钟开始验证或保存非空草稿，此后租约按 25 分钟滚动续期，到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
@@ -87,20 +71,6 @@ flowchart LR
 ### Verifier worker health
 
 Lean verifier workers run Host-issued probes for their configured compiler environments at startup and periodically while idle. The Host selects imports from the approved baseline or the Worker's project inventory, and applies probe health to the corresponding capabilities. Repeated environment faults cool down the affected worker. The Host retains execution diagnostics, prefers eligible replacements, and keeps work queued for healthy capacity after the immediate retry budget runs out. Released Workers continue to use event-driven cooldown and bounded long polling. The admin dashboard shows each capability's health, dispatch capacity, and cooldown controls. [Configuration and operations](docs/OPERATIONS_AND_DEPLOYMENT.md#verifier-节点自检与冷静期)
-
-## 支持 51 种 Agent 客户端
-
-内置客户端注册表与配置生成器，遵守**令牌不落盘**原则（支持环境变量或 `0600` 私有 `--token-file`）：
-
-`codex` · `claude-code` · `claude-desktop` · `antigravity` · `gemini-cli` · `opencode` · `opencode-v1` · `cursor` · `hermes-agent` · `pi` · `minimax-code` · `workbuddy` · `codebuddy` · `qoder` · `deepseek-harness` · `zcode` · `trae` · `kimi-code` · `qwen-code` · `xiaomi-mimo-code` · `step-code` · `copilot-cli` · `vscode-copilot` · `visual-studio` · `mistral-vibe` · `muse-code` · `openclaw` · `amazon-q` · `amp` · `anythingllm` · `augment-code` · `comate` · `cline` · `continue` · `crush` · `devin` · `factory-droid` · `goose` · `iflow` · `jan` · `junie` · `kilo-code` · `kiro` · `librechat` · `lm-studio` · `omp` · `roo-code` · `warp` · `windsurf` · `zed` · `5ire`
-
-```sh
-proofmesh clients
-proofmesh connect --client codex
-proofmesh connect --client antigravity
-```
-
-各客户端完整配置表、Windows/POSIX 参数与零 Shell 安全启动模板见[成员接入指南](docs/MEMBER_ONBOARDING.md)。升级与多机部署见[集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md)（发布版示例：`proofmesh upgrade --version 2.14.0`）。
 
 ## 联系我们与支持
 

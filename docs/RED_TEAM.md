@@ -14,7 +14,7 @@
 - MCP：`run_red_team_audit(task_id, node_id=None, child_specs=None, keep_children=None, glue_proof="")`（Planner/Admin）。
   - 只传 `task_id`：审计已存证明树；
   - 传 `node_id` + `child_specs` + `glue_proof`：在**不写树**的前提下审计一个拟议拆解；`keep_children` 按正式重拆语义保留现有活动子节点。
-- CLI：`proofmesh red-team --db team.sqlite3 <task_id> [--json]`。
+- CLI：`proofmesh red-team --db "$PROOFMESH_DATABASE_URL" <task_id> [--json]`（远端查询请用 `proofmesh-client red-team --url "$BASE" <task_id>`）。
 - REST：`GET /api/tasks/<task_id>/red-team`（Planner/Admin）。
 
 ## 报告

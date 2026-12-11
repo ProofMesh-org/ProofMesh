@@ -1,9 +1,31 @@
 # 贡献指南
 
-## 运行时依赖
+## 本地开发环境
 
-Python 3.11+ 标准库是唯一运行时依赖。`pytest` 和 `pytest-xdist` 仅用于开发测试。
-请勿引入第三方运行时依赖。
+使用 Python 3.11 或更高版本。在 Python 虚拟环境中从仓库根目录安装项目，
+一并安装 PostgreSQL 驱动 `psycopg` 和开发测试依赖 `pytest`。
+请勿新增第三方运行时依赖。
+
+```sh
+python -m pip install -e ".[dev]"
+```
+
+准备一个独立的本地 PostgreSQL 16 测试库。连接账号需要有权连接该库并创建和删除临时
+schema，例如使用测试库的所有者账号。测试和演示会创建临时 schema，HTTP 用例需要本机回环端口。
+
+按实际的账号、密码、端口和库名修改示例连接地址，在运行测试的同一终端设置环境变量。
+
+Linux 或 macOS
+
+```sh
+export PROOFMESH_DATABASE_URL='postgresql://proofmesh_dev:proofmesh_dev@127.0.0.1:5432/proofmesh_dev'
+```
+
+Windows PowerShell
+
+```powershell
+$env:PROOFMESH_DATABASE_URL = 'postgresql://proofmesh_dev:proofmesh_dev@127.0.0.1:5432/proofmesh_dev'
+```
 
 ## PR 提交与协作
 
@@ -18,7 +40,7 @@ Python 3.11+ 标准库是唯一运行时依赖。`pytest` 和 `pytest-xdist` 仅
 
 - `type` 可用 `feat` / `fix` / `docs` / `test` / `ci` / `refactor`。
 - 常用 `scope` 有 `service` / `rpc` / `verifier` / `guard` / `merger` / `gateway` /
-  `dashboard` / `cli` / `stdio` / `reflector` / `docs`。
+  `host` / `cli` / `worker` / `reflector` / `docs`。
 - 简短说明尽量使用中文（技术术语除外）
 
 ### 关联 Issue
@@ -33,12 +55,14 @@ Python 3.11+ 标准库是唯一运行时依赖。`pytest` 和 `pytest-xdist` 仅
 本地提交前，在仓库根目录执行以下命令，并在 PR 正文记录结果。
 
 ```sh
-pytest -q
-python3 examples/run_demo.py
-python3 -m proofmesh.cli smoke-test --backend mock
+python -m pytest -q
 ```
 
-- 调整 MCP 参数、节点状态或证明格式时，同步更新相关测试和[接口契约](docs/ARCHITECTURE.md)。
+`pytest-xdist` 是可选的并行测试依赖。安装后可运行 `python -m pytest -q -n 2 --dist loadfile`，
+与 [CI](.github/workflows/ci.yml) 的 Python 测试矩阵使用相同的测试参数。依赖 Lean 4.36.0 和 Lake
+的用例在缺少工具链时会跳过。
+
+- 调整 MCP 参数、节点状态或证明格式时，同步更新相关测试和[接口契约](docs/INTERFACE_CONTRACT.md)。
 - 测试角色工具目录时，基于 `proofmesh.rpc` 的契约集合校验，避免硬编码工具总数。
 - 工具 JSON Schema 遵循 OpenAI / Moonshot 兼容子集。每个 property 显式声明单一 `type`，
   禁止使用类型数组，`enum` 与 `type` 一致。新增或修改 schema 时同步更新 `tests/test_tool_schemas.py`。
@@ -49,8 +73,15 @@ python3 -m proofmesh.cli smoke-test --backend mock
 - 清理目录时显式处理 `.git` 对象等只读文件，避免用 `ignore_errors=True` 掩盖失败。
 - 写出 JSON 配置统一使用无 BOM 的 UTF-8。
 
+## macOS 兼容性
+
+- 进程组清理要同时容忍 `ProcessLookupError`（Linux ESRCH）与 `PermissionError`（macOS EPERM）：
+  两者都表示进程组里已没有可回收的成员。
+- 测试夹具不要硬编码 `/usr/bin`：系统工具可能位于 `/bin`，按实际路径查找。
+- 平台相关分支用模拟平台参数覆盖，使每个 CI 主机都能验证 macOS/Windows 行为。
+
 ## 工单与验证材料
 
 工单、截图、日志和测试夹具只使用公开玩具题。
-真实未核验源码、编译日志、SQLite 黑板、KProof、官方租约与凭据留在团队私有环境。
+真实未核验源码、编译日志、团队数据库、KProof、官方租约与凭据留在团队私有环境。
 涉及平台权限、租约或提交方式的变化，应先与唯一网关管理员核对。

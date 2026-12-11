@@ -1,0 +1,759 @@
+//! Set PROOFMESH_DATABASE_URL to run against a disposable schema on PostgreSQL 16.
+mod common;
+#[path = "common/live_snapshot.rs"]
+mod live_snapshot;
+use pm_data::{
+    AuthRepository, ClusterRepository, DataError, McpReadRepository, NodeWriteRepository,
+    PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository,
+};
+use pm_domain::{NoticeFeedQuery, TaskListFilter};
+use sqlx::Row;
+use std::{
+    env,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+async fn seed(pool: &PgPoolHandle) {
+    let mut tx = pool.begin_read_write().await.unwrap();
+    for statement in [
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners,tags,merged_source)
+            VALUES ('t','Demo','True','["Mathlib"]','lean','owner','["co"]','["demo"]','merged')"#,
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES ('t','root','VERIFIED','True','[]')",
+        r#"INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,depends_on,lease_expires_at,
+            lease_epoch,claimed_by,model_id,harness,dispatch_paused)
+            VALUES ('t','expired','root','LEASED','True','[]','["root"]',100,1,'Ada:1','model','cli',0),
+            ('t','live','root','LEASED','True','[]','[]',101,2,'Ada:1','model','cli',0),
+            ('t','done','root','VERIFIED','True','[]','[]',NULL,0,NULL,'model','cli',0),
+            ('t','paused','root','NEEDS_REPLAN','True','[]','[]',NULL,0,NULL,'model','cli',1),
+            ('t','pruned','root','PRUNED','True','[]','[]',NULL,0,NULL,'model','cli',0)"#,
+        "INSERT INTO negative_cache(id,node_id,version,failure_class,strategy_fingerprint,tried_approach,lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
+         SELECT id,node_id,version,class,'','','','','','','',''
+         FROM (VALUES (1,'expired',1,'LOCAL_STUCK'), (2,'expired',1,'MISSING_LEMMA'),
+              (3,'expired',1,'LOCAL_STUCK'), (4,'expired',0,'STALE'),
+              (5,'done',1,'CLOSED'), (6,'live',1,'BUSY')) AS f(id,node_id,version,class)",
+        "INSERT INTO host_maintenance(singleton,enabled,updated_at) VALUES (1,1,65)
+            ON CONFLICT(singleton) DO UPDATE SET enabled=1,updated_at=65",
+        r#"INSERT INTO member_presence(member_key,role,roles,harness,model_id,last_seen_at,last_action)
+            VALUES ('Ada','prover','["prover"]','cli','model',90,'heartbeat'),('old','prover','[]','cli','model',89,'old')"#,
+        "INSERT INTO verifier_workers(worker_id,trusted,member_id,backend,worker_version,max_concurrency,active_jobs,
+            last_heartbeat_at,memory_tier,available_memory_bytes,jobs_completed,jobs_failed,
+            jobs_failed_env,jobs_failed_resource,jobs_failed_transport,total_compile_ms,cooldown_until,
+            cooldown_reason,cooldown_note,selfcheck_due_at,selfcheck_at,selfcheck_result,selfcheck_challenge)
+            VALUES ('worker',1,'Ada','lean','v1',2,1,92,'16g',5000000000,5,1,2,1,0,1234,88,'MANUAL','note',120,90,'{}','{}')",
+        "INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,expires_at)
+            VALUES ('worker-grant','Ada','worker','heavy','test',120)",
+        "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,peak_rss_mb,lean_error_digest,verifiable_fact,compiler_checked)
+            VALUES ('done',2,'L1','lean',1,1,41,128.5,'ok','verified',1)",
+        "INSERT INTO contribution_sessions(task_id,node_id,lease_epoch,agent_id,member_key,model_id,harness,started_at,last_activity_at,ended_at,active_seconds,reported_total_tokens,outcome)
+            VALUES ('t','done',2,'Ada:1','Ada','model','cli',82,88,88,6,1500,'VERIFIED'),
+                   ('t','live',2,'Ada:1','Ada','model','cli',89,92,NULL,3,0,'ACTIVE')",
+        "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,status,child_specs,glue_proof,rationale,target_version,created_at)
+            VALUES ('prop1','t','root','Ada','PENDING','[]','trivial','split',1,85)",
+        "INSERT INTO global_notices(id,publisher,request_key,audience,body,level,public,action,created_at,starts_at,expires_at,revoked_at,task_id,deadline)
+            VALUES (1,'host','one','human','hello','info',1,'inform',80,90,NULL,NULL,NULL,NULL),
+                   (2,'host','two','human','private','info',0,'inform',80,90,NULL,NULL,NULL,NULL),
+                   (3,'host','three','human','expired','info',1,'inform',80,90,100,NULL,NULL,NULL),
+                   (4,'host','four','human','revoked','info',1,'inform',80,90,NULL,95,NULL,NULL),
+                   (5,'host','five','human','future','info',1,'inform',80,101,NULL,NULL,NULL,NULL),
+                   (7,'host','seven','agent','focus','info',0,'focus',80,95,110,NULL,'t',105),
+                   (8,'host','eight','agent','planned','info',0,'pause',80,115,130,NULL,NULL,120)",
+        "INSERT INTO global_receipts(notice_id,member,delivered_at,acknowledged_at)
+            VALUES (1,'Ada',90,91)",
+        r#"INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,roles,created_at,last_used_at,revoked_at)
+            VALUES ('id','token','hint','Ada','prover','["prover"]',50,60,NULL),
+                   ('old','revoked','hint','Ada','prover','["prover"]',50,60,90)"#,
+        "INSERT INTO github_policy(singleton,legacy_deadline) VALUES (1,200)",
+        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at,legacy_blocked)
+            VALUES (42,'ada-gh','Ada','["prover"]',40,1)"#,
+        "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES ('session',42,'session-login',101)",
+        "INSERT INTO github_devices(github_id,name,role,token_hash) VALUES (42,'laptop','prover','device')",
+        "INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
+            VALUES ('Ada',1,'Ada:1',1,'instance','device',90),('Ada',2,'Ada:2',0,'disabled','device',89)"
+    ] {sqlx::query(statement).execute(&mut *tx).await.unwrap();}
+    tx.commit().await.unwrap();
+}
+
+async fn exercise(config: PgPoolConfig) {
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    pool.health_check().await.unwrap();
+    let mut tx = pool.begin_read_only().await.unwrap();
+    let settings = sqlx::query(
+        "SELECT current_schema()::text AS schema_name, setting FROM pg_settings WHERE name=$1",
+    )
+    .bind("statement_timeout")
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        settings.get::<String, _>("schema_name"),
+        config.schema.as_deref().unwrap()
+    );
+    assert_eq!(settings.get::<String, _>("setting"), "5000");
+    tx.commit().await.unwrap();
+    seed(&pool).await;
+    let repo = PgRepositories::new(pool.clone());
+    common::check(&repo).await;
+    live_snapshot::consistent_across_write(&pool).await;
+
+    // Legacy reads must still complete when projection-only tables are unavailable.
+    let mut projection_lock = pool.begin_read_write().await.unwrap();
+    sqlx::query("LOCK TABLE verification_attempts, module_build_jobs, negative_cache IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *projection_lock)
+        .await
+        .unwrap();
+    let legacy = repo.cluster_live_snapshot(100., 10.).await.unwrap();
+    projection_lock.rollback().await.unwrap();
+    assert_eq!(legacy.tasks.len(), 1);
+    assert_eq!(legacy.usage.proof_tokens, 1500);
+    assert_eq!(legacy.contributions, Default::default());
+    assert_eq!(legacy.capacity, Default::default());
+    assert_eq!(legacy.telemetry, Default::default());
+    assert!(legacy.recent_notes.is_empty());
+    assert!(legacy.task_nodes.is_empty());
+    assert!(legacy.task_failures.is_empty());
+
+    // NUMERIC preserves the scale of an imported whole value, even in SUM.
+    sqlx::query(
+        "UPDATE contribution_sessions
+         SET reported_total_tokens = 340282366920938463463374607431768211455.00,
+             reported_input_tokens = 8.00, reported_output_tokens = 0.000
+         WHERE node_id = 'done'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let scaled = repo.live_projection(100., 10., true).await.unwrap();
+    assert_eq!(scaled.usage.proof_tokens, u128::MAX);
+    assert_eq!(scaled.usage.input_tokens, 8);
+    assert_eq!(scaled.usage.output_tokens, 0);
+    assert_eq!(
+        scaled.recent_completions[0].reported_total_tokens,
+        u128::MAX
+    );
+    assert_eq!(
+        scaled.contributions.sessions[0].reported_total_tokens,
+        u128::MAX
+    );
+
+    for invalid in [
+        "0.01",
+        "-1.00",
+        "340282366920938463463374607431768211456.00",
+    ] {
+        sqlx::query(
+            "UPDATE contribution_sessions SET reported_total_tokens = $1::text::numeric
+             WHERE node_id = 'done'",
+        )
+        .bind(invalid)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            repo.cluster_live_snapshot(100., 10.).await,
+            Err(DataError::Decode(_))
+        ));
+    }
+
+    let mut tx = pool.begin_read_only().await.unwrap();
+    let stored: String = sqlx::query("SELECT status FROM nodes WHERE node_id=$1")
+        .bind("expired")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        .get("status");
+    assert_eq!(stored, "LEASED");
+    let e = sqlx::query("UPDATE nodes SET status='OPEN' WHERE node_id=$1")
+        .bind("expired")
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.as_database_error().unwrap().code().as_deref(),
+        Some("25006")
+    );
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin_read_only().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '10ms'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let e = sqlx::query("SELECT pg_sleep(0.2)")
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.as_database_error().unwrap().code().as_deref(),
+        Some("57014")
+    );
+    assert!(matches!(DataError::from(e), DataError::Unavailable(_)));
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin_read_write().await.unwrap();
+    let e = sqlx::query("INSERT INTO github_policy(singleton) VALUES ($1)")
+        .bind(1)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.as_database_error().unwrap().code().as_deref(),
+        Some("23505")
+    );
+    assert!(matches!(DataError::from(e), DataError::Conflict(_)));
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin_read_write().await.unwrap();
+    sqlx::query("UPDATE tasks SET imports=$1 WHERE task_id=$2")
+        .bind("bad json")
+        .bind("t")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        repo.get_task("t").await,
+        Err(DataError::Decode(_))
+    ));
+    pool.close().await;
+
+    // Opening the connection shares the 100 ms acquire budget, which a loaded host can exceed.
+    // Connect lazily and retry until the only connection is held; only the next acquire must time out.
+    let limited = PgPoolHandle::connect_lazy(&PgPoolConfig {
+        max_connections: 1,
+        acquire_timeout: Duration::from_millis(100),
+        ..config
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let held = loop {
+        match limited.pool().acquire().await {
+            Ok(conn) => break conn,
+            Err(sqlx::Error::PoolTimedOut) if Instant::now() < deadline => {}
+            Err(e) => panic!("acquire the pool's only connection: {e}"),
+        }
+    };
+    assert!(matches!(
+        limited.begin_read_only().await,
+        Err(DataError::PoolTimeout(_))
+    ));
+    drop(held);
+    limited.close().await;
+}
+#[tokio::test]
+async fn postgres_read_contract() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping PostgreSQL contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+    let schema = format!(
+        "pm_data_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    // Create explicitly so even an unexpected name collision never reuses another schema.
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let config = PgPoolConfig {
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..PgPoolConfig::new(dsn).with_schema(schema.clone())
+    };
+    const BOOTSTRAP: &str = "
+import os, sys
+from proofmesh.db import ProofMeshDB
+ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
+";
+    let result = tokio::spawn(async move {
+        let status =
+            Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
+                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .arg("-c")
+                .arg(BOOTSTRAP)
+                .arg(config.schema.as_ref().unwrap())
+                .status()
+                .expect("launch Python schema bootstrapper");
+        assert!(status.success(), "canonical schema bootstrap failed");
+        let schema_name = config.schema.clone().unwrap();
+        exercise(config).await;
+        eprintln!("Verified PostgreSQL 16 contract against schema {schema_name}");
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+// --- #286: the hot read paths must not write ---------------------------------
+//
+// Every read method owns its transaction (`src/repo/cluster.rs:83-99`,
+// `src/repo/tasks.rs:34-69` and `src/repo/nodes/claim.rs:363-378` all start
+// `pool.begin_read_only()`), so a caller cannot join that transaction and attempt a
+// write inside it. The invariant is asserted the only way left: from the outside.
+
+/// Boot the canonical DDL into `config.schema` through its Python owner, the same
+/// bootstrapper `pg_planner_settings_integration.rs:263-276` uses.
+fn bootstrap_schema(config: &PgPoolConfig) {
+    const BOOTSTRAP: &str = "
+import os, sys
+from proofmesh.db import ProofMeshDB
+ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
+";
+    let status =
+        Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg("-c")
+            .arg(BOOTSTRAP)
+            .arg(config.schema.as_ref().expect("schema"))
+            .status()
+            .expect("launch Python schema bootstrapper");
+    assert!(status.success(), "canonical schema bootstrap failed");
+}
+
+/// `(table, row count, content digest)` for every ordinary table in this schema.
+///
+/// The digest covers each row's physical tuple identity (`ctid`) as well as its text,
+/// so it also notices an UPDATE that writes back an unchanged value: that still
+/// creates a new tuple version even though the row reads the same.
+async fn schema_fingerprint(pool: &PgPoolHandle) -> Vec<(String, i64, String)> {
+    let mut tx = pool.begin_read_only().await.unwrap();
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = current_schema() AND c.relkind = 'r' ORDER BY c.relname",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let mut fingerprint = Vec::with_capacity(tables.len());
+    for table in tables {
+        let row = sqlx::query(&format!(
+            "SELECT count(*) AS row_count, \
+             coalesce(md5(string_agg(source.ctid::text || ':' || source::text, '|' \
+             ORDER BY source.ctid)), '') AS digest \
+             FROM \"{table}\" AS source"
+        ))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        fingerprint.push((
+            table,
+            row.get::<i64, _>("row_count"),
+            row.get::<String, _>("digest"),
+        ));
+    }
+    tx.commit().await.unwrap();
+    fingerprint
+}
+
+/// Call every hot read path against the canonical fixture.
+///
+/// Any error fails the test, which is the point of the read-only-session case: a read
+/// that tried to write would surface as SQLSTATE 25006 (`read_only_sql_transaction`)
+/// instead of a value. The value assertions keep the calls from passing vacuously.
+async fn read_every_hot_path(repo: &PgRepositories) {
+    repo.health_check().await.unwrap();
+    assert!(repo.maintenance().await.unwrap().enabled);
+    assert_eq!(repo.schedule_policy(100.).await.unwrap().mode, "focus");
+    assert_eq!(
+        repo.notice_feed(100., &NoticeFeedQuery::default())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        repo.task_summaries(
+            100.,
+            &TaskListFilter {
+                managed_member: None
+            }
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(repo.task_failure_history("t", 100.).await.unwrap().len(), 2);
+    assert!(repo.get_task("t").await.unwrap().is_some());
+    let nodes = repo.list_task_nodes("t", 100.).await.unwrap();
+    assert_eq!(nodes.len(), 6);
+    let public = repo.live_projection(100., 10., false).await.unwrap();
+    let private = repo.live_projection(100., 10., true).await.unwrap();
+    assert!(public.task_failures.is_empty());
+    assert!(!private.task_failures["t"].is_empty());
+    assert_eq!(public.task_nodes, private.task_nodes);
+    assert_eq!(private.task_nodes["t"], nodes);
+    assert_eq!(
+        repo.cluster_live_snapshot(100., 10.)
+            .await
+            .unwrap()
+            .totals
+            .tasks_merged,
+        1
+    );
+    let open = repo.list_open_nodes("t", 100.).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].node_id, "expired");
+    let leases = repo.list_active_leases("Ada", 100.).await.unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].node_id, "live");
+    assert!(repo
+        .get_lease_status("expired", Some("Ada:1"), 100.)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(repo.member_token("token").await.unwrap().is_some());
+    assert!(repo.get_task_scope("t").await.unwrap().is_some());
+    assert_eq!(
+        repo.get_task_overview_bundle("t", 100.)
+            .await
+            .unwrap()
+            .unwrap()
+            .nodes
+            .len(),
+        6
+    );
+}
+
+/// #286: calling the hot read paths leaves the schema byte-for-byte unchanged.
+///
+/// Fingerprint every table, call every hot read, fingerprint again, and require the
+/// two snapshots to be identical. A committed write that changed no row count (an
+/// UPDATE keeping the same text) would still move the content digest, and a positive
+/// control right after the comparison proves the fingerprint actually notices writes,
+/// so the no-write assertion cannot pass by measuring nothing.
+#[tokio::test]
+async fn postgres_hot_read_paths_write_nothing() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping PostgreSQL hot-read contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+    let schema = format!(
+        "pm_hot_read_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    // Create explicitly so even an unexpected name collision never reuses another schema.
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let config = PgPoolConfig {
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..PgPoolConfig::new(dsn).with_schema(schema.clone())
+    };
+    let result = tokio::spawn(async move {
+        bootstrap_schema(&config);
+        let schema_name = config.schema.clone().unwrap();
+        hot_reads_write_nothing(config).await;
+        eprintln!("Verified no-write hot read contract against schema {schema_name}");
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+async fn hot_reads_write_nothing(config: PgPoolConfig) {
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    seed(&pool).await;
+    let repo = PgRepositories::new(pool.clone());
+    let baseline = schema_fingerprint(&pool).await;
+    read_every_hot_path(&repo).await;
+    let after_reads = schema_fingerprint(&pool).await;
+    assert_eq!(
+        baseline, after_reads,
+        "a hot read path wrote to the database (fingerprint changed)"
+    );
+
+    // Positive control: the fingerprint has to notice a write, or the assertion above
+    // is meaningless. `nodes` triggers are not involved: the probe is its own table.
+    let mut control = pool.begin_read_write().await.unwrap();
+    sqlx::query("CREATE TABLE pm_hot_read_probe(value INTEGER)")
+        .execute(&mut *control)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO pm_hot_read_probe(value) VALUES(1)")
+        .execute(&mut *control)
+        .await
+        .unwrap();
+    control.commit().await.unwrap();
+    assert_ne!(
+        baseline,
+        schema_fingerprint(&pool).await,
+        "the fingerprint missed an INSERT, so it cannot prove an absence of writes"
+    );
+    let mut cleanup = pool.begin_read_write().await.unwrap();
+    sqlx::query("DROP TABLE pm_hot_read_probe")
+        .execute(&mut *cleanup)
+        .await
+        .unwrap();
+    cleanup.commit().await.unwrap();
+    assert_eq!(
+        baseline,
+        schema_fingerprint(&pool).await,
+        "restoring the fixture did not return the schema to its baseline"
+    );
+    pool.close().await;
+}
+
+/// #286: every hot read still succeeds under a session that refuses writes.
+///
+/// `src/pool.rs:105` opens each hot read transaction as `REPEATABLE READ READ ONLY`.
+/// Forcing the session default (`default_transaction_read_only=on`, sqlx sends it as a
+/// startup option) puts the same floor under *every* statement the repositories can
+/// issue, so a read that tried to INSERT, UPDATE or DELETE would come back as SQLSTATE
+/// 25006 instead of a value. The control assertions keep this honest in both
+/// directions: a write must be refused, and the same fixture must stay writable from a
+/// normal pool, which rules out a missing privilege as the cause of the refusal.
+#[tokio::test]
+async fn postgres_hot_read_paths_survive_a_read_only_session() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping PostgreSQL hot-read contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+    let schema = format!(
+        "pm_hot_ro_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let config = PgPoolConfig {
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..PgPoolConfig::new(dsn).with_schema(schema.clone())
+    };
+    let result = tokio::spawn(async move {
+        bootstrap_schema(&config);
+        let schema_name = config.schema.clone().unwrap();
+        hot_reads_survive_read_only_session(config).await;
+        eprintln!("Verified read-only-session hot read contract against schema {schema_name}");
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+async fn hot_reads_survive_read_only_session(config: PgPoolConfig) {
+    let writable = PgPoolHandle::connect(&config).await.unwrap();
+    seed(&writable).await;
+    sqlx::query("CREATE TABLE pm_read_only_probe(value INTEGER)")
+        .execute(writable.pool())
+        .await
+        .unwrap();
+
+    let separator = if config.dsn.contains('?') { '&' } else { '?' };
+    let read_only = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 1,
+        ..PgPoolConfig::new(format!(
+            "{}{separator}options[default_transaction_read_only]=on",
+            config.dsn
+        ))
+        .with_schema(config.schema.clone().unwrap())
+    })
+    .await
+    .unwrap();
+
+    // Control: the same session refuses a write, so a read that wrote cannot pass.
+    let mut refused = read_only.begin_read_write().await.unwrap();
+    let error = sqlx::query("INSERT INTO pm_read_only_probe(value) VALUES(0)")
+        .execute(&mut *refused)
+        .await
+        .expect_err("a read-only session accepted an INSERT");
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("25006")
+    );
+    refused.rollback().await.unwrap();
+
+    read_every_hot_path(&PgRepositories::new(read_only.clone())).await;
+
+    // ... and no hot read path reset the session mode behind our back.
+    let mut still_read_only = read_only.begin_read_write().await.unwrap();
+    let error = sqlx::query("UPDATE pm_read_only_probe SET value = value")
+        .execute(&mut *still_read_only)
+        .await
+        .expect_err("a hot read path made the session writable again");
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("25006")
+    );
+    still_read_only.rollback().await.unwrap();
+
+    // The fixture itself is writable, so the refusals above are the session mode and
+    // not a role without table privileges.
+    sqlx::query("INSERT INTO pm_read_only_probe(value) VALUES(1)")
+        .execute(writable.pool())
+        .await
+        .unwrap();
+    writable.close().await;
+    read_only.close().await;
+}
+
+#[tokio::test]
+async fn postgres_pool_rejects_missing_configured_schema() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(), Ok("1"));
+        return;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let schema = format!(
+        "pm_absent_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=$1)")
+            .bind(&schema)
+            .fetch_one(admin.pool())
+            .await
+            .unwrap();
+    assert!(!exists);
+    admin.health_check().await.unwrap();
+    admin.close().await;
+
+    let config = PgPoolConfig {
+        acquire_timeout: Duration::from_secs(1),
+        ..PgPoolConfig::new(dsn).with_schema(schema)
+    };
+    assert!(
+        PgPoolHandle::connect(&config).await.is_err(),
+        "eager pool opened a connection in the wrong schema"
+    );
+    let lazy = PgPoolHandle::connect_lazy(&config).unwrap();
+    assert!(
+        lazy.health_check().await.is_err(),
+        "lazy pool reported healthy while using the wrong schema"
+    );
+    lazy.close().await;
+}
+
+/// #410 §5: member keys match as literal prefixes, never as LIKE patterns.
+///
+/// `list_active_leases` used to build `claimed_by LIKE '<member_key>:%'`, so a member
+/// key containing `_` (e.g. `a_b`) also matched a wildcard-sibling member (`axb:1`) and
+/// leaked its lease. The query now matches `strpos(claimed_by, '<member_key>:') = 1`.
+#[tokio::test]
+async fn postgres_member_lease_prefix_is_literal() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!(
+            "Skipping PostgreSQL member-lease prefix contract (PROOFMESH_DATABASE_URL unset)"
+        );
+        return;
+    };
+    let schema = format!(
+        "pm_lease_prefix_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    // Create explicitly so even an unexpected name collision never reuses another schema.
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let config = PgPoolConfig {
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..PgPoolConfig::new(dsn).with_schema(schema.clone())
+    };
+    let result = tokio::spawn(async move {
+        bootstrap_schema(&config);
+        let schema_name = config.schema.clone().unwrap();
+        member_lease_prefix_is_literal(config).await;
+        eprintln!("Verified member-lease literal-prefix contract against schema {schema_name}");
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+async fn member_lease_prefix_is_literal(config: PgPoolConfig) {
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    for statement in [
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners,tags,merged_source)
+            VALUES ('t','Demo','True','["Mathlib"]','lean','owner','[]','[]','merged')"#,
+        r#"INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('t','root','VERIFIED','True','[]')"#,
+        r#"INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,depends_on,lease_expires_at,
+                lease_epoch,claimed_by,model_id,harness,dispatch_paused)
+            VALUES ('t','lease_underscore','root','LEASED','True','[]','[]',101,1,'a_b:1','model','cli',0),
+                   ('t','lease_wildcard','root','LEASED','True','[]','[]',101,1,'axb:1','model','cli',0)"#,
+    ] {
+        sqlx::query(statement).execute(pool.pool()).await.unwrap();
+    }
+    let repo = PgRepositories::new(pool.clone());
+    // `_` in "a_b" is a literal character, not a LIKE single-char wildcard: the query
+    // must not pick up the wildcard-sibling member's "axb:1" lease.
+    let leases = repo.list_active_leases("a_b", 100.).await.unwrap();
+    assert_eq!(
+        leases.len(),
+        1,
+        "a member key containing `_` must not match a wildcard-sibling lease"
+    );
+    assert_eq!(leases[0].node_id, "lease_underscore");
+    // A plain member key still resolves to exactly its own lease.
+    let plain = repo.list_active_leases("axb", 100.).await.unwrap();
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain[0].node_id, "lease_wildcard");
+}

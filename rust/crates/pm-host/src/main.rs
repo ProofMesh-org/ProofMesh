@@ -1,0 +1,2081 @@
+//! Composition root (`pm-host`) for the ProofMesh Rust Host control plane.
+//!
+//! This is the only crate allowed to wire `pm-data`, `pm-service`, and
+//! `pm-router` together, and the only crate allowed to depend on an HTTP client.
+
+mod background;
+mod checkpoint_sink;
+mod config;
+mod fallback;
+mod migrate_cli;
+mod wiring;
+
+use std::error::Error;
+
+use tokio::net::TcpListener;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
+
+use crate::checkpoint_sink::{CheckpointLayer, CheckpointSinkConfig};
+use crate::config::HostConfig;
+use crate::wiring::build_host_runtime;
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    match migrate_cli::parse_args(std::env::args().skip(1)) {
+        Ok(migrate_cli::CliCommand::Serve) => run_server().await,
+        Ok(migrate_cli::CliCommand::Migrate) => {
+            std::process::exit(migrate_cli::run_migration_from_env().await);
+        }
+        Err(error) => {
+            eprintln!("{error}\n{}", migrate_cli::USAGE);
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_server() -> Result<(), Box<dyn Error>> {
+    let mut env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
+        env_filter = env_filter.add_directive(directive);
+    }
+    let checkpoint_cfg = CheckpointSinkConfig::from_env();
+    let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
+        .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
+    let checkpoint_filter = CheckpointLayer::layer_filter(checkpoint_cfg.enabled);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
+        .with(checkpoint_layer.with_filter(checkpoint_filter))
+        .init();
+
+    let config = HostConfig::from_env().map_err(|error| format!("configuration error: {error}"))?;
+    let runtime = build_host_runtime(&config).await?;
+    let listener = TcpListener::bind(config.bind).await?;
+    tracing::info!(
+        addr = %config.bind,
+        routes = ?config.routes.iter().map(|group| group.as_str()).collect::<Vec<_>>(),
+        fallback = ?config.fallback_upstream,
+        db_wired = config.database_url.is_some(),
+        background_tasks = !runtime.background.is_empty(),
+        backend = %config.backend,
+        timeout_secs = config.timeout.as_secs(),
+        public_dashboard = config.public_dashboard,
+        github_login = config.github_login,
+        metacognition = config.metacognition,
+        client_artifacts_hosted = config.client_artifacts_hosted,
+        public_live_cache_secs = config.public_live_cache.as_secs(),
+        checkpoint_log_enabled = checkpoint_cfg.enabled,
+        checkpoint_log_file = checkpoint_cfg.path.is_some(),
+        "pm-host listening"
+    );
+
+    let serve_result = axum::serve(
+        listener,
+        runtime
+            .router
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
+    runtime.background.shutdown().await;
+    serve_result?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::response::Response;
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use pm_router::{ReadService, RouteGroup};
+    use pm_service::auth::AuthContext;
+    use pm_service::live::tiers::TierConfig;
+    use pm_service::live::LiveSnapshot;
+    use pm_service::ServiceRegistry;
+    use tower::ServiceExt;
+
+    use crate::config::*;
+    use crate::wiring::*;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    fn unwired_config() -> HostConfig {
+        HostConfig {
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            database_url: None,
+            fallback_upstream: None,
+            trust_proxy_hops: 0,
+            routes: RouteGroup::PHASE_ONE.into_iter().collect(),
+            timeout: Duration::from_secs(5),
+            fallback_timeout: None,
+            public_live_cache: Duration::from_secs(2),
+            l1_sandbox: "remote".to_string(),
+            unsafe_host_l1: false,
+            tier_overrides: Vec::new(),
+            member_tier_overrides: BTreeMap::new(),
+            allow_unwired: true,
+            metacognition: false,
+            client_artifacts_hosted: false,
+            github_login: false,
+            github_enforced: false,
+            public_dashboard: true,
+            host_token: None,
+            member_tokens: Vec::new(),
+            pg_schema: None,
+            pg_max_connections: 8,
+            pg_statement_timeout: None,
+            backend: "lean".to_string(),
+            verifier_baseline_policy: None,
+            reclaim_interval: Duration::from_secs(5),
+            queue_poll_interval: Duration::from_secs(1),
+            background_tasks: false,
+            worker_stale_window: Duration::from_secs(90),
+            job_lease_ttl: Duration::from_secs(60),
+            mcp_fallback_all: false,
+            signature_index: None,
+            toolkit_catalog: None,
+            mcp_lease_ttl: Duration::from_secs(1800),
+            max_active_leases_per_member: None,
+            planner_can_create_tasks: true,
+        }
+    }
+
+    fn prover_auth() -> AuthContext {
+        AuthContext {
+            member_id: Some("Ada".to_string()),
+            roles: ["prover".to_string()].into_iter().collect(),
+            primary_role: Some("prover".to_string()),
+            trusted_verifier: false,
+            instance_enabled: None,
+            agent_id: None,
+        }
+    }
+
+    fn mock_registry_service(
+        ttl: Duration,
+        health_extras: HealthExtras,
+    ) -> Arc<RegistryService<pm_data::MockRepo, pm_data::MockSystemRepository>> {
+        let info = runtime_info(&unwired_config());
+        let registry = ServiceRegistry::new(
+            pm_data::MockRepo::new(info.clone()),
+            pm_data::MockSystemRepository::new(info),
+            token_config(&unwired_config()),
+            TierConfig::default(),
+        );
+        Arc::new(RegistryService::new(Arc::new(registry), ttl, health_extras))
+    }
+
+    #[tokio::test]
+    async fn health_reports_verifier_extras() {
+        let service = mock_registry_service(
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "docker".to_string(),
+                unsafe_host_l1: true,
+                metacognition: true,
+            },
+        );
+        let payload = service
+            .health(&prover_auth())
+            .await
+            .expect("health payload");
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["l1_sandbox"], "docker");
+        assert_eq!(payload["unsafe_host_l1"], true);
+        assert_eq!(payload["metacognition"], true);
+    }
+
+    #[tokio::test]
+    async fn anonymous_live_snapshot_cache_honours_ttl() {
+        let cache = SnapshotCache::new(Duration::from_secs(60));
+        assert!(cache.cached().await.is_none());
+        cache
+            .store(LiveSnapshot {
+                payload: serde_json::json!({"online": {"total_nodes": 0}}),
+                etag: "W/\"cached\"".to_string(),
+            })
+            .await;
+        assert!(cache.cached().await.is_some());
+
+        let disabled = SnapshotCache::new(Duration::ZERO);
+        disabled
+            .store(LiveSnapshot {
+                payload: serde_json::json!({}),
+                etag: "W/\"disabled\"".to_string(),
+            })
+            .await;
+        assert!(disabled.cached().await.is_none());
+    }
+
+    fn request(uri: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    async fn call(
+        router: Router,
+        request: Request<Body>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let response = router.oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, headers, bytes.to_vec())
+    }
+
+    async fn spawn_upstream() -> String {
+        let app = Router::new().fallback(|request: axum::extract::Request| async move {
+            let path = request.uri().path().to_string();
+            let query = request.uri().query().unwrap_or_default().to_string();
+            let method = request.method().as_str().to_string();
+            let probe = request
+                .headers()
+                .get("x-probe")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .expect("upstream body");
+            let payload = serde_json::json!({
+                "method": method,
+                "path": path,
+                "query": query,
+                "body_len": bytes.len(),
+                "probe": probe,
+            });
+            Response::builder()
+                .status(StatusCode::IM_A_TEAPOT)
+                .header("x-upstream", "python")
+                .header("set-cookie", "a=1")
+                .header("set-cookie", "b=2")
+                // Expires values contain a comma; a merging proxy would corrupt them.
+                .header("set-cookie", "c=3; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("upstream response")
+        });
+        spawn(app).await
+    }
+
+    async fn spawn_redirecting_upstream() -> String {
+        use axum::routing::get;
+        let app = Router::new()
+            .route(
+                "/start",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", "/elsewhere")
+                        .body(Body::empty())
+                        .expect("redirect response")
+                }),
+            )
+            .route(
+                "/elsewhere",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from("landed"))
+                        .expect("landing response")
+                }),
+            );
+        spawn(app).await
+    }
+
+    async fn spawn_slow_upstream() -> String {
+        let app = Router::new().fallback(|| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from("late"))
+                .expect("slow response")
+        });
+        spawn(app).await
+    }
+
+    async fn spawn(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    async fn closed_upstream() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        format!("http://{addr}")
+    }
+
+    fn proxy_config(upstream: String, routes: BTreeSet<RouteGroup>) -> HostConfig {
+        let mut config = unwired_config();
+        config.fallback_upstream = Some(upstream);
+        config.routes = routes;
+        config
+    }
+
+    #[test]
+    fn catalog_routing_requires_configured_dependencies() {
+        use pm_service::mcp::catalog::McpToolRoute;
+        let mut host = unwired_config();
+        let config = load_mcp_config(&host).unwrap();
+        for tool in [
+            "get_task_overview",
+            "get_allowed_import_signatures",
+            "search_task_imports",
+            "search_toolkit_catalog",
+        ] {
+            assert_eq!(config.routing.route(tool), McpToolRoute::FallbackPython);
+        }
+        host.signature_index = Some("missing-signatures.json".into());
+        assert!(load_mcp_config(&host).is_err());
+        host.mcp_fallback_all = true;
+        assert_eq!(
+            load_mcp_config(&host).unwrap().routing.route("claim_node"),
+            McpToolRoute::FallbackPython
+        );
+    }
+
+    #[test]
+    fn configuration_defaults_apply_when_nothing_is_set() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+        ]))
+        .expect("config");
+        assert_eq!(config.bind.to_string(), "127.0.0.1:8787");
+        assert_eq!(config.timeout, Duration::from_secs(30));
+        assert_eq!(
+            config.routes.iter().copied().collect::<Vec<_>>(),
+            RouteGroup::PHASE_ONE.to_vec()
+        );
+        assert_eq!(config.host_token.as_deref(), Some("host-key"));
+        assert!(!config.background_tasks);
+        assert_eq!(config.backend, "lean");
+        assert_eq!(config.reclaim_interval, Duration::from_secs(5));
+        assert!(config.public_dashboard);
+        assert!(!config.allow_unwired);
+        assert!(!config.metacognition);
+        assert!(!config.client_artifacts_hosted);
+        assert!(!config.github_login);
+        assert_eq!(config.l1_sandbox, "remote");
+        assert_eq!(config.public_live_cache, Duration::from_secs(2));
+        assert!(!config.unsafe_host_l1);
+        assert!(config.tier_overrides.is_empty());
+        assert!(config.member_tier_overrides.is_empty());
+    }
+
+    #[test]
+    fn tier_overrides_and_verifier_flags_are_parsed() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            (
+                "PROOFMESH_RUST_TIER_OVERRIDES",
+                "claude-*=S; deepseek-v4.1-flash=A",
+            ),
+            (
+                "PROOFMESH_RUST_MEMBER_TIER_OVERRIDES",
+                "Ada:claude-sonnet-4-6=S",
+            ),
+            ("PROOFMESH_RUST_L1_SANDBOX", "docker"),
+            ("PROOFMESH_RUST_UNSAFE_HOST_L1", "1"),
+        ]))
+        .expect("config");
+        assert_eq!(
+            config.tier_overrides,
+            vec![
+                ("claude-*".to_string(), "S".to_string()),
+                ("deepseek-v4.1-flash".to_string(), "A".to_string()),
+            ]
+        );
+        assert_eq!(
+            config.member_tier_overrides.get("Ada").map(Vec::as_slice),
+            Some(&[("claude-sonnet-4-6".to_string(), "S".to_string())][..])
+        );
+        assert_eq!(config.l1_sandbox, "docker");
+        assert!(config.unsafe_host_l1);
+
+        for raw in [
+            "claude",
+            "=S",
+            "claude=",
+            "",
+            "claude-*=Z",
+            "claude-*=S;Claude-*=A",
+            "deepseek-v4.1-flash-max=S",
+        ] {
+            let rejected = HostConfig::from_lookup(lookup(&[
+                ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+                ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+                ("PROOFMESH_RUST_TIER_OVERRIDES", raw),
+            ]));
+            assert!(rejected.is_err(), "{raw:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn route_selection_supports_partial_and_disabled_sets() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            ("PROOFMESH_RUST_ROUTES", "runtime,health"),
+        ]))
+        .expect("config");
+        assert_eq!(
+            config.routes.iter().copied().collect::<Vec<_>>(),
+            vec![RouteGroup::Health, RouteGroup::Runtime]
+        );
+
+        let disabled = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            ("PROOFMESH_RUST_ROUTES", "none"),
+        ]))
+        .expect("config");
+        assert!(disabled.routes.is_empty());
+
+        let legacy = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            ("PROOFMESH_RUST_TAKEOVER", "tiers"),
+        ]))
+        .expect("config");
+        assert_eq!(
+            legacy.routes.iter().copied().collect::<Vec<_>>(),
+            vec![RouteGroup::ModelsTiers]
+        );
+    }
+
+    #[test]
+    fn member_tokens_are_parsed_strictly() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_RUST_MEMBER_TOKENS",
+                "Ada:member-key:prover; Vera:verifier-key:draft_verifier,trusted_verifier",
+            ),
+        ]))
+        .expect("config");
+        assert_eq!(config.member_tokens.len(), 2);
+        assert_eq!(config.member_tokens[0].member_id, "Ada");
+        assert_eq!(config.member_tokens[0].roles, vec!["prover"]);
+        assert_eq!(
+            config.member_tokens[1].roles,
+            vec!["draft_verifier", "trusted_verifier"]
+        );
+
+        for raw in ["Ada:member-key", "Ada::prover", "Ada:member-key:"] {
+            let result = HostConfig::from_lookup(lookup(&[
+                ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+                ("PROOFMESH_RUST_MEMBER_TOKENS", raw),
+            ]));
+            assert!(result.is_err(), "{raw:?} should be rejected");
+        }
+        assert!(parse_member_tokens(";").expect("empty list").is_empty());
+        assert!(parse_tier_rules(";", "PROOFMESH_RUST_TIER_OVERRIDES", ';').is_err());
+        // A token may contain ':'; only the role list and member id are anchors.
+        let colon = parse_member_tokens("Ada:se:cret:prover").expect("colon token");
+        assert_eq!(colon[0].token, "se:cret");
+    }
+
+    #[test]
+    fn fallback_deadline_defaults_and_can_be_disabled() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut pairs: Vec<(&str, &str)> = vec![
+                ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+                ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            ];
+            pairs.extend_from_slice(extra);
+            HostConfig::from_lookup(lookup(&pairs))
+        };
+        assert_eq!(
+            with(&[]).expect("default").fallback_timeout,
+            Some(DEFAULT_FALLBACK_TIMEOUT)
+        );
+        assert_eq!(
+            with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "0")])
+                .expect("disabled")
+                .fallback_timeout,
+            None
+        );
+        assert_eq!(
+            with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "60")])
+                .expect("custom")
+                .fallback_timeout,
+            Some(Duration::from_secs(60))
+        );
+        assert!(with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "soon")]).is_err());
+    }
+
+    #[test]
+    fn python_roster_is_accepted_and_validated() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_TOKENS",
+                r#"{"Ada:secret":{"member_id":"Ada","role":"prover"}}"#,
+            ),
+        ]))
+        .expect("roster");
+        assert_eq!(config.member_tokens.len(), 1);
+        assert_eq!(config.member_tokens[0].token, "Ada:secret");
+        assert_eq!(config.member_tokens[0].roles, vec!["prover"]);
+        assert!(config.host_token.is_none());
+
+        // Unknown roles fail at startup instead of surfacing as a 500 later.
+        assert!(HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_TOKENS",
+                r#"{"t":{"member_id":"Ada","role":"wizard"}}"#,
+            ),
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn single_python_token_and_database_only_deployments_start() {
+        // `PROOFMESH_TOKEN` is the Python `--token` default (planner).
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_TOKEN", "planner-key"),
+        ]))
+        .expect("token");
+        assert_eq!(config.host_token.as_deref(), Some("planner-key"));
+
+        // A database with enrolled member tokens needs no static credential.
+        HostConfig::from_lookup(lookup(&[(
+            "PROOFMESH_DATABASE_URL",
+            "postgresql:///proofmesh",
+        )]))
+        .expect("database only");
+
+        // No database and no credential source: rejected, because the database
+        // is required unless allow-unwired is set.
+        assert!(HostConfig::from_lookup(|_: &str| None).is_err());
+
+        // Allow-unwired without a database still needs one credential source.
+        assert!(HostConfig::from_lookup(lookup(&[("PROOFMESH_RUST_ALLOW_UNWIRED", "1")])).is_err());
+    }
+
+    #[test]
+    fn postgres_pool_overrides_are_parsed() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_PG_SCHEMA", "tenant_a"),
+            ("PROOFMESH_RUST_PG_MAX_CONNECTIONS", "24"),
+            ("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS", "1500"),
+        ]))
+        .expect("pool config");
+        assert_eq!(config.pg_schema.as_deref(), Some("tenant_a"));
+        assert_eq!(config.pg_max_connections, 24);
+        assert_eq!(
+            config.pg_statement_timeout,
+            Some(Duration::from_millis(1500))
+        );
+
+        let legacy = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+        ]))
+        .expect("legacy Python schema config");
+        assert_eq!(legacy.pg_schema.as_deref(), Some("tenant_legacy"));
+        assert!(HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_PG_SCHEMA", "tenant_rust"),
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+        ]))
+        .is_err());
+
+        assert!(HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_PG_MAX_CONNECTIONS", "0"),
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn invalid_configuration_is_rejected_instead_of_silently_degrading() {
+        let rejected = [
+            ("PROOFMESH_RUST_ROUTES", "runtime,nope"),
+            ("PROOFMESH_RUST_ROUTES", ""),
+            ("PROOFMESH_RUST_ROUTES", ","),
+            ("PROOFMESH_RUST_L1_SANDBOX", "nope"),
+            ("PROOFMESH_RUST_TIMEOUT_SECS", "0"),
+            ("PROOFMESH_RUST_TIMEOUT_SECS", "abc"),
+            ("PROOFMESH_RUST_BIND", "not-a-socket"),
+            ("PROOFMESH_FALLBACK_UPSTREAM", "ftp://127.0.0.1:8080"),
+            ("PROOFMESH_FALLBACK_UPSTREAM", "http://127.0.0.1:8080?x=1"),
+        ];
+        for (key, value) in rejected {
+            let result = HostConfig::from_lookup(lookup(&[
+                ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+                ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+                (key, value),
+            ]));
+            assert!(result.is_err(), "{key}={value} should be rejected");
+        }
+        assert!(HostConfig::from_lookup(lookup(&[])).is_err());
+        // A database-backed deployment may enroll member tokens in PostgreSQL,
+        // so it needs no static credential.
+        assert!(HostConfig::from_lookup(lookup(&[(
+            "PROOFMESH_DATABASE_URL",
+            "postgresql:///proofmesh"
+        )]))
+        .is_ok());
+    }
+
+    #[test]
+    fn loopback_and_public_guards_are_enforced() {
+        let remote = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            (
+                "PROOFMESH_FALLBACK_UPSTREAM",
+                "http://python-host.internal:8080",
+            ),
+        ]));
+        assert!(remote.is_err());
+
+        let allowed = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            (
+                "PROOFMESH_FALLBACK_UPSTREAM",
+                "http://python-host.internal:8080",
+            ),
+            ("PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM", "1"),
+        ]))
+        .expect("config");
+        assert_eq!(
+            allowed.fallback_upstream.as_deref(),
+            Some("http://python-host.internal:8080")
+        );
+
+        let public = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            ("PROOFMESH_RUST_BIND", "0.0.0.0:8787"),
+        ]));
+        assert!(public.is_err());
+
+        let public_allowed = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+            ("PROOFMESH_RUST_BIND", "0.0.0.0:8787"),
+            ("PROOFMESH_RUST_ALLOW_PUBLIC_BIND", "yes"),
+        ]))
+        .expect("config");
+        assert_eq!(public_allowed.bind.to_string(), "0.0.0.0:8787");
+    }
+
+    // Without PostgreSQL the host answers 503 before authentication, which
+    // deliberately diverges from the anonymous-401 health contract; this mode
+    // is only for local debugging (`PROOFMESH_RUST_ALLOW_UNWIRED=1`).
+    #[tokio::test]
+    async fn unwired_host_fails_closed_on_every_route() {
+        let router = build_host_router(&unwired_config()).await.expect("router");
+        for uri in [
+            "/api/health",
+            "/api/runtime",
+            "/api/cluster/live?public=1",
+            "/api/models/tiers",
+            "/api/site-notices",
+            "/api/tasks",
+        ] {
+            let (status, _, body) = call(router.clone(), request(uri)).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{uri} returned {body:?}"
+            );
+            let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert!(
+                !payload["error"].as_str().unwrap_or_default().is_empty(),
+                "{uri} returned {payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_outside_the_route_set_fall_back() {
+        let mut config = unwired_config();
+        config.routes = [RouteGroup::Runtime].into_iter().collect();
+        let router = build_host_router(&config).await.expect("router");
+        let (status, _, body) = call(router, request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["error"], "route_not_taken_over");
+    }
+
+    #[tokio::test]
+    async fn fallback_forwards_method_query_body_and_safe_headers() {
+        let upstream = spawn_upstream().await;
+        let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        let router = build_host_router(&config).await.expect("router");
+        let post = Request::builder()
+            .method("POST")
+            .uri("/mcp?probe=1")
+            .header("content-type", "application/json")
+            .header("x-probe", "keep")
+            .header("host", "attacker.example")
+            .header("transfer-encoding", "chunked")
+            .body(Body::from(r#"{"a":1}"#))
+            .expect("request");
+        let (status, headers, body) = call(router, post).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers
+                .get("x-upstream")
+                .and_then(|value| value.to_str().ok()),
+            Some("python")
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["method"], "POST");
+        assert_eq!(payload["path"], "/mcp");
+        assert_eq!(payload["query"], "probe=1");
+        assert_eq!(payload["body_len"], 7);
+        assert_eq!(payload["probe"], "keep");
+    }
+
+    #[tokio::test]
+    async fn fallback_keeps_multi_value_response_headers() {
+        let upstream = spawn_upstream().await;
+        let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        let router = build_host_router(&config).await.expect("router");
+        let (_, headers, _) = call(router, request("/api/tasks")).await;
+        let cookies: Vec<String> = headers
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            cookies,
+            vec![
+                "a=1".to_string(),
+                "b=2".to_string(),
+                "c=3; Expires=Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_does_not_follow_upstream_redirects() {
+        let upstream = spawn_redirecting_upstream().await;
+        let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        let router = build_host_router(&config).await.expect("router");
+        // A follow-through would land on `/elsewhere` and answer 200, so
+        // asserting the passthrough 302 proves the redirect was not followed.
+        let (status, headers, _) = call(router, request("/start")).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers
+                .get("location")
+                .and_then(|value| value.to_str().ok()),
+            Some("/elsewhere")
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_reports_unreachable_upstreams() {
+        let upstream = closed_upstream().await;
+        let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        let router = build_host_router(&config).await.expect("router");
+        let (status, _, body) = call(router, request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["error"], "upstream_unreachable");
+    }
+
+    #[tokio::test]
+    async fn fallback_times_out_slow_upstreams() {
+        let upstream = spawn_slow_upstream().await;
+        let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        // The fallback path carries its own deadline; the native deadline no
+        // longer applies to forwarded requests.
+        config.timeout = Duration::from_millis(50);
+        config.fallback_timeout = Some(Duration::from_millis(50));
+        let router = build_host_router(&config).await.expect("router");
+        let (status, _, body) = call(router, request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["error"], "upstream_timeout");
+    }
+
+    #[tokio::test]
+    async fn fallback_without_a_deadline_keeps_long_calls_alive() {
+        let upstream = spawn_slow_upstream().await;
+        let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        // A short native deadline must not leak into the forwarded path.
+        config.timeout = Duration::from_millis(10);
+        config.fallback_timeout = None;
+        let router = build_host_router(&config).await.expect("router");
+        let (status, _, _) = call(router, request("/api/tasks")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn fallback_forwards_large_request_bodies() {
+        let upstream = spawn_upstream().await;
+        let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        let router = build_host_router(&config).await.expect("router");
+        let payload = vec![b'x'; 1024 * 1024];
+        let post = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(Body::from(payload))
+            .expect("request");
+        let (status, _, body) = call(router, post).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(echoed["body_len"], 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn fallback_rejects_bodies_above_the_forwarded_limit() {
+        let upstream = spawn_upstream().await;
+        let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        config.timeout = Duration::from_secs(60);
+        let router = build_host_router(&config).await.expect("router");
+        let oversized = vec![b'x'; crate::fallback::MAX_REQUEST_BODY + 1];
+        let post = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(Body::from(oversized))
+            .expect("request");
+        let (status, _, body) = call(router, post).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["error"], "request_body_too_large");
+    }
+
+    #[tokio::test]
+    async fn fallback_forwards_a_body_at_the_forwarded_limit() {
+        let upstream = spawn_upstream().await;
+        let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
+        config.timeout = Duration::from_secs(60);
+        let router = build_host_router(&config).await.expect("router");
+        let exact = vec![b'x'; crate::fallback::MAX_REQUEST_BODY];
+        let post = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(Body::from(exact))
+            .expect("request");
+        let (status, _, body) = call(router, post).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(echoed["body_len"], crate::fallback::MAX_REQUEST_BODY);
+    }
+
+    #[tokio::test]
+    // The route set is parsed at startup; this pins "the set decides which
+    // handler serves", not runtime hot-switching.
+    async fn route_set_decides_which_handler_serves() {
+        let upstream = spawn_upstream().await;
+        let taken_over = {
+            let mut config = unwired_config();
+            config.routes = [RouteGroup::Health].into_iter().collect();
+            build_host_router(&config).await.expect("router")
+        };
+        let (status, _, _) = call(taken_over, request("/api/health")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let all_fallback = {
+            let mut config = unwired_config();
+            config.routes = BTreeSet::new();
+            config.fallback_upstream = Some(upstream);
+            build_host_router(&config).await.expect("router")
+        };
+        let (status, _, _) = call(all_fallback, request("/api/health")).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    }
+
+    #[tokio::test]
+    async fn startup_schema_migrations_check_passes_healthy_and_fails_fast_on_missing_or_drift() {
+        let repo = pm_data::MockAccountRepo::new();
+        let check = |repo| verify_startup_schema_migrations(repo);
+        assert!(check(repo.clone()).await.unwrap_err().contains("baseline"));
+
+        let definitions = pm_data::load_schema_bundle().unwrap().migrations;
+        repo.seed(|s| {
+            s.migrations.insert(
+                0,
+                pm_domain::RecordedMigrationRecord {
+                    version: 0,
+                    name: pm_domain::SCHEMA_MIGRATION_BASELINE_NAME.into(),
+                    applied_at: 10.0,
+                    checksum: String::new(),
+                },
+            );
+        });
+        assert!(check(repo.clone())
+            .await
+            .unwrap_err()
+            .contains("missing required versions"));
+
+        repo.seed(|s| {
+            for def in &definitions {
+                s.migrations.insert(
+                    def.version,
+                    pm_domain::RecordedMigrationRecord {
+                        version: def.version,
+                        name: def.name.clone(),
+                        applied_at: 11.0,
+                        checksum: pm_service::account::migration_checksum(&def.name, &def.sql),
+                    },
+                );
+            }
+        });
+        let report = check(repo.clone()).await.expect("healthy migrations");
+        assert_eq!(report.recorded.len(), definitions.len() + 1);
+        repo.seed(|s| s.migrations.get_mut(&1).unwrap().checksum = "drifted".into());
+        assert!(check(repo).await.unwrap_err().contains("version 1"));
+    }
+
+    #[tokio::test]
+    async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
+        use std::env;
+        use std::path::Path;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+            assert_ne!(
+                env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+                Ok("1"),
+                "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+            );
+            return;
+        };
+        let schema = format!(
+            "pm_stop_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let admin = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn))
+            .await
+            .expect("connect to the test database");
+        let test_schema = schema.clone();
+        let local = tokio::task::LocalSet::new();
+        let result = local.run_until(local.spawn_local(async move {
+            let status = Command::new(
+                env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()),
+            )
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg("-c")
+            .arg("import os, sys; from proofmesh.db import ProofMeshDB; ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()")
+            .arg(&test_schema)
+            .status()
+            .expect("launch the canonical Python schema bootstrap");
+            assert!(status.success());
+
+            let config = HostConfig::from_lookup(lookup(&[
+                ("PROOFMESH_DATABASE_URL", &dsn),
+                ("PROOFMESH_RUST_PG_SCHEMA", &test_schema),
+                ("PROOFMESH_RUST_ROUTES", "agents"),
+                ("PROOFMESH_RUST_MEMBER_TOKENS", "StopFixture:member-fixture:prover"),
+            ]))
+            .expect("test host configuration");
+            let fixture = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn).with_schema(&test_schema)).await.unwrap();
+            sqlx::query("DELETE FROM schema_migrations WHERE version=6").execute(fixture.pool()).await.unwrap();
+            let err = build_host_router(&config).await.expect_err("missing required version 6");
+            assert!(err.contains("missing required versions [6]"), "{err}");
+            pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
+            fixture.close().await;
+            assert!(config.pg_statement_timeout.is_none());
+            let app = build_host_router(&config).await.expect("test host router");
+            let get_slots = Request::builder()
+                .uri("/api/me/agents")
+                .header("authorization", "Bearer member-fixture")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(call(app.clone(), get_slots).await.0, StatusCode::OK);
+
+            let post_agent = |uri: &str, token: &str, payload: &'static str| {
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap()
+            };
+            let attach = post_agent("/api/me/agents/attach", "member-fixture", r#"{"slot":1}"#);
+            let (status, _, body) = call(app.clone(), attach).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let attached: pm_domain::ProverAttachResult = serde_json::from_slice(&body).unwrap();
+
+            let fixture = pm_data::PgPoolHandle::connect(
+                &pm_data::PgPoolConfig::new(dsn).with_schema(test_schema),
+            )
+            .await
+            .expect("connect the independent database fixture");
+            sqlx::query(
+                "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+                 VALUES ('stop-task', 'Example', 'True', '[]', 'mock')",
+            )
+            .execute(fixture.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO nodes(node_id, task_id, statement, imports, status, claimed_by, lease_expires_at)
+                 VALUES ('stop-node', 'stop-task', 'True', '[]', 'LEASED', $1, $2)",
+            )
+            .bind(&attached.agent_id)
+            .bind(pm_router::now_seconds() + 120.0)
+            .execute(fixture.pool())
+            .await
+            .unwrap();
+
+            let issuer = sqlx::query_scalar::<_, String>("SELECT issuer_hash FROM prover_instances WHERE agent_id=$1")
+                .bind(&attached.agent_id).fetch_one(fixture.pool()).await.unwrap();
+            sqlx::query("UPDATE prover_instances SET issuer_hash=NULL WHERE agent_id=$1")
+                .bind(&attached.agent_id).execute(fixture.pool()).await.unwrap();
+            for endpoint in ["/api/me/agents/heartbeat", "/api/me/agents/disconnect"] {
+                assert_eq!(call(app.clone(), post_agent(endpoint, &attached.token, "{}")).await.0, StatusCode::FORBIDDEN);
+            }
+            sqlx::query("UPDATE prover_instances SET issuer_hash=$1 WHERE agent_id=$2")
+                .bind(issuer).bind(&attached.agent_id).execute(fixture.pool()).await.unwrap();
+            let mut lock = fixture.begin_read_write().await.unwrap();
+            sqlx::query("LOCK TABLE global_notices IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            let disconnect = post_agent("/api/me/agents/disconnect", &attached.token, "{}");
+            let (status, _, body) = tokio::time::timeout(
+                Duration::from_secs(2),
+                call(app.clone(), disconnect),
+            )
+            .await
+            .expect("stop must return while the notices table remains locked");
+            assert_eq!(status, StatusCode::OK);
+            let pulse: pm_domain::ProverPulseResult = serde_json::from_slice(&body).unwrap();
+            assert!(pulse.stop);
+            assert!(pulse.broadcasts.is_none());
+            let lease: (String, Option<String>) =
+                sqlx::query_as("SELECT status, claimed_by FROM nodes WHERE node_id = 'stop-node'")
+                    .fetch_one(&mut *lock)
+                    .await
+                    .unwrap();
+            assert_eq!(lease, ("OPEN".into(), None));
+
+            lock.rollback().await.unwrap();
+            let heartbeat = post_agent("/api/me/agents/heartbeat", &attached.token, "{}");
+            assert_eq!(call(app, heartbeat).await.0, StatusCode::FORBIDDEN);
+            fixture.close().await;
+        })).await;
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .execute(admin.pool())
+            .await
+            .expect("remove the test schema");
+        admin.close().await;
+        result.unwrap();
+    }
+
+    #[test]
+    fn phase_two_config_enables_verifiers_metrics_and_background_tasks() {
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_ROUTES", "health,metrics,verifiers"),
+            ("PROOFMESH_RUST_BACKEND", "mock"),
+            ("PROOFMESH_RUST_RECLAIM_INTERVAL_SECS", "10"),
+            ("PROOFMESH_RUST_QUEUE_POLL_MS", "250"),
+        ]))
+        .expect("phase2 config");
+        assert!(config.routes.contains(&RouteGroup::Verifiers));
+        assert!(config.routes.contains(&RouteGroup::Metrics));
+        assert!(config.background_tasks);
+        assert_eq!(config.backend, "mock");
+        assert_eq!(config.reclaim_interval, Duration::from_secs(10));
+        assert_eq!(config.queue_poll_interval, Duration::from_millis(250));
+
+        // Explicit opt-out disables background tasks even when verifiers is enabled.
+        let disabled = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_ROUTES", "verifiers"),
+            ("PROOFMESH_RUST_BACKGROUND_TASKS", "0"),
+        ]))
+        .expect("opt-out config");
+        assert!(!disabled.background_tasks);
+    }
+
+    #[tokio::test]
+    async fn verifier_control_plane_end_to_end_and_route_toggle_rollback() {
+        use axum::http::header;
+        use pm_data::mock::MockVerificationJob;
+        use pm_domain::{DbMetricsSnapshot, HealthPolicyConfig, VerificationJobBucket};
+        use pm_router::{
+            build_router, AppState, FallbackHandler, MetricsService, RouterTelemetry,
+            VerifierControlService,
+        };
+        use pm_service::auth::AuthService;
+        use pm_service::VerifierService;
+
+        use crate::background::HostTelemetry;
+        use crate::fallback::{ProxyFallback, Upstream};
+
+        let upstream = spawn_upstream().await;
+        let mut config = unwired_config();
+        config.member_tokens = vec![
+            StaticMemberToken {
+                member_id: "alice".to_string(),
+                token: "tok-verifier".to_string(),
+                roles: vec!["trusted_verifier".to_string()],
+            },
+            StaticMemberToken {
+                member_id: "bob".into(),
+                token: "tok-replica".into(),
+                roles: vec!["trusted_verifier".into()],
+            },
+            StaticMemberToken {
+                member_id: "ops".to_string(),
+                token: "tok-admin".to_string(),
+                roles: vec!["admin".to_string()],
+            },
+        ];
+
+        let info = runtime_info(&config);
+        let tokens = token_config(&config);
+        let auth_repo = pm_data::MockRepo::new(info.clone());
+        let verifier_repo = pm_data::MockVerifierRepo::new();
+        verifier_repo.seed_queue(|q| {
+            q.verification_jobs.push(MockVerificationJob {
+                job_id: "vj_e2e_1".to_string(),
+                kind: "L1".to_string(),
+                backend: "lean".to_string(),
+                status: "QUEUED".to_string(),
+                job_class: "SHORT".to_string(),
+                memory_tier: "8g".to_string(),
+                source: "theorem demo : True := trivial".to_string(),
+                required_replicas: 2,
+                max_attempts: 3,
+                trust_tier: "AUTHORITATIVE".to_string(),
+                created_at: 100.0,
+                ..Default::default()
+            });
+        });
+        verifier_repo.seed_workers(|s| {
+            s.metrics = DbMetricsSnapshot {
+                verification_jobs: vec![VerificationJobBucket {
+                    status: "QUEUED".to_string(),
+                    memory_tier: "8g".to_string(),
+                    count: 1,
+                }],
+                ..Default::default()
+            };
+        });
+
+        let registry = Arc::new(ServiceRegistry::new(
+            auth_repo.clone(),
+            pm_data::MockSystemRepository::new(info),
+            tokens.clone(),
+            TierConfig::default(),
+        ));
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            registry,
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ));
+        let router_telemetry = Arc::new(RouterTelemetry::new());
+        let host_telemetry = Arc::new(HostTelemetry::new(router_telemetry.clone(), None));
+        let verifier_svc = Arc::new(VerifierService::new(
+            verifier_repo.clone(),
+            "lean",
+            HealthPolicyConfig::default(),
+        ));
+        let auth_svc = Arc::new(AuthService::new(auth_repo, tokens));
+        let control = Arc::new(HostVerifierService::new(
+            auth_svc,
+            verifier_svc,
+            host_telemetry,
+            None,
+        ));
+        let metrics_svc: Arc<dyn MetricsService> = control.clone();
+        let verifier_ctrl: Arc<dyn VerifierControlService> = control;
+        let fallback: Arc<dyn FallbackHandler> =
+            Arc::new(ProxyFallback::new(Upstream::parse(&upstream).expect("url")));
+
+        // 1. Phase 2 enabled (`verifiers,metrics`): full worker lifecycle served natively in Rust.
+        let enabled_app = build_router(
+            AppState::new(read_service.clone())
+                .with_metrics_service(Some(metrics_svc.clone()))
+                .with_verifier_service(Some(verifier_ctrl.clone()))
+                .with_telemetry(router_telemetry.clone())
+                .with_fallback(Some(fallback.clone()))
+                .with_routes(
+                    [RouteGroup::Verifiers, RouteGroup::Metrics]
+                        .into_iter()
+                        .collect(),
+                ),
+        );
+
+        for (worker, token, duration_ms, expected_status) in [
+            ("w-e2e", "tok-verifier", 88, "QUEUED"),
+            ("w-e2e-replica", "tok-replica", 131, "DONE"),
+        ] {
+            let post = |uri: &str, body: serde_json::Value| {
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            };
+            let heartbeat = post(
+                "/api/verifiers/heartbeat",
+                serde_json::json!({
+                    "worker_id": worker, "backend": "lean", "worker_version": "2.14.0",
+                    "max_concurrency": 2, "capabilities": {"protocol_version": 2, "kinds": ["L1", "AXIOMS"]}
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), heartbeat).await;
+            assert_eq!(status, StatusCode::OK);
+            let hb: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(hb["worker_id"], worker);
+            assert_eq!(hb["ok"], true);
+            let claim = post(
+                "/api/verifiers/jobs/claim",
+                serde_json::json!({
+                    "worker_id": worker, "backend": "lean", "kinds": ["L1"], "classes": ["SHORT"]
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), claim).await;
+            assert_eq!(status, StatusCode::OK);
+            let claimed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(claimed["job"]["job_id"], "vj_e2e_1");
+            let complete = post(
+                "/api/verifiers/jobs/vj_e2e_1/complete",
+                serde_json::json!({
+                    "worker_id": worker, "lease_epoch": claimed["job"]["lease_epoch"], "artifact_sha256": "a".repeat(64),
+                    "result": {"ok": true, "guard_ok": true, "backend": "lean", "compiler_checked": true,
+                        "duration_ms": duration_ms, "peak_rss_mb": duration_ms + 100}
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), complete).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["ok"],
+                true
+            );
+            verifier_repo.seed_queue(|q| {
+                let job = &q.verification_jobs[0];
+                assert_eq!(job.status, expected_status);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(job.replicas.last().unwrap())
+                        .unwrap()["artifact_sha256"],
+                    "a".repeat(64)
+                );
+            });
+        }
+
+        // `/metrics` rejects verifier token with 403 and serves admin token with 200.
+        let verifier_metrics = Request::builder()
+            .uri("/metrics")
+            .header(header::AUTHORIZATION, "Bearer tok-verifier")
+            .body(Body::empty())
+            .expect("req");
+        let (status, _, _) = call(enabled_app.clone(), verifier_metrics).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let admin_metrics = Request::builder()
+            .uri("/metrics")
+            .header(header::AUTHORIZATION, "Bearer tok-admin")
+            .body(Body::empty())
+            .expect("req");
+        let (status, headers, body) = call(enabled_app, admin_metrics).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(pm_domain::PROMETHEUS_CONTENT_TYPE)
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("proofmesh_verification_jobs{memory_tier=\"8g\",status=\"QUEUED\"} 1")
+        );
+        assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 2"));
+        assert!(text.contains("proofmesh_rust_http_requests_total "));
+
+        // 2. Rollback: dropping `verifiers` forwards `/api/verifiers/heartbeat` to Python upstream.
+        let rolled_back_app = build_router(
+            AppState::new(read_service)
+                .with_metrics_service(Some(metrics_svc))
+                .with_verifier_service(Some(verifier_ctrl))
+                .with_telemetry(router_telemetry)
+                .with_fallback(Some(fallback))
+                .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
+        );
+        let hb_fallback = Request::builder()
+            .method("POST")
+            .uri("/api/verifiers/heartbeat")
+            .header(header::AUTHORIZATION, "Bearer tok-verifier")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"worker_id": "w-e2e", "backend": "lean"}).to_string(),
+            ))
+            .expect("hb fallback req");
+        let (status, headers, _) = call(rolled_back_app, hb_fallback).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers.get("x-upstream").and_then(|v| v.to_str().ok()),
+            Some("python")
+        );
+    }
+
+    #[tokio::test]
+    async fn background_reclaimer_reclaims_expired_job_and_shuts_down_gracefully() {
+        use pm_data::mock::MockVerificationJob;
+        use pm_router::RouterTelemetry;
+        use tokio::sync::watch;
+
+        use crate::background::{spawn_reclaimer_loop, BackgroundTasks, HostTelemetry};
+
+        let repo = pm_data::MockVerifierRepo::new();
+        repo.seed_queue(|q| {
+            q.verification_jobs.push(MockVerificationJob {
+                job_id: "vj_expired_bg".to_string(),
+                kind: "L1".to_string(),
+                backend: "lean".to_string(),
+                status: "CLAIMED".to_string(),
+                worker_id: Some("w-dead".to_string()),
+                lease_epoch: 1,
+                lease_expires_at: Some(1.0),
+                attempts: 1,
+                max_attempts: 3,
+                ..Default::default()
+            });
+        });
+
+        let telemetry = Arc::new(HostTelemetry::new(Arc::new(RouterTelemetry::new()), None));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = spawn_reclaimer_loop(
+            repo.clone(),
+            Duration::from_millis(20),
+            None,
+            telemetry.clone(),
+            shutdown_rx,
+        );
+        let tasks = BackgroundTasks::new(shutdown_tx, vec![handle]);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while telemetry.snapshot().reclaimed_items_total == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background reclaimer should reclaim expired job");
+
+        let snap = telemetry.snapshot();
+        assert!(snap.reclaim_leader_runs_total >= 1);
+        assert_eq!(snap.reclaimed_items_total, 1);
+
+        let mut reclaimed_status = String::new();
+        repo.seed_queue(|q| {
+            reclaimed_status = q.verification_jobs[0].status.clone();
+        });
+        assert_eq!(reclaimed_status, "QUEUED");
+
+        tokio::time::timeout(Duration::from_secs(2), tasks.shutdown())
+            .await
+            .expect("background reclaimer should shut down cleanly");
+    }
+
+    #[tokio::test]
+    async fn host_mcp_discovers_exploration_from_authenticated_fallback() {
+        use axum::http::header;
+        use pm_domain::ProverInstanceRecord;
+        use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
+        use pm_service::auth::{sha256_bearer, AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::mcp::McpConfig;
+        use pm_service::McpService;
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        struct ExplorationUpstream(AtomicU8);
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for ExplorationUpstream {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                let token = req.headers()[header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let encoding = if token == "Bearer pmx_scoped" {
+                    "gzip"
+                } else {
+                    "identity"
+                };
+                assert_eq!(req.headers()[header::ACCEPT_ENCODING], encoding);
+                let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rpc["method"], "tools/list");
+                let schema = json!({"type": "object", "required": ["work_id"]});
+                let tool = |name| json!({"name": name, "inputSchema": schema});
+                let tools = match token.as_str() {
+                    "Bearer pmx_scoped" => {
+                        vec![tool("list_exploration"), tool("publish_exploration")]
+                    }
+                    "Bearer planner-key" | "Bearer prover-key" => match self
+                        .0
+                        .load(Ordering::SeqCst)
+                    {
+                        0 => vec![tool("claim_node")],
+                        1 => vec![
+                            tool("claim_node"),
+                            tool("list_exploration"),
+                            tool("resolve_exploration"),
+                        ],
+                        2 => vec![
+                            tool("claim_next_exploration"),
+                            tool("delegate_exploration"),
+                            tool("upstream_only"),
+                        ],
+                        _ => return Response::builder().status(503).body(Body::empty()).unwrap(),
+                    },
+                    _ => panic!("unexpected upstream credential"),
+                };
+                Response::new(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": tools},
+                    })
+                    .to_string(),
+                ))
+            }
+        }
+
+        let mut tokens = StaticTokenConfig::default();
+        for (key, member, role) in [
+            ("planner-key", "Planner", "planner"),
+            ("prover-key", "Prover", "prover"),
+        ] {
+            tokens.members.insert(
+                key.into(),
+                StaticMember {
+                    member_id: member.into(),
+                    roles: vec![role.into()],
+                },
+            );
+        }
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        auth_repo.seed(|state| {
+            state.prover_instances.insert(
+                sha256_bearer("pm_inst_fixture"),
+                ProverInstanceRecord {
+                    member_id: "Prover".into(),
+                    agent_id: "Prover:1".into(),
+                    enabled: true,
+                    issuer_hash: Some(sha256_bearer("prover-key")),
+                    last_seen_at: Some(pm_router::now_seconds()),
+                    ..Default::default()
+                },
+            );
+        });
+        let auth = Arc::new(AuthService::new(auth_repo, tokens));
+        let mcp = Arc::new(McpService::new(
+            pm_data::MockNodeWriteRepo::new(),
+            McpConfig::default(),
+        ));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(auth, mcp, true));
+        let upstream = Arc::new(ExplorationUpstream(AtomicU8::new(0)));
+        let state = AppState::new(mock_registry_service(
+            Duration::ZERO,
+            HealthExtras {
+                l1_sandbox: "remote".into(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ))
+        .with_mcp_service(Some(host_mcp))
+        .with_routes(RouteGroup::ALL.into_iter().collect());
+        let app = build_router(state.clone().with_fallback(Some(upstream.clone())));
+        let list = |app, token| async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
+                ))
+                .unwrap();
+            let (status, _, body) = call(app, request).await;
+            assert_eq!(status, StatusCode::OK);
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["id"], "catalog");
+            reply["result"]["tools"].as_array().unwrap().clone()
+        };
+        let find =
+            |tools: Vec<Value>, name: &str| tools.into_iter().find(|tool| tool["name"] == name);
+
+        let disabled = list(app.clone(), "planner-key").await;
+        assert!(find(disabled.clone(), "claim_node").is_some());
+        assert!(find(disabled.clone(), "list_exploration").is_none());
+
+        upstream.0.store(1, Ordering::SeqCst);
+        let inbox = list(app.clone(), "planner-key").await;
+        assert!(find(inbox.clone(), "list_exploration").is_some());
+        assert!(find(inbox.clone(), "resolve_exploration").is_some());
+        assert!(find(inbox, "claim_next_exploration").is_none());
+
+        upstream.0.store(2, Ordering::SeqCst);
+        let planner = list(app.clone(), "planner-key").await;
+        assert_eq!(
+            find(planner.clone(), "claim_next_exploration").unwrap()["inputSchema"]["required"],
+            json!(["work_id"]),
+        );
+        assert!(find(planner.clone(), "delegate_exploration").is_some());
+        assert!(find(planner, "upstream_only").is_none());
+        let prover = list(app.clone(), "prover-key").await;
+        assert!(find(prover.clone(), "claim_next_exploration").is_some());
+        assert!(find(prover, "delegate_exploration").is_none());
+
+        let scoped = list(app.clone(), "pmx_scoped").await;
+        assert_eq!(scoped.len(), 2);
+        assert!(find(scoped, "list_exploration").is_some());
+        let instance = list(app.clone(), "pm_inst_fixture").await;
+        assert!(find(instance.clone(), "claim_node").is_some());
+        assert!(find(instance, "claim_next_exploration").is_none());
+
+        upstream.0.store(3, Ordering::SeqCst);
+        assert_eq!(list(app, "planner-key").await, disabled);
+        assert_eq!(list(build_router(state), "planner-key").await, disabled);
+    }
+
+    #[tokio::test]
+    async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
+        use axum::http::header;
+        use pm_data::mock::nodes::{MockProofNode, MockProofTask};
+        use pm_data::MockNodeWriteRepo;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{
+            build_router, AppState, FallbackHandler, McpControlService, PlannerControlService,
+        };
+        use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::{McpService, PlannerWriteService};
+
+        struct UpstreamEcho;
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for UpstreamEcho {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                let path = req.uri().path().to_string();
+                let bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("upstream body")
+                    .to_bytes();
+                Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-upstream", "python")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "path": path,
+                            "body": String::from_utf8_lossy(&bytes),
+                        })
+                        .to_string(),
+                    ))
+                    .expect("upstream echo")
+            }
+        }
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-ada".to_string(),
+            StaticMember {
+                member_id: "Ada".to_string(),
+                roles: vec!["prover".to_string()],
+            },
+        );
+        cfg.members.insert(
+            "tok-plan".to_string(),
+            StaticMember {
+                member_id: "PlanA".to_string(),
+                roles: vec!["planner".to_string()],
+            },
+        );
+
+        cfg.members.insert(
+            "tok-admin".to_string(),
+            StaticMember {
+                member_id: "Ops".to_string(),
+                roles: vec!["admin".to_string()],
+            },
+        );
+
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        let auth_svc = Arc::new(AuthService::new(auth_repo, cfg));
+
+        let node_repo = MockNodeWriteRepo::new();
+        node_repo.seed(|st| {
+            st.tasks.insert(
+                "task-1".to_string(),
+                MockProofTask {
+                    task_id: "task-1".to_string(),
+                    allowed_imports: vec!["Mathlib".into()],
+                    ..Default::default()
+                },
+            );
+            st.tasks.insert("pinned".into(), MockProofTask {
+                task_id: "pinned".into(),
+                trusted_module_versions: serde_json::json!({"modules":{"Custom.Frozen":{"signature_index_path":"not-loaded.json"}}}).to_string(),
+                ..Default::default()
+            });
+            st.nodes.insert(
+                "node-1".to_string(),
+                MockProofNode {
+                    node_id: "node-1".to_string(),
+                    task_id: "task-1".to_string(),
+                    statement: "theorem t : True".to_string(),
+                    status: "OPEN".to_string(),
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        let deployment = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_IMPORT_SIGNATURE_INDEX",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/signature-index.json"
+                ),
+            ),
+            (
+                "PROOFMESH_TOOLKIT_CATALOG",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/toolkit-catalog.json"
+                ),
+            ),
+        ]))
+        .expect("deployment configuration");
+        let mcp_svc = Arc::new(McpService::new(
+            node_repo,
+            load_mcp_config(&deployment).unwrap(),
+        ));
+        let host_mcp: Arc<dyn McpControlService> =
+            Arc::new(HostMcpService::new(auth_svc.clone(), mcp_svc, true));
+
+        let planner_repo = MockPlannerRepo::new();
+        let planner_svc = Arc::new(PlannerWriteService::new(planner_repo));
+        let host_planner: Arc<dyn PlannerControlService> =
+            Arc::new(HostPlannerService::new(auth_svc, planner_svc, "lean"));
+
+        let read_service: Arc<dyn ReadService> = mock_registry_service(
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        );
+
+        let app = build_router(
+            AppState::new(read_service)
+                .with_mcp_service(Some(host_mcp))
+                .with_planner_service(Some(host_planner))
+                .with_fallback(Some(Arc::new(UpstreamEcho)))
+                .with_routes(RouteGroup::ALL.into_iter().collect()),
+        );
+
+        for (name, args, expected) in [
+            (
+                "search_toolkit_catalog",
+                serde_json::json!({"query":"sieve"}),
+                "sieve-kit",
+            ),
+            (
+                "search_task_imports",
+                serde_json::json!({"task_id":"task-1", "query":"hostSignature"}),
+                "hostSignature",
+            ),
+        ] {
+            let req = Request::post("/mcp").header(header::AUTHORIZATION, "Bearer tok-ada")
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(serde_json::json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":args}
+                }).to_string())).unwrap();
+            let (status, _, body) = call(app.clone(), req).await;
+            assert_eq!(status, StatusCode::OK);
+            let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let payload: serde_json::Value =
+                serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(
+                payload["entries"][0]["id"]
+                    .as_str()
+                    .or_else(|| payload["signatures"][0]["name"].as_str()),
+                Some(expected)
+            );
+        }
+
+        for (name, token, args) in [
+            (
+                "get_task_overview",
+                "tok-plan",
+                serde_json::json!({"task_id":"task-1"}),
+            ),
+            (
+                "get_allowed_import_signatures",
+                "tok-ada",
+                serde_json::json!({"task_id":"pinned"}),
+            ),
+            (
+                "search_toolkit_catalog",
+                "tok-ada",
+                serde_json::json!({"task_id":"task-1", "query":"sieve"}),
+            ),
+        ] {
+            let req = Request::post("/mcp").header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(serde_json::json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":args}
+                }).to_string())).unwrap();
+            let (status, headers, _) = call(app.clone(), req).await;
+            assert_eq!(status, StatusCode::IM_A_TEAPOT, "{name}");
+            assert_eq!(headers["x-upstream"], "python");
+        }
+
+        // 1. Native MCP claim_node -> post_note -> list_notes -> verify_draft -> REST poll.
+        let claim_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "claim_node",
+                        "arguments": {"node_id": "node-1", "agent_id": "Ada:0"}
+                    }
+                })
+                .to_string(),
+            ))
+            .expect("claim req");
+        let (status, _, body) = call(app.clone(), claim_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let claim_rpc: serde_json::Value = serde_json::from_slice(&body).expect("rpc json");
+        assert_eq!(claim_rpc["result"]["isError"], false);
+        let claim_payload: serde_json::Value = serde_json::from_str(
+            claim_rpc["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("claim payload");
+        assert_eq!(claim_payload["node_id"], "node-1");
+        assert_eq!(claim_payload["lease_epoch"], 1);
+
+        // 2. REST POST /api/verification-jobs -> 202 + Location -> GET /api/verification-jobs/{id}.
+        let enqueue_req = Request::builder()
+            .method("POST")
+            .uri("/api/verification-jobs")
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "operation": "verify_draft",
+                    "node_id": "node-1",
+                    "agent_id": "Ada:0",
+                    "proof_body": "trivial"
+                })
+                .to_string(),
+            ))
+            .expect("enqueue req");
+        let (status, headers, body) = call(app.clone(), enqueue_req).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: serde_json::Value = serde_json::from_slice(&body).expect("job json");
+        let job_id = job["job_id"].as_str().expect("job_id");
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("/api/verification-jobs/{job_id}").as_str())
+        );
+
+        let poll_req = Request::builder()
+            .method("GET")
+            .uri(format!("/api/verification-jobs/{job_id}"))
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .body(Body::empty())
+            .expect("poll req");
+        let (status, _, body) = call(app.clone(), poll_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let polled: serde_json::Value = serde_json::from_slice(&body).expect("polled json");
+        assert_eq!(polled["job_id"], job_id);
+        assert_eq!(polled["status"], "QUEUED");
+
+        // 3. Cold-domain MCP tool (`list_exploration`) replays body to Python upstream.
+        let cold_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "list_exploration", "arguments": {"task_id": "task-1"}}
+                })
+                .to_string(),
+            ))
+            .expect("cold req");
+        let (status, headers, body) = call(app.clone(), cold_req).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers.get("x-upstream").and_then(|v| v.to_str().ok()),
+            Some("python")
+        );
+        let upstream_echo: serde_json::Value = serde_json::from_slice(&body).expect("echo json");
+        assert!(upstream_echo["body"]
+            .as_str()
+            .expect("body")
+            .contains("list_exploration"));
+
+        // 4. Planner create_task -> update_task_policy -> set_node_guidance & routing.
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .header(header::AUTHORIZATION, "Bearer tok-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "task_id": "T-e2e",
+                    "root_node_id": "N-e2e",
+                    "module_name": "Conjectures.Test.E2E",
+                    "frozen_statement": "theorem e2e : True",
+                    "priority": 25
+                })
+                .to_string(),
+            ))
+            .expect("create req");
+        let (status, _, body) = call(app.clone(), create_req).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created: serde_json::Value = serde_json::from_slice(&body).expect("created json");
+        assert_eq!(created["task_id"], "T-e2e");
+        assert_eq!(created["owner_planner"], "PlanA");
+
+        let policy_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks/T-e2e/policy")
+            .header(header::AUTHORIZATION, "Bearer tok-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"priority": 50, "tags": ["smoke"]}).to_string(),
+            ))
+            .expect("policy req");
+        let (status, _, body) = call(app.clone(), policy_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let policy_json: serde_json::Value = serde_json::from_slice(&body).expect("policy json");
+        assert_eq!(policy_json["priority"], 50);
+        assert_eq!(policy_json["tags"], serde_json::json!(["smoke"]));
+
+        let guidance_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks/T-e2e/nodes/N-e2e/guidance")
+            .header(header::AUTHORIZATION, "Bearer tok-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"guidance": "use trivial"}).to_string(),
+            ))
+            .expect("guidance req");
+        let (status, _, body) = call(app.clone(), guidance_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let guidance_json: serde_json::Value =
+            serde_json::from_slice(&body).expect("guidance json");
+        assert_eq!(guidance_json["planner_guidance"], "use trivial");
+
+        let catalogue = "/api/admin/goldbach/catalogue";
+        let catalogue_get = |token: Option<&str>| {
+            let mut request = Request::builder().uri(catalogue);
+            if let Some(token) = token {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            request.body(Body::empty()).unwrap()
+        };
+
+        // The ordinary task created above is excluded, leaving an empty JSON object.
+        let (status, _, body) = call(app.clone(), catalogue_get(Some("tok-host"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({})
+        );
+
+        let catalogue_post = |token: &str, payload: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(catalogue)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+        let (status, _, _) = call(
+            app.clone(),
+            catalogue_post(
+                "tok-host",
+                serde_json::json!({
+                    "task_id": "L-test",
+                    "root_node_id": "N-goldbach",
+                    "module_name": "Conjectures.Test.Goldbach",
+                    "frozen_statement": "theorem catalogue_test : True",
+                    "catalogue_paused": true,
+                    "dispatch_enabled": false,
+                    "priority": 25,
+                    "tags": ["smoke"]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("invalid"), StatusCode::UNAUTHORIZED),
+            (Some("tok-plan"), StatusCode::FORBIDDEN),
+            (Some("tok-ada"), StatusCode::FORBIDDEN),
+        ] {
+            let (status, _, body) = call(app.clone(), catalogue_get(token)).await;
+            assert_eq!(status, expected);
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(error.get("L-test").is_none());
+        }
+
+        for token in ["tok-admin", "tok-host"] {
+            let (status, headers, body) = call(app.clone(), catalogue_get(Some(token))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"L-test": {
+                    "root": "N-goldbach", "dispatch_enabled": false, "priority": 25,
+                    "catalogue_paused": true, "tags": ["smoke"]
+                }})
+            );
+        }
+
+        let (status, _, body) = call(
+            app.clone(),
+            catalogue_post("tok-host", serde_json::json!({"child_specs": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(echoed["body"], r#"{"child_specs":[]}"#);
+
+        for method in ["HEAD", "PUT"] {
+            let request = Request::builder()
+                .method(method)
+                .uri(catalogue)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, _) = call(app.clone(), request).await;
+            assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        }
+
+        let rolled_back_app = build_router(
+            AppState::new(mock_registry_service(
+                Duration::from_secs(2),
+                HealthExtras {
+                    l1_sandbox: "remote".to_string(),
+                    unsafe_host_l1: false,
+                    metacognition: false,
+                },
+            ))
+            .with_routes([RouteGroup::Runtime].into_iter().collect())
+            .with_fallback(Some(Arc::new(UpstreamEcho))),
+        );
+        let (status, _, _) = call(rolled_back_app, catalogue_get(Some("tok-host"))).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // Wrong task_id on node route -> 404.
+        let wrong_task_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks/T-other/nodes/N-e2e/guidance")
+            .header(header::AUTHORIZATION, "Bearer tok-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"guidance": "nope"}).to_string(),
+            ))
+            .expect("wrong task req");
+        let (status, _, _) = call(app, wrong_task_req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

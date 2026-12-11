@@ -1,17 +1,26 @@
-"""Host policy and short-lived grants for admitted verifier instances."""
+"""Host policy and short-lived grants for admitted verifier instances.
+
+The single-container model makes the verifier image itself the sandbox: the
+Worker runs inside the deployment's own image and the Host no longer maintains
+an image whitelist.  Admission therefore proves *environment facts* that the
+Worker can check in place -- the pinned Lean toolchain, the Lake manifest and
+compiled probes -- and derives the covered kinds (L1/AXIOMS/L2/CERTIFICATE)
+from the tier the Worker reports plus the probe evidence it returns.
+"""
 
 import hashlib
 import json
 import re
 import secrets
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
-
-from .updater import parse_semver
 
 
 SHA256 = re.compile(r"[a-f0-9]{64}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
+# Kept for the operator-only commands and remaining image tooling while the
+# execution layer migrates to in-place compilation.
 IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]{0,254}@sha256:[a-f0-9]{64}")
 TOOLCHAIN = re.compile(r"leanprover/lean4:v[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?")
 WORKER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -19,8 +28,44 @@ MEMBER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
 BASELINE_FIELDS = {"lean_toolchain": TOOLCHAIN, "lake_manifest_sha256": SHA256}
 PROJECT_REVISION = "project_revision"
 PROBE_MODULE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
-PROBES = ("mathlib", "grh", "community")
 MODULE_BUILD = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*@[a-f0-9]{64}")
+TIERS = ("basic", "heavy")
+# The image tier decides which job kinds an admitted Worker may take (REF-9).
+HEAVY_ONLY_KINDS = frozenset(("L2", "CERTIFICATE"))
+POLICY_FIELDS = frozenset(("baseline", "probes", "session_seconds"))
+# The four operator whitelist mechanisms (DEL-16) plus the image whitelist they
+# were derived from are gone: the deployment decides the image, the probes
+# decide the environment.  They stay *readable* for one release so an existing
+# policy file does not break on upgrade; the next major release rejects them.
+DEPRECATED_POLICY_FIELDS = {
+    "images": "the image whitelist was removed; the Worker image is the deployment environment",
+    "image_profiles": "image profiles were replaced by the Worker tier and the admission probes",
+    "image_profiles_version": "image profiles were replaced by the Worker tier and the admission probes",
+    "profiles": "image profiles were replaced by the Worker tier and the admission probes",
+    "worker_bindings": "worker bindings were removed; admission is granted from probe evidence",
+    "revoked_images": "image revocation was removed with the image whitelist",
+    "advanced_workers": "advanced worker overrides were removed; the tier and probes decide coverage",
+}
+# Legacy admission tiers are accepted for one release so a Host and a Worker can
+# be upgraded separately.  New Workers report basic/heavy only.
+LEGACY_TIERS = {"shared": "basic", "advanced": "heavy"}
+# One-time Host-issued admission challenges: the Worker has to compile the Host's
+# own probe, so a claimed tier can no longer be self-asserted or replayed.
+ADMISSION_CHALLENGE_TTL = 300
+CHALLENGE_EVIDENCE_KEYS = frozenset(
+    ("challenge_id", "nonce", "source_sha256", "ok", "compiler_checked", "reported_toolchain"))
+
+_WARNED: set[str] = set()
+
+
+def deprecation_warning(target, message):
+    """Report one deprecated setting once per process on stderr."""
+    if target in _WARNED:
+        return
+    _WARNED.add(target)
+    print(f"proofmesh: deprecation warning: {message} (removed in the next major release)",
+          file=sys.stderr)
+
 
 
 def validate_host_url(url, *, secure_for=None):
@@ -49,204 +94,240 @@ def parse_probes(value):
     if not isinstance(value, dict) or not value:
         raise ValueError("custom verifier probes must be a non-empty mapping of names to import lists")
     for name, imports in value.items():
-        if name == "kproof" or not WORKER.fullmatch(name):
+        if name in HEAVY_ONLY_KINDS or name == "kproof" or not WORKER.fullmatch(name):
             raise ValueError("invalid custom verifier probe name")
         if not _names(imports, PROBE_MODULE, "probe imports"):
             raise ValueError("custom verifier probes require at least one import")
     return value
 
 
+def normalize_tier(tier):
+    """Return basic/heavy, accepting the legacy shared/advanced names once."""
+    if not isinstance(tier, str):
+        raise PermissionError("verifier tier is not authorized")
+    tier = LEGACY_TIERS.get(tier, tier)
+    if tier not in TIERS:
+        raise PermissionError("verifier tier is not authorized")
+    return tier
+
+
+def required_probes(policy_probes, tier):
+    """Probe names the Host demands for one tier (REF-9)."""
+    required = set(policy_probes)
+    if normalize_tier(tier) == "heavy":
+        required |= HEAVY_ONLY_KINDS
+    return required
+
+
 class AdmissionPolicy:
     def __init__(self, path):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if (not isinstance(data, dict) or data.keys() - {"baseline", "images", "revoked_images",
-                                                        "advanced_workers", "session_seconds", "probes",
-                                                        "image_profiles", "profiles", "image_profiles_version", "worker_bindings"}
-                or not {"baseline", "images"} <= data.keys()):
-            raise ValueError("verifier policy requires baseline and images")
+        if not isinstance(data, dict):
+            raise ValueError("verifier policy requires a JSON object")
+        retired = sorted(data.keys() & DEPRECATED_POLICY_FIELDS.keys())
+        for field in retired:
+            deprecation_warning(
+                f"policy:{field}",
+                f"verifier policy field {field!r} is ignored: {DEPRECATED_POLICY_FIELDS[field]}")
+        unknown = data.keys() - POLICY_FIELDS - DEPRECATED_POLICY_FIELDS.keys()
+        if unknown:
+            raise ValueError("unsupported verifier policy fields: " + ", ".join(sorted(unknown)))
+        if not {"baseline", "probes"} <= data.keys():
+            raise ValueError("verifier policy requires baseline and probes")
         baseline = data["baseline"]
-        self.goldbach = "probes" not in data
-        fields = {**BASELINE_FIELDS, "goldbach_commit" if self.goldbach else PROJECT_REVISION: COMMIT}
+        fields = {**BASELINE_FIELDS, PROJECT_REVISION: COMMIT}
         if (not isinstance(baseline, dict) or baseline.keys() != fields.keys()
                 or any(not isinstance(baseline[key], str) or not pattern.fullmatch(baseline[key])
                        for key, pattern in fields.items())):
             raise ValueError("invalid verifier baseline")
         self.baseline = baseline
-        self.probes = None if self.goldbach else parse_probes(data["probes"])
-        self.baseline_id = fingerprint(baseline if self.goldbach else dict(baseline=baseline, probes=self.probes))
-        self.revoked = frozenset(image.partition("@")[2] for image in
-                                 _names(data.get("revoked_images", []), IMAGE, "revoked_images"))
-        self.images = frozenset(image for image in _names(data["images"], IMAGE, "images")
-                                if image.partition("@")[2] not in self.revoked)
-        raw_profiles = data.get("image_profiles", data.get("profiles", {}))
-        if not isinstance(raw_profiles, dict):
-            raise ValueError("image_profiles must be a mapping")
-        if raw_profiles and data.get("image_profiles_version") != 1:
-            raise ValueError("image_profiles requires image_profiles_version=1")
-        if "image_profiles_version" in data and type(data["image_profiles_version"]) is not int:
-            raise ValueError("invalid image_profiles_version")
-        if data.get("image_profiles_version", 1) != 1:
-            raise ValueError("unsupported image_profiles_version")
-        self.version = fingerprint(data)
-        self.image_profiles = {}
-        approved = _names(data["images"], IMAGE, "images")
-        for image, value in raw_profiles.items():
-            if (image not in approved or not isinstance(value, dict)
-                    or value.keys() != {"profile", "prewarmed_modules", "baseline_id"}):
-                raise ValueError("image_profiles must describe approved images")
-            profile = value["profile"]
-            if profile not in ("basic", "heavy"):
-                raise ValueError("image profile must be basic or heavy")
-            modules = _names(value["prewarmed_modules"], MODULE_BUILD, "prewarmed_modules")
-            if value["baseline_id"] != self.baseline_id:
-                raise ValueError("image profile baseline_id does not match policy baseline")
-            if image in self.images:
-                self.image_profiles[image] = dict(profile=profile, prewarmed_modules=tuple(sorted(modules)),
-                                                  baseline_id=self.baseline_id)
-        for image in self.images:
-            self.image_profiles.setdefault(image, dict(profile="basic", prewarmed_modules=(),
-                                                       baseline_id=self.baseline_id))
-        bindings = data.get("worker_bindings", {})
-        if not isinstance(bindings, dict):
-            raise ValueError("worker_bindings must be a mapping")
-        self.worker_bindings = {}
-        for worker, binding in bindings.items():
-            if (not isinstance(worker, str) or not WORKER.fullmatch(worker)
-                    or not isinstance(binding, dict) or not {"member_id", "image"} <= binding.keys()
-                    or binding.keys() - {"member_id", "image", "l2_image"}
-                    or not isinstance(binding["member_id"], str) or not MEMBER.fullmatch(binding["member_id"])
-                    or binding["image"] not in approved
-                    or binding.get("l2_image", binding["image"]) not in approved):
-                raise ValueError("invalid worker_bindings")
-            self.worker_bindings[worker] = dict(binding)
-        advanced = data.get("advanced_workers", {})
-        if not isinstance(advanced, dict) or any(not MEMBER.fullmatch(member) for member in advanced):
-            raise ValueError("invalid advanced verifier members")
-        if advanced and not self.goldbach:
-            raise ValueError("advanced_workers requires a Goldbach verifier policy")
-        self.advanced = {member: _names(workers, WORKER, "advanced_workers") for member, workers in advanced.items()}
+        self.probes = parse_probes(data["probes"])
+        self.baseline_id = fingerprint(dict(baseline=baseline, probes=self.probes))
         self.ttl = data.get("session_seconds", 3600)
         if type(self.ttl) is not int or not 60 <= self.ttl <= 86400:
             raise ValueError("session_seconds must be between 60 and 86400")
+        # Transitional attributes: the certificate layer still reads this version
+        # while the execution layer moves to tier/probe coverage.  The image
+        # whitelist and revocation set stay as inert metadata for one release.
+        self.version = fingerprint(data)
+        self.images = frozenset()
+        self.revoked = frozenset()
 
     def describe(self, member_id, worker_id=None):
-        allowed = self.advanced.get(member_id, ())
-        description = dict(baseline=self.baseline, baseline_id=self.baseline_id, images=sorted(self.images),
-                    advanced=worker_id in allowed if worker_id is not None else bool(allowed), session_seconds=self.ttl)
-        if self.probes is not None:
-            description["probes"] = self.probes
-        description["image_profiles"] = {image: dict(value, prewarmed_modules=list(value["prewarmed_modules"]))
-                                          for image, value in self.image_profiles.items()}
-        return description
-
-    def image_profile(self, image):
-        """Return the operator-authoritative profile for an approved image."""
-        if image not in self.images:
-            return None
-        return self.image_profiles[image]
+        return dict(baseline=self.baseline, baseline_id=self.baseline_id,
+                    probes=self.probes, session_seconds=self.ttl)
 
     def authorized_environment(self, worker_id, member_id, capabilities, *, kind="L1"):
-        """Derive coverage from an operator binding; live inventory only narrows it.
+        """Derive coverage from the reported tier and the live local inventory.
 
-        Legacy policies retain basic base-only eligibility. They never gain extension
-        coverage from a worker's self-reported image, profile or module list.
+        The probe evidence admits the environment; heartbeat inventory only
+        narrows what the Worker can actually serve.  A basic Worker never
+        covers L2 or certificate work (REF-9).
         """
+        if kind not in ("L1", "AXIOMS", "L2", "CERTIFICATE"):
+            raise ValueError("invalid verifier kind")
+        tier = capabilities.get("image_tier")
+        if tier not in TIERS:
+            return None
+        if kind in HEAVY_ONLY_KINDS and tier != "heavy":
+            return None
         field = "l2_modules" if kind == "L2" else "modules"
-        binding = self.worker_bindings.get(worker_id)
-        if binding is None:
-            return dict(profile="basic", modules=[], baseline_id=self.baseline_id, image=None)
-        if binding["member_id"] != member_id:
+        modules = capabilities.get(field)
+        if not isinstance(modules, list):
             return None
-        image = binding.get("l2_image", binding["image"]) if kind == "L2" else binding["image"]
-        manifest = self.image_profile(image)
-        if (manifest is None or capabilities.get(field + "_image") != image
-                or capabilities.get(field + "_baseline_id") != self.baseline_id):
+        live = capabilities.get("l2_module_builds" if kind == "L2" else "module_builds", ())
+        if not isinstance(live, (list, tuple)):
             return None
-        live = capabilities.get("l2_module_builds" if kind == "L2" else "module_builds", [])
-        names = capabilities.get(field, [])
-        if not isinstance(live, list) or not isinstance(names, list):
-            return None
-        available = sorted(ref for ref in manifest["prewarmed_modules"]
-                           if ref in live and ref.partition("@")[0] in names)
-        return dict(profile=manifest["profile"], modules=available,
-                    baseline_id=self.baseline_id, image=image)
+        # Coverage is expressed in audited build refs (``Module@sha256``): a Worker
+        # may only serve the exact builds its own inventory reported.
+        available = sorted({ref for ref in live
+                            if isinstance(ref, str) and ref.partition("@")[0] in modules})
+        return dict(profile=tier, modules=available,
+                    baseline_id=self.baseline_id, image=None)
 
     def has_current_grant(self, conn, member_id, worker_id, now):
-        grants = conn.execute("""SELECT image FROM verifier_admissions
+        grants = conn.execute("""SELECT 1 FROM verifier_admissions
             WHERE member_id=? AND worker_id=? AND baseline_id=? AND expires_at>?""",
                               (member_id, worker_id, self.baseline_id, now))
-        return any(grant["image"] in self.images for grant in grants)
+        return grants.fetchone() is not None
 
-    def challenge(self, conn, *, member_id, worker_id, baseline_id, image, now):
-        """Issue a short-lived, one-time re-admission challenge after a member circuit cooldown."""
+    def admission_probe(self, conn, *, member_id, worker_id, baseline_id, tier, now):
+        """Issue one one-time, Host-initiated admission challenge.
+
+        The challenge binds the grant request to this member, this Worker, the
+        approved baseline and the requested tier, and carries a probe the Worker
+        has to compile where it runs.  The Host compiles nothing itself: it only
+        accepts evidence stamped with the nonce it just issued, which makes a
+        self-asserted ``--tier heavy`` unrepeatable.
+        """
+        tier = normalize_tier(tier)
+        if baseline_id != self.baseline_id:
+            raise PermissionError("verifier baseline is not approved")
+        worker = conn.execute("SELECT member_id,backend FROM verifier_workers WHERE worker_id=?",
+                              (worker_id,)).fetchone()
+        if worker is None or worker["member_id"] != member_id or worker["backend"] != "lean":
+            raise PermissionError("Lean worker must register before admission")
+        challenge_id = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(32)
+        declaration = "proofMeshAdmission_" + digest(nonce.encode())[:16]
+        imports = sorted({module for modules in self.probes.values() for module in modules})
+        source = "".join(f"import {module}\n" for module in imports) + f"\ntheorem {declaration} : True := by trivial\n"
+        probe = dict(source=source, source_sha256=digest(source.encode()), declaration=declaration,
+                     allowed_imports=imports)
+        expires_at = now + ADMISSION_CHALLENGE_TTL
+        conn.execute("DELETE FROM verifier_admission_challenges WHERE expires_at<=?", (now,))
+        conn.execute("""INSERT INTO verifier_admission_challenges(
+            challenge_id,nonce,member_id,worker_id,baseline_id,tier,probe,expires_at,consumed_at)
+            VALUES(?,?,?,?,?,?,?,?,NULL)""",
+                     (challenge_id, nonce, member_id, worker_id, baseline_id, tier, json.dumps(probe), expires_at))
+        return dict(challenge_id=challenge_id, nonce=nonce, tier=tier, baseline_id=baseline_id,
+                    expires_at=expires_at, probe=probe)
+
+    def _consume_admission_challenge(self, conn, challenge, *, member_id, worker_id, tier, baseline_id, now):
+        """Validate and burn the Host-issued challenge carried by an admission request."""
+        if not isinstance(challenge, dict) or set(challenge) != CHALLENGE_EVIDENCE_KEYS:
+            raise PermissionError("verifier admission requires the Host-issued challenge evidence")
+        row = conn.execute("SELECT * FROM verifier_admission_challenges WHERE challenge_id=?",
+                           (challenge["challenge_id"],)).fetchone()
+        if row is None or row["consumed_at"] is not None:
+            raise PermissionError("verifier admission challenge is unknown or already used")
+        if (row["member_id"], row["worker_id"]) != (member_id, worker_id):
+            raise PermissionError("verifier admission challenge was issued to another Worker")
+        if (row["baseline_id"], row["tier"]) != (baseline_id, tier):
+            raise PermissionError("verifier admission challenge is bound to another baseline or tier")
+        if not now < row["expires_at"]:
+            raise PermissionError("verifier admission challenge has expired")
+        if challenge["nonce"] != row["nonce"]:
+            raise PermissionError("verifier admission challenge nonce does not match")
+        probe = json.loads(row["probe"])
+        if challenge["source_sha256"] != probe.get("source_sha256"):
+            raise PermissionError("verifier admission challenge probe does not match the issued source")
+        if challenge["ok"] is not True or challenge["compiler_checked"] is not True:
+            raise PermissionError("verifier admission challenge probe did not compile")
+        if challenge["reported_toolchain"] != self.baseline["lean_toolchain"]:
+            raise PermissionError("verifier admission challenge reported another Lean toolchain")
+        conn.execute("UPDATE verifier_admission_challenges SET consumed_at=? WHERE challenge_id=?",
+                     (now, row["challenge_id"]))
+
+    def challenge(self, conn, *, member_id, worker_id, baseline_id, image=None, now):
+        """Issue a short-lived, one-time re-admission challenge after a member circuit cooldown.
+
+        The nonce binds the fresh compile to this member's circuit.  ``image``
+        is accepted for the still-unmigrated HTTP route and ignored: admission
+        no longer depends on an image digest.
+        """
         circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
         if not circuit or not circuit["probe_pending"] or now < (circuit["cooldown_until"] or 0):
             return None
         nonce = secrets.token_urlsafe(32)
         declaration = "proofMeshAdmission_" + digest(nonce.encode())[:16]
-        imports = (["Mathlib", "Main", "Statements", "Conjectures.Demo.ProofMeshBaseline"] if self.goldbach
-                   else sorted({module for modules in self.probes.values() for module in modules}))
+        imports = sorted({module for modules in self.probes.values() for module in modules})
         source = "".join(f"import {module}\n" for module in imports) + f"\ntheorem {declaration} : True := by trivial\n"
         probe = dict(source=source, source_sha256=digest(source.encode()), declaration=declaration,
-                     image=image, baseline_id=baseline_id, allowed_imports=imports)
-        challenge_hash = digest(json.dumps([nonce, member_id, circuit["tripped_at"], baseline_id, image]).encode())
+                     baseline_id=baseline_id, allowed_imports=imports)
+        challenge_hash = digest(json.dumps([nonce, member_id, circuit["tripped_at"], baseline_id]).encode())
         conn.execute("""UPDATE verifier_member_circuits SET challenge_id=?,challenge_hash=?,challenge_expires_at=?,
             challenge_probe=? WHERE member_id=?""", (nonce, challenge_hash, now + 300, json.dumps(probe), member_id))
         return dict(challenge_id=nonce, challenge_expires_at=now + 300, probe=probe)
 
-    def issue(self, conn, *, member_id, worker_id, tier, baseline_id, image, probes, now, challenge_id=None):
+    @staticmethod
+    def _check_probes(probes, required):
+        if not isinstance(probes, dict) or not required <= probes.keys():
+            return False
+        return all(probes[name] is True for name in required)
+
+    def _challenge_evidence(self, circuit, challenge_id, probes, baseline_id):
+        if not isinstance(challenge_id, str) or challenge_id != circuit["challenge_id"]:
+            return False
+        expected = digest(json.dumps([challenge_id, circuit["member_id"], circuit["tripped_at"], baseline_id]).encode())
+        if expected != circuit["challenge_hash"]:
+            return False
+        try:
+            probe = json.loads(circuit["challenge_probe"] or "{}")
+        except (TypeError, ValueError):
+            probe = {}
+        evidence_keys = {"nonce", "source_sha256", "ok", "compiler_checked", "execution_class"}
+        return (isinstance(probes, dict) and set(probes) == evidence_keys
+                and probes["nonce"] == challenge_id
+                and probes["source_sha256"] == probe.get("source_sha256")
+                and probes["ok"] is True and probes["compiler_checked"] is True
+                and probes["execution_class"] is None)
+
+    def _clear_circuit(self, conn, member_id):
+        conn.execute("""UPDATE verifier_member_circuits SET probe_pending=0,confirmed_divergences=0,
+            cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]',env_faults='[]',
+            challenge_id=NULL,challenge_hash=NULL,challenge_expires_at=NULL,challenge_probe=NULL WHERE member_id=?""",
+                     (member_id,))
+        conn.execute("""UPDATE verifier_consistency SET probe_pending=0,confirmed_divergences=0,
+            cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]' WHERE member_id=?""", (member_id,))
+
+    def issue(self, conn, *, member_id, worker_id, tier, baseline_id, probes, now, challenge=None,
+              challenge_id=None, image=None):
         if not member_id:
             raise PermissionError("admission requires a member-scoped verifier token")
-        if tier not in ("shared", "advanced") or (tier == "advanced" and worker_id not in self.advanced.get(member_id, ())):
-            raise PermissionError("verifier tier is not authorized")
-        if baseline_id != self.baseline_id or not isinstance(image, str) or image not in self.images:
-            raise PermissionError("verifier baseline or image is not approved")
-        required = set(PROBES if self.goldbach else self.probes) | ({"kproof"} if tier == "advanced" else set())
-        owner = conn.execute("SELECT member_id,backend,worker_version FROM verifier_workers WHERE worker_id=?",
+        tier = normalize_tier(tier)
+        if baseline_id != self.baseline_id:
+            raise PermissionError("verifier baseline is not approved")
+        owner = conn.execute("SELECT member_id,backend FROM verifier_workers WHERE worker_id=?",
                              (worker_id,)).fetchone()
-        if (owner is None or owner["member_id"] != member_id or owner["backend"] != "lean"
-                or (parse_semver(owner["worker_version"]) or ()) < (2, 10, 0)):
+        if owner is None or owner["member_id"] != member_id or owner["backend"] != "lean":
             raise PermissionError("Lean worker must register before admission")
-        if tier == "shared":
-            circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
-            if circuit and circuit["cooldown_until"] is not None:
-                if now < circuit["cooldown_until"]:
-                    raise PermissionError("shared verifier circuit cooldown has not expired")
-                if circuit["probe_pending"]:
-                    expected = digest(json.dumps([challenge_id, member_id, circuit["tripped_at"], baseline_id, image]).encode())
-                    if (not isinstance(challenge_id, str) or challenge_id != circuit["challenge_id"]
-                            or expected != circuit["challenge_hash"]
-                            or now >= (circuit["challenge_expires_at"] or 0)):
-                        raise PermissionError("a valid fresh Host admission challenge is required after circuit cooldown")
-                    try:
-                        probe = json.loads(circuit["challenge_probe"] or "{}")
-                    except (TypeError, ValueError):
-                        probe = {}
-                    evidence_keys = {"nonce", "source_sha256", "registry_image", "image_id", "ok", "compiler_checked",
-                                     "execution_class", "diagnostic_sha256"}
-                    if (not isinstance(probes, dict) or set(probes) != evidence_keys
-                            or probes["nonce"] != challenge_id
-                            or probes["source_sha256"] != probe.get("source_sha256")
-                            or probes["registry_image"] != image
-                            or not isinstance(probes["image_id"], str)
-                            or not re.fullmatch(r"sha256:[a-f0-9]{64}", probes["image_id"])
-                            or probes["ok"] is not True or probes["compiler_checked"] is not True
-                            or probes["execution_class"] is not None
-                            or probes["diagnostic_sha256"] != digest(b"")):
-                        raise PermissionError("valid challenge-bound compiler probe evidence is required")
-                    conn.execute("""UPDATE verifier_member_circuits SET probe_pending=0,confirmed_divergences=0,
-                        cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]',env_faults='[]',
-                        challenge_id=NULL,challenge_hash=NULL,challenge_expires_at=NULL,challenge_probe=NULL WHERE member_id=?""", (member_id,))
-                    conn.execute("""UPDATE verifier_consistency SET probe_pending=0,confirmed_divergences=0,
-                        cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]' WHERE member_id=?""", (member_id,))
-                else:
-                    if not isinstance(probes, dict) or probes.keys() != required or any(value is not True for value in probes.values()):
-                        raise ValueError("required verifier probes did not pass")
-            elif not isinstance(probes, dict) or probes.keys() != required or any(value is not True for value in probes.values()):
-                raise ValueError("required verifier probes did not pass")
-        else:
-            if not isinstance(probes, dict) or probes.keys() != required or any(value is not True for value in probes.values()):
-                raise ValueError("required verifier probes did not pass")
+        required = required_probes(self.probes, tier)
+        self._consume_admission_challenge(conn, challenge, member_id=member_id, worker_id=worker_id,
+                                          tier=tier, baseline_id=baseline_id, now=now)
+        circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
+        if circuit and circuit["cooldown_until"] is not None:
+            if now < circuit["cooldown_until"]:
+                raise PermissionError("shared verifier circuit cooldown has not expired")
+            if not (circuit["probe_pending"] and self._challenge_evidence(circuit, challenge_id, probes, baseline_id)
+                    and now < (circuit["challenge_expires_at"] or 0)):
+                # A fresh full probe round is the replacement for a stale nonce:
+                # the Worker proves the environment again instead of being locked out.
+                if not self._check_probes(probes, required):
+                    raise ValueError("required verifier probes did not pass")
+            self._clear_circuit(conn, member_id)
+        elif not self._check_probes(probes, required):
+            raise ValueError("required verifier probes did not pass")
         session = secrets.token_urlsafe(32)
         expires = now + self.ttl
         conn.execute("""DELETE FROM verifier_admissions WHERE expires_at<=? OR (
@@ -255,10 +336,10 @@ class AdmissionPolicy:
             ) AND NOT EXISTS (
                 SELECT 1 FROM certificate_jobs WHERE status='CLAIMED' AND worker_admission=verifier_admissions.token_hash
             ))""", (now, member_id, worker_id))
-        conn.execute("""INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,image,expires_at)
-                        VALUES(?,?,?,?,?,?,?)""",
-                     (digest(session.encode()), member_id, worker_id, tier, baseline_id, image, expires))
-        return dict(session=session, expires_at=expires, server_time=now)
+        conn.execute("""INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,expires_at)
+                        VALUES(?,?,?,?,?,?)""",
+                     (digest(session.encode()), member_id, worker_id, tier, baseline_id, expires))
+        return dict(session=session, expires_at=expires, server_time=now, tier=tier)
 
     def authorize(self, conn, session, member_id, worker_id, now, *, claiming=False, advanced=False):
         if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", session) or not member_id:
@@ -267,8 +348,8 @@ class AdmissionPolicy:
         row = conn.execute("""SELECT * FROM verifier_admissions
                              WHERE token_hash=? AND member_id=? AND worker_id=? AND expires_at>?""",
                            (key, member_id, worker_id, now)).fetchone()
-        if (row is None or row["image"].partition("@")[2] in self.revoked
-                or claiming and (row["baseline_id"] != self.baseline_id or row["image"] not in self.images)
-                or advanced and (row["tier"] != "advanced" or worker_id not in self.advanced.get(member_id, ()))):
+        if (row is None
+                or claiming and row["baseline_id"] != self.baseline_id
+                or advanced and row["tier"] != "heavy"):
             raise PermissionError("verifier admission session is expired or unauthorized")
         return row

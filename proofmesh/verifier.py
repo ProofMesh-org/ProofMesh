@@ -1,17 +1,23 @@
-"""Static checks, local Lean compilation, and opt-in container preflight."""
+"""Static checks, in-process Lean compilation and opt-in local sandboxing.
+
+The Worker runs inside the verifier image, so the container is the sandbox: L1, L2,
+certificate export and admission probes all execute ``lake env lean`` in this process
+instead of spawning sibling containers. Only the bare-metal path can still wrap a
+compile in ``bwrap``/``systemd-run``; that path never uses Docker.
+"""
 
 import hashlib
 import logging
+import math
 import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
-import threading
 import tempfile
+import threading
 import time
-import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -19,46 +25,42 @@ from functools import lru_cache
 from pathlib import Path
 
 from .capacity import Capacity, CompileLock, sample_memory
-from .guard import (_IMPORT_LINE_RE, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
+from .guard import (check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
                     signature_present, visible_source)
 from .local_config import build_lean_env, find_lake_in_dir
+from .timeouts import configured_timeout
+from .verifier_contract import (DECLARATION_NAME, EXECUTION_CLASSES, FAILURE_ORIGINS, LEAN_DIAGNOSTIC_HEADER, OLEAN_PATH,
+                                LEAN_ERROR, LEGACY_TEMP_CANDIDATE, LEAN_OPTIONS, MAX_DIAGNOSTIC_CHARS,
+                                MISSING_OBJECT, NO_VERIFIER_CAPACITY, RESULT_EXECUTION_FIELDS,
+                                RESULT_FAILURE_FIELDS, RESULT_TIMING_FIELDS, STANDARD_AXIOMS,
+                                UNREADABLE_OBJECT, VerificationChecks, VerifyResult, _diagnostic_paths,
+                                _legacy_truncated_warnings, apply_execution_class,
+                                capture_diagnostic_paths, dependency_object_failure,
+                                direct_import_missing_object, is_proof_diagnostic, lean_error_context,
+                                prepare_source, resolve_audit_target)
 
-RESULT_TIMING_FIELDS = ("queue_wait_ms", "container_startup_ms", "lean_compile_ms")
-RESULT_EXECUTION_FIELDS = (
-    "execution_class",
-    "retryable",
-    "counts_toward_job_outcome",
-    "suggested_action",
-    "resource_limits",
-)
-RESULT_FAILURE_FIELDS = ("failure_stage", "failure_source")
-FAILURE_ORIGINS = {"dependency_load": "lean_object", "launcher": "lake"}
-NO_VERIFIER_CAPACITY = "No verifier capacity: worker environment fault"
-EXECUTION_CLASSES = ("LEAN_DIAG", "RESOURCE_LIMIT", "ENV_FAULT", "TRANSPORT")
-STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
-LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
-DECLARATION_NAME = r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*"
 BENCHMARK_SCOPE = "ProofMeshBenchmarkCandidate"
 BENCHMARK_CONTRACT = "ProofMeshBenchmarkContract"
 MAX_BENCHMARK_LOG_BYTES = 1024 * 1024
-MAX_DIAGNOSTIC_CHARS = 4096
 LEAN_START_MARKER = "ProofMeshBenchmarkLeanStarted"
 _overlay_paths = ContextVar("lean_overlay_paths", default=())
 _overlay_image = ContextVar("lean_overlay_image", default=None)
 
 
-_diagnostic_paths = ContextVar("lean_diagnostic_paths", default=None)
 _compile_evidence = ContextVar("lean_compile_evidence", default=None)
+_resource_evidence = ContextVar("lean_resource_evidence", default=None)
 
 
 @contextmanager
-def capture_diagnostic_paths():
-    paths = set()
-    token = _diagnostic_paths.set(paths)
+def capture_resource_evidence():
+    """Collect per-compile cgroup counters without widening the compiler signature."""
+    evidence = {}
+    token = _resource_evidence.set(evidence)
     try:
-        yield paths
+        yield evidence
     finally:
-        _diagnostic_paths.reset(token)
+        _resource_evidence.reset(token)
 
 
 @contextmanager
@@ -88,132 +90,6 @@ def compile_lease(cancelled, remaining_seconds=None):
         _worker_lease.reset(token)
 
 
-def resolve_audit_target(source, signature, *, backend, l2, allow_sorry, target_module, audit_target):
-    """Resolve the effective axiom-audit declaration identically for local and remote checks."""
-    if l2 and target_module:
-        audit_target = target_module
-    errors = []
-    if (backend == "lean" or l2) and not allow_sorry and audit_target is None:
-        declaration = re.match(r"theorem ([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*)(?=\s)", signature or "")
-        if declaration:
-            audit_target = declaration[1]
-            if audit_target == "goal":
-                visible = visible_source(source)
-                matches = re.findall(r"^\s*namespace\s+(ProofMesh\.Node_[A-Za-z0-9_]+)\s*$", visible or "", re.M)
-                if len(matches) == 1:
-                    audit_target = f"{matches[0]}.goal"
-                elif len(matches) > 1:
-                    errors.append("ambiguous ProofMesh.Node namespace; pass explicit audit_target")
-        else:
-            errors.append("strict verification requires an audit target or a frozen theorem signature")
-    return audit_target, errors
-
-
-@dataclass
-class VerifyResult:
-    ok: bool
-    guard_ok: bool
-    errors: list[str]
-    lean_error_digest: str
-    verifiable_fact: str
-    duration_ms: int
-    peak_rss_mb: float | None
-    backend: str
-    compiler_checked: bool
-    diagnostic: str = ""
-    queue_wait_ms: int | None = None
-    container_startup_ms: int | None = None
-    lean_compile_ms: int | None = None
-    # A host-only routing outcome, outside the serialized compiler verdict.
-    environment_unavailable = False
-    verification_pending = False
-    # Execution-axis classification is assigned by the Host or local verifier. It is
-    # deliberately separate from ``failure_class``, which describes the mathematical
-    # reason a contributor chose to change approach.
-    execution_class: str | None = None
-    retryable: bool = False
-    counts_toward_job_outcome: bool = True
-    suggested_action: str = ""
-    resource_limits: dict | None = None
-    failure_stage: str | None = None
-    failure_source: str | None = None
-    cache_hit: bool = False
-
-    @classmethod
-    def failure(cls, backend, message):
-        return cls(False, True, [message], message[:300], "", 0, None, backend, False, message)
-
-    def receipt(self, *, provenance=False):
-        payload = asdict(self)
-        if not provenance:
-            # These receipts are also read by an older Host after a rollback.
-            for field in RESULT_FAILURE_FIELDS:
-                del payload[field]
-        return payload
-
-
-LEAN_ERROR = re.compile(r"^(?:([^\r\n]+?\.lean):(\d+):\d+: )?error: ?([^\r\n]*)\r?$", re.M)
-LEAN_DIAGNOSTIC_HEADER = re.compile(
-    r"^(?:([^\r\n]+?\.lean):(\d{1,9}):\d+: )?(error|warning|info)(?=[: (])", re.M,
-)
-LEGACY_TEMP_CANDIDATE = re.compile(
-    r"(?:/(?:tmp|var/tmp)|/(?:private/)?var/folders/[^/]+/[^/]+/T|[a-z]:/.+/temp)"
-    r"/tmp[a-z0-9_]{8}/Proof\.lean", re.I,
-)
-OLEAN_PATH = r"[^'\r\n]+\.olean(?:\.(?:private|server))?"
-MISSING_OBJECT = re.compile(rf"object file '({OLEAN_PATH})' of module ({DECLARATION_NAME}) does not exist")
-UNREADABLE_OBJECT = re.compile(rf"(?:failed|unable|cannot) to (?:read|open|load|map) file '({OLEAN_PATH})'[,:] .+")
-
-
-def lean_error_context(diagnostic, source):
-    """Lean reports import failures before elaborating the first command."""
-    errors = list(LEAN_ERROR.finditer(diagnostic.removeprefix("verifier dependency missing: ")))
-    imports = {}
-    if source is not None:
-        for line_no, line in enumerate((visible_source(source) or "").splitlines(), 1):
-            if match := _IMPORT_LINE_RE.fullmatch(line):
-                imports[line_no] = match[1]
-            elif line.strip():
-                break
-        for error in errors:
-            if error[2] and is_proof_diagnostic(error) and int(error[2]) not in imports:
-                return error, imports, True
-    return errors[0] if errors else None, imports, False
-
-
-def is_proof_diagnostic(error):
-    return error[1].replace("\\", "/").rsplit("/", 1)[-1].lower() == "proof.lean"
-
-
-def dependency_object_failure(error, imports, in_body):
-    if not error or in_body or (error[2] and (not is_proof_diagnostic(error) or int(error[2]) not in imports)):
-        return False
-    missing = MISSING_OBJECT.fullmatch(error[3])
-    match = missing or UNREADABLE_OBJECT.fullmatch(error[3])
-    if not match:
-        return False
-    path = match[1].replace("\\", "/").removesuffix(".private").removesuffix(".server")
-    # Accept a direct import's object, or an object in a compiler search root
-    # (including transitive dependencies). The remote Host cannot stat worker paths.
-    if missing and not ("/" + path).endswith("/" + missing[2].replace(".", "/") + ".olean"):
-        return False
-    return (bool(re.search(r"/(?:lib/lean|overlays/[0-9a-f]+)(?:/[^/]+)+\.olean$", path))
-            or any(("/" + path).endswith("/" + module.replace(".", "/") + ".olean")
-                   for module in imports.values()))
-
-
-def direct_import_missing_object(error, imports, in_body):
-    """Return the module only when Lean names an object for a direct source import."""
-    if not error or in_body or not error[2] or int(error[2]) not in imports:
-        return None
-    missing = MISSING_OBJECT.fullmatch(error[3])
-    if missing is None or missing[2] != imports[int(error[2])]:
-        return None
-    if missing[1].endswith((".olean.private", ".olean.server")):
-        return None
-    return missing[2]
-
-
 def missing_object_root(path, module):
     """Map a missing module object to its top-level package object."""
     normalized = path.replace("\\", "/").removesuffix(".private").removesuffix(".server")
@@ -225,152 +101,10 @@ def missing_object_root(path, module):
     return f"{library}{marker}{root}.olean"
 
 
-def root_package_built(path, module, *, docker=False, image=None):
-    """Check the package root in the same filesystem namespace as the compiler."""
+def root_package_built(path, module):
+    """Check the package root in the compiler's own (local) filesystem namespace."""
     root = missing_object_root(path, module)
-    if root is None:
-        return False
-    if not docker:
-        return Path(root).is_file()
-    if not image:
-        return False
-    try:
-        checked = subprocess.run(
-            ["docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
-             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "1000:1000",
-             "--entrypoint", "sh", image, "-c", 'test -f "$1"', "proofmesh-root", root],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return checked.returncode == 0
-
-
-def apply_execution_class(result, *, force=False, source=None):
-    """Attach the server-owned execution classification to a verification result."""
-    if result.ok:
-        result.execution_class = None
-        result.retryable = False
-        result.counts_toward_job_outcome = True
-        result.suggested_action = ""
-        result.failure_stage = result.failure_source = None
-        return result
-
-    classified = result.execution_class is not None and not force
-    if classified and (result.execution_class != "ENV_FAULT" or result.failure_stage or source is None):
-        return result
-
-    diagnostic = result.diagnostic or "\n".join(result.errors) or result.lean_error_digest
-    error, imports, in_body = lean_error_context(diagnostic, source)
-    if (in_body and int(error[2]) <= len(source.splitlines())
-            and diagnostic.startswith("verifier dependency missing: ")):
-        # v2.12.0 could suppress compiler evidence based on the text of a body diagnostic.
-        result.compiler_checked = True
-    text = "\n".join([result.diagnostic or "", result.lean_error_digest or "", *result.errors]).lower()
-    package_dirs = {part.lower() for part in re.findall(
-        r"/packages/([^/\s']+)/\.lake/build/lib/lean", text)}
-    missing_modules = {part.lower() for part in re.findall(
-        r"no directory '([^']+)' or file '\1\.olean' in the search path entries", text)}
-    unknown_import = bool(error and not in_body and re.fullmatch(r"unknown module prefix '[^']+'", error[3]))
-    unbuilt_dependency = unknown_import and bool(package_dirs & missing_modules)
-    if dependency_object_failure(error, imports, in_body):
-        result.failure_stage = "dependency_load"
-    elif not result.compiler_checked and re.search(r"^error: .*\blake(?:file\.(?:lean|toml)|-manifest\.json)\b", text, re.M):
-        result.failure_stage = "launcher"
-    result.failure_source = FAILURE_ORIGINS.get(result.failure_stage)
-    retryable = False
-    recovered_warning = False
-    cgroup_oom = (result.resource_limits or {}).get("compile_cgroup_oom_kill")
-    resource_failure = (re.search(r"\boom\b|\bexit(?:ed(?: with)?(?: code| status)?| code| status)?[ :=]+(?:124|137|143)\b", text)
-                        or any(marker in text for marker in (
-                            "out of memory", "oomkilled", "cgroup kill", "killed by cgroup", "memory limit",
-                            "resource limit", "exceeded its sandbox time budget", "timed out after",
-                            "timeout expired", "time limit exceeded", "resourcelimit")))
-    if not result.guard_ok or (in_body and result.compiler_checked and not result.failure_stage and not cgroup_oom):
-        execution_class = "LEAN_DIAG"
-        action = "Revise the Lean proof using the attached compiler diagnostic."
-    elif cgroup_oom or resource_failure or (not result.compiler_checked and result.execution_class == "RESOURCE_LIMIT"):
-        execution_class = "RESOURCE_LIMIT"
-        retryable = True
-        action = "Retry on a larger verifier tier, or split and simplify the proof."
-    elif result.failure_stage:
-        execution_class = "ENV_FAULT"
-        retryable = True
-        action = "Retry on another verifier worker; this attempt is an environment fault."
-    elif (not result.compiler_checked and result.execution_class == "TRANSPORT") or any(marker in text for marker in (
-            "http 499", "http error 499", "connection reset", "connection refused",
-            "connection aborted", "broken pipe", "transport error", "transport failure",
-            "remote end closed", "remote verifier closed", "remote verification timed out",
-            "verification lease revoked", "no verifier completed job in time")):
-        execution_class = "TRANSPORT"
-        retryable = True
-        action = "Retry the same request after a short backoff."
-    elif any(marker in text for marker in (
-            "no space left on device", "errno 28", "no such image", "image not found", "cannot connect to the docker daemon",
-            "missing verifier executable", "launcher exited without observable lean execution",
-            "no online verifier supports", "no compatible online",
-            "configured verifier image is not allowed",
-            "remote l2 is disabled", "module build failed",
-            "missing or malformed lean axiom report", "toolkit preflight did not complete")) or unbuilt_dependency or (
-                not result.compiler_checked and any(marker in text for marker in (
-                    "verifier dependency missing:", "unknown module prefix", ".olean", "lakefile",
-                    "lake-manifest.json", "manifest unknown", "docker: error", "permission denied",
-                    "no such file or directory", "failed to launch", "compiler process exited with code"))):
-        execution_class = "ENV_FAULT"
-        retryable = True
-        action = "Retry on another verifier worker; this attempt is an environment fault."
-    elif (result.compiler_checked or result.backend == "mock"
-          or (recovered_warning := _legacy_truncated_warnings(result, source, imports))):
-        execution_class = "LEAN_DIAG"
-        action = "Revise the Lean proof using the attached compiler diagnostic."
-    else:
-        # Older clients do not carry execution-stage evidence beyond this flag.
-        execution_class = "ENV_FAULT"
-        retryable = True
-        action = "Retry on another verifier worker; the compiler did not produce a verdict."
-
-    if classified and not recovered_warning:
-        return result
-    result.compiler_checked = result.compiler_checked or recovered_warning
-    result.execution_class = execution_class
-    result.retryable = retryable
-    result.counts_toward_job_outcome = execution_class == "LEAN_DIAG"
-    result.suggested_action = action
-    if not result.counts_toward_job_outcome:
-        result.verifiable_fact = ""
-    return result
-
-
-def _legacy_truncated_warnings(result, source, imports):
-    """Recognize the 2.12–2.14 receipt format using the leased source."""
-    if source is None or result.execution_class not in (None, "ENV_FAULT") or result.failure_source:
-        return False
-    fields = (result.diagnostic, *result.errors)
-    capped = next((field for field in fields if len(field) == MAX_DIAGNOSTIC_CHARS), "")
-    first = LEAN_DIAGNOSTIC_HEADER.match(capped)
-    if not first or not first[1] or any(field and not LEAN_DIAGNOSTIC_HEADER.match(field) for field in fields):
-        return False
-    path = first[1].replace("\\", "/")
-    if path.lower() not in {"proof.lean", "/proof.lean", "/tmp/proof.lean"} and not LEGACY_TEMP_CANDIDATE.fullmatch(path):
-        return False
-    lines = (visible_source(source) or "").splitlines()
-    body_start = next((i for i, line in enumerate(lines, 1) if i not in imports and line.strip()), len(lines) + 1)
-    return all(match[3] in ("warning", "info") and match[1]
-               and match[1].replace("\\", "/") == path and body_start <= int(match[2]) <= len(lines)
-               for field in fields for match in LEAN_DIAGNOSTIC_HEADER.finditer(field))
-
-
-def prepare_source(source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target):
-    """Use identical static checks before local compilation or remote dispatch."""
-    source = source if l2 or (audit_target and signature is None) else normalize_sublemma_hygiene(source)
-    guard = check_lean_source(source, allowed_imports=set(allowed_imports or ()), target_module=target_module,
-                              forbid_global_simp=True, allow_sorry=allow_sorry)
-    errors = list(guard.errors)
-    if guard.ok and signature is not None and not signature_present(source, signature):
-        errors.append("expected exactly one frozen theorem signature")
-    if audit_target is not None and not re.fullmatch(DECLARATION_NAME, audit_target):
-        errors.append("invalid target theorem name")
-    return source, guard, errors
+    return root is not None and Path(root).is_file()
 
 
 def _sandbox_timeouts(total_timeout, *, max_kill_after=5, max_grace=15):
@@ -392,41 +126,27 @@ def _sandbox_timeouts(total_timeout, *, max_kill_after=5, max_grace=15):
     return inner, kill_after, outer
 
 
-def docker_task_volume(path, destination, *, readonly, shared=False):
-    mode = "ro" if readonly else "rw"
-    if Path("/sys/fs/selinux/enforce").is_file():
-        mode += ",z" if shared else ",Z"
-    return ["--volume", f"{Path(path).resolve()}:{destination}:{mode}"]
-
-
-def _overlay_command(source, paths, build, *, docker, lean_args, l2=False):
+def _bwrap_overlay_command(source, paths, build, *, lean_options):
+    """Bind overlay artifacts and the candidate source into the bwrap root."""
     mounts = []
     search = []
 
-    def mount(host, guest, readonly=True, shared=False):
-        host = str(Path(host).resolve())
-        if docker:
-            mounts.extend(docker_task_volume(host, guest, readonly=readonly, shared=shared))
-        else:
-            mounts.extend(("--ro-bind" if readonly else "--bind", host, guest))
+    def mount(host, guest, readonly=True):
+        mounts.extend(("--ro-bind" if readonly else "--bind", str(Path(host).resolve()), guest))
 
     for index, path in enumerate(paths):
         guest = f"/tmp/proofmesh-overlay-{index}"
-        mount(path, guest, shared=True)
+        mount(path, guest)
         search.append(guest)
     if build is None:
-        name = "/proof.lean" if docker else "/tmp/proof.lean"
-        if l2:
-            mounts.extend(("--mount", f"type=bind,src={Path(source).resolve()},dst={name},readonly"))
-        else:
-            mount(source, name)
-        compile_args = [*lean_args, name]
+        mount(source, "/tmp/proof.lean")
+        compile_args = [*lean_options, "/tmp/proof.lean"]
     else:
         output, relative = build
         mount(source, "/tmp/proofmesh-source")
         mount(output, "/tmp/proofmesh-output", readonly=False)
         name = relative.as_posix()
-        compile_args = [*lean_args, "-R", "/tmp/proofmesh-source", "-o",
+        compile_args = [*lean_options, "-R", "/tmp/proofmesh-source", "-o",
                         f"/tmp/proofmesh-output/{name}.olean", f"/tmp/proofmesh-source/{name}.lean"]
     lean = ["lean", *compile_args]
     if search:
@@ -435,36 +155,130 @@ def _overlay_command(source, paths, build, *, docker, lean_args, l2=False):
     return mounts, lean
 
 
-# Run after lake has set up LEAN_PATH. The wrapper shares Lean's cgroup and
-# reports its high-water mark before docker run --rm tears the container down.
-_DOCKER_METRICS = r"""
-read -r start rest 2>/dev/null < /proc/uptime || start=-
-"$@"
-status=$?
-read -r end rest 2>/dev/null < /proc/uptime || end=-
-peak=-
-oom=-
-while IFS=: read -r id controllers group; do
-    case ",$controllers," in
-        ,,) dir="/sys/fs/cgroup${group%/}"; file="$dir/memory.peak"; events="$dir/memory.events" ;;
-        *,memory,*) dir="/sys/fs/cgroup/memory${group%/}"; file="$dir/memory.max_usage_in_bytes"; events="$dir/memory.oom_control" ;;
-        *) continue ;;
-    esac
-    if [ -r "$events" ]; then
-        while read -r key value; do
-            if [ "$key" = oom_kill ]; then oom="$value"; break; fi
-        done < "$events"
-    fi
-    if [ -r "$file" ] && read -r peak < "$file"; then break; fi
-    peak=-
-done 2>/dev/null < /proc/self/cgroup
-if [ "$oom" = - ]; then
-    printf '\n%s %s %s %s\n' "$0" "$start" "$end" "$peak"
-else
-    printf '\n%s %s %s %s %s\n' "$0" "$start" "$end" "$peak" "$oom"
-fi
-exit "$status"
-"""
+SLOT_MEMORY_FRACTION = 0.85
+L2_MEMORY_LIMIT = "12g"
+L2_CPUS = 6
+_MEMORY_UNITS = {"g": 1024 ** 3, "m": 1024 ** 2}
+
+
+def memory_bytes(value):
+    """Parse a configured hard memory limit (``8g``/``512m``) into bytes."""
+    match = re.fullmatch(r"([0-9]+)([gGmM])", str(value))
+    if match is None or not match[1].strip("0"):
+        raise ValueError("memory limit must be a positive size such as 8g or 512m")
+    return int(match[1]) * _MEMORY_UNITS[match[2].lower()]
+
+
+def slot_memory_mb(hard_limit, fraction=SLOT_MEMORY_FRACTION):
+    """Per-slot Lean ``-M`` budget: the hard cap with headroom for the launcher."""
+    return max(1, int(memory_bytes(hard_limit) * fraction) // (1024 ** 2))
+
+
+def cgroup_v2_dir(proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
+    """Return this process's cgroup v2 directory, or None on v1/unsupported hosts."""
+    try:
+        lines = (proc / "self/cgroup").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        hierarchy, _, membership = line.partition(":")
+        if hierarchy != "0" or not membership.startswith(":"):
+            continue
+        directory = root / membership.partition(":")[2].lstrip("/")
+        return directory if directory.is_dir() else None
+    return None
+
+
+def cgroup_v2_cores(proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
+    """CPU cores granted to this container: min(host CPUs, cgroup v2 ``cpu.max``)."""
+    cores = os.cpu_count() or 1
+    directory = cgroup_v2_dir(proc, root)
+    if directory is not None:
+        try:
+            quota, period = (directory / "cpu.max").read_text().split()
+            if quota != "max":
+                cores = min(cores, max(1, math.ceil(int(quota) / int(period))))
+        except (OSError, ValueError, ZeroDivisionError):
+            pass
+    return max(1, cores)
+
+
+def _cgroup_counter(path):
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _cgroup_event(path):
+    """Read one ``key value`` counter (``oom_kill``) from memory.events/oom_control."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        key, _, value = line.partition(" ")
+        if key == "oom_kill":
+            try:
+                return int(value.strip())
+            except ValueError:
+                return None
+    return None
+
+
+LEAN_MEMORY_LIMIT_ABORT = re.compile(
+    r"^libc\+\+abi: terminating due to uncaught exception of type lean::memory_exception: "
+    r"excessive memory consumption detected at '[^'\r\n]+' "
+    r"\(potential solution: increase memory consumption threshold\)\r?$",
+    re.M,
+)
+OUT_OF_MEMORY = re.compile(r"\bout of memory\b", re.I)
+
+
+def lean_memory_limit_diagnostic(diagnostic, code):
+    # On POSIX, Lake reports a child SIGABRT as exit status 134.
+    if code in (134, -signal.SIGABRT) and (match := LEAN_MEMORY_LIMIT_ABORT.search(diagnostic)):
+        return "Lean reached its configured memory limit (-M)\n" + match[0].rstrip("\r")
+    return None
+
+
+def reported_out_of_memory(diagnostic):
+    """A container kill may not surface as exit 137; Lean still prints the reason."""
+    return bool(OUT_OF_MEMORY.search(diagnostic or ""))
+
+
+def cgroup_v2_memory(directory=None):
+    """Read memory high-water/usage and the OOM counter from this cgroup v2 group.
+
+    Inside the verifier container the compiler runs in the Worker's own cgroup, so
+    ``memory.peak``/``memory.current``/``memory.events`` replace the old in-container
+    wrapper script. v1 and non-Linux hosts return None and keep the ``wait4`` fallback.
+    """
+    directory = cgroup_v2_dir() if directory is None else directory
+    if directory is None or not directory.is_dir():
+        return None
+    events = directory / "memory.events"
+    if not events.is_file():
+        events = directory / "memory.oom_control"
+    peak = directory / "memory.peak"
+    if not peak.is_file():
+        peak = directory / "memory.max_usage_in_bytes"
+    return dict(peak=_cgroup_counter(peak), current=_cgroup_counter(directory / "memory.current"),
+                oom_kill=_cgroup_event(events))
+
+
+def cgroup_memory_evidence(before, after):
+    """Resource evidence for one compile, or None when cgroup v2 is unavailable."""
+    if not before or not after:
+        return None
+    evidence = {}
+    if after.get("peak") is not None:
+        evidence["memory_peak_mb"] = round(after["peak"] / (1024 ** 2), 2)
+    if after.get("current") is not None:
+        evidence["memory_current_mb"] = round(after["current"] / (1024 ** 2), 2)
+    if after.get("oom_kill") is not None and before.get("oom_kill") is not None:
+        evidence["cgroup_oom_kill"] = max(0, after["oom_kill"] - before["oom_kill"])
+    return evidence or None
 
 
 @dataclass
@@ -473,51 +287,6 @@ class _CompileUsage:
     container_startup_ms: int | None = None
     lean_compile_ms: int | None = None
     cgroup_oom_kill: int | None = None
-
-
-_DOCKER_TRAILER_LIMIT = 256
-
-
-def _read_docker_usage(output, marker, elapsed_ms):
-    # Only consume the wrapper's final record. Preserve compiler output byte
-    # for byte, including a missing final newline (axiom audits read the tail).
-    end = output.seek(0, os.SEEK_END)
-    offset = max(0, end - _DOCKER_TRAILER_LIMIT)
-    output.seek(offset)
-    trailer = re.search(rb"\n" + marker.encode() + rb" (\S+) (\S+) (\S+)(?: (\S+))?\n\Z", output.read(_DOCKER_TRAILER_LIMIT))
-    usage = _CompileUsage()
-    if trailer is None:
-        return usage
-    output.truncate(offset + trailer.start())
-    start, finish, peak, oom = trailer.groups()
-    if oom and re.fullmatch(rb"[0-9]{1,20}", oom):
-        usage.cgroup_oom_kill = int(oom)
-    if re.fullmatch(rb"[0-9]{1,20}", peak):
-        usage.peak_rss_mb = int(peak) / (1024 ** 2)
-    if all(re.fullmatch(rb"[0-9]{1,12}\.[0-9]{2}", stamp) for stamp in (start, finish)):
-        # /proc/uptime is monotonic with centisecond resolution.
-        inner_ms = (int(finish.replace(b".", b"")) - int(start.replace(b".", b""))) * 10
-        if 0 <= inner_ms <= elapsed_ms + 10:
-            usage.lean_compile_ms = min(inner_ms, elapsed_ms)
-            usage.container_startup_ms = elapsed_ms - usage.lean_compile_ms
-    return usage
-
-
-def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit, kill_after=5,
-                            overlays=(), overlay_build=None, metrics_marker=None):
-    mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=True,
-                                    lean_args=[f"--threads={cpus}", *LEAN_OPTIONS])
-    if metrics_marker:
-        lean = ["sh", "-c", _DOCKER_METRICS, metrics_marker, *lean]
-    return [
-        "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
-        "--pids-limit", str(pids_limit), "--cpus", str(cpus), "--memory", memory, "--memory-swap", memory,
-        "--ulimit", "fsize=67108864:67108864", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m",
-        "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
-        *mounts,
-        image, "timeout", f"--kill-after={kill_after}", str(timeout), "lake", "env", *lean,
-    ]
 
 
 def _scope_env(env):
@@ -591,7 +360,7 @@ def _bwrap_mount(path):
 
 def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, cpus=2,
                            timeout=None, kill_after=5, use_systemd_scope=True, lake_args=None,
-                           overlays=(), overlay_build=None):
+                           lean_options=None, overlays=(), overlay_build=None, writable=()):
     env = build_lean_env(lean_bin, temp_home="/tmp")
     command = list(_scope_command(memory, cpus, pids_limit)) if use_systemd_scope else []
     command += _bwrap_rootfs()
@@ -608,14 +377,21 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
             env = build_lean_env(lake.parent, temp_home="/tmp")
     if project_dir:
         command += _bwrap_mount(Path(project_dir).resolve())
+    options = list(lean_options or [f"--threads={cpus}", *LEAN_OPTIONS])
     if overlays or overlay_build is not None:
-        mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=False,
-                                        lean_args=[f"--threads={cpus}", *LEAN_OPTIONS])
+        mounts, lean = _bwrap_overlay_command(source_path, overlays, overlay_build, lean_options=options)
         command += mounts
     else:
         if source_path is not None:
             command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
-        lean = list(lake_args or ("lean", f"--threads={cpus}", *LEAN_OPTIONS, "/tmp/proof.lean"))
+        lean = list(lake_args or ("lean", *options, "/tmp/proof.lean"))
+    # Writable scratch trees (the certificate export work root) must be bound
+    # before ``--remount-ro /``: bwrap creates the mount point on the still
+    # writable tmpfs, and a later bind stays writable while the rest of the root
+    # becomes read-only.
+    for directory in writable:
+        target = str(Path(directory).resolve())
+        command += ["--bind", target, target]
     for name, value in env.items():
         command += ["--setenv", name, value]
     command += ["--remount-ro", "/", "--chdir", str(Path(project_dir).resolve()) if project_dir else "/tmp"]
@@ -624,23 +400,6 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
         timeout_bin = shutil.which("timeout", path=env["PATH"]) or "timeout"
         inner = [timeout_bin, f"--kill-after={kill_after}", str(timeout), *inner]
     return [*command, *inner]
-
-
-def build_l2_command(source_path, image, timeout=900, *, overlays=(), overlay_build=None, metrics_marker=None):
-    """The image contains the pinned Lake project and caches at its WORKDIR."""
-    mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=True,
-                                    lean_args=["--threads=6", *LEAN_OPTIONS], l2=True)
-    if metrics_marker:
-        lean = ["sh", "-c", _DOCKER_METRICS, metrics_marker, *lean]
-    return [
-        "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
-        "--pids-limit", "128", "--cpus", "6", "--memory", "12g", "--memory-swap", "12g",
-        "--ulimit", "fsize=268435456:268435456", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges", "--user", "1000:1000",
-        "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
-        "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
-        *mounts, image, "timeout", "--kill-after=10", str(timeout), "lake", "env", *lean,
-    ]
 
 
 def _l2_remaining(deadline):
@@ -744,7 +503,11 @@ def _terminate_compiler_tree(process, job):
     else:
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # The group holds no signalable member left. Linux reports ESRCH
+            # and macOS reports EPERM for that same empty group, so both mean
+            # "nothing left to kill". We created the group ourselves
+            # (start_new_session), so a refusal cannot mean "not ours".
             pass
 
 
@@ -819,23 +582,24 @@ def _available_pipe_reader(pipe):
 
 
 def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None, include_git=False,
-                 on_invoke=None, max_output_bytes=None, on_truncate=None, deadline=None):
+                 lean_path=(), on_invoke=None, max_output_bytes=None, on_truncate=None, deadline=None):
     env = build_lean_env(lean_bin, temp_home=temp_home, include_git=include_git)
+    if lean_path:
+        # Local overlay injection: prepend the private artifact directories so Lean
+        # resolves them before the project's own libraries, without writing to the root.
+        inherited = env.get("LEAN_PATH")
+        env["LEAN_PATH"] = os.pathsep.join([*map(str, lean_path), *([inherited] if inherited else [])])
     lease = _worker_lease.get()
-    container = None
     if lease is not None:
         cancelled, lease_deadline = lease
         if cancelled.is_set():
             raise VerificationCancelled("verification lease revoked")
         if lease_deadline is not None:
             deadline = lease_deadline if deadline is None else min(deadline, lease_deadline)
-    if (lease is not None or deadline is not None) and cmd[:2] == ["docker", "run"]:
-        container = "proofmesh-" + uuid.uuid4().hex
-        cmd = [*cmd[:2], "--name", container, *cmd[2:]]
     if Path(cmd[0]).name == "systemd-run":
         env = _scope_env(env)
     if os.name == "nt":
-        executable = shutil.which(cmd[0]) if cmd[0] == "docker" else shutil.which(cmd[0], path=env["PATH"])
+        executable = shutil.which(cmd[0], path=env["PATH"])
         if not executable:
             raise FileNotFoundError(f"missing verifier executable: {cmd[0]}")
         cmd = [executable, *cmd[1:]]
@@ -964,9 +728,6 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
         except BaseException:
             clean_tree()
             reap()
-            if container is not None:
-                subprocess.run([cmd[0], "rm", "-f", container], env=env, timeout=10,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             drain_remaining()
             raise
         finally:
@@ -976,52 +737,13 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                 job.close()
 
 
-def configured_timeout(value, name, fallback):
-    if value is None:
-        try:
-            value = int(os.environ.get("PROOFMESH_" + name.upper(), fallback))
-        except ValueError as exc:
-            raise ValueError(f"{name} must be a positive integer") from exc
-    if type(value) is not int or value < 1:
-        raise ValueError(f"{name} must be a positive integer")
-    return value
-
-
-class VerificationChecks:
-    def module_pins(self, conn, allowed_imports):
-        return {}
-
-    def template_environment_error(self, conn, imports):
-        return None  # The local compiler resolves its own imports during elaboration.
-
-    def verify_template(self, source, signature, *, target_module, allowed_imports):
-        return apply_execution_class(self._check(source, signature, True, target_module, allowed_imports, l2=False),
-                                     source=source)
-
-    def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None, audit_target=None):
-        return apply_execution_class(self._check(
-            source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False,
-            audit_target=audit_target if self.backend == "lean" and not allow_sorry else None), source=source)
-
-    def preflight(self, source, expected_signature, *, target_module=None, allowed_imports=None):
-        return apply_execution_class(
-            self._check(source, expected_signature, False, target_module, allowed_imports, l2=True), source=source)
-
-    def check_axioms(self, source, target_theorem, *, allowed_imports=None):
-        if not isinstance(target_theorem, str) or not target_theorem:
-            raise ValueError("expected target theorem name")
-        if self.backend != "lean":
-            raise ValueError("axiom audit requires Lean")
-        return apply_execution_class(self._check(
-            source, None, False, target_theorem, allowed_imports, l2=False, audit_target=target_theorem), source=source)
-
-
 class Verifier(VerificationChecks):
     mode = "local"
 
     def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None,
                  l1_timeout=None, l2_timeout=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None, *,
-                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, l1_pids_limit=64, l1_cpus=2,
+                 tier=None, l1_sandbox=None, l1_image=None, l1_memory_limit=None, l2_memory_limit=None,
+                 l1_pids_limit=64, l1_cpus=2, l2_cpus=L2_CPUS,
                  unsafe_host_l1=False, require_l1_sandbox=False, allow_unsafe_host_env=True, compile_lock_path=None):
         self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
         self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
@@ -1030,21 +752,27 @@ class Verifier(VerificationChecks):
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be a positive integer")
         self._compile_slots = Capacity(max_concurrency)
+        self._build_lock = threading.Lock()
         self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
         self.goldbach_repo = goldbach_repo
         self.toolkit_dir = toolkit_dir
         self.l1_sandbox = l1_sandbox or os.getenv("PROOFMESH_L1_SANDBOX", "auto")
-        self._built_images = {}
-        self._build_lock = threading.Lock()
+        # Deprecated image metadata. Sibling containers are gone, so neither value
+        # affects execution; they only remain readable for older callers that still
+        # register an image name. ``tier`` is the authoritative capability selector.
         self.l1_image = l1_image or os.getenv("PROOFMESH_L1_IMAGE")
         self.l2_image = l2_image or os.getenv("PROOFMESH_L2_IMAGE")
-        if self.l1_sandbox == "docker" and not self.l1_image:
-            self.l1_image = self.l2_image
+        # The tier is an explicit capability selector. ``l2_image`` is inert
+        # metadata for older callers: a Worker that runs inside the image never
+        # needs it to decide which jobs it may take.
+        self.tier = tier or os.getenv("PROOFMESH_IMAGE_TIER") or "basic"
+        if self.tier not in ("basic", "heavy"):
+            raise ValueError("verifier tier must be basic or heavy")
         if self.lean_bin and backend != "mock" and not find_lake_in_dir(self.lean_bin):
             raise ValueError("lean_bin must contain an executable lake")
-        if not backend and not (self.lean_bin or shutil.which("lake") or self.l1_image or self.l1_sandbox == "docker"):
-            raise ValueError("no Lean toolchain found (lake, lean_bin/PROOFMESH_LEAN_BIN, an L1 image or "
-                             "l1_sandbox=docker); for the compile-free demo backend pass "
+        if not backend and not (self.lean_bin or shutil.which("lake")):
+            raise ValueError("no Lean toolchain found (lake or lean_bin/PROOFMESH_LEAN_BIN); "
+                             "for the compile-free demo backend pass "
                              "--verifier-backend mock or Verifier(\"mock\")")
         self.backend = backend or "lean"
         self.compile_lock = CompileLock(enabled=self.backend == "lean", path=compile_lock_path)
@@ -1057,8 +785,13 @@ class Verifier(VerificationChecks):
         self.l1_memory_limit = l1_memory_limit if l1_memory_limit is not None else os.getenv("PROOFMESH_L1_MEMORY_LIMIT", "8g")
         if not re.fullmatch(r"[0-9]+[gGmM]", self.l1_memory_limit) or not self.l1_memory_limit[:-1].strip("0"):
             raise ValueError("l1_memory_limit must be a positive size such as 8g or 512m")
+        self.l2_memory_limit = (l2_memory_limit if l2_memory_limit is not None
+                                else os.getenv("PROOFMESH_L2_MEMORY_LIMIT", L2_MEMORY_LIMIT))
+        if not re.fullmatch(r"[0-9]+[gGmM]", self.l2_memory_limit) or not self.l2_memory_limit[:-1].strip("0"):
+            raise ValueError("l2_memory_limit must be a positive size such as 12g or 4096m")
         self.l1_pids_limit = configured_timeout(l1_pids_limit, "l1_pids_limit", 64)
         self.l1_cpus = configured_timeout(l1_cpus, "l1_cpus", 2)
+        self.l2_cpus = configured_timeout(l2_cpus, "l2_cpus", L2_CPUS)
         # PROOFMESH_UNSAFE_HOST_L1 stays available for direct single-operator construction such as a
         # test fixture. The entry points that compile untrusted member source (the Host and the
         # worker) pass allow_unsafe_host_env=False, so a leftover variable cannot drop a sandbox
@@ -1067,7 +800,7 @@ class Verifier(VerificationChecks):
                                                  and os.getenv("PROOFMESH_UNSAFE_HOST_L1") == "1")
         self.require_l1_sandbox = require_l1_sandbox
         self.use_systemd_scope = True
-        self.active_sandbox = self.resolve_l1_sandbox() if self.backend == "lean" else "none"
+        self.active_sandbox = self.resolve_compile_sandbox() if self.backend == "lean" else "none"
         if self.unsafe_host_l1:
             logging.getLogger(__name__).warning(
                 "UNSAFE HOST L1 enabled: Lean may execute directly on the verifier host")
@@ -1080,19 +813,19 @@ class Verifier(VerificationChecks):
     def max_concurrency(self, value):
         self._compile_slots.resize(value)
 
-    def resolve_l1_sandbox(self):
+    def resolve_compile_sandbox(self):
+        """Pick the optional bare-metal compile sandbox. The container is the sandbox.
+
+        Docker is intentionally absent: a Worker already runs inside the verifier
+        image and never spawns sibling containers for L1 or L2.
+        """
         mode = self.l1_sandbox
-        path = build_lean_env(self.lean_bin)["PATH"]
-        docker = shutil.which("docker") if os.name == "nt" else shutil.which("docker", path=path)
-        bwrap = sys.platform.startswith("linux") and shutil.which("bwrap", path=path)
         if mode == "docker":
-            if not (self.l1_image and docker):
-                raise ValueError("L1 Docker requires an L1 image and the docker executable")
-            return mode
+            raise ValueError("l1_sandbox=docker was removed; the Worker itself is the sandbox")
         if mode not in ("bwrap", "auto", "none"):
             raise ValueError("unknown L1 sandbox mode")
-        if mode == "auto" and self.l1_image and docker:
-            return "docker"
+        path = build_lean_env(self.lean_bin)["PATH"]
+        bwrap = sys.platform.startswith("linux") and shutil.which("bwrap", path=path)
         if mode in ("bwrap", "auto") and bwrap and _probe((*_bwrap_rootfs(bwrap), "--chdir", "/", "/bin/true")):
             scope = _scope_command(self.l1_memory_limit, self.l1_cpus, self.l1_pids_limit)
             self.use_systemd_scope = _probe((*scope, "/bin/true"), systemd=True)
@@ -1102,52 +835,123 @@ class Verifier(VerificationChecks):
         if mode == "bwrap":
             raise ValueError("L1 bwrap requires Linux and a working bwrap executable")
         if (self.require_l1_sandbox or mode == "none") and not self.unsafe_host_l1:
-            raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
+            raise ValueError("unsandboxed L1 requires --sandbox-external")
         return "none"
 
     def supports_l1_overlays(self):
-        return self.active_sandbox == "docker" or (self.active_sandbox == "bwrap" and self.use_systemd_scope)
+        # In-process execution injects the overlay cache through LEAN_PATH, so no
+        # sandbox-specific mount is needed.
+        return True
 
     def compilation_image(self, image):
-        return self._built_images.get(image, image)
+        """Deprecated: no derived sibling images exist any more."""
+        return image
+
+    def slot_limits(self, l2=False):
+        """Per-slot hard cap and the ``-M``/``-j`` budget the compiler receives."""
+        hard_memory = self.l2_memory_limit if l2 else self.l1_memory_limit
+        hard_cpus = self.l2_cpus if l2 else self.l1_cpus
+        return dict(memory=hard_memory, cpus=hard_cpus, memory_mb=slot_memory_mb(hard_memory),
+                    threads=self.slot_threads())
+
+    def slot_threads(self):
+        """Lean threads for one compile: share the container cores across slots.
+
+        Every slot used to take the whole container core count, so ``-j`` was
+        multiplied by the concurrency limit (2 slots x 24 cores = 48 threads on a
+        24-core container).  Lean's own parallelism is now divided by the number of
+        slots this Worker may run, never below one.
+        """
+        return max(1, cgroup_v2_cores() // self._compile_slots.limit)
+
+    def _lean_options(self, l2=False):
+        limits = self.slot_limits(l2)
+        return ["-M", str(limits["memory_mb"]), "-j", str(limits["threads"]), *LEAN_OPTIONS]
+
+    def certificate_export(self, payload, *, root, log, timeout=None):
+        """Run a Goldbach certificate pipeline inside this Worker's compile domain.
+
+        Certificate export used to call ``run_compiler`` directly: it bypassed the
+        L1 sandbox, never took ``compile_lock``/``_compile_slots`` and invoked Lean
+        without ``-M``/``-j``, so admission evidence was produced somewhere the
+        production compiles never run.  It now shares the lock, the slot budget,
+        the Lean options and -- under bwrap -- the same read-only root.  The
+        export work tree ``root`` is bound writable inside that root; ``log``
+        receives the compiler output.  Returns the process exit code.
+        """
+        limits = self.slot_limits(l2=True)
+        # ``-M``/``-j`` come from the shared slot budget; the payload script forwards
+        # its extra arguments to every ``lean`` invocation it makes.
+        argv = [*payload, *self._lean_options(l2=True)]
+        outer_timeout = self.l2_timeout if timeout is None else timeout
+        with self.compile_lock.slot(), self._compile_slots:
+            if self.active_sandbox == "bwrap":
+                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
+                command = build_l1_bwrap_command(
+                    None, lean_bin=self.lean_bin, project_dir=self.project_dir,
+                    memory=limits["memory"], pids_limit=self.l1_pids_limit, cpus=limits["cpus"],
+                    timeout=inner_timeout, kill_after=kill_after, use_systemd_scope=self.use_systemd_scope,
+                    lake_args=argv, writable=(root,))
+            else:
+                # In-place deployment: the container is the sandbox, and the browser
+                # of the export runs exactly like an L1 compile would.
+                command = ["lake", "env", *argv]
+            code, _ = run_compiler(command, output=log, cwd=self.project_dir, timeout=outer_timeout,
+                                   local=True, lean_bin=self.lean_bin)
+        return code
 
     def build_module(self, module, image, baseline):
-        """Publish an immutable local image only after the pinned project produces the requested olean."""
-        from .verifier_environment import verify_image_baseline
-        from .verifier_modules import IMAGE_ID, MODULE_NAME, image_inventory
+        """Build the requested olean in the pinned local project and return its inventory.
+
+        ``image`` is accepted for callers that still pass the deprecated sibling-image
+        name; the build itself runs in this process against the local project.
+        """
+        from .verifier_inventory import local_inventory
+        from .verifier_modules import MODULE_NAME
 
         if not isinstance(module, str) or not MODULE_NAME.fullmatch(module):
             raise ValueError("invalid module name")
-        verify_image_baseline(self, image, baseline)
+        verify_toolchain_baseline(self, baseline)
+        started = time.monotonic()
         with self._build_lock:
-            parent = self.compilation_image(image)
-            inner, kill_after, outer = _sandbox_timeouts(self.l2_timeout)
-            command = ["docker", "create", "--pull=never", "--network", "none", "--cap-drop", "ALL",
-                       "--security-opt", "no-new-privileges", "--user", "1000:1000", "--memory", self.l1_memory_limit,
-                       "--memory-swap", self.l1_memory_limit, "--cpus", str(self.l1_cpus),
-                       "--pids-limit", str(self.l1_pids_limit), "--ulimit", "fsize=268435456:268435456",
-                       "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m", "--entrypoint", "timeout", parent,
-                       f"--kill-after={kill_after}", str(inner), "lake", "build", f"+{module}:olean"]
-            container = subprocess.check_output(command, text=True, timeout=30).strip()
-            try:
-                with tempfile.TemporaryFile() as log:
-                    completed = subprocess.run(["docker", "start", "--attach", container], timeout=outer,
-                                               stdout=log, stderr=subprocess.STDOUT)
-                    if completed.returncode:
-                        log.seek(0)
-                        raise ValueError(log.read(2048).decode(errors="replace") or "module build failed")
-                derived = subprocess.check_output(["docker", "commit", "--change", 'ENTRYPOINT []', container],
-                                                  text=True, timeout=180).strip()
-                if not IMAGE_ID.fullmatch(derived):
-                    raise ValueError("invalid built image ID")
-                if module not in image_inventory(derived)["modules"]:
-                    raise ValueError("built image does not contain the requested module")
-                self._built_images[image] = derived
-            finally:
-                subprocess.run(["docker", "rm", "--force", container], stdout=subprocess.DEVNULL, timeout=30, check=False)
+            command = ["lake", "build", f"+{module}:olean"]
+            with tempfile.TemporaryFile() as log:
+                code, _ = run_compiler(command, output=log, cwd=self.project_dir,
+                                       timeout=self.l2_timeout, local=True, lean_bin=self.lean_bin)
+                if code:
+                    log.seek(0)
+                    err_text = log.read(2048).decode(errors="replace") or "module build failed"
+                    if is_checkpoint_enabled():
+                        emit_checkpoint(
+                            service="pm-worker",
+                            layer="verifier",
+                            flow="verifier_queue",
+                            stage="worker.slot.compile",
+                            outcome="error",
+                            elapsed_ms=(time.monotonic() - started) * 1000.0,
+                            error_code=f"build_exit_{code}",
+                            detail={"op": "build_module", "module": module, "exit_code": code},
+                        )
+                    raise ValueError(err_text)
+            inventory = local_inventory(self)
+            if module not in inventory["modules"]:
+                raise ValueError("local project does not contain the requested module")
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-worker",
+                    layer="verifier",
+                    flow="verifier_queue",
+                    stage="worker.slot.compile",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                    detail={"op": "build_module", "module": module, "exit_code": 0},
+                )
+            return inventory
 
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
         start = time.monotonic()
+        # ``backend`` keeps the historical L1/L2 lane label the Host already stores.
+        # It no longer means a sibling Docker container was involved.
         backend = "docker" if l2 else self.backend
         audit_target, target_errors = resolve_audit_target(
             source, signature, backend=backend, l2=l2, allow_sorry=allow_sorry,
@@ -1160,13 +964,15 @@ class Verifier(VerificationChecks):
         compile_evidence = {}
         usage = None
         memory = None
+        limits = self.slot_limits(l2)
+        resource_limits = {"timeout_seconds": self.l2_timeout if l2 else self.l1_timeout,
+                           "memory": limits["memory"], "slot_memory_mb": limits["memory_mb"],
+                           "threads": limits["threads"]}
         if not errors:
             if backend == "mock":
                 # A deterministic transport fixture. Recognize the demo's explicit failure.
                 if re.search(r"^\s*(?:by\s+)?fail\b", source, re.M):
                     errors.append("mock: explicit failing tactic")
-            elif l2 and not self.l2_image:
-                errors.append("PROOFMESH_L2_IMAGE is required for Docker preflight")
             else:
                 def run_compile(*args, **kwargs):
                     token = _compile_evidence.set(compile_evidence)
@@ -1176,7 +982,7 @@ class Verifier(VerificationChecks):
                         _compile_evidence.reset(token)
 
                 try:
-                    with self.compile_lock.slot(), self._compile_slots:
+                    with self.compile_lock.slot(), self._compile_slots, capture_resource_evidence() as cgroup_evidence:
                         memory = sample_memory()
                         deadline = start + self.l2_timeout if l2 else None
                         if l2 and target_module:
@@ -1190,11 +996,13 @@ class Verifier(VerificationChecks):
                                                    community_imports=sorted(m for m in allowed_imports or ()
                                                                             if m.startswith("Conjectures.")))
                         if l2:
-                            errors, compiled, usage = run_compile(source, True, False, audit_target, deadline=deadline)
+                            errors, compiled, usage = run_compile(source, True, False, audit_target,
+                                                                  deadline=deadline)
                         elif audit_target:
                             errors, compiled, usage = run_compile(source, l2, False, audit_target)
                         else:
                             errors, compiled, usage = run_compile(source, l2, allow_sorry)
+                        resource_limits.update(cgroup_evidence)
                 except subprocess.CalledProcessError as exc:
                     errors.append("Toolkit preflight did not complete: " + (exc.stderr or exc.stdout or str(exc))[:4096])
                 except (OSError, subprocess.TimeoutExpired, VerificationCancelled) as exc:
@@ -1204,20 +1012,46 @@ class Verifier(VerificationChecks):
             fact = ("Lean rejected the generated source" if errors else
                     "Lean elaborated a draft with placeholders permitted" if allow_sorry else
                     "Lean compiled the frozen theorem")
-        resource_limits = {"timeout_seconds": self.l2_timeout if l2 else self.l1_timeout}
-        if not l2 and self.active_sandbox != "none":
-            resource_limits["memory"] = self.l1_memory_limit
         timings = asdict(usage or _CompileUsage())
         oom = timings.pop("cgroup_oom_kill")
         if oom is not None:
             resource_limits["compile_cgroup_oom_kill"] = oom
         if memory is not None:
             resource_limits["memory_pressure"] = memory.evidence(sample_memory())
-        return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
-                            fact, round((time.monotonic() - start) * 1000), backend=backend, compiler_checked=compiled,
-                            diagnostic="\n".join(errors)[:4096], **timings,
-                            resource_limits=resource_limits,
-                            execution_class="LEAN_DIAG" if static_rejection or compile_evidence.get("missing_import_root_built") else None)
+        duration_ms = round((time.monotonic() - start) * 1000)
+        res = VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
+                           fact, duration_ms, backend=backend, compiler_checked=compiled,
+                           diagnostic="\n".join(errors)[:4096], **timings,
+                           resource_limits=resource_limits,
+                           execution_class="LEAN_DIAG" if static_rejection or compile_evidence.get("missing_import_root_built") else None)
+        if is_checkpoint_enabled():
+            cp_flags = []
+            if (oom or 0) > 0 or reported_out_of_memory(res.diagnostic):
+                cp_flags.append("cgroup_oom_detected")
+            if any("Lean overlays require a local compiler environment" in err for err in errors):
+                cp_flags.append("bwrap_overlay_missing")
+            emit_checkpoint(
+                service="pm-worker",
+                layer="verifier",
+                flow="verifier_queue",
+                stage="worker.slot.compile",
+                outcome="ok" if res.ok else "error",
+                elapsed_ms=duration_ms,
+                error_code=res.execution_class if not res.ok else None,
+                anomaly_flags=cp_flags,
+                detail={
+                    "op": "check",
+                    "backend": backend,
+                    "l2": bool(l2),
+                    "sandbox": self.active_sandbox,
+                    "compiler_checked": bool(compiled),
+                    "guard_ok": bool(guard.ok),
+                    "peak_rss_mb": timings.get("peak_rss_mb"),
+                    "lean_compile_ms": timings.get("lean_compile_ms"),
+                    "oom_kill_delta": oom,
+                },
+            )
+        return res
 
     def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
                       certificates=(), max_heartbeats=400000, reviewed_source=False):
@@ -1327,6 +1161,7 @@ class Verifier(VerificationChecks):
         return "COMPILE_FAILED"
 
     def check_environment(self, *, l2=False, image_id=None, imports=("Lean",)):
+        """Compile one self-check probe here and report the resolved Lean version."""
         if not imports or any(not re.fullmatch(DECLARATION_NAME, item) for item in imports):
             raise ValueError("invalid verifier probe imports")
         source = "".join(f"import {item}\n" for item in imports) + (
@@ -1340,7 +1175,8 @@ class Verifier(VerificationChecks):
         return errors, compiled, info.get("lean_version")
 
     def _compile(self, source, l2, allow_sorry, audit_target=None, *,
-                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=(), deadline=None, version_info=None):
+                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=(), deadline=None,
+                 version_info=None):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
             home_dir = Path(tmp, "home")
@@ -1354,36 +1190,26 @@ class Verifier(VerificationChecks):
             if observed is not None:
                 observed["audit_command_lines"] = audit_command_lines
             path.write_bytes(source.encode("utf-8"))
-            overlays = _overlay_paths.get()
-            if overlays and not l2 and not self.supports_l1_overlays():
-                return ["Lean overlays require Docker or resource-limited bwrap"], False, None
-            overlay_options = {"overlays": overlays} if overlays else {}
-            docker = l2 or self.active_sandbox == "docker"
-            if docker:
-                marker = "ProofMeshUsage-" + uuid.uuid4().hex
-                overlay_options["metrics_marker"] = marker
+            overlays = tuple(_overlay_paths.get())
+            if overlays and not self.supports_l1_overlays():
+                return ["Lean overlays require a local compiler environment"], False, None
             outer_timeout = self.l2_timeout if l2 else self.l1_timeout
             if deadline is not None:
                 outer_timeout = min(outer_timeout, _l2_remaining(deadline))
-            if l2:
-                # The container runs as an unprivileged user.
-                path.chmod(0o644)
-                grace = min(30, outer_timeout // 10)
-                cmd = build_l2_command(path, _overlay_image.get() or self.compilation_image(self.l2_image), timeout=outer_timeout - grace, **overlay_options)
-            elif self.active_sandbox == "docker":
-                path.chmod(0o644)
-                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
-                cmd = build_l1_docker_command(path, _overlay_image.get() or self.compilation_image(self.l1_image), timeout=inner_timeout,
-                                              kill_after=kill_after, memory=self.l1_memory_limit,
-                                              cpus=self.l1_cpus, pids_limit=self.l1_pids_limit, **overlay_options)
-            elif self.active_sandbox == "bwrap":
+            lean_options = self._lean_options(l2)
+            limits = self.slot_limits(l2)
+            if self.active_sandbox == "bwrap":
                 inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
-                                             memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
-                                             cpus=self.l1_cpus, timeout=inner_timeout, kill_after=kill_after,
-                                             use_systemd_scope=self.use_systemd_scope, **overlay_options)
+                                             memory=limits["memory"], pids_limit=self.l1_pids_limit,
+                                             cpus=limits["cpus"], timeout=inner_timeout, kill_after=kill_after,
+                                             use_systemd_scope=self.use_systemd_scope,
+                                             lean_options=lean_options, overlays=overlays)
             else:
-                cmd = ["lake", "env", "lean", f"--threads={self.l1_cpus}", *LEAN_OPTIONS, str(path)]
+                # The Worker's own environment is the sandbox: run the pinned project
+                # compiler in this process. Overlays reach Lean through the front of
+                # LEAN_PATH, never through a write to the read-only project root.
+                cmd = ["lake", "env", "lean", *lean_options, str(path)]
             if max_heartbeats is not None:
                 cmd[cmd.index(LEAN_OPTIONS[0])] = f"-DmaxHeartbeats={max_heartbeats}"
             if observed is not None:
@@ -1391,25 +1217,38 @@ class Verifier(VerificationChecks):
                                 requested_command=cmd, cwd=str(self.project_dir), resources=dict(
                                     sandbox=self.active_sandbox, timeout_seconds=outer_timeout,
                                     max_heartbeats=max_heartbeats, auto_implicit=False,
-                                    memory=self.l1_memory_limit if self.active_sandbox != "none" else None,
-                                    pids=self.l1_pids_limit if self.active_sandbox != "none" else None,
-                                    cpus=self.l1_cpus if self.active_sandbox != "none" else None))
+                                    memory=limits["memory"], slot_memory_mb=limits["memory_mb"],
+                                    threads=limits["threads"], pids=self.l1_pids_limit, cpus=limits["cpus"]))
             stream_truncated = False
 
             def _mark_truncated():
                 nonlocal stream_truncated
                 stream_truncated = True
 
+            cgroup_before = cgroup_v2_memory()
+
+            def cgroup_usage(usage):
+                evidence = cgroup_memory_evidence(cgroup_before, cgroup_v2_memory())
+                if evidence is None:
+                    return usage
+                sink = _resource_evidence.get()
+                if sink is not None:
+                    sink.update(evidence)
+                if usage is not None and usage.cgroup_oom_kill is None and evidence.get("cgroup_oom_kill"):
+                    usage.cgroup_oom_kill = evidence["cgroup_oom_kill"]
+                return usage
+
             try:
                 run_start = time.monotonic()
                 code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                          timeout=outer_timeout, local=not docker,
-                                          lean_bin=self.lean_bin, temp_home=home_dir,
+                                          timeout=outer_timeout, local=True,
+                                          lean_bin=self.lean_bin, temp_home=home_dir, lean_path=overlays,
                                           **({"deadline": deadline} if deadline is not None else {}),
                                           **({"include_git": True, "on_invoke": lambda argv: observed.update(command=argv, launcher_invoked=True, compiler_invoked=None),
-                                              "max_output_bytes": MAX_BENCHMARK_LOG_BYTES + (_DOCKER_TRAILER_LIMIT if docker else 0),
+                                              "max_output_bytes": MAX_BENCHMARK_LOG_BYTES,
                                               "on_truncate": _mark_truncated}
                                              if observed is not None else {}))
+                compile_ms = round((time.monotonic() - run_start) * 1000)
             except OSError as exc:
                 if observed is None:
                     raise
@@ -1439,11 +1278,8 @@ class Verifier(VerificationChecks):
                     timed_out=True, truncated=stream_truncated or truncated,
                 )
                 self._observe_lean_invocation(diagnostic, observed)
-                return [str(exc), *errors], checked and observed["compiler_invoked"] is True, usage
-            usage = _CompileUsage(peak)
-            if docker and not stream_truncated:
-                elapsed_ms = round((time.monotonic() - run_start) * 1000)
-                usage = _read_docker_usage(output, marker, elapsed_ms)
+                return [str(exc), *errors], checked and observed["compiler_invoked"] is True, cgroup_usage(usage)
+            usage = cgroup_usage(_CompileUsage(peak, lean_compile_ms=compile_ms))
             if observed is not None:
                 diagnostic, truncated = self._read_bounded_output(output)
                 errors, checked, usage = self._module_result(
@@ -1474,18 +1310,18 @@ class Verifier(VerificationChecks):
                     return ["compiler cgroup reported an OOM kill"], False, usage
                 if code in (137, -getattr(signal, "SIGKILL", 9)):
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
+                if memory_limit := lean_memory_limit_diagnostic(diagnostic, code):
+                    return [memory_limit], False, usage
+                if reported_out_of_memory(diagnostic):
+                    # A container kill may not surface as 137; Lean still says so.
+                    return ["compiler reported out of memory"], False, usage
                 if code in (124, 143, -signal.SIGTERM):
                     return ["compiler process exceeded its sandbox time budget"], False, usage
                 error, imports, in_body = lean_error_context(diagnostic, source)
                 missing = MISSING_OBJECT.fullmatch(error[3]) if error and not in_body else None
                 direct_module = direct_import_missing_object(error, imports, in_body)
-                root_built = bool(
-                    missing and direct_module and root_package_built(
-                        missing[1], direct_module, docker=docker,
-                        image=(_overlay_image.get() or self.compilation_image(self.l2_image if l2 else self.l1_image))
-                        if docker else None,
-                    )
-                )
+                root_built = bool(missing and direct_module
+                                  and root_package_built(missing[1], direct_module))
                 if root_built and (evidence := _compile_evidence.get()) is not None:
                     evidence["missing_import_root_built"] = True
                 if error and not in_body and not root_built and (
@@ -1527,33 +1363,29 @@ class Verifier(VerificationChecks):
 
     def compile_overlay(self, source, output, relative, dependencies, *, l2=False, image_id=None):
         if not l2 and not self.supports_l1_overlays():
-            raise ValueError("Lean overlays require Docker or resource-limited bwrap")
-        options = {"overlays": dependencies, "overlay_build": (output, relative)}
+            raise ValueError("Lean overlays require a local compiler environment")
+        module_source = source / relative.with_suffix(".lean")
+        olean = output / relative.with_suffix(".olean")
+        olean.parent.mkdir(parents=True, exist_ok=True)
+        lean_options = self._lean_options(l2)
+        limits = self.slot_limits(l2)
         budget = self.l2_timeout if l2 else self.l1_timeout
-        inner, kill_after, outer = _sandbox_timeouts(budget)
-        if l2 or self.active_sandbox == "docker":
-            module_source = source / relative.with_suffix(".lean")
-            module_source.chmod(0o644)
-            for directory in module_source.parents:
-                if directory.is_relative_to(source):
-                    directory.chmod(0o755)
-            for directory in (output / relative).parents:
-                if directory.is_relative_to(output):
-                    directory.chmod(0o777)
-        if l2:
-            command = build_l2_command(source, image_id or self.l2_image, timeout=inner, **options)
-        elif self.active_sandbox == "docker":
-            command = build_l1_docker_command(source, image_id or self.l1_image, timeout=inner, memory=self.l1_memory_limit,
-                                              cpus=self.l1_cpus, pids_limit=self.l1_pids_limit,
-                                              kill_after=kill_after, **options)
-        else:
+        if self.active_sandbox == "bwrap":
+            inner, kill_after, outer = _sandbox_timeouts(budget)
             command = build_l1_bwrap_command(source, lean_bin=self.lean_bin, project_dir=self.project_dir,
-                                             memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
-                                             cpus=self.l1_cpus, timeout=inner, kill_after=kill_after,
-                                             use_systemd_scope=self.use_systemd_scope, **options)
+                                             memory=limits["memory"], pids_limit=self.l1_pids_limit,
+                                             cpus=limits["cpus"], timeout=inner, kill_after=kill_after,
+                                             use_systemd_scope=self.use_systemd_scope, lean_options=lean_options,
+                                             overlays=dependencies, overlay_build=(output, relative))
+            local, lean_path = True, ()
+        else:
+            outer = budget
+            command = ["lake", "env", "lean", *lean_options, "-R", str(source), "-o", str(olean),
+                       str(module_source)]
+            local, lean_path = True, tuple(dependencies)
         with self.compile_lock.slot(), tempfile.TemporaryFile() as diagnostic:
             code, _ = run_compiler(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
-                                   local=False, lean_bin=self.lean_bin)
+                                   local=local, lean_bin=self.lean_bin, lean_path=lean_path)
             if code:
                 message, _ = self._read_bounded_output(diagnostic, keep_tail=True)
                 message = self._compact_compiler_diagnostic(message)
@@ -1699,13 +1531,121 @@ class Verifier(VerificationChecks):
                 observed["termination_signal"] = -code
             if timed_out or code == 124:
                 observed["status"] = "TIMEOUT"
-            elif code < 0 or code in (137, 143):
-                # Neither a direct signal nor a shell-style termination code
-                # establishes an out-of-memory or other resource-limit event.
+            elif memory_limit := lean_memory_limit_diagnostic(normalized, code):
+                observed["status"] = "RESOURCE_LIMIT"
+                errors.append(memory_limit)
+            elif (code in (137, -getattr(signal, "SIGKILL", 9)) or reported_out_of_memory(normalized)):
+                # A cgroup OOM kill inside a container does not always reach the
+                # launcher as 137, so Lean's own message is an equivalent verdict.
+                observed["status"] = "RESOURCE_LIMIT"
+                errors.append("compiler process killed by sandbox OOM (exit 137)"
+                              if code == 137 or code == -getattr(signal, "SIGKILL", 9)
+                              else "compiler reported out of memory")
+            elif code < 0 or code in (143,):
+                # A direct SIGTERM is a time budget or supervisor event, not an OOM.
                 observed["status"] = "ERROR"
             else:
                 observed["status"] = "COMPILE_FAILED"
-            checked = observed["status"] != "ERROR" and bool(re.search(r"\.lean:\d+:\d+: error", normalized))
+            checked = observed["status"] in ("TIMEOUT", "COMPILE_FAILED") and bool(
+                re.search(r"\.lean:\d+:\d+: error", normalized))
             return errors, checked, usage
         observed["status"] = "AUDIT_FAILED" if errors else "VERIFIED"
         return errors, True, usage
+
+
+def project_revision(project=None):
+    """Revision of the pinned project, when the deployment publishes one.
+
+    The old sibling-image probe read an OCI label. In-place execution can only read
+    what the deployment exposes, so a missing marker means "not checkable here".
+    """
+    for name in ("PROOFMESH_PROJECT_REVISION", "PROOFMESH_IMAGE_REVISION"):
+        value = os.getenv(name)
+        if value:
+            return value
+    try:
+        return (Path(project or ".") / ".proofmesh-revision").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def local_toolchain(verifier):
+    """Return the Lean toolchain spelling this Worker's project pins, if readable."""
+    project = Path(verifier.project_dir or os.getenv("PROOFMESH_LEAN_PROJECT") or ".").resolve()
+    try:
+        return (project / "lean-toolchain").read_text(encoding="utf-8").strip() or None
+    except (OSError, UnicodeError):
+        return None
+
+
+def verify_toolchain_baseline(verifier, baseline):
+    """Validate the Worker's own Lean workspace against the pinned policy baseline.
+
+    The container is the sandbox, so there is no sibling image to inspect: the
+    trustworthy facts are the toolchain file, the exact ``lake-manifest.json`` bytes
+    and the admission probes. Image provenance is the deployer's responsibility.
+    """
+    if (not isinstance(baseline, dict)
+            or baseline.keys() - {"lean_toolchain", "lake_manifest_sha256", "project_revision", "goldbach_commit"}
+            or not {"lean_toolchain", "lake_manifest_sha256"} <= baseline.keys()):
+        raise ValueError("invalid verifier baseline")
+    project = Path(verifier.project_dir or os.getenv("PROOFMESH_LEAN_PROJECT") or ".").resolve()
+    try:
+        toolchain = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
+        manifest = (project / "lake-manifest.json").read_bytes()
+    except OSError as exc:
+        raise ValueError("verifier project must expose lean-toolchain and lake-manifest.json") from exc
+    if toolchain != baseline["lean_toolchain"]:
+        raise ValueError("Lean toolchain does not match the pinned verifier baseline")
+    if hashlib.sha256(manifest).hexdigest() != baseline["lake_manifest_sha256"]:
+        raise ValueError("lake-manifest.json does not match the pinned verifier baseline")
+    expected = baseline.get("project_revision") or baseline.get("goldbach_commit")
+    actual = project_revision(project)
+    if expected and actual and actual != expected:
+        raise ValueError("project revision does not match the pinned verifier baseline")
+
+
+class AdmissionProbeError(ValueError):
+    """An admission failure whose message is safe for routine Worker logs."""
+
+    def __init__(self, stage, *, resource_limit=False):
+        if resource_limit:
+            detail = " (RESOURCE_LIMIT). Check the Worker's compiler memory and timeout settings."
+        elif stage == "certificate export":
+            detail = ". Check the pinned project and its checklemma executable."
+        else:
+            detail = ". Check the pinned Lean toolchain, Lake project and probe imports."
+        super().__init__(f"Verifier admission {stage} failed{detail}")
+
+
+@contextmanager
+def admission_probe(stage):
+    """Label local probe failures without copying compiler output into logs."""
+    try:
+        yield
+    except AdmissionProbeError:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise AdmissionProbeError(stage, resource_limit=isinstance(exc, subprocess.TimeoutExpired)) from exc
+
+
+def compile_probes(verifier, probes):
+    """Compile every admission probe here; raise on the first one that fails."""
+    signature = "theorem proofMeshAdmission : True"
+    passed = {}
+    for name, imports in probes.items():
+        source = "".join(f"import {module}\n" for module in imports) + signature + " := by trivial\n"
+        with admission_probe("L1 compilation"):
+            result = verifier.verify(source, signature, allow_sorry=True, allowed_imports=imports)
+        if not result.ok or not result.compiler_checked:
+            raise AdmissionProbeError("L1 compilation", resource_limit=result.execution_class == "RESOURCE_LIMIT")
+        passed[name] = True
+    return passed
+
+
+def probe_custom_environment(verifier, baseline, probes):
+    """Admission probe for operator-declared import sets, executed in this process."""
+    from .admission import parse_probes
+
+    verify_toolchain_baseline(verifier, baseline)
+    return compile_probes(verifier, parse_probes(probes))

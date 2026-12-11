@@ -1,0 +1,874 @@
+//! In-memory mock repository for Phase 4 account, Prover instance, invite/token,
+//! GitHub OAuth/device/audit, global notice, runtime settings CAS, and schema migrations.
+
+use crate::{AccountAdminRepository, DataError, SchemaMigrationRepository};
+use async_trait::async_trait;
+use pm_domain::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
+
+#[derive(Debug, Clone)]
+pub struct MockInviteRow {
+    pub record: InviteRecord,
+    pub code_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockTokenRow {
+    pub record: AdminMemberTokenRecord,
+    pub token_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockGitHubDeviceRow {
+    pub id: i64,
+    pub github_id: i64,
+    pub name: String,
+    pub role: String,
+    pub token_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockGitHubSessionRow {
+    pub session_hash: String,
+    pub github_id: i64,
+    pub login: String,
+    pub expires_at: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockNoticeRow {
+    pub record: SiteNoticeRecord,
+    pub revoked_at: Option<f64>,
+    pub revoked_by: Option<String>,
+}
+
+#[derive(Default)]
+pub struct MockAccountState {
+    pub migrations: BTreeMap<i32, RecordedMigrationRecord>,
+    pub maintenance: MaintenanceState,
+    pub prover_instances: BTreeMap<(String, i32), ProverInstanceRow>,
+    pub active_leases: Vec<ProverLeaseEntry>,
+    pub solved_last_hour: BTreeMap<(String, String), i64>,
+    pub released_agents: Vec<String>,
+    pub invites: BTreeMap<String, MockInviteRow>,
+    pub tokens: BTreeMap<String, MockTokenRow>,
+    pub worker_trusted: BTreeMap<String, bool>,
+    pub github_legacy_deadline: Option<f64>,
+    pub existing_github_members: BTreeSet<String>,
+    pub existing_task_planners: BTreeSet<String>,
+    pub github_flows: BTreeMap<String, (String, f64)>,
+    pub github_sessions: BTreeMap<String, MockGitHubSessionRow>,
+    pub github_member_logins: BTreeMap<i64, String>,
+    pub github_devices: BTreeMap<i64, MockGitHubDeviceRow>,
+    pub github_audit: Vec<GitHubAuditEntry>,
+    pub notices: Vec<MockNoticeRow>,
+    pub next_notice_id: i64,
+}
+
+#[derive(Clone, Default)]
+pub struct MockAccountRepo {
+    state: Arc<RwLock<MockAccountState>>,
+}
+
+impl MockAccountRepo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn seed(&self, f: impl FnOnce(&mut MockAccountState)) {
+        f(&mut self.state.write().expect("mock account lock"));
+    }
+
+    pub fn inspect<R>(&self, f: impl FnOnce(&MockAccountState) -> R) -> R {
+        f(&self.state.read().expect("mock account lock"))
+    }
+}
+
+fn ensure_slots_mem(
+    state: &mut MockAccountState,
+    member_id: &str,
+    default_agent_id: &str,
+) -> Vec<ProverInstanceRow> {
+    let has_any = state.prover_instances.keys().any(|(m, _)| m == member_id);
+    if !has_any {
+        state.prover_instances.insert(
+            (member_id.to_string(), 1),
+            ProverInstanceRow {
+                member_id: member_id.to_string(),
+                slot: 1,
+                agent_id: default_agent_id.to_string(),
+                enabled: true,
+                session_hash: None,
+                issuer_hash: None,
+                last_seen_at: None,
+            },
+        );
+    }
+    state
+        .prover_instances
+        .iter()
+        .filter(|((m, _), _)| m == member_id)
+        .map(|(_, row)| row.clone())
+        .collect()
+}
+
+fn release_agent_mem(state: &mut MockAccountState, agent_id: &str) {
+    state.released_agents.push(agent_id.to_string());
+    state.active_leases.retain(|l| l.claimed_by != agent_id);
+}
+
+#[async_trait]
+impl SchemaMigrationRepository for MockAccountRepo {
+    async fn list_recorded_migrations(&self) -> Result<Vec<RecordedMigrationRecord>, DataError> {
+        let state = self.state.read().expect("mock account lock");
+        Ok(state.migrations.values().cloned().collect())
+    }
+
+    async fn adopt_migration_checksum(
+        &self,
+        version: i32,
+        checksum: &str,
+    ) -> Result<bool, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        if let Some(row) = state.migrations.get_mut(&version) {
+            if row.checksum.is_empty() {
+                row.checksum = checksum.to_string();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl AccountAdminRepository for MockAccountRepo {
+    async fn set_maintenance(
+        &self,
+        enabled: bool,
+        now: f64,
+    ) -> Result<MaintenanceState, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        state.maintenance = MaintenanceState {
+            enabled,
+            updated_at: now,
+        };
+        Ok(state.maintenance.clone())
+    }
+
+    async fn prover_snapshot_raw(
+        &self,
+        member_id: &str,
+        default_agent_id: &str,
+        activity: bool,
+        _now: f64,
+    ) -> Result<ProverSnapshotRaw, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let instances = ensure_slots_mem(&mut state, member_id, default_agent_id);
+        let prefix = format!("{member_id}:");
+        let active_leases = state
+            .active_leases
+            .iter()
+            .filter(|l| l.claimed_by == member_id || l.claimed_by.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut solved_last_hour = BTreeMap::new();
+        if activity {
+            for ((m, agent), &cnt) in &state.solved_last_hour {
+                if m == member_id {
+                    solved_last_hour.insert(agent.clone(), cnt);
+                }
+            }
+        }
+        Ok(ProverSnapshotRaw {
+            instances,
+            active_leases,
+            solved_last_hour,
+        })
+    }
+
+    async fn prover_configure(
+        &self,
+        member_id: &str,
+        cmd: &ProverConfigureCommand,
+        default_agent_id: &str,
+        new_agent_ids: &[String],
+    ) -> Result<(), DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let rows = ensure_slots_mem(&mut state, member_id, default_agent_id);
+        match cmd {
+            ProverConfigureCommand::Count(count) => {
+                let target = *count as usize;
+                let enabled: Vec<i32> = rows.iter().filter(|r| r.enabled).map(|r| r.slot).collect();
+                if enabled.len() > target {
+                    for &slot in &enabled[target..] {
+                        if let Some(r) = state
+                            .prover_instances
+                            .get_mut(&(member_id.to_string(), slot))
+                        {
+                            r.enabled = false;
+                        }
+                    }
+                } else {
+                    let need = target - enabled.len();
+                    let disabled: Vec<i32> =
+                        rows.iter().filter(|r| !r.enabled).map(|r| r.slot).collect();
+                    for &slot in disabled.iter().take(need) {
+                        if let Some(r) = state
+                            .prover_instances
+                            .get_mut(&(member_id.to_string(), slot))
+                        {
+                            r.enabled = true;
+                        }
+                    }
+                    let mut id_iter = new_agent_ids.iter();
+                    for slot in (rows.len() as i32 + 1)..=(*count) {
+                        let agent_id = id_iter.next().ok_or_else(|| {
+                            DataError::Query("insufficient pre-generated agent IDs".into())
+                        })?;
+                        state.prover_instances.insert(
+                            (member_id.to_string(), slot),
+                            ProverInstanceRow {
+                                member_id: member_id.to_string(),
+                                slot,
+                                agent_id: agent_id.clone(),
+                                enabled: true,
+                                session_hash: None,
+                                issuer_hash: None,
+                                last_seen_at: None,
+                            },
+                        );
+                    }
+                }
+            }
+            ProverConfigureCommand::Stop(slots) => {
+                let existing: BTreeSet<i32> = rows.iter().map(|r| r.slot).collect();
+                if slots.iter().any(|s| !existing.contains(s)) {
+                    return Err(DataError::NotFound("unknown slot".into()));
+                }
+                for &slot in slots {
+                    if let Some(r) = state
+                        .prover_instances
+                        .get_mut(&(member_id.to_string(), slot))
+                    {
+                        r.enabled = false;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn prover_attach(
+        &self,
+        member_id: &str,
+        issuer_hash: &str,
+        slot: i32,
+        default_agent_id: &str,
+        new_session_hash: &str,
+        now: f64,
+    ) -> Result<String, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let rows = ensure_slots_mem(&mut state, member_id, default_agent_id);
+        let row = rows
+            .into_iter()
+            .find(|r| r.slot == slot)
+            .ok_or_else(|| DataError::Conflict("slot is not enabled".into()))?;
+        if !row.enabled {
+            return Err(DataError::Conflict("slot is not enabled".into()));
+        }
+        if row.session_hash.is_some()
+            && row
+                .last_seen_at
+                .is_some_and(|seen| seen > now - PROVER_HEARTBEAT_TTL_SECS)
+        {
+            return Err(DataError::Conflict(
+                "slot already has a connected Prover".into(),
+            ));
+        }
+        release_agent_mem(&mut state, &row.agent_id);
+        if let Some(r) = state
+            .prover_instances
+            .get_mut(&(member_id.to_string(), slot))
+        {
+            r.session_hash = Some(new_session_hash.to_string());
+            r.issuer_hash = Some(issuer_hash.to_string());
+            r.last_seen_at = Some(now);
+        }
+        Ok(row.agent_id)
+    }
+
+    async fn prover_session_hash(
+        &self,
+        member_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<Option<String>>, DataError> {
+        let state = self.state.read().expect("mock account lock");
+        Ok(state
+            .prover_instances
+            .values()
+            .find(|r| r.member_id == member_id && r.agent_id == agent_id)
+            .map(|r| r.session_hash.clone()))
+    }
+
+    async fn prover_revoke(
+        &self,
+        member_id: &str,
+        agent_id: &str,
+        expected_session_hash: &str,
+        _now: f64,
+    ) -> Result<(), DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let key = state
+            .prover_instances
+            .iter()
+            .find(|(_, r)| r.member_id == member_id && r.agent_id == agent_id)
+            .map(|(k, _)| k.clone())
+            .ok_or_else(|| DataError::NotFound(agent_id.to_string()))?;
+        let current = state.prover_instances[&key].session_hash.as_deref();
+        if current != Some(expected_session_hash) {
+            return Err(DataError::Conflict("节点会话已变化，请刷新后重试".into()));
+        }
+        release_agent_mem(&mut state, agent_id);
+        if let Some(r) = state.prover_instances.get_mut(&key) {
+            r.enabled = false;
+            r.session_hash = None;
+            r.issuer_hash = None;
+        }
+        Ok(())
+    }
+
+    async fn prover_pulse(
+        &self,
+        session_hash: &str,
+        disconnect: bool,
+        now: f64,
+    ) -> Result<ProverPulseResult, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let key = state
+            .prover_instances
+            .iter()
+            .find(|(_, r)| {
+                r.session_hash.as_deref() == Some(session_hash)
+                    && r.last_seen_at
+                        .is_some_and(|seen| seen > now - PROVER_HEARTBEAT_TTL_SECS)
+            })
+            .map(|(k, _)| k.clone())
+            .ok_or_else(|| DataError::NotFound("Prover session expired".into()))?;
+        let (enabled, agent_id) = {
+            let r = state.prover_instances.get_mut(&key).unwrap();
+            r.last_seen_at = Some(now);
+            (r.enabled, r.agent_id.clone())
+        };
+        let held = state
+            .active_leases
+            .iter()
+            .find(|l| l.claimed_by == agent_id)
+            .map(|l| l.node_id.clone());
+        let stop = disconnect || (!enabled && held.is_none());
+        if stop {
+            release_agent_mem(&mut state, &agent_id);
+            if let Some(r) = state.prover_instances.get_mut(&key) {
+                r.session_hash = None;
+                r.issuer_hash = None;
+            }
+        }
+        Ok(ProverPulseResult {
+            agent_id,
+            broadcasts: None,
+            stop,
+            enabled,
+            node_id: if stop { None } else { held },
+        })
+    }
+
+    async fn create_invite(&self, params: &InsertInviteParams) -> Result<InviteRecord, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let record = InviteRecord {
+            invite_id: params.invite_id.clone(),
+            code_hint: params.code_hint.clone(),
+            role: params.role.clone(),
+            roles: params.roles.clone(),
+            max_uses: params.max_uses,
+            uses_count: 0,
+            expires_at: params.expires_at,
+            created_by: params.created_by.clone(),
+            created_at: params.created_at,
+            revoked_at: None,
+            note: params.note.clone(),
+            active: params.expires_at.is_none_or(|e| e > params.created_at),
+        };
+        state.invites.insert(
+            params.invite_id.clone(),
+            MockInviteRow {
+                record: record.clone(),
+                code_hash: params.code_hash.clone(),
+            },
+        );
+        Ok(record)
+    }
+
+    async fn list_invites(&self, now: f64) -> Result<Vec<InviteRecord>, DataError> {
+        let state = self.state.read().expect("mock account lock");
+        let mut out: Vec<InviteRecord> = state
+            .invites
+            .values()
+            .map(|row| {
+                let mut r = row.record.clone();
+                r.active = r.revoked_at.is_none()
+                    && r.uses_count < r.max_uses
+                    && r.expires_at.is_none_or(|e| e > now);
+                r
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_at
+                .total_cmp(&a.created_at)
+                .then_with(|| a.invite_id.cmp(&b.invite_id))
+        });
+        Ok(out)
+    }
+
+    async fn revoke_invite(&self, invite_id: &str, now: f64) -> Result<InviteRecord, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let row = state
+            .invites
+            .get_mut(invite_id)
+            .ok_or_else(|| DataError::NotFound(invite_id.to_string()))?;
+        if row.record.revoked_at.is_none() {
+            row.record.revoked_at = Some(now);
+        }
+        row.record.active = false;
+        Ok(row.record.clone())
+    }
+
+    async fn redeem_invite(
+        &self,
+        params: &RedeemInviteDbParams,
+    ) -> Result<RedeemInviteDbResult, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        if state.github_legacy_deadline.is_some() {
+            return Err(DataError::Conflict(
+                "use GitHub login to redeem this invitation".into(),
+            ));
+        }
+        let invite_id = state
+            .invites
+            .iter()
+            .find(|(_, row)| {
+                row.code_hash == params.code_hash
+                    && row.record.revoked_at.is_none()
+                    && row.record.expires_at.is_none_or(|e| e > params.now)
+                    && row.record.uses_count < row.record.max_uses
+            })
+            .map(|(id, _)| id.clone())
+            .ok_or_else(|| {
+                DataError::NotFound("invalid, expired, or exhausted invite code".into())
+            })?;
+        let invite_role = state.invites[&invite_id].record.role.clone();
+        let invite_roles = state.invites[&invite_id].record.roles.clone();
+        if !matches!(invite_role.as_str(), "prover" | "planner")
+            || invite_roles != vec![invite_role.clone()]
+        {
+            return Err(DataError::Conflict(
+                "invite role is no longer available".into(),
+            ));
+        }
+        let (issued_role, issued_roles) =
+            resolve_redeemed_roles(&invite_role, params.requested_roles.as_deref())
+                .map_err(|e| DataError::Conflict(e.to_string()))?;
+        let taken = params
+            .reserved_members
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&params.member_id))
+            || state
+                .tokens
+                .values()
+                .any(|t| t.record.member_id.eq_ignore_ascii_case(&params.member_id))
+            || state
+                .existing_github_members
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&params.member_id))
+            || state
+                .existing_task_planners
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&params.member_id));
+        if taken {
+            return Err(DataError::Conflict(
+                "member_id is already registered".into(),
+            ));
+        }
+        if let Some(inv) = state.invites.get_mut(&invite_id) {
+            inv.record.uses_count += 1;
+        }
+        state.tokens.insert(
+            params.token_id.clone(),
+            MockTokenRow {
+                record: AdminMemberTokenRecord {
+                    token_id: Some(params.token_id.clone()),
+                    token_hint: params.token_hint.clone(),
+                    member_id: params.member_id.clone(),
+                    role: issued_role.clone(),
+                    roles: issued_roles.clone(),
+                    invite_id: Some(invite_id.clone()),
+                    created_at: Some(params.now),
+                    revoked_at: None,
+                    last_used_at: None,
+                    active: true,
+                    source: "dynamic".into(),
+                },
+                token_hash: params.token_hash.clone(),
+            },
+        );
+        Ok(RedeemInviteDbResult {
+            token_id: params.token_id.clone(),
+            token_hint: params.token_hint.clone(),
+            member_id: params.member_id.clone(),
+            role: issued_role,
+            roles: issued_roles,
+            invite_id,
+        })
+    }
+
+    async fn list_member_tokens(
+        &self,
+        _now: f64,
+    ) -> Result<Vec<AdminMemberTokenRecord>, DataError> {
+        let state = self.state.read().expect("mock account lock");
+        let mut out: Vec<AdminMemberTokenRecord> =
+            state.tokens.values().map(|t| t.record.clone()).collect();
+        out.sort_by(|a, b| {
+            b.created_at
+                .unwrap_or(0.0)
+                .total_cmp(&a.created_at.unwrap_or(0.0))
+                .then_with(|| a.token_id.cmp(&b.token_id))
+        });
+        Ok(out)
+    }
+
+    async fn get_member_token(
+        &self,
+        token_id: &str,
+        _now: f64,
+    ) -> Result<Option<AdminMemberTokenRecord>, DataError> {
+        let state = self.state.read().expect("mock account lock");
+        Ok(state.tokens.get(token_id).map(|t| t.record.clone()))
+    }
+
+    async fn revoke_member_token(
+        &self,
+        token_id: &str,
+        now: f64,
+    ) -> Result<AdminMemberTokenRecord, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let record = {
+            let row = state
+                .tokens
+                .get_mut(token_id)
+                .ok_or_else(|| DataError::NotFound(token_id.to_string()))?;
+            if row.record.revoked_at.is_none() {
+                row.record.revoked_at = Some(now);
+            }
+            row.record.active = false;
+            row.record.clone()
+        };
+        for inst in state.prover_instances.values_mut() {
+            if inst.member_id == record.member_id {
+                inst.session_hash = None;
+                inst.issuer_hash = None;
+            }
+        }
+        let agent_prefix = format!("{}:", record.member_id);
+        state.active_leases.retain(|lease| {
+            lease.claimed_by != record.member_id && !lease.claimed_by.starts_with(&agent_prefix)
+        });
+        Ok(record)
+    }
+
+    async fn set_member_token_trusted(
+        &self,
+        token_id: &str,
+        trusted: bool,
+        _now: f64,
+    ) -> Result<AdminMemberTokenRecord, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let record = {
+            let row = state
+                .tokens
+                .get_mut(token_id)
+                .ok_or_else(|| DataError::NotFound(token_id.to_string()))?;
+            if row.record.revoked_at.is_some() {
+                return Err(DataError::Conflict(
+                    "cannot change trust of a revoked token".into(),
+                ));
+            }
+            if !row.record.roles.iter().any(|r| is_verifier_role(r)) {
+                return Err(DataError::Conflict(
+                    "token does not include a verifier role".into(),
+                ));
+            }
+            let target = if trusted {
+                "trusted_verifier"
+            } else {
+                "draft_verifier"
+            };
+            let mapped: Vec<String> = row
+                .record
+                .roles
+                .iter()
+                .map(|r| {
+                    if is_verifier_role(r) {
+                        target.to_string()
+                    } else {
+                        r.clone()
+                    }
+                })
+                .collect();
+            let (new_role, updated_roles) = validate_member_roles(&mapped, None)
+                .map_err(|e| DataError::Conflict(e.to_string()))?;
+            row.record.role = new_role;
+            row.record.roles = updated_roles;
+            row.record.clone()
+        };
+        state
+            .worker_trusted
+            .insert(record.member_id.clone(), trusted);
+        Ok(record)
+    }
+
+    async fn create_github_flow(
+        &self,
+        state_hash: &str,
+        verifier: &str,
+        now: f64,
+        expires_at: f64,
+    ) -> Result<(), DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        state.github_flows.retain(|_, (_, exp)| *exp > now);
+        state
+            .github_flows
+            .insert(state_hash.to_string(), (verifier.to_string(), expires_at));
+        Ok(())
+    }
+
+    async fn consume_github_flow(
+        &self,
+        state_hash: &str,
+        now: f64,
+    ) -> Result<Option<String>, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        Ok(state
+            .github_flows
+            .remove(state_hash)
+            .filter(|(_, exp)| *exp > now)
+            .map(|(v, _)| v))
+    }
+
+    async fn create_github_session(
+        &self,
+        session_hash: &str,
+        github_id: i64,
+        login: &str,
+        now: f64,
+        expires_at: f64,
+    ) -> Result<(), DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        state.github_sessions.retain(|_, s| s.expires_at > now);
+        state.github_sessions.insert(
+            session_hash.to_string(),
+            MockGitHubSessionRow {
+                session_hash: session_hash.to_string(),
+                github_id,
+                login: login.to_string(),
+                expires_at,
+            },
+        );
+        state
+            .github_member_logins
+            .insert(github_id, login.to_string());
+        Ok(())
+    }
+
+    async fn delete_github_session(&self, session_hash: &str) -> Result<bool, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        Ok(state.github_sessions.remove(session_hash).is_some())
+    }
+
+    async fn list_github_devices(
+        &self,
+        github_id: i64,
+    ) -> Result<Vec<GitHubDeviceSummary>, DataError> {
+        let state = self.state.read().expect("mock account lock");
+        Ok(state
+            .github_devices
+            .values()
+            .filter(|d| d.github_id == github_id)
+            .map(|d| GitHubDeviceSummary {
+                id: d.id,
+                name: d.name.clone(),
+                role: d.role.clone(),
+            })
+            .collect())
+    }
+
+    async fn revoke_github_device(
+        &self,
+        github_id: i64,
+        device_id: i64,
+        actor: &str,
+        member_id: &str,
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let dev = state
+            .github_devices
+            .get(&device_id)
+            .filter(|d| d.github_id == github_id)
+            .cloned()
+            .ok_or_else(|| DataError::NotFound(device_id.to_string()))?;
+        state.github_devices.remove(&device_id);
+        let agents: Vec<String> = state
+            .prover_instances
+            .values()
+            .filter(|i| i.issuer_hash.as_deref() == Some(dev.token_hash.as_str()))
+            .map(|i| i.agent_id.clone())
+            .collect();
+        for a in agents {
+            release_agent_mem(&mut state, &a);
+        }
+        for inst in state.prover_instances.values_mut() {
+            if inst.issuer_hash.as_deref() == Some(dev.token_hash.as_str()) {
+                inst.session_hash = None;
+                inst.issuer_hash = None;
+            }
+        }
+        let id = (state.github_audit.len() + 1) as i64;
+        state.github_audit.push(GitHubAuditEntry {
+            id,
+            actor: actor.to_string(),
+            action: "revoke_device".into(),
+            github_id: Some(github_id),
+            member_id: Some(member_id.to_string()),
+            at: now,
+        });
+        Ok(())
+    }
+
+    async fn record_github_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        github_id: Option<i64>,
+        member_id: Option<&str>,
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let id = (state.github_audit.len() + 1) as i64;
+        state.github_audit.push(GitHubAuditEntry {
+            id,
+            actor: actor.to_string(),
+            action: action.to_string(),
+            github_id,
+            member_id: member_id.map(String::from),
+            at: now,
+        });
+        Ok(())
+    }
+
+    async fn publish_global_notice(
+        &self,
+        params: &PublishNoticeDbParams,
+    ) -> Result<SiteNoticeRecord, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let existing = state
+            .notices
+            .iter()
+            .find(|n| {
+                n.record.publisher == params.publisher && n.record.request_key == params.request_key
+            })
+            .map(|n| n.record.clone());
+        let start = params
+            .starts_at
+            .unwrap_or_else(|| existing.as_ref().map_or(params.now, |r| r.created_at));
+        let deadline = if params.action == "pause" && params.deadline.is_none() {
+            Some(match params.expires_at {
+                Some(exp) => (start + 300.0).min(exp),
+                None => start + 300.0,
+            })
+        } else {
+            params.deadline
+        };
+        if let Some(prev) = existing {
+            let same = prev.audience == params.audience
+                && prev.level == params.level
+                && prev.public == params.public
+                && prev.body == params.body
+                && prev.action == params.action
+                && prev.task_id == params.task_id
+                && prev.starts_at == start
+                && prev.expires_at == params.expires_at
+                && prev.deadline == deadline;
+            if !same {
+                return Err(DataError::Conflict(
+                    "request_key already used for another notice".into(),
+                ));
+            }
+            return Ok(prev);
+        }
+        if params.expires_at.is_some_and(|exp| exp <= start)
+            || deadline.is_some_and(|dl| {
+                !matches!(params.action.as_str(), "pause" | "focus")
+                    || dl < start
+                    || params.expires_at.is_some_and(|exp| dl > exp)
+            })
+        {
+            return Err(DataError::Conflict("invalid notice time window".into()));
+        }
+        state.next_notice_id += 1;
+        let record = SiteNoticeRecord {
+            id: state.next_notice_id,
+            publisher: params.publisher.clone(),
+            request_key: params.request_key.clone(),
+            audience: params.audience.clone(),
+            body: params.body.clone(),
+            level: params.level.clone(),
+            public: params.public,
+            action: params.action.clone(),
+            task_id: params.task_id.clone(),
+            created_at: params.now,
+            starts_at: start,
+            expires_at: params.expires_at,
+            deadline,
+        };
+        state.notices.push(MockNoticeRow {
+            record: record.clone(),
+            revoked_at: None,
+            revoked_by: None,
+        });
+        Ok(record)
+    }
+
+    async fn revoke_global_notice(
+        &self,
+        notice_id: i64,
+        publisher: &str,
+        now: f64,
+    ) -> Result<i64, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let row = state
+            .notices
+            .iter_mut()
+            .find(|n| n.record.id == notice_id)
+            .ok_or_else(|| DataError::NotFound(notice_id.to_string()))?;
+        if row.record.action != "inform" {
+            return Err(DataError::Conflict(
+                "publish a normal generation to resume dispatch".into(),
+            ));
+        }
+        if row.revoked_at.is_none() {
+            row.revoked_at = Some(now);
+            row.revoked_by = Some(publisher.to_string());
+        }
+        Ok(notice_id)
+    }
+}

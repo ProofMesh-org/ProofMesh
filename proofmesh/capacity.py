@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import Condition, Lock, local
 
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
+
 
 GIB = 1024 ** 3
 
@@ -54,31 +56,43 @@ def sample_memory(proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
         groups = (proc / "self/cgroup").read_text().splitlines()
     except OSError:
         groups = []
+    memory_group = None
     for line in groups:
         _, _, membership = line.partition(":")
-        controllers, _, name = membership.partition(":")
-        if controllers and "memory" not in controllers.split(","):
+        controllers, separator, name = membership.partition(":")
+        if not separator:
             continue
-        base = cgroups / "memory" if controllers else cgroups
+        # An explicit v1 memory controller takes precedence on a hybrid host.
+        if "memory" in controllers.split(","):
+            memory_group = True, name
+            break
+        if not controllers:
+            memory_group = False, name
+    if memory_group is not None:
+        v1, name = memory_group
+        base = cgroups / "memory" if v1 else cgroups
         # The mount can be rooted at the current cgroup inside a container.
         relative = Path(name.lstrip("/"))
         group = base / relative if ".." not in relative.parts else base
         while not group.is_dir() and group != base:
             group = group.parent
-        events = "memory.oom_control" if controllers else "memory.events"
+        events = "memory.oom_control" if v1 else "memory.events"
         oom = _number(_fields(group / events).get("oom_kill"))
         while group.is_relative_to(base):
-            limit = _counter(group / ("memory.limit_in_bytes" if controllers else "memory.max"))
-            usage = _counter(group / ("memory.usage_in_bytes" if controllers else "memory.current"))
+            limit = _counter(group / ("memory.limit_in_bytes" if v1 else "memory.max"))
+            usage = _counter(group / ("memory.usage_in_bytes" if v1 else "memory.current"))
             if limit is not None and limit < 2 ** 60:
                 total = limit if total is None else min(total, limit)
                 if usage is not None:
+                    if not v1:
+                        # Estimate working memory after reclaiming inactive file cache.
+                        inactive_file = _number(_fields(group / "memory.stat").get("inactive_file")) or 0
+                        usage = max(0, usage - inactive_file)
                     free = max(0, limit - usage)
                     remaining = free if remaining is None else min(remaining, free)
             if group == base:
                 break
             group = group.parent
-        break
     if remaining is not None:
         available = remaining if available is None else min(available, remaining)
     return MemorySample(available, total, remaining, oom)
@@ -97,6 +111,7 @@ class MemoryPressure:
             now = time.monotonic() if now is None else now
             if now - self._last_sample >= 1:
                 self._last_sample = now
+                prev_paused = self.paused
                 self.sample = sample_memory()
                 available = self.sample.available_bytes
                 if available is not None and available < 3 * GIB:
@@ -107,6 +122,23 @@ class MemoryPressure:
                     if self.recovery_samples >= 3:
                         self.paused = False
                         self.recovery_samples = 0
+                if self.paused != prev_paused and is_checkpoint_enabled():
+                    emit_checkpoint(
+                        service="pm-worker",
+                        layer="worker",
+                        flow="verifier_queue",
+                        stage="worker.memory_pressure.transition",
+                        outcome="conflict" if self.paused else "ok",
+                        before_state="PAUSED" if prev_paused else "NORMAL",
+                        after_state="PAUSED" if self.paused else "NORMAL",
+                        anomaly_flags=["memory_pressure_paused"] if self.paused else [],
+                        detail={
+                            "available_bytes": self.sample.available_bytes,
+                            "total_bytes": self.sample.total_bytes,
+                            "cgroup_remaining_bytes": self.sample.cgroup_remaining_bytes,
+                            "cgroup_oom_kill": self.sample.cgroup_oom_kill,
+                        },
+                    )
             return dict(asdict(self.sample), paused=self.paused, recovery_samples=self.recovery_samples)
 
 

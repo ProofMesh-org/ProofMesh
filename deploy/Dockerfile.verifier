@@ -1,5 +1,7 @@
 # Build with a clean, public-dependency-only Lake project as the context.
-FROM debian:bookworm-slim AS basic
+# The Worker runs inside this image and compiles in-process, so the image is the
+# sandbox: no sibling `docker run`, and PROOFMESH_LEAN_PROJECT points at /project.
+FROM debian:bookworm-slim AS runtime
 ARG LEAN_VERSION=4.36.0
 ARG TARGETARCH
 # SHA256 of lean-${LEAN_VERSION}-linux.tar.zst. The default is the digest GitHub publishes for the
@@ -11,7 +13,7 @@ ARG GOLDBACH_MANIFEST_SHA256
 ARG COMMUNITY_TARGETS
 ARG PROJECT_REVISION=$GOLDBACH_COMMIT
 LABEL org.opencontainers.image.revision="${PROJECT_REVISION}" org.proofmesh.verifier.profile="basic"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git zstd build-essential \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git zstd build-essential python3 \
     && rm -rf /var/lib/apt/lists/*
 RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
       amd64) variant=linux; checksum="${LEAN_SHA256}";; \
@@ -24,11 +26,26 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
     && tar --zstd -xf /tmp/lean.tar.zst --strip-components=1 -C /opt/lean \
     && rm /tmp/lean.tar.zst
 ENV PATH=/opt/lean/bin:$PATH LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
-RUN useradd -m -u 1000 verifier && install -d -o verifier -g verifier /project
+RUN useradd -m -u 1000 verifier && install -d -o verifier -g verifier /project /var/lib/proofmesh-device
 WORKDIR /project
-COPY --chown=1000:1000 . .
+# In-place execution reads the pinned project from PROOFMESH_LEAN_PROJECT and keeps
+# module builds / overlay artifacts writable for the unprivileged worker user.
+ENV PROOFMESH_LEAN_PROJECT=/project
+COPY --from=worker_bundle worker.pyz /opt/proofmesh/worker.pyz
+RUN chmod 0755 /opt/proofmesh && chmod 0444 /opt/proofmesh/worker.pyz
+ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]
 USER verifier
-RUN test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" \
+# A participant only needs the pinned Lake dependencies for ordinary L1 proofs.
+# Keep optional research project sources and targets in the full basic/heavy images.
+FROM runtime AS participant
+COPY --chown=1000:1000 lean-toolchain lakefile.toml lake-manifest.json ./
+RUN python3 -I /opt/proofmesh/worker.pyz --version && test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}"
+RUN --mount=type=cache,target=/tmp/mathlib-downloads,uid=1000,gid=1000 MATHLIB_CACHE_DIR=/tmp/mathlib-downloads LAKE_ARTIFACT_CACHE=false lake exe cache get Mathlib
+RUN --network=none printf 'import Mathlib\nexample : Nat.Prime 2 := Nat.prime_two\n' | lake env lean --stdin
+
+FROM runtime AS basic
+COPY --chown=1000:1000 . .
+RUN python3 -I /opt/proofmesh/worker.pyz --version && test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" \
     && if [ -n "${GOLDBACH_COMMIT}" ]; then \
         printf '%s\n' "${GOLDBACH_COMMIT}" | grep -Eq '^[a-f0-9]{40}$' && \
         printf '%s  lake-manifest.json\n' "${GOLDBACH_MANIFEST_SHA256}" | sha256sum -c - && \

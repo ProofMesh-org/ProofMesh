@@ -48,7 +48,7 @@ def latest_pins(conn, names):
     pins = {}
     for name in sorted(set(names)):
         row = conn.execute("""SELECT version_sha256 FROM verifier_modules WHERE module_name=?
-                              ORDER BY rowid DESC LIMIT 1""", (name,)).fetchone()
+                              ORDER BY seq DESC LIMIT 1""", (name,)).fetchone()
         if row:
             pins[name] = row["version_sha256"]
     return pins

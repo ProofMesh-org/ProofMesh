@@ -15,10 +15,13 @@ from collections import deque
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
+from .redirect import NoRedirect
+
 IDLE_TIMEOUT = 45.0
 MAX_IDLE_PER_HOST = 8
 MAX_IDLE_TOTAL = 32
 _GZIP_CHUNK = 16384
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
 
 
 def _header_get(headers, name):
@@ -155,6 +158,121 @@ def close_idle_connections():
     _DEFAULT_POOL.close_all()
 
 
+_GZIP_WBITS = 16 + zlib.MAX_WBITS
+
+
+class _GzipDecoder:
+    """Incremental gzip decoder shared by the pooled and the proxied transport paths.
+
+    A gzip body is a sequence of members, so a verified trailer never ends the
+    stream by itself: the decoder opens a fresh decompressor for the bytes that
+    follow it.  ``feed`` returns at most ``max_length`` bytes and keeps the rest
+    of the compressed input pending, which is what keeps bounded reads streaming
+    instead of inflating a whole block at once.  ``finish`` must be called once
+    the transport reports EOF; it rejects leftover bytes and corrupt members with
+    ``OSError`` and bodies that end before a member completes with
+    ``http.client.IncompleteRead``.
+    """
+
+    def __init__(self):
+        self._decompressor = zlib.decompressobj(_GZIP_WBITS)
+        self._pending = b""
+        self._buffered = bytearray()
+        self._members = 0
+        self._at_boundary = True
+        self._complete = False
+        self._broken = False
+
+    @property
+    def has_pending(self):
+        return bool(self._pending)
+
+    @property
+    def complete(self):
+        return self._complete
+
+    @property
+    def members(self):
+        return self._members
+
+    def feed(self, raw, max_length=None):
+        """Decode ``raw``, returning at most ``max_length`` decoded bytes."""
+        if self._broken:
+            raise OSError("invalid gzip response: decoder already failed")
+        if raw:
+            if self._complete:
+                raise OSError("invalid gzip response: trailing data after the gzip trailer")
+            self._pending = self._pending + raw if self._pending else bytes(raw)
+        self._decode(max_length)
+        return self._take(max_length)
+
+    def finish(self):
+        """Verify the end of the stream; call once when the transport reaches EOF."""
+        if self._broken:
+            raise OSError("invalid gzip response: decoder already failed")
+        if not self._complete:
+            self._decode(None)
+            if self._pending or not self._at_boundary:
+                raise http.client.IncompleteRead(bytes(self._buffered))
+            self._complete = True
+        return self._take(None)
+
+    def _decode(self, max_length):
+        stalled = False
+        while self._pending:
+            if max_length is not None and len(self._buffered) >= max_length:
+                return
+            allowance = 0 if max_length is None else max_length - len(self._buffered)
+            data = self._pending
+            self._at_boundary = False
+            try:
+                decoded = self._decompressor.decompress(data, allowance)
+            except zlib.error as exc:
+                self._broken = True
+                self._pending = b""
+                self._buffered.clear()
+                raise OSError(f"invalid gzip response: {exc}") from exc
+            if decoded:
+                self._buffered.extend(decoded)
+            if self._decompressor.eof:
+                self._members += 1
+                self._pending = self._decompressor.unused_data
+                self._decompressor = zlib.decompressobj(_GZIP_WBITS)
+                self._at_boundary = True
+                stalled = False
+                continue
+            self._pending = self._decompressor.unconsumed_tail
+            if not decoded and self._pending == data:
+                if stalled:
+                    self._broken = True
+                    raise OSError("invalid gzip response: decoder made no progress")
+                stalled = True
+            else:
+                stalled = False
+
+    def _take(self, max_length):
+        if not self._buffered:
+            return b""
+        if max_length is None:
+            out = bytes(self._buffered)
+            self._buffered.clear()
+            return out
+        count = min(max_length, len(self._buffered))
+        out = bytes(self._buffered[:count])
+        del self._buffered[:count]
+        return out
+
+
+def _read_http_body_chunk(response, amount):
+    chunk = response.read(amount)
+    # A bounded HTTPResponse.read() can return b"" on early EOF even when the
+    # Content-Length still has bytes outstanding. The standard library gives
+    # bodyless responses a remaining length of zero and chunked bodies None.
+    if not chunk and (remaining := getattr(response, "length", None)):
+        raise http.client.IncompleteRead(b"", remaining)
+    return chunk
+
+
 class _PooledRawStream(io.RawIOBase):
     """Streaming reader over an HTTPResponse that transparently gunzips and returns healthy connections."""
 
@@ -164,9 +282,10 @@ class _PooledRawStream(io.RawIOBase):
         self._pool = pool
         self._key = key
         self._gunzip = gunzip
-        self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if gunzip else None
+        self._decoder = _GzipDecoder() if gunzip else None
         self._buf = bytearray()
         self._eof = False
+        self._body_done = False
         self._released = False
 
     def readable(self):
@@ -187,6 +306,18 @@ class _PooledRawStream(io.RawIOBase):
                 pass
             _close_quietly(conn)
 
+    def _stream_completed(self):
+        if self._decoder is not None:
+            return self._decoder.complete
+        return self._eof and self._response.isclosed()
+
+    def _mark_bodyless(self):
+        """No body arrived at all (204/304/HEAD), so the stream is complete by definition."""
+        self._eof = True
+        if self._decoder is not None:
+            self._decoder.finish()
+        self._finish_connection(completed=True)
+
     def readinto(self, target):
         if self.closed:
             raise ValueError("I/O operation on closed file")
@@ -194,48 +325,46 @@ class _PooledRawStream(io.RawIOBase):
         want = len(view)
         if want == 0:
             return 0
-        if not self._gunzip:
-            if self._eof:
-                return 0
-            chunk = self._response.read(want)
-            if not chunk:
-                self._eof = True
-                self._finish_connection(completed=True)
-                return 0
-            view[:len(chunk)] = chunk
-            if self._response.isclosed():
-                self._eof = True
-                self._finish_connection(completed=True)
-            return len(chunk)
+        try:
+            if self._gunzip:
+                return self._read_gzip(view)
+            return self._read_plain(view)
+        except (http.client.IncompleteRead, OSError):
+            self._eof = True
+            self._finish_connection(completed=False)
+            raise
+
+    def _read_plain(self, view):
+        if self._eof:
+            return 0
+        chunk = _read_http_body_chunk(self._response, len(view))
+        if not chunk or self._response.isclosed():
+            self._eof = True
+            self._finish_connection(completed=True)
+        view[:len(chunk)] = chunk
+        return len(chunk)
+
+    def _read_gzip(self, view):
+        want = len(view)
         while not self._buf and not self._eof:
-            raw = self._response.read(_GZIP_CHUNK)
+            if self._decoder.has_pending:
+                # Draining deferred output must not pull from the socket: the
+                # body may already be complete and handed back to the pool.
+                self._buf.extend(self._decoder.feed(b"", want))
+                continue
+            if self._body_done:
+                self._buf.extend(self._decoder.finish())
+                self._eof = True
+                break
+            raw = _read_http_body_chunk(self._response, _GZIP_CHUNK)
             if not raw:
-                self._eof = True
-                if not self._decompressor.eof:
-                    self._finish_connection(completed=False)
-                    raise http.client.IncompleteRead(bytes(self._buf))
-                tail = self._decompressor.flush()
-                if tail:
-                    self._buf.extend(tail)
-                self._finish_connection(completed=True)
-                break
-            try:
-                decoded = self._decompressor.decompress(raw)
-            except zlib.error as exc:
-                self._finish_connection(completed=False)
-                raise OSError(f"invalid gzip response: {exc}") from exc
-            if decoded:
-                self._buf.extend(decoded)
+                self._body_done = True
+                continue
+            self._buf.extend(self._decoder.feed(raw, want))
             if self._response.isclosed():
-                self._eof = True
-                if not self._decompressor.eof:
-                    self._finish_connection(completed=False)
-                    raise http.client.IncompleteRead(bytes(self._buf))
-                tail = self._decompressor.flush()
-                if tail:
-                    self._buf.extend(tail)
-                self._finish_connection(completed=True)
-                break
+                self._body_done = True
+        if self._decoder.complete:
+            self._finish_connection(completed=True)
         if not self._buf:
             return 0
         count = min(want, len(self._buf))
@@ -246,8 +375,7 @@ class _PooledRawStream(io.RawIOBase):
     def close(self):
         if not self.closed:
             try:
-                completed = self._eof and self._response.isclosed()
-                self._finish_connection(completed=completed)
+                self._finish_connection(completed=self._stream_completed())
             finally:
                 super().close()
 
@@ -268,8 +396,7 @@ class _KeepAliveResponse:
         self.version = response.version
         if response.isclosed():
             # Responses with no body (e.g. 204/304/HEAD) are already complete on arrival.
-            self._raw._eof = True
-            self._raw._finish_connection(completed=True)
+            self._raw._mark_bodyless()
 
     def info(self):
         return self.headers
@@ -365,7 +492,8 @@ class _KeepAliveMixin:
                 response = conn.getresponse()
             except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as exc:
                 _close_quietly(conn)
-                if reused and retryable_body and attempt == 0:
+                # The peer may have committed a mutation before its response was lost.
+                if reused and method in _IDEMPOTENT_METHODS and retryable_body and attempt == 0:
                     continue
                 if isinstance(exc, OSError):
                     raise URLError(exc) from exc
@@ -402,9 +530,10 @@ class _ProxyGzipResponse:
 
     def __init__(self, response):
         self._response = response
-        self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        self._decoder = _GzipDecoder()
         self._buf = bytearray()
-        self._eof = False
+        self._body_done = False
+        self._done = False
         self.headers = _strip_gzip_headers(response.headers)
         self.status = getattr(response, "status", getattr(response, "code", None))
         self.code = self.status
@@ -421,25 +550,35 @@ class _ProxyGzipResponse:
     def getcode(self):
         return self.code
 
+    def _fill(self, target):
+        """Decode until the buffer holds ``target`` bytes, or the whole body when None."""
+        while not self._done:
+            if target is not None:
+                if len(self._buf) >= target:
+                    return
+                budget = target - len(self._buf)
+            else:
+                budget = None
+            if self._decoder.has_pending:
+                self._buf.extend(self._decoder.feed(b"", budget))
+                continue
+            if self._body_done:
+                self._buf.extend(self._decoder.finish())
+                self._done = True
+                continue
+            raw = _read_http_body_chunk(self._response, _GZIP_CHUNK)
+            if not raw:
+                self._body_done = True
+                continue
+            self._buf.extend(self._decoder.feed(raw, budget))
+
     def read(self, amt=None):
         if amt is None or amt < 0:
-            chunks = [bytes(self._buf)]
+            self._fill(None)
+            out = bytes(self._buf)
             self._buf.clear()
-            while not self._eof:
-                raw = self._response.read(_GZIP_CHUNK)
-                if not raw:
-                    self._eof = True
-                    chunks.append(self._decompressor.flush())
-                    break
-                chunks.append(self._decompressor.decompress(raw))
-            return b"".join(chunks)
-        while len(self._buf) < amt and not self._eof:
-            raw = self._response.read(_GZIP_CHUNK)
-            if not raw:
-                self._eof = True
-                self._buf.extend(self._decompressor.flush())
-                break
-            self._buf.extend(self._decompressor.decompress(raw))
+            return out
+        self._fill(amt)
         out = bytes(self._buf[:amt])
         del self._buf[:amt]
         return out
@@ -478,27 +617,6 @@ def build_opener(*handlers, pool=None):
         _ProxyGzipHandler(),
         *handlers,
     )
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def http_error_detail(exc):
-    """Extract a server-provided JSON error message from an HTTPError and close the stream."""
-    try:
-        payload = json.load(exc)
-    except (ValueError, OSError, TypeError):
-        payload = None
-    finally:
-        exc.close()
-    if isinstance(payload, dict):
-        for key in ("error", "message", "detail"):
-            val = payload.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    return None
 
 
 def request_json(url, token, path, data=None, *, opener_factory=build_opener, timeout=30):

@@ -1,0 +1,519 @@
+//! Regression for the shipped Worker heartbeat contract against canonical PG schema.
+
+use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories, VerifierWorkerRepository};
+use pm_domain::{
+    ClaimJobInput, DomainError, HealthPolicyConfig, WorkerCaller, WorkerHeartbeatInput,
+};
+use pm_service::VerifierService;
+use serde_json::{json, Value};
+use std::{path::PathBuf, process::Command};
+
+async fn fixture(name: &str, seed: &str) -> Option<PgRepositories> {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return None;
+    };
+    let schema = format!("pm_selfcheck_{name}_{}", std::process::id());
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let output =
+        Command::new(std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
+            .current_dir(root)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg("-c")
+            .arg(
+                "import os, sys
+from proofmesh.db import ProofMeshDB
+db = ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1])
+with db.transaction() as conn:
+    conn.execute(sys.argv[2])
+db.close()",
+            )
+            .arg(&schema)
+            .arg(seed)
+            .output()
+            .expect("launch Python canonical schema bootstrap");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    Some(PgRepositories::new(pool))
+}
+
+#[tokio::test]
+async fn postgres_worker_selfcheck_accepts_only_the_current_probe_and_unlocks_its_path() {
+    let Some(repo) = fixture("current", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, requires_mathlib, priority)
+         VALUES ('l1-mathlib', 'L1', 'lean', '', 1, 1, 20), ('l2', 'L2', 'lean', '', 1, 0, 10), ('l1', 'L1', 'lean', '', 1, 0, 0)").await else {
+        return;
+    };
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = WorkerCaller {
+        member_id: Some("alice".into()),
+        trusted_verifier: true,
+        roles: vec!["trusted_verifier".into()],
+    };
+    let now = 1_700_000_000.0;
+    let instance = "a".repeat(32);
+    let replacement = "b".repeat(32);
+    let environment = format!("sha256:{}", "c".repeat(64));
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let request = |id: &str, result: Value, start: bool| WorkerHeartbeatInput {
+        worker_id: "selfcheck-worker".into(),
+        backend: "lean".into(),
+        worker_version: "2.14.0".into(),
+        max_concurrency: 2,
+        memory_tier: "8g".into(),
+        capabilities_json: json!({
+            "protocol_version": 2, "kinds": ["L1", "L2"], "selfcheck_instance": id,
+            "selfcheck_start": start, "selfcheck": {"interval_seconds": 1800, "result": result},
+            "local_environment_id": environment, "toolchain": toolchain,
+            "selfcheck_l2_toolchain": toolchain, "mathlib_available": true,
+        })
+        .to_string(),
+        ..Default::default()
+    };
+    let claim = ClaimJobInput {
+        worker_id: "selfcheck-worker".into(),
+        backend: "lean".into(),
+        instance_id: Some(instance.clone()),
+        ..Default::default()
+    };
+    let first = svc
+        .record_heartbeat(&caller, &request(&instance, Value::Null, false), now)
+        .await
+        .unwrap();
+    assert_eq!(first.health_status, "SELFCHECK_PENDING");
+    let nonce = &first.selfcheck["selfcheck_challenge"]["id"];
+    assert_eq!(first.selfcheck["selfcheck_generation"], 1);
+    assert_eq!(
+        first.selfcheck["selfcheck_challenge"]["expires_at"],
+        now + 180.0
+    );
+    assert_eq!(
+        first.selfcheck["selfcheck_challenge"]["environments"]["L1_MATHLIB"]["imports"],
+        json!(["Lean", "Mathlib"])
+    );
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .is_none());
+
+    let measurement = json!({"ok": true, "execution_class": null, "duration_ms": 1,
+        "local_environment_id": environment, "lean_version": "4.36.0", "reported_toolchain": toolchain});
+    let failed = json!({"ok": false, "execution_class": "ENV_FAULT", "duration_ms": 1,
+        "local_environment_id": environment, "lean_version": null, "reported_toolchain": toolchain});
+    let result = |id: &Value, l1: &Value| {
+        json!({
+            "id": id, "checks": {"L1": l1, "L1_MATHLIB": failed, "L2": failed}
+        })
+    };
+    let invalid = svc
+        .record_heartbeat(
+            &caller,
+            &request(
+                &instance,
+                json!({"id": nonce, "checks": {"L1": {"ok": true}}}),
+                false,
+            ),
+            now + 1.0,
+        )
+        .await;
+    assert!(matches!(invalid, Err(DomainError::BadRequest(_))));
+
+    let mut wrong_environment = measurement.clone();
+    wrong_environment["local_environment_id"] = json!(format!("sha256:{}", "d".repeat(64)));
+    let mut wrong_toolchain = measurement.clone();
+    wrong_toolchain["lean_version"] = json!("4.35.0");
+    for wrong in [&wrong_environment, &wrong_toolchain] {
+        let rejected = svc
+            .record_heartbeat(
+                &caller,
+                &request(&instance, result(nonce, wrong), false),
+                now + 2.0,
+            )
+            .await
+            .unwrap();
+        assert!(rejected.selfcheck.get("selfcheck_accepted").is_none());
+        assert_eq!(rejected.health_status, "SELFCHECK_PENDING");
+    }
+
+    let expired_at = now + 180.0;
+    let renewed = svc
+        .record_heartbeat(
+            &caller,
+            &request(&instance, result(nonce, &measurement), true),
+            expired_at,
+        )
+        .await
+        .unwrap();
+    let current_nonce = &renewed.selfcheck["selfcheck_challenge"]["id"];
+    assert_ne!(current_nonce, nonce);
+    assert_eq!(renewed.selfcheck["selfcheck_challenge"]["running"], true);
+    assert!(renewed.selfcheck.get("selfcheck_accepted").is_none());
+
+    let mut foreign = caller.clone();
+    foreign.member_id = Some("bob".into());
+    let answer = request(&instance, result(current_nonce, &measurement), false);
+    assert!(matches!(
+        svc.record_heartbeat(&foreign, &answer, expired_at + 1.0)
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    let confirmed_at = expired_at + 2.0;
+    let confirmed = svc
+        .record_heartbeat(&caller, &answer, confirmed_at)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.selfcheck["selfcheck_accepted"], *current_nonce);
+    assert_eq!(confirmed.selfcheck["selfcheck_confirmed"], *current_nonce);
+    assert_eq!(confirmed.health_status, "HEALTHY");
+    let replayed = svc
+        .record_heartbeat(&caller, &answer, confirmed_at + 1.0)
+        .await
+        .unwrap();
+    assert!(replayed.selfcheck.get("selfcheck_accepted").is_none());
+    assert_eq!(replayed.selfcheck["selfcheck_confirmed"], *current_nonce);
+    let stored = repo
+        .get_worker("selfcheck-worker", confirmed_at + 1.0)
+        .await
+        .unwrap()
+        .unwrap();
+    let state: Value =
+        serde_json::from_str(stored.selfcheck_state_json.as_deref().unwrap()).unwrap();
+    assert_eq!(state["L1"]["ok"], true);
+    assert_eq!(state["L1"]["due_at"], confirmed_at + 3000.0);
+
+    let unknown_claim = ClaimJobInput {
+        instance_id: Some(replacement.clone()),
+        ..claim.clone()
+    };
+    assert!(svc
+        .claim_verification_job(&caller, &unknown_claim, confirmed_at + 1.0)
+        .await
+        .unwrap()
+        .is_none());
+    let job = svc
+        .claim_verification_job(&caller, &claim, confirmed_at + 1.0)
+        .await
+        .unwrap()
+        .expect("healthy L1 worker can claim");
+    assert_eq!(job.job_id, "l1");
+    assert_eq!(job.attempts, 1);
+    assert!(svc
+        .claim_verification_job(&caller, &claim, confirmed_at + 1.0)
+        .await
+        .unwrap()
+        .is_none());
+
+    let next_nonce = &confirmed.selfcheck["selfcheck_challenge"]["id"];
+    let replaced = svc
+        .record_heartbeat(
+            &caller,
+            &request(&replacement, result(next_nonce, &measurement), false),
+            confirmed_at + 2.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced.selfcheck["selfcheck_generation"], 2);
+    assert_eq!(replaced.health_status, "SELFCHECK_PENDING");
+    assert!(replaced.selfcheck.get("selfcheck_accepted").is_none());
+    assert!(matches!(
+        svc.claim_verification_job(&caller, &claim, confirmed_at + 2.0)
+            .await,
+        Err(DomainError::SelfcheckRetired)
+    ));
+    let retired = svc
+        .record_heartbeat(&caller, &answer, confirmed_at + 3.0)
+        .await
+        .unwrap();
+    assert_eq!(retired.selfcheck["selfcheck_retired"], true);
+    assert_eq!(retired.selfcheck["selfcheck_generation"], 2);
+}
+
+#[tokio::test]
+async fn postgres_legacy_worker_dispatches_until_replacement_passes_required_probes() {
+    let Some(repo) = fixture(
+        "handoff",
+        "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at)
+         VALUES ('old-claim', 'L1', 'lean', '', 1), ('new-claim', 'L1', 'lean', '', 2)",
+    )
+    .await
+    else {
+        return;
+    };
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = WorkerCaller {
+        member_id: Some("alice".into()),
+        trusted_verifier: true,
+        roles: vec!["trusted_verifier".into()],
+    };
+    let now = 1_700_000_000.0;
+    let worker_id = "upgrade-worker";
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let incumbent = WorkerHeartbeatInput {
+        worker_id: worker_id.into(),
+        backend: "lean".into(),
+        worker_version: "2.13.0".into(),
+        max_concurrency: 2,
+        memory_tier: "8g".into(),
+        capabilities_json:
+            json!({"protocol_version": 2, "kinds": ["L1"], "mathlib_available": true}).to_string(),
+        ..Default::default()
+    };
+    svc.record_heartbeat(&caller, &incumbent, now)
+        .await
+        .unwrap();
+
+    let instance = "b".repeat(32);
+    let replacement = |result: Value| {
+        WorkerHeartbeatInput {
+        worker_version: "2.14.0".into(),
+        capabilities_json: json!({
+            "protocol_version": 2, "kinds": ["L1", "L2"], "mathlib_available": true,
+            "toolchain": toolchain, "selfcheck_l2_toolchain": toolchain,
+            "selfcheck_instance": instance, "selfcheck": {"interval_seconds": 1800, "result": result}
+        }).to_string(),
+        ..incumbent.clone()
+    }
+    };
+    let pending = svc
+        .record_heartbeat(&caller, &replacement(Value::Null), now + 1.0)
+        .await
+        .unwrap();
+    assert!(pending.selfcheck.get("selfcheck_generation").is_none());
+    assert!(pending.selfcheck["selfcheck_confirmed"].is_null());
+    let nonce = &pending.selfcheck["selfcheck_challenge"]["id"];
+
+    let ok = json!({"ok": true, "execution_class": null, "duration_ms": 1,
+        "local_environment_id": null, "lean_version": "4.36.0", "reported_toolchain": toolchain});
+    let fail = json!({"ok": false, "execution_class": "ENV_FAULT", "duration_ms": 1,
+        "local_environment_id": null, "lean_version": null, "reported_toolchain": toolchain});
+    let result = |nonce: &Value, mathlib: &Value| {
+        json!({
+            "id": nonce, "checks": {"L1": ok, "L1_MATHLIB": mathlib, "L2": fail}
+        })
+    };
+    let failed = svc
+        .record_heartbeat(&caller, &replacement(result(nonce, &fail)), now + 2.0)
+        .await
+        .unwrap();
+    let next_nonce = &failed.selfcheck["selfcheck_challenge"]["id"];
+    assert_ne!(nonce, next_nonce);
+    assert!(failed.selfcheck.get("selfcheck_generation").is_none());
+    assert!(failed.selfcheck.get("selfcheck_accepted").is_none());
+    let stored = repo
+        .get_worker(worker_id, now + 2.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.last_heartbeat_at, now);
+    assert_eq!(stored.worker_version, incumbent.worker_version);
+    assert_eq!(stored.selfcheck_interval, None);
+
+    let old_claim = ClaimJobInput {
+        worker_id: worker_id.into(),
+        backend: "lean".into(),
+        ..Default::default()
+    };
+    let new_claim = ClaimJobInput {
+        instance_id: Some(instance.clone()),
+        ..old_claim.clone()
+    };
+    assert!(svc
+        .claim_verification_job(&caller, &new_claim, now + 3.0)
+        .await
+        .unwrap()
+        .is_none());
+    let job = svc
+        .claim_verification_job(&caller, &old_claim, now + 3.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.job_id, "old-claim");
+    let old_heartbeat = svc
+        .record_heartbeat(&caller, &incumbent, now + 4.0)
+        .await
+        .unwrap();
+    assert!(old_heartbeat.selfcheck.get("selfcheck_retired").is_none());
+
+    // The saved challenge survives the incumbent's heartbeat and staleness.
+    // L2 is a new capability, so its failed probe only gates L2 dispatch.
+    let activated = svc
+        .record_heartbeat(&caller, &replacement(result(next_nonce, &ok)), now + 100.0)
+        .await
+        .unwrap();
+    assert_eq!(activated.selfcheck["selfcheck_generation"], 1);
+    assert_eq!(activated.selfcheck["selfcheck_accepted"], *next_nonce);
+    assert_eq!(activated.selfcheck["selfcheck_confirmed"], *next_nonce);
+    assert!(matches!(
+        svc.claim_verification_job(&caller, &old_claim, now + 101.0)
+            .await,
+        Err(DomainError::SelfcheckRetired)
+    ));
+    let job = svc
+        .claim_verification_job(&caller, &new_claim, now + 101.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.job_id, "new-claim");
+}
+
+#[tokio::test]
+async fn postgres_personal_claim_selects_only_the_members_draft() {
+    let Some(repo) = fixture("personal", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, trust_tier, preferred_member_id, priority)
+        VALUES ('personal', 'L1', 'lean', '', 1, 'DRAFT', 'alice', 1),
+               ('shared', 'L1', 'lean', '', 1, 'DRAFT', 'bob', 2),
+               ('official', 'L1', 'lean', '', 1, 'AUTHORITATIVE', 'alice', 3)").await else {
+        return;
+    };
+    let svc = VerifierService::new(repo, "lean", HealthPolicyConfig::default());
+    let caller = WorkerCaller {
+        member_id: Some("alice".into()),
+        roles: vec!["draft_verifier".into()],
+        ..Default::default()
+    };
+    let now = 1_700_000_000.0;
+    let instance = "1".repeat(32);
+    let environment = format!("sha256:{}", "c".repeat(64));
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let heartbeat = |result: Value| {
+        WorkerHeartbeatInput {
+        worker_id: "personal-worker".into(), backend: "lean".into(),
+        worker_version: "2.15.0".into(), memory_tier: "8g".into(), max_concurrency: 2,
+        capabilities_json: json!({"protocol_version":2, "kinds":["L1"], "only_own":true,
+            "selfcheck_instance": instance, "selfcheck": {"interval_seconds": 1800, "result":result},
+            "local_environment_id":environment, "toolchain":toolchain, "mathlib_available":true}).to_string(),
+        ..Default::default()
+    }
+    };
+    let challenge = svc
+        .record_heartbeat(&caller, &heartbeat(Value::Null), now)
+        .await
+        .unwrap();
+    let measurement = json!({"ok":true,"execution_class":null,"duration_ms":1,
+        "local_environment_id":environment,"lean_version":"4.36.0","reported_toolchain":toolchain});
+    let result = json!({"id":challenge.selfcheck["selfcheck_challenge"]["id"],
+                        "checks":{"L1":measurement,"L1_MATHLIB":measurement}});
+    let confirmed = svc
+        .record_heartbeat(&caller, &heartbeat(result), now + 1.0)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.health_status, "HEALTHY");
+    let now = now + 2.0;
+    let claim = ClaimJobInput {
+        worker_id: "personal-worker".into(),
+        backend: "lean".into(),
+        only_own: true,
+        instance_id: Some(instance),
+        ..Default::default()
+    };
+    let job = svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.job_id, "personal");
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn postgres_claim_uses_current_role_after_trusted_heartbeat() {
+    let Some(repo) = fixture("claim_role", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, trust_tier, priority)
+         VALUES ('auth', 'L1', 'mock', '', 1, 'AUTHORITATIVE', 10), ('draft', 'L1', 'mock', '', 2, 'DRAFT', 1)").await else { return; };
+    let svc = VerifierService::new(repo, "mock", HealthPolicyConfig::default());
+    let trusted = WorkerCaller {
+        member_id: Some("alice".into()),
+        roles: vec!["trusted_verifier".into()],
+        trusted_verifier: true,
+    };
+    let ordinary = WorkerCaller {
+        roles: vec!["verifier".into()],
+        trusted_verifier: false,
+        ..trusted.clone()
+    };
+    let now = 1_700_000_000.0;
+    let heartbeat = WorkerHeartbeatInput {
+        worker_id: "role-worker".into(),
+        backend: "mock".into(),
+        worker_version: "2.13.0".into(),
+        max_concurrency: 2,
+        memory_tier: "8g".into(),
+        capabilities_json: json!({"protocol_version": 2, "kinds": ["L1"]}).to_string(),
+        ..Default::default()
+    };
+    svc.record_heartbeat(&trusted, &heartbeat, now)
+        .await
+        .unwrap();
+    let claim = ClaimJobInput {
+        worker_id: heartbeat.worker_id,
+        backend: heartbeat.backend,
+        ..Default::default()
+    };
+    assert_eq!(
+        svc.claim_verification_job(&ordinary, &claim, now)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "draft"
+    );
+    assert!(svc
+        .claim_verification_job(&ordinary, &claim, now)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        svc.claim_verification_job(&trusted, &claim, now)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "auth"
+    );
+}
+
+#[tokio::test]
+async fn postgres_heartbeat_keeps_last_hardware_when_new_sample_contains_nul() {
+    let Some(repo) = fixture("hardware", "SELECT 1").await else {
+        return;
+    };
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = WorkerCaller {
+        member_id: Some("alice".into()),
+        trusted_verifier: true,
+        roles: vec!["trusted_verifier".into()],
+    };
+    let now = 5_000.0;
+    let heartbeat = |model: &str, collected_at: f64| {
+        WorkerHeartbeatInput {
+        worker_id: "inventory".into(), backend: "lean".into(), worker_version: "2.14.0".into(), max_concurrency: 1, memory_tier: "8g".into(),
+        capabilities_json: json!({"protocol_version":2,"hardware": {"collected_at":collected_at,"cpu":{"model":model,"arch":"x86_64","logical_cores":2},"memory":{"total_bytes":1024},"disk":{"total_bytes":1024,"free_bytes":512},"system":{"kernel":"6.8","os":"Linux"}}}).to_string(), ..Default::default()
+    }
+    };
+    svc.record_heartbeat(&caller, &heartbeat("EPYC", now - 2.0), now)
+        .await
+        .unwrap();
+    svc.record_heartbeat(&caller, &heartbeat("bad\0cpu", now), now + 1.0)
+        .await
+        .unwrap();
+    let stored = repo
+        .get_worker("inventory", now + 1.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.last_heartbeat_at, now + 1.0);
+    assert_eq!(stored.hardware_at, Some(now - 2.0));
+    assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
+}

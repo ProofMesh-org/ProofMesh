@@ -1,0 +1,429 @@
+//! Embedded PostgreSQL schema migration engine for the Rust Host.
+//!
+//! `scripts/export_pg_schema_bundle.py` exports the Python schema and ordered
+//! migrations into `schema_bundle.json`; this module embeds that file with
+//! `include_str!` and applies it with the same semantics as
+//! `proofmesh.migrations.apply_pending`:
+//!
+//! * one transaction;
+//! * a schema-scoped advisory lock (`pg_advisory_xact_lock(hashtext(current_schema()))`);
+//! * the idempotent current-shape base DDL first, so a fresh database is created
+//!   directly in the current shape;
+//! * an ordered pass over the migration list: missing versions run, recorded
+//!   versions are verified, and an empty recorded checksum is adopted in place;
+//! * all-or-nothing: any failure rolls the whole attempt back.
+
+use std::collections::BTreeMap;
+
+use pm_domain::{
+    MigrationApplyReport, SchemaMigrationBundle, SchemaMigrationDefinition,
+    SCHEMA_MIGRATION_BASELINE_CHECKSUM, SCHEMA_MIGRATION_BASELINE_NAME,
+    SCHEMA_MIGRATION_BASELINE_VERSION,
+};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use thiserror::Error;
+
+use crate::pool::{PgPoolConfig, PgPoolHandle};
+
+/// Format version understood by this build.
+pub const SCHEMA_BUNDLE_FORMAT: u32 = 1;
+
+/// The committed JSON bundle generated from the Python schema sources.
+const SCHEMA_BUNDLE_JSON: &str = include_str!("schema_bundle.json");
+
+/// Errors surfaced by the schema migration path.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MigrationError {
+    /// A recorded migration no longer matches this build's definition.
+    #[error("schema migration drift: {0}")]
+    Drift(String),
+    /// The database could not be reached.
+    #[error("database connection failed: {0}")]
+    Connect(String),
+    /// The migration transaction failed to execute.
+    #[error("schema migration failed: {0}")]
+    Execute(String),
+    /// The embedded or supplied bundle is malformed.
+    #[error("invalid schema bundle: {0}")]
+    InvalidBundle(String),
+}
+
+/// Raw JSON of the schema bundle compiled into this binary.
+pub fn embedded_schema_bundle() -> &'static str {
+    SCHEMA_BUNDLE_JSON
+}
+
+/// Parse and validate the embedded schema bundle.
+pub fn load_schema_bundle() -> Result<SchemaMigrationBundle, MigrationError> {
+    let bundle: SchemaMigrationBundle = serde_json::from_str(SCHEMA_BUNDLE_JSON)
+        .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
+    validate_schema_bundle(&bundle)?;
+    Ok(bundle)
+}
+
+/// Ensure a target schema exists for the explicit migration entrypoint.
+///
+/// This intentionally avoids `CREATE SCHEMA IF NOT EXISTS`: PostgreSQL checks
+/// database-level CREATE privilege for that statement even when the schema is
+/// already present. Ordinary pool initialization never calls this helper.
+pub async fn ensure_migration_schema(
+    admin: &PgPoolHandle,
+    schema: &str,
+) -> Result<(), MigrationError> {
+    PgPoolConfig::default()
+        .with_schema(schema)
+        .validate()
+        .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
+
+    let mut tx = admin.pool().begin().await.map_err(execute_error)?;
+    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))")
+        .bind(schema)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+    )
+    .bind(schema)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(execute_error)?;
+    if !exists {
+        // The identifier is validated using the same PostgreSQL identifier
+        // rules as PgPoolConfig before interpolation into DDL.
+        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+            .execute(&mut *tx)
+            .await
+            .map_err(execute_error)?;
+    }
+    tx.commit().await.map_err(execute_error)
+}
+
+/// Python-compatible migration fingerprint: `sha256(name + "\0" + sql)`.
+pub fn migration_checksum(name: &str, sql: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(name.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(sql.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn validate_schema_bundle(bundle: &SchemaMigrationBundle) -> Result<(), MigrationError> {
+    if bundle.format != SCHEMA_BUNDLE_FORMAT {
+        return Err(MigrationError::InvalidBundle(format!(
+            "unsupported format {} (expected {SCHEMA_BUNDLE_FORMAT})",
+            bundle.format
+        )));
+    }
+    for (field, value) in [
+        ("base_schema", bundle.base_schema.as_str()),
+        ("triggers", bundle.triggers.as_str()),
+        ("migration_table_sql", bundle.migration_table_sql.as_str()),
+        (
+            "migration_table_upgrade_sql",
+            bundle.migration_table_upgrade_sql.as_str(),
+        ),
+    ] {
+        if value.trim().is_empty() {
+            return Err(MigrationError::InvalidBundle(format!("{field} is empty")));
+        }
+    }
+    if bundle.baseline.version != SCHEMA_MIGRATION_BASELINE_VERSION
+        || bundle.baseline.name != SCHEMA_MIGRATION_BASELINE_NAME
+        || bundle.baseline.checksum != SCHEMA_MIGRATION_BASELINE_CHECKSUM
+    {
+        return Err(MigrationError::InvalidBundle(format!(
+            "baseline must be ({SCHEMA_MIGRATION_BASELINE_VERSION}, \
+             {SCHEMA_MIGRATION_BASELINE_NAME:?}, {SCHEMA_MIGRATION_BASELINE_CHECKSUM:?}), got \
+             ({}, {:?}, {:?})",
+            bundle.baseline.version, bundle.baseline.name, bundle.baseline.checksum
+        )));
+    }
+    let mut previous = bundle.baseline.version;
+    for migration in &bundle.migrations {
+        if migration.version <= previous {
+            return Err(MigrationError::InvalidBundle(format!(
+                "migration versions must be strictly increasing after {previous}: got {} ({:?})",
+                migration.version, migration.name
+            )));
+        }
+        if migration.name.trim().is_empty() {
+            return Err(MigrationError::InvalidBundle(format!(
+                "migration {} needs a non-empty name",
+                migration.version
+            )));
+        }
+        if migration.sql.trim().is_empty() {
+            return Err(MigrationError::InvalidBundle(format!(
+                "migration {} ({:?}) has no SQL",
+                migration.version, migration.name
+            )));
+        }
+        let expected = migration_checksum(&migration.name, &migration.sql);
+        if migration.checksum != expected {
+            return Err(MigrationError::InvalidBundle(format!(
+                "migration {} ({:?}) checksum {} does not match its name/sql ({expected})",
+                migration.version, migration.name, migration.checksum
+            )));
+        }
+        previous = migration.version;
+    }
+    Ok(())
+}
+
+/// One verified row from `schema_migrations`.
+struct RecordedMigration {
+    name: String,
+    checksum: String,
+}
+
+fn verify_recorded_checksum(
+    migration: &SchemaMigrationDefinition,
+    recorded: &RecordedMigration,
+) -> Result<bool, MigrationError> {
+    if recorded.checksum.is_empty() {
+        // Recorded by a build without checksums: unknown, so adopt this
+        // fingerprint without re-running anything.
+        return Ok(true);
+    }
+    if recorded.checksum == migration.checksum {
+        return Ok(false);
+    }
+    Err(MigrationError::Drift(format!(
+        "schema_migrations version {} was applied as {:?} (checksum {}) but this build \
+         defines it as {:?} (checksum {}). An applied migration must never be edited or \
+         renamed: restore the released definition and add a new migration with a higher \
+         version instead.",
+        migration.version, recorded.name, recorded.checksum, migration.name, migration.checksum
+    )))
+}
+
+fn execute_error(error: sqlx::Error) -> MigrationError {
+    MigrationError::Execute(error.to_string())
+}
+
+/// Apply every migration this schema has not recorded yet.
+///
+/// The caller supplies the connection pool and the bundle (normally
+/// [`load_schema_bundle`]). `now` is the `applied_at` timestamp stamped on rows
+/// written by this run, mirroring the Python migrator's injectable clock.
+///
+/// The whole attempt runs in one transaction under the same schema-scoped
+/// advisory lock as the Python Host, so two concurrent migrators serialize and
+/// the second one observes the first one's rows.
+pub async fn apply_schema_migrations(
+    pool: &PgPoolHandle,
+    bundle: &SchemaMigrationBundle,
+    now: f64,
+) -> Result<MigrationApplyReport, MigrationError> {
+    validate_schema_bundle(bundle)?;
+
+    let mut tx = pool
+        .begin_read_write()
+        .await
+        .map_err(|error| MigrationError::Connect(error.to_string()))?;
+
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+
+    // The base DDL always describes the current shape and is fully idempotent;
+    // running it first is what bootstraps a fresh database straight to current.
+    sqlx::raw_sql(&bundle.base_schema)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    sqlx::raw_sql(&bundle.migration_table_sql)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    sqlx::raw_sql(&bundle.migration_table_upgrade_sql)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+
+    let rows = sqlx::query(
+        "SELECT version, name, COALESCE(checksum, '') AS checksum \
+         FROM schema_migrations ORDER BY version",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(execute_error)?;
+    let mut recorded: BTreeMap<i32, RecordedMigration> = BTreeMap::new();
+    for row in &rows {
+        recorded.insert(
+            row.get::<i32, _>("version"),
+            RecordedMigration {
+                name: row.get::<String, _>("name"),
+                checksum: row.get::<String, _>("checksum"),
+            },
+        );
+    }
+
+    let baseline_recorded = recorded.contains_key(&bundle.baseline.version);
+    if !baseline_recorded {
+        sqlx::query(
+            "INSERT INTO schema_migrations(version, name, applied_at, checksum) \
+             VALUES($1, $2, $3, $4) ON CONFLICT(version) DO NOTHING",
+        )
+        .bind(bundle.baseline.version)
+        .bind(&bundle.baseline.name)
+        .bind(now)
+        .bind(&bundle.baseline.checksum)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+        recorded.insert(
+            bundle.baseline.version,
+            RecordedMigration {
+                name: bundle.baseline.name.clone(),
+                checksum: bundle.baseline.checksum.clone(),
+            },
+        );
+    }
+
+    let mut applied_versions = Vec::new();
+    let mut adopted_versions = Vec::new();
+    for migration in &bundle.migrations {
+        if let Some(existing) = recorded.get(&migration.version) {
+            if verify_recorded_checksum(migration, existing)? {
+                let updated = sqlx::query(
+                    "UPDATE schema_migrations SET checksum=$1 \
+                     WHERE version=$2 AND checksum=''",
+                )
+                .bind(&migration.checksum)
+                .bind(migration.version)
+                .execute(&mut *tx)
+                .await
+                .map_err(execute_error)?;
+                if updated.rows_affected() == 1 {
+                    adopted_versions.push(migration.version);
+                }
+                recorded.insert(
+                    migration.version,
+                    RecordedMigration {
+                        name: migration.name.clone(),
+                        checksum: migration.checksum.clone(),
+                    },
+                );
+            }
+            continue;
+        }
+
+        sqlx::raw_sql(&migration.sql)
+            .execute(&mut *tx)
+            .await
+            .map_err(execute_error)?;
+        sqlx::query(
+            "INSERT INTO schema_migrations(version, name, applied_at, checksum) \
+             VALUES($1, $2, $3, $4) ON CONFLICT(version) DO NOTHING",
+        )
+        .bind(migration.version)
+        .bind(&migration.name)
+        .bind(now)
+        .bind(&migration.checksum)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+        recorded.insert(
+            migration.version,
+            RecordedMigration {
+                name: migration.name.clone(),
+                checksum: migration.checksum.clone(),
+            },
+        );
+        applied_versions.push(migration.version);
+    }
+
+    // Python re-runs the trigger DDL after applying migrations so a migration
+    // that added a table also gets its triggers; a no-op run leaves them alone.
+    if !applied_versions.is_empty() {
+        sqlx::raw_sql(&bundle.triggers)
+            .execute(&mut *tx)
+            .await
+            .map_err(execute_error)?;
+    }
+
+    let highest_version: i32 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(version), $1) FROM schema_migrations")
+            .bind(bundle.baseline.version)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(execute_error)?;
+
+    tx.commit().await.map_err(execute_error)?;
+
+    Ok(MigrationApplyReport {
+        applied_versions,
+        adopted_versions,
+        highest_version,
+        baseline_recorded,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_bundle() -> SchemaMigrationBundle {
+        load_schema_bundle().expect("embedded schema bundle")
+    }
+
+    #[test]
+    fn embedded_bundle_is_valid_and_complete() {
+        let bundle = sample_bundle();
+        assert_eq!(bundle.format, SCHEMA_BUNDLE_FORMAT);
+        assert_eq!(
+            (
+                bundle.baseline.version,
+                bundle.baseline.name.as_str(),
+                bundle.baseline.checksum.as_str()
+            ),
+            (0, "base-ddl", "")
+        );
+        assert_eq!(
+            bundle
+                .migrations
+                .iter()
+                .map(|migration| migration.version)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6, 7]
+        );
+    }
+
+    #[test]
+    fn invalid_bundle_is_rejected() {
+        let mut bundle = sample_bundle();
+        bundle.migrations[0].checksum = "not-the-real-checksum".into();
+        assert!(matches!(
+            validate_schema_bundle(&bundle),
+            Err(MigrationError::InvalidBundle(_))
+        ));
+    }
+
+    #[test]
+    fn checksums_match_python_algorithm() {
+        // Pinned value from proofmesh.migrations.checksum_for.
+        assert_eq!(
+            migration_checksum("runtime-settings", "SELECT 1;"),
+            "43859ddba88c9d3a7e3b91f2dd817a299ea1096695e18c97e5bf36ad991fac43"
+        );
+    }
+
+    #[test]
+    fn drift_error_names_version_and_both_checksums() {
+        let bundle = sample_bundle();
+        let migration = &bundle.migrations[0];
+        let recorded = RecordedMigration {
+            name: migration.name.clone(),
+            checksum: "stored-checksum".into(),
+        };
+        let error = verify_recorded_checksum(migration, &recorded).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&migration.version.to_string()));
+        assert!(message.contains("stored-checksum"));
+        assert!(message.contains(&migration.checksum));
+    }
+}

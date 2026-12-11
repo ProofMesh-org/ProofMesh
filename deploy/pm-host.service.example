@@ -1,0 +1,27 @@
+[Unit]
+Description=ProofMesh Rust Host (primary control plane on 127.0.0.1:8788)
+Wants=network-online.target postgresql.service
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=proofmesh
+Group=proofmesh
+EnvironmentFile=/etc/proofmesh/server.env
+EnvironmentFile=/etc/proofmesh/pm-host.env
+ExecStart=/opt/proofmesh/bin/pm-host
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

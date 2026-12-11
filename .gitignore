@@ -9,11 +9,8 @@ dist/
 build/
 *.egg-info/
 
-# Runtime state & databases
+# Runtime state & logs
 data/
-*.sqlite3
-*.sqlite3-wal
-*.sqlite3-shm
 *.log
 
 # Goldbach Research confidentiality & credentials (NEVER commit!)

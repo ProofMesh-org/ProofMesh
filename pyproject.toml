@@ -4,33 +4,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proofmesh"
-version = "2.14.0"
-description = "Microservice-style Logical Agent Cluster for collaborative Lean 4 theorem proving (designed for Goldbach Research)"
+version = "3.0.0"
+description = "ProofMesh Rust Host control plane, verifier worker, PG schema bootstrap, and Goldbach sync"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "zhu-chen" }]
-dependencies = []
+dependencies = ["psycopg[binary]>=3.2"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "pyyaml>=6.0"]
 
 [project.scripts]
 proofmesh = "proofmesh.cli:main"
-proofmesh-host-upgrade = "proofmesh.host_upgrade:main"
-proofmesh-server = "proofmesh.server:main"
 proofmesh-goldbach-sync = "proofmesh.goldbach_sync:main"
 proofmesh-import-gap = "proofmesh.import_gap:main"
-proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
-
-[tool.setuptools.package-data]
-proofmesh = ["DECOMPOSITION_GUIDE.md", "export_signatures.lean", "dashboard.css", "installers/*.sh", "installers/*.ps1", "static/workbench/*", "static/workbench/fonts/*"]
 
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]
 
 [tool.pytest.ini_options]
-markers = ["uses_real_service: uses the real_service fixture to compile with Lean and Lake"]
 testpaths = ["tests"]
 pythonpath = ["."]
-

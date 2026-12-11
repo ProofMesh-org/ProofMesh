@@ -1,0 +1,22 @@
+[package]
+name = "pm-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+getrandom.workspace = true
+hex.workspace = true
+pm-domain.workspace = true
+pm-data.workspace = true
+regex-automata = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -1,0 +1,120 @@
+name: Publish participant verifier
+on:
+  push:
+    tags: ['verifier-image-v1-*']
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/proofmesh-org/proofmesh-verifier
+
+concurrency:
+  group: participant-verifier-release
+  cancel-in-progress: false
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.project.outputs.revision }}
+    steps:
+      - name: Pin the public Goldbach project for both architectures
+        id: project
+        run: |
+          revision=$(git ls-remote --exit-code https://github.com/CGandGameEngineLearner/goldbach-proofs.git refs/heads/main | cut -f1)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: baseline
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CGandGameEngineLearner/goldbach-proofs
+          ref: ${{ needs.baseline.outputs.revision }}
+          path: baseline
+          persist-credentials: false
+      - name: Prepare the standalone Worker
+        run: |
+          python3 scripts/build_worker.py --out "$RUNNER_TEMP/worker"
+          python3 scripts/check_verifier_image.py deploy/Dockerfile.verifier
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the native Worker and publish by digest
+        uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: baseline/lean
+          file: deploy/Dockerfile.verifier
+          target: participant
+          platforms: linux/${{ matrix.arch }}
+          build-contexts: worker_bundle=${{ runner.temp }}/worker
+          build-args: PROJECT_REVISION=${{ needs.baseline.outputs.revision }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: org.opencontainers.image.source=https://github.com/ProofMesh-org/ProofMesh
+      - name: Record native digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "$DIGEST" > "$RUNNER_TEMP/digest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digest
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the version and participant installer tags
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" -t "$IMAGE:participant-v1" \
+            "$IMAGE@$(cat digest-amd64/digest)" "$IMAGE@$(cat digest-arm64/digest)"
+
+  verify-anonymous:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Confirm anonymous access to both architectures
+        run: |
+          export DOCKER_CONFIG=$(mktemp -d)
+          ref="$IMAGE:participant-v1"
+          if ! manifest=$(docker manifest inspect "$ref"); then
+            echo "::error::Anonymous manifest inspection failed for $ref. On unauthorized or denied, ask a package admin to verify that the GHCR package is Public, then re-run this job."
+            exit 1
+          fi
+          if ! jq -e '([.manifests[].platform | select(.os == "linux") | .architecture] | unique) == ["amd64","arm64"]' <<< "$manifest"; then
+            echo "::error::$ref must publish an image index for linux/amd64 and linux/arm64."
+            exit 1
+          fi

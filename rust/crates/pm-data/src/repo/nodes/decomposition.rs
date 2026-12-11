@@ -1,0 +1,553 @@
+//! Atomic parent -> child proof decomposition (`pm-data::repo::nodes::decomposition`).
+//!
+//! Enforces the global acyclic lock-ordering invariant (`nodes (asc) -> tasks`):
+//! - Locks `{parent} U shared_child_ids` in strictly ascending `node_id` order.
+//! - When adding `node_edges` (`!unique_shared.is_empty()`), subsequently locks the
+//!   single `tasks` row (`FOR UPDATE`) before executing the recursive CTE DAG cycle
+//!   check, eliminating concurrent 4-node cycle races under PG READ COMMITTED.
+//! - Enforces `hole_dependencies` subset validation against parent `depends_on` and
+//!   full `keep_hole` lease governance (`GOLDBACH_STANDBY`, `GLOBAL_SCHEDULE`,
+//!   `prover_instances` draining/concurrency, `max_active_leases_per_member`, and
+//!   `KEEP_TIER_CHANGED`).
+
+use super::{
+    capped_expiry, check_receipt_replay, current_schedule_policy, decode_claimed_lease,
+    decode_json_vec, insert_receipt_with_kept, schedule_permits_task, ReceiptKey, CAS_CLAIM_NODE,
+    CLOSE_SESSION_ON_TERMINAL, INSERT_CONTRIBUTION_SESSION,
+};
+use crate::{notify::emit_notify, DataError, PgRepositories};
+use pm_domain::*;
+use serde_json::json;
+use sqlx::Row;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+struct LockedDecompRow {
+    task_id: String,
+    status: String,
+    version: i32,
+    lease_epoch: i32,
+    claimed_by: Option<String>,
+    lease_expires_at: Option<f64>,
+    depends_on: Vec<String>,
+    min_tier: Option<String>,
+    model_id: String,
+    model_family: String,
+    harness: String,
+    harness_version: String,
+}
+
+pub(super) async fn commit_decomposition(
+    repo: &PgRepositories,
+    req: &CommitDecompositionRequest,
+) -> Result<CommitDecompositionOutcome, DataError> {
+    let started = Instant::now();
+    let mut tx = repo.pool.begin_read_write().await?;
+
+    // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
+    let mut lock_set = BTreeSet::new();
+    lock_set.insert(req.parent_node_id.clone());
+    for shared_id in &req.shared_child_ids {
+        lock_set.insert(shared_id.clone());
+    }
+    let ordered_ids: Vec<String> = lock_set.into_iter().collect();
+    let locked_rows = sqlx::query(LOCK_NODES_FOR_DECOMPOSITION)
+        .bind(ordered_ids.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+
+    let mut locked_map = BTreeMap::new();
+    for row in locked_rows {
+        let nid: String = row.try_get("node_id")?;
+        let depends_raw: String = row.try_get("depends_on")?;
+        locked_map.insert(
+            nid,
+            LockedDecompRow {
+                task_id: row.try_get("task_id")?,
+                status: row.try_get("status")?,
+                version: row.try_get("version")?,
+                lease_epoch: row.try_get("lease_epoch")?,
+                claimed_by: row.try_get("claimed_by")?,
+                lease_expires_at: row.try_get("lease_expires_at")?,
+                depends_on: decode_json_vec(&depends_raw)?,
+                min_tier: row.try_get("min_tier")?,
+                model_id: row.try_get("model_id")?,
+                model_family: row
+                    .try_get::<Option<String>, _>("model_family")?
+                    .unwrap_or_else(|| "unknown".into()),
+                harness: row
+                    .try_get::<Option<String>, _>("harness")?
+                    .unwrap_or_else(|| "unknown".into()),
+                harness_version: row.try_get("harness_version")?,
+            },
+        );
+    }
+
+    let Some(parent) = locked_map.get(&req.parent_node_id) else {
+        return Err(DataError::NotFound(format!("node {}", req.parent_node_id)));
+    };
+
+    // 2. Check disconnect-replay receipt BEFORE lease status check so retries after
+    //    DECOMPOSED transition replay cleanly.
+    if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
+        let receipt_key = ReceiptKey {
+            operation: &req.operation,
+            member_id: &req.member_key,
+            agent_id: &req.agent_id,
+            node_id: &req.parent_node_id,
+            lease_epoch: req.lease_epoch.unwrap_or(parent.lease_epoch),
+            submission_id: sub_id,
+        };
+        if let Some(cached_json) = check_receipt_replay(&mut tx, &receipt_key, digest).await? {
+            let mut replayed: CommitDecompositionOutcome = serde_json::from_str(&cached_json)
+                .map_err(|e| DataError::Decode(format!("corrupt decomp receipt: {e}")))?;
+            replayed.replayed = true;
+            tx.commit().await?;
+            return Ok(replayed);
+        }
+    }
+
+    // 3. Enforce strict parent lease CAS & pending counterexample guard.
+    if parent.status != "LEASED"
+        || parent.claimed_by.as_deref() != Some(req.agent_id.as_str())
+        || !parent.lease_expires_at.is_some_and(|exp| exp > req.now)
+        || req.lease_epoch.is_some_and(|e| e != parent.lease_epoch)
+        || req.expected_version.is_some_and(|v| v != parent.version)
+    {
+        return Err(DataError::Conflict(
+            "stale, expired, or mismatched lease for decomposition".into(),
+        ));
+    }
+
+    let pending_ce: bool = sqlx::query_scalar(HAS_PENDING_COUNT_COUNTEREXAMPLE)
+        .bind(&req.parent_node_id)
+        .bind(parent.version)
+        .fetch_one(&mut *tx)
+        .await?;
+    if pending_ce {
+        return Err(DataError::Conflict(
+            "review pending count counterexamples before splitting this node version".into(),
+        ));
+    }
+
+    // 4. For `submit_skeleton`, hole_dependencies may only reference parent's declared depends_on.
+    if req.operation == "submit_skeleton" {
+        let allowed_deps: BTreeSet<&str> = parent.depends_on.iter().map(String::as_str).collect();
+        for child in &req.children {
+            for dep in &child.depends_on {
+                if !allowed_deps.contains(dep.as_str()) {
+                    return Err(DataError::Conflict(
+                        "hole_dependencies may only select the parent's declared depends_on IDs"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 5. Validate shared children and serialize DAG topology mutations on `tasks` row
+    //    (strict global lock order: `nodes (asc) -> tasks`) to eliminate 4-node cycle races.
+    let mut unique_shared: Vec<String> = Vec::new();
+    let mut seen_shared = BTreeSet::new();
+    for shared_id in &req.shared_child_ids {
+        if !seen_shared.insert(shared_id.clone()) {
+            continue;
+        }
+        if shared_id == &req.parent_node_id {
+            return Err(DataError::Conflict(
+                "cannot reference parent node as its own shared child".into(),
+            ));
+        }
+        let Some(shared_row) = locked_map.get(shared_id) else {
+            return Err(DataError::NotFound(format!("shared child {shared_id}")));
+        };
+        if shared_row.task_id != parent.task_id {
+            return Err(DataError::Conflict(format!(
+                "shared child {shared_id} belongs to a different task"
+            )));
+        }
+        if shared_row.status == "PRUNED" {
+            return Err(DataError::Conflict(format!(
+                "shared child {shared_id} is PRUNED"
+            )));
+        }
+        unique_shared.push(shared_id.clone());
+    }
+
+    if !unique_shared.is_empty() {
+        let _: String =
+            sqlx::query_scalar("SELECT task_id FROM tasks WHERE task_id = $1 FOR UPDATE")
+                .bind(&parent.task_id)
+                .fetch_one(&mut *tx)
+                .await?;
+
+        let creates_cycle: bool = sqlx::query_scalar(SHARED_CHILDREN_CREATE_CYCLE)
+            .bind(&req.parent_node_id)
+            .bind(&parent.task_id)
+            .bind(unique_shared.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+        if creates_cycle {
+            return Err(DataError::Conflict(
+                "shared_child_ids would introduce a DAG cycle".into(),
+            ));
+        }
+    }
+
+    // 6. Insert new children, shared edges, and transition parent to DECOMPOSED.
+    let mut seen_children = BTreeSet::new();
+    let mut child_effective_tiers: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut child_outcomes = Vec::with_capacity(req.children.len());
+    for child in &req.children {
+        if !seen_children.insert(child.node_id.clone()) {
+            return Err(DataError::Conflict(format!(
+                "duplicate child node_id {}",
+                child.node_id
+            )));
+        }
+        let child_min_tier = if child.difficulty == "hard" && child.min_tier.is_none() {
+            parent.min_tier.clone()
+        } else {
+            child.min_tier.clone()
+        };
+        let imports_json = serde_json::to_string(&child.imports)
+            .map_err(|e| DataError::Decode(format!("encode child imports: {e}")))?;
+        let deps_json = serde_json::to_string(&child.depends_on)
+            .map_err(|e| DataError::Decode(format!("encode child depends_on: {e}")))?;
+        let hyp_json = serde_json::to_string(&child.hypothesis_changes)
+            .map_err(|e| DataError::Decode(format!("encode hypothesis_changes: {e}")))?;
+
+        let inserted: Option<String> = sqlx::query_scalar(INSERT_CHILD_NODE)
+            .bind(&child.node_id)
+            .bind(&parent.task_id)
+            .bind(&req.parent_node_id)
+            .bind(&child.statement)
+            .bind(&imports_json)
+            .bind(&deps_json)
+            .bind(&child.difficulty)
+            .bind(&child_min_tier)
+            .bind(&child.preferred_tier)
+            .bind(&hyp_json)
+            .bind(&child.planner_guidance)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if inserted.is_none() {
+            return Err(DataError::Conflict(format!(
+                "child node {} already exists",
+                child.node_id
+            )));
+        }
+        child_effective_tiers.insert(child.node_id.clone(), child_min_tier);
+        child_outcomes.push(DecomposedChildOutcome {
+            node_id: child.node_id.clone(),
+            hole_name: child.hole_name.clone(),
+            leaf_check: "UNVERIFIED".into(),
+        });
+    }
+
+    for shared_id in &unique_shared {
+        sqlx::query(INSERT_SHARED_NODE_EDGE)
+            .bind(&parent.task_id)
+            .bind(&req.parent_node_id)
+            .bind(shared_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let parent_imports_json = serde_json::to_string(&req.parent_imports)
+        .map_err(|e| DataError::Decode(format!("encode parent imports: {e}")))?;
+    let updated_parent = sqlx::query(DECOMPOSE_PARENT_NODE)
+        .bind(&parent_imports_json)
+        .bind(&req.glue_proof)
+        .bind(&req.glue_helpers)
+        .bind(&req.agent_id)
+        .bind(&req.parent_node_id)
+        .bind(parent.lease_epoch)
+        .bind(parent.version)
+        .execute(&mut *tx)
+        .await?;
+    if updated_parent.rows_affected() != 1 {
+        return Err(DataError::Conflict(
+            "concurrent parent mutation during commit_decomposition".into(),
+        ));
+    }
+
+    let total_tokens = req
+        .input_tokens
+        .max(0)
+        .saturating_add(req.output_tokens.max(0));
+    sqlx::query(CLOSE_SESSION_ON_TERMINAL)
+        .bind("DECOMPOSED")
+        .bind(req.now)
+        .bind(req.input_tokens.max(0))
+        .bind(req.output_tokens.max(0))
+        .bind(total_tokens)
+        .bind(&req.parent_node_id)
+        .bind(parent.lease_epoch)
+        .execute(&mut *tx)
+        .await?;
+
+    // 7. Optional atomic `keep_hole` child lease with full lease governance.
+    let mut kept_claim = None;
+    let mut keep_status = None;
+    let mut keep_reason = None;
+    if let Some(ref keep_id) = req.keep_child_id {
+        if !seen_children.contains(keep_id) {
+            return Err(DataError::Conflict(format!(
+                "keep_child_id {keep_id} is not among created children"
+            )));
+        }
+        let policy = current_schedule_policy(&mut tx, req.now).await?;
+        let task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
+            .bind(&parent.task_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        // Soft blockers that respect `keep_fallback` (`rollback` vs `open`),
+        // matching `proofmesh/service.py:4584-4608`.
+        let mut soft_blocker: Option<&'static str> = if task_status == "GOLDBACH_STANDBY" {
+            Some("GOLDBACH_STANDBY")
+        } else if !schedule_permits_task(&policy, &parent.task_id) {
+            Some("GLOBAL_SCHEDULE")
+        } else {
+            None
+        };
+
+        // Check model tier eligibility against kept child's effective `min_tier`.
+        if soft_blocker.is_none() && !req.allowed_tiers.is_empty() {
+            if let Some(Some(req_tier)) = child_effective_tiers.get(keep_id) {
+                if !req.allowed_tiers.iter().any(|t| t == req_tier) {
+                    soft_blocker = Some("KEEP_TIER_CHANGED");
+                }
+            }
+        }
+
+        if let Some(reason) = soft_blocker {
+            if req.keep_fallback == "rollback" {
+                return Err(DataError::Conflict(format!(
+                    "{reason}: parent lease retained; retry without keep_hole or with \
+                     keep_fallback=open"
+                )));
+            }
+            keep_status = Some("OPEN".into());
+            keep_reason = Some(reason.into());
+        } else {
+            // Hard lease governance checks aligned with `_lease_node` (`proofmesh/instances.py`
+            // and `proofmesh/service.py:3456-3469`): roll back atomically on violation.
+            let inst_enabled: Option<i32> =
+                sqlx::query_scalar("SELECT enabled FROM prover_instances WHERE agent_id = $1")
+                    .bind(&req.agent_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(enabled) = inst_enabled {
+                if enabled == 0 {
+                    return Err(DataError::Conflict(
+                        "INSTANCE_STOPPING: Prover instance is stopping".into(),
+                    ));
+                }
+                let busy: bool = sqlx::query_scalar(INSTANCE_HAS_ACTIVE_LEASE)
+                    .bind(&req.agent_id)
+                    .bind(req.now)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if busy {
+                    return Err(DataError::Conflict(
+                        "INSTANCE_BUSY: Prover instance already has a task".into(),
+                    ));
+                }
+            }
+
+            if let Some(limit) = req.max_active_leases_per_member {
+                // Literal prefix for strpos; LIKE would treat _ / % as wildcards.
+                let prefix = format!("{}:", req.member_key);
+                let active_count: i64 = sqlx::query_scalar(COUNT_MEMBER_ACTIVE_LEASES)
+                    .bind(&req.member_key)
+                    .bind(&prefix)
+                    .bind(req.now)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if active_count >= limit {
+                    return Err(DataError::Conflict(
+                        "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
+                    ));
+                }
+            }
+
+            let raw_expiry = req.now + req.lease_ttl_seconds.max(1.0);
+            let lease_expires_at = capped_expiry(&policy, &parent.task_id, raw_expiry);
+            let init_deadline = if req.initial_activity_ttl_seconds > 0.0 {
+                Some((req.now + req.initial_activity_ttl_seconds).min(lease_expires_at))
+            } else {
+                None
+            };
+            let claimed_row = sqlx::query(CAS_CLAIM_NODE)
+                .bind(&req.agent_id)
+                .bind(&parent.model_id)
+                .bind(&parent.model_family)
+                .bind(&parent.harness)
+                .bind(&parent.harness_version)
+                .bind(lease_expires_at)
+                .bind(init_deadline)
+                .bind(keep_id)
+                .bind(1_i32)
+                .bind(0_i32)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(claimed_row) = claimed_row else {
+                return Err(DataError::Conflict("kept child could not be leased".into()));
+            };
+            let lease = decode_claimed_lease(&claimed_row)?;
+            sqlx::query(INSERT_CONTRIBUTION_SESSION)
+                .bind(&lease.task_id)
+                .bind(&lease.node_id)
+                .bind(lease.version)
+                .bind(lease.lease_epoch)
+                .bind(&req.agent_id)
+                .bind(&req.member_key)
+                .bind(&parent.model_id)
+                .bind(&parent.model_family)
+                .bind(&parent.harness)
+                .bind(&parent.harness_version)
+                .bind(req.now)
+                .execute(&mut *tx)
+                .await?;
+            kept_claim = Some(lease);
+        }
+    }
+
+    let outcome = CommitDecompositionOutcome {
+        node_id: req.parent_node_id.clone(),
+        task_id: parent.task_id.clone(),
+        version: parent.version,
+        lease_epoch: parent.lease_epoch,
+        status: "DECOMPOSED".into(),
+        children: child_outcomes,
+        shared_child_ids: unique_shared,
+        kept_claim,
+        keep_status,
+        keep_reason,
+        replayed: false,
+    };
+
+    if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
+        let encoded = serde_json::to_string(&outcome)
+            .map_err(|e| DataError::Decode(format!("encode decomposition receipt: {e}")))?;
+        let receipt_key = ReceiptKey {
+            operation: &req.operation,
+            member_id: &req.member_key,
+            agent_id: &req.agent_id,
+            node_id: &req.parent_node_id,
+            lease_epoch: parent.lease_epoch,
+            submission_id: sub_id,
+        };
+        let kept_meta = outcome
+            .kept_claim
+            .as_ref()
+            .map(|c| (c.node_id.as_str(), c.lease_epoch));
+        insert_receipt_with_kept(&mut tx, &receipt_key, digest, &encoded, kept_meta).await?;
+    }
+
+    emit_notify(
+        &mut tx,
+        &repo.notify_channel,
+        &format!("node_decomposed:{}", req.parent_node_id),
+    )
+    .await?;
+    tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let kept_node_id = outcome.kept_claim.as_ref().map(|c| c.node_id.as_str());
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.decompose.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .task_id(Some(outcome.task_id.as_str()))
+            .node_id(Some(outcome.node_id.as_str()))
+            .lease_epoch(Some(outcome.lease_epoch))
+            .submission_id(req.submission_id.as_deref())
+            .member_id(Some(req.member_key.as_str()))
+            .transition(Some("LEASED"), Some("DECOMPOSED"))
+            .detail_kv("operation", json!(req.operation))
+            .detail_kv("children_count", json!(outcome.children.len()))
+            .detail_kv("shared_count", json!(outcome.shared_child_ids.len()))
+            .detail_kv("kept_node_id", json!(kept_node_id))
+            .detail_kv("keep_status", json!(outcome.keep_status))
+            .detail_kv("keep_reason", json!(outcome.keep_reason));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
+    Ok(outcome)
+}
+
+const LOCK_NODES_FOR_DECOMPOSITION: &str = "
+SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
+       depends_on, min_tier, model_id, model_family, harness, harness_version
+FROM nodes
+WHERE node_id = ANY($1)
+ORDER BY node_id ASC
+FOR UPDATE";
+
+const HAS_PENDING_COUNT_COUNTEREXAMPLE: &str = "
+SELECT EXISTS(
+    SELECT 1 FROM negative_cache
+    WHERE node_id = $1
+      AND version = $2
+      AND count_counterexample IS NOT NULL
+      AND count_counterexample::jsonb ->> 'disposition' = 'PENDING'
+)";
+
+const SHARED_CHILDREN_CREATE_CYCLE: &str = "
+WITH RECURSIVE ancestors(nid) AS (
+    SELECT $1::text
+    UNION
+    SELECT p.parent_id
+    FROM ancestors a
+    JOIN (
+        SELECT node_id AS child_id, parent_node_id AS parent_id
+        FROM nodes
+        WHERE task_id = $2 AND parent_node_id IS NOT NULL
+        UNION
+        SELECT child_id, parent_id
+        FROM node_edges
+        WHERE task_id = $2
+    ) p ON p.child_id = a.nid
+)
+SELECT EXISTS(SELECT 1 FROM ancestors WHERE nid = ANY($3))";
+
+const INSERT_CHILD_NODE: &str = "
+INSERT INTO nodes(
+    node_id, task_id, parent_node_id, statement, imports, depends_on,
+    difficulty, min_tier, preferred_tier, hypothesis_changes, planner_guidance
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT (node_id) DO NOTHING
+RETURNING node_id";
+
+const INSERT_SHARED_NODE_EDGE: &str = "
+INSERT INTO node_edges(task_id, parent_id, child_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (task_id, parent_id, child_id) DO NOTHING";
+
+const DECOMPOSE_PARENT_NODE: &str = "
+UPDATE nodes
+SET status = 'DECOMPOSED',
+    imports = $1,
+    verified_body = NULL,
+    verified_helpers = '',
+    glue_proof = $2,
+    glue_helpers = $3,
+    claimed_by = NULL,
+    lease_expires_at = NULL,
+    contributor = $4
+WHERE node_id = $5 AND lease_epoch = $6 AND version = $7";
+
+const INSTANCE_HAS_ACTIVE_LEASE: &str = "
+SELECT EXISTS(
+    SELECT 1 FROM nodes
+    WHERE claimed_by = $1 AND status = 'LEASED' AND lease_expires_at > $2
+)";
+
+const COUNT_MEMBER_ACTIVE_LEASES: &str = "
+SELECT COUNT(*)
+FROM nodes
+WHERE status = 'LEASED'
+  AND lease_expires_at > $3
+  AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)";

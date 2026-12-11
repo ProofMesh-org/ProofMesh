@@ -1,0 +1,197 @@
+use crate::DataError;
+use pm_domain::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
+use serde_json::json;
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions},
+    PgPool, Postgres, Transaction,
+};
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+pub struct PgPoolConfig {
+    pub dsn: String,
+    pub schema: Option<String>,
+    pub max_connections: u32,
+    pub min_connections: u32,
+    pub acquire_timeout: Duration,
+    pub idle_timeout: Option<Duration>,
+    pub statement_timeout: Option<Duration>,
+}
+
+impl Default for PgPoolConfig {
+    fn default() -> Self {
+        Self {
+            dsn: "postgresql:///proofmesh".into(),
+            schema: None,
+            max_connections: 8,
+            min_connections: 0,
+            acquire_timeout: Duration::from_secs(5),
+            idle_timeout: Some(Duration::from_secs(600)),
+            statement_timeout: None,
+        }
+    }
+}
+impl PgPoolConfig {
+    pub fn new(dsn: impl Into<String>) -> Self {
+        Self {
+            dsn: dsn.into(),
+            ..Default::default()
+        }
+    }
+    pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
+        self.schema = Some(schema.into());
+        self
+    }
+    pub fn validate(&self) -> Result<(), DataError> {
+        if let Some(name) = &self.schema {
+            let mut chars = name.bytes();
+            if name.len() > 63
+                || !chars
+                    .next()
+                    .is_some_and(|c| c == b'_' || c.is_ascii_alphabetic())
+                || !chars.all(|c| c == b'_' || c.is_ascii_alphanumeric())
+            {
+                return Err(DataError::Query(
+                    "invalid PostgreSQL schema identifier".into(),
+                ));
+            }
+        }
+        if self.max_connections == 0 || self.min_connections > self.max_connections {
+            return Err(DataError::Query("invalid pool size".into()));
+        }
+        if self
+            .statement_timeout
+            .is_some_and(|d| d.as_nanos().div_ceil(1_000_000) > i32::MAX as u128)
+        {
+            return Err(DataError::Query(
+                "statement timeout exceeds PostgreSQL millisecond range".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn options(&self) -> Result<(PgPoolOptions, PgConnectOptions), DataError> {
+        self.validate()?;
+        let schema = self
+            .schema
+            .as_ref()
+            .map(|s| (s.clone(), format!("\"{s}\", public")));
+        let timeout = self
+            .statement_timeout
+            .map(|d| d.as_nanos().div_ceil(1_000_000).to_string());
+        let pool = PgPoolOptions::new()
+            .max_connections(self.max_connections)
+            .min_connections(self.min_connections)
+            .idle_timeout(self.idle_timeout)
+            .acquire_timeout(self.acquire_timeout)
+            .after_connect(move |conn, _| {
+                let (schema, timeout) = (schema.clone(), timeout.clone());
+                Box::pin(async move {
+                    if let Some((name, path)) = schema {
+                        // PostgreSQL otherwise silently skips missing or inaccessible schemas.
+                        let configured = sqlx::query_scalar::<_, String>(
+                            "SELECT pg_catalog.set_config('search_path', $2, false)
+                             FROM pg_catalog.pg_namespace
+                             WHERE nspname = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')",
+                        )
+                        .bind(&name)
+                        .bind(path)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                        if configured.is_none() {
+                            return Err(sqlx::Error::Configuration(
+                                format!("configured PostgreSQL schema {name:?} is missing or inaccessible")
+                                    .into(),
+                            ));
+                        }
+                    }
+                    if let Some(timeout) = timeout {
+                        sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, false)")
+                            .bind(timeout)
+                            .execute(&mut *conn)
+                            .await?;
+                    }
+                    Ok(())
+                })
+            });
+        Ok((pool, self.dsn.parse()?))
+    }
+}
+
+const READ_ONLY_BEGIN: &str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+fn emit_pool_init_checkpoint(config: &PgPoolConfig, mode: &str, elapsed_ms: f64, ok: bool) {
+    if !tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        return;
+    }
+    let timeout_ms = config
+        .statement_timeout
+        .map(|d| d.as_nanos().div_ceil(1_000_000) as u64);
+    let ev = CheckpointEvent::new("data", "pg_sre", "db.pool.init")
+        .outcome(if ok {
+            CheckpointOutcome::Ok
+        } else {
+            CheckpointOutcome::Error
+        })
+        .elapsed_ms(elapsed_ms)
+        .anomaly_if(timeout_ms == Some(0), "statement_timeout_disabled")
+        .detail_kv("mode", json!(mode))
+        .detail_kv("schema", json!(config.schema))
+        .detail_kv("max_connections", json!(config.max_connections))
+        .detail_kv("min_connections", json!(config.min_connections))
+        .detail_kv(
+            "acquire_timeout_ms",
+            json!(config.acquire_timeout.as_millis() as u64),
+        )
+        .detail_kv("statement_timeout_ms", json!(timeout_ms));
+    tracing::info!(
+        target: CHECKPOINT_TARGET,
+        checkpoint_json = %ev.to_json_line()
+    );
+}
+
+#[derive(Clone, Debug)]
+pub struct PgPoolHandle(PgPool);
+impl PgPoolHandle {
+    pub async fn connect(config: &PgPoolConfig) -> Result<Self, DataError> {
+        let started = Instant::now();
+        let (pool, opts) = config.options()?;
+        let res = pool.connect_with(opts).await;
+        emit_pool_init_checkpoint(
+            config,
+            "eager",
+            started.elapsed().as_secs_f64() * 1000.0,
+            res.is_ok(),
+        );
+        Ok(Self(res?))
+    }
+    pub fn connect_lazy(config: &PgPoolConfig) -> Result<Self, DataError> {
+        let started = Instant::now();
+        let (pool, opts) = config.options()?;
+        let handle = Self(pool.connect_lazy_with(opts));
+        emit_pool_init_checkpoint(
+            config,
+            "lazy",
+            started.elapsed().as_secs_f64() * 1000.0,
+            true,
+        );
+        Ok(handle)
+    }
+    pub async fn health_check(&self) -> Result<(), DataError> {
+        let mut tx = self.begin_read_only().await?;
+        sqlx::query("SELECT 1").execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn begin_read_only(&self) -> Result<Transaction<'_, Postgres>, DataError> {
+        Ok(self.0.begin_with(READ_ONLY_BEGIN).await?)
+    }
+    pub async fn begin_read_write(&self) -> Result<Transaction<'_, Postgres>, DataError> {
+        Ok(self.0.begin().await?)
+    }
+    pub fn pool(&self) -> &PgPool {
+        &self.0
+    }
+    pub async fn close(&self) {
+        self.0.close().await
+    }
+}
