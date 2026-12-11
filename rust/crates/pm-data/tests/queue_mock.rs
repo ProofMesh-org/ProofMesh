@@ -176,6 +176,7 @@ async fn mock_queue_claim_fence_complete_and_reclaim() {
     let cert = repo
         .claim_certificate_job(&ClaimCertificateJobRequest {
             worker_id: "w1".into(),
+            worker_member_id: "m1".into(),
             worker_admission: "adm".into(),
             baseline_id: "base1".into(),
             image: None,

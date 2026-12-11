@@ -17,6 +17,7 @@ from .pg import (
     validate_schema_name,
 )
 from .schema import SCHEMA
+from .schema.verification import BACKFILL_WORKER_OWNERS
 # Re-exported for callers importing the status tuple from this module.
 from .schema.collaboration import REPLAN_PROPOSAL_STATUSES
 from .timeouts import configured_timeout
@@ -96,8 +97,8 @@ CREATE OR REPLACE TRIGGER summary_on_insert
 CREATE OR REPLACE FUNCTION pm_trg_summary_on_node_update() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM node_summary_changes WHERE node_id = NEW.node_id;
-    INSERT INTO node_summary_changes(node_id, task_id) VALUES(NEW.node_id, NEW.task_id);
+    INSERT INTO node_summary_changes(node_id, task_id) VALUES(NEW.node_id, NEW.task_id)
+        ON CONFLICT (node_id) DO UPDATE SET task_id = EXCLUDED.task_id, change_id = DEFAULT;
     RETURN NEW;
 END;
 $$;
@@ -110,9 +111,9 @@ CREATE OR REPLACE TRIGGER summary_on_update
 CREATE OR REPLACE FUNCTION pm_trg_summary_on_failure() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM node_summary_changes WHERE node_id = NEW.node_id;
     INSERT INTO node_summary_changes(node_id, task_id)
-        SELECT node_id, task_id FROM nodes WHERE node_id = NEW.node_id;
+        SELECT node_id, task_id FROM nodes WHERE node_id = NEW.node_id
+        ON CONFLICT (node_id) DO UPDATE SET task_id = EXCLUDED.task_id, change_id = DEFAULT;
     RETURN NEW;
 END;
 $$;
@@ -420,8 +421,7 @@ class ProofMeshDB:
             logging.getLogger(__name__).debug(
                 "schema version %s; %s migration(s) applied on this start",
                 migrations.current_version(conn), len(applied_migrations))
-            conn.execute("""INSERT INTO verifier_worker_owners(worker_id,member_id)
-                SELECT worker_id,member_id FROM verifier_workers ON CONFLICT DO NOTHING""")
+            conn.execute(BACKFILL_WORKER_OWNERS)
             conn.execute("""UPDATE replan_proposals SET status='SUPERSEDED'
                 WHERE status='PENDING' AND EXISTS (
                     SELECT 1 FROM nodes n WHERE n.node_id=replan_proposals.target_node_id
@@ -506,6 +506,27 @@ class ProofMeshDB:
         finally:
             self.pool.release(raw, discard=discard)
 
+    @contextmanager
+    def try_session_lock(self, namespace: str, key: str):
+        """Try a schema-scoped lock on a separate session without opening a transaction."""
+        raw = self.pool.acquire()
+        lock_id = "hashtextextended(json_build_array(current_schema(), %s::text, %s::text)::text, 0)"
+        params = (namespace, key)
+        discard = True
+        try:
+            acquired = raw.execute(f"SELECT pg_try_advisory_lock({lock_id})", params).fetchone()[0]
+            if not acquired:
+                discard = False
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                unlocked = raw.execute(f"SELECT pg_advisory_unlock({lock_id})", params).fetchone()[0]
+                discard = not unlocked
+        finally:
+            self.pool.release(raw, discard=discard)
+
     def reclaim_expired_leases(self, now=None):
         """Expire leases, jobs and explorations whose deadlines have passed.
 
@@ -517,6 +538,7 @@ class ProofMeshDB:
         """
         if self.read_only:
             return 0
+        reclaim_started = time.monotonic()
         expired_any_jobs = False
         with self.transaction() as conn:
             now = time.time() if now is None else now
@@ -572,10 +594,29 @@ class ProofMeshDB:
             logging.getLogger(__name__).info("reclaimed expired lease %s", row["node_id"])
         if expired_explorations:
             logging.getLogger(__name__).info("reclaimed %s expired explorations", expired_explorations)
+        if expired or expired_explorations or expired_any_jobs:
+            from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
+
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-python-host",
+                    layer="data",
+                    flow="pg_sre",
+                    stage="db.py.reclaim",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - reclaim_started) * 1000.0,
+                    detail={
+                        "op": "reclaim_expired_leases",
+                        "expired_nodes": len(expired),
+                        "expired_explorations": expired_explorations,
+                        "expired_any_jobs": expired_any_jobs,
+                    },
+                )
         self.reclaim_expired_verification_jobs(now)
         return len(expired)
 
     def reclaim_expired_verification_jobs(self, now=None, cooldown_seconds=None):
+        reclaim_started = time.monotonic()
         if cooldown_seconds is None:
             cooldown_seconds = getattr(self, "lease_cooldown_seconds", 0)
         health_events = []
@@ -648,6 +689,27 @@ class ProofMeshDB:
                 WHERE status='CLAIMED' AND lease_expires_at<=%s AND attempts>=3""", (now, now)).rowcount
             changed = bool(retried or exhausted or expired_certificates or build_retried or build_failed)
         if changed:
+            from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
+
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-python-host",
+                    layer="data",
+                    flow="pg_sre",
+                    stage="db.py.reclaim",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - reclaim_started) * 1000.0,
+                    anomaly_flags=["epoch_vs_attempts_mismatch"] if expiring else [],
+                    detail={
+                        "op": "reclaim_expired_verification_jobs",
+                        "expiring_jobs": len(expiring),
+                        "retried": retried,
+                        "exhausted": len(exhausted),
+                        "expired_certificates": expired_certificates,
+                        "build_retried": build_retried,
+                        "build_failed": build_failed,
+                    },
+                )
             with self.lock:
                 self.verification_changed.notify_all()
         for event in health_events:

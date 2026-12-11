@@ -5,10 +5,17 @@ pub(super) trait DecodeRow: Sized {
     fn decode(row: &PgRow) -> Result<Self, DataError>;
 }
 /// PostgreSQL NUMERIC token totals can exceed BIGINT after several reports.
-/// The SELECT casts the exact integer to text for lossless decoding with sqlx.
+/// PostgreSQL text output can retain fractional zeros from imported values.
 pub(super) fn token_count(row: &PgRow, column: &str) -> Result<u128, DataError> {
-    row.try_get::<&str, _>(column)?
-        .parse()
+    let text = row.try_get::<&str, _>(column)?;
+    let integer = match text.split_once('.') {
+        Some((whole, fraction)) if !fraction.is_empty() && fraction.bytes().all(|b| b == b'0') => {
+            whole
+        }
+        _ => text,
+    };
+    integer
+        .parse::<u128>()
         .map_err(|_| DataError::Decode(format!("invalid token count in {column}")))
 }
 fn strings(row: &PgRow, column: &str) -> Result<Vec<String>, DataError> {

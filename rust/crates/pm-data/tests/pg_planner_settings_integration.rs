@@ -55,6 +55,8 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         DataError::Conflict(_)
     ));
 
+    assert!(repo.goldbach_catalogue().await.unwrap().is_empty());
+
     // 2. Planner create_root_task + update_task_policy (RBAC + expected_tags CAS)
     let task = repo
         .create_root_task(&CreateTaskDbParams {
@@ -111,6 +113,56 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
     assert_eq!(updated.priority, 42);
     assert!(!updated.dispatch_enabled);
     assert_eq!(updated.tags, vec!["demo", "urgent"]);
+
+    // Mirror legacy data, including an older L- key, a rootless task, and a child.
+    let mut tx = pool.begin_read_write().await.unwrap();
+    sqlx::query(
+        "INSERT INTO tasks (task_id, module_name, frozen_statement, imports, backend)
+         VALUES ('T-other', 'Demo', 'True', '[]', 'lean'),
+                ('L-rootless', 'Demo', 'True', '[]', 'lean'),
+                ('L-legacy_v1', 'Demo', 'True', '[]', 'lean')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, task_id, parent_node_id, statement, imports)
+         VALUES ('other_root', 'T-other', NULL, 'True', '[]'),
+                ('legacy_root', 'L-legacy_v1', NULL, 'True', '[]'),
+                ('child_pg_1', 'L-goldbach-pg-1', 'root_pg_1', 'True', '[]')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET tags = $1 WHERE task_id = 'L-goldbach-pg-1'")
+        .bind(r#"["demo","goldbach:catalogue-paused","urgent","goldbach:catalogue-paused"]"#)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let catalogue = repo.goldbach_catalogue().await.unwrap();
+    assert_eq!(catalogue.len(), 2);
+    assert_eq!(
+        catalogue["L-goldbach-pg-1"],
+        GoldbachCatalogueEntry {
+            root: "root_pg_1".into(),
+            dispatch_enabled: false,
+            priority: 42,
+            catalogue_paused: true,
+            tags: vec!["demo".into(), "urgent".into()],
+        },
+    );
+    assert_eq!(
+        catalogue["L-legacy_v1"],
+        GoldbachCatalogueEntry {
+            root: "legacy_root".into(),
+            dispatch_enabled: true,
+            priority: 10,
+            catalogue_paused: false,
+            tags: vec![],
+        },
+    );
 
     // 3. Node guidance & partial routing merge
     let g = repo

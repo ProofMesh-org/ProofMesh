@@ -25,6 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .capacity import Capacity, CompileLock, sample_memory
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .guard import (check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
                     signature_present, visible_source)
 from .local_config import build_lean_env, find_lake_in_dir
@@ -225,7 +226,20 @@ def _cgroup_event(path):
     return None
 
 
+LEAN_MEMORY_LIMIT_ABORT = re.compile(
+    r"^libc\+\+abi: terminating due to uncaught exception of type lean::memory_exception: "
+    r"excessive memory consumption detected at '[^'\r\n]+' "
+    r"\(potential solution: increase memory consumption threshold\)\r?$",
+    re.M,
+)
 OUT_OF_MEMORY = re.compile(r"\bout of memory\b", re.I)
+
+
+def lean_memory_limit_diagnostic(diagnostic, code):
+    # On POSIX, Lake reports a child SIGABRT as exit status 134.
+    if code in (134, -signal.SIGABRT) and (match := LEAN_MEMORY_LIMIT_ABORT.search(diagnostic)):
+        return "Lean reached its configured memory limit (-M)\n" + match[0].rstrip("\r")
+    return None
 
 
 def reported_out_of_memory(diagnostic):
@@ -898,6 +912,7 @@ class Verifier(VerificationChecks):
         if not isinstance(module, str) or not MODULE_NAME.fullmatch(module):
             raise ValueError("invalid module name")
         verify_toolchain_baseline(self, baseline)
+        started = time.monotonic()
         with self._build_lock:
             command = ["lake", "build", f"+{module}:olean"]
             with tempfile.TemporaryFile() as log:
@@ -905,10 +920,32 @@ class Verifier(VerificationChecks):
                                        timeout=self.l2_timeout, local=True, lean_bin=self.lean_bin)
                 if code:
                     log.seek(0)
-                    raise ValueError(log.read(2048).decode(errors="replace") or "module build failed")
+                    err_text = log.read(2048).decode(errors="replace") or "module build failed"
+                    if is_checkpoint_enabled():
+                        emit_checkpoint(
+                            service="pm-worker",
+                            layer="verifier",
+                            flow="verifier_queue",
+                            stage="worker.slot.compile",
+                            outcome="error",
+                            elapsed_ms=(time.monotonic() - started) * 1000.0,
+                            error_code=f"build_exit_{code}",
+                            detail={"op": "build_module", "module": module, "exit_code": code},
+                        )
+                    raise ValueError(err_text)
             inventory = local_inventory(self)
             if module not in inventory["modules"]:
                 raise ValueError("local project does not contain the requested module")
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-worker",
+                    layer="verifier",
+                    flow="verifier_queue",
+                    stage="worker.slot.compile",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                    detail={"op": "build_module", "module": module, "exit_code": 0},
+                )
             return inventory
 
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
@@ -981,11 +1018,40 @@ class Verifier(VerificationChecks):
             resource_limits["compile_cgroup_oom_kill"] = oom
         if memory is not None:
             resource_limits["memory_pressure"] = memory.evidence(sample_memory())
-        return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
-                            fact, round((time.monotonic() - start) * 1000), backend=backend, compiler_checked=compiled,
-                            diagnostic="\n".join(errors)[:4096], **timings,
-                            resource_limits=resource_limits,
-                            execution_class="LEAN_DIAG" if static_rejection or compile_evidence.get("missing_import_root_built") else None)
+        duration_ms = round((time.monotonic() - start) * 1000)
+        res = VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
+                           fact, duration_ms, backend=backend, compiler_checked=compiled,
+                           diagnostic="\n".join(errors)[:4096], **timings,
+                           resource_limits=resource_limits,
+                           execution_class="LEAN_DIAG" if static_rejection or compile_evidence.get("missing_import_root_built") else None)
+        if is_checkpoint_enabled():
+            cp_flags = []
+            if (oom or 0) > 0 or reported_out_of_memory(res.diagnostic):
+                cp_flags.append("cgroup_oom_detected")
+            if any("Lean overlays require a local compiler environment" in err for err in errors):
+                cp_flags.append("bwrap_overlay_missing")
+            emit_checkpoint(
+                service="pm-worker",
+                layer="verifier",
+                flow="verifier_queue",
+                stage="worker.slot.compile",
+                outcome="ok" if res.ok else "error",
+                elapsed_ms=duration_ms,
+                error_code=res.execution_class if not res.ok else None,
+                anomaly_flags=cp_flags,
+                detail={
+                    "op": "check",
+                    "backend": backend,
+                    "l2": bool(l2),
+                    "sandbox": self.active_sandbox,
+                    "compiler_checked": bool(compiled),
+                    "guard_ok": bool(guard.ok),
+                    "peak_rss_mb": timings.get("peak_rss_mb"),
+                    "lean_compile_ms": timings.get("lean_compile_ms"),
+                    "oom_kill_delta": oom,
+                },
+            )
+        return res
 
     def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
                       certificates=(), max_heartbeats=400000, reviewed_source=False):
@@ -1244,6 +1310,8 @@ class Verifier(VerificationChecks):
                     return ["compiler cgroup reported an OOM kill"], False, usage
                 if code in (137, -getattr(signal, "SIGKILL", 9)):
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
+                if memory_limit := lean_memory_limit_diagnostic(diagnostic, code):
+                    return [memory_limit], False, usage
                 if reported_out_of_memory(diagnostic):
                     # A container kill may not surface as 137; Lean still says so.
                     return ["compiler reported out of memory"], False, usage
@@ -1463,6 +1531,9 @@ class Verifier(VerificationChecks):
                 observed["termination_signal"] = -code
             if timed_out or code == 124:
                 observed["status"] = "TIMEOUT"
+            elif memory_limit := lean_memory_limit_diagnostic(normalized, code):
+                observed["status"] = "RESOURCE_LIMIT"
+                errors.append(memory_limit)
             elif (code in (137, -getattr(signal, "SIGKILL", 9)) or reported_out_of_memory(normalized)):
                 # A cgroup OOM kill inside a container does not always reach the
                 # launcher as 137, so Lean's own message is an equivalent verdict.
@@ -1534,15 +1605,40 @@ def verify_toolchain_baseline(verifier, baseline):
         raise ValueError("project revision does not match the pinned verifier baseline")
 
 
+class AdmissionProbeError(ValueError):
+    """An admission failure whose message is safe for routine Worker logs."""
+
+    def __init__(self, stage, *, resource_limit=False):
+        if resource_limit:
+            detail = " (RESOURCE_LIMIT). Check the Worker's compiler memory and timeout settings."
+        elif stage == "certificate export":
+            detail = ". Check the pinned project and its checklemma executable."
+        else:
+            detail = ". Check the pinned Lean toolchain, Lake project and probe imports."
+        super().__init__(f"Verifier admission {stage} failed{detail}")
+
+
+@contextmanager
+def admission_probe(stage):
+    """Label local probe failures without copying compiler output into logs."""
+    try:
+        yield
+    except AdmissionProbeError:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise AdmissionProbeError(stage, resource_limit=isinstance(exc, subprocess.TimeoutExpired)) from exc
+
+
 def compile_probes(verifier, probes):
     """Compile every admission probe here; raise on the first one that fails."""
     signature = "theorem proofMeshAdmission : True"
     passed = {}
     for name, imports in probes.items():
         source = "".join(f"import {module}\n" for module in imports) + signature + " := by trivial\n"
-        result = verifier.verify(source, signature, allow_sorry=True, allowed_imports=imports)
+        with admission_probe("L1 compilation"):
+            result = verifier.verify(source, signature, allow_sorry=True, allowed_imports=imports)
         if not result.ok or not result.compiler_checked:
-            raise ValueError(f"{name} compilation probe failed: {result.lean_error_digest}")
+            raise AdmissionProbeError("L1 compilation", resource_limit=result.execution_class == "RESOURCE_LIMIT")
         passed[name] = True
     return passed
 

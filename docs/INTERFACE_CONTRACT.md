@@ -7,8 +7,9 @@
 ## 1. 鉴权层级与分发
 
 - 层级：**公开** / **成员（member token）** / **管理（admin）** / **实例（Prover session）** / **Worker（verifier）**。
-- 分发：`proofmesh/server.py` 以 `urlsplit(self.path).path` 在 `do_GET`/`do_POST` 显式匹配；
-  `/mcp`、`/api/`、`/auth/github/session` 经统一分流入口。
+- 分发：`rust/crates/pm-router` 用 Axum 路由显式匹配（`routes/` 按域拆分）；
+  `/mcp`、`/api/`、`/auth/github/*` 经统一鉴权与提取层。原 `proofmesh/server.py` 的
+  `do_GET`/`do_POST` 分发已随 #387 删除。
 - REST 路由通常返回 `{"error": <string>}`，部分附 `retry` / `reload_status` 等附加字段；状态码见 §6。
 
 ## 2. REST 接口登记
@@ -21,9 +22,9 @@
 | GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |
 | GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问 |
-| GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 独立 Client 发布的制品；`GET /api/runtime` 的 `client_artifacts_hosted` 字段指示是否配置目录（仅配置 `--client-artifacts-dir` 时提供，未配置返回 JSON 404） |
+| GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 独立 Client 发布的制品；`GET /api/runtime` 的 `client_artifacts_hosted` 字段指示是否配置目录（仅配置 `PROOFMESH_RUST_CLIENT_ARTIFACTS` 时提供，未配置返回 JSON 404） |
 | GET | `/client-bundle.json` | 同一制品目录中的可选 Client 发布清单。存在时返回原始 JSON。目录未配置或文件缺失时返回 JSON 404，Client 随后尝试使用 `/client.pyz.sha256` 查更新。 |
-| OPTIONS | `*` | 可选 CORS 预检（仅配置 `--cors-origin` / `PROOFMESH_CORS_ORIGIN` 且来源匹配时返回 204） |
+| OPTIONS | `*` | 可选 CORS 预检（`--cors-origin` / `PROOFMESH_CORS_ORIGIN` 已随 #387 退役，`pm-host` 无该配置） |
 | POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
 | POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |
 
@@ -65,7 +66,8 @@
 
 ## 3. MCP 工具登记
 
-角色裁剪见 `rpc.py:tools_for_role`。协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
+角色裁剪见 `rust/crates/pm-service/src/mcp/catalog.rs`（`PROVER_TOOLS` / `PLANNER_TOOLS` /
+`RESEARCH_TOOLS` 等常量）。协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
 `verifier` / `trusted_verifier` / `draft_verifier` 角色不可访问 MCP（JSON-RPC -32003）。
 
 - **PROVER_TOOLS（26）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
@@ -139,13 +141,10 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色�
 
 ## 9. 运行热点接口契约测试
 
-按[贡献指南](../CONTRIBUTING.md)设置 PostgreSQL 16 测试库后，运行下列命令。测试会在临时 schema 中创建示例任务和两个测试身份，在回环端口启动 Python Host，再通过 HTTP 检查本页的六个热点读接口。
+按[贡献指南](../CONTRIBUTING.md)设置 PostgreSQL 16 测试库后运行 `pytest -q`。原
+`tests/test_host_http_contract.py`（在临时 schema 中建示例任务与两个测试身份、启动回环 Python Host 再检查六个热点读接口）已随 #387 删除，本页 §1–§5 的字段语义改由黑盒对拍脚本约束。
 
-```sh
-python -m pytest -q --durations=1 tests/test_host_http_contract.py
-```
-
-验证另一个 Host 实现时，可复用同一脚本。测试 Host 需启用公开大屏和 API 鉴权。将专用的 Prover 成员令牌和 Verifier 令牌分别放入环境变量 `PROOFMESH_CONTRACT_MEMBER_TOKEN` 和 `PROOFMESH_CONTRACT_VERIFIER_TOKEN`，然后运行：
+验证某个 Host 实现时使用同一脚本。目标 Host 需启用公开大屏和 API 鉴权。将专用的 Prover 成员令牌和 Verifier 令牌分别放入环境变量 `PROOFMESH_CONTRACT_MEMBER_TOKEN` 和 `PROOFMESH_CONTRACT_VERIFIER_TOKEN`，然后运行：
 
 ```sh
 python scripts/check_host_contract.py --base-url http://127.0.0.1:8000

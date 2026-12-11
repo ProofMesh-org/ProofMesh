@@ -4,7 +4,7 @@
 Migrates a ProofMesh SQLite blackboard (for example ``team.sqlite3``) into a
 PostgreSQL database initialized via ProofMesh's canonical schema and ordered
 migrations (``proofmesh.migrations.apply_pending``), resets all owned sequences,
-and performs full post-migration verification:
+and performs full verification before committing:
 
 1. Exact row-count equality for every migrated table;
 2. Deterministic canonical SHA-256 checksum over every migrated table ordered
@@ -46,6 +46,7 @@ if str(_REPO_ROOT) not in sys.path:
 import psycopg
 
 from proofmesh import broadcasts, goldbach_policy, migrations
+from proofmesh.checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from proofmesh.db import TRIGGERS
 from proofmesh.pg import (
     DEFAULT_DATABASE_ENV,
@@ -54,6 +55,7 @@ from proofmesh.pg import (
     validate_schema_name,
 )
 from proofmesh.schema import SCHEMA
+from proofmesh.schema.verification import BACKFILL_WORKER_OWNERS
 
 #: Tables owned by ProofMesh's migration framework and never copied/truncated.
 BOOKKEEPING_TABLES: frozenset[str] = frozenset({migrations.MIGRATION_TABLE})
@@ -1327,6 +1329,7 @@ def compute_table_checksum_sqlite(
     common_cols: tuple[str, ...],
     *,
     batch_size: int = 500,
+    source_query: str | None = None,
 ) -> tuple[int, str, tuple[str, ...]]:
     """Stream a SQLite table in canonical order and compute its SHA-256 digest."""
     order_cols, is_unique = choose_order_columns(table_spec, common_cols)
@@ -1336,7 +1339,8 @@ def compute_table_checksum_sqlite(
         if order_cols
         else ""
     )
-    sql = f"SELECT {select_cols} FROM {quote_ident(table_spec.name)}{order_clause}"
+    relation = f"({source_query})" if source_query else quote_ident(table_spec.name)
+    sql = f"SELECT {select_cols} FROM {relation}{order_clause}"
 
     def batches():
         cur = sq_conn.execute(sql)
@@ -1705,7 +1709,7 @@ def _copy_self_referential_table(
 
 
 # ---------------------------------------------------------------------------
-# Sequence reset & post-migration verification
+# Sequence reset & migration verification
 # ---------------------------------------------------------------------------
 
 
@@ -1729,10 +1733,11 @@ def reset_pg_sequences(pg_cur, pg_schema: PgSchemaInfo) -> dict[str, dict[str, A
             else:
                 set_val = 1
                 is_called = False
-            pg_cur.execute(
-                "SELECT setval(%s::regclass, %s, %s)",
-                (seq.qualified, set_val, is_called),
-            )
+            # RESTART is transactional. Consume the restart value when rows exist
+            # to preserve the previous last_value/is_called contract.
+            pg_cur.execute(f"ALTER SEQUENCE {seq.qualified} RESTART WITH {set_val}")
+            if is_called:
+                pg_cur.execute("SELECT nextval(%s::regclass)", (seq.qualified,))
             results[f"{tname}.{seq.column}"] = {
                 "sequence": seq.display_name,
                 "max_value": max_int,
@@ -1938,6 +1943,16 @@ def _non_empty_pg_tables(
     return non_empty
 
 
+def _require_empty_pg_target(cur, pg_schema: PgSchemaInfo) -> None:
+    non_empty = _non_empty_pg_tables(cur, pg_schema)
+    if non_empty:
+        summary = ", ".join(f"{name} ({count} rows)" for name, count in non_empty.items())
+        raise MigrationError(
+            "Refusing to migrate into non-empty PostgreSQL target "
+            f"without --truncate. Non-empty tables: {summary}"
+        )
+
+
 def _bootstrap_pg_schema(pg_adapter) -> tuple[migrations.Migration, ...]:
     """Initialize PG target via ProofMesh's canonical DDL, triggers, and migrations."""
     pg_adapter.executescript(PG_HELPER_FUNCTIONS + SCHEMA + broadcasts.SCHEMA + TRIGGERS)
@@ -1945,6 +1960,23 @@ def _bootstrap_pg_schema(pg_adapter) -> tuple[migrations.Migration, ...]:
     if applied:
         pg_adapter.executescript(TRIGGERS)
     return applied
+
+
+def _expected_worker_owners(sqlite_tables: dict[str, SqliteTableInfo]) -> str:
+    """Project the source rows that should exist in PG after backfill."""
+    workers = sqlite_tables["verifier_workers"]
+    member = "member_id" if "member_id" in workers.columns else "NULL"
+    derived = f"SELECT worker_id, {member} AS member_id, NULL AS first_seen_at FROM verifier_workers"
+    owners = sqlite_tables.get("verifier_worker_owners")
+    if not owners or not owners.row_count:
+        return derived
+    owner_member = "member_id" if "member_id" in owners.columns else "NULL"
+    first_seen = "first_seen_at" if "first_seen_at" in owners.columns else "NULL"
+    return f"""SELECT worker_id, {owner_member} AS member_id, {first_seen} AS first_seen_at
+               FROM verifier_worker_owners
+               UNION ALL {derived}
+               WHERE NOT EXISTS (SELECT 1 FROM verifier_worker_owners o
+                   WHERE o.worker_id COLLATE BINARY = verifier_workers.worker_id)"""
 
 
 def _run_verification(
@@ -1971,11 +2003,24 @@ def _run_verification(
         }
         sidecar_extra_keys = sorted(k for k in sidecars if k not in sq_rt_keys)
 
-    for tname in diff.migrated_tables:
+    tables_to_verify = set(diff.migrated_tables)
+    workers = sqlite_tables.get("verifier_workers")
+    verify_backfill = workers is not None and workers.row_count > 0
+    if verify_backfill:
+        if "verifier_worker_owners" not in pg_schema.tables:
+            raise MigrationError("target PostgreSQL schema is missing verifier_worker_owners")
+        tables_to_verify.add("verifier_worker_owners")
+
+    for tname in sorted(tables_to_verify):
         tspec = pg_schema.tables[tname]
-        common_cols = diff.column_diffs[tname].common
+        source_query = None
+        if tname == "verifier_worker_owners" and verify_backfill:
+            common_cols = ("worker_id", "member_id", "first_seen_at")
+            source_query = _expected_worker_owners(sqlite_tables)
+        else:
+            common_cols = diff.column_diffs[tname].common
         sq_count, sq_sha, order_cols = compute_table_checksum_sqlite(
-            sq_conn, tspec, common_cols, batch_size=batch_size
+            sq_conn, tspec, common_cols, batch_size=batch_size, source_query=source_query
         )
         exclude_filter = None
         if tname == "runtime_settings" and sidecar_extra_keys:
@@ -2272,25 +2317,14 @@ def run_migration(
                         cur.execute(
                             f"SET LOCAL search_path TO {quote_ident(resolved_schema)}, public"
                         )
-                if schema_exists:
-                    existing_schema = introspect_pg_schema(cur)
-                    if existing_schema.tables:
-                        non_empty = _non_empty_pg_tables(cur, existing_schema)
-                        if non_empty and not truncate:
-                            summary = ", ".join(
-                                f"{k} ({v} rows)"
-                                for k, v in sorted(non_empty.items())
-                            )
-                            raise MigrationError(
-                                "Refusing to migrate into non-empty PostgreSQL target "
-                                f"without --truncate. Non-empty tables: {summary}"
-                            )
+                if schema_exists and not truncate:
+                    _require_empty_pg_target(cur, introspect_pg_schema(cur))
             finally:
                 pg_raw.rollback()
 
         # 4b. Single atomic transaction: schema init + disable user triggers +
-        #     optional truncate + FK-safe copy + re-enable triggers + setval +
-        #     optional legacy sidecar import.
+        #     optional truncate + FK-safe copy + re-enable triggers + sequence
+        #     reset + optional legacy sidecar import + verification.
         legacy_remaps: dict[str, int] = {}
         imported_legacy_keys: list[str] = []
         migration_tables_report: dict[str, Any] = {}
@@ -2298,16 +2332,32 @@ def run_migration(
 
         try:
             with pg_raw.cursor() as cur:
+                # The locked recheck must see writes committed while waiting.
+                cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if resolved_schema:
+                    cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                        (resolved_schema,),
+                    )
                     cur.execute(
                         f"CREATE SCHEMA IF NOT EXISTS {quote_ident(resolved_schema)}"
                     )
                     cur.execute(
                         f"SET LOCAL search_path TO {quote_ident(resolved_schema)}, public"
                     )
-                cur.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(current_schema()))"
-                )
+                else:
+                    cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext(current_schema()))"
+                    )
+
+                if not truncate:
+                    existing_schema = introspect_pg_schema(cur)
+                    existing_tables = sorted(existing_schema.tables.keys() - BOOKKEEPING_TABLES)
+                    if existing_tables:
+                        # Also block writers that don't use the schema advisory lock.
+                        table_list = ", ".join(quote_ident(name) for name in existing_tables)
+                        cur.execute(f"LOCK TABLE {table_list} IN SHARE ROW EXCLUSIVE MODE")
+                    _require_empty_pg_target(cur, existing_schema)
 
                 pg_adapter = _as_pg_adapter(pg_raw)
                 applied_migs = _bootstrap_pg_schema(pg_adapter)
@@ -2369,6 +2419,7 @@ def run_migration(
                         f"ALTER TABLE {quote_ident(tname)} ENABLE TRIGGER USER"
                     )
 
+                cur.execute(BACKFILL_WORKER_OWNERS)
                 sequences_reset = reset_pg_sequences(cur, pg_schema)
 
                 if sidecars:
@@ -2376,28 +2427,13 @@ def run_migration(
                     if report["legacy_state"] is not None:
                         report["legacy_state"]["imported_keys"] = imported_legacy_keys
 
-            pg_raw.commit()
-        except BaseException:
-            with suppress(psycopg.Error, OSError, RuntimeError):
-                pg_raw.rollback()
-            raise
-
-        report["legacy_remaps"] = legacy_remaps
-        report["migration"] = {
-            "total_rows_copied": total_rows_copied,
-            "applied_migrations": [m.version for m in applied_migs],
-            "tables": migration_tables_report,
-            "sequences_reset": sequences_reset,
-        }
-
-        # 4c. Post-migration full verification in a fresh read-only transaction.
-        with pg_raw.cursor() as cur:
-            cur.execute("SET TRANSACTION READ ONLY")
-            try:
-                if resolved_schema:
-                    cur.execute(
-                        f"SET LOCAL search_path TO {quote_ident(resolved_schema)}, public"
-                    )
+                report["legacy_remaps"] = legacy_remaps
+                report["migration"] = {
+                    "total_rows_copied": total_rows_copied,
+                    "applied_migrations": [m.version for m in applied_migs],
+                    "tables": migration_tables_report,
+                    "sequences_reset": sequences_reset,
+                }
                 verification = _run_verification(
                     sq_conn,
                     cur,
@@ -2409,14 +2445,50 @@ def run_migration(
                     imported_legacy_keys=imported_legacy_keys,
                 )
                 report["verification"] = verification
-            finally:
-                pg_raw.rollback()
 
-        if verification["ok"]:
-            report["status"] = "ok"
-            return 0, report
-        report["errors"].append("post-migration verification failed")
-        return 1, report
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-migrate",
+                    layer="migration",
+                    flow="migration",
+                    stage="migrate.phase.done",
+                    outcome="ok" if verification["ok"] else "error",
+                    elapsed_ms=(time.monotonic() - started_ts) * 1000.0,
+                    detail={
+                        "phase": "verify",
+                        "schema": report["schema"],
+                        "ok": bool(verification["ok"]),
+                        "tables_checked": len(verification.get("tables") or {}),
+                        "sequences_checked": len(verification.get("sequences") or {}),
+                    },
+                )
+            if not verification["ok"]:
+                raise MigrationError("migration verification failed before commit")
+
+            pg_raw.commit()
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-migrate",
+                    layer="migration",
+                    flow="migration",
+                    stage="migrate.phase.done",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - started_ts) * 1000.0,
+                    detail={
+                        "phase": "commit",
+                        "schema": report["schema"],
+                        "total_rows_copied": total_rows_copied,
+                        "tables_copied": len(migration_tables_report),
+                        "sequences_reset": len(sequences_reset),
+                    },
+                )
+        except BaseException:
+            with suppress(psycopg.Error, OSError, RuntimeError):
+                pg_raw.rollback()
+            raise
+
+        report["status"] = "ok"
+        return 0, report
 
     except MigrationError as exc:
         report["errors"].append(str(exc))

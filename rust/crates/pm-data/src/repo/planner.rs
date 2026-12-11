@@ -41,13 +41,15 @@ pub trait RuntimeSettingsRepository: Send + Sync {
     ) -> Result<RuntimeSettingRecord, DataError>;
 }
 
-/// Planner write control-plane repository.
+/// Planner write control-plane repository and its gateway catalogue projection.
 ///
 /// Every mutating method verifies task ownership (`check_can_manage_task`) and merges partial
 /// updates atomically inside the same `FOR UPDATE` write transaction, returning `DomainError`
 /// directly so 403/400/404/409/503 semantics are preserved without cross-transaction TOCTOU.
 #[async_trait]
 pub trait PlannerWriteRepository: Send + Sync {
+    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError>;
+
     async fn create_root_task(
         &self,
         params: &CreateTaskDbParams,
@@ -255,6 +257,36 @@ async fn force_release_node_session_tx(
 
 #[async_trait]
 impl PlannerWriteRepository for PgRepositories {
+    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_only()
+            .await
+            .map_err(DataError::into_domain)?;
+        let rows = sqlx::query(
+            "SELECT t.task_id, n.node_id, t.dispatch_enabled, t.priority, t.tags
+             FROM tasks t JOIN nodes n USING (task_id)
+             WHERE t.task_id LIKE 'L-%' AND n.parent_node_id IS NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        rows.iter()
+            .map(|row| {
+                let entry = GoldbachCatalogueEntry::from_task(
+                    row.try_get("node_id").map_err(map_sqlx)?,
+                    row.try_get::<i32, _>("dispatch_enabled")
+                        .map_err(map_sqlx)?
+                        != 0,
+                    row.try_get("priority").map_err(map_sqlx)?,
+                    decode_str_list(row.try_get("tags").map_err(map_sqlx)?)?,
+                );
+                Ok((row.try_get("task_id").map_err(map_sqlx)?, entry))
+            })
+            .collect()
+    }
+
     async fn create_root_task(
         &self,
         params: &CreateTaskDbParams,

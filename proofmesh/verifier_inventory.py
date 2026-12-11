@@ -12,12 +12,13 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 from .verifier import build_l1_bwrap_command, run_compiler
-from .verifier_modules import lake_metadata, module_build_digest, module_inventory
+from .verifier_modules import MODULE_NAME, lake_metadata, module_build_digest, module_inventory
 
 
 SCAN_TIMEOUT = 10
@@ -142,10 +143,23 @@ def _sandbox_scan(project, verifier, *options):
         return _read_scan_output(output)
 
 
+def _container_scan(project, verifier, *options):
+    # Match the in-place compiler's Lake project, executable and isolated HOME.
+    command = ["lake", "env", "sh", "-c", LAKE_SCAN, "sh", *options]
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
+        status, _ = run_compiler(command, output=output, cwd=project, timeout=SCAN_TIMEOUT, local=True,
+                                 lean_bin=verifier.lean_bin, temp_home=home,
+                                 max_output_bytes=MAX_SCAN_OUTPUT_BYTES + 1)
+        if status:
+            raise ValueError("could not scan Lake libraries in the verifier container")
+        output.seek(0)
+        return _read_scan_output(output)
+
+
 @lru_cache(maxsize=4)
-def _full_sandbox_inventory(project, verifier, stamp):
+def _full_inventory(scan, project, verifier, stamp):
     # Heartbeats repeat frequently. Rehash the installed artifacts when any file changes.
-    return _scanned_modules(_sandbox_scan(project, verifier).decode("utf-8", errors="replace"))
+    return _scanned_modules(scan(project, verifier).decode("utf-8", errors="replace"))
 
 
 def _library_modules(library):
@@ -186,18 +200,27 @@ def project_inventory(project_dir, *, verifier=None, required_modules=None):
 
     if required_modules is not None and not required_modules:
         return lake_metadata(read)
+    scan, scan_project = None, project
     if verifier is not None and verifier.active_sandbox == "bwrap":
-        sandbox_project = project if project_dir else None
+        scan, scan_project = _sandbox_scan, project if project_dir else None
+    elif (sys.platform.startswith("linux") and verifier is not None and verifier.active_sandbox == "none"
+          and getattr(verifier, "unsafe_host_l1", False) and verifier.backend == "lean"):
+        scan = _container_scan
+    if scan is not None:
         if required_modules is None:
-            stamp = _sandbox_scan(sandbox_project, verifier, "--stamp").partition(b"\0")[2]
+            stamp = scan(scan_project, verifier, "--stamp").partition(b"\0")[2]
             if stamp.strip(b"\0"):
-                inventory = _full_sandbox_inventory(sandbox_project, verifier, hashlib.sha256(stamp).digest())
+                inventory = _full_inventory(scan, scan_project, verifier, hashlib.sha256(stamp).digest())
             else:
-                inventory = _scanned_modules(_sandbox_scan(sandbox_project, verifier).decode("utf-8", errors="replace"))
+                inventory = _scanned_modules(scan(scan_project, verifier).decode("utf-8", errors="replace"))
         else:
-            # Always rehash the selected artifacts inside the compiler sandbox before use.
-            stems = [name.replace(".", "/") for name in required_modules]
-            output = _sandbox_scan(sandbox_project, verifier, *stems)
+            # Always rehash the selected artifacts in the compiler's environment before use.
+            stems = []
+            for name in required_modules:
+                if not isinstance(name, str) or not MODULE_NAME.fullmatch(name):
+                    raise ValueError("invalid module name in verifier inventory request")
+                stems.append(name.replace(".", "/"))
+            output = scan(scan_project, verifier, *stems)
             inventory = _scanned_modules(output.decode("utf-8", errors="replace"))
     else:
         libraries = _installed_libraries(project, verifier.lean_bin if verifier is not None else None)

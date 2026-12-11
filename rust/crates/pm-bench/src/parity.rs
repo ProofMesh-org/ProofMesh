@@ -236,6 +236,11 @@ fn diff_object(
 }
 
 /// Compare two Host views of one route; an empty result means parity holds.
+///
+/// Unreachable responses and differing HTTP statuses are terminal: no body
+/// comparison follows. A Content-Type mismatch is reported but not terminal,
+/// so body drift in the same response (for example JSON key-set, type or value
+/// differences) is still reported instead of being masked by the header diff.
 pub fn compare_views(a: &View, b: &View) -> Vec<ParityDiff> {
     let mut out = Vec::new();
     if !a.reachable || !b.reachable {
@@ -266,11 +271,12 @@ pub fn compare_views(a: &View, b: &View) -> Vec<ParityDiff> {
         return out;
     }
     if a.content_type != b.content_type {
+        // Header drift must not hide body drift (#317): record it and fall
+        // through to the body comparison below.
         out.push(ParityDiff {
             kind: DiffKind::ContentType,
             detail: format!("{:?} vs {:?}", a.content_type, b.content_type),
         });
-        return out;
     }
     match (a.body_ok, b.body_ok) {
         (true, true) => diff_value("", &a.body, &b.body, &mut out),
@@ -318,6 +324,31 @@ mod tests {
         let mut c = View::json(json!({}));
         c.content_type = Some("text/html".to_string());
         assert_eq!(compare_views(&a, &c)[0].kind, DiffKind::ContentType);
+    }
+
+    #[test]
+    fn content_type_diff_does_not_mask_json_diffs() {
+        // #317: a stale Content-Type charset difference used to end the
+        // comparison early and hide JSON drift in the very same response.
+        let mut py = View::json(json!({"a": 1, "b": 2}));
+        py.content_type = Some("application/json".to_string());
+        let mut rs = View::json(json!({"a": 9, "c": 2}));
+        rs.content_type = Some("application/json; charset=utf-8".to_string());
+
+        let diffs = compare_views(&py, &rs);
+
+        // The header diff is still the first entry, but it is not terminal.
+        assert_eq!(diffs[0].kind, DiffKind::ContentType);
+        assert_eq!(diffs.len(), 4);
+        assert!(diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::KeySet && d.detail == "b missing on rust Host"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::KeySet && d.detail == "c missing on python Host"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Value && d.detail == "a: 1 vs 9"));
     }
 
     #[test]

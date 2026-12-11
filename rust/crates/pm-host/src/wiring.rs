@@ -17,10 +17,11 @@ use pm_domain::{
     ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
     ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
-    CreateTaskInput, DomainError, ForceReleaseNodeResult, HealthPolicyConfig, PlannerActor,
-    RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult,
-    SetWorkerCooldownInput, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller,
-    WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    CreateTaskInput, DomainError, ForceReleaseNodeResult, GoldbachCatalogue, HealthPolicyConfig,
+    HeartbeatCertificateInput, PlannerActor, RuntimeInfo, SetNodeGuidanceResult,
+    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, TaskPolicyMetadata,
+    TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    WorkerHeartbeatResponse,
 };
 use pm_router::{
     build_router, now_seconds, AppState, FallbackHandler, McpAuthOutcome, McpControlService,
@@ -152,8 +153,30 @@ where
         online_window_seconds: f64,
     ) -> Result<LiveSnapshot, DomainError> {
         let cacheable = public && !auth.authenticated();
+        let started = std::time::Instant::now();
         if cacheable {
             if let Some(snapshot) = self.public_live_cache.cached().await {
+                if tracing::enabled!(
+                    target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+                    tracing::Level::INFO
+                ) {
+                    let ev = pm_domain::checkpoint::CheckpointEvent::new(
+                        "host",
+                        "pg_sre",
+                        "cache.live.lookup",
+                    )
+                    .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .detail_kv("hit", serde_json::json!(true))
+                    .detail_kv(
+                        "ttl_secs",
+                        serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
+                    );
+                    tracing::info!(
+                        target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+                        checkpoint_json = %ev.to_json_line()
+                    );
+                }
                 return Ok(snapshot);
             }
         }
@@ -164,6 +187,27 @@ where
             .await?;
         if cacheable {
             self.public_live_cache.store(snapshot.clone()).await;
+            if tracing::enabled!(
+                target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+                tracing::Level::INFO
+            ) {
+                let ev = pm_domain::checkpoint::CheckpointEvent::new(
+                    "host",
+                    "pg_sre",
+                    "cache.live.lookup",
+                )
+                .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .detail_kv("hit", serde_json::json!(false))
+                .detail_kv(
+                    "ttl_secs",
+                    serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
+                );
+                tracing::info!(
+                    target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
         }
         Ok(snapshot)
     }
@@ -375,28 +419,18 @@ where
     async fn heartbeat_certificate_job(
         &self,
         caller: &WorkerCaller,
-        task_id: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
+        input: &HeartbeatCertificateInput,
         now: f64,
     ) -> Result<f64, DomainError> {
         self.verifier
-            .heartbeat_certificate_job(
-                caller,
-                task_id,
-                worker_id,
-                lease_epoch,
-                lease_ttl_seconds,
-                now,
-            )
+            .heartbeat_certificate_job(caller, input, now)
             .await
     }
 
     async fn complete_certificate_job(
         &self,
         caller: &WorkerCaller,
-        req: &CompleteCertificateJobRequest,
+        req: CompleteCertificateJobRequest,
     ) -> Result<(), DomainError> {
         self.verifier.complete_certificate_job(caller, req).await
     }
@@ -561,6 +595,10 @@ where
         now: f64,
     ) -> Result<AuthContext, DomainError> {
         self.auth.authenticate_strict(credentials, now).await
+    }
+
+    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
+        self.planner.goldbach_catalogue().await
     }
 
     async fn create_task(
