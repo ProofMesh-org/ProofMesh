@@ -84,15 +84,16 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 - **压线模型**：`gemini-4-carbon` FM 90.526（A 区间）但 MathArena 85.4 过 S 线，按「或」规则进 S；`gpt-6.2-sol` 只有 MathArena 数据（91.2）同样进 S。若只看 FrontierMath，这两个会是 A，但 MathArena 是更新鲜的竞赛题，规则本就允许任一榜达标即算。
 - **U 是硬边界**：`gpt-6-astra-pro`、`deepseek-v4.1-flash-free` 虽然名字命中模型族前缀，但三榜没有任何结果，显式走 U（只有 Host override 能给它们指定档位）；`gemini-3.1-pro` 的 FM 为 59.649%，落在 C 档 60% 下限之下，因此归 U；`deepseek-v4-flash`（MathArena 24.2）、`gpt-5.4-mini`（51.2）、`o3`（33.3）同理。
 - **推理档位**：`deepseek-v4-pro-max`、`qwen3.8-max-high`、`gpt-6.2-astra-xhigh` 这类名字会先归一化（去 provider 前缀、去 `-low/-medium/-high/-xhigh/-max` 后缀）再匹配，所以 `deepseek-v4-pro-max` 就是 `deepseek-v4-pro`（C 档），不会因为写了 max 而虚高。
-- **Host 覆盖**：`proofmesh serve --model-tiers-file tiers.json` 的覆盖优先级仍然是「精确匹配 → 通配符（按文件顺序）→ 内置目录 → 模型族正则」，与本目录无关；覆盖可以给未收录的内部模型指定档位。
+- **Host 覆盖**：`PROOFMESH_RUST_TIER_OVERRIDES` 与 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` 的覆盖优先级仍然是「精确匹配 → 通配符（按声明顺序）→ 内置目录 → 模型族正则」，与本目录无关；覆盖可以给未收录的内部模型指定档位（原 `proofmesh serve --model-tiers-file` 已随 #387 退役）。
 
 ## 复现查询
 
 ```sh
-proofmesh tiers --json                       # 完整目录 + 三份来源与快照日期
-proofmesh tiers gpt-6.2-sol deepseek-v4-pro --json
-curl 'http://127.0.0.1:8765/api/models/tiers?model_id=gemini-4-carbon'
+curl "$BASE/api/models/tiers"                            # 完整目录 + 三份来源与快照日期
+curl "$BASE/api/models/tiers?model_id=gemini-4-carbon"   # 单个模型的分级依据
 ```
+
+原 `proofmesh tiers` 离线目录导出（含 `--json`）已随 #387 退役，目录只能从运行中的 Host 读取。
 
 ### Pending models and member exceptions
 
@@ -105,5 +106,5 @@ The administrator settings panel already supports live `tier_overrides`. It now
 also accepts `member_tier_overrides`, for example
 `{"alice":{"step-5":"A"}}`. Exceptions use the authenticated member ID, apply to
 future claims (including exploration and decomposition), and do not rewrite old
-contribution attribution. Remove the entry to revoke it. The Host persists these overrides in PostgreSQL by default.
-Use `--admin-settings-file` for Host-specific file storage.
+contribution attribution. Remove the entry to revoke it. Host 侧覆盖保存在 PostgreSQL 的 `runtime_settings` 表（见 `proofmesh/schema/metadata.py`）。
+原 `--admin-settings-file` 文件存储已随 #387 退役，`pm-host` 改为读 `PROOFMESH_RUST_TIER_OVERRIDES`。
