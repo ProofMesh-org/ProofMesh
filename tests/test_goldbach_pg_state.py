@@ -57,7 +57,14 @@ def _namespace(state, *, db=None, allow_file_state=False):
     return argparse.Namespace(state=state, db=db, allow_file_state=allow_file_state)
 
 
+# The gateway imports ``fcntl`` and is documented as POSIX-only ("the gateway runs
+# on a dedicated POSIX machine"), so the CLI gate cannot be observed on Windows:
+# the subprocess dies at import before reaching the database check.
+posix_only = pytest.mark.skipif(os.name != "posix", reason="goldbach gateway is POSIX-only (fcntl)")
+
+
 @pytest.mark.parametrize("action", STATEFUL_ACTIONS)
+@posix_only
 def test_stateful_actions_refuse_to_start_without_database(action, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -132,6 +139,7 @@ def test_pg_backend_round_trips_state_without_sidecar_files(pg_db, tmp_path):
     assert list(state.iterdir()) == []
 
 
+@posix_only
 def test_cli_once_with_database_selects_pg_and_leaves_no_sidecars(pg_db, tmp_path, monkeypatch):
     monkeypatch.setenv("PROOFMESH_DATABASE_URL", pg_db.dsn)
     monkeypatch.setenv("PROOFMESH_DB_SCHEMA", pg_db.schema)
