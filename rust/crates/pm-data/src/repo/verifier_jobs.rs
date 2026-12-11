@@ -10,7 +10,7 @@
 use super::*;
 use crate::notify::emit_notify;
 use async_trait::async_trait;
-use sqlx::Row;
+use sqlx::{types::Json, Row};
 
 fn stale_lease(kind: &str) -> DataError {
     DataError::Conflict(format!("stale or mismatched {kind} lease"))
@@ -238,6 +238,8 @@ impl VerifierQueueRepository for PgRepositories {
             .bind(&req.worker_admission)
             .bind(&req.image)
             .bind(expires_at)
+            .bind(&req.worker_member_id)
+            .bind(req.now)
             .fetch_optional(&mut *tx)
             .await?;
 
@@ -250,6 +252,15 @@ impl VerifierQueueRepository for PgRepositories {
             task_id: row.try_get("task_id")?,
             merge_version: row.try_get("merge_version")?,
             source_sha256: row.try_get("source_sha256")?,
+            source: row.try_get("source")?,
+            module: row.try_get("module")?,
+            statement: row.try_get("statement")?,
+            allowed_imports: row.try_get::<Json<Vec<String>>, _>("allowed_imports")?.0,
+            overlay_modules: row.try_get::<Json<Vec<String>>, _>("overlay_modules")?.0,
+            required_imports: row.try_get::<Json<Vec<String>>, _>("required_imports")?.0,
+            overlay_profile: row.try_get("overlay_profile")?,
+            required_profile: row.try_get("required_profile")?,
+            required_modules: row.try_get::<Json<Vec<String>>, _>("required_modules")?.0,
             baseline_id: row.try_get("baseline_id")?,
             baseline_json: row.try_get("baseline_json")?,
             worker_id: row.try_get("worker_id")?,
@@ -541,14 +552,23 @@ WHERE job_id = $7
   AND epoch = $8
   AND finished_at IS NULL";
 
+// Keep the admitted lease and the matching task version stable through claim.
+// Hash the exact UTF-8 bytes the Worker will receive.
 const CLAIM_CERTIFICATE_JOB: &str = "
 WITH candidate AS (
-    SELECT task_id
-    FROM certificate_jobs
-    WHERE status = 'QUEUED'
-      AND baseline_id = $1
-    ORDER BY created_at ASC, task_id ASC
-    FOR UPDATE SKIP LOCKED
+    SELECT c.task_id, t.merged_source AS source, t.module_name AS module,
+           t.frozen_statement AS statement, t.allowed_imports::jsonb AS allowed_imports
+    FROM certificate_jobs c
+    JOIN tasks t ON t.task_id = c.task_id AND t.merge_version = c.merge_version
+    JOIN verifier_admissions a
+      ON a.token_hash = $3 AND a.worker_id = $2 AND a.baseline_id = c.baseline_id
+      AND a.member_id = $6 AND a.tier = 'heavy' AND a.expires_at > $7
+    WHERE c.status = 'QUEUED'
+      AND c.baseline_id = $1
+      AND t.merged_source IS NOT NULL
+      AND encode(sha256(convert_to(t.merged_source, 'UTF8')), 'hex') = c.source_sha256
+    ORDER BY c.created_at ASC, c.task_id ASC
+    FOR UPDATE OF c SKIP LOCKED FOR SHARE OF t, a SKIP LOCKED
     LIMIT 1
 )
 UPDATE certificate_jobs c
@@ -562,7 +582,11 @@ SET status = 'CLAIMED',
 FROM candidate
 WHERE c.task_id = candidate.task_id
 RETURNING c.task_id, c.merge_version, c.source_sha256, c.baseline_id, c.baseline_json,
-          c.worker_id, c.lease_epoch, c.lease_expires_at, c.attempts";
+          c.worker_id, c.lease_epoch, c.lease_expires_at, c.attempts,
+          candidate.source, candidate.module, candidate.statement, candidate.allowed_imports,
+          c.overlay_modules::jsonb AS overlay_modules,
+          c.required_imports::jsonb AS required_imports, c.overlay_profile, c.required_profile,
+          c.required_modules::jsonb AS required_modules";
 
 const HEARTBEAT_CERTIFICATE_JOB: &str = "
 UPDATE certificate_jobs

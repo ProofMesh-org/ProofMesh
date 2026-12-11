@@ -244,6 +244,11 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     );
 
     // 4. Certificate & module build queues + trigger active_jobs accuracy.
+    const CERTIFICATE_SOURCE: &str =
+        "import Mathlib\n\n-- fixture \u{6D4B}\ntheorem Conjectures.Demo.Queue : True := by trivial\n";
+    const SOURCE_SHA256: &str = "43d0029f00bf0d36819964068a558699caceb04287d1e3ca21823114159c5ff7";
+    const OVERLAY_REF: &str =
+        "Aux.Shared@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     {
         let mut tx = pool.begin_read_write().await.unwrap();
         sqlx::query(
@@ -254,9 +259,43 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO certificate_jobs(task_id, merge_version, source_sha256, baseline_id, baseline_json, status, created_at)
-             VALUES ('t1', 1, 'src_sha', 'base1', '{}', 'QUEUED', 100.0)",
+            "UPDATE tasks SET module_name = 'Conjectures.Demo.Queue', merge_version = 1,
+                 merged_source = $1, allowed_imports = '[\"Mathlib\",\"Aux.Shared\"]'
+             WHERE task_id = 't1'",
         )
+        .bind(CERTIFICATE_SOURCE)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, merge_version, merged_source)
+             VALUES ('missing-source', 'Conjectures.Demo.Missing', 'True', '[]', 'lean', 1, NULL),
+                    ('stale-version', 'Conjectures.Demo.Stale', 'True', '[]', 'lean', 2, $1),
+                    ('wrong-digest', 'Conjectures.Demo.Wrong', 'True', '[]', 'lean', 1, $1)",
+        )
+        .bind(CERTIFICATE_SOURCE)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO certificate_jobs(task_id, merge_version, source_sha256, baseline_id, baseline_json, created_at)
+             VALUES ('missing-source', 1, $1, 'base1', '{}', 90.0),
+                    ('stale-version', 1, $1, 'base1', '{}', 91.0),
+                    ('wrong-digest', 1, repeat('0', 64), 'base1', '{}', 92.0)",
+        )
+        .bind(SOURCE_SHA256)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO certificate_jobs(
+                 task_id, merge_version, source_sha256, baseline_id, baseline_json, created_at,
+                 overlay_modules, required_imports, overlay_profile, required_profile, required_modules
+             ) VALUES ('t1', 1, $1, 'base1', '{}', 100.0, $2, '[\"Aux.Static\"]',
+                       '[\"leanprover/lean4:v4.36.0\",null]', 'heavy', '[]')",
+        )
+        .bind(SOURCE_SHA256)
+        .bind(serde_json::json!([OVERLAY_REF]).to_string())
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -270,18 +309,75 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         tx.commit().await.unwrap();
     }
 
+    let certificate_claim = ClaimCertificateJobRequest {
+        worker_id: "worker-0".into(),
+        worker_member_id: "ada".into(),
+        worker_admission: "adm_ok".into(),
+        baseline_id: "base1".into(),
+        image: Some("img:v1".into()),
+        lease_ttl_seconds: 30.0,
+        now: 300.0,
+    };
+    for rejected_claim in [
+        ClaimCertificateJobRequest {
+            now: 900.0,
+            ..certificate_claim.clone()
+        },
+        ClaimCertificateJobRequest {
+            worker_admission: String::new(),
+            ..certificate_claim.clone()
+        },
+        ClaimCertificateJobRequest {
+            worker_member_id: "other-member".into(),
+            ..certificate_claim.clone()
+        },
+    ] {
+        assert!(repo
+            .claim_certificate_job(&rejected_claim)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let mut task_update = pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT task_id FROM tasks WHERE task_id = 't1' FOR UPDATE")
+        .execute(&mut *task_update)
+        .await
+        .unwrap();
+    assert!(repo
+        .claim_certificate_job(&certificate_claim)
+        .await
+        .unwrap()
+        .is_none());
+    task_update.rollback().await.unwrap();
+
     let cert = repo
-        .claim_certificate_job(&ClaimCertificateJobRequest {
-            worker_id: "worker-0".into(),
-            worker_admission: "adm_ok".into(),
-            baseline_id: "base1".into(),
-            image: Some("img:v1".into()),
-            lease_ttl_seconds: 30.0,
-            now: 300.0,
-        })
+        .claim_certificate_job(&certificate_claim)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(cert.task_id, "t1");
+    assert_eq!(cert.merge_version, 1);
+    assert_eq!(cert.source, CERTIFICATE_SOURCE);
+    assert_eq!(cert.source_sha256, SOURCE_SHA256);
+    assert_eq!(cert.module, "Conjectures.Demo.Queue");
+    assert_eq!(cert.statement, "True");
+    assert_eq!(cert.allowed_imports, ["Mathlib", "Aux.Shared"]);
+    assert_eq!(cert.overlay_modules, [OVERLAY_REF]);
+    assert_eq!(cert.required_imports, ["Aux.Static"]);
+    assert_eq!(
+        cert.overlay_profile.as_deref(),
+        Some(r#"["leanprover/lean4:v4.36.0",null]"#)
+    );
+    assert_eq!(cert.required_profile.as_deref(), Some("heavy"));
+    assert!(cert.required_modules.is_empty());
+    let unclaimed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM certificate_jobs
+         WHERE status = 'QUEUED' AND attempts = 0 AND worker_id IS NULL",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(unclaimed, 3);
     let build = repo
         .claim_module_build_job(&ClaimModuleBuildJobRequest {
             worker_id: "worker-0".into(),

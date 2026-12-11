@@ -468,42 +468,28 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             })?;
         check_worker_ownership(caller, &worker)?;
 
-        let trusted = caller.trusted_verifier || caller.is_admin();
-        let baseline_id = if let Some(ref token_hash) = input.admission_token_hash {
-            let grant = self
-                .repo
-                .get_active_admission(token_hash, now)
-                .await
-                .map_err(DataError::into_domain)?
-                .ok_or_else(|| {
-                    DomainError::Forbidden("certificate admission expired or unknown".into())
-                })?;
-            let requested_baseline = input.baseline_id.trim();
-            if grant.tier != "heavy"
-                || grant.worker_id != worker.worker_id
-                || worker.member_id.as_deref() != Some(grant.member_id.as_str())
-                || (!requested_baseline.is_empty() && grant.baseline_id != requested_baseline)
-            {
-                return Err(DomainError::Forbidden(
-                    "heavy admission grant does not match worker or baseline".into(),
-                ));
-            }
-            if requested_baseline.is_empty() {
-                grant.baseline_id
-            } else {
-                requested_baseline.to_string()
-            }
-        } else if !trusted {
+        let token_hash = input.admission_token_hash.as_deref().ok_or_else(|| {
+            DomainError::Forbidden("certificate claims require heavy admission".into())
+        })?;
+        let grant = self
+            .repo
+            .get_active_admission(token_hash, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::Forbidden("certificate admission expired or unknown".into())
+            })?;
+        let requested_baseline = input.baseline_id.trim();
+        if grant.tier != "heavy"
+            || grant.worker_id != worker.worker_id
+            || worker.member_id.as_deref() != Some(grant.member_id.as_str())
+            || caller.member_id.as_deref() != Some(grant.member_id.as_str())
+            || (!requested_baseline.is_empty() && grant.baseline_id != requested_baseline)
+        {
             return Err(DomainError::Forbidden(
-                "certificate worker requires trusted role or advanced admission".into(),
+                "heavy admission grant does not match worker, member or baseline".into(),
             ));
-        } else {
-            let requested_baseline = input.baseline_id.trim();
-            if requested_baseline.is_empty() {
-                return Err(DomainError::BadRequest("baseline_id is required".into()));
-            }
-            requested_baseline.to_string()
-        };
+        }
 
         if !is_worker_dispatch_healthy(
             &worker,
@@ -518,8 +504,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         self.repo
             .claim_certificate_job(&ClaimCertificateJobRequest {
                 worker_id: worker.worker_id,
-                worker_admission: input.admission_token_hash.clone().unwrap_or_default(),
-                baseline_id,
+                worker_member_id: grant.member_id,
+                worker_admission: token_hash.to_string(),
+                baseline_id: grant.baseline_id,
                 image: input.image.clone(),
                 lease_ttl_seconds: ttl,
                 now,

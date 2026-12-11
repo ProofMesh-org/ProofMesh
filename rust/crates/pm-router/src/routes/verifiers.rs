@@ -339,6 +339,15 @@ fn certificate_wire_json(cert: &ClaimedCertificateJob, now: f64) -> Value {
         "task_id": cert.task_id,
         "merge_version": cert.merge_version,
         "source_sha256": cert.source_sha256,
+        "source": cert.source,
+        "module": cert.module,
+        "statement": cert.statement,
+        "allowed_imports": cert.allowed_imports,
+        "overlay_modules": cert.overlay_modules,
+        "required_imports": cert.required_imports,
+        "overlay_profile": cert.overlay_profile,
+        "required_profile": cert.required_profile,
+        "required_modules": cert.required_modules,
         "baseline_id": cert.baseline_id,
         "baseline": baseline,
         "worker_id": cert.worker_id,
@@ -648,10 +657,14 @@ async fn claim_certificate_inner(state: AppState, request: Request) -> Result<Re
     if map.contains_key("paused") {
         return Err(ApiError::bad_request("invalid certificate arguments"));
     }
+    let session = optional_string(&map, "session")?;
+    if session.as_deref() == Some("") {
+        return Err(ApiError::bad_request("session must not be empty"));
+    }
     let input = ClaimCertificateInput {
         worker_id: required_string(&map, "worker_id")?,
         baseline_id: optional_string(&map, "baseline_id")?.unwrap_or_default(),
-        admission_token_hash: parse_admission_hash(&map)?,
+        admission_token_hash: session.as_deref().map(hash_admission_session),
         image: optional_string(&map, "image")?,
         lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
     };

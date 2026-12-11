@@ -446,6 +446,23 @@ async fn certificate_admission_and_trusted_build_guards_work() {
         });
     });
 
+    // Roles alone cannot claim a private certificate source.
+    for caller in [&trusted, &admin_caller()] {
+        assert!(matches!(
+            svc.claim_certificate_job(
+                caller,
+                &ClaimCertificateInput {
+                    worker_id: "w-alice".into(),
+                    baseline_id: "base-v1".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await,
+            Err(DomainError::Forbidden(_))
+        ));
+    }
+
     // Draft worker without admission cannot claim certificate or module build.
     assert!(matches!(
         svc.claim_certificate_job(
@@ -474,45 +491,50 @@ async fn certificate_admission_and_trusted_build_guards_work() {
         Err(DomainError::Forbidden(_))
     ));
 
-    // basic-tier admission is insufficient for certificates; heavy tier succeeds.
     repo.seed_workers(|s| {
-        s.admissions.insert(
-            "tok_shared".into(),
-            WorkerAdmissionGrant {
-                token_hash: "tok_shared".into(),
-                member_id: "bob".into(),
-                worker_id: "w-bob".into(),
-                tier: "basic".into(),
-                baseline_id: "base-v1".into(),
-                expires_at: now + 600.0,
-            },
-        );
-        s.admissions.insert(
-            "tok_adv".into(),
-            WorkerAdmissionGrant {
-                token_hash: "tok_adv".into(),
-                member_id: "bob".into(),
-                worker_id: "w-bob".into(),
-                tier: "heavy".into(),
-                baseline_id: "base-v1".into(),
-                expires_at: now + 600.0,
-            },
-        );
+        for (token_hash, tier, member_id, worker_id, expires_at) in [
+            ("tok_shared", "basic", "bob", "w-bob", now + 600.0),
+            ("tok_adv", "heavy", "bob", "w-bob", now + 600.0),
+            ("tok_expired", "heavy", "bob", "w-bob", now),
+            ("tok_worker", "heavy", "bob", "w-other", now + 600.0),
+            ("tok_member", "heavy", "alice", "w-bob", now + 600.0),
+        ] {
+            s.admissions.insert(
+                token_hash.into(),
+                WorkerAdmissionGrant {
+                    token_hash: token_hash.into(),
+                    member_id: member_id.into(),
+                    worker_id: worker_id.into(),
+                    tier: tier.into(),
+                    baseline_id: "base-v1".into(),
+                    expires_at,
+                },
+            );
+        }
     });
-    assert!(matches!(
-        svc.claim_certificate_job(
-            &draft,
-            &ClaimCertificateInput {
-                worker_id: "w-bob".into(),
-                baseline_id: "base-v1".into(),
-                admission_token_hash: Some("tok_shared".into()),
-                ..Default::default()
-            },
-            now,
-        )
-        .await,
-        Err(DomainError::Forbidden(_))
-    ));
+    for (caller, token_hash, baseline_id) in [
+        (&draft, "tok_shared", "base-v1"),
+        (&draft, "tok_expired", "base-v1"),
+        (&draft, "tok_worker", "base-v1"),
+        (&draft, "tok_member", "base-v1"),
+        (&draft, "tok_adv", "base-other"),
+        (&admin_caller(), "tok_adv", "base-v1"),
+    ] {
+        assert!(matches!(
+            svc.claim_certificate_job(
+                caller,
+                &ClaimCertificateInput {
+                    worker_id: "w-bob".into(),
+                    baseline_id: baseline_id.into(),
+                    admission_token_hash: Some(token_hash.into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await,
+            Err(DomainError::Forbidden(_))
+        ));
+    }
 
     let cert = svc
         .claim_certificate_job(
