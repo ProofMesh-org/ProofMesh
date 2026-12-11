@@ -600,6 +600,19 @@ mod tests {
             Some(Duration::from_millis(1500))
         );
 
+        let legacy = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+        ]))
+        .expect("legacy Python schema config");
+        assert_eq!(legacy.pg_schema.as_deref(), Some("tenant_legacy"));
+        assert!(HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_PG_SCHEMA", "tenant_rust"),
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+        ]))
+        .is_err());
+
         assert!(HostConfig::from_lookup(lookup(&[
             ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
             ("PROOFMESH_RUST_PG_MAX_CONNECTIONS", "0"),

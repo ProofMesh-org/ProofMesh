@@ -73,10 +73,20 @@ impl MigrationConfig {
             })?;
 
         let mut pool = PgPoolConfig::new(&dsn);
-        if let Some(schema) = lookup("PROOFMESH_RUST_PG_SCHEMA")
+        let rust_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
+            .filter(|value| !value.is_empty());
+        let legacy_schema = lookup("PROOFMESH_DB_SCHEMA")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let (Some(rust), Some(legacy)) = (&rust_schema, &legacy_schema) {
+            if rust != legacy {
+                return Err(format!(
+                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
+                ));
+            }
+        }
+        if let Some(schema) = rust_schema.or(legacy_schema) {
             pool = pool.with_schema(schema);
         }
         if let Some(raw) = lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS")
@@ -120,6 +130,20 @@ impl MigrationFailure {
     }
 }
 
+async fn connect_migration_pool(config: &PgPoolConfig) -> Result<PgPoolHandle, MigrationFailure> {
+    match PgPoolHandle::connect(config).await {
+        Ok(pool) => Ok(pool),
+        Err(pm_data::DataError::Query(message)) => Err(MigrationFailure::new(
+            1,
+            format!("migration configuration error: {message}"),
+        )),
+        Err(error) => Err(MigrationFailure::new(
+            3,
+            format!("database connection failed: {error}"),
+        )),
+    }
+}
+
 fn migration_timestamp() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -142,21 +166,18 @@ pub(crate) async fn run_migration(
     config: &MigrationConfig,
 ) -> Result<MigrationApplyReport, MigrationFailure> {
     let bundle = load_schema_bundle().map_err(failure_from_error)?;
-    let pool = match PgPoolHandle::connect(&config.pool).await {
-        Ok(pool) => pool,
-        Err(pm_data::DataError::Query(message)) => {
-            return Err(MigrationFailure::new(
-                1,
-                format!("migration configuration error: {message}"),
-            ));
-        }
-        Err(error) => {
-            return Err(MigrationFailure::new(
-                3,
-                format!("database connection failed: {error}"),
-            ));
-        }
-    };
+    if let Some(schema) = config.pool.schema.as_deref() {
+        // The ordinary configured pool correctly rejects missing schemas. Only
+        // this explicit migration path may bootstrap one, through an unscoped
+        // connection so the target schema is not required to exist yet.
+        let mut admin_config = config.pool.clone();
+        admin_config.schema = None;
+        let admin = connect_migration_pool(&admin_config).await?;
+        let ensure_result = pm_data::ensure_migration_schema(&admin, schema).await;
+        admin.close().await;
+        ensure_result.map_err(failure_from_error)?;
+    }
+    let pool = connect_migration_pool(&config.pool).await?;
     let result = apply_schema_migrations(&pool, &bundle, migration_timestamp()).await;
     pool.close().await;
     result.map_err(failure_from_error)
@@ -224,5 +245,27 @@ mod tests {
         assert_eq!(parse_args(args(&[])), Ok(CliCommand::Serve));
         assert_eq!(parse_args(args(&["--migrate"])), Ok(CliCommand::Migrate));
         assert_eq!(parse_args(args(&["migrate"])), Ok(CliCommand::Migrate));
+    }
+
+    #[test]
+    fn migration_schema_matches_host_and_accepts_legacy_environment() {
+        let config = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_DB_SCHEMA" => Some("tenant_legacy".into()),
+            _ => None,
+        })
+        .expect("legacy schema config");
+        assert_eq!(config.pool.schema.as_deref(), Some("tenant_legacy"));
+
+        let error = match MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_RUST_PG_SCHEMA" => Some("tenant_rust".into()),
+            "PROOFMESH_DB_SCHEMA" => Some("tenant_legacy".into()),
+            _ => None,
+        }) {
+            Ok(_) => panic!("conflicting schemas must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("conflicting PostgreSQL schemas"));
     }
 }

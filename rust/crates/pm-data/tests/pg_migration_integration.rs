@@ -2,12 +2,15 @@
 //!
 //! Set `PROOFMESH_DATABASE_URL` to run against a disposable schema on
 //! PostgreSQL 16. `PROOFMESH_REQUIRE_PG_TEST=1` turns a missing DSN into a
-//! failure instead of a skip.
+//! failure instead of a skip. Set both `PROOFMESH_PG_RESTRICTED_DATABASE_URL`
+//! and `PROOFMESH_PG_RESTRICTED_SCHEMA` to exercise the existing-schema path as
+//! a role without database-level CREATE privilege.
 
 use std::{env, time::SystemTime, time::UNIX_EPOCH};
 
 use pm_data::{
-    apply_schema_migrations, load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle,
+    apply_schema_migrations, ensure_migration_schema, load_schema_bundle, MigrationError,
+    PgPoolConfig, PgPoolHandle,
 };
 use sqlx::Row;
 
@@ -73,8 +76,11 @@ async fn run_contract(
         .await
         .unwrap();
 
-    // Do not pre-create this schema: PgPoolHandle must create it before setting
-    // search_path so a deployment never depends on an out-of-band CREATE SCHEMA.
+    // Ordinary pools require the schema to exist and never create it.
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
     let config = PgPoolConfig::new(dsn).with_schema(schema);
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let current_schema: String = sqlx::query_scalar("SELECT current_schema()::text")
@@ -87,15 +93,15 @@ async fn run_contract(
     let fresh = apply_schema_migrations(&pool, bundle, 1234.5)
         .await
         .expect("fresh apply");
-    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5, 6, 7]);
     assert!(fresh.adopted_versions.is_empty());
-    assert_eq!(fresh.highest_version, 6);
+    assert_eq!(fresh.highest_version, 7);
     assert!(!fresh.baseline_recorded);
 
     let recorded = recorded_versions(&pool).await;
     assert_eq!(
         recorded.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![0, 1, 2, 3, 4, 5, 6]
+        vec![0, 1, 2, 3, 4, 5, 6, 7]
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
@@ -125,7 +131,7 @@ async fn run_contract(
     .fetch_one(pool.pool())
     .await
     .unwrap();
-    assert_eq!(hardware_columns, 2, "migration 6 hardware columns missing");
+    assert_eq!(hardware_columns, 2, "migration 7 hardware columns missing");
     let trigger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
            FROM pg_trigger t \
@@ -147,7 +153,7 @@ async fn run_contract(
         .expect("second apply");
     assert!(second.applied_versions.is_empty());
     assert!(second.adopted_versions.is_empty());
-    assert_eq!(second.highest_version, 6);
+    assert_eq!(second.highest_version, 7);
     assert!(second.baseline_recorded);
 
     // A row recorded by an older build without checksums is adopted in place.
@@ -160,7 +166,7 @@ async fn run_contract(
         .expect("adopt apply");
     assert!(adopted.applied_versions.is_empty());
     assert_eq!(adopted.adopted_versions, vec![2]);
-    assert_eq!(adopted.highest_version, 6);
+    assert_eq!(adopted.highest_version, 7);
 
     // Drift: editing an applied migration must fail with version and both
     // checksums, and must roll the attempt back untouched.
@@ -210,20 +216,184 @@ async fn run_contract(
     let second = second.expect("second concurrent apply");
     assert_eq!(
         first.applied_versions.len() + second.applied_versions.len(),
-        6,
+        7,
         "exactly one racer must apply every migration"
     );
     assert!(
         first.applied_versions.is_empty() || second.applied_versions.is_empty(),
         "one racer must observe the other's committed rows"
     );
-    assert_eq!(first.highest_version, 6);
-    assert_eq!(second.highest_version, 6);
+    assert_eq!(first.highest_version, 7);
+    assert_eq!(second.highest_version, 7);
     let race_rows = recorded_versions(&first_pool).await;
-    assert_eq!(race_rows.len(), 7, "baseline plus six migrations");
+    assert_eq!(race_rows.len(), 8, "baseline plus seven migrations");
     first_pool.close().await;
     second_pool.close().await;
     admin.close().await;
+}
+
+async fn run_schema_bootstrap_contract(
+    dsn: &str,
+    bundle: &pm_domain::SchemaMigrationBundle,
+    schema: &str,
+) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
+        .await
+        .expect("unscoped migration connection");
+    let configured = PgPoolConfig::new(dsn).with_schema(schema);
+    assert!(
+        PgPoolHandle::connect(&configured).await.is_err(),
+        "ordinary pools must reject a missing schema"
+    );
+
+    ensure_migration_schema(&admin, schema)
+        .await
+        .expect("explicit migration creates a missing schema");
+    // Idempotent on an existing schema: this path must not issue
+    // CREATE SCHEMA IF NOT EXISTS, which requires database CREATE privilege.
+    ensure_migration_schema(&admin, schema)
+        .await
+        .expect("explicit migration accepts an existing schema");
+    admin.close().await;
+
+    let pool = PgPoolHandle::connect(&configured)
+        .await
+        .expect("configured pool connects after explicit bootstrap");
+    let current_schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(current_schema, schema);
+    let report = apply_schema_migrations(&pool, bundle, 1234.5)
+        .await
+        .expect("apply migrations after explicit bootstrap");
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    pool.close().await;
+}
+
+async fn run_restricted_role_contract(dsn: &str, schema: &str) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
+        .await
+        .expect("restricted-role unscoped connection");
+    let has_database_create: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_database_privilege(current_user, current_database(), 'CREATE')",
+    )
+    .fetch_one(admin.pool())
+    .await
+    .unwrap();
+    assert!(
+        !has_database_create,
+        "restricted role unexpectedly has database CREATE"
+    );
+    let has_schema_usage: bool =
+        sqlx::query_scalar("SELECT pg_catalog.has_schema_privilege(current_user, $1, 'USAGE')")
+            .bind(schema)
+            .fetch_one(admin.pool())
+            .await
+            .unwrap();
+    assert!(
+        has_schema_usage,
+        "restricted role needs USAGE on the existing schema"
+    );
+
+    ensure_migration_schema(&admin, schema)
+        .await
+        .expect("existing schema does not require database CREATE privilege");
+    admin.close().await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(schema))
+        .await
+        .expect("restricted role connects to the existing schema");
+    let current_schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(current_schema, schema);
+    pool.close().await;
+}
+
+async fn run_legacy_repair_contract(
+    dsn: &str,
+    bundle: &pm_domain::SchemaMigrationBundle,
+    schema: &str,
+) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(schema))
+        .await
+        .unwrap();
+    sqlx::raw_sql(&bundle.base_schema)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::raw_sql(&bundle.migration_table_sql)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::raw_sql(&bundle.migration_table_upgrade_sql)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO schema_migrations(version,name,applied_at,checksum) VALUES(0,'base-ddl',1.0,'')")
+        .execute(pool.pool()).await.unwrap();
+    for migration in &bundle.migrations[..5] {
+        sqlx::query(
+            "INSERT INTO schema_migrations(version,name,applied_at,checksum) VALUES($1,$2,1.0,$3)",
+        )
+        .bind(migration.version)
+        .bind(&migration.name)
+        .bind(&migration.checksum)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES('repair_task','Demo','True','[]','lean')")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status,version,claimed_by,lease_epoch,lease_expires_at,model_id,model_family,harness,harness_version) VALUES('repair_node','repair_task','True','[]','LEASED',3,'agent:session',7,9999999999,'model-x','family-x','codex','v1')")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES('repair_proposal','repair_task','repair_node','member','[]','by trivial','old version',2,1.0)")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('repair_worker','worker-owner','lean',1.0)")
+        .execute(pool.pool()).await.unwrap();
+    let applied = apply_schema_migrations(&pool, bundle, 2.0).await.unwrap();
+    assert_eq!(applied.applied_versions, vec![6, 7]);
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT member_id FROM verifier_worker_owners WHERE worker_id='repair_worker'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(owner.as_deref(), Some("worker-owner"));
+    let proposal_status: String = sqlx::query_scalar(
+        "SELECT status FROM replan_proposals WHERE proposal_id='repair_proposal'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(proposal_status, "SUPERSEDED");
+    let session: (String, String, i32, String, String) = sqlx::query_as("SELECT agent_id,member_key,lease_epoch,model_family,harness FROM contribution_sessions WHERE node_id='repair_node' AND outcome='ACTIVE'")
+        .fetch_one(pool.pool()).await.unwrap();
+    assert_eq!(
+        session,
+        (
+            "agent:session".into(),
+            "agent".into(),
+            7,
+            "family-x".into(),
+            "codex".into()
+        )
+    );
+    apply_schema_migrations(&pool, bundle, 3.0).await.unwrap();
+    let session_count: i64 = sqlx::query_scalar("SELECT count(*) FROM contribution_sessions WHERE node_id='repair_node' AND lease_epoch=7 AND outcome='ACTIVE'")
+        .fetch_one(pool.pool()).await.unwrap();
+    assert_eq!(session_count, 1, "repair migration must be idempotent");
+    pool.close().await;
 }
 
 #[test]
@@ -233,7 +403,19 @@ fn postgres_schema_migrations_contract() {
     };
     let bundle = load_schema_bundle().unwrap();
     let schema = unique_schema("pm_migrate");
+    let bootstrap_schema = unique_schema("pm_migrate_bootstrap");
     let race_schema = unique_schema("pm_migrate_race");
+    let repair_schema = unique_schema("pm_migrate_repair");
+    let restricted = match (
+        env::var("PROOFMESH_PG_RESTRICTED_DATABASE_URL"),
+        env::var("PROOFMESH_PG_RESTRICTED_SCHEMA"),
+    ) {
+        (Ok(dsn), Ok(schema)) => Some((dsn, schema)),
+        (Err(_), Err(_)) => None,
+        _ => panic!(
+            "set both PROOFMESH_PG_RESTRICTED_DATABASE_URL and PROOFMESH_PG_RESTRICTED_SCHEMA"
+        ),
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -242,11 +424,20 @@ fn postgres_schema_migrations_contract() {
     // Clean up on failure as well as on success: a failed assertion must not
     // leave a `pm_migrate_*` schema behind to pollute later runs.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(run_contract(&dsn, &bundle, &schema, &race_schema))
+        runtime.block_on(async {
+            run_contract(&dsn, &bundle, &schema, &race_schema).await;
+            run_schema_bootstrap_contract(&dsn, &bundle, &bootstrap_schema).await;
+            run_legacy_repair_contract(&dsn, &bundle, &repair_schema).await;
+            if let Some((restricted_dsn, restricted_schema)) = &restricted {
+                run_restricted_role_contract(restricted_dsn, restricted_schema).await;
+            }
+        })
     }));
     runtime.block_on(async {
         cleanup_schema(&dsn, &race_schema).await;
         cleanup_schema(&dsn, &schema).await;
+        cleanup_schema(&dsn, &bootstrap_schema).await;
+        cleanup_schema(&dsn, &repair_schema).await;
     });
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
