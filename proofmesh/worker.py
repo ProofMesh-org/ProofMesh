@@ -1065,8 +1065,14 @@ def read_token_file(path):
 
 
 def running_zipapp():
+    """True when this Worker was imported from inside a ``.pyz`` archive.
+
+    It must look at *this* module's loader: ``__main__`` is whatever process
+    started us (pytest, for instance, which some environments load through a
+    zipimporter), and that says nothing about how the Worker itself was loaded.
+    """
     import zipimport
-    return isinstance(getattr(sys.modules.get("__main__"), "__loader__", None), zipimport.zipimporter)
+    return isinstance(globals().get("__loader__"), zipimport.zipimporter)
 
 
 def replay_command():

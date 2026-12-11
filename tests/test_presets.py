@@ -255,6 +255,16 @@ def test_zipapp_replay_prefix_names_the_running_archive(monkeypatch, tmp_path):
     assert (again.url, again.max_concurrency) == ("https://host.example", 2)
 
 
+def test_module_loader_alone_detects_an_archived_worker():
+    """The detector keys off this module's loader, never __main__'s.
+
+    Under ``python -m pytest`` some environments load ``__main__`` through a
+    zipimporter; checking it made the console-script form render as ``python
+    <pytest path>`` on the Windows CI runner.
+    """
+    assert worker_module.running_zipapp() is False
+
+
 def test_zipimport_detection_alone_selects_the_zipapp_prefix(monkeypatch):
     monkeypatch.setattr(worker_module, "running_zipapp", lambda: True)
     monkeypatch.setattr(sys, "argv", ["worker.pyz"])
