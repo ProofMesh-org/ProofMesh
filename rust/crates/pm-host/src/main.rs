@@ -1039,7 +1039,7 @@ mod tests {
             .expect("test host configuration");
             let fixture = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn).with_schema(&test_schema)).await.unwrap();
             sqlx::query("DELETE FROM schema_migrations WHERE version=6").execute(fixture.pool()).await.unwrap();
-            let err = build_host_router(&config).await.err().expect("missing required version 6");
+            let err = build_host_router(&config).await.expect_err("missing required version 6");
             assert!(err.contains("missing required versions [6]"), "{err}");
             pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
             fixture.close().await;
