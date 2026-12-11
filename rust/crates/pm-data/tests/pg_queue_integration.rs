@@ -81,12 +81,14 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         for i in 0..160_i32 {
             let jid = format!("vj_{i:04}");
             sqlx::query(
-                "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at, priority, task_id, node_id)
-                 VALUES ($1, 'L1', 'lean', 'QUEUED', 'theorem x : True := trivial', $2, $3, 't1', 'n1')",
+                "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at,
+                 priority, task_id, node_id, allowed_imports, audit_target)
+                 VALUES ($1, 'L1', 'lean', 'QUEUED', 'theorem x : True := trivial', $2, $3, 't1', 'n1', $4, 'x')",
             )
             .bind(&jid)
             .bind(100.0 + i as f64 * 0.01)
             .bind(i % 5)
+            .bind(r#"["Init"]"#)
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -152,6 +154,9 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
 
     // 2. Epoch & worker fence check on one claimed job before completing all 160.
     let (sample_worker, sample_job) = all_claimed[0].clone();
+    assert_eq!(sample_job.allowed_imports, vec!["Init"]);
+    assert!(sample_job.required_modules.is_empty());
+    assert_eq!(sample_job.audit_target.as_deref(), Some("x"));
     assert!(matches!(
         repo.heartbeat_verification_job(&HeartbeatJobRequest {
             job_id: sample_job.job_id.clone(),

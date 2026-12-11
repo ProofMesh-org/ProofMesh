@@ -10,7 +10,7 @@
 use super::*;
 use crate::notify::emit_notify;
 use async_trait::async_trait;
-use sqlx::Row;
+use sqlx::{types::Json, Row};
 
 fn stale_lease(kind: &str) -> DataError {
     DataError::Conflict(format!("stale or mismatched {kind} lease"))
@@ -97,6 +97,12 @@ impl VerifierQueueRepository for PgRepositories {
             expected_signature: row.try_get("expected_signature")?,
             allow_sorry: row.try_get::<i32, _>("allow_sorry")? != 0,
             target_module: row.try_get("target_module")?,
+            allowed_imports: row.try_get::<Json<Vec<String>>, _>("allowed_imports")?.0,
+            required_imports: row.try_get::<Json<Vec<String>>, _>("required_imports")?.0,
+            required_modules: row.try_get::<Json<Vec<String>>, _>("required_modules")?.0,
+            overlay_modules: row.try_get::<Json<Vec<String>>, _>("overlay_modules")?.0,
+            overlay_profile: row.try_get("overlay_profile")?,
+            audit_target: row.try_get("audit_target")?,
             task_id: row.try_get("task_id")?,
             node_id: row.try_get("node_id")?,
             worker_id: row.try_get("worker_id")?,
@@ -477,6 +483,9 @@ FROM candidate
 WHERE j.job_id = candidate.job_id
 RETURNING j.job_id, j.kind, j.backend, j.job_class, j.memory_tier, j.source,
           j.expected_signature, j.allow_sorry, j.target_module, j.task_id, j.node_id,
+          j.allowed_imports::jsonb AS allowed_imports, j.required_imports::jsonb AS required_imports,
+          j.required_modules::jsonb AS required_modules, j.overlay_modules::jsonb AS overlay_modules,
+          j.overlay_profile, j.audit_target,
           j.worker_id, j.lease_epoch, j.lease_expires_at, j.attempts, j.max_attempts,
           j.priority, j.trust_tier, j.created_at";
 

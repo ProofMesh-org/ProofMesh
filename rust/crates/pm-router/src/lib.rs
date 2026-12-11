@@ -1490,7 +1490,9 @@ mod tests {
                 backend: input.backend.clone(),
                 job_class: "SHORT".to_string(),
                 memory_tier: "8g".to_string(),
-                source: "theorem t : True := trivial".to_string(),
+                source: "import Init\ntheorem t : True := trivial".to_string(),
+                allowed_imports: vec!["Init".to_string()],
+                audit_target: Some("t".to_string()),
                 worker_id: input.worker_id.clone(),
                 lease_epoch: 1,
                 lease_expires_at: now + 60.0,
@@ -1742,6 +1744,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["job"]["job_id"], "vj_001");
+        assert_eq!(json(&body)["job"]["allowed_imports"], json!(["Init"]));
+        assert_eq!(json(&body)["job"]["required_imports"], json!([]));
+        assert_eq!(json(&body)["job"]["overlay_modules"], json!([]));
+        assert_eq!(json(&body)["job"]["audit_target"], "t");
         assert!(json(&body)["job"]["lease_ttl"].as_f64().unwrap_or(0.0) >= 1.0);
 
         let (status, _, body) = call(
