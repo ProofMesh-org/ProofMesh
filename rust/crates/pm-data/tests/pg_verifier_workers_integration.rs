@@ -97,8 +97,16 @@ async fn postgres_verifier_worker_repository_contract() {
     assert_eq!(rec.hardware_at, Some(now));
     assert!(rec.trusted);
 
-    // Invalid hardware (a NUL in a whitelisted text field) is omitted before
-    // JSONB binding: the heartbeat advances while the last valid sample remains.
+    // The service sanitizer rejects a NUL in a whitelisted text field before
+    // constructing the repository request, so JSONB never receives it.
+    let bad_hardware_payload = json!({
+        "collected_at": now + 1.0,
+        "cpu": {"model": "bad\0cpu", "arch": "x86_64", "logical_cores": 2},
+        "memory": {"total_bytes": 1024},
+        "disk": {"total_bytes": 1024, "free_bytes": 1024},
+        "system": {"kernel": "6.8", "os": "Linux"}
+    });
+    assert!(sanitize_hardware(&bad_hardware_payload, now + 1.0).is_none());
     let bad_hardware = repo
         .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
             worker_id: "w-pg-1".into(),

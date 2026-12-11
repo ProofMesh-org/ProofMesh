@@ -169,7 +169,7 @@ async fn heartbeat_sanitizes_hardware_and_preserves_last_sample() {
     let nul = heartbeat_req(
         "w-hw",
         "2.14.0",
-        r#"{"protocol_version":2,"hardware":{"collected_at":4999.0,"cpu":{"model":"bad\\u0000cpu","arch":"x86_64","logical_cores":2},"memory":{"total_bytes":1024},"disk":{"total_bytes":1024,"free_bytes":1024},"system":{"kernel":"6.8","os":"Linux"}}}"#,
+        r#"{"protocol_version":2,"hardware":{"collected_at":4999.0,"cpu":{"model":"bad\u0000cpu","arch":"x86_64","logical_cores":2},"memory":{"total_bytes":1024},"disk":{"total_bytes":1024,"free_bytes":1024},"system":{"kernel":"6.8","os":"Linux"}}}"#,
     );
     svc.record_heartbeat(&alice, &nul, now + 3.0)
         .await
