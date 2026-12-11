@@ -342,6 +342,52 @@ def test_worker_accepts_valid_extension_lists(profile, modules):
     assert VerifierWorker._job_wire_errors(job) == []
 
 
+@pytest.mark.parametrize(("fingerprint", "job_fields", "diagnostic"), [
+    ("bad fingerprint", {"baseline_id": "base-1"}, "environment_fingerprint"),
+    ([], {"baseline_id": "base-1"}, "environment_fingerprint"),
+    (1, {"baseline_id": "base-1"}, "environment_fingerprint"),
+    ({"toolchain": "lean-v1", "module_builds": []}, {}, "baseline_id"),
+    ({"toolchain": "lean-v1", "module_builds": []}, {"baseline_id": None}, "baseline_id"),
+    ({"toolchain": "lean-v1", "module_builds": [{}]}, {"baseline_id": "base-1"}, "module_builds"),
+])
+def test_run_once_returns_transport_for_malformed_lean_environment_fingerprint(
+        claim_worker, monkeypatch, fingerprint, job_fields, diagnostic):
+    worker, responses, posts = claim_worker
+    worker.verifier.backend = "lean"
+    monkeypatch.setattr(worker_module, "sample_memory", lambda: None)
+    monkeypatch.setattr(worker_module, "local_inventory",
+                        lambda verifier: {"toolchain": "lean-v1", "module_builds": []})
+    bad_job = {**_leased_verification_job(), **job_fields, "backend": "lean",
+               "environment_fingerprint": fingerprint}
+    next_job = {**_leased_verification_job(), "backend": "lean"}
+    responses.extend([{"job": bad_job}, {"job": next_job}])
+
+    assert worker.run_once() is True
+    path, completion = posts[-1]
+    assert path == "jobs/job-1/complete"
+    result = completion["result"]
+    assert result["execution_class"] == "TRANSPORT"
+    assert result["retryable"] is True
+    assert result["counts_toward_job_outcome"] is False
+    assert result["compiler_checked"] is False
+    assert diagnostic in result["diagnostic"]
+    assert completion["environment_verified"] is False
+    assert worker._active == worker._in_flight == 0
+
+    executed = []
+
+    def execute(job):
+        executed.append(job)
+        job["_environment_confirmed"] = None
+        return worker_module.VerifyResult(True, True, [], "", "", 0, None, "lean", True)
+
+    monkeypatch.setattr(worker, "_execute", execute)
+    assert worker.run_once() is True
+    assert executed == [next_job]
+    assert posts[-1][1]["result"]["ok"] is True
+    assert worker._active == worker._in_flight == 0
+
+
 @pytest.mark.parametrize("field", ["overlay_modules", "required_imports", "required_modules"])
 def test_worker_requires_extension_lists_with_profile(field):
     job = {**_leased_verification_job(), "overlay_profile": "profile-1",

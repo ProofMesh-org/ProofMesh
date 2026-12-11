@@ -712,6 +712,19 @@ class VerifierWorker:
                                       or not 0 <= remaining <= threading.TIMEOUT_MAX):
             errors.append("remaining_seconds (must be a non-negative, supported timeout or null)")
 
+        fingerprint = job.get("environment_fingerprint")
+        if fingerprint is not None and not isinstance(fingerprint, dict):
+            errors.append("environment_fingerprint (must be an object or null)")
+        elif (isinstance(fingerprint, dict) and fingerprint and job.get("backend") == "lean"
+              and not ({"image", "image_id"} & fingerprint.keys())):
+            baseline_id = job.get("baseline_id")
+            if not isinstance(baseline_id, str) or not baseline_id:
+                errors.append("baseline_id (required for local environment fingerprint)")
+            module_builds = fingerprint.get("module_builds", [])
+            if (not isinstance(module_builds, (list, tuple, set))
+                    or any(not isinstance(item, str) for item in module_builds)):
+                errors.append("environment_fingerprint.module_builds (must contain only strings)")
+
         # Validate every supplied extension list, even without a profile:
         # ``required_modules`` is consumed before the profile check.  A profile
         # also requires all lists so an old Host cannot silently omit its pins.
