@@ -152,7 +152,7 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
         }
         sqlx::query(
             "INSERT INTO verification_jobs(job_id,kind,backend,status,source,created_at,required_replicas,max_attempts)
-             VALUES ('quorum_job','AXIOMS','lean','QUEUED','theorem quorum : True := by trivial',100.0,2,4)",
+             VALUES ('quorum_job','AXIOMS','lean','QUEUED','theorem quorum : True := by trivial',100.0,2,2)",
         )
         .execute(&mut *tx)
         .await
