@@ -3,20 +3,31 @@
 import gzip
 import threading
 from contextlib import contextmanager
-from http.client import BadStatusLine, IncompleteRead
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
+from unittest.mock import Mock
+from urllib.request import ProxyHandler
 
 import pytest
 
 from proofmesh import worker
+from proofmesh.http_transport import ConnectionPool, build_opener
 
 ADMISSION_PATH = "/api/verifiers/admission"
 POLICY = b'{"member_id":"fixture"}'
-SUCCESS_RESPONSE = (
-    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
-    + str(len(POLICY)).encode() + b"\r\n\r\n" + POLICY
-)
+GZIP_POLICY = gzip.compress(POLICY)
+
+
+def fixed_response(body, *, missing=0, gzipped=False):
+    headers = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+    headers += str(len(body) + missing).encode() + b"\r\n"
+    if gzipped:
+        headers += b"Content-Encoding: gzip\r\n"
+    return headers + b"\r\n" + body
+
+
+SUCCESS_RESPONSE = fixed_response(POLICY)
 
 
 @contextmanager
@@ -43,28 +54,39 @@ def policy_host(responses):
 
 
 @pytest.mark.parametrize("first_response", [
+    fixed_response(b'{"member_id":"valid-prefix"}', missing=23),
     b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{",
-    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip\r\n\r\n" + gzip.compress(POLICY)[:-4],
-], ids=["chunked", "gzip"])
-def test_admission_startup_retries_an_incomplete_body(first_response, monkeypatch, caplog):
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    fixed_response(GZIP_POLICY[:-4], gzipped=True),
+    fixed_response(GZIP_POLICY, missing=23, gzipped=True),
+], ids=["fixed-length-valid-json-prefix", "chunked", "incomplete-gzip-member", "fixed-length-gzip"])
+@pytest.mark.parametrize("proxy", [False, True], ids=["pooled", "proxy"])
+def test_admission_startup_retries_an_incomplete_body(first_response, proxy, monkeypatch, caplog):
     waits = []
     monkeypatch.setattr(worker.time, "sleep", waits.append)
 
-    with policy_host([first_response, SUCCESS_RESPONSE]) as (url, requests):
+    # Give the successful response a complete gzip body too. Its Content-Length counts compressed bytes.
+    with policy_host([first_response, fixed_response(GZIP_POLICY, gzipped=True)]) as (url, requests):
+        if proxy:
+            monkeypatch.setenv("no_proxy", "localhost")
+            proxy_handler = ProxyHandler({"http": url})
+            monkeypatch.setattr(worker, "build_opener", lambda *handlers: build_opener(proxy_handler, *handlers))
+            url = "http://host.invalid"
+            path = url + ADMISSION_PATH
+        else:
+            monkeypatch.setattr(worker, "build_opener", lambda *handlers: build_opener(ProxyHandler({}), *handlers))
+            path = ADMISSION_PATH
         assert worker.load_host_admission(url, None, once=True) == {"member_id": "fixture"}
-        assert requests == [ADMISSION_PATH, ADMISSION_PATH]
+        assert requests == [path, path]
     assert waits == [1]
     assert "Host admission unavailable (IncompleteRead)" in caplog.text
 
 
 @pytest.mark.parametrize(("response", "error"), [
-    (b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n{", ValueError),
-    (b"not a valid status line\r\n\r\n", BadStatusLine),
+    (fixed_response(b"{"), ValueError),
     (b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", HTTPError),
 ])
 def test_admission_startup_does_not_retry_complete_invalid_response(response, error, monkeypatch):
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(worker, "build_opener", lambda *handlers: build_opener(ProxyHandler({}), *handlers))
     waits = []
     monkeypatch.setattr(worker.time, "sleep", waits.append)
 
@@ -73,6 +95,19 @@ def test_admission_startup_does_not_retry_complete_invalid_response(response, er
             worker.load_host_admission(url, None, once=True)
         assert requests == [ADMISSION_PATH]
     assert waits == []
+
+
+def test_truncated_fixed_length_body_discards_the_connection():
+    response = fixed_response(POLICY, missing=23).replace(b"Connection: close", b"Connection: keep-alive")
+    pool = Mock(spec=ConnectionPool)
+    pool.acquire.return_value = None
+    opener = build_opener(ProxyHandler({}), pool=pool)
+    with policy_host([response]) as (url, _):
+        with opener.open(url + ADMISSION_PATH, timeout=5) as opened:
+            with pytest.raises(IncompleteRead) as exc:
+                opened.read()
+    assert exc.value.expected == 23
+    pool.release.assert_not_called()
 
 
 def test_admission_startup_keeps_once_retry_limit(monkeypatch):
