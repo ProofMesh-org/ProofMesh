@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from .capacity import Capacity, CompileLock, sample_memory
+from .capacity import Capacity, CompileLock, WorkspaceLock, sample_memory
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .guard import (check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
                     signature_present, visible_source)
@@ -753,6 +753,7 @@ class Verifier(VerificationChecks):
             raise ValueError("max_concurrency must be a positive integer")
         self._compile_slots = Capacity(max_concurrency)
         self._build_lock = threading.Lock()
+        self.workspace_lock = WorkspaceLock()
         self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
         self.goldbach_repo = goldbach_repo
         self.toolkit_dir = toolkit_dir
@@ -896,8 +897,9 @@ class Verifier(VerificationChecks):
                 # In-place deployment: the container is the sandbox, and the browser
                 # of the export runs exactly like an L1 compile would.
                 command = ["lake", "env", *argv]
-            code, _ = run_compiler(command, output=log, cwd=self.project_dir, timeout=outer_timeout,
-                                   local=True, lean_bin=self.lean_bin)
+            with self.workspace_lock.read():
+                code, _ = run_compiler(command, output=log, cwd=self.project_dir, timeout=outer_timeout,
+                                       local=True, lean_bin=self.lean_bin)
         return code
 
     def build_module(self, module, image, baseline):
@@ -913,7 +915,7 @@ class Verifier(VerificationChecks):
             raise ValueError("invalid module name")
         verify_toolchain_baseline(self, baseline)
         started = time.monotonic()
-        with self._build_lock:
+        with self.compile_lock.slot(), self._compile_slots, self.workspace_lock.write(), self._build_lock:
             command = ["lake", "build", f"+{module}:olean"]
             with tempfile.TemporaryFile() as log:
                 code, _ = run_compiler(command, output=log, cwd=self.project_dir,
@@ -1240,7 +1242,8 @@ class Verifier(VerificationChecks):
 
             try:
                 run_start = time.monotonic()
-                code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
+                with self.workspace_lock.read():
+                    code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
                                           timeout=outer_timeout, local=True,
                                           lean_bin=self.lean_bin, temp_home=home_dir, lean_path=overlays,
                                           **({"deadline": deadline} if deadline is not None else {}),
@@ -1383,7 +1386,7 @@ class Verifier(VerificationChecks):
             command = ["lake", "env", "lean", *lean_options, "-R", str(source), "-o", str(olean),
                        str(module_source)]
             local, lean_path = True, tuple(dependencies)
-        with self.compile_lock.slot(), tempfile.TemporaryFile() as diagnostic:
+        with self.compile_lock.slot(), self.workspace_lock.read(), tempfile.TemporaryFile() as diagnostic:
             code, _ = run_compiler(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
                                    local=local, lean_bin=self.lean_bin, lean_path=lean_path)
             if code:

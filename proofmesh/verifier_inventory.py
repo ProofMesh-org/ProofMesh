@@ -134,7 +134,7 @@ def _sandbox_scan(project, verifier, *options):
                                      memory=verifier.l1_memory_limit, pids_limit=verifier.l1_pids_limit,
                                      cpus=verifier.l1_cpus, use_systemd_scope=verifier.use_systemd_scope,
                                      timeout=SCAN_TIMEOUT, lake_args=("sh", "-c", LAKE_SCAN, "sh", *options))
-    with tempfile.TemporaryFile() as output:
+    with verifier.workspace_lock.read(), tempfile.TemporaryFile() as output:
         status, _ = run_compiler(command, output=output, cwd=project, timeout=SCAN_TIMEOUT + 6, local=True,
                                  lean_bin=verifier.lean_bin)
         if status:
@@ -146,7 +146,7 @@ def _sandbox_scan(project, verifier, *options):
 def _container_scan(project, verifier, *options):
     # Match the in-place compiler's Lake project, executable and isolated HOME.
     command = ["lake", "env", "sh", "-c", LAKE_SCAN, "sh", *options]
-    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
+    with verifier.workspace_lock.read(), tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
         status, _ = run_compiler(command, output=output, cwd=project, timeout=SCAN_TIMEOUT, local=True,
                                  lean_bin=verifier.lean_bin, temp_home=home,
                                  max_output_bytes=MAX_SCAN_OUTPUT_BYTES + 1)

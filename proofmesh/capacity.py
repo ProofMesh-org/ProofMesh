@@ -6,7 +6,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from threading import Condition, Lock, local
+from threading import Condition, Lock, local, get_ident
 
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 
@@ -239,3 +239,58 @@ class Capacity:
 
     def __exit__(self, *exc):
         self.release()
+
+
+class WorkspaceLock:
+    """Reader/writer lock protecting Lake build artifacts."""
+
+    def __init__(self):
+        self._condition = Condition(Lock())
+        self._readers = 0
+        self._writer = None
+        self._writer_depth = 0
+        self._writers_waiting = 0
+
+    @contextmanager
+    def read(self):
+        owner = get_ident()
+        with self._condition:
+            if self._writer == owner:
+                yield
+                return
+            self._condition.wait_for(lambda: self._writer is None and self._writers_waiting == 0)
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def write(self):
+        owner = get_ident()
+        with self._condition:
+            if self._writer == owner:
+                self._writer_depth += 1
+                try:
+                    yield
+                finally:
+                    self._writer_depth -= 1
+                return
+            self._writers_waiting += 1
+            try:
+                self._condition.wait_for(lambda: self._writer is None and self._readers == 0)
+            finally:
+                self._writers_waiting -= 1
+            self._writer = owner
+            self._writer_depth = 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._writer_depth -= 1
+                if self._writer_depth == 0:
+                    self._writer = None
+                    self._condition.notify_all()

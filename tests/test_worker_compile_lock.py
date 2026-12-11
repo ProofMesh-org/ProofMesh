@@ -36,3 +36,53 @@ def test_worker_without_compile_lock_keeps_configured_slots():
     assert worker.max_concurrency == 4
     assert worker.verifier.max_concurrency == 4
     assert worker.verifier.slot_threads() == max(1, cgroup_v2_cores() // 4)
+
+def test_workspace_lock_serializes_builders_and_allows_readers():
+    from proofmesh.capacity import WorkspaceLock
+    import threading
+
+    lock = WorkspaceLock()
+    entered = threading.Event()
+    release = threading.Event()
+    reader_entered = threading.Event()
+
+    def build():
+        with lock.write():
+            entered.set()
+            release.wait(2)
+
+    def reader():
+        with lock.read():
+            reader_entered.set()
+
+    writer = threading.Thread(target=build)
+    writer.start()
+    assert entered.wait(1)
+    read_thread = threading.Thread(target=reader)
+    read_thread.start()
+    assert not reader_entered.wait(.05)
+    release.set()
+    writer.join(1)
+    read_thread.join(1)
+    assert reader_entered.is_set()
+
+
+def test_workspace_lock_allows_parallel_readers():
+    from proofmesh.capacity import WorkspaceLock
+    import threading
+
+    lock = WorkspaceLock()
+    entered = threading.Barrier(2)
+    finished = []
+
+    def reader():
+        with lock.read():
+            entered.wait(1)
+            finished.append(True)
+
+    threads = [threading.Thread(target=reader) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(1)
+    assert len(finished) == 2
