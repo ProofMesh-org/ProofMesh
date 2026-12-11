@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from threading import Event
 import pytest
 
 from proofmesh import goldbach_policy
+from proofmesh.checkpoint_log import CHECKPOINT_ENABLED_ENV, CHECKPOINT_PATH_ENV
 from proofmesh.goldbach_host import (
     ErrorClass,
     GoldbachOutboxStore,
@@ -151,3 +153,67 @@ OutboxReconciler(GoldbachOutboxStore(db)).execute(
     )
     assert (outcome, entry["state"], entry["attempts"]) == ("reconciled", "RECONCILED", 2)
     assert calls == [abandoned["submission_uuid"]]
+
+
+@pytest.mark.parametrize("backend", ["memory", "pg"])
+def test_reconciler_returns_results_when_checkpoint_logging_is_enabled(backend, request, monkeypatch, tmp_path):
+    if backend == "pg":
+        db = request.getfixturevalue("pg_db")
+    else:
+        from proofmesh.goldbach_gateway import _MemoryRuntimeSettingsDB
+
+        db = _MemoryRuntimeSettingsDB()
+    log_path = tmp_path / "checkpoints.jsonl"
+    monkeypatch.setenv(CHECKPOINT_ENABLED_ENV, "1")
+    monkeypatch.setenv(CHECKPOINT_PATH_ENV, str(log_path))
+
+    store = GoldbachOutboxStore(db)
+    reconciler = OutboxReconciler(store, base_backoff=4.0, jitter_ratio=0.0)
+    intent = {"action": "submit", "task_id": "L-demo-1", "artifact_sha256": "b" * 64}
+
+    def unavailable(_):
+        raise TimeoutError("connection timed out")
+
+    pending, outcome = reconciler.execute(**intent, dispatch=unavailable, now=1000.0)
+    assert (outcome, pending["state"], pending["next_retry_at"]) == ("deferred", "FAILED_RETRYABLE", 1004.0)
+
+    def disallowed_dispatch(_):
+        pytest.fail("outbox dispatched during backoff")
+
+    deferred, outcome = reconciler.execute(**intent, dispatch=disallowed_dispatch, now=1001.0)
+    assert outcome == "deferred"
+    assert deferred == pending
+
+    committed = []
+    complete, outcome = reconciler.execute(
+        **intent, dispatch=lambda _: "remote-1", local_commit=committed.append, now=1004.0,
+    )
+    assert (outcome, complete["state"], complete["remote_ref"]) == ("reconciled", "RECONCILED", "remote-1")
+    assert len(committed) == 1 and committed[0]["submission_uuid"] == pending["submission_uuid"]
+
+    def rejected(_):
+        raise ValueError("invalid paper reference")
+
+    other_intent = {**intent, "task_id": "L-demo-2"}
+    terminal, outcome = reconciler.execute(**other_intent, dispatch=rejected, now=1004.0)
+    assert (outcome, terminal["state"]) == ("terminal", "FAILED_TERMINAL")
+    assert store.get(complete["idempotency_key"]) == complete
+    assert store.get(terminal["idempotency_key"]) == terminal
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    dispatch_records = [record for record in records if record["stage"] == "gb.outbox.dispatch"]
+    assert [
+        (event["task_id"], event["before_state"], event["after_state"], event["outcome"],
+         event["detail"]["result_status"], event["detail"]["attempts"])
+        for event in dispatch_records
+    ] == [
+        ("L-demo-1", "PENDING", "FAILED_RETRYABLE", "conflict", "deferred", 1),
+        ("L-demo-1", "FAILED_RETRYABLE", "FAILED_RETRYABLE", "conflict", "deferred", 1),
+        ("L-demo-1", "FAILED_RETRYABLE", "RECONCILED", "ok", "reconciled", 2),
+        ("L-demo-2", "PENDING", "FAILED_TERMINAL", "error", "terminal", 1),
+    ]
+    assert [event["outbox_key"] for event in dispatch_records] == [
+        pending["idempotency_key"], pending["idempotency_key"],
+        complete["idempotency_key"], terminal["idempotency_key"],
+    ]
+    assert all(event["detail"]["action"] == "submit" and event["elapsed_ms"] >= 0 for event in dispatch_records)

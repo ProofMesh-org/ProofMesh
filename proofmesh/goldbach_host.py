@@ -871,9 +871,13 @@ class OutboxReconciler:
             current = self.store.get(key)
             if current is None:
                 return entry, "deferred"  # The terminal entry was pruned.
-            return self._execute_locked(current, dispatch, local_commit, probe_remote, stamp)
+            return self._execute_locked(
+                current, dispatch, local_commit, probe_remote, stamp, started=exec_started
+            )
 
-    def _execute_locked(self, entry, dispatch, local_commit, probe_remote, stamp) -> tuple[dict, str]:
+    def _execute_locked(
+        self, entry, dispatch, local_commit, probe_remote, stamp, *, started: float
+    ) -> tuple[dict, str]:
         key = entry["idempotency_key"]
         state = entry["state"]
         dispatch_flags: list[str] = []
@@ -894,15 +898,15 @@ class OutboxReconciler:
                     flow="goldbach_outbox",
                     stage="gb.outbox.dispatch",
                     outcome="ok" if status_label == "reconciled" else ("conflict" if status_label == "deferred" else "error"),
-                    elapsed_ms=(time.monotonic() - exec_started) * 1000.0,
-                    task_id=task_id,
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                    task_id=result_entry.get("task_id"),
                     outbox_key=key,
                     before_state=state,
                     after_state=result_entry.get("state"),
                     error_code=result_entry.get("error_class") or None,
                     anomaly_flags=dispatch_flags,
                     detail={
-                        "action": action,
+                        "action": result_entry.get("action"),
                         "result_status": status_label,
                         "attempts": result_entry.get("attempts"),
                     },
