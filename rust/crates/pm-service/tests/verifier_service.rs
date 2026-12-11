@@ -369,6 +369,7 @@ async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
             &alice,
             &ClaimJobInput {
                 worker_id: "w-8g".into(),
+                instance_id: None,
                 backend: "lean".into(),
                 ..Default::default()
             },
@@ -395,6 +396,7 @@ async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
             &alice,
             &ClaimJobInput {
                 worker_id: "w-8g".into(),
+                instance_id: None,
                 backend: "lean".into(),
                 ..Default::default()
             },
@@ -461,6 +463,7 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
             &alice,
             &ClaimJobInput {
                 worker_id: "w-flaky".into(),
+                instance_id: None,
                 backend: "lean".into(),
                 ..Default::default()
             },
@@ -474,6 +477,7 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
             &alice,
             &ClaimJobInput {
                 worker_id: "w-flaky".into(),
+                instance_id: None,
                 backend: "lean".into(),
                 ..Default::default()
             },
@@ -525,6 +529,7 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
             &alice,
             &ClaimJobInput {
                 worker_id: "w-flaky".into(),
+                instance_id: None,
                 backend: "lean".into(),
                 ..Default::default()
             },
@@ -567,6 +572,7 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
             &alice,
             &ClaimJobInput {
                 worker_id: "w-flaky".into(),
+                instance_id: None,
                 backend: "lean".into(),
                 ..Default::default()
             },
@@ -662,6 +668,7 @@ async fn certificate_admission_and_trusted_build_guards_work() {
                 caller,
                 &ClaimCertificateInput {
                     worker_id: "w-alice".into(),
+                    instance_id: None,
                     baseline_id: "base-v1".into(),
                     ..Default::default()
                 },
@@ -678,6 +685,7 @@ async fn certificate_admission_and_trusted_build_guards_work() {
             &draft,
             &ClaimCertificateInput {
                 worker_id: "w-bob".into(),
+                instance_id: None,
                 baseline_id: "base-v1".into(),
                 ..Default::default()
             },
@@ -691,6 +699,7 @@ async fn certificate_admission_and_trusted_build_guards_work() {
             &draft,
             &ClaimBuildInput {
                 worker_id: "w-bob".into(),
+                instance_id: None,
                 backend: "lean".into(),
                 ..Default::default()
             },
@@ -734,6 +743,7 @@ async fn certificate_admission_and_trusted_build_guards_work() {
                 caller,
                 &ClaimCertificateInput {
                     worker_id: "w-bob".into(),
+                    instance_id: None,
                     baseline_id: baseline_id.into(),
                     admission_token_hash: Some(token_hash.into()),
                     ..Default::default()
@@ -750,6 +760,7 @@ async fn certificate_admission_and_trusted_build_guards_work() {
             &draft,
             &ClaimCertificateInput {
                 worker_id: "w-bob".into(),
+                instance_id: None,
                 baseline_id: "base-v1".into(),
                 admission_token_hash: Some("tok_adv".into()),
                 image: Some("img@sha256:aaa".into()),
@@ -768,6 +779,7 @@ async fn certificate_admission_and_trusted_build_guards_work() {
             &trusted,
             &ClaimBuildInput {
                 worker_id: "w-alice".into(),
+                instance_id: None,
                 backend: "lean".into(),
                 baseline_id: Some("base-v1".into()),
                 lease_ttl_seconds: None,
@@ -999,6 +1011,7 @@ async fn job_heartbeat_enforces_worker_ownership_and_metrics_render_includes_poo
             &bob,
             &ClaimCertificateInput {
                 worker_id: "w-bob-cert".into(),
+                instance_id: None,
                 baseline_id: String::new(),
                 admission_token_hash: Some("tok_heavy_infer".into()),
                 ..Default::default()

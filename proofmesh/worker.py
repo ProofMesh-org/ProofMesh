@@ -1,6 +1,7 @@
 """Run local Lean checks for a ProofMesh Host over outbound HTTP(S)."""
 
 import argparse
+import http.client
 import json
 import logging
 import math
@@ -20,7 +21,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache, partial
-from http.client import HTTPException
+from http.client import BadStatusLine, HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -683,6 +684,115 @@ class VerifierWorker:
         return self.verifier.verify(job["source"], job["expected_signature"], allow_sorry=job["allow_sorry"],
                                     audit_target=job.get("audit_target"), **kwargs)
 
+    @staticmethod
+    def _job_wire_errors(job):
+        """Return missing or malformed fields before any compiler work starts.
+
+        The Rust queue is versioned independently from the Python Worker.  A
+        partially upgraded Host must therefore produce a retryable transport
+        receipt, rather than letting a direct ``job[...]`` lookup kill a slot
+        thread.  Presence is checked separately from optional values: a
+        present ``target_module`` or ``expected_signature`` may legitimately be
+        ``None`` for jobs whose audit target supplies the frozen declaration.
+        """
+        if not isinstance(job, dict):
+            return ["job must be an object"]
+
+        errors = []
+        required = ["kind", "backend", "source", "allowed_imports"]
+        kind = job.get("kind")
+        if kind in ("L1", "L2"):
+            required.extend(("target_module", "expected_signature"))
+        if kind == "L1":
+            required.append("allow_sorry")
+        elif kind == "AXIOMS":
+            required.append("audit_target")
+        for field in required:
+            if field not in job:
+                errors.append(field)
+
+        if kind not in ("L1", "L2", "AXIOMS"):
+            errors.append("kind")
+        if "backend" in job and job["backend"] not in ("lean", "mock"):
+            errors.append("backend (must be lean or mock)")
+        if "source" in job and not isinstance(job["source"], str):
+            errors.append("source (must be text)")
+        if "allowed_imports" in job:
+            if not isinstance(job["allowed_imports"], (list, tuple, set)):
+                errors.append("allowed_imports (must be a list)")
+            elif any(not isinstance(item, str) for item in job["allowed_imports"]):
+                errors.append("allowed_imports (must contain only strings)")
+        for field in ("target_module", "expected_signature"):
+            if field in job and job[field] is not None and not isinstance(job[field], str):
+                errors.append(f"{field} (must be text or null)")
+        if kind == "L1" and "allow_sorry" in job and type(job["allow_sorry"]) is not bool:
+            errors.append("allow_sorry (must be boolean)")
+        if kind == "AXIOMS" and "audit_target" in job and (
+                not isinstance(job["audit_target"], str) or not job["audit_target"].strip()):
+            errors.append("audit_target (must be a non-empty string)")
+        remaining = job.get("remaining_seconds")
+        if remaining is not None and (type(remaining) not in (int, float)
+                                      or not 0 <= remaining <= threading.TIMEOUT_MAX):
+            errors.append("remaining_seconds (must be a non-negative, supported timeout or null)")
+
+        fingerprint = job.get("environment_fingerprint")
+        if fingerprint is not None and not isinstance(fingerprint, dict):
+            errors.append("environment_fingerprint (must be an object or null)")
+        elif (isinstance(fingerprint, dict) and fingerprint and job.get("backend") == "lean"
+              and not ({"image", "image_id"} & fingerprint.keys())):
+            baseline_id = job.get("baseline_id")
+            if not isinstance(baseline_id, str) or not baseline_id:
+                errors.append("baseline_id (required for local environment fingerprint)")
+            module_builds = fingerprint.get("module_builds", [])
+            if (not isinstance(module_builds, (list, tuple, set))
+                    or any(not isinstance(item, str) for item in module_builds)):
+                errors.append("environment_fingerprint.module_builds (must contain only strings)")
+
+        # Validate every supplied extension list, even without a profile:
+        # ``required_modules`` is consumed before the profile check.  A profile
+        # also requires all lists so an old Host cannot silently omit its pins.
+        for field in ("overlay_modules", "required_imports", "required_modules"):
+            if field not in job:
+                if job.get("overlay_profile") is not None:
+                    errors.append(field)
+            elif not isinstance(job[field], (list, tuple, set)):
+                errors.append(f"{field} (must be a list)")
+            elif any(not isinstance(item, str) for item in job[field]):
+                errors.append(f"{field} (must contain only strings)")
+        return list(dict.fromkeys(errors))
+
+    @staticmethod
+    def _claim_wire_errors(job, *, certificate=False, build=False):
+        """Check ownership before logging, constructing paths, or starting a lease."""
+        if not isinstance(job, dict):
+            return ["job must be an object"]
+        errors = []
+        identity = "task_id" if certificate else ("build_key" if build else "job_id")
+        if not isinstance(job.get(identity), str) or not job[identity].strip():
+            errors.append(identity + " (must be a non-empty string)")
+        for field in ("lease_epoch", "merge_version") if certificate else ("lease_epoch",):
+            if type(job.get(field)) is not int or job[field] < 0:
+                errors.append(field + " (must be a non-negative integer)")
+        ttl = job.get("lease_ttl")
+        # The bound also excludes NaN/infinity and avoids overflowing Event.wait.
+        if type(ttl) not in (int, float) or not 0 < ttl <= threading.TIMEOUT_MAX:
+            errors.append("lease_ttl (must be a positive, supported timeout)")
+        return errors
+
+    def _wire_failure(self, errors):
+        detail = ", ".join(errors)
+        result = VerifyResult.failure(
+            self.verifier.backend,
+            "verification job missing or malformed required field(s): " + detail,
+        )
+        result.execution_class = "TRANSPORT"
+        result.retryable = True
+        result.counts_toward_job_outcome = False
+        result.suggested_action = "Retry after the Host sends a complete verification job."
+        result.failure_stage = "wire"
+        result.failure_source = "worker"
+        return result
+
     def _check_compiler(self, path, environment, identity=None):
         start = time.monotonic()
         l2 = path == "L2"
@@ -809,12 +919,20 @@ class VerifierWorker:
         claim_started = time.monotonic()
         try:
             if tier == "heavy" and claim_id is None and certificate_allowed:
-                job = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant, **generation))["job"]
+                response = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant, **generation))
+                if not isinstance(response, dict) or "job" not in response:
+                    LOG.warning("Ignoring malformed certificate claim response")
+                    return False
+                job = response["job"]
                 certificate_job = job is not None
                 wait_seconds = min(wait_seconds, 5)
             if job is None and build_allowed and claim_id is None:
-                job = self._post("builds/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                                                      wait_seconds=0, **generation), timeout=10)["build"]
+                response = self._post("builds/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
+                                                               wait_seconds=0, **generation), timeout=10)
+                if not isinstance(response, dict) or "build" not in response:
+                    LOG.warning("Ignoring malformed build claim response")
+                    return False
+                job = response["build"]
                 build_job = job is not None
             if job is None:
                 if not kinds:
@@ -826,6 +944,10 @@ class VerifierWorker:
                                       kinds=kinds, classes=list(self.classes), wait_seconds=wait_seconds,
                                       only_own=self.only_own, claim_id=claim_id, **grant, **generation),
                                       timeout=wait_seconds + 10)
+                if not isinstance(response, dict) or "job" not in response:
+                    self._claim_ids.value = None
+                    LOG.warning("Ignoring malformed verification claim response")
+                    return False
                 job = response["job"]
                 until = response.get("cooldown_until")
                 with self._lock:
@@ -852,6 +974,11 @@ class VerifierWorker:
         if job is None:
             return False
         queue_kind = "certificate" if certificate_job else ("module_build" if build_job else "verification")
+        if errors := self._claim_wire_errors(job, certificate=certificate_job, build=build_job):
+            # Without usable ownership no receipt or heartbeat can be addressed
+            # safely. Let the Host reclaim its lease and keep this slot alive.
+            LOG.warning("Ignoring malformed %s claim: %s", queue_kind, ", ".join(errors))
+            return False
         if is_checkpoint_enabled():
             wire_flags = []
             if certificate_job and not job.get("source"):
@@ -905,8 +1032,7 @@ class VerifierWorker:
             elif certificate_job:
                 completion = self._certificate_result(job)
             else:
-                with compile_lease(lease_lost, job.get("remaining_seconds")):
-                    completion = self._verification_result(job)
+                completion = self._verification_result(job, lease_lost)
             if lease_lost.is_set():
                 if is_checkpoint_enabled():
                     emit_checkpoint(
@@ -1000,11 +1126,28 @@ class VerifierWorker:
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return {"ok": False, "diagnostic": (str(exc) or type(exc).__name__).encode()[:8192].decode(errors="ignore")}
 
-    def _verification_result(self, job):
+    def _verification_result(self, job, lease_lost=None):
+        if errors := self._job_wire_errors(job):
+            result = self._wire_failure(errors)
+            is_wire_object = isinstance(job, dict)
+            payload = result.receipt(provenance=(
+                is_wire_object and job.get("supports_failure_provenance", False)
+            ))
+            if not is_wire_object or not job.get("supports_phase_timings"):
+                for field in RESULT_TIMING_FIELDS:
+                    del payload[field]
+            if not is_wire_object or not job.get("supports_execution_classes"):
+                for field in RESULT_EXECUTION_FIELDS:
+                    payload.pop(field, None)
+            return {"result": payload, "environment_fingerprint": None,
+                    "environment_verified": False}
         memory = sample_memory() if self.verifier.backend == "lean" else None
         confirmed = None
         try:
-            result = self._execute(job)
+            with ExitStack() as stack:
+                if lease_lost is not None:
+                    stack.enter_context(compile_lease(lease_lost, job.get("remaining_seconds")))
+                result = self._execute(job)
             confirmed = job.get("_environment_confirmed")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             backend = "docker" if job["kind"] == "L2" else self.verifier.backend
@@ -1145,6 +1288,9 @@ def load_host_admission(url, token, *, once=False):
     while True:
         try:
             return request_host_json(url, token, "/api/verifiers/admission")
+        except http.client.IncompleteRead:
+            # The initial admission policy is a GET, so a truncated body can be retried.
+            detail = "IncompleteRead"
         except HTTPError as exc:
             exc.close()
             if exc.code != 503:
@@ -1156,6 +1302,10 @@ def load_host_admission(url, token, *, once=False):
                     or isinstance(cause, socket.gaierror) and cause.errno != socket.EAI_AGAIN):
                 raise
             detail = type(cause).__name__
+        except BadStatusLine:
+            # Transient transport noise (proxy/Host hiccup): retry the GET.
+            # InvalidURL/LineTooLong signal configuration errors and stay permanent.
+            detail = "BadStatusLine"
         if once and retries >= ONCE_ADMISSION_RETRIES:
             raise ValueError(f"Host admission still unavailable after {retries + 1} attempts ({detail})")
         LOG.warning("Host admission unavailable (%s), retrying in %ss", detail, delay)

@@ -538,11 +538,13 @@ pub fn contains_proofmesh_secret(text: &str) -> bool {
     false
 }
 
-/// Strip ASCII/Unicode control characters except `\n` and `\t`, matching `invites.py::clean_peer_text`.
+/// Strip Cc control characters (keeping newlines/tabs) plus invisible bidi/zero-width/tag format characters (#410).
 pub fn clean_peer_text(value: &str) -> String {
     value
         .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .filter(|&c| {
+            c == '\n' || c == '\t' || !c.is_control() && !crate::is_unsafe_invisible_char(c)
+        })
         .collect()
 }
 
