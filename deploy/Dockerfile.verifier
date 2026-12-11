@@ -40,7 +40,7 @@ USER verifier
 FROM runtime AS participant
 COPY --chown=1000:1000 lean-toolchain lakefile.toml lake-manifest.json ./
 RUN python3 -I /opt/proofmesh/worker.pyz --version && test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}"
-RUN --mount=type=cache,target=/home/verifier/.cache/mathlib,uid=1000,gid=1000 lake exe cache get Mathlib
+RUN --mount=type=cache,target=/tmp/mathlib-downloads,uid=1000,gid=1000 MATHLIB_CACHE_DIR=/tmp/mathlib-downloads LAKE_ARTIFACT_CACHE=false lake exe cache get Mathlib
 RUN --network=none printf 'import Mathlib\nexample : Nat.Prime 2 := Nat.prime_two\n' | lake env lean --stdin
 
 FROM runtime AS basic
