@@ -1105,6 +1105,7 @@ dependencies = [
  "pm-service",
  "reqwest",
  "serde_json",
+ "sqlx",
  "tokio",
  "tower",
  "tracing",
