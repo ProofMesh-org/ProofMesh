@@ -4,6 +4,8 @@
 
 ## GitHub 登录与旧 Token 迁移
 
+本节适用于已提供 GitHub 登录和迁移接口的[兼容服务](#两档自由组合邀请与令牌治理)。
+
 为每台团队 Host 配置自己的 GitHub App，将用户授权回调 URL 设为 `https://proof.example.org/auth/github/callback`。登录只需要读取当前 GitHub 账号的数字 ID 和用户名，无需授予仓库读写权限。在 Host 进程环境中设置以下值并重启。
 
 | 环境变量 | 用途 |
@@ -14,7 +16,7 @@
 
 Host 使用一次性 state 和 PKCE 完成授权，读取用户资料后即丢弃 GitHub access token。Host 通过 Secure、HttpOnly、SameSite=Lax 的 Cookie 保存 8 小时网页会话，数据库只保存凭据摘要。通过 Cookie 发起的写请求需要匹配配置的来源。启用身份认证后，重启或移除 GitHub 配置仍会要求凭据。
 
-**首次管理员与本机恢复。** 核对管理员的 GitHub 数字 ID 和 ProofMesh 成员 ID，在 Host 本机指定实际使用的 PostgreSQL DSN。例如：
+**首次管理员与本机恢复。** 核对管理员的 GitHub 数字 ID 和 ProofMesh 成员 ID，在仍提供 `proofmesh.github_auth` 模块的兼容服务环境中指定实际使用的 PostgreSQL DSN。例如：
 
 ```sh
 python -m proofmesh.github_auth --db "$PROOFMESH_DATABASE_URL" --github-id 123456 --member lead --confirm
@@ -143,16 +145,20 @@ proofmesh live --db "$PROOFMESH_DATABASE_URL" --json     # 离线快照
 
 ## 两档自由组合邀请与令牌治理
 
-在同一团队的 Web 入口使用已获授权的管理员身份登录，打开 `/admin#invite` 签发邀请码。可选**两类邀请码**，签发后即时生效：
+当前 Rust Host 未挂载邀请签发、兑换和成员令牌管理路由。设置 `PROOFMESH_FALLBACK_UPSTREAM` 指向实现这些接口的兼容服务后，Rust Host 才会把请求转发给该服务。默认未配置兼容上游，这些请求返回 HTTP 404（`route_not_taken_over`）。独立 Web 服务提供页面，后端管理请求仍需上述兼容服务。
 
-1. **无 Planner 权限（`prover`）**：成员兑换时可自由勾选 `Prover`、`Verifier` 或 `Prover + Verifier`。勾选 `Verifier` 默认签发低信任 `draft_verifier`（仅能验证本人草稿，防陌生人伪造集群严格结果）；管理员可在后台「成员令牌列表」一键点击 **「设为可信算力」** 将信得过的节点即时升为 `trusted_verifier`（或随时「取消可信」）。
-2. **有 Planner 权限（`planner`）**：成员兑换时可自由组合 `Planner`、`Prover`、`Verifier`；勾选 `Verifier` 同样只签发低信任 `draft_verifier`，`trusted_verifier` 必须由管理员在「成员令牌列表」显式授予。
+**纯 Rust 部署。** 在 Host 的静态名册中配置成员身份，通过 `PROOFMESH_TOKENS_FILE` 指定私有 JSON 文件（POSIX 权限 0600），也可通过 `PROOFMESH_TOKENS` 传入相同 JSON。需要调整静态成员的验证信任时，将对应验证角色改为 `draft_verifier` 或 `trusted_verifier`，保留成员的其他角色。配置有非空 `roles` 数组时，在数组中修改该角色。重启 Rust Host 载入名册。配置格式见[成员身份与角色说明](ARCHITECTURE.md#接口和权限)。
 
-- 自动化使用管理 HTTP API。经认证后，`GET /api/admin/invites` 列出邀请，`POST /api/admin/invites` 签发邀请，`POST /api/admin/invites/<id>/revoke` 撤销邀请。`GET /api/admin/tokens` 列出成员令牌，`POST /api/admin/tokens/<id>/revoke` 撤销令牌，`POST /api/admin/tokens/<id>/trust` 通过 JSON 字段 `trusted` 设置或取消算力信任。授权条件见[自助邀请与动态身份](ARCHITECTURE.md#自助邀请与动态身份)，路径登记见[接口契约](INTERFACE_CONTRACT.md#23-管理admin)。
-- 通过私密渠道发送团队 HTTPS 邀请链接 `/join#invite?code=…&scope=…`。启用 GitHub 登录的团队，新成员登录后在 `/account` 使用团队邀请码加入，再运行发行版 Client 安装向导完成设备授权。旧版 `POST /api/invites/redeem` 适用于旧令牌迁移前的自助兑换；Host 开始迁移后停用。
-- 邀请码不再授予可信算力：兑换时请求 `trusted_verifier` 会被拒绝（`invite does not grant requested role`）。已签发的 `trusted_verifier` 令牌继续按可信算力工作，管理员可随时用 `tokens untrust` 降级。
+**已接入兼容服务的部署。** Rust Host 与兼容服务使用同一团队的 PostgreSQL 数据库，以共享动态成员身份。使用有管理权限的身份登录团队 Web，打开 `/admin#invite` 签发邀请码。可选两类邀请码，签发后即时生效：
+
+1. **无 Planner 权限（`prover`）**：成员兑换时可勾选 `Prover`、`Verifier` 或两者。
+2. **有 Planner 权限（`planner`）**：成员兑换时可组合 `Planner`、`Prover` 和 `Verifier`。
+
+- 管理员可以通过 `GET /api/admin/invites` 列出邀请，`POST /api/admin/invites` 签发邀请，`POST /api/admin/invites/<id>/revoke` 作废邀请。通过 `GET /api/admin/tokens` 列出成员令牌，`POST /api/admin/tokens/<id>/revoke` 吊销动态令牌。授权条件见[自助邀请与动态身份](ARCHITECTURE.md#自助邀请与动态身份)，路径登记见[接口契约](INTERFACE_CONTRACT.md#23-管理admin)。
+- 邀请兑换最多签发 `draft_verifier`。管理员可在「成员令牌列表」选择「设为可信算力」或「取消可信」，也可向 `POST /api/admin/tokens/<id>/trust` 发送 JSON `{"trusted": true}` 或 `{"trusted": false}`，将动态令牌的验证角色升为 `trusted_verifier` 或降为 `draft_verifier`。已签发的可信令牌在调整前继续有效。
+- 通过私密渠道发送团队 HTTPS 邀请链接 `/join#invite?code=…&scope=…`。兼容服务启用 GitHub 登录后，新成员可登录并在 `/account` 使用团队邀请码加入，再运行发行版 Client 安装向导完成设备授权。旧版 `POST /api/invites/redeem` 在兼容服务开始旧令牌迁移后停用。
 - 成员 ID 限制为 1–32 位 ASCII 字母/数字/点/下划线/连字符，忽略大小写永久保留（吊销后仍保留）。
-- 受邀 Planner 建题与后续调优的 priority 默认最高为 80；Host 可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100。Admin 不受此上限限制，仍可设 1–100。
+- 兼容服务中受邀 Planner 建题与后续调优的 priority 默认最高为 80，可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100。Admin 可设 1–100。
 
 ## L1 验证沙箱与公理审计
 
