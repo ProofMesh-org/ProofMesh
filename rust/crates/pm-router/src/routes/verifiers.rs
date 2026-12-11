@@ -289,6 +289,16 @@ fn parse_verify_result(value: &Value) -> Result<VerifyResultReport, ApiError> {
         execution_class: optional_string(obj, "execution_class")?,
         compile_cgroup_oom_kill,
         result_json: None,
+        artifact_sha256: None,
+        resource_limits: match obj.get("resource_limits") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(limits)) => Some(limits.clone()),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "result.resource_limits must be an object",
+                ))
+            }
+        },
         completion_digest: Some(completion_digest),
     })
 }
@@ -537,11 +547,22 @@ async fn complete_job_inner(
         .get("result")
         .or_else(|| map.get("result_payload"))
         .ok_or_else(|| ApiError::bad_request("result is required"))?;
+    let mut report = parse_verify_result(result_value)?;
+    report.artifact_sha256 = optional_string(&map, "artifact_sha256")?;
+    if let Some(sha) = &report.artifact_sha256 {
+        if sha.len() != 64
+            || !sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ApiError::bad_request("invalid replica artifact hash"));
+        }
+    }
     let input = CompleteJobInput {
         job_id,
         worker_id: required_string(&map, "worker_id")?,
         lease_epoch: required_i32(&map, "lease_epoch")?,
-        report: parse_verify_result(result_value)?,
+        report,
     };
     service
         .complete_verification_job(&caller, &input, now)

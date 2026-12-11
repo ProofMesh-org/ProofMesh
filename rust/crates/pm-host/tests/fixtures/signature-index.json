@@ -1,0 +1,4 @@
+{
+  "revision": "host-test",
+  "modules": {"Mathlib.Test": [{"name": "hostSignature", "type": "True"}]}
+}

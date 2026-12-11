@@ -228,3 +228,167 @@ async fn mock_queue_claim_fence_complete_and_reclaim() {
     ));
     repo.touch_worker_heartbeat("w1", 210.0).await.unwrap();
 }
+
+#[tokio::test]
+async fn mock_quorum_waits_for_distinct_replica_votes() {
+    let repo = MockQueueRepo::new();
+    repo.seed(|s| {
+        for worker in ["q-worker-1", "q-worker-2"] {
+            s.workers.insert(
+                worker.into(),
+                MockWorkerSlot {
+                    max_concurrency: 1,
+                    active_jobs: 0,
+                    last_heartbeat_at: 100.0,
+                },
+            );
+        }
+        s.verification_jobs.push(MockVerificationJob {
+            job_id: "quorum-job".into(),
+            source: "theorem quorum : True := by trivial".into(),
+            required_replicas: 2,
+            max_attempts: 2,
+            ..Default::default()
+        });
+    });
+
+    let first = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "q-worker-1".into(),
+            worker_member_id: Some("member-1".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 101.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: first.job_id.clone(),
+        worker_id: first.worker_id.clone(),
+        lease_epoch: first.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Done,
+        result_json: Some(r#"{"ok":true}"#.into()),
+        completion_digest: Some("matching-result".into()),
+        execution_class: Some("LEAN_DIAG".into()),
+        retryable: Some(false),
+        counts_toward_job_outcome: Some(true),
+        now: 102.0,
+    })
+    .await
+    .unwrap();
+
+    let mut first_vote_status = String::new();
+    let mut first_vote_count = 0;
+    repo.seed(|s| {
+        let job = s
+            .verification_jobs
+            .iter()
+            .find(|job| job.job_id == "quorum-job")
+            .unwrap();
+        first_vote_status = job.status.clone();
+        first_vote_count = job.replica_members.len();
+        assert_eq!(job.source, "theorem quorum : True := by trivial");
+    });
+    assert_eq!(first_vote_status, "QUEUED");
+    assert_eq!(first_vote_count, 1);
+    assert_eq!(repo.active_jobs("q-worker-1"), Some(0));
+
+    // A replica that already voted cannot claim the job again.
+    assert!(repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "q-worker-1".into(),
+            worker_member_id: Some("member-1".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 103.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none());
+
+    let second = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "q-worker-2".into(),
+            worker_member_id: Some("member-2".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 104.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A non-voting failure consumes retry budget, but the accepted first vote
+    // does not. This worker may retry and supply the second distinct vote.
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: second.job_id.clone(),
+        worker_id: second.worker_id.clone(),
+        lease_epoch: second.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Failed,
+        result_json: Some(r#"{"ok":false}"#.into()),
+        completion_digest: None,
+        execution_class: Some("TRANSPORT".into()),
+        retryable: Some(true),
+        counts_toward_job_outcome: Some(false),
+        now: 105.0,
+    })
+    .await
+    .unwrap();
+    repo.seed(|s| {
+        let job = s
+            .verification_jobs
+            .iter()
+            .find(|job| job.job_id == "quorum-job")
+            .unwrap();
+        assert_eq!(job.status, "QUEUED");
+        assert_eq!(job.replica_members, vec!["member-1"]);
+    });
+
+    let second_retry = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "q-worker-2".into(),
+            worker_member_id: Some("member-2".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 106.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_retry.attempts, 3);
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: second_retry.job_id.clone(),
+        worker_id: second_retry.worker_id.clone(),
+        lease_epoch: second_retry.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Done,
+        result_json: Some(r#"{"ok":true,"duration_ms":200}"#.into()),
+        completion_digest: Some("different-receipt".into()),
+        execution_class: Some("LEAN_DIAG".into()),
+        retryable: Some(false),
+        counts_toward_job_outcome: Some(true),
+        now: 107.0,
+    })
+    .await
+    .unwrap();
+
+    repo.seed(|s| {
+        let job = s
+            .verification_jobs
+            .iter()
+            .find(|job| job.job_id == "quorum-job")
+            .unwrap();
+        assert_eq!(job.status, "DONE");
+        assert_eq!(job.replica_members, vec!["member-1", "member-2"]);
+        assert_eq!(
+            job.replica_digests,
+            vec!["matching-result", "different-receipt"]
+        );
+        assert!(!job.quorum_conflict);
+    });
+    assert_eq!(repo.active_jobs("q-worker-2"), Some(0));
+}

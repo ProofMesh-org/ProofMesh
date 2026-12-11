@@ -14,7 +14,7 @@ const PAUSED_TAG: &str = "goldbach:catalogue-paused";
 
 pub use pm_domain::TaskQuery;
 
-fn tags(raw: &[String]) -> (Vec<&str>, bool) {
+pub(crate) fn tags(raw: &[String]) -> (Vec<&str>, bool) {
     (
         raw.iter()
             .map(String::as_str)
@@ -127,7 +127,7 @@ impl ImportEvidence for BaseImportsOnly {
     }
 }
 
-fn failure_summary(records: &[TaskFailureClassRecord]) -> SolvabilityFailureHistory {
+pub(crate) fn failure_summary(records: &[TaskFailureClassRecord]) -> SolvabilityFailureHistory {
     let mut history = SolvabilityFailureHistory::default();
     for r in records {
         history.total += r.count;
@@ -151,7 +151,7 @@ fn failure_summary(records: &[TaskFailureClassRecord]) -> SolvabilityFailureHist
     history
 }
 
-fn solvability(
+pub(crate) fn solvability(
     task: &TaskSummaryRecord,
     nodes: &[NodeSummaryRecord],
     evidence: &dyn ImportEvidence,
@@ -260,13 +260,15 @@ fn solvability(
         ]);
     }
     let failure_history = private_failures.map(failure_summary);
-    if let Some(history) = &failure_history {
-        tags.extend(
-            history
-                .known_missing_prerequisites
-                .iter()
-                .map(|cause| cause.failure_class.as_str()),
-        );
+    if !completed {
+        if let Some(history) = &failure_history {
+            tags.extend(
+                history
+                    .known_missing_prerequisites
+                    .iter()
+                    .map(|cause| cause.failure_class.as_str()),
+            );
+        }
     }
     let tags = tags.into_iter().map(str::to_owned).collect();
     let modules: Vec<_> = modules.into_values().collect();

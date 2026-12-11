@@ -23,6 +23,7 @@
 
 mod claim;
 mod decomposition;
+mod overview;
 mod verification;
 
 pub(crate) use verification::{
@@ -37,7 +38,7 @@ use sqlx::{postgres::PgRow, Row};
 pub(super) const PAUSED_TAG: &str = "goldbach:catalogue-paused";
 
 #[async_trait]
-pub trait NodeWriteRepository: Send + Sync {
+pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
     async fn claim_node(&self, req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError>;
 
     async fn claim_next_node(
@@ -122,6 +123,21 @@ pub trait NodeWriteRepository: Send + Sync {
         &self,
         req: &CommitDecompositionRequest,
     ) -> Result<CommitDecompositionOutcome, DataError>;
+}
+
+/// Read-only repository boundary for Phase 4 MCP read tools (`get_task_overview`,
+/// `get_allowed_import_signatures`, `search_task_imports`, `search_toolkit_catalog`).
+#[async_trait]
+pub trait McpReadRepository: Send + Sync {
+    /// Fetch frozen import scope for a single task (read-only).
+    async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError>;
+
+    /// Fetch read-only task overview bundle for `get_task_overview`.
+    async fn get_task_overview_bundle(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Option<TaskOverviewBundle>, DataError>;
 }
 
 #[async_trait]
@@ -235,6 +251,21 @@ impl NodeWriteRepository for PgRepositories {
         req: &CommitDecompositionRequest,
     ) -> Result<CommitDecompositionOutcome, DataError> {
         decomposition::commit_decomposition(self, req).await
+    }
+}
+
+#[async_trait]
+impl McpReadRepository for PgRepositories {
+    async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError> {
+        overview::get_task_scope(self, task_id).await
+    }
+
+    async fn get_task_overview_bundle(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Option<TaskOverviewBundle>, DataError> {
+        overview::get_task_overview_bundle(self, task_id, now).await
     }
 }
 

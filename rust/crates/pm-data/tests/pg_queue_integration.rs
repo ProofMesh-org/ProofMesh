@@ -133,6 +133,281 @@ async fn exercise_reclaim_race(pool: &PgPoolHandle, repo: &PgRepositories, compl
         .unwrap();
 }
 
+async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories, agree: bool) {
+    let job_id = if agree {
+        "quorum_agree"
+    } else {
+        "quorum_conflict"
+    };
+    {
+        let mut tx = pool.begin_read_write().await.unwrap();
+        for (worker, member) in [
+            ("quorum-worker-1", "quorum-member-1"),
+            ("quorum-worker-2", "quorum-member-2"),
+        ] {
+            sqlx::query(
+                "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
+                 VALUES ($1, 1, $2, 'lean', 1, 100.0) ON CONFLICT(worker_id) DO NOTHING",
+            )
+            .bind(worker)
+            .bind(member)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO verification_jobs(job_id,kind,backend,status,source,created_at,required_replicas,max_attempts)
+             VALUES ($1,'AXIOMS','lean','QUEUED','theorem quorum : True := by trivial',100.0,2,$2)",
+        )
+        .bind(job_id)
+        .bind(if agree { 3 } else { 2 })
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let first = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "quorum-worker-1".into(),
+            caller_trusted: true,
+            worker_member_id: Some("quorum-member-1".into()),
+            backend: "lean".into(),
+            kinds: vec!["AXIOMS".into()],
+            lease_ttl_seconds: 60.0,
+            now: 101.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    if agree {
+        repo.complete_verification_job(&CompleteVerificationJobRequest {
+            job_id: first.job_id.clone(),
+            worker_id: first.worker_id.clone(),
+            lease_epoch: first.lease_epoch,
+            terminal_status: VerificationTerminalStatus::Requeue,
+            result_json: Some(r#"{"ok":false}"#.into()),
+            completion_digest: Some("prior-transport".into()),
+            execution_class: Some("TRANSPORT".into()),
+            retryable: Some(true),
+            counts_toward_job_outcome: Some(false),
+            now: 101.25,
+        })
+        .await
+        .unwrap();
+    }
+    let first = if agree {
+        repo.claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "quorum-worker-1".into(),
+            caller_trusted: true,
+            worker_member_id: Some("quorum-member-1".into()),
+            backend: "lean".into(),
+            kinds: vec!["AXIOMS".into()],
+            lease_ttl_seconds: 60.0,
+            now: 101.5,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    } else {
+        first
+    };
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: first.job_id.clone(),
+        worker_id: first.worker_id.clone(),
+        lease_epoch: first.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Done,
+        result_json: Some(r#"{"ok":true}"#.into()),
+        completion_digest: Some("digest-a".into()),
+        execution_class: Some("LEAN_DIAG".into()),
+        retryable: Some(false),
+        counts_toward_job_outcome: Some(true),
+        now: 102.0,
+    })
+    .await
+    .unwrap();
+
+    let first_vote = sqlx::query(
+        "SELECT status, source, jsonb_array_length(replicas::jsonb) AS votes,
+                jsonb_array_length(replica_members::jsonb) AS members
+         FROM verification_jobs WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(first_vote.get::<String, _>("status"), "QUEUED");
+    assert_eq!(
+        first_vote.get::<String, _>("source"),
+        "theorem quorum : True := by trivial"
+    );
+    assert_eq!(first_vote.get::<i32, _>("votes"), 1);
+    assert_eq!(first_vote.get::<i32, _>("members"), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT active_jobs FROM verifier_workers WHERE worker_id = $1"
+        )
+        .bind("quorum-worker-1")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        0
+    );
+
+    assert!(repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "quorum-worker-1".into(),
+            caller_trusted: true,
+            worker_member_id: Some("quorum-member-1".into()),
+            backend: "lean".into(),
+            kinds: vec!["AXIOMS".into()],
+            lease_ttl_seconds: 60.0,
+            now: 103.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none());
+
+    let second = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "quorum-worker-2".into(),
+            caller_trusted: true,
+            worker_member_id: Some("quorum-member-2".into()),
+            backend: "lean".into(),
+            kinds: vec!["AXIOMS".into()],
+            lease_ttl_seconds: 60.0,
+            now: 104.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: second.job_id.clone(),
+        worker_id: second.worker_id.clone(),
+        lease_epoch: second.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Failed,
+        result_json: Some(r#"{"ok":false}"#.into()),
+        completion_digest: Some("transport-receipt".into()),
+        execution_class: Some("TRANSPORT".into()),
+        retryable: Some(true),
+        counts_toward_job_outcome: Some(false),
+        now: 105.0,
+    })
+    .await
+    .unwrap();
+    let second = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "quorum-worker-2".into(),
+            caller_trusted: true,
+            worker_member_id: Some("quorum-member-2".into()),
+            backend: "lean".into(),
+            kinds: vec!["AXIOMS".into()],
+            lease_ttl_seconds: 60.0,
+            now: 106.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.attempts, if agree { 4 } else { 3 });
+    let competing_votes = [
+        CompleteVerificationJobRequest {
+            job_id: second.job_id.clone(),
+            worker_id: second.worker_id.clone(),
+            lease_epoch: second.lease_epoch,
+            terminal_status: VerificationTerminalStatus::Done,
+            result_json: Some(
+                if agree {
+                    r#"{"ok":true,"duration_ms":42}"#
+                } else {
+                    r#"{"ok":true,"artifact_sha256":"other"}"#
+                }
+                .into(),
+            ),
+            completion_digest: Some("digest-b".into()),
+            execution_class: Some("LEAN_DIAG".into()),
+            retryable: Some(false),
+            counts_toward_job_outcome: Some(true),
+            now: 107.0,
+        },
+        CompleteVerificationJobRequest {
+            job_id: second.job_id.clone(),
+            worker_id: second.worker_id.clone(),
+            lease_epoch: second.lease_epoch,
+            terminal_status: if agree {
+                VerificationTerminalStatus::Done
+            } else {
+                VerificationTerminalStatus::Failed
+            },
+            result_json: Some(
+                if agree {
+                    r#"{"ok":true,"duration_ms":90}"#
+                } else {
+                    r#"{"ok":false}"#
+                }
+                .into(),
+            ),
+            completion_digest: Some("digest-c".into()),
+            execution_class: Some("LEAN_DIAG".into()),
+            retryable: Some(false),
+            counts_toward_job_outcome: Some(true),
+            now: 107.0,
+        },
+    ];
+    let mut completions = JoinSet::new();
+    for request in competing_votes {
+        let repo = repo.clone();
+        completions.spawn(async move { repo.complete_verification_job(&request).await });
+    }
+    let mut accepted = 0;
+    let mut stale = 0;
+    while let Some(result) = completions.join_next().await {
+        match result.unwrap() {
+            Ok(()) => accepted += 1,
+            Err(DataError::Conflict(_)) => stale += 1,
+            Err(other) => panic!("unexpected quorum completion error: {other}"),
+        }
+    }
+    assert_eq!((accepted, stale), (1, 1));
+
+    let conflict = sqlx::query(
+        "SELECT status, quorum_conflict, jsonb_array_length(replicas::jsonb) AS votes,
+                jsonb_array_length(replica_members::jsonb) AS members
+         FROM verification_jobs WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        conflict.get::<String, _>("status"),
+        if agree { "DONE" } else { "FAILED" }
+    );
+    assert_eq!(conflict.get::<i32, _>("quorum_conflict"), i32::from(!agree));
+    assert_eq!(conflict.get::<i32, _>("votes"), 2);
+    assert_eq!(conflict.get::<i32, _>("members"), 2);
+    let conflict_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM verification_jobs WHERE quorum_conflict = 1")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(conflict_count, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT active_jobs FROM verifier_workers WHERE worker_id = $1"
+        )
+        .bind("quorum-worker-2")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        0
+    );
+}
+
 async fn certificate_snapshot(
     pool: &PgPoolHandle,
     task_id: &str,
@@ -210,6 +485,9 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         }
         tx.commit().await.unwrap();
     }
+
+    exercise_pg_quorum(&pool, &repo, false).await;
+    exercise_pg_quorum(&pool, &repo, true).await;
 
     // 1. 8x20 concurrent FOR UPDATE SKIP LOCKED contention test.
     let mut set = JoinSet::new();

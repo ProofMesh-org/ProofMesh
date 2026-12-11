@@ -17,7 +17,7 @@ pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
 pub use metrics::MetricsRepository;
-pub use nodes::NodeWriteRepository;
+pub use nodes::{McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 use rows::DecodeRow;

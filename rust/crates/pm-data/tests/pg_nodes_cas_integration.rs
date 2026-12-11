@@ -10,8 +10,8 @@
 //! 6. Randomized concurrent parent/child/sibling `lock_nodes_ascending` -> ZERO deadlocks (`40P01`).
 
 use pm_data::{
-    queue_channel_for_schema, DataError, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories, TaskRepository,
+    queue_channel_for_schema, DataError, McpReadRepository, NodeWriteRepository, PgPoolConfig,
+    PgPoolHandle, PgRepositories, TaskRepository,
 };
 use pm_domain::*;
 use std::collections::HashSet;
@@ -1581,6 +1581,138 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         repo.enqueue_verification_job(&expired_retry).await,
         Err(DataError::Conflict(_))
     ));
+
+    // 7. Read-only McpReadRepository queries (`get_task_scope` & `get_task_overview_bundle`).
+    let scope = repo
+        .get_task_scope("task_0")
+        .await
+        .expect("get_task_scope")
+        .expect("task_0 scope");
+    assert_eq!(scope.task_id, "task_0");
+    assert_eq!(scope.module_name, "Chaos.Task0");
+    assert!(repo
+        .get_task_scope("missing_task")
+        .await
+        .expect("missing scope")
+        .is_none());
+
+    let bundle = repo
+        .get_task_overview_bundle("task_0", now + 6000.0)
+        .await
+        .expect("get_task_overview_bundle")
+        .expect("task_0 bundle");
+    assert_eq!(bundle.task.task_id, "task_0");
+    assert!(bundle.nodes.len() >= 5);
+    assert!(bundle.nodes.iter().any(|n| n.node_id == "race_node"));
+    assert!(!bundle.recent_notes.is_empty());
+
+    // Exercise exploration_settings, replan_proposals, and malformed candidate JSON resilience.
+    sqlx::query(
+        "INSERT INTO exploration_settings(task_id, enabled, max_active, draft_limit, drafts_used)
+         VALUES ('task_0', 1, 3, 5, 1)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed exploration_settings");
+    sqlx::query(
+        "INSERT INTO explorations(
+             work_id, task_id, node_id, version, direction, delegated_by, planner_agent,
+             operations, minutes, token_budget, status, epoch, created_at
+         ) VALUES (9001, 'task_0', 'race_node', 1, 'dir', 'pl', 'pl', '[]', 30, 1000, 'CANDIDATE', 1, $1)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed exploration");
+    sqlx::query(
+        "INSERT INTO exploration_events(
+             work_id, operator, agent, epoch, kind, content, candidate, created_at
+         ) VALUES (9001, 'ada', 'ada', 1, 'candidate', 'bad json', '{\"a\":', $1)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed malformed candidate event");
+    sqlx::query(
+        "INSERT INTO explorations(
+             work_id, task_id, node_id, version, direction, delegated_by, planner_agent,
+             operations, minutes, token_budget, status, epoch, created_at
+         ) VALUES (9002, 'task_0', 'race_node', 1, 'dir2', 'pl', 'pl', '[]', 30, 1000, 'CANDIDATE', 1, $1)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed valid exploration");
+    sqlx::query(
+        "INSERT INTO exploration_events(
+             work_id, operator, agent, epoch, kind, content, candidate, created_at
+         ) VALUES (
+             9002, 'ada', 'ada', 1, 'candidate', 'valid candidate',
+             '{\"target_node_id\":\"race_node\",\"ancestor_versions\":{\"race_node\":\"1\"},\"keep_children\":[]}',
+             $1
+         )",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed valid candidate event");
+    sqlx::query(
+        "INSERT INTO explorations(
+             work_id, task_id, node_id, version, direction, delegated_by, planner_agent,
+             operations, minutes, token_budget, status, epoch, created_at
+         ) VALUES (9003, 'task_0', 'race_node', 1, 'dir3', 'pl', 'pl', '[]', 30, 1000, 'CANDIDATE', 1, $1)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed stale-version exploration");
+    sqlx::query(
+        "INSERT INTO exploration_events(
+             work_id, operator, agent, epoch, kind, content, candidate, created_at
+         ) VALUES (
+             9003, 'ada', 'ada', 1, 'candidate', 'stale candidate',
+             '{\"target_node_id\":\"race_node\",\"ancestor_versions\":{\"race_node\":\"99\"},\"keep_children\":[]}',
+             $1
+         )",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed stale candidate event");
+    sqlx::query(
+        "INSERT INTO failure_aggregates(
+             task_id, node_version, failure_class, prerequisite, status,
+             failure_count, streak_count, pause_threshold, created_at, updated_at
+         ) VALUES
+             ('task_0', 1, 'MISSING_HYPOTHESIS', 'H_open', 'OPEN', 1, 1, 3, $1, $1),
+             ('task_0', 1, 'MISSING_MATHLIB_LEMMA', 'M_paused', 'PAUSED', 3, 3, 3, $1 - 10.0, $1 - 10.0)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed failure_aggregates");
+    sqlx::query(
+        "INSERT INTO replan_proposals(
+             proposal_id, task_id, target_node_id, proposer_member, status,
+             child_specs, glue_proof, rationale, target_version, created_at
+         ) VALUES ('pg-prop-1', 'task_0', 'race_node', 'ada', 'PENDING', '[]', 'trivial', 'r', 1, $1)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .expect("seed replan_proposal");
+
+    let rich_bundle = repo
+        .get_task_overview_bundle("task_0", now + 6000.0)
+        .await
+        .expect("overview with exploration & malformed candidate must not fail")
+        .expect("task_0 rich bundle");
+    let exp = rich_bundle.exploration.expect("exploration settings");
+    assert!(exp.enabled);
+    assert_eq!(exp.pending_decisions, 2);
+    assert_eq!(rich_bundle.pending_proposals.len(), 1);
+    assert_eq!(rich_bundle.failure_aggregates.len(), 2);
+    assert_eq!(rich_bundle.failure_aggregates[0].status, "PAUSED");
 
     // Clean teardown.
     pool.close().await;

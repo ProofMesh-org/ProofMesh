@@ -11,6 +11,7 @@ pub mod migrate;
 pub mod mock;
 pub mod notify;
 pub mod pool;
+mod quorum;
 pub mod reclaim;
 pub mod repo;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};

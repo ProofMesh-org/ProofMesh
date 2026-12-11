@@ -299,7 +299,7 @@ fn schedule(policy: &SchedulePolicyRecord) -> Value {
     }
 }
 
-fn scrub(text: &str, secrets: &[String]) -> String {
+pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
     let mut rest = text;
     let mut out = String::new();
     while !rest.is_empty() {
