@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version aligned with `proofmesh/__init__.py`.
-pub const HOST_VERSION: &str = "2.14.0";
+pub const HOST_VERSION: &str = "3.0.0";
 
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
 pub const SERVICE_NAME: &str = "ProofMesh";
