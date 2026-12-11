@@ -1,7 +1,21 @@
 name: Publish participant verifier
+
+# A `verifier-image-v1-*` tag push builds the participant image on both
+# architectures and publishes only that immutable version tag. It deliberately
+# does NOT move the stable `participant-v1` alias: an image reaches the alias only
+# through an explicit workflow_dispatch promotion, after its digest was smoke
+# tested against the target Host. See docs/IMAGE_RELEASE.md.
 on:
   push:
     tags: ['verifier-image-v1-*']
+  workflow_dispatch:
+    inputs:
+      promote_version_tag:
+        description: 'Existing version tag to publish as participant-v1 (verifier-image-v1-YYYYMMDD.N)'
+        required: true
+      expected_digest:
+        description: 'Optional index digest the smoke test ran against; promotion fails when it differs'
+        required: false
 
 permissions:
   contents: read
@@ -15,6 +29,7 @@ concurrency:
 
 jobs:
   baseline:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.project.outputs.revision }}
@@ -28,6 +43,7 @@ jobs:
 
   build:
     needs: baseline
+    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -82,10 +98,13 @@ jobs:
 
   publish:
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.candidate.outputs.digest }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -96,20 +115,98 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish the version and participant installer tags
+      - name: Publish only the immutable version tag
         run: |
-          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" -t "$IMAGE:participant-v1" \
+          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" \
             "$IMAGE@$(cat digest-amd64/digest)" "$IMAGE@$(cat digest-arm64/digest)"
+      - name: Report the candidate digest and the promotion command
+        id: candidate
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" \
+            --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          {
+            echo "### Participant image candidate"
+            echo ""
+            echo "| field | value |"
+            echo "| :--- | :--- |"
+            echo "| version tag | \`$GITHUB_REF_NAME\` |"
+            echo "| index digest | \`$digest\` |"
+            echo ""
+            echo "The stable alias \`participant-v1\` was **not** moved. Smoke-test this digest"
+            echo "against the target Host, then promote it:"
+            echo ""
+            echo '```'
+            echo "gh workflow run participant-image.yml --ref <默认分支> \\"
+            echo "  -f promote_version_tag=$GITHUB_REF_NAME -f expected_digest=$digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  promote:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Validate the requested version tag
+        env:
+          VERSION_TAG: ${{ inputs.promote_version_tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION_TAG" =~ ^verifier-image-v1-[0-9]{8}\.[0-9]+$ ]]; then
+            echo "::error::promote_version_tag must look like verifier-image-v1-YYYYMMDD.N, got '$VERSION_TAG'"
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote the version tag to the stable alias
+        env:
+          VERSION_TAG: ${{ inputs.promote_version_tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+        run: |
+          set -euo pipefail
+          version_digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION_TAG" \
+            --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$version_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::$VERSION_TAG is not a published image index"; exit 1; }
+          if [ -n "$EXPECTED_DIGEST" ] && [ "$EXPECTED_DIGEST" != "$version_digest" ]; then
+            echo "::error::$VERSION_TAG is $version_digest but promotion expected $EXPECTED_DIGEST"; exit 1
+          fi
+          docker buildx imagetools create -t "$IMAGE:participant-v1" "$IMAGE@$version_digest"
+          promoted=$(docker buildx imagetools inspect "$IMAGE:participant-v1" \
+            --format '{{json .Manifest}}' | jq -r .digest)
+          test "$promoted" = "$version_digest"
+          {
+            echo "### participant-v1 promoted"
+            echo ""
+            echo "| field | value |"
+            echo "| :--- | :--- |"
+            echo "| promoted from | \`$VERSION_TAG\` |"
+            echo "| index digest | \`$promoted\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   verify-anonymous:
-    needs: publish
+    needs: [publish, promote]
+    if: always() && (needs.publish.result == 'success' || needs.promote.result == 'success')
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Confirm anonymous access to both architectures
         run: |
+          set -euo pipefail
           export DOCKER_CONFIG=$(mktemp -d)
-          ref="$IMAGE:participant-v1"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            ref="$IMAGE:$GITHUB_REF_NAME"
+          else
+            ref="$IMAGE:participant-v1"
+          fi
           if ! manifest=$(docker manifest inspect "$ref"); then
             echo "::error::Anonymous manifest inspection failed for $ref. On unauthorized or denied, ask a package admin to verify that the GHCR package is Public, then re-run this job."
             exit 1

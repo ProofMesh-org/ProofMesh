@@ -9,7 +9,7 @@
 
 | 镜像 | 谁构建 | 触发方式 |
 | :--- | :--- | :--- |
-| `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`（参与者一键安装镜像） | [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) | 推 `verifier-image-v1-*` tag，自动化 |
+| `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`（参与者一键安装镜像） | [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) | 推 `verifier-image-v1-*` tag 构建候选；`participant-v1` 只在 `workflow_dispatch` 显式提升时移动 |
 | `basic` / `heavy` 两档验证镜像 | 人工 `docker buildx build` | 手动，**不再有 CI 流水线** |
 
 basic/heavy 的组合流水线已删除：它只有手动触发入口，历史运行次数为 0，从未真正产出过这两档
@@ -90,8 +90,16 @@ docker buildx build \
 ## 发布参与者的一键安装镜像
 
 参与者镜像由 [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml)
-发布，触发方式只有一种：推一个 `verifier-image-v1-*` tag。没有 `workflow_dispatch`，也不能在
-Actions 页面手动运行。
+发布，分两步：
+
+1. **推版本 tag = 构建候选**。工作流只发布不可变的版本 tag（`verifier-image-v1-YYYYMMDD.N`），
+   并把候选的索引 digest 写进该次运行的 Summary。**它不会动稳定别名 `participant-v1`**。
+2. **显式提升 = 让 `participant-v1` 指向某个已验收的版本 tag**。只有在本节后面的冒烟通过之后，
+   才用 `workflow_dispatch` 做提升。
+
+这样"验的是哪一版镜像"不会含糊：稳定别名永远是上一次验收通过的版本，候选在冒烟前不可能被装上。
+
+### 第一步：构建候选（推版本 tag）
 
 在包含该工作流的 Engine 提交上创建一个新版本标签（每次发布唯一一个），然后推送：
 
@@ -104,16 +112,41 @@ git push origin verifier-image-v1-YYYYMMDD.N
 再用原生 amd64（`ubuntu-24.04`）和 arm64（`ubuntu-24.04-arm`）runner 各构建一次
 `deploy/Dockerfile.verifier` 的 `--target participant`，构建上下文是该项目检出的 `lean/` 目录，外加
 `scripts/build_worker.py` 打的 `worker_bundle`；`participant` stage 断网编译 `Nat.prime_two` 后按
-digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引，打两个 tag：本次的
-`verifier-image-v1-YYYYMMDD.N` 与稳定别名 `participant-v1`。最后 `verify-anonymous` 作业在无凭据
-runner（`permissions: {}`）上匿名读取 `participant-v1` 的索引，要求 `linux` 平台集合恰好是
-`amd64` + `arm64`。
+digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引，**只打本次的
+`verifier-image-v1-YYYYMMDD.N` 一个 tag**，并把索引 digest 记进运行 Summary（附提升命令）。
+`verify-anonymous` 作业接着在无凭据 runner（`permissions: {}`）上匿名读取**该版本 tag** 的索引，
+要求 `linux` 平台集合恰好是 `amd64` + `arm64`。
+
+### 第二步：对候选 digest 冒烟，通过后提升
+
+记下 Summary 里的索引 digest，按[发布前冒烟](#发布前冒烟--version-不算验收)对该 digest 跑
+`--probe-host`（`docker run` 里写 digest，别写 tag，免得命中本地缓存）。冒烟通过后再提升：
+
+```sh
+gh workflow run participant-image.yml --ref dev \
+  -f promote_version_tag=verifier-image-v1-YYYYMMDD.N \
+  -f expected_digest=sha256:<候选索引 digest>
+```
+
+`promote` 作业会核对版本 tag 的索引 digest 与 `expected_digest`（不一致即失败），再
+`docker buildx imagetools create -t ...:participant-v1 ...@<digest>`，最后回读 `participant-v1`
+确认指向同一个 digest。提升后 `verify-anonymous` 作业再匿名读一次 `participant-v1`，确认
+`amd64` + `arm64` 双架构仍然公开可拉。
+
+没有 GHCR 凭据或要手工操作时，等价的命令是：
+
+```sh
+docker buildx imagetools create -t ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 \
+  ghcr.io/proofmesh-org/proofmesh-verifier@sha256:<候选索引 digest>
+```
 
 GHCR 首次创建包时默认为 Private。如果匿名验收报 `unauthorized` 或 `denied`，由具备包管理权限的维护者到 [proofmesh-verifier 包设置](https://github.com/orgs/ProofMesh-org/packages/container/proofmesh-verifier/settings) 核实可见性，按组织发布流程将包设为 Public，然后在该次 Actions 运行中单独重跑 `verify-anonymous` 作业。作业通过后，再从没有 GHCR 登录信息的机器验证当前平台的安装：
 
 ```sh
-docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
-docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version
+digest=sha256:<候选索引 digest>
+docker pull ghcr.io/proofmesh-org/proofmesh-verifier@$digest
+docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier@$digest --version
+docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version   # 提升后核对别名
 ```
 
 参与者镜像内提供 Worker、Lean 与预编译 Mathlib。部署方式是 `proofmesh-client` 仓的
@@ -137,6 +170,22 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 - [ ] Host 的 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`（缺了心跳会被转发给 2.14.0 fallback，症状与版本不兼容相同）。`verifiers` 在 Rust Host 上是可选组：变量未设置时只接管 Phase 1 只读路由；按 [pm-host 环境变量模板](../deploy/pm-host.env.example)部署时已包含它。
 - [ ] Host 版本线支持 `protocol_version`（dev / `pm-host` 可以；2.14.0 生产 Host 不行，报错见下）。
 
+`/api/health` 的 `version` 不能用来判断版本线：Rust Host 为了兼容也上报 `version: "2.14.0"`
+（`rust/crates/pm-domain/src/lib.rs:9` 的 `HOST_VERSION` 注释就写着「aligned with proofmesh/__init__.py」）。
+要看 `component`：
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" "$PROOFMESH_URL/api/health" \
+  | jq '{version, component, backend, verifier_mode}'
+```
+
+| 响应特征 | 是哪条线 | 依据 |
+| :--- | :--- | :--- |
+| `component: "pm-host"`（值固定），没有 `backend` / `verifier_mode` | Rust Host，即 dev / `pm-host` 线 | `rust/crates/pm-domain/src/lib.rs:36-58`（`HealthStatus` 字段与 `skeleton()`），契约测试 `lib.rs:127` |
+| 没有 `component`，而有 `backend: "lean"`、`verifier_mode: "remote"` | Python 2.14.0 生产 Host | v2.14.0 的 `proofmesh/server.py:786-795` |
+
+Rust Host 的 `/api/health` 要凭据（匿名 401，因为载荷里带成员角色），用成员或管理员令牌查。
+
 2.14.0 上的两条具体报错：
 
 - `invalid verifier self-check measurement`：2.14.0 的 `validate_selfcheck` 要求每条自检
@@ -154,40 +203,70 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 ### 发布前冒烟：`--version` 不算验收
 
 `docker run --rm <image> --version` 只证明镜像能起来、Worker 制品没坏，不证明它能接到目标 Host。
-发布参与者镜像前，必须对**目标 Host** 再跑一次心跳 + 认领探针，失败即阻断发布：
+发布参与者镜像前，必须对**候选 digest**跑一次 `--probe-host`，失败即阻断提升：
 
 ```sh
+IMAGE=ghcr.io/proofmesh-org/proofmesh-verifier@sha256:<候选索引 digest>
+
 docker run --rm \
   -v "$TOKEN_FILE":/run/secrets/worker-token:ro \
-  ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 \
+  "$IMAGE" \
   --url "$PROOFMESH_URL" \
   --token-file /run/secrets/worker-token \
   --worker-id "smoke-$(date +%s)" \
   --tier basic \
   --sandbox-external \
-  --only-own \
-  --admission \
-  --once
+  --probe-host
 ```
 
-`--once` 会心跳一次、带着准入证据认领一次就退出，不常驻。判据：
+`--probe-host` 是 `worker.py` 里专门的一次性验证入口，不走 `--once`：它**自己**发三次请求——一次
+心跳、一次准入策略读取、一次认领（`wait_seconds=0`，不等待、也不执行作业），每一步都必须收到 2xx，
+然后把三步结果打成 JSON 写到 stdout；任一步没拿到 2xx（含 400/404/连接失败）就以非零退出。`--once`
+做不到这件事：`run_once()` 在编译槽不可用、内存压力暂停、自检未被接受时会**在发认领之前**返回
+`False`，而 CLI 丢弃这个返回值照常退出 0。
 
-- 容器退出码 0：说明心跳、准入与认领三个调用都拿到了 2xx。
-- stderr 里没有 `invalid verifier self-check measurement`、`v2.10.0 or newer worker`、
-  `unsandboxed L1 requires --sandbox-external` 这类错误；出现即按上表或参数表处理，不要发布。
-- 想在 Host 侧再确认一次：用**成员或管理员**令牌请求 `$PROOFMESH_URL/api/cluster/live`，在
-  `leaderboards.verifiers[]` 里找到该 `worker_id` 且 `status` 为 `ONLINE`。两个坑：verifier-only
-  令牌拿到的是脱敏视图（没有 `worker_id`），别拿它核对；纯 Rust 部署没接管 GET
-  `/api/verifiers`（`proofmesh-client` 的 compose healthcheck 走这条），它要靠 Python fallback
-  才有应答。
+成功时 JSON 形如：
 
-> **探针会动真东西**：`--admission` 会先在容器里编译探针（首次几分钟，别当成失败），并占用一个
-> 作业槽；`--only-own` 只把范围收窄到该成员自己的节点与草稿，仍可能领到真实作业并开始执行
-> （消耗算力、留下尝试记录）。所以用可丢弃的 `worker-id`，最好在预发 Host 上跑；只能在生产 Host
-> 上跑时保留 `--only-own` 并避开高峰期。
+```json
+{
+  "probe": "host_compatibility",
+  "url": "https://proofmesh.example.com",
+  "worker_id": "smoke-1733900000",
+  "tier": "basic",
+  "backend": "lean",
+  "worker_version": "0.1.0",
+  "protocol_version": 1,
+  "steps": {
+    "admission": {"ok": true, "baseline_id": "…", "session_seconds": 3600, "probe_groups": ["project"], "challenge": true},
+    "claim": {"ok": true, "claimed_job": false},
+    "heartbeat": {"ok": true, "answered": true}
+  },
+  "ok": true
+}
+```
 
-发布验收的任何一项失败都是阻断项：不能只跑 `--version` 就放行，也不要把已知的 Host 错配写进发布
-说明后继续发。
+失败时该步骤带 `http_status` 与 Host 的原始错误体，例如 2.14.0 上的认领：
+
+```json
+"claim": {"ok": false, "http_status": 400,
+          "body": "{\"error\": \"Lean L1 requires a heartbeat from a v2.10.0 or newer worker\"}"}
+```
+
+判据与副作用：
+
+- 退出码 0 **且** `"ok": true`、`steps` 里三步都是 `ok`，才算通过；只看退出码不够。
+- `--probe-host` 与 `--admission`、`--once` 互斥：它自己做准入策略读取和一次性认领。
+- 认领固定 `only_own=true`、`wait_seconds=0`，探针不会执行任何作业；但如果 Host 仍返回一个作业，
+  JSON 里 `claimed_job` 为 `true` 并带 `warning`，租约由 Host 到期回收。所以在预发 Host 上跑，或用
+  可丢弃的 `worker-id`。
+- `docker run` 必须用**候选 digest**（`@sha256:…`）；写 tag 会命中本地缓存，验的可能还是上一版。
+- 需要 Host 侧旁证时，用**成员或管理员**令牌读 `$PROOFMESH_URL/api/cluster/live` 的
+  `leaderboards.verifiers[]`。注意 verifier-only 令牌拿到的是脱敏视图（没有 `worker_id`），纯 Rust
+  部署也没接管 GET `/api/verifiers`（`proofmesh-client` 的 compose healthcheck 走这条）。
+
+发布门禁顺序固定为：构建候选 → 记录候选 digest → **对该 digest 跑 `--probe-host`** → 通过后才提升
+`participant-v1`。任一步失败都是阻断项：不能只跑 `--version` 放行，也不要把已知的 Host 错配写进
+发布说明后继续发。
 
 ## 参与者接入
 
@@ -248,6 +327,7 @@ docker run --rm --env-file <含 PROOFMESH_TOKEN 的环境文件> \
 | `--tier` | 镜像档位；participant-v1 仅预编译 Mathlib，对应 `basic`（用于 L1 校验），`heavy` 仅在全量镜像有意义 |
 | `--sandbox-external` | 声明外层部署（容器）已经隔离进程。镜像内没有 bwrap，**必填**；漏了会以 `unsandboxed L1 requires --sandbox-external` 退出 |
 | `--admission` | 认领团队草稿/证书前先证明就地环境；新参与者需要 |
+| `--probe-host` | 一次性 Host 兼容性验证：发一次心跳、读一次准入策略、发一次认领（`wait_seconds=0`，不等待、不执行作业），三步结果以 JSON 打到 stdout；任一步非 2xx 即非零退出。与 `--admission`、`--once` 互斥 |
 | `--only-own` | 只认领属于本人的节点 |
 | `--max-concurrency` | 最大并发作业数 |
 | `--classes` | 接受的作业类别（`SHORT`、`LONG`） |
@@ -274,7 +354,12 @@ docker inspect --format='{{index .RepoDigests 0}}' \
   ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
 ```
 
-比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引 digest。核对参照：各架构 digest 记录在 participant-image 工作流每次运行的 `digest-amd64` / `digest-arm64` 工件里；多架构索引 digest 目前没有独立发布记录，可用 `docker buildx imagetools inspect ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1` 现场查看——从平台列表中取出对应平台的 manifest digest，与工件里的 per-arch digest 比较。
+比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引
+digest。核对参照：各架构 digest 记录在 participant-image 工作流每次运行的 `digest-amd64` /
+`digest-arm64` 工件里；多架构索引 digest 现在由 `publish` 作业写进该次运行的 Summary（与提升命令
+一起），提升时也用同一值做 `expected_digest` 守卫。要现场复核可跑
+`docker buildx imagetools inspect <ref> --format '{{json .Manifest}}'`，从平台列表中取出对应平台的
+manifest digest，与工件里的 per-arch digest 比较。
 
 ### 受限网络下的大镜像限速
 
