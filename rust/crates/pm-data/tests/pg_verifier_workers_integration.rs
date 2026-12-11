@@ -5,6 +5,7 @@ use pm_data::{
     PgRepositories, VerifierWorkerRepository,
 };
 use pm_domain::*;
+use serde_json::json;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -83,6 +84,8 @@ async fn postgres_verifier_worker_repository_contract() {
             memory_tier: "16g".into(),
             available_memory_bytes: Some(16_000_000_000),
             capabilities_json: r#"{"protocol_version":2,"kinds":["L1","L2"]}"#.into(),
+            hardware: Some(json!({"collected_at": now, "cpu": {"model": "EPYC"}})),
+            hardware_at: Some(now),
             now,
         })
         .await
@@ -90,6 +93,8 @@ async fn postgres_verifier_worker_repository_contract() {
     assert_eq!(rec.worker_id, "w-pg-1");
     assert_eq!(rec.member_id.as_deref(), Some("alice"));
     assert_eq!(rec.memory_tier, "16g");
+    assert_eq!(rec.hardware.as_ref().unwrap()["cpu"]["model"], "EPYC");
+    assert_eq!(rec.hardware_at, Some(now));
     assert!(rec.trusted);
 
     let hijack = repo
@@ -104,6 +109,8 @@ async fn postgres_verifier_worker_repository_contract() {
             memory_tier: "16g".into(),
             available_memory_bytes: None,
             capabilities_json: "{}".into(),
+            hardware: None,
+            hardware_at: None,
             now: now + 1.0,
         })
         .await;
@@ -217,6 +224,8 @@ async fn postgres_verifier_worker_repository_contract() {
         .expect("fetch worker")
         .expect("worker exists");
     assert_eq!(fetched.member_cooldown_until, Some(now + 500.0));
+    assert_eq!(fetched.hardware.as_ref().unwrap()["cpu"]["model"], "EPYC");
+    assert_eq!(fetched.hardware_at, Some(now));
 
     let all_events = repo
         .list_health_events(None, 20)

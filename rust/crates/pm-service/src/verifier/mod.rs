@@ -24,8 +24,8 @@ use pm_data::{
     DataError, LeaseReclaimer, MetricsRepository, VerifierQueueRepository, VerifierWorkerRepository,
 };
 use pm_domain::{
-    render_prometheus_metrics, ApplyCooldownCommand, ClaimBuildInput, ClaimCertificateInput,
-    ClaimCertificateJobRequest, ClaimJobInput, ClaimModuleBuildJobRequest,
+    render_prometheus_metrics, sanitize_hardware, ApplyCooldownCommand, ClaimBuildInput,
+    ClaimCertificateInput, ClaimCertificateJobRequest, ClaimJobInput, ClaimModuleBuildJobRequest,
     ClaimVerificationJobRequest, ClaimedCertificateJob, ClaimedModuleBuildJob,
     ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
     CompleteModuleBuildJobRequest, CompleteVerificationJobRequest, CooldownScope, DomainError,
@@ -147,6 +147,10 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             input.available_memory_bytes,
         )?;
         let caps = validate_capabilities(&input.capabilities_json)?;
+        let sanitized_hardware = caps
+            .hardware
+            .as_ref()
+            .and_then(|raw| sanitize_hardware(raw, now));
 
         let trusted = caller.trusted_verifier || caller.is_admin();
         if !trusted && caller.member_id.is_none() {
@@ -176,6 +180,8 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 memory_tier: memory_tier.as_str().to_string(),
                 available_memory_bytes: input.available_memory_bytes,
                 capabilities_json: caps.sanitized_json,
+                hardware: sanitized_hardware.as_ref().map(|h| h.value.clone()),
+                hardware_at: sanitized_hardware.as_ref().map(|h| h.collected_at),
                 now,
             })
             .await

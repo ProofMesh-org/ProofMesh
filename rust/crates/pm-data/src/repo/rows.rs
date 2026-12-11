@@ -109,6 +109,8 @@ impl DecodeRow for VerifierWorkerRecord {
             last_heartbeat_at: row.try_get("last_heartbeat_at")?,
             memory_tier: row.try_get("memory_tier")?,
             available_memory_bytes: row.try_get("available_memory_bytes")?,
+            hardware: row.try_get("hardware")?,
+            hardware_at: row.try_get("hardware_at")?,
             jobs_completed: row.try_get("jobs_completed")?,
             jobs_failed: row.try_get("jobs_failed")?,
             jobs_failed_env: row.try_get("jobs_failed_env")?,

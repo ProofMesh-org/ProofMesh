@@ -207,6 +207,10 @@ CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
         CREATE INDEX IF NOT EXISTS exploration_claim_attribution
             ON exploration_events(work_id,epoch) WHERE kind='claimed';
     """),
+    Migration(6, "verifier-hardware", sql="""
+        ALTER TABLE IF EXISTS verifier_workers ADD COLUMN IF NOT EXISTS hardware JSONB;
+        ALTER TABLE IF EXISTS verifier_workers ADD COLUMN IF NOT EXISTS hardware_at DOUBLE PRECISION;
+    """),
 )
 
 

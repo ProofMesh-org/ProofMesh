@@ -96,6 +96,8 @@ pub struct VerifierWorkerRecord {
     pub last_heartbeat_at: f64,
     pub memory_tier: String,
     pub available_memory_bytes: Option<i64>,
+    pub hardware: Option<serde_json::Value>,
+    pub hardware_at: Option<f64>,
     pub jobs_completed: i32,
     pub jobs_failed: i32,
     pub jobs_failed_env: i32,

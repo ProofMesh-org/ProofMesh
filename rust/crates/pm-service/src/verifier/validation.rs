@@ -8,7 +8,7 @@ pub const BASE_KINDS: &[&str] = &["L1", "AXIOMS"];
 pub const JOB_CLASSES: &[&str] = &["SHORT", "LONG"];
 
 /// Parsed validated capability metadata extracted from a worker heartbeat.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedCapabilities {
     pub sanitized_json: String,
     pub protocol_version: Option<u64>,
@@ -16,6 +16,7 @@ pub struct ValidatedCapabilities {
     pub declared_classes: Option<Vec<String>>,
     pub memory_pressure_paused: bool,
     pub only_own: bool,
+    pub hardware: Option<Value>,
 }
 
 /// Validate worker identity aligned with `proofmesh/worker_protocol.py` and `admission.py:WORKER`.
@@ -169,6 +170,8 @@ pub fn validate_capabilities(raw_json: &str) -> Result<ValidatedCapabilities, Do
 
     // Never persist worker-supplied Host authorization freshness timestamps.
     obj.remove("profile_inventory_at");
+    // Hardware is stored in its own column after whitelist sanitization.
+    let hardware = obj.remove("hardware");
 
     let protocol_version = match obj.get("protocol_version") {
         None | Some(Value::Null) => None,
@@ -303,6 +306,7 @@ pub fn validate_capabilities(raw_json: &str) -> Result<ValidatedCapabilities, Do
         declared_classes,
         memory_pressure_paused,
         only_own,
+        hardware,
     })
 }
 

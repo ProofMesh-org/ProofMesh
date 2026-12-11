@@ -122,6 +122,50 @@ async fn heartbeat_validates_roles_protocol_version_and_sanitizes_capabilities()
 }
 
 #[tokio::test]
+async fn heartbeat_sanitizes_hardware_and_preserves_last_sample() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 5_000.0;
+    let alice = trusted_caller("alice");
+
+    let valid = heartbeat_req(
+        "w-hw",
+        "2.14.0",
+        r#"{"protocol_version":2,"hardware":{"collected_at":4900.0,"cpu":{"model":"EPYC","arch":"x86_64","logical_cores":32,"physical_cores":16,"mhz":2800},"memory":{"total_bytes":64000000000,"available_bytes":32000000000},"container":null,"cpu_throttle":null,"disk":{"total_bytes":1000000000000,"free_bytes":500000000000},"system":{"kernel":"6.8.0","os":"Linux"},"unknown":"drop-me"}}"#,
+    );
+    svc.record_heartbeat(&alice, &valid, now)
+        .await
+        .expect("valid hardware heartbeat");
+    let stored = repo.get_worker("w-hw", now).await.unwrap().unwrap();
+    let hardware = stored.hardware.expect("hardware stored");
+    assert_eq!(hardware["cpu"]["model"], "EPYC");
+    assert_eq!(hardware["memory"]["total_bytes"], 64_000_000_000u64);
+    assert!(hardware.get("unknown").is_none());
+    assert_eq!(stored.hardware_at, Some(4_900.0));
+
+    // A later heartbeat without hardware keeps the last good sample.
+    let no_hw = heartbeat_req("w-hw", "2.14.0", r#"{"protocol_version":2}"#);
+    svc.record_heartbeat(&alice, &no_hw, now + 1.0)
+        .await
+        .expect("heartbeat without hardware");
+    let stored = repo.get_worker("w-hw", now + 1.0).await.unwrap().unwrap();
+    assert_eq!(stored.hardware_at, Some(4_900.0));
+    assert_eq!(stored.hardware.unwrap()["cpu"]["logical_cores"], 32);
+
+    // Malformed hardware is ignored, never rejected, and does not erase the sample.
+    let malformed = heartbeat_req(
+        "w-hw",
+        "2.14.0",
+        r#"{"protocol_version":2,"hardware":{"collected_at":"not-a-number"}}"#,
+    );
+    svc.record_heartbeat(&alice, &malformed, now + 2.0)
+        .await
+        .expect("malformed hardware must not fail heartbeat");
+    let stored = repo.get_worker("w-hw", now + 2.0).await.unwrap().unwrap();
+    assert_eq!(stored.hardware_at, Some(4_900.0));
+}
+
+#[tokio::test]
 async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
     let repo = MockVerifierRepo::new();
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());

@@ -123,6 +123,10 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             entry.memory_tier = req.memory_tier.clone();
             entry.available_memory_bytes = req.available_memory_bytes;
             entry.capabilities_json = req.capabilities_json.clone();
+            if req.hardware.is_some() {
+                entry.hardware = req.hardware.clone();
+                entry.hardware_at = req.hardware_at;
+            }
             entry.last_heartbeat_at = req.now;
 
             let mut out = entry.clone();

@@ -87,15 +87,15 @@ async fn run_contract(
     let fresh = apply_schema_migrations(&pool, bundle, 1234.5)
         .await
         .expect("fresh apply");
-    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5, 6]);
     assert!(fresh.adopted_versions.is_empty());
-    assert_eq!(fresh.highest_version, 5);
+    assert_eq!(fresh.highest_version, 6);
     assert!(!fresh.baseline_recorded);
 
     let recorded = recorded_versions(&pool).await;
     assert_eq!(
         recorded.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![0, 1, 2, 3, 4, 5]
+        vec![0, 1, 2, 3, 4, 5, 6]
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
@@ -117,6 +117,15 @@ async fn run_contract(
             .unwrap();
         assert!(found.is_some(), "missing relation {relation}");
     }
+    let hardware_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+          WHERE table_schema = current_schema() AND table_name = 'verifier_workers' \
+            AND column_name IN ('hardware', 'hardware_at')",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(hardware_columns, 2, "migration 6 hardware columns missing");
     let trigger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
            FROM pg_trigger t \
@@ -138,7 +147,7 @@ async fn run_contract(
         .expect("second apply");
     assert!(second.applied_versions.is_empty());
     assert!(second.adopted_versions.is_empty());
-    assert_eq!(second.highest_version, 5);
+    assert_eq!(second.highest_version, 6);
     assert!(second.baseline_recorded);
 
     // A row recorded by an older build without checksums is adopted in place.
@@ -151,7 +160,7 @@ async fn run_contract(
         .expect("adopt apply");
     assert!(adopted.applied_versions.is_empty());
     assert_eq!(adopted.adopted_versions, vec![2]);
-    assert_eq!(adopted.highest_version, 5);
+    assert_eq!(adopted.highest_version, 6);
 
     // Drift: editing an applied migration must fail with version and both
     // checksums, and must roll the attempt back untouched.
@@ -201,17 +210,17 @@ async fn run_contract(
     let second = second.expect("second concurrent apply");
     assert_eq!(
         first.applied_versions.len() + second.applied_versions.len(),
-        5,
+        6,
         "exactly one racer must apply every migration"
     );
     assert!(
         first.applied_versions.is_empty() || second.applied_versions.is_empty(),
         "one racer must observe the other's committed rows"
     );
-    assert_eq!(first.highest_version, 5);
-    assert_eq!(second.highest_version, 5);
+    assert_eq!(first.highest_version, 6);
+    assert_eq!(second.highest_version, 6);
     let race_rows = recorded_versions(&first_pool).await;
-    assert_eq!(race_rows.len(), 6, "baseline plus five migrations");
+    assert_eq!(race_rows.len(), 7, "baseline plus six migrations");
     first_pool.close().await;
     second_pool.close().await;
     admin.close().await;
