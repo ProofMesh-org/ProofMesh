@@ -3,7 +3,6 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -291,50 +290,23 @@ impl SignatureIndex {
     }
 
     pub fn from_path(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("failed to read signature index {}: {e}", path.display()))?;
+        let raw = super::read_catalog_file(path)?;
         Self::from_json_str(&raw)
     }
 
-    /// Build a task-scoped signature index by merging `trusted_module_versions`
-    /// snapshots onto the base (non-extension) index, matching `TrustedModuleRegistry.signature_index`.
-    pub fn for_task(&self, trusted_module_versions_json: &str) -> Result<Self, String> {
-        let trimmed = trusted_module_versions_json.trim();
-        if trimmed.is_empty() || trimmed == "{}" {
-            return Ok(self.clone());
+    /// Pinned tasks require the trusted module registry to validate their closure.
+    /// Only the deployment-supplied base index can be used without that registry.
+    pub fn for_task(&self, snapshot: &str) -> Option<&Self> {
+        if matches!(snapshot.trim(), "" | "{}") {
+            return Some(self);
         }
-        let snapshot: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("invalid trusted_module_versions json: {e}"))?;
-        let Some(modules_obj) = snapshot.get("modules").and_then(Value::as_object) else {
-            return Ok(self.clone());
-        };
-        if modules_obj.is_empty() {
-            return Ok(self.clone());
+        let value: Value = serde_json::from_str(snapshot).ok()?;
+        let object = value.as_object()?;
+        if object.is_empty() || object.get("modules")?.as_object()?.is_empty() {
+            Some(self)
+        } else {
+            None
         }
-        let mut index = Self::empty();
-        let rev_input = json!([self.revision, snapshot]).to_string();
-        index.revision = Some(hex::encode(Sha256::digest(rev_input.as_bytes())));
-        for (name, rows) in &self.modules {
-            if !extension_module(name) {
-                index.modules.insert(name.clone(), rows.clone());
-            }
-        }
-        for (mod_name, entry) in modules_obj {
-            if !extension_module(mod_name) {
-                return Err(format!(
-                    "invalid extension module in trusted_module_versions: {mod_name}"
-                ));
-            }
-            let path_str = entry
-                .get("signature_index_path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("missing signature_index_path for {mod_name}"))?;
-            let source = Self::from_path(Path::new(path_str))?;
-            if let Some(rows) = source.modules.get(mod_name) {
-                index.modules.insert(mod_name.clone(), rows.clone());
-            }
-        }
-        Ok(index)
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {

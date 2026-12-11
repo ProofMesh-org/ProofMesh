@@ -92,6 +92,25 @@ pub enum McpOutcome {
     FallbackPython { tool_name: String },
 }
 
+/// Operator-selected catalogs are read once during startup, bounded even if a file grows.
+fn read_catalog_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let metadata = std::fs::metadata(path).map_err(|e| format!("catalog metadata: {e}"))?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err("expected a catalog file of at most 64 MiB".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("open catalog: {e}"))?;
+    let mut raw = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read catalog: {e}"))?;
+    if raw.len() as u64 > MAX_BYTES {
+        return Err("catalog exceeds 64 MiB".into());
+    }
+    Ok(raw)
+}
+
 /// Configuration knobs for Phase 3 MCP proof state machine.
 #[derive(Clone)]
 pub struct McpConfig {
@@ -103,6 +122,7 @@ pub struct McpConfig {
     pub toolkit_catalog: Arc<ToolkitCatalog>,
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
+    pub forward_scoped_toolkit: bool,
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -133,6 +153,7 @@ impl Default for McpConfig {
             toolkit_catalog: Arc::new(ToolkitCatalog::empty_unavailable()),
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
+            forward_scoped_toolkit: false,
         }
     }
 }
@@ -805,12 +826,9 @@ fn build_task_overview_payload(
     sig_index: &SignatureIndex,
     now: f64,
 ) -> Value {
-    let task_sig_index = sig_index
-        .for_task(&bundle.task.trusted_module_versions)
-        .unwrap_or_else(|_| SignatureIndex::empty());
     let combined_evidence = McpImportEvidence {
         inner: evidence,
-        sig_index: &task_sig_index,
+        sig_index,
     };
     let evidence: &dyn ImportEvidence = &combined_evidence;
     let nonce = generate_untrusted_nonce();
@@ -1972,6 +1990,9 @@ impl<R: NodeWriteRepository> McpService<R> {
             .execute_native_tool(session, tool_name, &args, now)
             .await
         {
+            Err(NativeToolError::RequiresUpstream) => McpOutcome::FallbackPython {
+                tool_name: tool_name.to_string(),
+            },
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
             Err(NativeToolError::Domain(err)) => tool_error(rpc_id, err.to_string()),
@@ -2555,10 +2576,15 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .await
                     .map_err(DataError::into_domain)?
                     .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+                let index = self
+                    .config
+                    .signature_index
+                    .for_task(&bundle.task.trusted_module_versions)
+                    .ok_or(NativeToolError::RequiresUpstream)?;
                 Ok(build_task_overview_payload(
                     &bundle,
                     self.config.import_evidence.as_ref(),
-                    &self.config.signature_index,
+                    index,
                     now,
                 ))
             }
@@ -2577,7 +2603,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .config
                     .signature_index
                     .for_task(&scope.trusted_module_versions)
-                    .map_err(DomainError::BadRequest)?;
+                    .ok_or(NativeToolError::RequiresUpstream)?;
                 index
                     .page(
                         &scope.allowed_imports,
@@ -2604,7 +2630,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .config
                     .signature_index
                     .for_task(&scope.trusted_module_versions)
-                    .map_err(DomainError::BadRequest)?;
+                    .ok_or(NativeToolError::RequiresUpstream)?;
                 index
                     .search(
                         &scope.allowed_imports,
@@ -2630,6 +2656,9 @@ impl<R: NodeWriteRepository> McpService<R> {
                 if !self.config.toolkit_catalog.available {
                     return Ok(self.config.toolkit_catalog.unavailable(task_id));
                 }
+                if task_id.is_some() && self.config.forward_scoped_toolkit {
+                    return Err(NativeToolError::RequiresUpstream);
+                }
                 let task_scope = match task_id {
                     Some(tid) => Some(
                         self.repo
@@ -2640,16 +2669,13 @@ impl<R: NodeWriteRepository> McpService<R> {
                     ),
                     None => None,
                 };
-                let task_index;
-                let sig_index = if let Some(ref scope) = task_scope {
-                    task_index = self
+                let sig_index = match &task_scope {
+                    Some(scope) => self
                         .config
                         .signature_index
                         .for_task(&scope.trusted_module_versions)
-                        .unwrap_or_else(|_| SignatureIndex::empty());
-                    &task_index
-                } else {
-                    self.config.signature_index.as_ref()
+                        .ok_or(NativeToolError::RequiresUpstream)?,
+                    None => self.config.signature_index.as_ref(),
                 };
                 let summary_stub = task_scope.as_ref().map(|s| TaskSummaryRecord {
                     task_id: s.task_id.clone(),
@@ -2699,12 +2725,16 @@ impl<R: NodeWriteRepository> McpService<R> {
 }
 
 enum NativeToolError {
+    RequiresUpstream,
     Rpc(i64, String),
     Domain(DomainError),
 }
 
 fn native_error_to_domain(err: NativeToolError) -> DomainError {
     match err {
+        NativeToolError::RequiresUpstream => {
+            DomainError::ServiceUnavailable("upstream required".into())
+        }
         NativeToolError::Domain(d) => d,
         NativeToolError::Rpc(-32003, msg) => DomainError::Forbidden(msg),
         NativeToolError::Rpc(_, msg) => DomainError::BadRequest(msg),

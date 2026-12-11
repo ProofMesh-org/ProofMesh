@@ -2066,38 +2066,10 @@ async fn signature_pagination_respects_8k_budget_and_for_task_snapshot() {
     ));
     assert!(!p2["signatures"].as_array().unwrap().is_empty());
 
-    // 2. `for_task` loads frozen snapshot and errors loudly on broken paths instead of dropping Mathlib.
-    let tmp_dir = std::env::temp_dir();
-    let snap_path = tmp_dir.join(format!("pm_sig_test_{}.json", std::process::id()));
-    std::fs::write(
-        &snap_path,
-        json!({
-            "revision": "snap-1",
-            "modules": {
-                "Custom.Frozen": [{"name": "frozen_thm", "type": "True"}]
-            }
-        })
-        .to_string(),
-    )
-    .expect("write temp sig snapshot");
-
-    let valid_snapshot = json!({
-        "version": 1,
-        "modules": {
-            "Custom.Frozen": {
-                "signature_index_path": snap_path.to_string_lossy()
-            }
-        }
-    })
-    .to_string();
-    let merged = index
-        .for_task(&valid_snapshot)
-        .expect("for_task loads valid snapshot");
-    let _ = std::fs::remove_file(&snap_path);
-    assert!(merged.modules.contains_key("Custom.Frozen"));
-
-    let broken = index.for_task(r#"{"version":1,"modules":{"Custom.Missing":{"signature_index_path":"/no/such/file.json"}}}"#);
-    assert!(broken.is_err());
+    // A task pin can only be resolved by the trusted registry. The request never opens a file.
+    assert!(index.for_task(r#"{"version":1,"modules":{"Custom.Frozen":{"signature_index_path":"unregistered.json"}}}"#).is_none());
+    assert!(index.for_task("invalid").is_none());
+    assert!(std::ptr::eq(index.as_ref(), index.for_task("{}").unwrap()));
 }
 
 #[tokio::test]

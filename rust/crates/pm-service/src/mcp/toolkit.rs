@@ -457,8 +457,7 @@ impl ToolkitCatalog {
     }
 
     pub fn from_path(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("failed to read toolkit catalog {}: {e}", path.display()))?;
+        let raw = super::read_catalog_file(path)?;
         Self::from_json_str(&raw)
     }
 

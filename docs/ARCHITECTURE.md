@@ -120,7 +120,7 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 
 ### 导入模块签名索引
 
-导入签名索引的离线导出与加载链路已随 #387 退役：导出器 `proofmesh/export_signatures.lean` 与加载参数 `proofmesh serve --import-signature-index` 均已从本仓删除，`PROOFMESH_IMPORT_SIGNATURE_INDEX` 也不再生效。本节后续描述的查询与分页语义只作为契约描述；索引是否可用取决于部署侧是否另行提供，`pm-host` 当前没有加载入口。
+`pm-host` 启动时从 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 加载部署提供的 JSON 文件（最高 64 MiB）。未设置时，两个签名查询转发至上游。具有非空模块版本快照的任务仍由上游注册表校验和解析；Rust 查询不读取任务记录中的文件路径。任务概览仍由上游提供编译器与验证器就绪证据。
 
 导出器记录指定模块公开的 theorem、def 和 abbrev 的名称、类型及传递依赖的公理名。`axioms: []` 表示无公理依赖。若依赖列表含私有名、内部名或路径分隔符，或超出索引容量限制，导出器省略整个 `axioms` 字段。它跳过私有、内部声明以及类型中带私有引用或字符串字面量的声明。JSON 中的 `revision` 标记这次构建的依赖基线；多仓库部署可传标识整组锁定依赖的版本号。切换基线时需要由部署侧重做索引，本仓不再提供导出器与加载入口（见上）。
 
@@ -157,7 +157,7 @@ Host 通过 `PROOFMESH_RUST_TIER_OVERRIDES`（格式 `pattern=tier;pattern=tier`
 
 任何已认证成员可用 `GET /api/dispatch/queue` 查看同一算法生成的队列快照。可带 `model_id`、`model_family`、重复的 `required_tags`、`limit` 和布尔型 `ready_only` 查询参数。CLI 使用 `proofmesh-client dispatch-queue --url "$BASE" --json`；`--ready-only` 按 Host 的签名索引和验证环境筛选就绪任务。原 `proofmesh status --ready-only`（只列导入、签名索引和依赖均就绪的任务目录项）已随 #387 退役。任务目录、任务概览和派单候选包含 `solvability` 与 `solvability_tags`：模块列表标记 `mounted` 与 `signature_index_ready`，失败摘要仅含分类、计数和已知缺失前置，不含协作者提交的失败正文。公开集群快照继续省略失败摘要与阻塞诊断。就绪过滤只保留当前有可派发叶子的项目；默认队列仍将已就绪叶子排在未就绪叶子之前。就绪判定以运行中的 Host 为准（本地 `--db` 离线模式已随 #387 退役）。
 
-本地 `proofmesh status --db` / `proofmesh dispatch-queue --db` 离线模式与 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 均已随 #387 退役。使用 `--url` 时，就绪状态由远端 Host 根据其配置判定。
+本地 `proofmesh status --db` / `proofmesh dispatch-queue --db` 离线模式已随 #387 退役。使用 `--url` 时，就绪状态由远端 Host 根据其配置判定。
 
 ### Explicit node dispatch control
 
@@ -441,7 +441,7 @@ separate experiments requiring end-to-end evaluation.
 
 > **状态（#387）**：本节的工具库目录已随 Python 控制面退役——构建脚本
 > `scripts/build_toolkit_catalog.py` 与加载参数 `proofmesh serve --toolkit-catalog` 已删除，
-> `PROOFMESH_TOOLKIT_CATALOG` 不再生效，`pm-host` 没有该目录的加载入口。以下字段只作为接口契约描述保留。
+> `pm-host` 启动时从 `PROOFMESH_TOOLKIT_CATALOG` 加载部署提供的 JSON 文件（最高 64 MiB），用于全局目录查询。未设置目录或带 `task_id` 的查询转发至上游，以保留任务级验证器就绪语义。配置文件不可读或无效时启动失败。
 
 RFC #194 phase A 的只读目录覆盖可复用 Lean 套件、研究工具、文档与已知路线壁垒。原 Python 构建器会记录工具库 Git commit、来源仓库、Lean toolchain 与可选 Mathlib revision，拒绝未提交的检出改动（除非 `--allow-dirty` 搭配显式 `--revision`），并在原子替换输出文件前用与 Host 相同的严格校验器校验整份载荷（schema、字节上限、重复 ID 与本地路径检查）。 Embedded absolute paths use the
 shared `signatures` path predicate;

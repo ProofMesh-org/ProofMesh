@@ -152,6 +152,8 @@ mod tests {
             worker_stale_window: Duration::from_secs(90),
             job_lease_ttl: Duration::from_secs(60),
             mcp_fallback_all: false,
+            signature_index: None,
+            toolkit_catalog: None,
             mcp_lease_ttl: Duration::from_secs(1800),
             max_active_leases_per_member: None,
             planner_can_create_tasks: true,
@@ -345,6 +347,28 @@ mod tests {
         config.fallback_upstream = Some(upstream);
         config.routes = routes;
         config
+    }
+
+    #[test]
+    fn catalog_routing_requires_configured_dependencies() {
+        use pm_service::mcp::catalog::McpToolRoute;
+        let mut host = unwired_config();
+        let config = load_mcp_config(&host).unwrap();
+        for tool in [
+            "get_task_overview",
+            "get_allowed_import_signatures",
+            "search_task_imports",
+            "search_toolkit_catalog",
+        ] {
+            assert_eq!(config.routing.route(tool), McpToolRoute::FallbackPython);
+        }
+        host.signature_index = Some("missing-signatures.json".into());
+        assert!(load_mcp_config(&host).is_err());
+        host.mcp_fallback_all = true;
+        assert_eq!(
+            load_mcp_config(&host).unwrap().routing.route("claim_node"),
+            McpToolRoute::FallbackPython
+        );
     }
 
     #[test]
@@ -1215,7 +1239,6 @@ mod tests {
             build_router, AppState, FallbackHandler, McpControlService, PlannerControlService,
         };
         use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
-        use pm_service::mcp::McpConfig;
         use pm_service::{McpService, PlannerWriteService};
 
         struct UpstreamEcho;
@@ -1283,9 +1306,15 @@ mod tests {
                 "task-1".to_string(),
                 MockProofTask {
                     task_id: "task-1".to_string(),
+                    allowed_imports: vec!["Mathlib".into()],
                     ..Default::default()
                 },
             );
+            st.tasks.insert("pinned".into(), MockProofTask {
+                task_id: "pinned".into(),
+                trusted_module_versions: serde_json::json!({"modules":{"Custom.Frozen":{"signature_index_path":"not-loaded.json"}}}).to_string(),
+                ..Default::default()
+            });
             st.nodes.insert(
                 "node-1".to_string(),
                 MockProofNode {
@@ -1298,7 +1327,28 @@ mod tests {
                 },
             );
         });
-        let mcp_svc = Arc::new(McpService::new(node_repo, McpConfig::default()));
+        let deployment = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_IMPORT_SIGNATURE_INDEX",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/signature-index.json"
+                ),
+            ),
+            (
+                "PROOFMESH_TOOLKIT_CATALOG",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/toolkit-catalog.json"
+                ),
+            ),
+        ]))
+        .expect("deployment configuration");
+        let mcp_svc = Arc::new(McpService::new(
+            node_repo,
+            load_mcp_config(&deployment).unwrap(),
+        ));
         let host_mcp: Arc<dyn McpControlService> =
             Arc::new(HostMcpService::new(auth_svc.clone(), mcp_svc, true));
 
@@ -1323,6 +1373,62 @@ mod tests {
                 .with_fallback(Some(Arc::new(UpstreamEcho)))
                 .with_routes(RouteGroup::ALL.into_iter().collect()),
         );
+
+        for (name, args, expected) in [
+            (
+                "search_toolkit_catalog",
+                serde_json::json!({"query":"sieve"}),
+                "sieve-kit",
+            ),
+            (
+                "search_task_imports",
+                serde_json::json!({"task_id":"task-1", "query":"hostSignature"}),
+                "hostSignature",
+            ),
+        ] {
+            let req = Request::post("/mcp").header(header::AUTHORIZATION, "Bearer tok-ada")
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(serde_json::json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":args}
+                }).to_string())).unwrap();
+            let (status, _, body) = call(app.clone(), req).await;
+            assert_eq!(status, StatusCode::OK);
+            let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let payload: serde_json::Value =
+                serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(
+                payload["entries"][0]["id"]
+                    .as_str()
+                    .or_else(|| payload["signatures"][0]["name"].as_str()),
+                Some(expected)
+            );
+        }
+
+        for (name, token, args) in [
+            (
+                "get_task_overview",
+                "tok-plan",
+                serde_json::json!({"task_id":"task-1"}),
+            ),
+            (
+                "get_allowed_import_signatures",
+                "tok-ada",
+                serde_json::json!({"task_id":"pinned"}),
+            ),
+            (
+                "search_toolkit_catalog",
+                "tok-ada",
+                serde_json::json!({"task_id":"task-1", "query":"sieve"}),
+            ),
+        ] {
+            let req = Request::post("/mcp").header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(serde_json::json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":args}
+                }).to_string())).unwrap();
+            let (status, headers, _) = call(app.clone(), req).await;
+            assert_eq!(status, StatusCode::IM_A_TEAPOT, "{name}");
+            assert_eq!(headers["x-upstream"], "python");
+        }
 
         // 1. Native MCP claim_node -> post_note -> list_notes -> verify_draft -> REST poll.
         let claim_req = Request::builder()

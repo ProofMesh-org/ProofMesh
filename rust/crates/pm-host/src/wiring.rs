@@ -31,7 +31,8 @@ use pm_router::{
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
-use pm_service::mcp::catalog::McpRoutingPolicy;
+use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
+use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession};
 use pm_service::{McpService, PlannerWriteService, ServiceRegistry, VerifierService};
 use serde_json::Value;
@@ -763,6 +764,38 @@ struct WiredServices {
     background: BackgroundTasks,
 }
 
+pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> {
+    let mut mcp = McpConfig {
+        default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
+        max_active_leases_per_member: config.max_active_leases_per_member,
+        forward_scoped_toolkit: true,
+        ..McpConfig::default()
+    };
+    if config.mcp_fallback_all {
+        mcp.routing = McpRoutingPolicy::fallback_all();
+        return Ok(mcp);
+    }
+    if let Some(path) = &config.signature_index {
+        mcp.signature_index = Arc::new(SignatureIndex::from_path(path)?);
+    }
+    if let Some(path) = &config.toolkit_catalog {
+        mcp.toolkit_catalog = Arc::new(ToolkitCatalog::from_path(path)?);
+    }
+    mcp.routing =
+        McpRoutingPolicy::new(DEFAULT_NATIVE_RUST_TOOLS.iter().copied().filter(
+            |tool| match *tool {
+                // The upstream still owns task-specific verifier and compiler coverage.
+                "get_task_overview" => false,
+                "get_allowed_import_signatures" | "search_task_imports" => {
+                    config.signature_index.is_some()
+                }
+                "search_toolkit_catalog" => config.toolkit_catalog.is_some(),
+                _ => true,
+            },
+        ));
+    Ok(mcp)
+}
+
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` + `PgQueueNotifier`).
 pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, String> {
@@ -776,6 +809,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
 
     let wired = match &config.database_url {
         Some(dsn) => {
+            let mcp_config = load_mcp_config(config)?;
             let pool = PgPoolHandle::connect(&pool_config(config, dsn))
                 .await
                 .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
@@ -853,16 +887,6 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
             let metrics: Arc<dyn MetricsService> = control.clone();
             let verifier: Arc<dyn VerifierControlService> = control;
 
-            let mcp_config = McpConfig {
-                default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
-                max_active_leases_per_member: config.max_active_leases_per_member,
-                routing: if config.mcp_fallback_all {
-                    McpRoutingPolicy::fallback_all()
-                } else {
-                    McpRoutingPolicy::default()
-                },
-                ..McpConfig::default()
-            };
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),
