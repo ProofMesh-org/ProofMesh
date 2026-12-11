@@ -125,3 +125,42 @@ def test_locked_recheck_blocks_writers_without_the_advisory_lock(pg_db, sqlite_s
 
     assert code == 0, report
     assert checks == 2
+
+
+@pytest.mark.parametrize("has_owner_table", [False, True])
+def test_worker_owner_backfill(pg_db, sqlite_source, has_owner_table):
+    with closing(sqlite3.connect(sqlite_source)) as source, source:
+        source.executescript("""
+            CREATE TABLE verifier_workers (
+                worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT, last_heartbeat_at REAL
+            );
+            INSERT INTO verifier_workers VALUES
+                ('active', 'current', 'lean', 2), ('anonymous', NULL, 'lean', 3);
+        """)
+        if has_owner_table:
+            source.executescript("""
+                CREATE TABLE verifier_worker_owners (
+                    worker_id TEXT PRIMARY KEY, member_id TEXT, first_seen_at REAL
+                );
+                INSERT INTO verifier_worker_owners VALUES
+                    ('active', 'original', 1), ('retired', 'historical', 0);
+            """)
+
+    options = dict(sqlite_path=sqlite_source, database_url=pg_db.dsn, schema=pg_db.schema)
+    code, report = migration.run_migration(**options)
+    assert code == 0, report
+    with pg_db.transaction(write=False) as conn:
+        owners = conn.execute("""SELECT worker_id, member_id, first_seen_at
+            FROM verifier_worker_owners ORDER BY worker_id""")
+        expected = [("active", "current", None), ("anonymous", None, None)]
+        if has_owner_table:
+            expected = [("active", "original", 1), ("anonymous", None, None), ("retired", "historical", 0)]
+        assert [tuple(row) for row in owners] == expected
+
+    code, report = migration.run_migration(**options, verify_only=True)
+    assert code == 0, report
+    with pg_db.transaction() as conn:
+        conn.execute("UPDATE verifier_worker_owners SET member_id = 'changed' WHERE worker_id = 'anonymous'")
+    code, report = migration.run_migration(**options, verify_only=True)
+    assert code == 1, report
+    assert not report["verification"]["tables"]["verifier_worker_owners"]["ok"]

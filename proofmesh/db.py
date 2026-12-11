@@ -17,6 +17,7 @@ from .pg import (
     validate_schema_name,
 )
 from .schema import SCHEMA
+from .schema.verification import BACKFILL_WORKER_OWNERS
 # Re-exported for callers importing the status tuple from this module.
 from .schema.collaboration import REPLAN_PROPOSAL_STATUSES
 from .timeouts import configured_timeout
@@ -420,8 +421,7 @@ class ProofMeshDB:
             logging.getLogger(__name__).debug(
                 "schema version %s; %s migration(s) applied on this start",
                 migrations.current_version(conn), len(applied_migrations))
-            conn.execute("""INSERT INTO verifier_worker_owners(worker_id,member_id)
-                SELECT worker_id,member_id FROM verifier_workers ON CONFLICT DO NOTHING""")
+            conn.execute(BACKFILL_WORKER_OWNERS)
             conn.execute("""UPDATE replan_proposals SET status='SUPERSEDED'
                 WHERE status='PENDING' AND EXISTS (
                     SELECT 1 FROM nodes n WHERE n.node_id=replan_proposals.target_node_id
