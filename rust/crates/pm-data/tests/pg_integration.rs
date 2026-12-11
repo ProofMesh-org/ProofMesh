@@ -12,7 +12,7 @@ use std::{
     env,
     path::Path,
     process::Command,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 async fn seed(pool: &PgPoolHandle) {
@@ -176,14 +176,22 @@ async fn exercise(config: PgPoolConfig) {
     ));
     pool.close().await;
 
-    let limited = PgPoolHandle::connect(&PgPoolConfig {
+    // Opening the connection shares the 100 ms acquire budget, which a loaded host can exceed.
+    // Connect lazily and retry until the only connection is held; only the next acquire must time out.
+    let limited = PgPoolHandle::connect_lazy(&PgPoolConfig {
         max_connections: 1,
         acquire_timeout: Duration::from_millis(100),
         ..config
     })
-    .await
     .unwrap();
-    let held = limited.pool().acquire().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let held = loop {
+        match limited.pool().acquire().await {
+            Ok(conn) => break conn,
+            Err(sqlx::Error::PoolTimedOut) if Instant::now() < deadline => {}
+            Err(e) => panic!("acquire the pool's only connection: {e}"),
+        }
+    };
     assert!(matches!(
         limited.begin_read_only().await,
         Err(DataError::PoolTimeout(_))
