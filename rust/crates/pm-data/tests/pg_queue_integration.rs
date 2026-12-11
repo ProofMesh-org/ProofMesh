@@ -198,6 +198,45 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         .unwrap();
     assert_eq!(new_expiry, 300.0);
 
+    // Requeue one attempt, then finish the same job on its next lease.
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: sample_job.job_id.clone(),
+        worker_id: sample_worker.clone(),
+        lease_epoch: sample_job.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Requeue,
+        result_json: None,
+        completion_digest: None,
+        execution_class: Some("ENV_FAULT".into()),
+        retryable: Some(true),
+        counts_toward_job_outcome: Some(false),
+        now: 211.5,
+    })
+    .await
+    .unwrap();
+    let requeued: (String, Option<f64>) =
+        sqlx::query_as("SELECT status, started_at FROM verification_jobs WHERE job_id = $1")
+            .bind(&sample_job.job_id)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(requeued, ("QUEUED".into(), None));
+    let reclaimed = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: sample_worker.clone(),
+            worker_member_id: Some("ada".into()),
+            backend: "lean".into(),
+            kinds: vec!["L1".into()],
+            lease_ttl_seconds: 60.0,
+            now: 212.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.job_id, sample_job.job_id);
+    assert_eq!(reclaimed.lease_epoch, sample_job.lease_epoch + 1);
+    all_claimed[0].1 = reclaimed;
+
     // 3. Connect PgQueueNotifier BEFORE completing jobs to verify cross-connection LISTEN/NOTIFY.
     let mut notifier = PgQueueNotifier::connect(&pool, channel.clone(), Duration::from_millis(80))
         .await
@@ -229,6 +268,22 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     while let Some(res) = complete_set.join_next().await {
         res.unwrap();
     }
+
+    let attempts: Vec<(i32, Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT epoch, finished_at, duration_seconds FROM verification_attempts
+         WHERE job_id = $1 ORDER BY epoch",
+    )
+    .bind(&sample_job.job_id)
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        attempts,
+        [
+            (sample_job.lease_epoch, Some(211.5), Some(11.5)),
+            (sample_job.lease_epoch + 1, Some(220.0), Some(8.0)),
+        ]
+    );
 
     let event = notifier
         .wait_for_event()

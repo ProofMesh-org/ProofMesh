@@ -530,8 +530,20 @@ WHERE job_id = $6
   AND lease_expires_at > $9
 RETURNING started_at";
 
+// Capture the attempt start time while locking the claimed row. PostgreSQL 16
+// RETURNING exposes the updated row, whose start time has already been cleared.
 const REQUEUE_VERIFICATION_JOB: &str = "
-UPDATE verification_jobs
+WITH claimed AS (
+    SELECT job_id, started_at
+    FROM verification_jobs
+    WHERE job_id = $3
+      AND status = 'CLAIMED'
+      AND worker_id = $4
+      AND lease_epoch = $5
+      AND lease_expires_at > $6
+    FOR UPDATE
+)
+UPDATE verification_jobs j
 SET status = 'QUEUED',
     worker_id = NULL,
     worker_member_id = NULL,
@@ -540,14 +552,11 @@ SET status = 'QUEUED',
     started_at = NULL,
     lease_expires_at = NULL,
     affinity_until = NULL,
-    result_json = COALESCE($1, result_json),
-    execution_class = COALESCE($2, execution_class)
-WHERE job_id = $3
-  AND status = 'CLAIMED'
-  AND worker_id = $4
-  AND lease_epoch = $5
-  AND lease_expires_at > $6
-RETURNING started_at";
+    result_json = COALESCE($1, j.result_json),
+    execution_class = COALESCE($2, j.execution_class)
+FROM claimed
+WHERE j.job_id = claimed.job_id
+RETURNING claimed.started_at";
 
 const FINISH_VERIFICATION_ATTEMPT: &str = "
 UPDATE verification_attempts
