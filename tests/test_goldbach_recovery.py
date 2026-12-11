@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+import re
 import subprocess
 import threading
 import time
@@ -141,8 +142,66 @@ def _http_error(url: str, code: int, reason: str) -> HTTPError:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("retry_case", ["automatic", "dead-claim", "dead-submit", "saved-receipt"])
-def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db, tmp_path, monkeypatch, retry_case):
+def _oversized_merged_source():
+    # Each closed node fits on its own. Only the assembled proof exceeds 2 MiB.
+    padding = "    -- " + "x" * (64 * 1024) + "\n"
+    sections = ["import Mathlib\n", "section\nprivate abbrev proofMeshRootFrozenContract : Prop :=\n  (True)\nend\n"]
+    hypotheses = []
+    for index in range(33):
+        namespace = f"ProofMesh.Node_n{index}"
+        sections.append(
+            f"section\nnamespace {namespace}\ntheorem goal : True :=\n  by\n{padding}    trivial\n"
+            f"end {namespace}\nend\n"
+        )
+        hypotheses.append(f"    have n{index} : (True) := {namespace}.goal\n")
+    module = _GAP["module"]
+    sections.append(
+        f"section\ntheorem {module} : True :=\n  by\n" + "".join(hypotheses)
+        + "    exact\n      n32\nend\n"
+    )
+    sections.append(f"example : proofMeshRootFrozenContract := @{module}\n")
+    return "\n".join(sections)
+
+
+@pytest.fixture
+def multi_file_host_settings(pg_db):
+    task = gw.contract(_GAP)
+    settings = SimpleNamespace(
+        lock=threading.Lock(), refresh=lambda: None, service=SimpleNamespace(db=pg_db),
+        goldbach_account="Team", goldbach_claim_mode="before_submit", goldbach_submit_format="lean",
+        certificates_enabled=False,
+    )
+    with pg_db.transaction() as conn:
+        conn.execute(
+            """INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,merged_source,merge_version)
+               VALUES (?,?,?,?,'lean','PREFLIGHT_PASSED',?,1)""",
+            (task["task_id"], task["module_name"], task["frozen_statement"],
+             json.dumps(task["imports"]), _oversized_merged_source()),
+        )
+        conn.execute(
+            """INSERT INTO nodes(task_id,node_id,statement,imports,status)
+               VALUES (?,'root','True','[]','DECOMPOSED')""", (task["task_id"],),
+        )
+        for index in range(33):
+            conn.execute(
+                """INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,status)
+                   VALUES (?,?,'root','True','[]','VERIFIED')""", (task["task_id"], f"n{index}"),
+            )
+        verification = """INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,
+                             lean_error_digest,verifiable_fact,compiler_checked)
+                          VALUES (?,0,?,?,?,1,1,'','',1)"""
+        conn.execute(verification, ("n0", "L1", "lean", 1))
+        conn.execute(verification, ("root", "L2", "docker", 1))
+        conn.execute(verification, ("root", "L2", "docker", 0))
+    snapshot = host.gateway_snapshot(settings, task["task_id"])
+    assert snapshot["progress"] and snapshot["source"] is None
+    with pg_db.transaction() as conn:
+        conn.execute(verification, ("root", "L2", "docker", 1))
+    return settings
+
+
+@pytest.mark.parametrize("retry_case", ["automatic", "multi-file", "dead-claim", "dead-submit", "saved-receipt"])
+def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db, tmp_path, monkeypatch, retry_case, request):
     """远端接受上传后网络超时，重启后按官方状态对账成 accepted，全程只 claim/submit 一次。
 
     来源：``tests/test_v286_goldbach_sync_outbox.py::
@@ -168,6 +227,9 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
     ident = _GAP["id"]
     backend.save_catalogue({ident: {"gap": _GAP, "root": "root", "problem": "goldbach", "inactive": False}})
 
+    multi_file = retry_case == "multi-file"
+    stale_path = _GAP["file"].removesuffix(".lean") + "/Part99.lean"
+    settings = request.getfixturevalue("multi_file_host_settings") if multi_file else None
     task = {
         **gw.contract(_GAP),
         "account": "Team",
@@ -183,8 +245,13 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
 
     def fake_request(_args, endpoint, payload=None):
         if endpoint == gw.API:
+            if multi_file:
+                return host.gateway_snapshot(settings)
             return {"account": "Team", "mode": "before_submit", "candidates": [ident]}
         if endpoint.startswith(gw.API + "/" + ident):
+            if multi_file:
+                submit_format = parse_qs(urlsplit(endpoint).query).get("submit_format", [None])[0]
+                return host.gateway_snapshot(settings, ident, submit_format=submit_format)
             return {**task, "submit_format": "source"}
         if endpoint.endswith("/credits"):
             return {"primary_model": "model", "primary_harness": "other"}
@@ -199,12 +266,49 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
                 raise gw.GatewayError("claim rejected")
             claims.append(env["login"])
             _git(repo, "switch", "-qc", "proof")
-            gw.save(lease, {"handle": env["login"], "branch": "proof", "gap": _GAP})
+            base = _git(repo, "rev-parse", "HEAD")
+            if multi_file:
+                # A previous layout in the leased branch left an obsolete generated part.
+                _git(repo, "sparse-checkout", "add", "--", "/" + stale_path)
+                (repo / stale_path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / stale_path).write_text("-- old layout\n", encoding="utf-8")
+                _git(repo, "add", "--", stale_path)
+                _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "commit", "-qm", "Previous layout")
+            gw.save(lease, {"handle": env["login"], "branch": "proof", "gap": _GAP, "base": base})
             return ""
         if argv == ["submit", "--help"]:
             return "--harness {other}"
         if argv[0] == "submit":
-            uploads.append((repo / _GAP["file"]).read_text(encoding="utf-8"))
+            assert "--no-kproof" in argv and certificate is None
+            assert not _git(repo, "status", "--porcelain", "--untracked-files=all")
+            if multi_file:
+                base = gw.read(lease)["base"]
+                diff = _git(repo, "diff", "--no-renames", "--name-status", base, "HEAD")
+                changes = [row.split("\t") for row in diff.splitlines()]
+                paths = [path for status, path in changes if status == "A"]
+                assert len(paths) == len(changes)
+                assert paths == sorted(paths) and 2 <= len(paths) <= 64
+                target = _GAP["file"]
+                assert target in paths
+                assert stale_path not in paths and not (repo / stale_path).exists()
+                blobs = {}
+                for path in paths:
+                    if path != target:
+                        assert re.fullmatch(re.escape(target[:-5]) + r"/Part[1-9][0-9]*\.lean", path)
+                    assert _git(repo, "ls-tree", "HEAD", "--", path).startswith("100644 blob ")
+                    blob = subprocess.check_output(["git", "show", f"HEAD:{path}"], cwd=repo)
+                    assert blob == (repo / path).read_bytes()
+                    assert 0 < len(blob) <= 2 * 1024**2
+                    blobs[path] = blob
+                assert 2 * 1024**2 < sum(map(len, blobs.values())) <= 8 * 1024**2
+                sources = b"\n".join(blobs.values())
+                for index in range(33):
+                    assert sources.count(f"\nnamespace ProofMesh.Node_n{index}\n".encode()) == 1
+                assert f"theorem {_GAP['module']}".encode() in blobs[target]
+            else:
+                assert (repo / _GAP["file"]).read_text(encoding="utf-8") == _SOURCE
+            uploads.append(_git(repo, "rev-parse", "HEAD"))
             head = _git(repo, "rev-parse", "HEAD")
             # 远端已接受：lease 回执先落盘并登记 submission_id，随后本地才超时。
             gw.save(
@@ -237,7 +341,7 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
         assert backend.outbox.get(old_key)["attempts"] == 1
     assert job["state"] == "submitting"
     assert claims == ["Team"]
-    assert uploads == [_SOURCE]
+    assert uploads == [job["head"]]
     submit_key = job["outbox_key"]
     assert submit_key.startswith("submit:" + ident + ":")
     failed = backend.outbox.get(submit_key)
@@ -267,7 +371,7 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
     assert job["submission_id"] == "sub-99"
     assert job["published_sha"] == "b" * 40
     assert claims == ["Team"], "对账路径不得重新 claim"
-    assert uploads == [_SOURCE], "对账路径不得重复提交"
+    assert uploads == [job["head"]], "对账路径不得重复提交"
 
     reconciled = backend.outbox.get(submit_key)
     assert reconciled["state"] == host.OutboxState.RECONCILED.value
