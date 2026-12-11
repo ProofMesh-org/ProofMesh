@@ -247,6 +247,7 @@ async fn run_single_workload(
                 let res: Result<(), DataError> = match workload {
                     DbLoadWorkload::Claim => {
                         let req = ClaimVerificationJobRequest {
+                            caller_trusted: true,
                             worker_id: worker_id.clone(),
                             backend: "lean".into(),
                             lease_ttl_seconds: 60.0,
@@ -257,6 +258,7 @@ async fn run_single_workload(
                     }
                     DbLoadWorkload::Submit => {
                         let req = ClaimVerificationJobRequest {
+                            caller_trusted: true,
                             worker_id: worker_id.clone(),
                             backend: "lean".into(),
                             lease_ttl_seconds: 60.0,
@@ -297,6 +299,7 @@ async fn run_single_workload(
                         DataError::NotFound(_) => "not_found",
                         DataError::Decode(_) => "decode",
                         DataError::Query(_) => "query",
+                        DataError::SelfcheckRetired => "selfcheck_retired",
                     };
                     *errors.entry(key.to_string()).or_default() += 1;
                 }

@@ -137,7 +137,28 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色�
   "totals":{<计数键>},"scoring_formula":"<text>"}`
 - `GET /api/cluster/live` → `{"model_tiers_summary":{"sources":[…],"labels":{…},"descriptions":{…}},…}`
 
-成员/管理/Worker 端点示例与三仓 CI 脱敏样例为后续补充（需凭据与抓包）。
+### 8.1 管理端点（真实抓包，admin bearer；token 已脱敏）
+- `GET /api/admin/overview` → `{"gateway":null,"config":{"goldbach_focus":{"editable":true,"registered":false,…},"metacognition":false,"persistent":false,"advanced_worker_authorization":false,"controls":[{"key":"max_connections","label":"HTTP 客户端连接上限",…},…]},…}`
+- `GET /api/admin/tokens` → `[{"source":"static","member_id":null,"role":"planner","roles":["planner"],"active":true,"token_id":null,"token_hint":"static"}]`
+- 配置了 host token 时 `GET /api/health` 亦 gate bearer：`{"error":"bearer token required"}`（无 token 配置时 health 公开，见上）。
+
+### 8.2 成员端点（历史抓包，令牌已脱敏）
+
+下面的兑换响应采自尚未开始旧令牌迁移的兼容 Host。开始迁移后，启用 GitHub 登录的成员通过团队邀请链接登录，在 `/account` 加入团队，再用发行版 Client 完成设备授权。详见[邀请与令牌运维说明](OPERATIONS_AND_DEPLOYMENT.md#两档自由组合邀请与令牌治理)。
+
+- `POST /api/admin/invites` body `{"role":"prover"}` → `{"invite_id":"inv_<hex>","code":"pmi_<secret>","code_hint":"pmi_<prefix>…","role":"prover","roles":["prover"],"max_uses":1,"uses_count":0,"expires_at":<ts>,"created_by":null,"revoked_at":null,"note":""}`（完整 code 仅创建响应给出一次）
+- `POST /api/invites/redeem` body `{"code":"pmi_<secret>","member_id":"<member>"}` → `{"ok":true,"token":"pm_<secret>","token_id":"tok_<hex>","token_hint":"pm_<prefix>…","member_id":"<member>","role":"prover","roles":["prover"],"invite_id":"inv_<hex>","trusted_verifier":…}`
+- `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
+- `GET /api/tasks`（member bearer）→ `[]`
+
+### 8.3 脱敏 CI 样例（供三仓 CI）
+- 公开大屏启用时，匿名请求使用 `/api/cluster/live?public=1`。
+- 健康检查启用 API 鉴权时，匿名请求 `/api/health` 应返回 401，使用有效成员 bearer 应返回 200。
+- 贡献榜 `/api/leaderboard` 在受保护的 Host 上使用有效凭据。
+- 管理：`/api/admin/overview`、`/api/admin/tokens`（admin bearer）。
+- 成员：`/api/me/agents`、`/api/tasks`（使用专用测试成员的有效 bearer）。
+- Worker/Verifier 端点样例待补（需 verifier 凭据）。
+- 所有样例中 token/code 以 `<secret>`/`<prefix>…` 占位，不落真实凭据。
 
 ## 9. 运行热点接口契约测试
 
@@ -151,3 +172,5 @@ python scripts/check_host_contract.py --base-url http://127.0.0.1:8000
 ```
 
 也可通过 `PROOFMESH_BASE_URL` 指定地址。传入 `--task-id <任务 ID>` 可额外核对同一条已知任务出现在成员任务列表和公开快照中。
+
+Rust CI 还通过 `scripts/check_summary_compat.py` 启动本分支的 `pm-host`、固定版本的 Python 兼容 Host 和临时 PostgreSQL schema。它通过 `POST /mcp` 暂停一个开放节点，检查 `get_task_summary` 的开放数从 1 变为 0、暂停数从 0 变为 1，按节点 ID 查询仍返回 `OPEN`。

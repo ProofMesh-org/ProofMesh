@@ -810,6 +810,14 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
     let wired = match &config.database_url {
         Some(dsn) => {
             let mcp_config = load_mcp_config(config)?;
+            let baseline_policy = config
+                .verifier_baseline_policy
+                .as_deref()
+                .map(std::fs::read_to_string)
+                .transpose()
+                .map_err(|err| {
+                    format!("failed to read PROOFMESH_VERIFIER_BASELINE_POLICY: {err}")
+                })?;
             let pool = PgPoolHandle::connect(&pool_config(config, dsn))
                 .await
                 .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
@@ -872,11 +880,12 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                 job_lease_ttl: config.job_lease_ttl.as_secs_f64(),
                 ..Default::default()
             };
-            let verifier_svc = Arc::new(VerifierService::new(
-                repositories.clone(),
-                config.backend.clone(),
-                policy,
-            ));
+            let mut verifier_svc =
+                VerifierService::new(repositories.clone(), config.backend.clone(), policy);
+            if let Some(baseline_policy) = baseline_policy {
+                verifier_svc = verifier_svc.with_selfcheck_baseline(&baseline_policy)?;
+            }
+            let verifier_svc = Arc::new(verifier_svc);
             let auth_svc = Arc::new(AuthService::new(repositories.clone(), tokens));
             let control = Arc::new(HostVerifierService::new(
                 auth_svc.clone(),

@@ -24,12 +24,12 @@
 
 ```text
 请在本机启动一个 ProofMesh 黑板。如果已有该服务，复用它。用 lake env lean --version 确认工具链；使用 Mathlib 的题目请将 PROOFMESH_LEAN_PROJECT 指向对应 Lake 项目。黑板只支持 PostgreSQL：把 DSN（例如 postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh）放进 PROOFMESH_DATABASE_URL，然后从仓库根目录运行：
-PROOFMESH_RUST_BIND=127.0.0.1:8765 PROOFMESH_RUST_BACKEND=lean cargo run --manifest-path rust/Cargo.toml -p pm-host
+PROOFMESH_RUST_BIND=127.0.0.1:8788 PROOFMESH_RUST_ROUTES=health,runtime,live,tiers,notices,tasks,mcp,planner PROOFMESH_RUST_BACKEND=lean cargo run --manifest-path rust/Cargo.toml -p pm-host
 （`pm-host` 没有命令行参数，Host 配置全部来自 `PROOFMESH_RUST_*` 环境变量；`PROOFMESH_DATABASE_URL` 必需，原 `proofmesh-server` 已随 #387 删除。）
 
-在仅监听回环地址的本机无令牌模式下，注册 HTTP 连接：
-codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
-若服务使用私有单令牌，在注册命令末尾加 --bearer-token-env-var PROOFMESH_TOKEN。让本地的两三个 Codex 窗口都连接这个 /mcp；每个窗口用独立的 agent_id，例如 alice、alice:codex-1、alice:codex-2。
+在 Host 和客户端环境中设置同一个私有 PROOFMESH_TOKEN，再注册 HTTP 连接：
+codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var PROOFMESH_TOKEN
+让本地的两三个 Codex 窗口都连接这个 /mcp；每个窗口用独立的 agent_id，例如 alice、alice:codex-1、alice:codex-2。
 
 用 create_task 建题。演练可取 module_name=Conjectures.Demo.Solo，frozen_statement="2 + 2 ≤ 6"，子题 lowerStep 为 "2 + 2 ≤ 4"，upperStep 为 "4 ≤ 6"，glue_proof 为 "by exact Nat.le_trans lowerStep upperStep"。给子题用全新 ID，并同步修改胶水。把同一 task_id 给各窗口，通过 set_node_guidance 写下思路。每个窗口 claim_node 一个开放子题并 submit_proof；这两个例子的证明项都可用 "by decide"。主窗口也可以随时用 replan_node 直接证明或重拆节点，最后用 get_merged_proof 和 get_task_credits 取结果。
 ```
@@ -155,7 +155,7 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 3. 按 deploy/pm-host.service.example 安装并启动 systemd 服务，ExecStart 指向 pm-host 二进制；环境变量按 deploy/pm-host.env.example 写入服务账户可读的 /etc/proofmesh/pm-host.env。原 deploy/proofmesh.service.example、deploy/host.args.example 与 --host-args-file、--trust-proxy-hops 均已随 #387 删除。
 在 /etc/proofmesh/server.env 设置 PROOFMESH_TOKENS_FILE=/etc/proofmesh/tokens.json 及 PROOFMESH_DATABASE_URL（PostgreSQL DSN，例如 postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh）。在服务环境设置 PATH（含锁定版 lake、lean）、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_ORIGIN=https://实际域名。保持多成员鉴权，仅在用于建题的客户端进程设置 planner 的 PROOFMESH_TOKEN。
 
-4. 按 deploy/Caddyfile.example 将 Engine API 和客户端制品路由到 127.0.0.1:8765，将页面路由到独立 Web 服务。将模板的 PROOFMESH_DOMAIN 设在 Caddy 服务环境，或把域名直接写入站点块。保留已有站点，验证配置后重载 Caddy。先测 http://127.0.0.1:8765/api/health，再测 https://实际域名/api/health：带成员 Bearer 令牌须返回 200、ok=true、backend="lean"，无令牌须返回 401。给我团队 MCP 地址 https://实际域名/mcp。
+4. 按 deploy/Caddyfile.example 将 Engine API 和客户端制品路由到 127.0.0.1:8788，将页面路由到独立 Web 服务。将模板的 PROOFMESH_DOMAIN 设在 Caddy 服务环境，或把域名直接写入站点块。保留已有站点，验证配置后重载 Caddy。先测 http://127.0.0.1:8788/api/health，再测 https://实际域名/api/health：带成员 Bearer 令牌须返回 200、ok=true、backend="lean"，无令牌须返回 401。给我团队 MCP 地址 https://实际域名/mcp。
 
 5. 有真实租约时，在持有该文件的受控网关设置私有 LEASE_PATH、团队 BASE=https://实际域名和 planner 的 PROOFMESH_TOKEN，运行 proofmesh-import-gap "$LEASE_PATH" --url "$BASE/api/tasks"。用返回的 task_id 查询 GET /api/tasks/<task_id>，确认冻结命题和导入。租约文件留在网关。若要启用整文件预检，设置 PROOFMESH_L2_IMAGE 为本机已就绪的验证镜像；需要 toolkit 守卫时再同时配置 PROOFMESH_TOOLKIT_DIR、PROOFMESH_GOLDBACH_REPO，确认服务账户可运行 Node.js，重启 ProofMesh 使设置生效。最后报告健康检查、工具链版本和已导入的 task_id；尚无租约时报告服务已就绪。
 ```

@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimVerificationJobRequest {
+    #[serde(skip)]
+    pub caller_trusted: bool,
     pub worker_id: String,
+    pub instance_id: Option<String>,
     pub worker_member_id: Option<String>,
     pub backend: String,
     pub kinds: Vec<String>,
@@ -77,6 +80,7 @@ pub struct CompleteVerificationJobRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimCertificateJobRequest {
     pub worker_id: String,
+    pub instance_id: Option<String>,
     pub worker_member_id: String,
     pub worker_admission: String,
     pub baseline_id: String,
@@ -153,6 +157,7 @@ pub struct CertificateDependency {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimModuleBuildJobRequest {
     pub worker_id: String,
+    pub instance_id: Option<String>,
     pub backend: String,
     pub baseline_id: Option<String>,
     pub lease_ttl_seconds: f64,
