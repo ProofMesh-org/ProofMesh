@@ -34,7 +34,9 @@ GOLDBACH_STANDBY = "GOLDBACH_STANDBY"
 HANDOFF_GRACE_SECONDS = 300
 DEFAULT_ACTIVE_LIMIT = 8
 DEFAULT_DRAFT_LIMIT = 32
-VERIFIER_ROLES = frozenset({"verifier", "trusted_verifier"})
+# Mirrors rust/crates/pm-service/src/auth/mod.rs::VERIFIER_ROLES: draft_verifier
+# tokens are legal members and must not break planner/owner validation.
+VERIFIER_ROLES = frozenset({"verifier", "trusted_verifier", "draft_verifier"})
 
 GATEWAY_TASK = """EXISTS (SELECT 1 FROM task_notes origin WHERE origin.task_id=t.task_id
     AND origin.author_role='host' AND origin.kind='goldbach_created')"""

@@ -202,6 +202,7 @@ impl Selfcheck {
         prior: SelfcheckSnapshot,
         worker_id: &str,
         now: f64,
+        stale_seconds: f64,
     ) -> Result<HeartbeatTransition, DataError> {
         let mut change = HeartbeatTransition::default();
         let mut generation = prior.current_instance.as_ref().map(|(_, gen)| *gen);
@@ -219,19 +220,14 @@ impl Selfcheck {
                 .insert("selfcheck_retired".into(), json!(true));
             return Ok(change);
         }
-        if let Some(instance) = &self.instance {
-            if !same_instance {
-                let next = generation
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or_else(|| DataError::Query("self-check generation exhausted".into()))?;
-                change.register_instance = Some((instance.clone(), next));
-                generation = Some(next);
-            }
-            change
-                .response
-                .insert("selfcheck_generation".into(), json!(generation));
-        }
+        let handoff = prior.incumbent.as_ref().filter(|worker| {
+            self.instance.is_some()
+                && prior.current_instance.is_none()
+                && self.plan["L1"]["backend"] == worker.backend
+                && worker.worker_version != "unknown"
+                && (worker.last_heartbeat_at > now - stale_seconds
+                    || prior.handoff_challenge.is_some())
+        });
 
         let Some(interval) = self.interval.or(prior.interval) else {
             return Ok(change);
@@ -242,7 +238,15 @@ impl Selfcheck {
                 .unwrap_or(Value::Null)
         };
         let state = saved(prior.state);
-        let mut challenge = saved(prior.challenge);
+        let mut challenge = if handoff.is_some() {
+            prior
+                .handoff_challenge
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or(Value::Null)
+        } else {
+            saved(prior.challenge)
+        };
         if challenge["environments"] != self.plan
             || !challenge["expires_at"]
                 .as_f64()
@@ -270,6 +274,52 @@ impl Selfcheck {
                         })
                 })
         });
+        if accepted.is_some() {
+            challenge = Value::Null;
+        }
+        if self.interval.is_some()
+            && (challenge.is_null()
+                || (self.starting
+                    && challenge["expires_at"].as_f64().unwrap_or(now) - now
+                        < START_WINDOW_SECONDS))
+        {
+            let mut bytes = [0; 16];
+            getrandom::getrandom(&mut bytes).map_err(|err| {
+                DataError::Unavailable(format!("self-check nonce generation failed: {err}"))
+            })?;
+            challenge = json!({"id": hex::encode(bytes), "expires_at": now + CHALLENGE_SECONDS,
+                "environments": self.plan});
+        }
+        if self.starting {
+            challenge["running"] = json!(true);
+        }
+        if let Some(worker) = handoff {
+            if !accepted.is_some_and(|result| handoff_passed(worker, plan, result)) {
+                change
+                    .response
+                    .insert("selfcheck_challenge".into(), challenge.clone());
+                change
+                    .response
+                    .insert("selfcheck_confirmed".into(), Value::Null);
+                change.handoff_challenge = Some(challenge);
+                return Ok(change);
+            }
+        }
+
+        if let Some(instance) = &self.instance {
+            if !same_instance {
+                let next = generation
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| DataError::Query("self-check generation exhausted".into()))?;
+                change.register_instance = Some((instance.clone(), next));
+                generation = Some(next);
+            }
+            change
+                .response
+                .insert("selfcheck_generation".into(), json!(generation));
+        }
+
         let mut entries = Map::new();
         let mut measurements = Map::new();
         let mut events = Vec::new();
@@ -315,25 +365,6 @@ impl Selfcheck {
             }
             entries.insert(path.clone(), entry);
         }
-        if accepted.is_some() {
-            challenge = Value::Null;
-        }
-        if self.interval.is_some()
-            && (challenge.is_null()
-                || (self.starting
-                    && challenge["expires_at"].as_f64().unwrap_or(now) - now
-                        < START_WINDOW_SECONDS))
-        {
-            let mut bytes = [0; 16];
-            getrandom::getrandom(&mut bytes).map_err(|err| {
-                DataError::Unavailable(format!("self-check nonce generation failed: {err}"))
-            })?;
-            challenge = json!({"id": hex::encode(bytes), "expires_at": now + CHALLENGE_SECONDS,
-                "environments": self.plan});
-        }
-        if self.starting {
-            challenge["running"] = json!(true);
-        }
         let accepted_id = accepted.and_then(|result| result["id"].as_str());
         let confirmed = if measurements.len() == plan.len()
             && entries.values().all(|entry| {
@@ -368,6 +399,36 @@ impl Selfcheck {
         });
         Ok(change)
     }
+}
+
+fn handoff_passed(worker: &WorkerControlRecord, plan: &Map<String, Value>, result: &Value) -> bool {
+    let caps: Value = serde_json::from_str(&worker.capabilities_json).unwrap_or_default();
+    let kinds = caps["kinds"].as_array().map(|kinds| {
+        kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    let protocol_version = caps["protocol_version"].as_u64();
+    let previous_kinds = super::effective_worker_kinds(
+        &worker.backend,
+        &worker.worker_version,
+        kinds.as_deref(),
+        protocol_version,
+    );
+    let requires_mathlib = caps["mathlib_available"] == true
+        || caps["mathlib_rev"]
+            .as_str()
+            .is_some_and(|rev| !rev.is_empty());
+    let checks = &result["checks"];
+    checks["L1"]["ok"] == true
+        && (!plan.contains_key("L1_MATHLIB")
+            || !requires_mathlib
+            || checks["L1_MATHLIB"]["ok"] == true)
+        && (!plan.contains_key("L2")
+            || !previous_kinds.iter().any(|kind| kind == "L2")
+            || checks["L2"]["ok"] == true)
 }
 
 fn probe_plan(caps: &Map<String, Value>, backend: &str, policy: Option<&ProbeBaseline>) -> Value {

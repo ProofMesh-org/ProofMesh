@@ -126,7 +126,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
               + Send
               + Sync),
     ) -> Result<HeartbeatResult, DataError> {
-        let (mut record, response) = self.with_workers(|state| {
+        let (mut record, response, published) = self.with_workers(|state| {
             let owner = state
                 .owners
                 .entry(req.worker_id.clone())
@@ -137,6 +137,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 ));
             }
 
+            let incumbent = state.workers.get(&req.worker_id).cloned();
             let entry = state
                 .workers
                 .entry(req.worker_id.clone())
@@ -158,16 +159,25 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 challenge: saved.challenge.clone(),
                 confirmed: saved.confirmed.clone(),
                 current_instance: saved.current_instance.clone(),
+                incumbent,
+                handoff_challenge: saved.handoff_challenge.clone(),
                 known_instance: instance.is_some_and(|id| instances.contains_key(id)),
             })?;
             if change.retired {
                 let mut out = entry.clone();
                 Self::hydrate_member_cooldown(state, &mut out);
-                return Ok((out, change.response));
+                return Ok((out, change.response, false));
+            }
+            if let Some(challenge) = change.handoff_challenge {
+                saved.handoff_challenge = Some(challenge.to_string());
+                let mut out = entry.clone();
+                Self::hydrate_member_cooldown(state, &mut out);
+                return Ok((out, change.response, false));
             }
             if let Some((instance, generation)) = change.register_instance {
                 instances.insert(instance.clone(), generation);
                 saved.current_instance = Some((instance, generation));
+                saved.handoff_challenge = None;
             }
             if let Some(update) = change.update {
                 entry.selfcheck_interval = Some(update.interval);
@@ -197,12 +207,9 @@ impl VerifierWorkerRepository for MockVerifierRepo {
 
             let mut out = entry.clone();
             Self::hydrate_member_cooldown(state, &mut out);
-            Ok((out, change.response))
+            Ok((out, change.response, true))
         })?;
-        if response
-            .get("selfcheck_retired")
-            .is_some_and(|value| value == true)
-        {
+        if !published {
             return Ok((record, response));
         }
 
@@ -477,7 +484,10 @@ impl VerifierQueueRepository for MockVerifierRepo {
         self.queue.claim_certificate_job(req).await
     }
 
-    async fn heartbeat_certificate_job(&self, req: &HeartbeatJobRequest) -> Result<f64, DataError> {
+    async fn heartbeat_certificate_job(
+        &self,
+        req: &HeartbeatCertificateJobRequest,
+    ) -> Result<f64, DataError> {
         self.queue.heartbeat_certificate_job(req).await
     }
 

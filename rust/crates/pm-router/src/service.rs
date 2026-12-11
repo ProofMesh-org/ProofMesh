@@ -10,10 +10,11 @@ use pm_domain::{
     ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
     ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
-    CreateTaskInput, DomainError, ForceReleaseNodeResult, GoldbachCatalogue, PlannerActor,
-    RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult,
-    SetWorkerCooldownInput, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller,
-    WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    CreateTaskInput, DomainError, ForceReleaseNodeResult, GoldbachCatalogue,
+    HeartbeatCertificateInput, PlannerActor, RuntimeInfo, SetNodeGuidanceResult,
+    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, TaskPolicyMetadata,
+    TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    WorkerHeartbeatResponse,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::live::LiveSnapshot;
@@ -175,17 +176,14 @@ pub trait VerifierControlService: Send + Sync {
     async fn heartbeat_certificate_job(
         &self,
         caller: &WorkerCaller,
-        task_id: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
+        input: &HeartbeatCertificateInput,
         now: f64,
     ) -> Result<f64, DomainError>;
 
     async fn complete_certificate_job(
         &self,
         caller: &WorkerCaller,
-        req: &CompleteCertificateJobRequest,
+        req: CompleteCertificateJobRequest,
     ) -> Result<(), DomainError>;
 
     async fn set_worker_cooldown(

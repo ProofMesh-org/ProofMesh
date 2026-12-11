@@ -18,9 +18,10 @@ use pm_domain::{
     ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
     CreateTaskInput, DomainError, ForceReleaseNodeResult, GoldbachCatalogue, HealthPolicyConfig,
-    PlannerActor, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult,
-    SetWorkerCooldownInput, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller,
-    WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    HeartbeatCertificateInput, PlannerActor, RuntimeInfo, SetNodeGuidanceResult,
+    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, TaskPolicyMetadata,
+    TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    WorkerHeartbeatResponse,
 };
 use pm_router::{
     build_router, now_seconds, AppState, FallbackHandler, McpAuthOutcome, McpControlService,
@@ -418,28 +419,18 @@ where
     async fn heartbeat_certificate_job(
         &self,
         caller: &WorkerCaller,
-        task_id: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
+        input: &HeartbeatCertificateInput,
         now: f64,
     ) -> Result<f64, DomainError> {
         self.verifier
-            .heartbeat_certificate_job(
-                caller,
-                task_id,
-                worker_id,
-                lease_epoch,
-                lease_ttl_seconds,
-                now,
-            )
+            .heartbeat_certificate_job(caller, input, now)
             .await
     }
 
     async fn complete_certificate_job(
         &self,
         caller: &WorkerCaller,
-        req: &CompleteCertificateJobRequest,
+        req: CompleteCertificateJobRequest,
     ) -> Result<(), DomainError> {
         self.verifier.complete_certificate_job(caller, req).await
     }

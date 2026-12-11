@@ -382,6 +382,17 @@ pub struct ClaimCertificateInput {
     pub lease_ttl_seconds: Option<f64>,
 }
 
+/// Service-level certificate job heartbeat input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeartbeatCertificateInput {
+    pub task_id: String,
+    pub worker_id: String,
+    pub lease_epoch: i32,
+    pub merge_version: i32,
+    pub admission_token_hash: String,
+    pub lease_ttl_seconds: Option<f64>,
+}
+
 /// Service-level module build job claim input.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimBuildInput {

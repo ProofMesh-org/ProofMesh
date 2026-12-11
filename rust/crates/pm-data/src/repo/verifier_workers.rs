@@ -13,6 +13,8 @@ pub struct SelfcheckSnapshot {
     pub confirmed: Option<String>,
     pub current_instance: Option<(String, i32)>,
     pub known_instance: bool,
+    pub incumbent: Option<WorkerControlRecord>,
+    pub handoff_challenge: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -28,6 +30,7 @@ pub struct SelfcheckUpdate {
 #[derive(Debug, Default)]
 pub struct HeartbeatTransition {
     pub retired: bool,
+    pub handoff_challenge: Option<serde_json::Value>,
     pub register_instance: Option<(String, i32)>,
     pub update: Option<SelfcheckUpdate>,
     pub response: serde_json::Map<String, serde_json::Value>,
@@ -222,6 +225,25 @@ impl VerifierWorkerRepository for PgRepositories {
             return Ok((record, change.response));
         }
 
+        if let Some(challenge) = change.handoff_challenge {
+            let record = fetch_worker_control(&mut tx, &req.worker_id)
+                .await?
+                .filter(|record| record.member_id == req.member_id)
+                .ok_or_else(|| {
+                    DataError::Conflict("worker_id registered to another member".into())
+                })?;
+            sqlx::query(
+                "INSERT INTO verifier_legacy_handoffs(worker_id, challenge) VALUES ($1, $2)
+                 ON CONFLICT(worker_id) DO UPDATE SET challenge = excluded.challenge",
+            )
+            .bind(&req.worker_id)
+            .bind(challenge.to_string())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok((record, change.response));
+        }
+
         let updated = sqlx::query(UPSERT_WORKER)
             .bind(&req.worker_id)
             .bind(&req.member_id)
@@ -251,6 +273,10 @@ impl VerifierWorkerRepository for PgRepositories {
             .bind(generation)
             .execute(&mut *tx)
             .await?;
+            sqlx::query("DELETE FROM verifier_legacy_handoffs WHERE worker_id = $1")
+                .bind(&req.worker_id)
+                .execute(&mut *tx)
+                .await?;
         }
         if let Some(update) = change.update {
             write_selfcheck(&mut tx, &req.worker_id, update).await?;
@@ -545,11 +571,15 @@ async fn read_selfcheck(
     .await?;
     let row = sqlx::query(
         "SELECT w.selfcheck_interval, w.selfcheck_state, w.selfcheck_challenge, w.selfcheck_id,
-                incumbent.instance_id, incumbent.generation,
+                w.backend, w.worker_version, w.last_heartbeat_at,
+                CASE WHEN incumbent.instance_id IS NULL AND $2::text IS NOT NULL
+                     THEN w.capabilities END AS incumbent_capabilities,
+                handoff.challenge AS handoff_challenge, incumbent.instance_id, incumbent.generation,
                 EXISTS(SELECT 1 FROM verifier_worker_instances
                        WHERE worker_id = $1 AND instance_id = $2) AS known_instance
          FROM (SELECT $1::text AS worker_id) requested
          LEFT JOIN verifier_workers w USING (worker_id)
+         LEFT JOIN verifier_legacy_handoffs handoff USING (worker_id)
          LEFT JOIN LATERAL (
              SELECT instance_id, generation FROM verifier_worker_instances
              WHERE worker_id = requested.worker_id ORDER BY generation DESC LIMIT 1
@@ -561,6 +591,18 @@ async fn read_selfcheck(
     .await?;
     let instance_id: Option<String> = row.try_get("instance_id")?;
     let generation: Option<i32> = row.try_get("generation")?;
+    let capabilities: Option<String> = row.try_get("incumbent_capabilities")?;
+    let incumbent = if let Some(capabilities_json) = capabilities {
+        Some(WorkerControlRecord {
+            backend: row.try_get("backend")?,
+            worker_version: row.try_get("worker_version")?,
+            last_heartbeat_at: row.try_get("last_heartbeat_at")?,
+            capabilities_json,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
     Ok(SelfcheckSnapshot {
         interval: row.try_get("selfcheck_interval")?,
         state: row.try_get("selfcheck_state")?,
@@ -568,6 +610,8 @@ async fn read_selfcheck(
         confirmed: row.try_get("selfcheck_id")?,
         current_instance: instance_id.zip(generation),
         known_instance: row.try_get("known_instance")?,
+        incumbent,
+        handoff_challenge: row.try_get("handoff_challenge")?,
     })
 }
 

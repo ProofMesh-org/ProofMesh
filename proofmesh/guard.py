@@ -165,6 +165,18 @@ def visible_source(source, *, mask_literals=False):
     return "".join(visible)
 
 
+def _instance_is_local_scoped(visible: str, token_start: int) -> bool:
+    """`local` anywhere in the current command prefix scopes the instance."""
+    cut = max(
+        (visible.rfind(sep, 0, token_start) + 1 for sep in (";", "\n")),
+        default=0,
+    )
+    return (
+        re.search(r"(?<![A-Za-z0-9_'])local(?![A-Za-z0-9_'])", visible[cut:token_start])
+        is not None
+    )
+
+
 def check_scoped_fragment(code: str, *, allow_global_open: bool = False) -> list[str]:
     visible = visible_source(code)
     if visible is None:
@@ -185,7 +197,7 @@ def check_scoped_fragment(code: str, *, allow_global_open: bool = False) -> list
             depth -= 1
             if depth < 0:
                 return ["unbalanced 'end' escapes enclosing scope"]
-        elif not allow_global_open and (word == "export" or (word == "instance" and previous != "local")):
+        elif not allow_global_open and (word == "export" or (word == "instance" and not _instance_is_local_scoped(visible, token.start()))):
             return ["global instance or export in fragment"]
         previous = word
         previous_end = token.end()
