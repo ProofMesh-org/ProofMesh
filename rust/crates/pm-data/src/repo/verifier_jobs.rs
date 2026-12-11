@@ -293,7 +293,10 @@ impl VerifierQueueRepository for PgRepositories {
                             "quorum_conflict": true,
                             "required_replicas": required_replicas,
                             "replica_members": replica_members,
-                            "completion_digests": vote_digests.iter().map(|(_, digest)| digest).collect::<Vec<_>>(),
+                            "completion_digests": vote_digests
+                                .iter()
+                                .map(|(_, digest)| digest)
+                                .collect::<Vec<_>>(),
                         }).to_string())
                     } else {
                         req.result_json.clone()
