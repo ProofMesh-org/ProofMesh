@@ -938,6 +938,135 @@ mod tests {
         assert!(check(repo).await.unwrap_err().contains("version 1"));
     }
 
+    #[tokio::test]
+    async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
+        use std::env;
+        use std::path::Path;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+            assert_ne!(
+                env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+                Ok("1"),
+                "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+            );
+            return;
+        };
+        let schema = format!(
+            "pm_stop_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let admin = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn))
+            .await
+            .expect("connect to the test database");
+        let test_schema = schema.clone();
+        let result = tokio::spawn(async move {
+            let status = Command::new(
+                env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()),
+            )
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg("-c")
+            .arg("import os, sys; from proofmesh.db import ProofMeshDB; ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()")
+            .arg(&test_schema)
+            .status()
+            .expect("launch the canonical Python schema bootstrap");
+            assert!(status.success());
+
+            let config = HostConfig::from_lookup(lookup(&[
+                ("PROOFMESH_DATABASE_URL", &dsn),
+                ("PROOFMESH_RUST_PG_SCHEMA", &test_schema),
+                ("PROOFMESH_RUST_ROUTES", "agents"),
+                ("PROOFMESH_RUST_MEMBER_TOKENS", "StopFixture:member-fixture:prover"),
+            ]))
+            .expect("test host configuration");
+            assert!(config.pg_statement_timeout.is_none());
+            let app = build_host_router(&config).await.expect("test host router");
+            let get_slots = Request::builder()
+                .uri("/api/me/agents")
+                .header("authorization", "Bearer member-fixture")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(call(app.clone(), get_slots).await.0, StatusCode::OK);
+
+            let post_agent = |uri: &str, token: &str, payload: &'static str| {
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap()
+            };
+            let attach = post_agent("/api/me/agents/attach", "member-fixture", r#"{"slot":1}"#);
+            let (status, _, body) = call(app.clone(), attach).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let attached: pm_domain::ProverAttachResult = serde_json::from_slice(&body).unwrap();
+
+            let fixture = pm_data::PgPoolHandle::connect(
+                &pm_data::PgPoolConfig::new(dsn).with_schema(test_schema),
+            )
+            .await
+            .expect("connect the independent database fixture");
+            sqlx::query(
+                "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+                 VALUES ('stop-task', 'Example', 'True', '[]', 'mock')",
+            )
+            .execute(fixture.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO nodes(node_id, task_id, statement, imports, status, claimed_by, lease_expires_at)
+                 VALUES ('stop-node', 'stop-task', 'True', '[]', 'LEASED', $1, $2)",
+            )
+            .bind(&attached.agent_id)
+            .bind(pm_router::now_seconds() + 120.0)
+            .execute(fixture.pool())
+            .await
+            .unwrap();
+
+            let mut lock = fixture.begin_read_write().await.unwrap();
+            sqlx::query("LOCK TABLE global_notices IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            let disconnect = post_agent("/api/me/agents/disconnect", &attached.token, "{}");
+            let (status, _, body) = tokio::time::timeout(
+                Duration::from_secs(2),
+                call(app.clone(), disconnect),
+            )
+            .await
+            .expect("stop must return while the notices table remains locked");
+            assert_eq!(status, StatusCode::OK);
+            let pulse: pm_domain::ProverPulseResult = serde_json::from_slice(&body).unwrap();
+            assert!(pulse.stop);
+            assert!(pulse.broadcasts.is_none());
+            let lease: (String, Option<String>) =
+                sqlx::query_as("SELECT status, claimed_by FROM nodes WHERE node_id = 'stop-node'")
+                    .fetch_one(&mut *lock)
+                    .await
+                    .unwrap();
+            assert_eq!(lease, ("OPEN".into(), None));
+
+            lock.rollback().await.unwrap();
+            let heartbeat = post_agent("/api/me/agents/heartbeat", &attached.token, "{}");
+            assert_eq!(call(app, heartbeat).await.0, StatusCode::FORBIDDEN);
+            fixture.close().await;
+        })
+        .await;
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .execute(admin.pool())
+            .await
+            .expect("remove the test schema");
+        admin.close().await;
+        result.unwrap();
+    }
+
     #[test]
     fn phase_two_config_enables_verifiers_metrics_and_background_tasks() {
         let config = HostConfig::from_lookup(lookup(&[
