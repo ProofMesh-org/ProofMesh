@@ -255,14 +255,6 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             ));
         }
 
-        // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
-        if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
-            || worker.active_jobs >= worker.max_concurrency
-        {
-            return Ok(None);
-        }
-
-        // Validate admission token if provided (or required for non-trusted workers on Lean).
         if let Some(ref token_hash) = input.admission_token_hash {
             let grant = self
                 .repo
@@ -279,6 +271,17 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     "verifier admission does not match worker identity".into(),
                 ));
             }
+        } else if worker.backend == "lean" && !caller.trusted_verifier && !caller.is_admin() {
+            return Err(DomainError::Forbidden(
+                "Lean verification claims require verifier admission".into(),
+            ));
+        }
+
+        // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
+        if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
+            || worker.active_jobs >= worker.max_concurrency
+        {
+            return Ok(None);
         }
 
         let caps = validate_capabilities(&worker.capabilities_json)?;

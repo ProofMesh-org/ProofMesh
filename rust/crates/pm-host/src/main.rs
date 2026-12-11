@@ -1233,6 +1233,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_mcp_discovers_exploration_from_authenticated_fallback() {
+        use axum::http::header;
+        use pm_domain::ProverInstanceRecord;
+        use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
+        use pm_service::auth::{sha256_bearer, AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::mcp::McpConfig;
+        use pm_service::McpService;
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        struct ExplorationUpstream(AtomicU8);
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for ExplorationUpstream {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                let token = req.headers()[header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let encoding = if token == "Bearer pmx_scoped" {
+                    "gzip"
+                } else {
+                    "identity"
+                };
+                assert_eq!(req.headers()[header::ACCEPT_ENCODING], encoding);
+                let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rpc["method"], "tools/list");
+                let schema = json!({"type": "object", "required": ["work_id"]});
+                let tool = |name| json!({"name": name, "inputSchema": schema});
+                let tools = match token.as_str() {
+                    "Bearer pmx_scoped" => {
+                        vec![tool("list_exploration"), tool("publish_exploration")]
+                    }
+                    "Bearer planner-key" | "Bearer prover-key" => match self
+                        .0
+                        .load(Ordering::SeqCst)
+                    {
+                        0 => vec![tool("claim_node")],
+                        1 => vec![
+                            tool("claim_node"),
+                            tool("list_exploration"),
+                            tool("resolve_exploration"),
+                        ],
+                        2 => vec![
+                            tool("claim_next_exploration"),
+                            tool("delegate_exploration"),
+                            tool("upstream_only"),
+                        ],
+                        _ => return Response::builder().status(503).body(Body::empty()).unwrap(),
+                    },
+                    _ => panic!("unexpected upstream credential"),
+                };
+                Response::new(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": tools},
+                    })
+                    .to_string(),
+                ))
+            }
+        }
+
+        let mut tokens = StaticTokenConfig::default();
+        for (key, member, role) in [
+            ("planner-key", "Planner", "planner"),
+            ("prover-key", "Prover", "prover"),
+        ] {
+            tokens.members.insert(
+                key.into(),
+                StaticMember {
+                    member_id: member.into(),
+                    roles: vec![role.into()],
+                },
+            );
+        }
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        auth_repo.seed(|state| {
+            state.prover_instances.insert(
+                sha256_bearer("pm_inst_fixture"),
+                ProverInstanceRecord {
+                    member_id: "Prover".into(),
+                    agent_id: "Prover:1".into(),
+                    enabled: true,
+                    issuer_hash: Some(sha256_bearer("prover-key")),
+                    last_seen_at: Some(pm_router::now_seconds()),
+                    ..Default::default()
+                },
+            );
+        });
+        let auth = Arc::new(AuthService::new(auth_repo, tokens));
+        let mcp = Arc::new(McpService::new(
+            pm_data::MockNodeWriteRepo::new(),
+            McpConfig::default(),
+        ));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(auth, mcp, true));
+        let upstream = Arc::new(ExplorationUpstream(AtomicU8::new(0)));
+        let state = AppState::new(mock_registry_service(
+            Duration::ZERO,
+            HealthExtras {
+                l1_sandbox: "remote".into(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ))
+        .with_mcp_service(Some(host_mcp))
+        .with_routes(RouteGroup::ALL.into_iter().collect());
+        let app = build_router(state.clone().with_fallback(Some(upstream.clone())));
+        let list = |app, token| async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
+                ))
+                .unwrap();
+            let (status, _, body) = call(app, request).await;
+            assert_eq!(status, StatusCode::OK);
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["id"], "catalog");
+            reply["result"]["tools"].as_array().unwrap().clone()
+        };
+        let find =
+            |tools: Vec<Value>, name: &str| tools.into_iter().find(|tool| tool["name"] == name);
+
+        let disabled = list(app.clone(), "planner-key").await;
+        assert!(find(disabled.clone(), "claim_node").is_some());
+        assert!(find(disabled.clone(), "list_exploration").is_none());
+
+        upstream.0.store(1, Ordering::SeqCst);
+        let inbox = list(app.clone(), "planner-key").await;
+        assert!(find(inbox.clone(), "list_exploration").is_some());
+        assert!(find(inbox.clone(), "resolve_exploration").is_some());
+        assert!(find(inbox, "claim_next_exploration").is_none());
+
+        upstream.0.store(2, Ordering::SeqCst);
+        let planner = list(app.clone(), "planner-key").await;
+        assert_eq!(
+            find(planner.clone(), "claim_next_exploration").unwrap()["inputSchema"]["required"],
+            json!(["work_id"]),
+        );
+        assert!(find(planner.clone(), "delegate_exploration").is_some());
+        assert!(find(planner, "upstream_only").is_none());
+        let prover = list(app.clone(), "prover-key").await;
+        assert!(find(prover.clone(), "claim_next_exploration").is_some());
+        assert!(find(prover, "delegate_exploration").is_none());
+
+        let scoped = list(app.clone(), "pmx_scoped").await;
+        assert_eq!(scoped.len(), 2);
+        assert!(find(scoped, "list_exploration").is_some());
+        let instance = list(app.clone(), "pm_inst_fixture").await;
+        assert!(find(instance.clone(), "claim_node").is_some());
+        assert!(find(instance, "claim_next_exploration").is_none());
+
+        upstream.0.store(3, Ordering::SeqCst);
+        assert_eq!(list(app, "planner-key").await, disabled);
+        assert_eq!(list(build_router(state), "planner-key").await, disabled);
+    }
+
+    #[tokio::test]
     async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         use axum::http::header;
         use pm_data::mock::nodes::{MockProofNode, MockProofTask};
