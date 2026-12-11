@@ -2,12 +2,15 @@
 //!
 //! Set `PROOFMESH_DATABASE_URL` to run against a disposable schema on
 //! PostgreSQL 16. `PROOFMESH_REQUIRE_PG_TEST=1` turns a missing DSN into a
-//! failure instead of a skip.
+//! failure instead of a skip. Set both `PROOFMESH_PG_RESTRICTED_DATABASE_URL`
+//! and `PROOFMESH_PG_RESTRICTED_SCHEMA` to exercise the existing-schema path as
+//! a role without database-level CREATE privilege.
 
 use std::{env, time::SystemTime, time::UNIX_EPOCH};
 
 use pm_data::{
-    apply_schema_migrations, load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle,
+    apply_schema_migrations, ensure_migration_schema, load_schema_bundle, MigrationError,
+    PgPoolConfig, PgPoolHandle,
 };
 use sqlx::Row;
 
@@ -73,8 +76,11 @@ async fn run_contract(
         .await
         .unwrap();
 
-    // Do not pre-create this schema: PgPoolHandle must create it before setting
-    // search_path so a deployment never depends on an out-of-band CREATE SCHEMA.
+    // Ordinary pools require the schema to exist and never create it.
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
     let config = PgPoolConfig::new(dsn).with_schema(schema);
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let current_schema: String = sqlx::query_scalar("SELECT current_schema()::text")
@@ -217,11 +223,99 @@ async fn run_contract(
     admin.close().await;
 }
 
+async fn run_schema_bootstrap_contract(
+    dsn: &str,
+    bundle: &pm_domain::SchemaMigrationBundle,
+    schema: &str,
+) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
+        .await
+        .expect("unscoped migration connection");
+    let configured = PgPoolConfig::new(dsn).with_schema(schema);
+    assert!(
+        PgPoolHandle::connect(&configured).await.is_err(),
+        "ordinary pools must reject a missing schema"
+    );
+
+    ensure_migration_schema(&admin, schema)
+        .await
+        .expect("explicit migration creates a missing schema");
+    // Idempotent on an existing schema: this path must not issue
+    // CREATE SCHEMA IF NOT EXISTS, which requires database CREATE privilege.
+    ensure_migration_schema(&admin, schema)
+        .await
+        .expect("explicit migration accepts an existing schema");
+    admin.close().await;
+
+    let pool = PgPoolHandle::connect(&configured)
+        .await
+        .expect("configured pool connects after explicit bootstrap");
+    let current_schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(current_schema, schema);
+    let report = apply_schema_migrations(&pool, bundle, 1234.5)
+        .await
+        .expect("apply migrations after explicit bootstrap");
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6]);
+    pool.close().await;
+}
+
+async fn run_restricted_role_contract(dsn: &str, schema: &str) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
+        .await
+        .expect("restricted-role unscoped connection");
+    let has_database_create: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_database_privilege(current_user, current_database(), 'CREATE')",
+    )
+    .fetch_one(admin.pool())
+    .await
+    .unwrap();
+    assert!(
+        !has_database_create,
+        "restricted role unexpectedly has database CREATE"
+    );
+    let has_schema_usage: bool =
+        sqlx::query_scalar("SELECT pg_catalog.has_schema_privilege(current_user, $1, 'USAGE')")
+            .bind(schema)
+            .fetch_one(admin.pool())
+            .await
+            .unwrap();
+    assert!(
+        has_schema_usage,
+        "restricted role needs USAGE on the existing schema"
+    );
+
+    ensure_migration_schema(&admin, schema)
+        .await
+        .expect("existing schema does not require database CREATE privilege");
+    admin.close().await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(schema))
+        .await
+        .expect("restricted role connects to the existing schema");
+    let current_schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(current_schema, schema);
+    pool.close().await;
+}
+
 async fn run_legacy_repair_contract(
     dsn: &str,
     bundle: &pm_domain::SchemaMigrationBundle,
     schema: &str,
 ) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(schema))
         .await
         .unwrap();
@@ -300,8 +394,19 @@ fn postgres_schema_migrations_contract() {
     };
     let bundle = load_schema_bundle().unwrap();
     let schema = unique_schema("pm_migrate");
+    let bootstrap_schema = unique_schema("pm_migrate_bootstrap");
     let race_schema = unique_schema("pm_migrate_race");
     let repair_schema = unique_schema("pm_migrate_repair");
+    let restricted = match (
+        env::var("PROOFMESH_PG_RESTRICTED_DATABASE_URL"),
+        env::var("PROOFMESH_PG_RESTRICTED_SCHEMA"),
+    ) {
+        (Ok(dsn), Ok(schema)) => Some((dsn, schema)),
+        (Err(_), Err(_)) => None,
+        _ => panic!(
+            "set both PROOFMESH_PG_RESTRICTED_DATABASE_URL and PROOFMESH_PG_RESTRICTED_SCHEMA"
+        ),
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -312,12 +417,17 @@ fn postgres_schema_migrations_contract() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(async {
             run_contract(&dsn, &bundle, &schema, &race_schema).await;
+            run_schema_bootstrap_contract(&dsn, &bundle, &bootstrap_schema).await;
             run_legacy_repair_contract(&dsn, &bundle, &repair_schema).await;
+            if let Some((restricted_dsn, restricted_schema)) = &restricted {
+                run_restricted_role_contract(restricted_dsn, restricted_schema).await;
+            }
         })
     }));
     runtime.block_on(async {
         cleanup_schema(&dsn, &race_schema).await;
         cleanup_schema(&dsn, &schema).await;
+        cleanup_schema(&dsn, &bootstrap_schema).await;
         cleanup_schema(&dsn, &repair_schema).await;
     });
     if let Err(payload) = result {

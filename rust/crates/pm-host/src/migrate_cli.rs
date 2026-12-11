@@ -130,6 +130,20 @@ impl MigrationFailure {
     }
 }
 
+async fn connect_migration_pool(config: &PgPoolConfig) -> Result<PgPoolHandle, MigrationFailure> {
+    match PgPoolHandle::connect(config).await {
+        Ok(pool) => Ok(pool),
+        Err(pm_data::DataError::Query(message)) => Err(MigrationFailure::new(
+            1,
+            format!("migration configuration error: {message}"),
+        )),
+        Err(error) => Err(MigrationFailure::new(
+            3,
+            format!("database connection failed: {error}"),
+        )),
+    }
+}
+
 fn migration_timestamp() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -152,21 +166,18 @@ pub(crate) async fn run_migration(
     config: &MigrationConfig,
 ) -> Result<MigrationApplyReport, MigrationFailure> {
     let bundle = load_schema_bundle().map_err(failure_from_error)?;
-    let pool = match PgPoolHandle::connect(&config.pool).await {
-        Ok(pool) => pool,
-        Err(pm_data::DataError::Query(message)) => {
-            return Err(MigrationFailure::new(
-                1,
-                format!("migration configuration error: {message}"),
-            ));
-        }
-        Err(error) => {
-            return Err(MigrationFailure::new(
-                3,
-                format!("database connection failed: {error}"),
-            ));
-        }
-    };
+    if let Some(schema) = config.pool.schema.as_deref() {
+        // The ordinary configured pool correctly rejects missing schemas. Only
+        // this explicit migration path may bootstrap one, through an unscoped
+        // connection so the target schema is not required to exist yet.
+        let mut admin_config = config.pool.clone();
+        admin_config.schema = None;
+        let admin = connect_migration_pool(&admin_config).await?;
+        let ensure_result = pm_data::ensure_migration_schema(&admin, schema).await;
+        admin.close().await;
+        ensure_result.map_err(failure_from_error)?;
+    }
+    let pool = connect_migration_pool(&config.pool).await?;
     let result = apply_schema_migrations(&pool, &bundle, migration_timestamp()).await;
     pool.close().await;
     result.map_err(failure_from_error)

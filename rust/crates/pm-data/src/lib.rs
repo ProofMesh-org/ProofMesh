@@ -16,8 +16,8 @@ pub mod repo;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
 pub use migrate::{
-    apply_schema_migrations, embedded_schema_bundle, load_schema_bundle, migration_checksum,
-    MigrationError, SCHEMA_BUNDLE_FORMAT,
+    apply_schema_migrations, embedded_schema_bundle, ensure_migration_schema, load_schema_bundle,
+    migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
 pub use mock::{
     MockAccountRepo, MockNodeWriteRepo, MockPlannerRepo, MockQueueRepo, MockRepo, MockVerifierRepo,

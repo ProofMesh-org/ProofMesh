@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use thiserror::Error;
 
-use crate::pool::PgPoolHandle;
+use crate::pool::{PgPoolConfig, PgPoolHandle};
 
 /// Format version understood by this build.
 pub const SCHEMA_BUNDLE_FORMAT: u32 = 1;
@@ -60,6 +60,44 @@ pub fn load_schema_bundle() -> Result<SchemaMigrationBundle, MigrationError> {
         .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
     validate_schema_bundle(&bundle)?;
     Ok(bundle)
+}
+
+/// Ensure a target schema exists for the explicit migration entrypoint.
+///
+/// This intentionally avoids `CREATE SCHEMA IF NOT EXISTS`: PostgreSQL checks
+/// database-level CREATE privilege for that statement even when the schema is
+/// already present. Ordinary pool initialization never calls this helper.
+pub async fn ensure_migration_schema(
+    admin: &PgPoolHandle,
+    schema: &str,
+) -> Result<(), MigrationError> {
+    PgPoolConfig::default()
+        .with_schema(schema)
+        .validate()
+        .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
+
+    let mut tx = admin.pool().begin().await.map_err(execute_error)?;
+    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))")
+        .bind(schema)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+    )
+    .bind(schema)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(execute_error)?;
+    if !exists {
+        // The identifier is validated using the same PostgreSQL identifier
+        // rules as PgPoolConfig before interpolation into DDL.
+        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+            .execute(&mut *tx)
+            .await
+            .map_err(execute_error)?;
+    }
+    tx.commit().await.map_err(execute_error)
 }
 
 /// Python-compatible migration fingerprint: `sha256(name + "\0" + sql)`.
@@ -351,7 +389,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6]
         );
     }
 
