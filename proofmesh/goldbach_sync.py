@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -563,11 +564,11 @@ def gateway_gap(tool, key, checkout, service, *, claims_closed=False):
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise StatusUnavailable("gateway checkout unavailable") from exc
-    locations = paths.stdout.splitlines()
+    # Git emits filesystem paths, which can differ from the locale's text encoding.
+    locations = [os.fsdecode(path) for path in paths.stdout.splitlines()]
     if len(locations) != 2 or Path(locations[0]).resolve() != checkout.resolve():
         raise StatusUnavailable("configured checkout is not the repository root")
     lease = Path(locations[1]) / "goldbach-lease.json"

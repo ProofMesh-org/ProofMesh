@@ -1075,8 +1075,8 @@ def test_full_and_priority_keep_focus_paused_even_with_working_checkout(
     task_id = "L-alternating-focus"
     runtime = GoldbachSyncRuntime(pg_db, Verifier("mock"))
     _create_recovery_tasks(runtime, (task_id,))
-    checkout = tmp_path / task_id
-    checkout.mkdir()
+    checkout = tmp_path / "证明工作区" / task_id
+    checkout.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     target = {"id": task_id, "module": "Conjectures.Demo.OutboxGap", "statement": "True", "imports": []}
     (checkout / ".git/goldbach-lease.json").write_text(json.dumps({"gap": target}), encoding="utf-8")
