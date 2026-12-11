@@ -624,7 +624,10 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     .transition(Some("QUEUED"), Some("RUNNING"))
                     .anomaly_if(admission_empty, "empty_cert_admission")
                     .detail_kv("queue", json!("certificate"))
-                    .detail_kv("trusted", json!(trusted))
+                    .detail_kv(
+                        "trusted",
+                        json!(caller.trusted_verifier || caller.is_admin()),
+                    )
                     .detail_kv("baseline_id", json!(cert.baseline_id))
                     .detail_kv("merge_version", json!(cert.merge_version));
                 tracing::info!(
