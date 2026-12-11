@@ -31,6 +31,7 @@ from .goldbach_host import (
     DEFAULT_BASE_BACKOFF_SECONDS,
     DEFAULT_JITTER_RATIO,
     DEFAULT_MAX_BACKOFF_SECONDS,
+    GATEWAY_SYNC_STATE_SETTING_NAME,
     GAP,
     GoldbachOutboxStore,
     GoldbachSyncStateStore,
@@ -185,7 +186,9 @@ class PgGatewayStateBackend:
         self.db = db
         self.max_cas_retries = max(1, int(max_cas_retries))
         self.outbox = GoldbachOutboxStore(db, max_cas_retries=self.max_cas_retries)
-        self.sync_state = GoldbachSyncStateStore(db, max_cas_retries=self.max_cas_retries)
+        self.sync_state = GoldbachSyncStateStore(
+            db, setting_name=GATEWAY_SYNC_STATE_SETTING_NAME, max_cas_retries=self.max_cas_retries,
+        )
 
     def _read_setting(self, name: str, default):
         with self.db.transaction(write=False) as conn:
@@ -286,7 +289,7 @@ class FileGatewayStateBackend:
         self.state_dir = state_dir
         self._memory_db = _MemoryRuntimeSettingsDB()
         self.outbox = GoldbachOutboxStore(self._memory_db)
-        self.sync_state = GoldbachSyncStateStore(self._memory_db)
+        self.sync_state = GoldbachSyncStateStore(self._memory_db, setting_name=GATEWAY_SYNC_STATE_SETTING_NAME)
 
     def read_catalogue(self, default=None):
         return read(self.state_dir / "catalogue.json", default)
@@ -1869,9 +1872,13 @@ def main(argv=None):
                 return 0
             retry_sync_at = 0
             retry_partial = False
-            last_priority_sync_at = 0
             catalog = args.state / "catalogue.json"
             backend = _resolve_backend(args)
+            last_priority_sync_at = (
+                backend.sync_state.snapshot()["last_priority_sync_at"]
+                if args.action == "run" and backend.is_pg
+                else 0
+            )
             while True:
                 try:
                     pending = backend.read_retry_at() if args.action == "run" else None

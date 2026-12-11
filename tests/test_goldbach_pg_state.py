@@ -15,10 +15,11 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from proofmesh import goldbach_gateway
+from proofmesh import goldbach_gateway, goldbach_sync
 from proofmesh.db import ProofMeshDB
 from proofmesh.goldbach_gateway import (
     FileGatewayStateBackend,
@@ -27,7 +28,7 @@ from proofmesh.goldbach_gateway import (
     _resolve_backend,
     main,
 )
-from proofmesh.goldbach_host import OutboxState
+from proofmesh.goldbach_host import GoldbachSyncStateStore, OutboxState, gateway_priority_snapshot
 
 HOST_URL = "http://127.0.0.1:9"
 STATEFUL_ACTIONS = ("run", "sync", "once")
@@ -179,3 +180,93 @@ def test_pg_outbox_and_sync_state_survive_a_reopened_connection(pg_db):
         snapshot = reopened.sync_state.snapshot()
         assert snapshot["last_full_sync_at"] == 3.0
         assert snapshot["full_sync_runs"] == 1
+
+
+def test_pg_gateway_and_host_sync_cursors_are_independent_after_reopen(pg_db, tmp_path, monkeypatch):
+    now = time.time()
+    old_full_at = now - 400
+    old_priority_at = now - 380
+    legacy = GoldbachSyncStateStore(pg_db, setting_name="goldbach_sync_state")
+    legacy.record_sync_run("full", now=now)
+    legacy.set_retry_after(now + 3600)
+    legacy_state = legacy.snapshot()
+    host_state = GoldbachSyncStateStore(pg_db)
+    gateway = PgGatewayStateBackend(pg_db)
+
+    tool = tmp_path / "goldbach.py"
+    tool.touch()
+    service = SimpleNamespace(db=pg_db)
+    config = {"owner": "operator", "tool": tool, "targets": []}
+    args = _namespace(tmp_path, db=pg_db)
+    monkeypatch.setattr(goldbach_sync, "official", lambda *_args: '{"gaps":[]}')
+    monkeypatch.setattr(goldbach_gateway, "request_json", lambda *_args: {})
+    monkeypatch.setattr(goldbach_gateway, "catalogue_items", lambda *_args: {})
+
+    assert goldbach_sync.run_two_tier_tick(service, config, now=old_full_at)["tier"] == "full"
+    assert goldbach_sync.run_two_tier_tick(service, config, now=old_priority_at)["tier"] == "priority"
+    assert gateway.sync_state.snapshot()["last_full_sync_at"] == 0
+    assert gateway.sync_state.snapshot()["last_priority_sync_at"] == 0
+
+    host_state.set_retry_after(now + 300)
+    assert goldbach_gateway.sync(args) == 0
+    assert goldbach_gateway.sync_priority(args, now=now + 5)["tier"] == "priority"
+    gateway_state = gateway.sync_state.snapshot()
+    assert gateway_state["last_full_sync_at"] >= now
+    assert gateway_state["last_priority_sync_at"] == now + 5
+    assert host_state.snapshot()["last_full_sync_at"] == old_full_at
+    assert host_state.snapshot()["last_priority_sync_at"] == old_priority_at
+    assert host_state.get_retry_after() == now + 300
+
+    gateway.save_retry_at(now + 600)
+    host_state.clear_retry_after()
+    assert goldbach_sync.run_two_tier_tick(service, config, now=now + 10)["tier"] == "full"
+    with pytest.raises(goldbach_gateway.CatalogueDeferred):
+        goldbach_gateway.sync_priority(args, now=now + 10)
+    assert gateway.read_retry_at() == now + 600
+    host_state.set_retry_after(now + 700)
+    gateway.clear_retry_at()
+    assert host_state.get_retry_after() == now + 700
+    assert legacy.snapshot() == legacy_state
+
+    with closing(ProofMeshDB(pg_db.dsn, schema=pg_db.schema)) as reopened:
+        gateway = PgGatewayStateBackend(reopened)
+        host_state = GoldbachSyncStateStore(reopened)
+        snapshot = gateway.sync_state.snapshot()
+        assert snapshot["last_full_sync_at"] == gateway_state["last_full_sync_at"]
+        assert snapshot["last_priority_sync_at"] == gateway_state["last_priority_sync_at"]
+        assert gateway.read_retry_at() is None
+        assert host_state.get_retry_after() == now + 700
+        assert host_state.snapshot()["last_full_sync_at"] == now + 10
+        assert host_state.snapshot()["last_priority_sync_at"] == old_priority_at
+        settings = SimpleNamespace(service=SimpleNamespace(db=reopened))
+        assert gateway_priority_snapshot(settings)["sync_state"] == snapshot
+
+
+@posix_only
+def test_pg_gateway_run_respects_priority_interval_after_restart(pg_db, tmp_path, monkeypatch):
+    backend = PgGatewayStateBackend(pg_db)
+    backend.save_catalogue({})
+    now = time.time()
+    backend.sync_state.record_sync_run("full", now=now)
+    backend.sync_state.record_sync_run("priority", now=now)
+    monkeypatch.setenv("PROOFMESH_DATABASE_URL", pg_db.dsn)
+    monkeypatch.setenv("PROOFMESH_DB_SCHEMA", pg_db.schema)
+    monkeypatch.setenv("PROOFMESH_TOKEN", "test-token")
+
+    def unexpected_sync(_args):
+        pytest.fail("a restarted gateway must honor the stored sync interval")
+
+    class TickFinished(Exception):
+        pass
+
+    def finish_tick(_args):
+        raise TickFinished
+
+    monkeypatch.setattr(goldbach_gateway, "sync", unexpected_sync)
+    monkeypatch.setattr(goldbach_gateway, "sync_priority", unexpected_sync)
+    monkeypatch.setattr(goldbach_gateway, "Gateway", finish_tick)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    with pytest.raises(TickFinished):
+        main(_argv("run", tmp_path / "state", repo, "--priority-sync-interval", "3600"))

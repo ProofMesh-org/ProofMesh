@@ -36,7 +36,10 @@ GATEWAY_STATES = {
 }
 
 OUTBOX_SETTING_NAME = "goldbach_outbox"
-SYNC_STATE_SETTING_NAME = "goldbach_sync_state"
+# The legacy goldbach_sync_state row mixed both upstreams. Leave it for
+# rollback and start each independent cursor without its ambiguous deadlines.
+HOST_SYNC_STATE_SETTING_NAME = "goldbach_host_sync_state"
+GATEWAY_SYNC_STATE_SETTING_NAME = "goldbach_gateway_sync_state"
 OUTBOX_NAMESPACE = uuid.UUID("7f3b8c9e-6c28-4d89-9f7e-2e5b3f8d1a4c")
 OUTBOX_ACTIONS = frozenset({"claim", "submit", "report_progress", "release"})
 MAX_OUTBOX_HISTORY = 16
@@ -1016,7 +1019,7 @@ def _normalize_sync_state(doc: dict | None) -> dict:
 class GoldbachSyncStateStore:
     """PG-backed two-tier sync telemetry and rate-limit cursor in ``runtime_settings``."""
 
-    def __init__(self, db, *, setting_name: str = SYNC_STATE_SETTING_NAME, max_cas_retries: int = 8):
+    def __init__(self, db, *, setting_name: str = HOST_SYNC_STATE_SETTING_NAME, max_cas_retries: int = 8):
         self.db = db
         self.setting_name = setting_name
         self.max_cas_retries = max(1, int(max_cas_retries))
@@ -1146,7 +1149,7 @@ def gateway_priority_snapshot(settings, *, limit: int = 64, now: float | None = 
     with service.db.transaction(write=False) as conn:
         priority_tasks = list_priority_sync_tasks(conn, now=now, limit=limit)
     outbox = GoldbachOutboxStore(service.db).metrics()
-    sync_state = GoldbachSyncStateStore(service.db).snapshot()
+    sync_state = GoldbachSyncStateStore(service.db, setting_name=GATEWAY_SYNC_STATE_SETTING_NAME).snapshot()
     return {
         "priority_tasks": [row["task_id"] for row in priority_tasks],
         "leased_tasks": [
