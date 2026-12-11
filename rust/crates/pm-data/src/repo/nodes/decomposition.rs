@@ -357,7 +357,8 @@ pub(super) async fn commit_decomposition(
             }
 
             if let Some(limit) = req.max_active_leases_per_member {
-                let prefix = format!("{}:%", req.member_key);
+                // Literal prefix for strpos; LIKE would treat _ / % as wildcards.
+                let prefix = format!("{}:", req.member_key);
                 let active_count: i64 = sqlx::query_scalar(COUNT_MEMBER_ACTIVE_LEASES)
                     .bind(&req.member_key)
                     .bind(&prefix)
@@ -549,4 +550,4 @@ SELECT COUNT(*)
 FROM nodes
 WHERE status = 'LEASED'
   AND lease_expires_at > $3
-  AND (claimed_by = $1 OR claimed_by LIKE $2)";
+  AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)";
