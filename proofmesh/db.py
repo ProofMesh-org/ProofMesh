@@ -96,8 +96,8 @@ CREATE OR REPLACE TRIGGER summary_on_insert
 CREATE OR REPLACE FUNCTION pm_trg_summary_on_node_update() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM node_summary_changes WHERE node_id = NEW.node_id;
-    INSERT INTO node_summary_changes(node_id, task_id) VALUES(NEW.node_id, NEW.task_id);
+    INSERT INTO node_summary_changes(node_id, task_id) VALUES(NEW.node_id, NEW.task_id)
+        ON CONFLICT (node_id) DO UPDATE SET task_id = EXCLUDED.task_id, change_id = DEFAULT;
     RETURN NEW;
 END;
 $$;
@@ -110,9 +110,9 @@ CREATE OR REPLACE TRIGGER summary_on_update
 CREATE OR REPLACE FUNCTION pm_trg_summary_on_failure() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM node_summary_changes WHERE node_id = NEW.node_id;
     INSERT INTO node_summary_changes(node_id, task_id)
-        SELECT node_id, task_id FROM nodes WHERE node_id = NEW.node_id;
+        SELECT node_id, task_id FROM nodes WHERE node_id = NEW.node_id
+        ON CONFLICT (node_id) DO UPDATE SET task_id = EXCLUDED.task_id, change_id = DEFAULT;
     RETURN NEW;
 END;
 $$;
