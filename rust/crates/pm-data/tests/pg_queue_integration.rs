@@ -38,6 +38,101 @@ ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close(
     assert!(status.success(), "canonical schema bootstrap failed");
 }
 
+// Hold the worker's job write open at the lease boundary. The reclaimer sees the
+// old committed expiry, while the worker began before the lease expired.
+async fn exercise_reclaim_race(pool: &PgPoolHandle, repo: &PgRepositories, complete: bool) {
+    let job = if complete { "race_done" } else { "race_renew" };
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id,kind,backend,status,source,created_at,
+        started_at,worker_id,lease_epoch,lease_expires_at,attempts,max_attempts)
+        VALUES ($1,'L1','lean','CLAIMED','src',1,2,'worker',1,10,1,3)",
+    )
+    .bind(job)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO verification_attempts(job_id,epoch,worker_id,wait_seconds,retry)
+        VALUES ($1,1,'worker',0,0)",
+    )
+    .bind(job)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let mut worker = pool.begin_read_write().await.unwrap();
+    let worker_sql = if complete {
+        "UPDATE verification_jobs SET status='DONE', completed_at=9, completion_digest='ok' WHERE job_id=$1"
+    } else {
+        "UPDATE verification_jobs SET lease_expires_at=30 WHERE job_id=$1"
+    };
+    sqlx::query(worker_sql)
+        .bind(job)
+        .execute(&mut *worker)
+        .await
+        .unwrap();
+    let reclaimer = repo.clone();
+    let reclaim = tokio::spawn(async move { reclaimer.reclaim_if_leader(10.0).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *worker)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reclaimer must wait on worker job lock");
+    if complete {
+        // A reclaimer waiting on this job must not own the attempt lock.
+        let updated = sqlx::query("UPDATE verification_attempts SET finished_at=9,
+            completion_digest='ok', duration_seconds=7 WHERE job_id=$1 AND epoch=1 AND finished_at IS NULL")
+            .bind(job).execute(&mut *worker).await.unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+    }
+    worker.commit().await.unwrap();
+    let report = reclaim.await.unwrap().unwrap();
+    assert!(report.acquired_lock);
+    assert_eq!(report.total_reclaimed(), 0);
+    let row = sqlx::query("SELECT j.status, j.lease_expires_at, a.expired, a.finished_at,
+        a.completion_digest, a.duration_seconds FROM verification_jobs j JOIN verification_attempts a
+        ON a.job_id=j.job_id AND a.epoch=j.lease_epoch WHERE j.job_id=$1")
+        .bind(job).fetch_one(pool.pool()).await.unwrap();
+    assert_eq!(row.get::<i32, _>("expired"), 0);
+    assert_eq!(
+        row.get::<Option<f64>, _>("finished_at"),
+        complete.then_some(9.0)
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("completion_digest").as_deref(),
+        complete.then_some("ok")
+    );
+    assert_eq!(
+        row.get::<Option<f64>, _>("duration_seconds"),
+        complete.then_some(7.0)
+    );
+    assert_eq!(
+        row.get::<String, _>("status"),
+        if complete { "DONE" } else { "CLAIMED" }
+    );
+    assert_eq!(
+        row.get::<f64, _>("lease_expires_at"),
+        if complete { 10.0 } else { 30.0 }
+    );
+    sqlx::query("DELETE FROM verification_jobs WHERE job_id=$1")
+        .bind(job)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+}
+
 async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 16,
@@ -49,6 +144,9 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     .unwrap();
     let channel = queue_channel_for_schema(Some(schema));
     let repo = PgRepositories::new(pool.clone()).with_notify_channel(channel.clone());
+
+    exercise_reclaim_race(&pool, &repo, false).await;
+    exercise_reclaim_race(&pool, &repo, true).await;
 
     // Seed base task, node, 8 workers, and 160 queued verification jobs for 8x20 SKIP LOCKED test.
     {
