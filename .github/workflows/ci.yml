@@ -90,3 +90,47 @@ jobs:
       - run: pytest -q
       - run: python scripts/build_worker.py --out "$env:RUNNER_TEMP\worker-ci"
       - run: python -m proofmesh.cli --version
+
+  skeleton-lean:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: proofmesh
+          POSTGRES_PASSWORD: proofmesh
+          POSTGRES_DB: proofmesh
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U proofmesh -d proofmesh"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
+    steps:
+      # Skeleton writes run on the pinned Python compatibility Host in 3.0.
+      - uses: actions/checkout@v4
+        with:
+          ref: d5cd8cf6d7ba554a85d2e77cdfd0425d8bea4862
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest "psycopg[binary]" "pyyaml>=6.0"
+      - name: Install the pinned Lean toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y elan
+          elan toolchain install leanprover/lean4:v4.36.0
+          "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" --version
+      - name: Compile skeletons and research candidates and audit merged proofs
+        env:
+          PROOFMESH_REQUIRE_TEST_LEAN: '1'
+          PROOFMESH_L1_SANDBOX: none
+          PROOFMESH_UNSAFE_HOST_L1: '1'
+        run: |
+          pytest -q tests/test_skeleton.py tests/test_import_signatures.py -k real_lean
+          pytest -q tests/test_exploration*.py -m uses_real_service
+          pytest -q tests/test_dispatch_admission.py tests/test_v26_adaptive_replan.py -k 'real_lean_legacy or real_lean_initial_split_import_scopes or remote_admission_recovers or review_polynomial'

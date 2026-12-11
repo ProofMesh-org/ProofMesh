@@ -22,6 +22,7 @@ from .verifier_modules import MODULE_NAME, lake_metadata, module_build_digest, m
 
 
 SCAN_TIMEOUT = 10
+FULL_INVENTORY_TIMEOUT = 120
 MAX_SCAN_OUTPUT_BYTES = 16 * 1024 * 1024
 LAKE_SCAN = r"""
 set -efu
@@ -130,12 +131,13 @@ def _scanned_modules(output):
 
 
 def _sandbox_scan(project, verifier, *options):
+    timeout = SCAN_TIMEOUT if options else FULL_INVENTORY_TIMEOUT
     command = build_l1_bwrap_command(None, lean_bin=verifier.lean_bin, project_dir=project,
                                      memory=verifier.l1_memory_limit, pids_limit=verifier.l1_pids_limit,
                                      cpus=verifier.l1_cpus, use_systemd_scope=verifier.use_systemd_scope,
-                                     timeout=SCAN_TIMEOUT, lake_args=("sh", "-c", LAKE_SCAN, "sh", *options))
+                                     timeout=timeout, lake_args=("sh", "-c", LAKE_SCAN, "sh", *options))
     with tempfile.TemporaryFile() as output:
-        status, _ = run_compiler(command, output=output, cwd=project, timeout=SCAN_TIMEOUT + 6, local=True,
+        status, _ = run_compiler(command, output=output, cwd=project, timeout=timeout + 6, local=True,
                                  lean_bin=verifier.lean_bin)
         if status:
             raise ValueError("could not scan Lake libraries in the verifier sandbox")
@@ -145,9 +147,10 @@ def _sandbox_scan(project, verifier, *options):
 
 def _container_scan(project, verifier, *options):
     # Match the in-place compiler's Lake project, executable and isolated HOME.
+    timeout = SCAN_TIMEOUT if options else FULL_INVENTORY_TIMEOUT
     command = ["lake", "env", "sh", "-c", LAKE_SCAN, "sh", *options]
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
-        status, _ = run_compiler(command, output=output, cwd=project, timeout=SCAN_TIMEOUT, local=True,
+        status, _ = run_compiler(command, output=output, cwd=project, timeout=timeout, local=True,
                                  lean_bin=verifier.lean_bin, temp_home=home,
                                  max_output_bytes=MAX_SCAN_OUTPUT_BYTES + 1)
         if status:
