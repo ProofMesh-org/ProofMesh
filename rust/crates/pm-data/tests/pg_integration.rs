@@ -3,8 +3,8 @@ mod common;
 #[path = "common/live_snapshot.rs"]
 mod live_snapshot;
 use pm_data::{
-    AuthRepository, ClusterRepository, DataError, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories, TaskRepository,
+    AuthRepository, ClusterRepository, DataError, McpReadRepository, NodeWriteRepository,
+    PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository,
 };
 use pm_domain::{NoticeFeedQuery, TaskListFilter};
 use sqlx::Row;
@@ -420,6 +420,16 @@ async fn read_every_hot_path(repo: &PgRepositories) {
         .unwrap()
         .is_some());
     assert!(repo.member_token("token").await.unwrap().is_some());
+    assert!(repo.get_task_scope("t").await.unwrap().is_some());
+    assert_eq!(
+        repo.get_task_overview_bundle("t", 100.)
+            .await
+            .unwrap()
+            .unwrap()
+            .nodes
+            .len(),
+        6
+    );
 }
 
 /// #286: calling the hot read paths leaves the schema byte-for-byte unchanged.

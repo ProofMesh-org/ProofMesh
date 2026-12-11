@@ -137,7 +137,7 @@ pub(super) async fn live_details(
     Ok((nodes, failures))
 }
 
-const TASK: &str = "
+pub(super) const TASK: &str = "
 SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
     dispatch_enabled, frozen_statement, imports, merged_source, merge_error, merge_version,
     allowed_imports, trusted_module_versions, shared_prelude, overlay_pins
@@ -146,7 +146,7 @@ WHERE task_id = $1";
 
 // Match the open status visible to a reader after lease reclamation, without
 // changing leases. Historical versions remain available to the history API only.
-const FAILURE_HISTORY: &str = "
+pub(super) const FAILURE_HISTORY: &str = "
 SELECT n.task_id,n.node_id,c.failure_class,count(*) AS count,max(c.id) AS latest_id
 FROM negative_cache c JOIN nodes n ON n.node_id=c.node_id AND n.version=c.version
 WHERE n.task_id=ANY($1::text[]) AND (n.status='OPEN' OR (n.status='LEASED' AND n.lease_expires_at <= $2))
