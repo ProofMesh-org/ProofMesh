@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from proofmesh import goldbach_policy
 from proofmesh import goldbach_gateway as gw
 from proofmesh import goldbach_host as host
 from proofmesh import goldbach_sync as sync
@@ -1100,3 +1101,55 @@ def test_full_and_priority_keep_focus_paused_even_with_working_checkout(
         assert conn.execute(
             "SELECT COUNT(*) FROM task_notes WHERE task_id=? AND kind='goldbach_grace_period'", (task_id,),
         ).fetchone()[0] == 0
+
+
+def test_sync_tiers_keep_grace_paused_while_focus_disabled(pg_db, alternating_sync_desk):
+    config, catalogue, details, _ = alternating_sync_desk
+    paused_id, solved_id = "L-disabled-focus-grace", "L-disabled-focus-solved"
+    runtime = GoldbachSyncRuntime(pg_db, Verifier("mock"))
+    _create_recovery_tasks(runtime, (paused_id, solved_id))
+    for key in (paused_id, solved_id):
+        catalogue[key] = {"id": key, "proved": False}
+        details[key] = {**catalogue[key], "module": "Conjectures.Demo.OutboxGap", "statement": "True"}
+    with pg_db.transaction() as conn:
+        conn.execute("UPDATE tasks SET priority=60")
+        conn.execute(
+            "INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES(?,1,8,32)", (paused_id,),
+        )
+        conn.execute(
+            """INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,
+            operations,minutes,token_budget,status,created_at)
+            VALUES(?,?,1,'identify','operator','goldbach-gateway:auto','[]',30,8000,'OPEN',1.0)""",
+            (paused_id, _root_node(conn, paused_id)),
+        )
+        _seed_note(conn, paused_id, "goldbach_created", "Created by the Goldbach focus gateway.")
+
+    enabled = goldbach_policy.snapshot(pg_db)["value"]
+    disabled = {**enabled, "enabled": False}
+    goldbach_policy.update(pg_db, enabled, disabled)
+    details[paused_id]["status"] = "grace_period"
+    details[solved_id].update(proved=True, status="proved")
+    catalogue[solved_id]["proved"] = True
+    report = sync.reconcile_priority(runtime, config, now=6000)
+    assert report["paused"] == [paused_id]
+    assert report["retired"] == [solved_id]
+
+    details[paused_id]["status"] = "open"
+    assert sync.reconcile(runtime, config, now=6300)["focused"] == []
+    assert sync.reconcile_priority(runtime, config, now=6315)["reopened"] == []
+    with pg_db.transaction(write=False) as conn:
+        statuses = {row[0]: row[1] for row in conn.execute("SELECT task_id,status FROM tasks")}
+        assert statuses == {paused_id: sync.STANDBY, solved_id: sync.PROVED}
+        assert conn.execute("SELECT status FROM explorations").fetchone()[0] == "FOCUS_PAUSED"
+        assert {row[0] for row in conn.execute("SELECT kind FROM task_notes WHERE task_id=?", (paused_id,))} == {
+            "goldbach_created", "goldbach_grace_period", "goldbach_focus_paused",
+        }
+
+    goldbach_policy.update(pg_db, disabled, enabled)
+    assert sync.reconcile_priority(runtime, config, now=6330)["reopened"] == [paused_id]
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (paused_id,)).fetchone()[0] == "ACTIVE"
+        assert conn.execute("SELECT status FROM explorations").fetchone()[0] == "OPEN"
+        assert [row[0] for row in conn.execute("SELECT kind FROM task_notes WHERE task_id=?", (paused_id,))] == [
+            "goldbach_created",
+        ]

@@ -949,7 +949,12 @@ def reconcile_priority(
                             paused.append(key)
                 elif task["grace_paused"] and _is_externally_open(detail):
                     with service.db.transaction() as conn:
-                        if reopen_grace_period_task(conn, key):
+                        policy, _ = goldbach_policy.read_setting(conn, "policy", {})
+                        if (
+                            isinstance(policy, dict)
+                            and policy.get("enabled", True) is True
+                            and reopen_grace_period_task(conn, key)
+                        ):
                             reopened.append(key)
     if not deferred and state_view["retry_after"] > 0:
         sync_state.clear_retry_after()
