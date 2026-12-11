@@ -84,6 +84,8 @@ impl VerifierQueueRepository for PgRepositories {
             .bind(&req.worker_admission)
             .bind(&req.claim_id)
             .bind(expires_at)
+            .bind(req.only_own)
+            .bind(req.drafts_only)
             .fetch_optional(&mut *tx)
             .await?;
 
@@ -524,6 +526,8 @@ WITH candidate AS (
       AND (cardinality($4::text[]) = 0 OR memory_tier = ANY($4))
       AND (expires_at IS NULL OR expires_at > $5)
       AND (affinity_until IS NULL OR affinity_until <= $5 OR preferred_member_id = $6)
+      AND (NOT $11 OR (trust_tier = 'DRAFT' AND preferred_member_id = $6))
+      AND (NOT $12 OR trust_tier = 'DRAFT')
       AND EXISTS (
           SELECT 1 FROM verifier_workers AS worker
           CROSS JOIN LATERAL (SELECT CASE

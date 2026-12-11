@@ -436,7 +436,13 @@ async fn claim_job_inner(state: AppState, request: Request) -> Result<Response, 
         Some(_) => return Err(ApiError::bad_request("invalid environment_pin")),
     };
     let wait_seconds = parse_wait_seconds(&map)?;
+    let only_own = match map.get("only_own") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(ApiError::bad_request("only_own must be boolean")),
+    };
     let input = ClaimJobInput {
+        only_own,
         worker_id: required_string(&map, "worker_id")?,
         instance_id: optional_string(&map, "instance_id")?,
         backend: required_string(&map, "backend")?,

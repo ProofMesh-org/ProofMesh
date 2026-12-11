@@ -351,6 +351,8 @@ pub struct ClassifiedOutcome {
 /// Service-level verification job claim input.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimJobInput {
+    #[serde(default)]
+    pub only_own: bool,
     pub worker_id: String,
     pub instance_id: Option<String>,
     pub backend: String,

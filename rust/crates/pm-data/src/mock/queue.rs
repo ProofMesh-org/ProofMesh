@@ -285,6 +285,11 @@ impl VerifierQueueRepository for MockQueueRepo {
                 .filter(|(_, j)| {
                     j.status == "QUEUED"
                         && j.backend == req.backend
+                        && (!req.drafts_only || j.trust_tier == "DRAFT")
+                        && (!req.only_own
+                            || (j.trust_tier == "DRAFT"
+                                && req.worker_member_id.is_some()
+                                && j.preferred_member_id == req.worker_member_id))
                         && (req.kinds.is_empty() || req.kinds.contains(&j.kind))
                         && (req.job_classes.is_empty() || req.job_classes.contains(&j.job_class))
                         && (req.memory_tiers.is_empty()

@@ -261,6 +261,13 @@ async fn lean_verification_claim_requires_active_admission_for_draft_caller() {
             Err(DomainError::Forbidden(_))
         ));
     }
+    claim.only_own = true;
+    claim.admission_token_hash = None;
+    assert!(matches!(
+        svc.claim_verification_job(&caller, &claim, now).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    claim.only_own = false;
     claim.admission_token_hash = Some("grant".into());
     let job = svc
         .claim_verification_job(&caller, &claim, now)

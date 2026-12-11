@@ -284,6 +284,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             ));
         }
 
+        let caps = validate_capabilities(&worker.capabilities_json)?;
+        let only_own = input.only_own || caps.only_own;
+        if only_own && (caller.member_id.is_none() || caller.member_id != worker.member_id) {
+            return Err(DomainError::Forbidden(
+                "personal drafts require the worker owner".into(),
+            ));
+        }
         if let Some(ref token_hash) = input.admission_token_hash {
             let grant = self
                 .repo
@@ -300,7 +307,11 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     "verifier admission does not match worker identity".into(),
                 ));
             }
-        } else if worker.backend == "lean" && !caller.trusted_verifier && !caller.is_admin() {
+        } else if worker.backend == "lean"
+            && !(only_own && worker.selfcheck_interval.is_some() && input.instance_id.is_some())
+            && !caller.trusted_verifier
+            && !caller.is_admin()
+        {
             return Err(DomainError::Forbidden(
                 "Lean verification claims require verifier admission".into(),
             ));
@@ -313,7 +324,6 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             return Ok(None);
         }
 
-        let caps = validate_capabilities(&worker.capabilities_json)?;
         let allowed_kinds = effective_worker_kinds(
             &worker.backend,
             &worker.worker_version,
@@ -339,6 +349,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         let worker_trusted = worker.trusted;
         let req = ClaimVerificationJobRequest {
+            only_own,
+            drafts_only: only_own
+                || !(worker.trusted && (caller.trusted_verifier || caller.is_admin())),
             instance_id: input.instance_id.clone(),
             worker_id: worker.worker_id,
             worker_member_id: worker.member_id,

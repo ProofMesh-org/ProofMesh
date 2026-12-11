@@ -365,3 +365,65 @@ async fn postgres_legacy_worker_dispatches_until_replacement_passes_required_pro
         .unwrap();
     assert_eq!(job.job_id, "new-claim");
 }
+
+#[tokio::test]
+async fn postgres_personal_claim_selects_only_the_members_draft() {
+    let Some(repo) = fixture("personal", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, trust_tier, preferred_member_id, priority)
+        VALUES ('personal', 'L1', 'lean', '', 1, 'DRAFT', 'alice', 1),
+               ('shared', 'L1', 'lean', '', 1, 'DRAFT', 'bob', 2),
+               ('official', 'L1', 'lean', '', 1, 'AUTHORITATIVE', 'alice', 3)").await else {
+        return;
+    };
+    let svc = VerifierService::new(repo, "lean", HealthPolicyConfig::default());
+    let caller = WorkerCaller {
+        member_id: Some("alice".into()),
+        roles: vec!["draft_verifier".into()],
+        ..Default::default()
+    };
+    let now = 1_700_000_000.0;
+    let instance = "1".repeat(32);
+    let environment = format!("sha256:{}", "c".repeat(64));
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let heartbeat = |result: Value| {
+        WorkerHeartbeatInput {
+        worker_id: "personal-worker".into(), backend: "lean".into(),
+        worker_version: "2.15.0".into(), memory_tier: "8g".into(), max_concurrency: 2,
+        capabilities_json: json!({"protocol_version":2, "kinds":["L1"], "only_own":true,
+            "selfcheck_instance": instance, "selfcheck": {"interval_seconds": 1800, "result":result},
+            "local_environment_id":environment, "toolchain":toolchain, "mathlib_available":true}).to_string(),
+        ..Default::default()
+    }
+    };
+    let challenge = svc
+        .record_heartbeat(&caller, &heartbeat(Value::Null), now)
+        .await
+        .unwrap();
+    let measurement = json!({"ok":true,"execution_class":null,"duration_ms":1,
+        "local_environment_id":environment,"lean_version":"4.36.0","reported_toolchain":toolchain});
+    let result = json!({"id":challenge.selfcheck["selfcheck_challenge"]["id"],
+                        "checks":{"L1":measurement,"L1_MATHLIB":measurement}});
+    let confirmed = svc
+        .record_heartbeat(&caller, &heartbeat(result), now + 1.0)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.health_status, "HEALTHY");
+    let now = now + 2.0;
+    let claim = ClaimJobInput {
+        worker_id: "personal-worker".into(),
+        backend: "lean".into(),
+        only_own: true,
+        instance_id: Some(instance),
+        ..Default::default()
+    };
+    let job = svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.job_id, "personal");
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .is_none());
+}
