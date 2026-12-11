@@ -2,7 +2,7 @@
 
 import re
 
-from .goldbach_runtime import MODULE
+from .goldbach_contract import MODULE
 from .guard import MAX_PROOF_BYTES, visible_source
 
 MAX_BUNDLE_BYTES = 8 * 1024 * 1024

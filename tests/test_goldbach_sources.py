@@ -5,6 +5,8 @@ import subprocess
 import pytest
 
 from proofmesh import goldbach_sources as packaging
+from proofmesh import guard
+from proofmesh.verifier_contract import prepare_source
 
 
 TARGET = "lean/Conjectures/Demo/Bundle.lean"
@@ -131,3 +133,36 @@ def test_pending_bundle_checks_each_helper_and_leaves_baseline_files_alone(tmp_p
     with pytest.raises(gateway.GatewayError, match="pending submission source changed"):
         gateway._prepare_submission_tree(tmp_path, TARGET, sources, pending=True)
     assert library.is_file()
+
+
+def test_named_merge_and_final_verification_keep_all_original_guards(monkeypatch):
+    monkeypatch.setattr(guard, "MAX_PROOF_BYTES", 1600)
+    monkeypatch.setattr(packaging, "MAX_PROOF_BYTES", 1600)
+    source = merged_source()
+    signature = f"theorem {MODULE} : True"
+    strict = dict(target_module=MODULE, allowed_imports={"Init"}, forbid_global_simp=True)
+    assert guard.check_lean_source(source, **strict).ok  # Host final merge
+    for l2, expected_signature in ((True, signature), (False, None)):  # L2 and final AXIOMS
+        returned, result, errors = prepare_source(source, expected_signature, False, MODULE, ["Init"], l2, MODULE)
+        assert returned == source and result.ok and not errors
+        assert result.imports == ["Init"]
+    assert not guard.check_lean_source(source, **strict, single_file=True).ok  # KProof export
+    assert not prepare_source(source, signature, False, MODULE, ["Init"], False, MODULE)[1].ok  # L1
+    assert not prepare_source(source, signature, True, MODULE, ["Init"], False, None)[1].ok  # template
+    assert not prepare_source(source, signature, False, "Conjectures.Demo.Other", ["Init"], True, None)[1].ok
+    assert not prepare_source(source, signature, False, None, ["Init"], True, None)[1].ok
+    assert prepare_source(source, signature, False, MODULE, [], True, MODULE)[2] == ["line 1: import Init is not allowed"]
+    assert "expected exactly one frozen theorem signature" in prepare_source(
+        source, signature + "False", False, MODULE, ["Init"], True, MODULE)[2]
+    assert any("sorry" in e for e in guard.check_lean_source(source.replace("True.intro", "sorry"), **strict).errors)
+
+
+def test_final_guard_enforces_aggregate_budget_before_parsing(monkeypatch):
+    source = merged_source()
+    monkeypatch.setattr(guard, "MAX_PROOF_BYTES", 1600)
+    monkeypatch.setattr(packaging, "MAX_PROOF_BYTES", 1600)
+    monkeypatch.setattr(packaging, "MAX_BUNDLE_BYTES", len(source.encode()) - 1)
+    monkeypatch.setattr(packaging, "_merge_sections", lambda *_: pytest.fail("parsed over-budget proof"))
+    monkeypatch.setattr(guard, "visible_source", lambda *_: pytest.fail("scanned over-budget proof"))
+    assert prepare_source(source, None, False, MODULE, ["Init"], True, MODULE)[2] == [
+        "Goldbach source bundle exceeds the total byte limit"]

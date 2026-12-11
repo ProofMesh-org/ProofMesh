@@ -9,12 +9,11 @@ the verifier's compile domain (sandbox, compile lock, slots, ``-M``/``-j``): see
 import base64
 import hashlib
 import os
-import re
 import tempfile
 from pathlib import Path
 
 from .admission import digest
-from .goldbach_contract import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
+from .goldbach_contract import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES, MODULE as CERT_MODULE
 from .guard import check_lean_source
 from .verifier import admission_probe, compile_probes, verify_toolchain_baseline
 
@@ -24,7 +23,6 @@ COMMUNITY_PROBE = "Conjectures.Demo.ProofMeshBaseline"
 # the same three imports (Mathlib, the project, the community module).
 PROBES = ("mathlib", "grh", "community")
 PROBE_IMPORTS = (("Mathlib",), ("Main", "Statements"), (COMMUNITY_PROBE,))
-CERT_MODULE = re.compile(r"Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*")
 
 
 _CERTIFICATE = """
@@ -88,7 +86,8 @@ def _dependency_digest(path):
 def certificate(verifier, source, module, statement, allowed_imports, *, overlays=()):
     if not isinstance(module, str) or not CERT_MODULE.fullmatch(module):
         raise ValueError("invalid Goldbach proof module")
-    guard = check_lean_source(source, allowed_imports=set(allowed_imports), target_module=module, forbid_global_simp=True)
+    guard = check_lean_source(source, allowed_imports=set(allowed_imports), target_module=module,
+                              forbid_global_simp=True, single_file=True)
     if not guard.ok:
         raise ValueError("merged source failed certificate guard: " + ", ".join(guard.errors)[:600])
     with tempfile.TemporaryDirectory(prefix="proofmesh-kproof-") as temporary:

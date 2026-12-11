@@ -15,13 +15,13 @@ import time
 import unicodedata
 import uuid
 
+from .goldbach_contract import MODULE
 from .guard import check_lean_source
 from .http_transport import request_json as _http_request_json
 from .local_config import atomic_write
 from .redirect import NoRedirect
 from .verifier_contract import NO_VERIFIER_CAPACITY
 
-MODULE = re.compile(r"Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*")
 IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
 GOLDBACH_GAP_ID = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)*")
 GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")

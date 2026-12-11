@@ -288,7 +288,8 @@ def prepare_source(source, signature, allow_sorry, target_module, allowed_import
     """Use identical static checks before local compilation or remote dispatch."""
     source = source if l2 or (audit_target and signature is None) else normalize_sublemma_hygiene(source)
     guard = check_lean_source(source, allowed_imports=set(allowed_imports or ()), target_module=target_module,
-                              forbid_global_simp=True, allow_sorry=allow_sorry)
+                              forbid_global_simp=True, allow_sorry=allow_sorry,
+                              single_file=not (l2 or (signature is None and audit_target == target_module)))
     errors = list(guard.errors)
     if guard.ok and signature is not None and not signature_present(source, signature):
         errors.append("expected exactly one frozen theorem signature")

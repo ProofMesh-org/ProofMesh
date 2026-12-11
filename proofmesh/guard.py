@@ -235,20 +235,28 @@ def check_lean_source(
     forbid_global_simp: bool = False,
     target_module: str | None = None,
     max_community_imports: int = MAX_COMMUNITY_IMPORTS,
+    single_file: bool = False,
 ) -> GuardResult:
     """Validate Lean source text against Goldbach's static file-guard rules."""
     if type(max_community_imports) is not int or not 1 <= max_community_imports <= 1024:
         raise ValueError("max_community_imports must be an integer from 1 to 1024")
     errors: list[str] = []
     findings: list[dict] = []
-    raw = source.encode("utf-8")
-    if not raw:
+    byte_count = len(source.encode("utf-8"))
+    if not byte_count:
         return GuardResult(ok=False, errors=["proof file is empty"])
-    if len(raw) > MAX_PROOF_BYTES:
-        return GuardResult(
-            ok=False,
-            errors=[f"proof file exceeds {MAX_PROOF_BYTES} bytes (2 MiB)"],
-        )
+    if byte_count > MAX_PROOF_BYTES:
+        # A final merge is checked as one source by Lean but submitted as a
+        # file bundle. Only the strict, named final guard may use that layout.
+        from .goldbach_sources import MODULE, submission_sources
+
+        if (single_file or not require_theorem or allow_sorry or not forbid_global_simp
+                or allowed_imports is None or not target_module or not MODULE.fullmatch(target_module)):
+            return GuardResult(False, [f"proof file exceeds {MAX_PROOF_BYTES} bytes (2 MiB)"])
+        try:
+            submission_sources("lean/" + target_module.replace(".", "/") + ".lean", source, "source")
+        except ValueError as exc:
+            return GuardResult(False, [str(exc)])
     if "\0" in source:
         errors.append("proof file holds a NUL byte")
     if _CONTROL_RE.search(source.replace("\r\n", "\n").replace("\n", "")):

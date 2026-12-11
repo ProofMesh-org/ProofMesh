@@ -48,6 +48,8 @@ def test_build_worker_zipapp_is_host_free_and_runnable(tmp_path):
     assert manifest["protocol"] == {"min": WORKER_PROTOCOL, "max": WORKER_PROTOCOL}
     assert manifest["files"]["worker.pyz"]["sha256"]
     assert not (set(manifest["modules"]) & FORBIDDEN_HOST_MODS)
+    assert "goldbach_sources" in manifest["modules"]
+    assert "goldbach_runtime" not in manifest["modules"]
     with zipfile.ZipFile(tmp_path / "worker.pyz") as archive:
         names = set(archive.namelist())
     assert {"__main__.py", "proofmesh/worker.py", "proofmesh/redirect.py", "proofmesh/worker_version.py", "proofmesh/hardware.py"} <= names
