@@ -712,15 +712,17 @@ class VerifierWorker:
                                       or not 0 <= remaining <= threading.TIMEOUT_MAX):
             errors.append("remaining_seconds (must be a non-negative, supported timeout or null)")
 
-        # Overlay metadata is optional only when no profile was negotiated.  If
-        # a profile is present, all lists consumed by ``_job_overlays`` must be
-        # on the wire so an old Host cannot silently run without its pins.
-        if job.get("overlay_profile") is not None:
-            for field in ("overlay_modules", "required_imports", "required_modules"):
-                if field not in job:
+        # Validate every supplied extension list, even without a profile:
+        # ``required_modules`` is consumed before the profile check.  A profile
+        # also requires all lists so an old Host cannot silently omit its pins.
+        for field in ("overlay_modules", "required_imports", "required_modules"):
+            if field not in job:
+                if job.get("overlay_profile") is not None:
                     errors.append(field)
-                elif not isinstance(job[field], (list, tuple, set)):
-                    errors.append(f"{field} (must be a list)")
+            elif not isinstance(job[field], (list, tuple, set)):
+                errors.append(f"{field} (must be a list)")
+            elif any(not isinstance(item, str) for item in job[field]):
+                errors.append(f"{field} (must contain only strings)")
         return list(dict.fromkeys(errors))
 
     @staticmethod

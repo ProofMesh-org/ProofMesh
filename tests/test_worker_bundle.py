@@ -291,6 +291,65 @@ def test_run_once_returns_transport_for_missing_verification_input(claim_worker,
     assert field in result["diagnostic"]
 
 
+@pytest.mark.parametrize("field", ["overlay_modules", "required_imports", "required_modules"])
+@pytest.mark.parametrize("value", [None, "Mathlib", {}, 1, [None], [1], [{}], [[]], ["Mathlib", None]])
+@pytest.mark.parametrize("profile", [{}, {"overlay_profile": None}, {"overlay_profile": "profile-1"}],
+                         ids=["no-profile", "null-profile", "with-profile"])
+def test_run_once_returns_transport_for_malformed_extension_lists(claim_worker, monkeypatch, field, value, profile):
+    worker, responses, posts = claim_worker
+    job = {**_leased_verification_job(), **profile,
+           "overlay_modules": [], "required_imports": [], "required_modules": [], field: value}
+    valid_job = _leased_verification_job()
+    responses.extend([{"job": job}, {"job": valid_job}])
+
+    def unexpected_fetch(ref):
+        pytest.fail("malformed wire job reached overlay fetching")
+
+    monkeypatch.setattr(worker, "_fetch_overlay", unexpected_fetch)
+    assert worker.run_once() is True
+    path, completion = posts[-1]
+    assert path == "jobs/job-1/complete"
+    assert completion["lease_epoch"] == 1
+    result = completion["result"]
+    assert result["execution_class"] == "TRANSPORT"
+    assert result["retryable"] is True
+    assert result["counts_toward_job_outcome"] is False
+    assert result["compiler_checked"] is False
+    assert field in result["diagnostic"]
+    assert completion["environment_verified"] is False
+    assert worker._active == worker._in_flight == 0
+
+    executed = []
+
+    def execute(job):
+        executed.append(job)
+        return VerifierWorker._execute(worker, job)
+
+    monkeypatch.setattr(worker, "_execute", execute)
+    assert worker.run_once() is True
+    assert executed == [valid_job]
+    assert posts[-1][1]["result"]["ok"] is True
+    assert [path for path, _ in posts] == ["jobs/claim", "jobs/job-1/complete"] * 2
+    assert worker._active == worker._in_flight == 0
+
+
+@pytest.mark.parametrize("profile", [{}, {"overlay_profile": None}, {"overlay_profile": "profile-1"}],
+                         ids=["no-profile", "null-profile", "with-profile"])
+@pytest.mark.parametrize("modules", [[], ["Mathlib"]])
+def test_worker_accepts_valid_extension_lists(profile, modules):
+    job = {**_leased_verification_job(), **profile,
+           "overlay_modules": modules, "required_imports": modules, "required_modules": modules}
+    assert VerifierWorker._job_wire_errors(job) == []
+
+
+@pytest.mark.parametrize("field", ["overlay_modules", "required_imports", "required_modules"])
+def test_worker_requires_extension_lists_with_profile(field):
+    job = {**_leased_verification_job(), "overlay_profile": "profile-1",
+           "overlay_modules": [], "required_imports": [], "required_modules": []}
+    del job[field]
+    assert VerifierWorker._job_wire_errors(job) == [field]
+
+
 @pytest.mark.parametrize("remaining", ["60", True, [], {}, -1, float("inf"), float("nan"), 10 ** 1000])
 def test_run_once_returns_transport_for_malformed_budget(claim_worker, remaining):
     worker, responses, posts = claim_worker
