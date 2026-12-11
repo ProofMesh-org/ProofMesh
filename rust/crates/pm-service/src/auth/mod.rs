@@ -1,6 +1,10 @@
 //! Read-only credential resolution. Transport adapters select the route before authorization.
 use pm_data::{AuthRepository, DataError};
-use pm_domain::{DomainError, GitHubMemberRecord, GitHubPolicyRecord};
+use pm_domain::{
+    CheckpointEvent, CheckpointOutcome, DomainError, GitHubMemberRecord, GitHubPolicyRecord,
+    CHECKPOINT_TARGET,
+};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -350,6 +354,30 @@ impl<R: AuthRepository> AuthService<R> {
                 if issuer.as_ref().map(|m| &m.member_id) != Some(&slot.member_id) {
                     return Ok(None);
                 }
+                if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                    let issuer_has_prover = issuer.as_ref().is_some_and(|m| {
+                        m.roles
+                            .iter()
+                            .any(|r| matches!(r.as_str(), "prover" | "planner" | "admin"))
+                    });
+                    if !issuer_has_prover {
+                        let ev =
+                            CheckpointEvent::new("service", "account_auth", "auth.resolve.done")
+                                .outcome(CheckpointOutcome::Ok)
+                                .member_id(Some(slot.member_id.as_str()))
+                                .anomaly("instance_non_prover_issuer")
+                                .detail_kv("auth_kind", json!("prover_instance"))
+                                .detail_kv("agent_id", json!(slot.agent_id))
+                                .detail_kv(
+                                    "issuer_roles",
+                                    json!(issuer.as_ref().map(|m| &m.roles)),
+                                );
+                        tracing::info!(
+                            target: CHECKPOINT_TARGET,
+                            checkpoint_json = %ev.to_json_line()
+                        );
+                    }
+                }
             }
         }
         let mut ctx = identity(Some(slot.member_id), &["prover".into()])?;
@@ -447,6 +475,17 @@ impl<R: AuthRepository> AuthService<R> {
             && !self.members.contains_key(&hash)
             && self.host_hash.as_ref() != Some(&hash)
         {
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("service", "account_auth", "auth.resolve.done")
+                    .outcome(CheckpointOutcome::Dropped)
+                    .error_code(Some("pmx_restricted_to_mcp"))
+                    .anomaly("pmx_non_mcp_rejected")
+                    .detail_kv("auth_kind", json!("pmx_delegation"));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
             return Err(DomainError::Forbidden(
                 "research credential restricted to MCP".into(),
             ));

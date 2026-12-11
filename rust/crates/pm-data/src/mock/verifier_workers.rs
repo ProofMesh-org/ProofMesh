@@ -389,7 +389,10 @@ impl VerifierQueueRepository for MockVerifierRepo {
         self.queue.claim_certificate_job(req).await
     }
 
-    async fn heartbeat_certificate_job(&self, req: &HeartbeatJobRequest) -> Result<f64, DataError> {
+    async fn heartbeat_certificate_job(
+        &self,
+        req: &HeartbeatCertificateJobRequest,
+    ) -> Result<f64, DataError> {
         self.queue.heartbeat_certificate_job(req).await
     }
 

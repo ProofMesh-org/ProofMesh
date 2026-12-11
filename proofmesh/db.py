@@ -506,6 +506,27 @@ class ProofMeshDB:
         finally:
             self.pool.release(raw, discard=discard)
 
+    @contextmanager
+    def try_session_lock(self, namespace: str, key: str):
+        """Try a schema-scoped lock on a separate session without opening a transaction."""
+        raw = self.pool.acquire()
+        lock_id = "hashtextextended(json_build_array(current_schema(), %s::text, %s::text)::text, 0)"
+        params = (namespace, key)
+        discard = True
+        try:
+            acquired = raw.execute(f"SELECT pg_try_advisory_lock({lock_id})", params).fetchone()[0]
+            if not acquired:
+                discard = False
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                unlocked = raw.execute(f"SELECT pg_advisory_unlock({lock_id})", params).fetchone()[0]
+                discard = not unlocked
+        finally:
+            self.pool.release(raw, discard=discard)
+
     def reclaim_expired_leases(self, now=None):
         """Expire leases, jobs and explorations whose deadlines have passed.
 
@@ -517,6 +538,7 @@ class ProofMeshDB:
         """
         if self.read_only:
             return 0
+        reclaim_started = time.monotonic()
         expired_any_jobs = False
         with self.transaction() as conn:
             now = time.time() if now is None else now
@@ -572,10 +594,29 @@ class ProofMeshDB:
             logging.getLogger(__name__).info("reclaimed expired lease %s", row["node_id"])
         if expired_explorations:
             logging.getLogger(__name__).info("reclaimed %s expired explorations", expired_explorations)
+        if expired or expired_explorations or expired_any_jobs:
+            from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
+
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-python-host",
+                    layer="data",
+                    flow="pg_sre",
+                    stage="db.py.reclaim",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - reclaim_started) * 1000.0,
+                    detail={
+                        "op": "reclaim_expired_leases",
+                        "expired_nodes": len(expired),
+                        "expired_explorations": expired_explorations,
+                        "expired_any_jobs": expired_any_jobs,
+                    },
+                )
         self.reclaim_expired_verification_jobs(now)
         return len(expired)
 
     def reclaim_expired_verification_jobs(self, now=None, cooldown_seconds=None):
+        reclaim_started = time.monotonic()
         if cooldown_seconds is None:
             cooldown_seconds = getattr(self, "lease_cooldown_seconds", 0)
         health_events = []
@@ -648,6 +689,27 @@ class ProofMeshDB:
                 WHERE status='CLAIMED' AND lease_expires_at<=%s AND attempts>=3""", (now, now)).rowcount
             changed = bool(retried or exhausted or expired_certificates or build_retried or build_failed)
         if changed:
+            from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
+
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-python-host",
+                    layer="data",
+                    flow="pg_sre",
+                    stage="db.py.reclaim",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - reclaim_started) * 1000.0,
+                    anomaly_flags=["epoch_vs_attempts_mismatch"] if expiring else [],
+                    detail={
+                        "op": "reclaim_expired_verification_jobs",
+                        "expiring_jobs": len(expiring),
+                        "retried": retried,
+                        "exhausted": len(exhausted),
+                        "expired_certificates": expired_certificates,
+                        "build_retried": build_retried,
+                        "build_failed": build_failed,
+                    },
+                )
             with self.lock:
                 self.verification_changed.notify_all()
         for event in health_events:

@@ -3,9 +3,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pm_data::{LeaseReclaimer, PgPoolHandle, PgQueueNotifier};
+use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
 use pm_domain::{HostRuntimeMetrics, ReclaimReport};
 use pm_router::{now_seconds, RouterTelemetry};
 use tokio::sync::{broadcast, watch};
@@ -146,20 +147,29 @@ where
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut last_sweep_at: Option<Instant> = None;
+
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            let should_run = tokio::select! {
-                _ = shutdown_rx.changed() => false,
-                _ = ticker.tick() => true,
-                _ = wait_optional_wakeup(&mut wakeup_rx) => true,
+            let trigger = tokio::select! {
+                _ = shutdown_rx.changed() => None,
+                _ = ticker.tick() => Some("timer"),
+                _ = wait_optional_wakeup(&mut wakeup_rx) => Some("notify"),
             };
-            if !should_run || *shutdown_rx.borrow() {
+            let Some(trigger) = trigger else {
+                break;
+            };
+            if *shutdown_rx.borrow() {
                 break;
             }
+            let since_last_ms = last_sweep_at.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+            let sweep_started = Instant::now();
             match repo.reclaim_if_leader(now_seconds()).await {
                 Ok(report) => {
+                    let elapsed_ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
+                    last_sweep_at = Some(Instant::now());
                     telemetry.record_reclaim(&report);
                     if report.total_reclaimed() > 0 {
                         tracing::info!(
@@ -172,9 +182,55 @@ where
                             "reclaimed expired leases"
                         );
                     }
+                    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                        let min_expected_ms = (interval.as_secs_f64() * 1000.0) * 0.4;
+                        let storm = trigger == "notify"
+                            && since_last_ms.is_some_and(|gap| gap < min_expected_ms);
+                        let ev = CheckpointEvent::new("background", "pg_sre", "reclaim.sweep.done")
+                            .outcome(CheckpointOutcome::Ok)
+                            .elapsed_ms(elapsed_ms)
+                            .anomaly_if(storm, "reclaim_storm")
+                            .anomaly_if(
+                                report.expired_verification_jobs > 0,
+                                "vjob_expired_null_result",
+                            )
+                            .detail_kv("trigger", serde_json::json!(trigger))
+                            .detail_kv("acquired_lock", serde_json::json!(report.acquired_lock))
+                            .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes))
+                            .detail_kv(
+                                "retried_verification_jobs",
+                                serde_json::json!(report.retried_verification_jobs),
+                            )
+                            .detail_kv(
+                                "expired_verification_jobs",
+                                serde_json::json!(report.expired_verification_jobs),
+                            )
+                            .detail_kv(
+                                "expired_certificate_jobs",
+                                serde_json::json!(report.expired_certificate_jobs),
+                            )
+                            .detail_kv(
+                                "retried_build_jobs",
+                                serde_json::json!(report.retried_build_jobs),
+                            )
+                            .detail_kv(
+                                "failed_build_jobs",
+                                serde_json::json!(report.failed_build_jobs),
+                            );
+                        tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                    }
                 }
                 Err(error) => {
+                    let elapsed_ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
                     tracing::warn!(error = %error, "background lease reclaim sweep failed");
+                    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                        let ev = CheckpointEvent::new("background", "pg_sre", "reclaim.sweep.done")
+                            .outcome(CheckpointOutcome::Error)
+                            .elapsed_ms(elapsed_ms)
+                            .error_code(Some(error.to_string()))
+                            .detail_kv("trigger", serde_json::json!(trigger));
+                        tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                    }
                 }
             }
         }
@@ -245,6 +301,7 @@ pub fn spawn_queue_notifier_loop(
                     tracing::info!("queue LISTEN/NOTIFY listener stopped");
                     return;
                 }
+                let wait_started = Instant::now();
                 let next = tokio::select! {
                     _ = shutdown_rx.changed() => {
                         tracing::info!("queue LISTEN/NOTIFY listener stopped");
@@ -252,6 +309,7 @@ pub fn spawn_queue_notifier_loop(
                     }
                     res = notifier.wait_for_event() => res,
                 };
+                let wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
                 match next {
                     Ok(Some(event)) => {
                         telemetry.record_notify_event();
@@ -260,6 +318,17 @@ pub fn spawn_queue_notifier_loop(
                             payload = %event.payload,
                             "queue notification received"
                         );
+                        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                            let prefix = event.payload.split(':').next().unwrap_or("");
+                            let ev =
+                                CheckpointEvent::new("background", "pg_sre", "notify.loop.event")
+                                    .outcome(CheckpointOutcome::Ok)
+                                    .elapsed_ms(wait_ms)
+                                    .detail_kv("kind", serde_json::json!("event"))
+                                    .detail_kv("channel", serde_json::json!(event.channel))
+                                    .detail_kv("payload_prefix", serde_json::json!(prefix));
+                            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                        }
                         let _ = wakeup_tx.send(());
                     }
                     Ok(None) => {
@@ -272,6 +341,17 @@ pub fn spawn_queue_notifier_loop(
                             error = %error,
                             "queue LISTEN/NOTIFY stream interrupted; reconnecting"
                         );
+                        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                            let ev =
+                                CheckpointEvent::new("background", "pg_sre", "notify.loop.event")
+                                    .outcome(CheckpointOutcome::Error)
+                                    .elapsed_ms(wait_ms)
+                                    .error_code(Some(error.to_string()))
+                                    .anomaly("notify_reconnect_loop")
+                                    .detail_kv("kind", serde_json::json!("err"))
+                                    .detail_kv("channel", serde_json::json!(channel));
+                            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                        }
                         break;
                     }
                 }

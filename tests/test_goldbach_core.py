@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
-from threading import Lock
+import subprocess
+import sys
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +17,7 @@ from proofmesh.goldbach_host import (
     GoldbachOutboxStore,
     GoldbachSyncStateStore,
     IllegalStateTransition,
+    OutboxReconciler,
     OutboxState,
     classify_external_error,
     deterministic_submission_uuid,
@@ -134,3 +138,74 @@ def test_gateway_snapshot_requires_a_current_readable_certificate(pg_db):
             snapshot = gateway_snapshot(settings, task_id, submit_format=submit_format)
             assert snapshot["certificate_ready"] is ready
             assert snapshot["source"] == (source if ready else None)
+
+
+@pytest.mark.parametrize("backend", ["memory", "pg"])
+def test_reconciler_defers_while_same_intent_is_dispatching(backend, request):
+    if backend == "pg":
+        db = request.getfixturevalue("pg_db")
+    else:
+        from proofmesh.goldbach_gateway import _MemoryRuntimeSettingsDB
+
+        db = _MemoryRuntimeSettingsDB()
+    first = OutboxReconciler(GoldbachOutboxStore(db))
+    second = OutboxReconciler(GoldbachOutboxStore(db))
+    intent = {"action": "submit", "task_id": "L-demo-1", "artifact_sha256": "b" * 64}
+    started = Event()
+    release = Event()
+    calls = []
+
+    def dispatch(entry):
+        calls.append(entry["submission_uuid"])
+        if not started.is_set():
+            started.set()
+            assert release.wait(timeout=10)
+        return "remote-1"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        owner = executor.submit(first.execute, **intent, dispatch=dispatch)
+        try:
+            assert started.wait(timeout=10)
+            contender = executor.submit(second.execute, **intent, dispatch=dispatch)
+            entry, outcome = contender.result(timeout=5)
+            assert (outcome, entry["state"], entry["attempts"]) == ("deferred", "DISPATCHING", 1)
+            other, outcome = second.execute(**(intent | {"task_id": "L-demo-2"}), dispatch=lambda _: "remote-2")
+            assert (outcome, other["remote_ref"]) == ("reconciled", "remote-2")
+            assert len(calls) == 1
+        finally:
+            release.set()
+        entry, outcome = owner.result(timeout=5)
+    assert (outcome, entry["state"], entry["attempts"]) == ("reconciled", "RECONCILED", 1)
+    assert calls == [entry["submission_uuid"]]
+
+
+def test_reconciler_recovers_after_dispatch_process_exits(pg_db):
+    child = """
+import os
+import sys
+from proofmesh.db import ProofMeshDB
+from proofmesh.goldbach_host import GoldbachOutboxStore, OutboxReconciler
+
+db = ProofMeshDB(schema=sys.argv[1], must_exist=True)
+OutboxReconciler(GoldbachOutboxStore(db)).execute(
+    action="submit", task_id="L-demo-1", artifact_sha256="b" * 64,
+    dispatch=lambda entry: os._exit(31),
+)
+"""
+    result = subprocess.run([sys.executable, "-c", child, pg_db.schema], timeout=15)
+    assert result.returncode == 31
+
+    store = GoldbachOutboxStore(pg_db)
+    [abandoned] = store.list_entries()
+    assert (abandoned["state"], abandoned["attempts"]) == ("DISPATCHING", 1)
+    calls = []
+
+    def dispatch(entry):
+        calls.append(entry["submission_uuid"])
+        return "remote-1"
+
+    entry, outcome = OutboxReconciler(store).execute(
+        action="submit", task_id="L-demo-1", artifact_sha256="b" * 64, dispatch=dispatch,
+    )
+    assert (outcome, entry["state"], entry["attempts"]) == ("reconciled", "RECONCILED", 2)
+    assert calls == [abandoned["submission_uuid"]]

@@ -27,6 +27,12 @@ pub struct ClaimedVerificationJob {
     pub expected_signature: Option<String>,
     pub allow_sorry: bool,
     pub target_module: Option<String>,
+    pub allowed_imports: Vec<String>,
+    pub required_imports: Vec<String>,
+    pub required_modules: Vec<String>,
+    pub overlay_modules: Vec<String>,
+    pub overlay_profile: Option<String>,
+    pub audit_target: Option<String>,
     pub task_id: Option<String>,
     pub node_id: Option<String>,
     pub worker_id: String,
@@ -71,6 +77,7 @@ pub struct CompleteVerificationJobRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimCertificateJobRequest {
     pub worker_id: String,
+    pub worker_member_id: String,
     pub worker_admission: String,
     pub baseline_id: String,
     pub image: Option<String>,
@@ -83,12 +90,32 @@ pub struct ClaimedCertificateJob {
     pub task_id: String,
     pub merge_version: i32,
     pub source_sha256: String,
+    pub source: String,
+    pub module: String,
+    pub statement: String,
+    pub allowed_imports: Vec<String>,
+    pub overlay_modules: Vec<String>,
+    pub required_imports: Vec<String>,
+    pub overlay_profile: Option<String>,
+    pub required_profile: Option<String>,
+    pub required_modules: Vec<String>,
     pub baseline_id: String,
     pub baseline_json: String,
     pub worker_id: String,
     pub lease_epoch: i32,
     pub lease_expires_at: f64,
     pub attempts: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeartbeatCertificateJobRequest {
+    pub task_id: String,
+    pub worker_id: String,
+    pub lease_epoch: i32,
+    pub merge_version: i32,
+    pub admission_token_hash: String,
+    pub lease_ttl_seconds: f64,
+    pub now: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

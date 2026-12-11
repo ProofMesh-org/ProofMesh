@@ -4,6 +4,7 @@
 //! `pm-router` together, and the only crate allowed to depend on an HTTP client.
 
 mod background;
+mod checkpoint_sink;
 mod config;
 mod fallback;
 mod wiring;
@@ -11,8 +12,11 @@ mod wiring;
 use std::error::Error;
 
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
+use crate::checkpoint_sink::{CheckpointLayer, CheckpointSinkConfig};
 use crate::config::HostConfig;
 use crate::wiring::build_host_runtime;
 
@@ -41,8 +45,17 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+    let mut env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
+        env_filter = env_filter.add_directive(directive);
+    }
+    let checkpoint_cfg = CheckpointSinkConfig::from_env();
+    let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
+        .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
+    let checkpoint_filter = CheckpointLayer::layer_filter(checkpoint_cfg.enabled);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
+        .with(checkpoint_layer.with_filter(checkpoint_filter))
         .init();
 
     let config = HostConfig::from_env().map_err(|error| format!("configuration error: {error}"))?;
@@ -61,6 +74,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         metacognition = config.metacognition,
         client_artifacts_hosted = config.client_artifacts_hosted,
         public_live_cache_secs = config.public_live_cache.as_secs(),
+        checkpoint_log_enabled = checkpoint_cfg.enabled,
+        checkpoint_log_file = checkpoint_cfg.path.is_some(),
         "pm-host listening"
     );
 

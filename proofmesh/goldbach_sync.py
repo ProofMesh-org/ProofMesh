@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 
 from . import goldbach_policy, goldbach_runtime as exploration
 from .admission import deprecation_warning
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .db import ProofMeshDB
 from .goldbach_host import (
     GoldbachOutboxStore,
@@ -53,6 +54,8 @@ PROVED = "GOLDBACH_PROVED"
 STANDBY = exploration.GOLDBACH_STANDBY
 SOLVED_EXTERNAL_STATUSES = frozenset({"proved", "resolved", "closed", "refuted"})
 GRACE_EXTERNAL_STATUSES = frozenset({"grace_period", "answer_review"})
+GRACE_PAUSED = """EXISTS (SELECT 1 FROM task_notes gp WHERE gp.task_id=t.task_id
+    AND gp.author_role='host' AND gp.kind='goldbach_grace_period')"""
 log = logging.getLogger(__name__)
 
 
@@ -95,7 +98,7 @@ def official(tool, checkout, *args):
     return result.stdout
 
 
-def official_task_status(key: str) -> dict:
+def official_task_status(key: str, *, proved: bool | None = None) -> dict:
     """Lightweight status lookup for a single Goldbach task without a full catalogue sweep."""
     url = "https://www.goldbach.tech/api/task?" + urlencode({"lemma": key})
     try:
@@ -112,6 +115,8 @@ def official_task_status(key: str) -> dict:
         raise StatusUnavailable("official task detail unavailable") from exc
     if not isinstance(detail, dict) or detail.get("id") != key:
         raise ValueError("task detail identity mismatch")
+    if proved is not None and detail.get("proved") is not proved:
+        raise ValueError("task detail does not confirm the catalogue verdict")
     module = detail.get("module")
     if not module and isinstance(detail.get("file"), str):
         module = detail["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
@@ -123,7 +128,7 @@ def official_task_status(key: str) -> dict:
         "id": key,
         "module": module,
         "statement": statement,
-        "proved": bool(detail.get("proved", False)),
+        "proved": detail.get("proved"),
         "resolved": bool(detail.get("resolved", False)),
         "refutation": bool(detail.get("refutation", False)),
         "claims_closed": bool(detail.get("claims_closed", False)),
@@ -139,29 +144,7 @@ def official_task_status(key: str) -> dict:
 
 
 def official_target(key, *, proved):
-    url = "https://www.goldbach.tech/api/task?" + urlencode({"lemma": key})
-    try:
-        with build_opener(NoRedirect()).open(url, timeout=30) as response:
-            detail = json.load(response)
-    except (OSError, ValueError) as exc:
-        raise StatusUnavailable("official task detail unavailable") from exc
-    if not isinstance(detail, dict) or detail.get("id") != key or detail.get("proved") is not proved:
-        raise ValueError("task detail does not confirm the catalogue verdict")
-    module = detail.get("module")
-    if not module and isinstance(detail.get("file"), str):
-        module = detail["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
-    if not isinstance(module, str) or not isinstance(detail.get("statement"), str):
-        raise ValueError("invalid official frozen target")  # noqa: TRY004
-    statement = normalize_goldbach_statement(detail["statement"]).strip().replace("\r\n", "\n")
-    target = {
-        "id": key,
-        "module": module,
-        "statement": statement,
-        "claims_closed": detail.get("claims_closed", False),
-    }
-    if detail.get("imports") is not None:
-        target["imports"] = detail["imports"]
-    return target
+    return official_task_status(key, proved=proved)
 
 
 def _is_externally_solved(detail: dict) -> bool:
@@ -169,21 +152,33 @@ def _is_externally_solved(detail: dict) -> bool:
         detail.get("proved")
         or detail.get("resolved")
         or detail.get("refutation")
-        or detail.get("status") in SOLVED_EXTERNAL_STATUSES
+        or str(detail.get("status") or "").strip().lower() in SOLVED_EXTERNAL_STATUSES
     )
 
 
 def _grace_pause_reason(detail: dict) -> str:
-    if detail.get("grace_period") or detail.get("status") == "grace_period":
+    status = str(detail.get("status") or "").strip().lower()
+    if detail.get("grace_period") or status == "grace_period":
         return "grace_period"
-    if detail.get("answer_review") or detail.get("status") == "answer_review":
+    if detail.get("answer_review") or status == "answer_review":
         return "answer_review"
     if detail.get("claims_closed"):
         return "claims_closed"
     return ""
 
 
+def _is_externally_open(detail: dict) -> bool:
+    status = str(detail.get("status") or "").strip().lower()
+    # Older detail replies used only the explicit boolean verdict.
+    return status == "open" or (not status and detail.get("proved") is False)
+
+
 def retire_proved_task(conn, key):
+    started = time.monotonic()
+    prior_status = None
+    if is_checkpoint_enabled():
+        prior_row = conn.execute("SELECT status FROM tasks WHERE task_id=?", (key,)).fetchone()
+        prior_status = prior_row["status"] if prior_row else None
     now = time.time()
     conn.execute(
         """INSERT INTO task_notes(task_id,author_member,author_role,authority,kind,content,created_at)
@@ -213,6 +208,20 @@ def retire_proved_task(conn, key):
         WHERE task_id=? AND status IN ('QUEUED','CLAIMED')""",
         (key,),
     )
+    if is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.task.transition",
+            outcome="conflict" if prior_status == PROVED else "ok",
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+            task_id=key,
+            before_state=prior_status,
+            after_state=PROVED,
+            anomaly_flags=["double_retire_poison"] if prior_status == PROVED else [],
+            detail={"op": "retire_proved_task"},
+        )
 
 
 def pause_grace_period_task(conn, key: str, *, reason: str = "grace_period") -> bool:
@@ -270,6 +279,18 @@ def pause_grace_period_task(conn, key: str, *, reason: str = "grace_period") -> 
             (now, order["work_id"]),
         )
         changed = True
+    if changed and is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.task.transition",
+            outcome="ok",
+            task_id=key,
+            before_state=row["status"],
+            after_state=STANDBY if row["status"] == "ACTIVE" else row["status"],
+            detail={"op": "pause_grace_period_task", "reason": reason},
+        )
     return changed
 
 
@@ -297,6 +318,18 @@ def reopen_grace_period_task(conn, key: str) -> bool:
         AND {exploration.GATEWAY_ORDER} AND status='FOCUS_PAUSED'""",
         (key,),
     )
+    if is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.task.transition",
+            outcome="ok",
+            task_id=key,
+            before_state=row["status"],
+            after_state="ACTIVE" if row["status"] == STANDBY else row["status"],
+            detail={"op": "reopen_grace_period_task"},
+        )
     return True
 
 
@@ -327,18 +360,32 @@ def reopen_task(conn, key):
         VALUES (?,?,'host','authoritative','goldbach_reopened','Goldbach withdrew the proved verdict.',?)""",
         (key, exploration.GATEWAY_AGENT, time.time()),
     )
+    if is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.task.transition",
+            outcome="conflict" if status == PROVED else "ok",
+            task_id=key,
+            before_state=PROVED,
+            after_state=status,
+            anomaly_flags=["reopen_poisoned_proved"] if status == PROVED else [],
+            detail={"op": "reopen_task", "prior_status": row["prior_status"]},
+        )
     return status
 
 
 def activate(conn, service, key, gap, owner):
     task = conn.execute(
-        f"""SELECT t.*, {exploration.GATEWAY_TASK} AS gateway_created
+        f"""SELECT t.*, {exploration.GATEWAY_TASK} AS gateway_created, {GRACE_PAUSED} AS grace_paused
         FROM tasks t WHERE t.task_id=?""",
         (key,),
     ).fetchone()
     settings = conn.execute("SELECT enabled FROM exploration_settings WHERE task_id=?", (key,)).fetchone()
     if task and (
         task["status"] not in ("ACTIVE", STANDBY)
+        or task["grace_paused"]
         or not (task["dispatch_enabled"] or (settings and settings["enabled"]))
     ):
         return False
@@ -398,7 +445,7 @@ def activate(conn, service, key, gap, owner):
     ):
         raise ValueError("local task and gateway lease disagree")
     conn.execute(
-        "DELETE FROM task_notes WHERE task_id=? AND author_role='host' AND kind IN ('goldbach_focus_paused','goldbach_grace_period')",
+        "DELETE FROM task_notes WHERE task_id=? AND author_role='host' AND kind='goldbach_focus_paused'",
         (key,),
     )
     if task["status"] == STANDBY:
@@ -550,6 +597,8 @@ def gateway_gap(tool, key, checkout, service, *, claims_closed=False):
                     if "imports" not in detail:
                         raise StatusUnavailable("recovered official lease missing imports") from None
                     outbox.mark_reconciled(idem_key, reason="reconciled_after_probe")
+                    if _is_externally_solved(detail) or _grace_pause_reason(detail):
+                        return None
                     return public_gap(detail)
                 if prior_state == OutboxState.REMOTE_ACCEPTED.value:
                     raise StatusUnavailable("official lease accepted remotely; awaiting status confirmation") from None
@@ -569,7 +618,7 @@ def gateway_gap(tool, key, checkout, service, *, claims_closed=False):
                         raise ValueError("gateway claim already attempted; inspect the official checkout") from None
 
         detail = official_target(key, proved=False)
-        if detail.get("claims_closed"):
+        if _is_externally_solved(detail) or _grace_pause_reason(detail):
             return None
         # Older public details may omit imports; the working receipt supplies them after claim.
         check_focus_root(service, key, public_gap(detail) if "imports" in detail else None)
@@ -727,6 +776,7 @@ def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirm
         task = local.get(key)
         if task and (
             task["status"] not in ("ACTIVE", STANDBY)
+            or task["grace_paused"]
             or not (task["dispatch_enabled"] or task["research_enabled"])
         ):
             continue
@@ -736,7 +786,7 @@ def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirm
         gap = None
         if key not in unconfirmed:
             entry = catalogue.get(key)
-            if entry is None or entry["proved"]:
+            if entry is None or _is_externally_solved(entry) or _grace_pause_reason(entry):
                 continue
             try:
                 gap = gateway_gap(tool, key, checkout, service, claims_closed=entry.get("claims_closed", False))
@@ -785,6 +835,7 @@ def apply_focus(service, candidates, limit, owner, errors):
 
 
 def reconcile(service, config, *, include_diagnostics: bool = False, now: float | None = None):
+    sync_started = time.monotonic()
     owner = member_identifier(config["owner"])
     limit = exploration.integer(config.get("focus_limit", 3), "focus_limit", 100)
     targets = [(task_identifier(t["id"]), Path(t["checkout"]).resolve()) for t in config["targets"]]
@@ -811,7 +862,8 @@ def reconcile(service, config, *, include_diagnostics: bool = False, now: float 
         local = {
             r["task_id"]: dict(r)
             for r in conn.execute(
-                """SELECT t.task_id,t.module_name,t.frozen_statement,t.backend,t.status,t.dispatch_enabled,s.enabled AS research_enabled
+                f"""SELECT t.task_id,t.module_name,t.frozen_statement,t.backend,t.status,t.dispatch_enabled,
+                   s.enabled AS research_enabled,{GRACE_PAUSED} AS grace_paused
                FROM tasks t LEFT JOIN exploration_settings s USING(task_id)"""
             )
         }
@@ -820,18 +872,42 @@ def reconcile(service, config, *, include_diagnostics: bool = False, now: float 
     with authenticated_as("admin", owner):
         for key, task in local.items():
             entry = catalogue.get(key)
-            if entry is None or entry["proved"] == (task["status"] == PROVED):
+            if entry is None:
+                continue
+            # Older catalogue rows only carry the proved bit. Confirm transitions
+            # against current detail and revisit tasks with an existing grace pause.
+            catalogue_solved = _is_externally_solved(entry)
+            if catalogue_solved == (task["status"] == PROVED) and (
+                catalogue_solved or not (task["grace_paused"] or _grace_pause_reason(entry))
+            ):
                 continue
             try:
                 detail = official_target(key, proved=entry["proved"])
                 if (detail["module"], detail["statement"]) != (task["module_name"], task["frozen_statement"]):
                     raise ValueError("official target differs from local frozen contract")
+                solved = _is_externally_solved(detail)
+                if catalogue_solved and not solved:
+                    raise ValueError("task detail does not confirm the catalogue verdict")
+                pause_reason = _grace_pause_reason(detail)
                 with service.db.transaction() as conn:
-                    if entry["proved"]:
-                        retire_proved_task(conn, key)
-                        retired.append(key)
-                    else:
+                    if solved:
+                        current = conn.execute("SELECT status FROM tasks WHERE task_id=?", (key,)).fetchone()
+                        if current and current["status"] != PROVED:
+                            retire_proved_task(conn, key)
+                            retired.append(key)
+                        task["status"] = PROVED
+                    elif pause_reason:
                         task["status"] = reopen_task(conn, key)
+                        pause_grace_period_task(conn, key, reason=pause_reason)
+                        task["grace_paused"] = True
+                    elif _is_externally_open(detail) and not _grace_pause_reason(entry):
+                        task["status"] = reopen_task(conn, key)
+                        if task["grace_paused"] and policy is not None and policy["enabled"]:
+                            if reopen_grace_period_task(conn, key):
+                                task["status"] = conn.execute(
+                                    "SELECT status FROM tasks WHERE task_id=?", (key,)
+                                ).fetchone()["status"]
+                                task["grace_paused"] = False
             except StatusUnavailable as exc:
                 unconfirmed.add(key)
                 errors.append(f"{key}: {exc}")
@@ -851,6 +927,21 @@ def reconcile(service, config, *, include_diagnostics: bool = False, now: float 
     if include_diagnostics:
         report["tier"] = "full"
         report["outbox"] = GoldbachOutboxStore(service.db).metrics()
+    if is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.sync.full.done",
+            outcome="error" if errors else "ok",
+            elapsed_ms=(time.monotonic() - sync_started) * 1000.0,
+            detail={
+                "focused_count": len(focused),
+                "retired_count": len(retired),
+                "errors_count": len(errors),
+                "policy_enabled": bool(policy["enabled"]) if policy is not None else None,
+            },
+        )
     return report
 
 
@@ -868,6 +959,7 @@ def reconcile_priority(
     keeps discovery strictly read-only, respects PG-persisted rate-limit deadlines,
     and immediately pauses grace-period tasks or retires externally solved tasks.
     """
+    prio_started = time.monotonic()
     stamp = time.time() if now is None else float(now)
     owner = member_identifier(config["owner"]) if isinstance(config, dict) and config.get("owner") else "goldbach-gateway"
     sync_state = GoldbachSyncStateStore(service.db)
@@ -929,9 +1021,14 @@ def reconcile_priority(
                     with service.db.transaction() as conn:
                         if pause_grace_period_task(conn, key, reason=reason):
                             paused.append(key)
-                elif task["grace_paused"]:
+                elif task["grace_paused"] and _is_externally_open(detail):
                     with service.db.transaction() as conn:
-                        if reopen_grace_period_task(conn, key):
+                        policy, _ = goldbach_policy.read_setting(conn, "policy", {})
+                        if (
+                            isinstance(policy, dict)
+                            and policy.get("enabled", True) is True
+                            and reopen_grace_period_task(conn, key)
+                        ):
                             reopened.append(key)
     if not deferred and state_view["retry_after"] > 0:
         sync_state.clear_retry_after()
@@ -942,6 +1039,31 @@ def reconcile_priority(
         retirements=len(retired),
         now=stamp,
     )
+    if is_checkpoint_enabled():
+        prio_flags = []
+        if len(priority_tasks) >= max_tasks:
+            prio_flags.append("priority_limit_32_saturated")
+        if deferred:
+            prio_flags.append("priority_rate_limited")
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.sync.priority.done",
+            outcome="conflict" if deferred else ("error" if errors else "ok"),
+            elapsed_ms=(time.monotonic() - prio_started) * 1000.0,
+            anomaly_flags=prio_flags,
+            detail={
+                "candidate_count": len(priority_tasks),
+                "max_tasks": max_tasks,
+                "checked_count": len(checked),
+                "retired_count": len(retired),
+                "paused_count": len(paused),
+                "reopened_count": len(reopened),
+                "deferred": deferred,
+                "errors_count": len(errors),
+            },
+        )
     return {
         "tier": "priority",
         "checked": checked,

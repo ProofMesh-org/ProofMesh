@@ -14,6 +14,7 @@ use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, PgConnection, Row};
+use std::time::Instant;
 
 /// Snapshot of node lease & draft budget columns used for `session_budget` recomputation.
 #[derive(Debug, Clone)]
@@ -432,7 +433,34 @@ async fn sync_terminal_verification_job(
         .execute(&mut *db)
         .await?;
 
-    decode_public_job_row(&updated_row)
+    let decoded = decode_public_job_row(&updated_row)?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let stale_exec_class = worker.status == "DONE"
+            && serde_json::from_str::<Value>(&updated_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("execution_class")
+                        .and_then(Value::as_str)
+                        .map(|s| matches!(s, "ENV_FAULT" | "TRANSPORT"))
+                })
+                .unwrap_or(false);
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.verify_sync.done")
+            .outcome(CheckpointOutcome::Ok)
+            .job_id(Some(decoded.record.job_id.as_str()))
+            .submission_id(Some(decoded.record.submission_id.as_str()))
+            .node_id(Some(decoded.record.node_id.as_str()))
+            .lease_epoch(Some(decoded.record.lease_epoch))
+            .member_id(Some(decoded.member_id.as_str()))
+            .transition(Some("FAILED:pending"), Some(decoded.record.status.as_str()))
+            .anomaly_if(stale_exec_class, "stale_exec_class_on_done")
+            .detail_kv("worker_status", json!(worker.status))
+            .detail_kv("worker_execution_class", json!(worker.execution_class));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
+    Ok(decoded)
 }
 
 async fn start_submission_attempt(
@@ -467,6 +495,7 @@ pub(super) async fn enqueue_verification_job(
     repo: &PgRepositories,
     req: &EnqueueVerificationJobRequest,
 ) -> Result<PublicVerificationJobRecord, DataError> {
+    let started = Instant::now();
     if !matches!(req.operation.as_str(), "verify_draft" | "submit_proof") {
         return Err(DataError::Conflict(
             "operation must be verify_draft or submit_proof".into(),
@@ -644,10 +673,49 @@ pub(super) async fn enqueue_verification_job(
             )
             .await?;
             tx.commit().await?;
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.enqueue.done")
+                    .outcome(CheckpointOutcome::Ok)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .task_id(Some(task_id.as_str()))
+                    .node_id(Some(record.node_id.as_str()))
+                    .lease_epoch(Some(record.lease_epoch))
+                    .submission_id(Some(record.submission_id.as_str()))
+                    .job_id(Some(record.job_id.as_str()))
+                    .member_id(Some(req.member_id.as_str()))
+                    .transition(Some("FAILED"), Some("QUEUED"))
+                    .anomaly("enqueue_no_worker_bridge")
+                    .detail_kv("operation", json!(record.operation))
+                    .detail_kv("requeued", json!(true))
+                    .detail_kv("replayed", json!(false));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
             return Ok(record);
         }
 
         tx.commit().await?;
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.enqueue.done")
+                .outcome(CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .task_id(Some(task_id.as_str()))
+                .node_id(Some(synced.record.node_id.as_str()))
+                .lease_epoch(Some(synced.record.lease_epoch))
+                .submission_id(Some(synced.record.submission_id.as_str()))
+                .job_id(Some(synced.record.job_id.as_str()))
+                .member_id(Some(req.member_id.as_str()))
+                .detail_kv("operation", json!(synced.record.operation))
+                .detail_kv("status", json!(synced.record.status))
+                .detail_kv("requeued", json!(false))
+                .detail_kv("replayed", json!(true));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
         return Ok(synced.record);
     }
 
@@ -762,6 +830,26 @@ pub(super) async fn enqueue_verification_job(
     )
     .await?;
     tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.enqueue.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .task_id(Some(task_id.as_str()))
+            .node_id(Some(record.node_id.as_str()))
+            .lease_epoch(Some(record.lease_epoch))
+            .submission_id(Some(record.submission_id.as_str()))
+            .job_id(Some(record.job_id.as_str()))
+            .member_id(Some(req.member_id.as_str()))
+            .transition(None::<&str>, Some("QUEUED"))
+            .anomaly("enqueue_no_worker_bridge")
+            .detail_kv("operation", json!(record.operation))
+            .detail_kv("requeued", json!(false))
+            .detail_kv("replayed", json!(false));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(record)
 }
 
@@ -807,6 +895,7 @@ pub(super) async fn commit_verified_proof(
     repo: &PgRepositories,
     req: &CommitVerifiedProofRequest,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
     let row = sqlx::query(
@@ -947,6 +1036,25 @@ pub(super) async fn commit_verified_proof(
     )
     .await?;
     tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.commit_proof.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .task_id(Some(outcome.task_id.as_str()))
+            .node_id(Some(outcome.node_id.as_str()))
+            .lease_epoch(Some(outcome.lease_epoch))
+            .submission_id(req.submission_id.as_deref())
+            .member_id(Some(req.member_key.as_str()))
+            .transition(Some("LEASED"), Some("VERIFIED"))
+            .anomaly_if(req.submission_id.is_some(), "submission_attempt_left_open")
+            .detail_kv("merge_version", json!(outcome.merge_version))
+            .detail_kv("task_ready_for_merge", json!(outcome.task_ready_for_merge))
+            .detail_kv("replayed", json!(false));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(outcome)
 }
 

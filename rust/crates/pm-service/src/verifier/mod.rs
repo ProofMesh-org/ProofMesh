@@ -27,19 +27,20 @@ use pm_data::{
     DataError, LeaseReclaimer, MetricsRepository, VerifierQueueRepository, VerifierWorkerRepository,
 };
 use pm_domain::{
-    render_prometheus_metrics, ApplyCooldownCommand, ClaimBuildInput, ClaimCertificateInput,
-    ClaimCertificateJobRequest, ClaimJobInput, ClaimModuleBuildJobRequest,
-    ClaimVerificationJobRequest, ClaimedCertificateJob, ClaimedModuleBuildJob,
-    ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
+    render_prometheus_metrics, ApplyCooldownCommand, CertificateJobOutcome, CheckpointEvent,
+    CheckpointOutcome, ClaimBuildInput, ClaimCertificateInput, ClaimCertificateJobRequest,
+    ClaimJobInput, ClaimModuleBuildJobRequest, ClaimVerificationJobRequest, ClaimedCertificateJob,
+    ClaimedModuleBuildJob, ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
     CompleteModuleBuildJobRequest, CompleteVerificationJobRequest, CooldownScope, DomainError,
-    ExecutionClass, HealthPolicyConfig, HeartbeatJobRequest, HostRuntimeMetrics, MemoryTier,
-    NewHealthEvent, ReclaimReport, RecordWorkerOutcome, SetWorkerCooldownInput,
-    UpsertWorkerHeartbeat, VerificationTerminalStatus, VerifierPoolMetrics, WorkerCaller,
-    WorkerControlRecord, WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
-    HOST_VERSION,
+    ExecutionClass, HealthPolicyConfig, HeartbeatCertificateInput, HeartbeatCertificateJobRequest,
+    HeartbeatJobRequest, HostRuntimeMetrics, MemoryTier, NewHealthEvent, ReclaimReport,
+    RecordWorkerOutcome, SetWorkerCooldownInput, UpsertWorkerHeartbeat, VerificationTerminalStatus,
+    VerifierPoolMetrics, WorkerCaller, WorkerControlRecord, WorkerHealthEventRecord,
+    WorkerHeartbeatInput, WorkerHeartbeatResponse, CHECKPOINT_TARGET, HOST_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::time::Instant;
 
 /// Hashes a raw worker admission session token into the SHA-256 hex key stored in
 /// `verifier_admissions.token_hash` (matching `proofmesh/admission.py::digest`).
@@ -140,6 +141,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         input: &WorkerHeartbeatInput,
         now: f64,
     ) -> Result<WorkerHeartbeatResponse, DomainError> {
+        let started = Instant::now();
         authorize_verifier(caller)?;
         validate_worker_identity(&input.worker_id, &input.backend)?;
         let version = validate_worker_version(&input.backend, &input.worker_version)?;
@@ -185,6 +187,22 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .map_err(DataError::into_domain)?;
 
         let status = compute_worker_health_status(&record, now);
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev = CheckpointEvent::new("service", "verifier_queue", "vjob.heartbeat.host")
+                .outcome(CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .worker_id(Some(record.worker_id.as_str()))
+                .member_id(record.member_id.as_deref())
+                .detail_kv("reported_active", json!(input.active_jobs))
+                .detail_kv("max_concurrency", json!(record.max_concurrency))
+                .detail_kv("health_status", json!(status.as_str()))
+                .detail_kv("trusted", json!(record.trusted))
+                .detail_kv("memory_tier", json!(record.memory_tier));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
         Ok(WorkerHeartbeatResponse {
             ok: true,
             worker_id: record.worker_id,
@@ -205,6 +223,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         input: &ClaimJobInput,
         now: f64,
     ) -> Result<Option<ClaimedVerificationJob>, DomainError> {
+        let started = Instant::now();
         authorize_verifier(caller)?;
         validate_worker_identity(&input.worker_id, &input.backend)?;
         validate_claim_filters(&input.kinds, &input.job_classes)?;
@@ -279,6 +298,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let worker_tier = MemoryTier::parse(&worker.memory_tier).unwrap_or(MemoryTier::Tier8g);
         let memory_tiers = eligible_memory_tiers(worker_tier);
 
+        let worker_trusted = worker.trusted;
         let req = ClaimVerificationJobRequest {
             worker_id: worker.worker_id,
             worker_member_id: worker.member_id,
@@ -292,10 +312,42 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             lease_ttl_seconds: ttl,
             now,
         };
-        self.repo
+        let claimed = self
+            .repo
             .claim_verification_job(&req)
             .await
-            .map_err(DataError::into_domain)
+            .map_err(DataError::into_domain)?;
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            if let Some(ref job) = claimed {
+                let untrusted_auth = !worker_trusted && job.trust_tier == "AUTHORITATIVE";
+                let ev = CheckpointEvent::new("service", "verifier_queue", "vjob.claim.host")
+                    .outcome(CheckpointOutcome::Ok)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .worker_id(Some(job.worker_id.as_str()))
+                    .job_id(Some(job.job_id.as_str()))
+                    .claim_id(input.claim_id.as_deref())
+                    .task_id(job.task_id.as_deref())
+                    .node_id(job.node_id.as_deref())
+                    .lease_epoch(Some(job.lease_epoch))
+                    .transition(Some("QUEUED"), Some("RUNNING"))
+                    .anomaly_if(untrusted_auth, "untrusted_claimed_authoritative")
+                    .detail_kv("queue", json!("verification"))
+                    .detail_kv("trusted", json!(worker_trusted))
+                    .detail_kv("trust_tier", json!(job.trust_tier))
+                    .detail_kv("kind", json!(job.kind))
+                    .detail_kv("attempts", json!(job.attempts))
+                    .detail_kv("max_attempts", json!(job.max_attempts))
+                    .detail_kv(
+                        "admission_present",
+                        json!(input.admission_token_hash.is_some()),
+                    );
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+        }
+        Ok(claimed)
     }
 
     /// Renew a claimed verification job lease (fenced by worker_id + lease_epoch + expiry).
@@ -339,6 +391,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         input: &CompleteJobInput,
         now: f64,
     ) -> Result<pm_domain::ClassifiedOutcome, DomainError> {
+        let started = Instant::now();
         authorize_verifier(caller)?;
         validate_worker_identity(&input.worker_id, &self.backend)?;
 
@@ -428,6 +481,11 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             );
         }
 
+        let auto_cd_triggered = auto_cd.is_some();
+        let auto_cd_level = auto_cd.as_ref().map(|d| d.level);
+        let auto_cd_reason = auto_cd.as_ref().map(|d| d.reason.clone());
+        let worker_id_for_log = worker.worker_id.clone();
+
         self.repo
             .record_worker_outcome(&RecordWorkerOutcome {
                 worker_id: worker.worker_id,
@@ -443,16 +501,53 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .await
             .map_err(DataError::into_domain)?;
 
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let after_state = match terminal_status {
+                VerificationTerminalStatus::Done => "DONE",
+                VerificationTerminalStatus::Requeue => "QUEUED",
+                VerificationTerminalStatus::Failed => "FAILED",
+            };
+            let ev = CheckpointEvent::new("service", "verifier_queue", "vjob.complete.host")
+                .outcome(if classified.effective_ok {
+                    CheckpointOutcome::Ok
+                } else {
+                    CheckpointOutcome::Error
+                })
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .worker_id(Some(worker_id_for_log.as_str()))
+                .job_id(Some(input.job_id.as_str()))
+                .lease_epoch(Some(input.lease_epoch))
+                .transition(Some("RUNNING"), Some(after_state))
+                .anomaly_if(auto_cd_triggered, "auto_cooldown_triggered")
+                .anomaly_if(classified.confirmed_oom, "confirmed_oom")
+                .detail_kv("queue", json!("verification"))
+                .detail_kv("effective_ok", json!(classified.effective_ok))
+                .detail_kv(
+                    "execution_class",
+                    json!(classified.execution_class.map(ExecutionClass::as_str)),
+                )
+                .detail_kv("retryable", json!(classified.retryable))
+                .detail_kv("report_duration_ms", json!(input.report.duration_ms))
+                .detail_kv("peak_rss_mb", json!(input.report.peak_rss_mb))
+                .detail_kv("auto_cooldown_level", json!(auto_cd_level))
+                .detail_kv("auto_cooldown_reason", json!(auto_cd_reason));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
+
         Ok(classified)
     }
 
-    /// Claim the next certificate job; requires trusted verifier or active `advanced` admission grant.
+    /// Claim the next certificate job using an active `heavy` admission grant.
     pub async fn claim_certificate_job(
         &self,
         caller: &WorkerCaller,
         input: &ClaimCertificateInput,
         now: f64,
     ) -> Result<Option<ClaimedCertificateJob>, DomainError> {
+        let started = Instant::now();
         authorize_verifier(caller)?;
         validate_worker_identity(&input.worker_id, &self.backend)?;
         let ttl = validate_lease_ttl(
@@ -471,42 +566,28 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             })?;
         check_worker_ownership(caller, &worker)?;
 
-        let trusted = caller.trusted_verifier || caller.is_admin();
-        let baseline_id = if let Some(ref token_hash) = input.admission_token_hash {
-            let grant = self
-                .repo
-                .get_active_admission(token_hash, now)
-                .await
-                .map_err(DataError::into_domain)?
-                .ok_or_else(|| {
-                    DomainError::Forbidden("certificate admission expired or unknown".into())
-                })?;
-            let requested_baseline = input.baseline_id.trim();
-            if grant.tier != "heavy"
-                || grant.worker_id != worker.worker_id
-                || worker.member_id.as_deref() != Some(grant.member_id.as_str())
-                || (!requested_baseline.is_empty() && grant.baseline_id != requested_baseline)
-            {
-                return Err(DomainError::Forbidden(
-                    "heavy admission grant does not match worker or baseline".into(),
-                ));
-            }
-            if requested_baseline.is_empty() {
-                grant.baseline_id
-            } else {
-                requested_baseline.to_string()
-            }
-        } else if !trusted {
+        let token_hash = input.admission_token_hash.as_deref().ok_or_else(|| {
+            DomainError::Forbidden("certificate claims require heavy admission".into())
+        })?;
+        let grant = self
+            .repo
+            .get_active_admission(token_hash, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::Forbidden("certificate admission expired or unknown".into())
+            })?;
+        let requested_baseline = input.baseline_id.trim();
+        if grant.tier != "heavy"
+            || grant.worker_id != worker.worker_id
+            || worker.member_id.as_deref() != Some(grant.member_id.as_str())
+            || caller.member_id.as_deref() != Some(grant.member_id.as_str())
+            || (!requested_baseline.is_empty() && grant.baseline_id != requested_baseline)
+        {
             return Err(DomainError::Forbidden(
-                "certificate worker requires trusted role or advanced admission".into(),
+                "heavy admission grant does not match worker, member or baseline".into(),
             ));
-        } else {
-            let requested_baseline = input.baseline_id.trim();
-            if requested_baseline.is_empty() {
-                return Err(DomainError::BadRequest("baseline_id is required".into()));
-            }
-            requested_baseline.to_string()
-        };
+        }
 
         if !is_worker_dispatch_healthy(
             &worker,
@@ -518,32 +599,91 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             return Ok(None);
         }
 
-        self.repo
+        let admission_empty = input
+            .admission_token_hash
+            .as_deref()
+            .is_none_or(str::is_empty);
+        let claimed = self
+            .repo
             .claim_certificate_job(&ClaimCertificateJobRequest {
                 worker_id: worker.worker_id,
-                worker_admission: input.admission_token_hash.clone().unwrap_or_default(),
-                baseline_id,
+                worker_member_id: grant.member_id,
+                worker_admission: token_hash.to_string(),
+                baseline_id: grant.baseline_id,
                 image: input.image.clone(),
                 lease_ttl_seconds: ttl,
                 now,
             })
             .await
-            .map_err(DataError::into_domain)
+            .map_err(DataError::into_domain)?;
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            if let Some(ref cert) = claimed {
+                let ev = CheckpointEvent::new("service", "verifier_queue", "vjob.claim.host")
+                    .outcome(CheckpointOutcome::Ok)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .worker_id(Some(cert.worker_id.as_str()))
+                    .task_id(Some(cert.task_id.as_str()))
+                    .lease_epoch(Some(cert.lease_epoch))
+                    .transition(Some("QUEUED"), Some("RUNNING"))
+                    .anomaly_if(admission_empty, "empty_cert_admission")
+                    .detail_kv("queue", json!("certificate"))
+                    .detail_kv(
+                        "trusted",
+                        json!(caller.trusted_verifier || caller.is_admin()),
+                    )
+                    .detail_kv("baseline_id", json!(cert.baseline_id))
+                    .detail_kv("merge_version", json!(cert.merge_version));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+        }
+        Ok(claimed)
     }
 
     pub async fn heartbeat_certificate_job(
         &self,
         caller: &WorkerCaller,
-        task_id: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
+        input: &HeartbeatCertificateInput,
         now: f64,
     ) -> Result<f64, DomainError> {
+        let started = Instant::now();
+        self.authorize_certificate_lease(
+            caller,
+            &input.worker_id,
+            &input.admission_token_hash,
+            now,
+        )
+        .await?;
+        let ttl = validate_lease_ttl(
+            input
+                .lease_ttl_seconds
+                .unwrap_or(self.policy.certificate_lease_ttl),
+        )?;
+        self.repo
+            .heartbeat_certificate_job(&HeartbeatCertificateJobRequest {
+                task_id: input.task_id.clone(),
+                worker_id: input.worker_id.clone(),
+                lease_epoch: input.lease_epoch,
+                merge_version: input.merge_version,
+                admission_token_hash: input.admission_token_hash.clone(),
+                lease_ttl_seconds: ttl,
+                now: now + started.elapsed().as_secs_f64(),
+            })
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    async fn authorize_certificate_lease(
+        &self,
+        caller: &WorkerCaller,
+        worker_id: &str,
+        admission_token_hash: &str,
+        now: f64,
+    ) -> Result<(), DomainError> {
         authorize_verifier(caller)?;
         validate_worker_identity(worker_id, &self.backend)?;
-        let ttl =
-            validate_lease_ttl(lease_ttl_seconds.unwrap_or(self.policy.certificate_lease_ttl))?;
         let worker = self
             .repo
             .get_worker(worker_id, now)
@@ -553,37 +693,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {worker_id} is not registered"))
             })?;
         check_worker_ownership(caller, &worker)?;
-        self.repo
-            .heartbeat_certificate_job(&HeartbeatJobRequest {
-                job_id: task_id.to_string(),
-                worker_id: worker_id.to_string(),
-                lease_epoch,
-                lease_ttl_seconds: ttl,
-                now,
-            })
-            .await
-            .map_err(DataError::into_domain)
-    }
-
-    pub async fn complete_certificate_job(
-        &self,
-        caller: &WorkerCaller,
-        req: &CompleteCertificateJobRequest,
-    ) -> Result<(), DomainError> {
-        authorize_verifier(caller)?;
-        validate_worker_identity(&req.worker_id, &self.backend)?;
-        let worker = self
-            .repo
-            .get_worker(&req.worker_id, req.now)
-            .await
-            .map_err(DataError::into_domain)?
-            .ok_or_else(|| {
-                DomainError::NotFound(format!("worker {} is not registered", req.worker_id))
-            })?;
-        check_worker_ownership(caller, &worker)?;
         let grant = self
             .repo
-            .get_active_admission(&req.admission_token_hash, req.now)
+            .get_active_admission(admission_token_hash, now)
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| {
@@ -598,10 +710,52 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 "heavy admission grant does not match worker".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub async fn complete_certificate_job(
+        &self,
+        caller: &WorkerCaller,
+        mut req: CompleteCertificateJobRequest,
+    ) -> Result<(), DomainError> {
+        let started = Instant::now();
+        self.authorize_certificate_lease(
+            caller,
+            &req.worker_id,
+            &req.admission_token_hash,
+            req.now,
+        )
+        .await?;
+        req.now += started.elapsed().as_secs_f64();
         self.repo
-            .complete_certificate_job(req)
+            .complete_certificate_job(&req)
             .await
-            .map_err(DataError::into_domain)
+            .map_err(DataError::into_domain)?;
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ready = matches!(&req.outcome, CertificateJobOutcome::Ready(_));
+            let ev = CheckpointEvent::new("service", "verifier_queue", "vjob.complete.host")
+                .outcome(if ready {
+                    CheckpointOutcome::Ok
+                } else {
+                    CheckpointOutcome::Error
+                })
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .worker_id(Some(req.worker_id.as_str()))
+                .task_id(Some(req.task_id.as_str()))
+                .lease_epoch(Some(req.lease_epoch))
+                .transition(
+                    Some("RUNNING"),
+                    Some(if ready { "READY" } else { "FAILED" }),
+                )
+                .detail_kv("queue", json!("certificate"))
+                .detail_kv("ok", json!(ready))
+                .detail_kv("artifact_present", json!(ready));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
+        Ok(())
     }
 
     /// Claim the next module build job; strictly restricted to trusted builders.
@@ -611,6 +765,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         input: &ClaimBuildInput,
         now: f64,
     ) -> Result<Option<ClaimedModuleBuildJob>, DomainError> {
+        let started = Instant::now();
         authorize_verifier(caller)?;
         validate_worker_identity(&input.worker_id, &input.backend)?;
         if !(caller.trusted_verifier || caller.is_admin()) {
@@ -640,7 +795,8 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             return Ok(None);
         }
 
-        self.repo
+        let claimed = self
+            .repo
             .claim_module_build_job(&ClaimModuleBuildJobRequest {
                 worker_id: worker.worker_id,
                 backend: input.backend.clone(),
@@ -649,7 +805,26 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 now,
             })
             .await
-            .map_err(DataError::into_domain)
+            .map_err(DataError::into_domain)?;
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            if let Some(ref build) = claimed {
+                let ev = CheckpointEvent::new("service", "verifier_queue", "vjob.claim.host")
+                    .outcome(CheckpointOutcome::Ok)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .worker_id(Some(build.worker_id.as_str()))
+                    .job_id(Some(build.build_key.as_str()))
+                    .lease_epoch(Some(build.lease_epoch))
+                    .transition(Some("QUEUED"), Some("RUNNING"))
+                    .detail_kv("queue", json!("module_build"))
+                    .detail_kv("module", json!(build.module))
+                    .detail_kv("baseline_id", json!(build.baseline_id));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+        }
+        Ok(claimed)
     }
 
     pub async fn heartbeat_module_build_job(

@@ -1444,6 +1444,8 @@ mod tests {
 
     struct StubVerifier;
 
+    const CERTIFICATE_SESSION_FIXTURE: &str = "certificate-test-session";
+
     #[async_trait::async_trait]
     impl VerifierControlService for StubVerifier {
         async fn authenticate(
@@ -1490,7 +1492,9 @@ mod tests {
                 backend: input.backend.clone(),
                 job_class: "SHORT".to_string(),
                 memory_tier: "8g".to_string(),
-                source: "theorem t : True := trivial".to_string(),
+                source: "import Init\ntheorem t : True := trivial".to_string(),
+                allowed_imports: vec!["Init".to_string()],
+                audit_target: Some("t".to_string()),
                 worker_id: input.worker_id.clone(),
                 lease_epoch: 1,
                 lease_expires_at: now + 60.0,
@@ -1564,28 +1568,57 @@ mod tests {
         async fn claim_certificate_job(
             &self,
             _caller: &pm_domain::WorkerCaller,
-            _input: &pm_domain::ClaimCertificateInput,
-            _now: f64,
+            input: &pm_domain::ClaimCertificateInput,
+            now: f64,
         ) -> Result<Option<pm_domain::ClaimedCertificateJob>, DomainError> {
-            Ok(None)
+            let expected =
+                pm_service::verifier::hash_admission_session(CERTIFICATE_SESSION_FIXTURE);
+            if input.admission_token_hash.as_deref() != Some(expected.as_str()) {
+                return Err(DomainError::Forbidden("heavy admission required".into()));
+            }
+            Ok(Some(pm_domain::ClaimedCertificateJob {
+                task_id: "t1".into(),
+                merge_version: 2,
+                source_sha256: "fixture-digest".into(),
+                source: "theorem Conjectures.Demo.Probe : True := by trivial\n".into(),
+                module: "Conjectures.Demo.Probe".into(),
+                statement: "True".into(),
+                allowed_imports: vec!["Mathlib".into()],
+                baseline_id: input.baseline_id.clone(),
+                baseline_json: r#"{"lean_toolchain":"leanprover/lean4:v4.36.0"}"#.into(),
+                worker_id: input.worker_id.clone(),
+                lease_epoch: 1,
+                lease_expires_at: now + 300.0,
+                attempts: 1,
+                ..Default::default()
+            }))
         }
 
         async fn heartbeat_certificate_job(
             &self,
             _caller: &pm_domain::WorkerCaller,
-            _task_id: &str,
-            _worker_id: &str,
-            _lease_epoch: i32,
-            _lease_ttl_seconds: Option<f64>,
+            input: &pm_domain::HeartbeatCertificateInput,
             now: f64,
         ) -> Result<f64, DomainError> {
+            let expected =
+                pm_service::verifier::hash_admission_session(CERTIFICATE_SESSION_FIXTURE);
+            if input.admission_token_hash != expected {
+                return Err(DomainError::Forbidden("heavy admission required".into()));
+            }
+            if input.task_id != "t1"
+                || input.worker_id != "w-1"
+                || input.lease_epoch != 1
+                || input.merge_version != 2
+            {
+                return Err(DomainError::Conflict("certificate lease mismatch".into()));
+            }
             Ok(now + 300.0)
         }
 
         async fn complete_certificate_job(
             &self,
             _caller: &pm_domain::WorkerCaller,
-            _req: &pm_domain::CompleteCertificateJobRequest,
+            _req: pm_domain::CompleteCertificateJobRequest,
         ) -> Result<(), DomainError> {
             Ok(())
         }
@@ -1660,6 +1693,101 @@ mod tests {
         );
         assert_eq!(header_text(&headers, "cache-control"), "no-store");
         assert!(String::from_utf8_lossy(&body).contains("proofmesh_verification_jobs 0"));
+    }
+
+    #[tokio::test]
+    async fn certificate_claim_returns_worker_payload_without_overlays() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+        let path = "/api/verifiers/certificates/claim";
+        let payload = json!({
+            "worker_id": "w-1",
+            "baseline_id": "base1",
+            "session": CERTIFICATE_SESSION_FIXTURE,
+        });
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(path, Some("member"), payload.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                path,
+                Some("verifier"),
+                json!({
+                    "worker_id": "w-1",
+                    "baseline_id": "base1",
+                    "admission_token_hash": pm_service::verifier::hash_admission_session(
+                        CERTIFICATE_SESSION_FIXTURE,
+                    ),
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(app, post_json(path, Some("verifier"), payload)).await;
+        assert_eq!(status, StatusCode::OK);
+        let response = json(&body);
+        let job = &response["job"];
+        assert_eq!(job["task_id"], "t1");
+        assert_eq!(job["merge_version"], 2);
+        assert_eq!(job["source_sha256"], "fixture-digest");
+        assert_eq!(
+            job["source"],
+            "theorem Conjectures.Demo.Probe : True := by trivial\n"
+        );
+        assert_eq!(job["module"], "Conjectures.Demo.Probe");
+        assert_eq!(job["statement"], "True");
+        assert_eq!(job["allowed_imports"], json!(["Mathlib"]));
+        assert_eq!(
+            job["baseline"]["lean_toolchain"],
+            "leanprover/lean4:v4.36.0"
+        );
+        assert_eq!(job["overlay_modules"], json!([]));
+        assert_eq!(job["required_imports"], json!([]));
+        assert_eq!(job["required_modules"], json!([]));
+        assert_eq!(job.get("overlay_profile"), Some(&Value::Null));
+        assert_eq!(job.get("required_profile"), Some(&Value::Null));
+        assert_eq!(job["lease_epoch"], 1);
+        assert_eq!(job["lease_ttl"], 300.0);
+    }
+
+    #[tokio::test]
+    async fn certificate_heartbeat_requires_the_session_and_merge_version() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+        let path = "/api/verifiers/certificates/t1/heartbeat";
+        let payload = json!({
+            "worker_id": "w-1",
+            "lease_epoch": 1,
+            "merge_version": 2,
+            "session": CERTIFICATE_SESSION_FIXTURE,
+        });
+        for key in ["session", "merge_version"] {
+            let mut missing = payload.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            let (status, _, _) =
+                call(app.clone(), post_json(path, Some("verifier"), missing)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let mut stale = payload.clone();
+        stale["merge_version"] = json!(1);
+        let (status, _, _) = call(app.clone(), post_json(path, Some("verifier"), stale)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _, body) = call(app, post_json(path, Some("verifier"), payload)).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["ok"], true);
+        assert!(response["lease_expires_at"].as_f64().is_some());
     }
 
     #[tokio::test]
@@ -1742,6 +1870,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["job"]["job_id"], "vj_001");
+        assert_eq!(json(&body)["job"]["allowed_imports"], json!(["Init"]));
+        assert_eq!(json(&body)["job"]["required_imports"], json!([]));
+        assert_eq!(json(&body)["job"]["overlay_modules"], json!([]));
+        assert_eq!(json(&body)["job"]["audit_target"], "t");
         assert!(json(&body)["job"]["lease_ttl"].as_f64().unwrap_or(0.0) >= 1.0);
 
         let (status, _, body) = call(

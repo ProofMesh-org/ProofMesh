@@ -11,8 +11,9 @@ use axum::response::{IntoResponse, Response};
 use pm_domain::{
     ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
     ClaimedModuleBuildJob, ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
-    CompleteModuleBuildJobRequest, CooldownScope, SetWorkerCooldownInput, VerifyResultReport,
-    WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    CompleteModuleBuildJobRequest, CooldownScope, HeartbeatCertificateInput,
+    SetWorkerCooldownInput, VerifyResultReport, WorkerCaller, WorkerHealthEventRecord,
+    WorkerHeartbeatInput,
 };
 use pm_service::verifier::{hash_admission_session, hash_completion_payload};
 use serde_json::{json, Map, Value};
@@ -303,6 +304,12 @@ fn job_wire_json(job: &ClaimedVerificationJob, now: f64) -> Value {
         "expected_signature": job.expected_signature,
         "allow_sorry": job.allow_sorry,
         "target_module": job.target_module,
+        "allowed_imports": job.allowed_imports,
+        "required_imports": job.required_imports,
+        "required_modules": job.required_modules,
+        "overlay_modules": job.overlay_modules,
+        "overlay_profile": job.overlay_profile,
+        "audit_target": job.audit_target,
         "worker_id": job.worker_id,
         "lease_epoch": job.lease_epoch,
         "lease_expires_at": job.lease_expires_at,
@@ -339,6 +346,15 @@ fn certificate_wire_json(cert: &ClaimedCertificateJob, now: f64) -> Value {
         "task_id": cert.task_id,
         "merge_version": cert.merge_version,
         "source_sha256": cert.source_sha256,
+        "source": cert.source,
+        "module": cert.module,
+        "statement": cert.statement,
+        "allowed_imports": cert.allowed_imports,
+        "overlay_modules": cert.overlay_modules,
+        "required_imports": cert.required_imports,
+        "overlay_profile": cert.overlay_profile,
+        "required_profile": cert.required_profile,
+        "required_modules": cert.required_modules,
         "baseline_id": cert.baseline_id,
         "baseline": baseline,
         "worker_id": cert.worker_id,
@@ -648,10 +664,14 @@ async fn claim_certificate_inner(state: AppState, request: Request) -> Result<Re
     if map.contains_key("paused") {
         return Err(ApiError::bad_request("invalid certificate arguments"));
     }
+    let session = optional_string(&map, "session")?;
+    if session.as_deref() == Some("") {
+        return Err(ApiError::bad_request("session must not be empty"));
+    }
     let input = ClaimCertificateInput {
         worker_id: required_string(&map, "worker_id")?,
         baseline_id: optional_string(&map, "baseline_id")?.unwrap_or_default(),
-        admission_token_hash: parse_admission_hash(&map)?,
+        admission_token_hash: session.as_deref().map(hash_admission_session),
         image: optional_string(&map, "image")?,
         lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
     };
@@ -679,18 +699,16 @@ async fn heartbeat_certificate_inner(
     let now = now_seconds();
     let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
-    let worker_id = required_string(&map, "worker_id")?;
-    let lease_epoch = required_i32(&map, "lease_epoch")?;
-    let lease_ttl_seconds = optional_f64(&map, "lease_ttl_seconds")?;
+    let input = HeartbeatCertificateInput {
+        task_id,
+        worker_id: required_string(&map, "worker_id")?,
+        lease_epoch: required_i32(&map, "lease_epoch")?,
+        merge_version: required_i32(&map, "merge_version")?,
+        admission_token_hash: required_certificate_session_hash(&map)?,
+        lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
+    };
     let lease_expires_at = service
-        .heartbeat_certificate_job(
-            &caller,
-            &task_id,
-            &worker_id,
-            lease_epoch,
-            lease_ttl_seconds,
-            now,
-        )
+        .heartbeat_certificate_job(&caller, &input, now_seconds())
         .await?;
     Ok(json_response(
         &json!({ "ok": true, "lease_expires_at": lease_expires_at }),
@@ -713,21 +731,25 @@ async fn complete_certificate_inner(
 ) -> Result<Response, ApiError> {
     let (service, caller) = authenticate_verifier(&state, request.headers(), now_seconds()).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
-    let session = required_string(&map, "session")?;
-    if session.is_empty() {
-        return Err(ApiError::bad_request("session must not be empty"));
-    }
     let req = CompleteCertificateJobRequest {
         task_id,
         worker_id: required_string(&map, "worker_id")?,
         lease_epoch: required_i32(&map, "lease_epoch")?,
         merge_version: required_i32(&map, "merge_version")?,
-        admission_token_hash: hash_admission_session(&session),
+        admission_token_hash: required_certificate_session_hash(&map)?,
         outcome: certificate_outcome(&map)?,
         now: now_seconds(),
     };
-    service.complete_certificate_job(&caller, &req).await?;
+    service.complete_certificate_job(&caller, req).await?;
     Ok(json_response(&json!({ "ok": true })))
+}
+
+fn required_certificate_session_hash(map: &Map<String, Value>) -> Result<String, ApiError> {
+    let session = required_string(map, "session")?;
+    if session.is_empty() {
+        return Err(ApiError::bad_request("session must not be empty"));
+    }
+    Ok(hash_admission_session(&session))
 }
 
 fn certificate_outcome(

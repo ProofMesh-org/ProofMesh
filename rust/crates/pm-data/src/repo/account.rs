@@ -8,8 +8,10 @@ use super::PgRepositories;
 use crate::DataError;
 use async_trait::async_trait;
 use pm_domain::*;
+use serde_json::json;
 use sqlx::{PgConnection, Row};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 const HANDOFF_GRACE_SECONDS: f64 = 300.0;
 
@@ -271,7 +273,8 @@ async fn release_prover_agent_tx(
     agent_id: &str,
     now: f64,
 ) -> Result<(), DataError> {
-    sqlx::query(
+    let started = Instant::now();
+    let sessions_res = sqlx::query(
         "UPDATE contribution_sessions \
          SET outcome = 'RELEASED', ended_at = $1, \
              active_seconds = GREATEST(0.0, last_activity_at - started_at) \
@@ -281,13 +284,27 @@ async fn release_prover_agent_tx(
     .bind(agent_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
+    let nodes_res = sqlx::query(
         "UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL \
          WHERE status = 'LEASED' AND claimed_by = $1",
     )
     .bind(agent_id)
     .execute(&mut *tx)
     .await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("data", "account_auth", "account.prover_or_revoke.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .anomaly("lock_order_sessions_first")
+            .detail_kv("action", json!("release_prover_agent"))
+            .detail_kv("agent_id", json!(agent_id))
+            .detail_kv("sessions_released", json!(sessions_res.rows_affected()))
+            .detail_kv("nodes_released", json!(nodes_res.rows_affected()));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(())
 }
 
@@ -895,6 +912,7 @@ impl AccountAdminRepository for PgRepositories {
         token_id: &str,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError> {
+        let started = Instant::now();
         let mut tx = self.pool.begin_read_write().await?;
         let row = sqlx::query(
             "UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1) \
@@ -910,7 +928,7 @@ impl AccountAdminRepository for PgRepositories {
             return Err(DataError::NotFound(token_id.to_string()));
         };
         let record = decode_token_row(&row, now)?;
-        sqlx::query(
+        let cleared = sqlx::query(
             "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
              WHERE member_id = $1",
         )
@@ -918,6 +936,20 @@ impl AccountAdminRepository for PgRepositories {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev = CheckpointEvent::new("data", "account_auth", "account.prover_or_revoke.done")
+                .outcome(CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .member_id(Some(record.member_id.as_str()))
+                .anomaly("revoke_without_lease_release")
+                .detail_kv("action", json!("revoke_member_token"))
+                .detail_kv("token_id", json!(token_id))
+                .detail_kv("prover_instances_cleared", json!(cleared.rows_affected()));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
         Ok(record)
     }
 
@@ -1068,13 +1100,27 @@ impl AccountAdminRepository for PgRepositories {
     }
 
     async fn delete_github_session(&self, session_hash: &str) -> Result<bool, DataError> {
+        let started = Instant::now();
         let mut tx = self.pool.begin_read_write().await?;
         let res = sqlx::query("DELETE FROM github_sessions WHERE session_hash = $1")
             .bind(session_hash)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(res.rows_affected() > 0)
+        let deleted = res.rows_affected() > 0;
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev = CheckpointEvent::new("data", "account_auth", "account.prover_or_revoke.done")
+                .outcome(CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .anomaly_if(deleted, "revoke_without_lease_release")
+                .detail_kv("action", json!("delete_github_session"))
+                .detail_kv("deleted", json!(deleted));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
+        Ok(deleted)
     }
 
     async fn list_github_devices(
@@ -1178,6 +1224,7 @@ impl AccountAdminRepository for PgRepositories {
         &self,
         params: &PublishNoticeDbParams,
     ) -> Result<SiteNoticeRecord, DataError> {
+        let started = Instant::now();
         let mut tx = self.pool.begin_read_write().await?;
         let existing = sqlx::query(
             "SELECT id, publisher, request_key, audience, body, level, public, action, task_id, \
@@ -1257,6 +1304,7 @@ impl AccountAdminRepository for PgRepositories {
         .await?;
         let notice = decode_notice_row(&inserted)?;
 
+        let mut capped_nodes_count: usize = 0;
         if params.action != "inform" {
             if let Some(dl) = deadline {
                 let active = params.expires_at.is_none_or(|exp| params.now < exp);
@@ -1290,6 +1338,7 @@ impl AccountAdminRepository for PgRepositories {
                     .iter()
                     .map(|r| r.try_get("node_id"))
                     .collect::<Result<Vec<_>, _>>()?;
+                    capped_nodes_count = locked_node_ids.len();
                     if !locked_node_ids.is_empty() {
                         sqlx::query(
                             "UPDATE nodes SET lease_expires_at = $1 WHERE node_id = ANY($2)",
@@ -1312,6 +1361,21 @@ impl AccountAdminRepository for PgRepositories {
             }
         }
         tx.commit().await?;
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev =
+                CheckpointEvent::new("data", "planner_policy", "planner.policy_or_notice.done")
+                    .outcome(CheckpointOutcome::Ok)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .task_id(params.task_id.as_deref())
+                    .member_id(Some(params.publisher.as_str()))
+                    .detail_kv("action", json!(params.action))
+                    .detail_kv("notice_id", json!(notice.id))
+                    .detail_kv("capped_nodes_count", json!(capped_nodes_count));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
         Ok(notice)
     }
 

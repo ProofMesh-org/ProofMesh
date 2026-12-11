@@ -8,13 +8,16 @@ import json
 import random
 import re
 import subprocess
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from urllib.error import HTTPError, URLError
 
 from . import goldbach_policy
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .goldbach_contract import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_runtime import CATALOGUE_PAUSE_TAG, GITHUB_LOGIN
 from .goldbach_runtime import GOLDBACH_GAP_ID as GAP
@@ -36,7 +39,10 @@ GATEWAY_STATES = {
 }
 
 OUTBOX_SETTING_NAME = "goldbach_outbox"
-SYNC_STATE_SETTING_NAME = "goldbach_sync_state"
+# The legacy goldbach_sync_state row mixed both upstreams. Leave it for
+# rollback and start each independent cursor without its ambiguous deadlines.
+HOST_SYNC_STATE_SETTING_NAME = "goldbach_host_sync_state"
+GATEWAY_SYNC_STATE_SETTING_NAME = "goldbach_gateway_sync_state"
 OUTBOX_NAMESPACE = uuid.UUID("7f3b8c9e-6c28-4d89-9f7e-2e5b3f8d1a4c")
 OUTBOX_ACTIONS = frozenset({"claim", "submit", "report_progress", "release"})
 MAX_OUTBOX_HISTORY = 16
@@ -45,6 +51,9 @@ DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_BASE_BACKOFF_SECONDS = 2.0
 DEFAULT_MAX_BACKOFF_SECONDS = 300.0
 DEFAULT_JITTER_RATIO = 0.25
+
+_memory_dispatch_lock = threading.Lock()
+_memory_dispatches: set[tuple[int, str, str]] = set()
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([1-5][0-9]{2})\b")
 _PRIORITY_HIGH_THRESHOLD = 50
@@ -493,6 +502,28 @@ class GoldbachOutboxStore:
         entry = doc["entries"].get(idempotency_key)
         return copy.deepcopy(entry) if entry is not None else None
 
+    @contextmanager
+    def try_dispatch_lock(self, idempotency_key: str):
+        """Hold dispatch ownership across reconciliation and external I/O."""
+        try_session_lock = getattr(self.db, "try_session_lock", None)
+        if try_session_lock is not None:
+            with try_session_lock(f"goldbach-outbox:{self.setting_name}", idempotency_key) as acquired:
+                yield acquired
+            return
+
+        # In-memory ledgers share ownership across stores wrapping the same database.
+        identity = (id(self.db), self.setting_name, idempotency_key)
+        with _memory_dispatch_lock:
+            acquired = identity not in _memory_dispatches
+            if acquired:
+                _memory_dispatches.add(identity)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with _memory_dispatch_lock:
+                    _memory_dispatches.remove(identity)
+
     def list_entries(
         self,
         *,
@@ -532,17 +563,38 @@ class GoldbachOutboxStore:
     ) -> dict:
         """Apply a validated state transition to an existing outbox entry."""
         stamp = time.time() if now is None else float(now)
+        tx_started = time.monotonic()
+        prior_state_box: list[str | None] = [None]
 
         def _apply(doc: dict):
             entry = doc["entries"].get(idempotency_key)
             if entry is None:
                 raise KeyError(idempotency_key)
             current = entry["state"]
+            prior_state_box[0] = current
             if expected_state is not None:
                 expected_val = expected_state.value if isinstance(expected_state, OutboxState) else expected_state
                 if current != expected_val:
                     raise StaleSetting(f"outbox entry {idempotency_key} state changed: {current!r} != {expected_val!r}")
-            dst = validate_outbox_transition(current, target_state)
+            try:
+                dst = validate_outbox_transition(current, target_state)
+            except IllegalStateTransition:
+                if is_checkpoint_enabled():
+                    emit_checkpoint(
+                        service="goldbach-outbox",
+                        layer="outbox",
+                        flow="goldbach_outbox",
+                        stage="gb.outbox.transition",
+                        outcome="error",
+                        elapsed_ms=(time.monotonic() - tx_started) * 1000.0,
+                        task_id=entry.get("task_id"),
+                        outbox_key=idempotency_key,
+                        before_state=current,
+                        after_state=target_state.value if isinstance(target_state, OutboxState) else str(target_state),
+                        error_code="illegal_state_transition",
+                        anomaly_flags=["illegal_state_transition"],
+                    )
+                raise
             entry["state"] = dst.value
             entry["updated_at"] = stamp
             if bump_attempt:
@@ -579,7 +631,32 @@ class GoldbachOutboxStore:
                 doc["stats"]["dead_lettered"] += 1
             return True, copy.deepcopy(entry)
 
-        return self._mutate(_apply)
+        updated = self._mutate(_apply)
+        if is_checkpoint_enabled():
+            out_flags = []
+            if updated["state"] == OutboxState.FAILED_TERMINAL.value and int(updated.get("attempts", 0)) <= 1:
+                out_flags.append("terminal_on_first_attempt")
+            emit_checkpoint(
+                service="goldbach-outbox",
+                layer="outbox",
+                flow="goldbach_outbox",
+                stage="gb.outbox.transition",
+                outcome="error" if updated["state"] in {OutboxState.FAILED_RETRYABLE.value, OutboxState.FAILED_TERMINAL.value} else "ok",
+                elapsed_ms=(time.monotonic() - tx_started) * 1000.0,
+                task_id=updated.get("task_id"),
+                outbox_key=idempotency_key,
+                before_state=prior_state_box[0],
+                after_state=updated["state"],
+                error_code=updated.get("error_class") or None,
+                anomaly_flags=out_flags,
+                detail={
+                    "action": updated.get("action"),
+                    "attempts": updated.get("attempts"),
+                    "max_attempts": updated.get("max_attempts"),
+                    "reason": reason,
+                },
+            )
+        return updated
 
     def begin_dispatch(self, idempotency_key: str, *, now: float | None = None, reason: str = "dispatch") -> tuple[dict, bool]:
         """Atomically move a ready ``PENDING``/``FAILED_RETRYABLE`` entry to ``DISPATCHING``."""
@@ -775,6 +852,7 @@ class OutboxReconciler:
         now: float | None = None,
     ) -> tuple[dict, str]:
         """Persist intent, reconcile prior crashes/timeouts, dispatch idempotently, and commit locally."""
+        exec_started = time.monotonic()
         stamp = time.time() if now is None else float(now)
         entry, _ = self.store.enqueue_intent(
             action,
@@ -787,18 +865,61 @@ class OutboxReconciler:
             now=stamp,
         )
         key = entry["idempotency_key"]
+        with self.store.try_dispatch_lock(key) as acquired:
+            if not acquired:
+                return entry, "deferred"
+            # The previous owner may have advanced the entry after our enqueue.
+            current = self.store.get(key)
+            if current is None:
+                return entry, "deferred"  # The terminal entry was pruned.
+            return self._execute_locked(current, dispatch, local_commit, probe_remote, stamp)
+
+    def _execute_locked(self, entry, dispatch, local_commit, probe_remote, stamp) -> tuple[dict, str]:
+        key = entry["idempotency_key"]
         state = entry["state"]
+        dispatch_flags: list[str] = []
+        if state == OutboxState.DISPATCHING.value:
+            dispatch_flags.append("dispatching_reclaimed_concurrently")
+        if (
+            state == OutboxState.FAILED_RETRYABLE.value
+            and probe_remote is not None
+            and stamp < float(entry.get("next_retry_at", 0.0))
+        ):
+            dispatch_flags.append("probe_before_backoff_expiry")
+
+        def _finish(result_entry: dict, status_label: str) -> tuple[dict, str]:
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="goldbach-outbox",
+                    layer="outbox",
+                    flow="goldbach_outbox",
+                    stage="gb.outbox.dispatch",
+                    outcome="ok" if status_label == "reconciled" else ("conflict" if status_label == "deferred" else "error"),
+                    elapsed_ms=(time.monotonic() - exec_started) * 1000.0,
+                    task_id=task_id,
+                    outbox_key=key,
+                    before_state=state,
+                    after_state=result_entry.get("state"),
+                    error_code=result_entry.get("error_class") or None,
+                    anomaly_flags=dispatch_flags,
+                    detail={
+                        "action": action,
+                        "result_status": status_label,
+                        "attempts": result_entry.get("attempts"),
+                    },
+                )
+            return result_entry, status_label
 
         if state == OutboxState.RECONCILED.value:
-            return entry, "reconciled"
+            return _finish(entry, "reconciled")
         if state == OutboxState.FAILED_TERMINAL.value:
-            return entry, "terminal"
+            return _finish(entry, "terminal")
 
         if state == OutboxState.REMOTE_ACCEPTED.value:
             if local_commit is not None:
                 local_commit(entry)
             reconciled = self.store.mark_reconciled(key, reason="recovered_local_commit", now=stamp)
-            return reconciled, "reconciled"
+            return _finish(reconciled, "reconciled")
 
         if state in {OutboxState.DISPATCHING.value, OutboxState.FAILED_RETRYABLE.value}:
             if probe_remote is not None:
@@ -815,8 +936,8 @@ class OutboxReconciler:
                             rng=self.rng,
                             now=stamp,
                         )
-                        return updated, "deferred" if updated["state"] == OutboxState.FAILED_RETRYABLE.value else "terminal"
-                    return entry, "deferred"
+                        return _finish(updated, "deferred" if updated["state"] == OutboxState.FAILED_RETRYABLE.value else "terminal")
+                    return _finish(entry, "deferred")
                 if isinstance(probe, RemoteProbeResult):
                     if probe.accepted:
                         accepted = self.store.record_remote_accepted(
@@ -835,7 +956,7 @@ class OutboxReconciler:
                             reason="reconciled_after_probe",
                             now=stamp,
                         )
-                        return reconciled, "reconciled"
+                        return _finish(reconciled, "reconciled")
                     if probe.terminal_error:
                         terminal = self.store.transition(
                             key,
@@ -845,7 +966,7 @@ class OutboxReconciler:
                             reason="remote_probe_terminal",
                             now=stamp,
                         )
-                        return terminal, "terminal"
+                        return _finish(terminal, "terminal")
             if state == OutboxState.DISPATCHING.value:
                 entry = self.store.record_failure(
                     key,
@@ -856,11 +977,11 @@ class OutboxReconciler:
                     now=stamp,
                 )
                 if entry["state"] == OutboxState.FAILED_TERMINAL.value:
-                    return entry, "terminal"
+                    return _finish(entry, "terminal")
 
         entry, acquired = self.store.begin_dispatch(key, now=stamp)
         if not acquired:
-            return entry, "deferred"
+            return _finish(entry, "deferred")
 
         try:
             remote_ref = dispatch(entry)
@@ -878,7 +999,7 @@ class OutboxReconciler:
                 rng=self.rng,
                 now=stamp,
             )
-            return failed, "deferred" if failed["state"] == OutboxState.FAILED_RETRYABLE.value else "terminal"
+            return _finish(failed, "deferred" if failed["state"] == OutboxState.FAILED_RETRYABLE.value else "terminal")
 
         accepted = self.store.record_remote_accepted(
             key,
@@ -894,7 +1015,7 @@ class OutboxReconciler:
             reason="local_committed",
             now=stamp,
         )
-        return reconciled, "reconciled"
+        return _finish(reconciled, "reconciled")
 
 
 def _empty_sync_state() -> dict:
@@ -937,7 +1058,7 @@ def _normalize_sync_state(doc: dict | None) -> dict:
 class GoldbachSyncStateStore:
     """PG-backed two-tier sync telemetry and rate-limit cursor in ``runtime_settings``."""
 
-    def __init__(self, db, *, setting_name: str = SYNC_STATE_SETTING_NAME, max_cas_retries: int = 8):
+    def __init__(self, db, *, setting_name: str = HOST_SYNC_STATE_SETTING_NAME, max_cas_retries: int = 8):
         self.db = db
         self.setting_name = setting_name
         self.max_cas_retries = max(1, int(max_cas_retries))
@@ -1067,7 +1188,7 @@ def gateway_priority_snapshot(settings, *, limit: int = 64, now: float | None = 
     with service.db.transaction(write=False) as conn:
         priority_tasks = list_priority_sync_tasks(conn, now=now, limit=limit)
     outbox = GoldbachOutboxStore(service.db).metrics()
-    sync_state = GoldbachSyncStateStore(service.db).snapshot()
+    sync_state = GoldbachSyncStateStore(service.db, setting_name=GATEWAY_SYNC_STATE_SETTING_NAME).snapshot()
     return {
         "priority_tasks": [row["task_id"] for row in priority_tasks],
         "leased_tasks": [
