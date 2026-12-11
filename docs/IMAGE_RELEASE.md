@@ -18,6 +18,23 @@
 - `basic`：Lean 工具链 + L1/公理审计所需的项目构建；
 - `heavy`：在 `basic` 之上用 `--build-context prewarmed=DIR` 覆盖 `/project/.lake/build/lib/lean/`，用于 L2、证书导出和预热模块。
 
+## 发布参与者的一键安装镜像
+
+将本工作流合入 `main` 后，在 Engine 仓库执行：
+
+```sh
+gh workflow run images.yml --ref main -f runtime_tier=basic -f publish=true
+```
+
+保留默认 Goldbach 项目和分支。工作流为官方 basic 镜像设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。首次发布后在 GHCR 将包可见性设为 Public，并在没有 GHCR 登录信息的机器上验收：
+
+```sh
+docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
+docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version
+```
+
+参与者镜像内提供 Worker、Lean 和预编译项目。参与者从团队 Host 的安装入口登录并启动一个 verifier 容器。
+
 ## 触发
 
 GitHub [要求默认分支包含此工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)才能手动触发。`--ref dev` 选择本仓的工作流版本。
