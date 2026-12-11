@@ -14,6 +14,7 @@ and query but loses any userinfo.
 """
 
 import argparse
+import copy
 import shlex
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -43,41 +44,42 @@ def preset_names(presets):
     return tuple(presets)
 
 
-def stated_options(argv):
-    """Return the long options that appear literally on this command line.
+def stated_options(parser, argv):
+    """Return the ``dest`` values this command line states, as argparse read it.
 
     A preset is a default, not an override, so the only thing that outranks it is
-    the operator spelling the flag out.  Both ``--flag value`` and ``--flag=value``
-    count; everything after a bare ``--`` is positional and stops the scan.
+    the operator passing an option.  Scanning raw tokens cannot answer that:
+    argparse also accepts unique abbreviations, so ``--no-bu`` already means
+    ``--no-build`` and ``--reserve-sho`` already means ``--reserve-short-slot``.
+    The question is therefore asked of a throwaway copy of ``parser`` whose every
+    action defaults to ``argparse.SUPPRESS``: a destination only lands in the
+    resulting namespace when the command line itself set it.
     """
-    stated = set()
-    for token in argv:
-        if token == "--":
-            break
-        if not token.startswith("--"):
-            continue
-        stated.add(token.split("=", 1)[0])
-    return stated
+    probe = copy.deepcopy(parser)
+    for action in actions(probe):
+        # ``--help``/``--version`` already default to SUPPRESS and exit the real
+        # parse before a preset is applied, so they never reach this probe.
+        action.default = argparse.SUPPRESS
+    return set(vars(probe.parse_args(list(argv))))
 
 
-def apply_preset(parser, namespace, argv, presets, name):
-    """Apply one preset to ``namespace`` for every option ``argv`` did not state.
+def apply_preset(parser, namespace, stated, presets, name):
+    """Apply one preset to ``namespace`` for every destination ``stated`` lacks.
 
-    ``parser`` supplies the option strings of each destination, so a preset entry
-    whose name is not a real option fails loudly instead of being silently
+    ``stated`` comes from :func:`stated_options`, so an abbreviation argparse
+    accepted counts as stated.  ``parser`` supplies the destinations, so a preset
+    entry whose name is not a real option fails loudly instead of being silently
     ignored.
     """
     if name is None:
         return namespace
     if name not in presets:
         raise ValueError(f"unknown preset {name!r}: expected {' or '.join(presets)}")
-    options = {action.dest: set(action.option_strings) for action in actions(parser)}
-    stated = stated_options(argv)
+    known = {action.dest for action in actions(parser)}
     for dest, value in presets[name].items():
-        flags = options.get(dest)
-        if not flags:
+        if dest not in known:
             raise ValueError(f"preset {name!r} names unknown option {dest!r}")
-        if flags & stated:
+        if dest in stated:
             continue
         setattr(namespace, dest, value)
     return namespace
@@ -164,8 +166,9 @@ def _rendered(action, value, default):
 def render_command(parser, namespace, *, prog):
     """Render the expanded command line of a parsed namespace as one string.
 
-    The result is meant to be replayed by a shell and every credential in it is
-    redacted.
+    The result is meant to be replayed by a shell: ``prog`` is the program prefix
+    (already shell-quoted by the caller when it is an interpreter plus a zipapp
+    path) and every credential is redacted.
     """
     parts = [prog]
     for action in actions(parser):

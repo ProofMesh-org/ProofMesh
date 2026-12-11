@@ -9,6 +9,7 @@ import random
 import platform
 import re
 import secrets
+import shlex
 import socket
 import ssl
 import subprocess
@@ -33,7 +34,7 @@ from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options
 from .redirect import NoRedirect
 from . import goldbach
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
-from .presets import WORKER_PRESETS, apply_preset, preset_names, render_command
+from .presets import WORKER_PRESETS, apply_preset, preset_names, render_command, stated_options
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts,
                        apply_execution_class, compile_lease, lean_overlays, local_toolchain)
@@ -1068,6 +1069,25 @@ def running_zipapp():
     return isinstance(getattr(sys.modules.get("__main__"), "__loader__", None), zipimport.zipimporter)
 
 
+def replay_command():
+    """Return the program prefix that replays this Worker's own command line.
+
+    A ``worker.pyz`` deployment has no ``proofmesh`` console script, so a command
+    starting with it cannot be replayed there.  The archive form therefore names
+    the interpreter and the real path of the running archive, shell-quoted.
+    """
+    if running_zipapp() or Path(sys.argv[0]).suffix.lower() == ".pyz":
+        return f"python {shlex.quote(sys.argv[0] or 'worker.pyz')}"
+    return "proofmesh verifier-worker"
+
+
+def parse_worker_arguments(parser, argv):
+    """Parse ``argv`` and let the preset fill in every option it did not state."""
+    args = parser.parse_args(argv)
+    apply_preset(parser, args, stated_options(parser, argv), WORKER_PRESETS, args.preset)
+    return args
+
+
 def worker_parser():
     parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
     add_local_options(parser, images=False)
@@ -1126,10 +1146,9 @@ def worker_parser():
 def main(argv=None):
     parser = worker_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
-    args = parser.parse_args(argv)
     # A preset never overrides a stated flag; ``--print-command`` reports the
     # expanded command without starting anything differently.
-    apply_preset(parser, args, argv, WORKER_PRESETS, args.preset)
+    args = parse_worker_arguments(parser, argv)
     if args.print_command:
         # What --print-command writes is a log line, an issue report or a unit file,
         # so the URL-bearing options are validated *before* anything is rendered: an
@@ -1142,7 +1161,7 @@ def main(argv=None):
                 build_upgrade_spec(WORKER_VERSION, args.update_source)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
-        print(render_command(parser, args, prog="proofmesh verifier-worker"), file=sys.stderr)
+        print(render_command(parser, args, prog=replay_command()), file=sys.stderr)
     # Lean is the production backend; --dev-mock is the only way to ask for mock.
     # Normalize once, here, so no later config merge can silently re-enable mock.
     backend = "mock" if args.dev_mock else "lean"
