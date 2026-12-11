@@ -33,7 +33,7 @@ ProofMesh Host = rust/crates/pm-host（唯一装配点）
 | `ProofMesh`（本仓） | 无头控制面：HTTP/MCP、鉴权、租约、验证队列与合并，实现为 `rust/crates/pm-host`（Python Host 已于 #387 删除）；产出 `worker.pyz`、Verifier 镜像契约与 `goldbach-gateway` | 页面渲染；成员安装器；不得把冷域分析塞进热路径 |
 | `proofmesh-web` | React 19 + TypeScript，构建为**纯静态产物**，由 Nginx/Caddy 托管 | 不做 BFF/SSR，不持有会话真相，不直连数据库 |
 | `proofmesh-client` | 成员 CLI、MCP stdio 代理、安装器、本机 Worker 服务编排 | 不实现业务状态机，不自行发放租约，不绕过 `/mcp` 直连 DB |
-| `proofmesh-daemon` | 服务端部署与打包：`db`+`host`+`web` 的 Compose 编排与 entrypoint/bootstrap、Host 与控制台镜像配方；用户端 verifier 的部署定义在 `proofmesh-client` 的 `deploy/verifier/` | 不实现引擎、前端或客户端代码；不生成成员/verifier 凭据（只打印 Host 管理令牌） |
+| `proofmesh-daemon` | 服务端部署与打包：`db`+`host`+`web` 的 Compose 编排与 entrypoint/bootstrap、Host 与控制台镜像配方；用户端 verifier 的部署定义在 `proofmesh-client` 的 `deploy/verifier/`（该目录随 [proofmesh-client#27](https://github.com/ProofMesh-org/proofmesh-client/pull/27) 合入后生效，当前尚未在 client `main` 上） | 不实现引擎、前端或客户端代码；不生成成员/verifier 凭据（只打印 Host 管理令牌） |
 
 ## 3. Rust / Python 冷热分界
 
