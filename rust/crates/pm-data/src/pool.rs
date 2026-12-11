@@ -71,7 +71,10 @@ impl PgPoolConfig {
     }
     fn options(&self) -> Result<(PgPoolOptions, PgConnectOptions), DataError> {
         self.validate()?;
-        let path = self.schema.as_ref().map(|s| format!("\"{s}\", public"));
+        let schema = self
+            .schema
+            .as_ref()
+            .map(|s| (s.clone(), format!("\"{s}\", public")));
         let timeout = self
             .statement_timeout
             .map(|d| d.as_nanos().div_ceil(1_000_000).to_string());
@@ -81,18 +84,31 @@ impl PgPoolConfig {
             .idle_timeout(self.idle_timeout)
             .acquire_timeout(self.acquire_timeout)
             .after_connect(move |conn, _| {
-                let (path, timeout) = (path.clone(), timeout.clone());
+                let (schema, timeout) = (schema.clone(), timeout.clone());
                 Box::pin(async move {
-                    // set_config(..., false) is the bindable form of session-level SET.
-                    for (setting, value) in [("search_path", path), ("statement_timeout", timeout)]
-                    {
-                        if let Some(value) = value {
-                            sqlx::query("SELECT set_config($1, $2, false)")
-                                .bind(setting)
-                                .bind(value)
-                                .execute(&mut *conn)
-                                .await?;
+                    if let Some((name, path)) = schema {
+                        // PostgreSQL otherwise silently skips missing or inaccessible schemas.
+                        let configured = sqlx::query_scalar::<_, String>(
+                            "SELECT pg_catalog.set_config('search_path', $2, false)
+                             FROM pg_catalog.pg_namespace
+                             WHERE nspname = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')",
+                        )
+                        .bind(&name)
+                        .bind(path)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                        if configured.is_none() {
+                            return Err(sqlx::Error::Configuration(
+                                format!("configured PostgreSQL schema {name:?} is missing or inaccessible")
+                                    .into(),
+                            ));
                         }
+                    }
+                    if let Some(timeout) = timeout {
+                        sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, false)")
+                            .bind(timeout)
+                            .execute(&mut *conn)
+                            .await?;
                     }
                     Ok(())
                 })

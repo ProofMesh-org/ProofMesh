@@ -573,3 +573,46 @@ async fn hot_reads_survive_read_only_session(config: PgPoolConfig) {
     writable.close().await;
     read_only.close().await;
 }
+
+#[tokio::test]
+async fn postgres_pool_rejects_missing_configured_schema() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(), Ok("1"));
+        return;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let schema = format!(
+        "pm_absent_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=$1)")
+            .bind(&schema)
+            .fetch_one(admin.pool())
+            .await
+            .unwrap();
+    assert!(!exists);
+    admin.health_check().await.unwrap();
+    admin.close().await;
+
+    let config = PgPoolConfig {
+        acquire_timeout: Duration::from_secs(1),
+        ..PgPoolConfig::new(dsn).with_schema(schema)
+    };
+    assert!(
+        PgPoolHandle::connect(&config).await.is_err(),
+        "eager pool opened a connection in the wrong schema"
+    );
+    let lazy = PgPoolHandle::connect_lazy(&config).unwrap();
+    assert!(
+        lazy.health_check().await.is_err(),
+        "lazy pool reported healthy while using the wrong schema"
+    );
+    lazy.close().await;
+}
