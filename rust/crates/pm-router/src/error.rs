@@ -104,6 +104,7 @@ impl From<DomainError> for ApiError {
             DomainError::NotFound(_) => StatusCode::NOT_FOUND,
             DomainError::Conflict(_) => StatusCode::CONFLICT,
             DomainError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            DomainError::SelfcheckRetired => StatusCode::CONFLICT,
             DomainError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, value.to_string())

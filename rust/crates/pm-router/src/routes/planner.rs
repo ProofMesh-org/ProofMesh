@@ -1,7 +1,8 @@
-//! Phase 4 Planner control-plane write routes:
+//! Planner control-plane routes:
 //! - `POST /api/tasks` (`201 Created`)
 //! - `POST /api/tasks/{task_id}/policy` (`200 OK`)
 //! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release}` (`200 OK`)
+//! - `GET /api/admin/goldbach/catalogue` (`200 OK`)
 //! - `POST /api/admin/goldbach/catalogue` (`201 Created`)
 //! - `POST /api/admin/goldbach/catalogue/{task_id}` (`200 OK`)
 //!
@@ -15,12 +16,14 @@ use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_domain::{
-    is_goldbach_gap_id, CreateTaskInput, DomainError, PlannerActor, SetNodeRoutingInput,
-    TaskPolicyMetadata, UpdateTaskPolicyInput, CATALOGUE_PAUSE_TAG,
+    is_goldbach_gap_id, CheckpointEvent, CheckpointOutcome, CreateTaskInput, DomainError,
+    PlannerActor, SetNodeRoutingInput, TaskPolicyMetadata, UpdateTaskPolicyInput,
+    CATALOGUE_PAUSE_TAG, CHECKPOINT_TARGET,
 };
 use pm_service::auth::AuthContext;
 use pm_service::planner::generate_entity_id;
 use serde_json::{json, Map, Value};
+use std::time::Instant;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds};
@@ -391,6 +394,28 @@ pub async fn create_task(State(state): State<AppState>, request: Request) -> Res
     handle_create_task_inner(state, request, false).await
 }
 
+/// `GET /api/admin/goldbach/catalogue` -> `200 OK` (admin or Host token).
+pub async fn catalogue_get(State(state): State<AppState>, request: Request) -> Response {
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    let auth = match planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
+    }
+    match planner.goldbach_catalogue().await {
+        Ok(catalogue) => json_response(&json!(catalogue)),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
 /// `POST /api/admin/goldbach/catalogue` -> `201 Created` (admin or Host token).
 pub async fn catalogue_create(State(state): State<AppState>, request: Request) -> Response {
     handle_create_task_inner(state, request, true).await
@@ -402,6 +427,7 @@ pub async fn update_task_policy(
     Path(task_id): Path<String>,
     request: Request,
 ) -> Response {
+    let started = Instant::now();
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
@@ -425,7 +451,22 @@ pub async fn update_task_policy(
     if let Err(err) = reject_unknown_keys(&map, UPDATE_POLICY_ALLOWED_KEYS) {
         return err.into_response();
     }
-    if update_policy_needs_python_fallback(&map) && state.fallback().is_some() {
+    let needs_py_fallback = update_policy_needs_python_fallback(&map);
+    if needs_py_fallback && state.fallback().is_some() {
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev =
+                CheckpointEvent::new("router", "planner_policy", "planner.policy_or_notice.done")
+                    .outcome(CheckpointOutcome::Fallback)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .task_id(Some(task_id.as_str()))
+                    .member_id(actor.member_id.as_deref())
+                    .detail_kv("action", json!("update_task_policy"))
+                    .detail_kv("route", json!("fallback"));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
         let rebuilt = Request::from_parts(parts, Body::from(bytes));
         return crate::fallback::proxy(State(state), rebuilt).await;
     }
@@ -473,8 +514,29 @@ pub async fn update_task_policy(
         Err(err) => return err.into_response(),
     };
 
+    let task_id_for_log = input.task_id.clone();
     match planner.update_task_policy(&actor, input).await {
-        Ok(updated) => json_response(&task_metadata_json(&updated)),
+        Ok(updated) => {
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new(
+                    "router",
+                    "planner_policy",
+                    "planner.policy_or_notice.done",
+                )
+                .outcome(CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .task_id(Some(task_id_for_log.as_str()))
+                .member_id(actor.member_id.as_deref())
+                .anomaly_if(needs_py_fallback, "silent_drop_exploration_fields")
+                .detail_kv("action", json!("update_task_policy"))
+                .detail_kv("route", json!("native"));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            json_response(&task_metadata_json(&updated))
+        }
         Err(err) => ApiError::from(err).into_response(),
     }
 }
@@ -485,6 +547,7 @@ pub async fn catalogue_policy(
     Path(task_id): Path<String>,
     request: Request,
 ) -> Response {
+    let started = Instant::now();
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
@@ -570,8 +633,28 @@ pub async fn catalogue_policy(
         dispatch_enabled: None,
         owner_planner: None,
     };
+    let task_id_for_log = input.task_id.clone();
     match planner.update_task_policy(&actor, input).await {
-        Ok(updated) => json_response(&task_metadata_json(&updated)),
+        Ok(updated) => {
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new(
+                    "router",
+                    "planner_policy",
+                    "planner.policy_or_notice.done",
+                )
+                .outcome(CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .task_id(Some(task_id_for_log.as_str()))
+                .member_id(actor.member_id.as_deref())
+                .detail_kv("action", json!("catalogue_policy"))
+                .detail_kv("route", json!("native"));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            json_response(&task_metadata_json(&updated))
+        }
         Err(err) => ApiError::from(err).into_response(),
     }
 }

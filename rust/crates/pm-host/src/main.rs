@@ -4,6 +4,7 @@
 //! `pm-router` together, and the only crate allowed to depend on an HTTP client.
 
 mod background;
+mod checkpoint_sink;
 mod config;
 mod fallback;
 mod wiring;
@@ -11,8 +12,11 @@ mod wiring;
 use std::error::Error;
 
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
+use crate::checkpoint_sink::{CheckpointLayer, CheckpointSinkConfig};
 use crate::config::HostConfig;
 use crate::wiring::build_host_runtime;
 
@@ -41,8 +45,17 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+    let mut env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
+        env_filter = env_filter.add_directive(directive);
+    }
+    let checkpoint_cfg = CheckpointSinkConfig::from_env();
+    let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
+        .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
+    let checkpoint_filter = CheckpointLayer::layer_filter(checkpoint_cfg.enabled);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
+        .with(checkpoint_layer.with_filter(checkpoint_filter))
         .init();
 
     let config = HostConfig::from_env().map_err(|error| format!("configuration error: {error}"))?;
@@ -61,6 +74,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         metacognition = config.metacognition,
         client_artifacts_hosted = config.client_artifacts_hosted,
         public_live_cache_secs = config.public_live_cache.as_secs(),
+        checkpoint_log_enabled = checkpoint_cfg.enabled,
+        checkpoint_log_file = checkpoint_cfg.path.is_some(),
         "pm-host listening"
     );
 
@@ -131,6 +146,7 @@ mod tests {
             pg_max_connections: 8,
             pg_statement_timeout: None,
             backend: "lean".to_string(),
+            verifier_baseline_policy: None,
             reclaim_interval: Duration::from_secs(5),
             queue_poll_interval: Duration::from_secs(1),
             background_tasks: false,
@@ -1191,6 +1207,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_mcp_discovers_exploration_from_authenticated_fallback() {
+        use axum::http::header;
+        use pm_domain::ProverInstanceRecord;
+        use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
+        use pm_service::auth::{sha256_bearer, AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::mcp::McpConfig;
+        use pm_service::McpService;
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        struct ExplorationUpstream(AtomicU8);
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for ExplorationUpstream {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                let token = req.headers()[header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let encoding = if token == "Bearer pmx_scoped" {
+                    "gzip"
+                } else {
+                    "identity"
+                };
+                assert_eq!(req.headers()[header::ACCEPT_ENCODING], encoding);
+                let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rpc["method"], "tools/list");
+                let schema = json!({"type": "object", "required": ["work_id"]});
+                let tool = |name| json!({"name": name, "inputSchema": schema});
+                let tools = match token.as_str() {
+                    "Bearer pmx_scoped" => {
+                        vec![tool("list_exploration"), tool("publish_exploration")]
+                    }
+                    "Bearer planner-key" | "Bearer prover-key" => match self
+                        .0
+                        .load(Ordering::SeqCst)
+                    {
+                        0 => vec![tool("claim_node")],
+                        1 => vec![
+                            tool("claim_node"),
+                            tool("list_exploration"),
+                            tool("resolve_exploration"),
+                        ],
+                        2 => vec![
+                            tool("claim_next_exploration"),
+                            tool("delegate_exploration"),
+                            tool("upstream_only"),
+                        ],
+                        _ => return Response::builder().status(503).body(Body::empty()).unwrap(),
+                    },
+                    _ => panic!("unexpected upstream credential"),
+                };
+                Response::new(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": tools},
+                    })
+                    .to_string(),
+                ))
+            }
+        }
+
+        let mut tokens = StaticTokenConfig::default();
+        for (key, member, role) in [
+            ("planner-key", "Planner", "planner"),
+            ("prover-key", "Prover", "prover"),
+        ] {
+            tokens.members.insert(
+                key.into(),
+                StaticMember {
+                    member_id: member.into(),
+                    roles: vec![role.into()],
+                },
+            );
+        }
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        auth_repo.seed(|state| {
+            state.prover_instances.insert(
+                sha256_bearer("pm_inst_fixture"),
+                ProverInstanceRecord {
+                    member_id: "Prover".into(),
+                    agent_id: "Prover:1".into(),
+                    enabled: true,
+                    issuer_hash: Some(sha256_bearer("prover-key")),
+                    last_seen_at: Some(pm_router::now_seconds()),
+                    ..Default::default()
+                },
+            );
+        });
+        let auth = Arc::new(AuthService::new(auth_repo, tokens));
+        let mcp = Arc::new(McpService::new(
+            pm_data::MockNodeWriteRepo::new(),
+            McpConfig::default(),
+        ));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(auth, mcp, true));
+        let upstream = Arc::new(ExplorationUpstream(AtomicU8::new(0)));
+        let state = AppState::new(mock_registry_service(
+            Duration::ZERO,
+            HealthExtras {
+                l1_sandbox: "remote".into(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ))
+        .with_mcp_service(Some(host_mcp))
+        .with_routes(RouteGroup::ALL.into_iter().collect());
+        let app = build_router(state.clone().with_fallback(Some(upstream.clone())));
+        let list = |app, token| async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
+                ))
+                .unwrap();
+            let (status, _, body) = call(app, request).await;
+            assert_eq!(status, StatusCode::OK);
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["id"], "catalog");
+            reply["result"]["tools"].as_array().unwrap().clone()
+        };
+        let find =
+            |tools: Vec<Value>, name: &str| tools.into_iter().find(|tool| tool["name"] == name);
+
+        let disabled = list(app.clone(), "planner-key").await;
+        assert!(find(disabled.clone(), "claim_node").is_some());
+        assert!(find(disabled.clone(), "list_exploration").is_none());
+
+        upstream.0.store(1, Ordering::SeqCst);
+        let inbox = list(app.clone(), "planner-key").await;
+        assert!(find(inbox.clone(), "list_exploration").is_some());
+        assert!(find(inbox.clone(), "resolve_exploration").is_some());
+        assert!(find(inbox, "claim_next_exploration").is_none());
+
+        upstream.0.store(2, Ordering::SeqCst);
+        let planner = list(app.clone(), "planner-key").await;
+        assert_eq!(
+            find(planner.clone(), "claim_next_exploration").unwrap()["inputSchema"]["required"],
+            json!(["work_id"]),
+        );
+        assert!(find(planner.clone(), "delegate_exploration").is_some());
+        assert!(find(planner, "upstream_only").is_none());
+        let prover = list(app.clone(), "prover-key").await;
+        assert!(find(prover.clone(), "claim_next_exploration").is_some());
+        assert!(find(prover, "delegate_exploration").is_none());
+
+        let scoped = list(app.clone(), "pmx_scoped").await;
+        assert_eq!(scoped.len(), 2);
+        assert!(find(scoped, "list_exploration").is_some());
+        let instance = list(app.clone(), "pm_inst_fixture").await;
+        assert!(find(instance.clone(), "claim_node").is_some());
+        assert!(find(instance, "claim_next_exploration").is_none());
+
+        upstream.0.store(3, Ordering::SeqCst);
+        assert_eq!(list(app, "planner-key").await, disabled);
+        assert_eq!(list(build_router(state), "planner-key").await, disabled);
+    }
+
+    #[tokio::test]
     async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         use axum::http::header;
         use pm_data::mock::nodes::{MockProofNode, MockProofTask};
@@ -1247,6 +1426,14 @@ mod tests {
             StaticMember {
                 member_id: "PlanA".to_string(),
                 roles: vec!["planner".to_string()],
+            },
+        );
+
+        cfg.members.insert(
+            "tok-admin".to_string(),
+            StaticMember {
+                member_id: "Ops".to_string(),
+                roles: vec!["admin".to_string()],
             },
         );
 
@@ -1450,6 +1637,110 @@ mod tests {
         let guidance_json: serde_json::Value =
             serde_json::from_slice(&body).expect("guidance json");
         assert_eq!(guidance_json["planner_guidance"], "use trivial");
+
+        let catalogue = "/api/admin/goldbach/catalogue";
+        let catalogue_get = |token: Option<&str>| {
+            let mut request = Request::builder().uri(catalogue);
+            if let Some(token) = token {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            request.body(Body::empty()).unwrap()
+        };
+
+        // The ordinary task created above is excluded, leaving an empty JSON object.
+        let (status, _, body) = call(app.clone(), catalogue_get(Some("tok-host"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({})
+        );
+
+        let catalogue_post = |token: &str, payload: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(catalogue)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+        let (status, _, _) = call(
+            app.clone(),
+            catalogue_post(
+                "tok-host",
+                serde_json::json!({
+                    "task_id": "L-test",
+                    "root_node_id": "N-goldbach",
+                    "module_name": "Conjectures.Test.Goldbach",
+                    "frozen_statement": "theorem catalogue_test : True",
+                    "catalogue_paused": true,
+                    "dispatch_enabled": false,
+                    "priority": 25,
+                    "tags": ["smoke"]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("invalid"), StatusCode::UNAUTHORIZED),
+            (Some("tok-plan"), StatusCode::FORBIDDEN),
+            (Some("tok-ada"), StatusCode::FORBIDDEN),
+        ] {
+            let (status, _, body) = call(app.clone(), catalogue_get(token)).await;
+            assert_eq!(status, expected);
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(error.get("L-test").is_none());
+        }
+
+        for token in ["tok-admin", "tok-host"] {
+            let (status, headers, body) = call(app.clone(), catalogue_get(Some(token))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"L-test": {
+                    "root": "N-goldbach", "dispatch_enabled": false, "priority": 25,
+                    "catalogue_paused": true, "tags": ["smoke"]
+                }})
+            );
+        }
+
+        let (status, _, body) = call(
+            app.clone(),
+            catalogue_post("tok-host", serde_json::json!({"child_specs": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(echoed["body"], r#"{"child_specs":[]}"#);
+
+        for method in ["HEAD", "PUT"] {
+            let request = Request::builder()
+                .method(method)
+                .uri(catalogue)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, _) = call(app.clone(), request).await;
+            assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        }
+
+        let rolled_back_app = build_router(
+            AppState::new(mock_registry_service(
+                Duration::from_secs(2),
+                HealthExtras {
+                    l1_sandbox: "remote".to_string(),
+                    unsafe_host_l1: false,
+                    metacognition: false,
+                },
+            ))
+            .with_routes([RouteGroup::Runtime].into_iter().collect())
+            .with_fallback(Some(Arc::new(UpstreamEcho))),
+        );
+        let (status, _, _) = call(rolled_back_app, catalogue_get(Some("tok-host"))).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
 
         // Wrong task_id on node route -> 404.
         let wrong_task_req = Request::builder()

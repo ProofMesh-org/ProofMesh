@@ -24,12 +24,14 @@ from urllib.error import HTTPError, URLError
 
 from . import goldbach_policy
 from .admission import digest, validate_host_url
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .db import ProofMeshDB
 from .goldbach import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_host import (
     DEFAULT_BASE_BACKOFF_SECONDS,
     DEFAULT_JITTER_RATIO,
     DEFAULT_MAX_BACKOFF_SECONDS,
+    GATEWAY_SYNC_STATE_SETTING_NAME,
     GAP,
     GoldbachOutboxStore,
     GoldbachSyncStateStore,
@@ -61,6 +63,17 @@ MAX_PUBLIC_RETRY_WAIT = 30
 SYNC_RETRY_FILE = "sync-retry-at.json"
 GATEWAY_JOBS_SETTING = "goldbach_gateway_jobs"
 GATEWAY_CATALOGUE_SETTING = "goldbach_gateway_catalogue"
+# Every action below reads or writes gateway state. They refuse to start without a
+# database connection instead of silently degrading to the legacy sidecar directory.
+DB_REQUIRED_ACTIONS = frozenset({"sync", "sync-priority", "run", "once", "retry"})
+DATABASE_REQUIRED_HINT = (
+    "gateway state requires PostgreSQL: set PROOFMESH_DATABASE_URL or pass --database-url/--db. "
+    "The file backend is offline-test only; pass --allow-file-state to opt in."
+)
+FILE_STATE_HELP = (
+    "offline tests only: outbox/sync_state stay in process memory, so a crash loses the "
+    "idempotency ledger (仅用于离线测试，outbox/sync_state 是进程内存，进程崩溃会丢幂等账本)"
+)
 # The certificate adapter runs as a module rather than as a file path, so an
 # installed wheel works too. ``-I`` drops the working directory from sys.path,
 # hence the explicit package root hop inside the bootstrap snippet.
@@ -173,7 +186,9 @@ class PgGatewayStateBackend:
         self.db = db
         self.max_cas_retries = max(1, int(max_cas_retries))
         self.outbox = GoldbachOutboxStore(db, max_cas_retries=self.max_cas_retries)
-        self.sync_state = GoldbachSyncStateStore(db, max_cas_retries=self.max_cas_retries)
+        self.sync_state = GoldbachSyncStateStore(
+            db, setting_name=GATEWAY_SYNC_STATE_SETTING_NAME, max_cas_retries=self.max_cas_retries,
+        )
 
     def _read_setting(self, name: str, default):
         with self.db.transaction(write=False) as conn:
@@ -262,7 +277,11 @@ class PgGatewayStateBackend:
 
 
 class FileGatewayStateBackend:
-    """Legacy directory-backed gateway storage for standalone CLI / historical tests."""
+    """Legacy directory-backed gateway storage, opt-in with ``--allow-file-state``.
+
+    Only offline tests may select it: ``outbox``/``sync_state`` live in this process's
+    memory, so a crash loses the idempotency ledger and rate-limit cursor.
+    """
 
     is_pg = False
 
@@ -270,7 +289,7 @@ class FileGatewayStateBackend:
         self.state_dir = state_dir
         self._memory_db = _MemoryRuntimeSettingsDB()
         self.outbox = GoldbachOutboxStore(self._memory_db)
-        self.sync_state = GoldbachSyncStateStore(self._memory_db)
+        self.sync_state = GoldbachSyncStateStore(self._memory_db, setting_name=GATEWAY_SYNC_STATE_SETTING_NAME)
 
     def read_catalogue(self, default=None):
         return read(self.state_dir / "catalogue.json", default)
@@ -318,7 +337,9 @@ def _resolve_backend(args, db=None):
     resolved_db = db if db is not None else getattr(args, "db", None)
     if resolved_db is not None:
         return PgGatewayStateBackend(resolved_db)
-    return FileGatewayStateBackend(args.state)
+    if getattr(args, "allow_file_state", False):
+        return FileGatewayStateBackend(args.state)
+    raise GatewayError(DATABASE_REQUIRED_HINT)
 
 
 def _submission_artifact_digest(head: str, submit_format: str, source_sha256: str, kproof_sha256: str | None) -> str:
@@ -1004,6 +1025,37 @@ class Gateway:
     def outbox_metrics(self) -> dict:
         return self.outbox.metrics()
 
+    def manual_retry(self, ident: str) -> None:
+        """Resume the recorded checkout, rotating only a failed, unbound claim."""
+        job = self.jobs[ident]
+        if job["state"] != "blocked":
+            raise GatewayError("task is not blocked")
+        resume = job["resume_state"]
+        updates = {}
+        if resume == "claiming":
+            attempt = job.get("attempt", 0)
+            scope = f"attempt-{attempt}:{job['account'].lower()}"
+            key = make_idempotency_key("claim", ident, attempt_scope=scope)
+            entry = self.outbox.get(key)
+            if entry and entry["state"] == OutboxState.FAILED_TERMINAL.value:
+                git_dir = self.checkout_path(ident) / ".git"
+                if any((git_dir / name).exists() for name in LEASE_FILES):
+                    self.outbox.reopen_for_manual_retry(key)
+                else:
+                    updates.update(attempt=attempt + 1, claim_outbox_key="")
+        elif resume == "submitting" and job.get("outbox_key"):
+            key = job["outbox_key"]
+            entry = self.outbox.get(key)
+            if entry and entry["state"] == OutboxState.FAILED_TERMINAL.value:
+                # step() checks the official receipt before any further upload.
+                self.outbox.reopen_for_manual_retry(key)
+            elif entry and entry["state"] in {OutboxState.REMOTE_ACCEPTED.value, OutboxState.RECONCILED.value}:
+                if entry.get("remote_ref"):
+                    resume = "submitted"
+                    updates["submission_id"] = entry["remote_ref"]
+                    self.outbox.mark_reconciled(key, remote_ref=entry["remote_ref"], reason="manual_retry_receipt")
+        self.record(ident, state=resume, failures=0, diagnostic="", **updates)
+
     def record(self, ident, **fields):
         current_state = self.jobs.get(ident, {}).get("state")
         if "state" in fields:
@@ -1637,8 +1689,9 @@ class Gateway:
             self.submit(ident, job, task, entry, repo, env, registered=registered)
 
     def cycle(self):
+        cycle_started = time.monotonic()
         for ident, job in self.jobs.items():
-            # Advancing the attempt is only possible after the previous lease expires.
+            # Retired attempts no longer own a lease.
             attempt = job.get("attempt", 0)
             for expired_attempt in range(attempt):
                 self.clean_checkout(self.checkout_path(ident, expired_attempt))
@@ -1716,7 +1769,42 @@ class Gateway:
         }
         if self.backend.is_pg:
             report_payload["outbox"] = self.outbox.metrics()
-        request_json(self.args, API + "/report", report_payload)
+        try:
+            request_json(self.args, API + "/report", report_payload)
+        except HTTPError as exc:
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="goldbach-gateway",
+                    layer="gateway",
+                    flow="goldbach_sync",
+                    stage="gb.gateway.cycle.done",
+                    outcome="error",
+                    elapsed_ms=(time.monotonic() - cycle_started) * 1000.0,
+                    error_code=f"HTTP_{exc.code}",
+                    anomaly_flags=["gateway_host_404"] if exc.code == 404 else [],
+                    detail={
+                        "is_pg": self.backend.is_pg,
+                        "existing_count": len(existing),
+                        "fresh_count": len(fresh),
+                        "http_status": exc.code,
+                    },
+                )
+            raise
+        if is_checkpoint_enabled():
+            emit_checkpoint(
+                service="goldbach-gateway",
+                layer="gateway",
+                flow="goldbach_sync",
+                stage="gb.gateway.cycle.done",
+                outcome="ok",
+                elapsed_ms=(time.monotonic() - cycle_started) * 1000.0,
+                detail={
+                    "is_pg": self.backend.is_pg,
+                    "existing_count": len(existing),
+                    "fresh_count": len(fresh),
+                    "reported_jobs": len(report_payload["jobs"]),
+                },
+            )
 
 
 def delist_all(args):
@@ -1738,7 +1826,17 @@ def main(argv=None):
     parser.add_argument("--state", type=Path, required=True, help="private gateway directory outside all checkouts")
     parser.add_argument("--repo", type=Path, required=True, help="trusted official Goldbach main checkout")
     parser.add_argument("--url", required=True, help="ProofMesh Host URL")
-    parser.add_argument("--database-url", "--db", dest="db_url", default=None, help="optional PostgreSQL DSN for zero-sidecar state")
+    parser.add_argument(
+        "--database-url",
+        "--db",
+        dest="db_url",
+        default=os.environ.get("PROOFMESH_DATABASE_URL") or None,
+        help=(
+            "PostgreSQL DSN for gateway state (defaults to PROOFMESH_DATABASE_URL); "
+            "required for sync/sync-priority/run/once/retry"
+        ),
+    )
+    parser.add_argument("--allow-file-state", action="store_true", help=FILE_STATE_HELP)
     parser.add_argument("--task", help="blocked gap to retry")
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument(
@@ -1766,6 +1864,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be non-negative")
+    if args.action in DB_REQUIRED_ACTIONS and not args.db_url and not args.allow_file_state:
+        parser.error(DATABASE_REQUIRED_HINT)
     args.token = os.environ.get("PROOFMESH_TOKEN")
     validate_host_url(args.url, secure_for="Goldbach gateway")
     if not args.token or args.interval < 1 or args.sync_interval < 0 or args.priority_sync_interval < 0:
@@ -1799,13 +1899,17 @@ def main(argv=None):
                 job = gateway.jobs.get(args.task)
                 if not job or job["state"] != "blocked":
                     parser.error("--task must identify a blocked gateway job")
-                gateway.record(args.task, state=job["resume_state"], failures=0, diagnostic="")
+                gateway.manual_retry(args.task)
                 return 0
             retry_sync_at = 0
             retry_partial = False
-            last_priority_sync_at = 0
             catalog = args.state / "catalogue.json"
             backend = _resolve_backend(args)
+            last_priority_sync_at = (
+                backend.sync_state.snapshot()["last_priority_sync_at"]
+                if args.action == "run" and backend.is_pg
+                else 0
+            )
             while True:
                 try:
                     pending = backend.read_retry_at() if args.action == "run" else None

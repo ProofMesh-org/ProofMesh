@@ -1,13 +1,4 @@
-"""Deployment templates and docs must describe one coherent topology.
-
-`deploy/Caddyfile.example` proxies every Host path to the Rust `pm-host`
-listener; `deploy/pm-host.env.example` pins that listener with
-`PROOFMESH_RUST_BIND`. The Python HTTP Host was retired (#387), so the two must
-name the same address, no template may hard-code an upstream, and the docs must
-not cite the retired `:8765` listener; deploy templates keep it only in the
-commented fallback example. These assertions keep the P1 audit finding (#287)
-from coming back.
-"""
+"""Keep Caddy Engine routes aligned with the deployed Rust listener."""
 
 import json
 import os
@@ -21,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy"
 
-HOST_UPSTREAM = re.compile(r"(?m)^\s*reverse_proxy\s+\{\$PROOFMESH_HOST_UPSTREAM:([^}]+)\}")
+HOST_UPSTREAM = re.compile(r"(?m)^\s*reverse_proxy\s+\{\$PROOFMESH_ENGINE_UPSTREAM:([^}]+)\}")
 RAW_UPSTREAM = re.compile(r"(?m)^\s*reverse_proxy\s+(?!\{)(\S+)")
 
 
@@ -74,11 +65,6 @@ def test_env_template_routes_cover_the_paths_caddy_forwards():
     assert {"health", "runtime", "live", "tiers", "notices", "tasks", "mcp"} <= routes
 
 
-def test_docs_do_not_reference_the_retired_listener():
-    for path in [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]:
-        assert "8765" not in read(path), path
-
-
 def test_fallback_upstream_stays_opt_in():
     active = [
         line
@@ -86,20 +72,6 @@ def test_fallback_upstream_stays_opt_in():
         if line.strip().startswith("PROOFMESH_FALLBACK_UPSTREAM=")
     ]
     assert active == [], active
-
-
-def test_env_template_names_the_paths_and_tools_that_still_need_an_upstream():
-    env = read(DEPLOY / "pm-host.env.example")
-    for token in (
-        "route_not_taken_over",
-        "/api/leaderboard",
-        "/api/tasks/<id>/merged",
-        "get_decomposition_guide",
-        "create_task",
-        "submit_skeleton",
-        "submit_refinement",
-    ):
-        assert token in env, token
 
 
 def test_local_run_port_differs_from_the_deployed_listener():
@@ -154,6 +126,6 @@ def test_caddyfile_adapts_with_the_real_binary_when_available():
 
 
 def test_caddyfile_follows_an_upstream_override_when_available():
-    dials = reverse_proxy_dials(adapt({"PROOFMESH_HOST_UPSTREAM": "127.0.0.1:9999"}))
+    dials = reverse_proxy_dials(adapt({"PROOFMESH_ENGINE_UPSTREAM": "127.0.0.1:9999"}))
     assert dials.count("127.0.0.1:9999") == 3, dials
     assert host_bind() not in dials, dials

@@ -7,8 +7,9 @@
 ## 1. 鉴权层级与分发
 
 - 层级：**公开** / **成员（member token）** / **管理（admin）** / **实例（Prover session）** / **Worker（verifier）**。
-- 分发：`proofmesh/server.py` 以 `urlsplit(self.path).path` 在 `do_GET`/`do_POST` 显式匹配；
-  `/mcp`、`/api/`、`/auth/github/session` 经统一分流入口。
+- 分发：`rust/crates/pm-router` 用 Axum 路由显式匹配（`routes/` 按域拆分）；
+  `/mcp`、`/api/`、`/auth/github/*` 经统一鉴权与提取层。原 `proofmesh/server.py` 的
+  `do_GET`/`do_POST` 分发已随 #387 删除。
 - REST 路由通常返回 `{"error": <string>}`，部分附 `retry` / `reload_status` 等附加字段；状态码见 §6。
 
 ## 2. REST 接口登记
@@ -21,9 +22,9 @@
 | GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |
 | GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问 |
-| GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 独立 Client 发布的制品；`GET /api/runtime` 的 `client_artifacts_hosted` 字段指示是否配置目录（仅配置 `--client-artifacts-dir` 时提供，未配置返回 JSON 404） |
+| GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 独立 Client 发布的制品；`GET /api/runtime` 的 `client_artifacts_hosted` 字段指示是否配置目录（仅配置 `PROOFMESH_RUST_CLIENT_ARTIFACTS` 时提供，未配置返回 JSON 404） |
 | GET | `/client-bundle.json` | 同一制品目录中的可选 Client 发布清单。存在时返回原始 JSON。目录未配置或文件缺失时返回 JSON 404，Client 随后尝试使用 `/client.pyz.sha256` 查更新。 |
-| OPTIONS | `*` | 可选 CORS 预检（仅配置 `--cors-origin` / `PROOFMESH_CORS_ORIGIN` 且来源匹配时返回 204） |
+| OPTIONS | `*` | 可选 CORS 预检（`--cors-origin` / `PROOFMESH_CORS_ORIGIN` 已随 #387 退役，`pm-host` 无该配置） |
 | POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
 | POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |
 
@@ -65,7 +66,8 @@
 
 ## 3. MCP 工具登记
 
-角色裁剪见 `rpc.py:tools_for_role`。协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
+角色裁剪见 `rust/crates/pm-service/src/mcp/catalog.rs`（`PROVER_TOOLS` / `PLANNER_TOOLS` /
+`RESEARCH_TOOLS` 等常量）。协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
 `verifier` / `trusted_verifier` / `draft_verifier` 角色不可访问 MCP（JSON-RPC -32003）。
 
 - **PROVER_TOOLS（26）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
@@ -135,20 +137,40 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色�
   "totals":{<计数键>},"scoring_formula":"<text>"}`
 - `GET /api/cluster/live` → `{"model_tiers_summary":{"sources":[…],"labels":{…},"descriptions":{…}},…}`
 
-成员/管理/Worker 端点示例与三仓 CI 脱敏样例为后续补充（需凭据与抓包）。
+### 8.1 管理端点（真实抓包，admin bearer；token 已脱敏）
+- `GET /api/admin/overview` → `{"gateway":null,"config":{"goldbach_focus":{"editable":true,"registered":false,…},"metacognition":false,"persistent":false,"advanced_worker_authorization":false,"controls":[{"key":"max_connections","label":"HTTP 客户端连接上限",…},…]},…}`
+- `GET /api/admin/tokens` → `[{"source":"static","member_id":null,"role":"planner","roles":["planner"],"active":true,"token_id":null,"token_hint":"static"}]`
+- 配置了 host token 时 `GET /api/health` 亦 gate bearer：`{"error":"bearer token required"}`（无 token 配置时 health 公开，见上）。
+
+### 8.2 成员端点（历史抓包，令牌已脱敏）
+
+下面的兑换响应采自尚未开始旧令牌迁移的兼容 Host。开始迁移后，启用 GitHub 登录的成员通过团队邀请链接登录，在 `/account` 加入团队，再用发行版 Client 完成设备授权。详见[邀请与令牌运维说明](OPERATIONS_AND_DEPLOYMENT.md#两档自由组合邀请与令牌治理)。
+
+- `POST /api/admin/invites` body `{"role":"prover"}` → `{"invite_id":"inv_<hex>","code":"pmi_<secret>","code_hint":"pmi_<prefix>…","role":"prover","roles":["prover"],"max_uses":1,"uses_count":0,"expires_at":<ts>,"created_by":null,"revoked_at":null,"note":""}`（完整 code 仅创建响应给出一次）
+- `POST /api/invites/redeem` body `{"code":"pmi_<secret>","member_id":"<member>"}` → `{"ok":true,"token":"pm_<secret>","token_id":"tok_<hex>","token_hint":"pm_<prefix>…","member_id":"<member>","role":"prover","roles":["prover"],"invite_id":"inv_<hex>","trusted_verifier":…}`
+- `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
+- `GET /api/tasks`（member bearer）→ `[]`
+
+### 8.3 脱敏 CI 样例（供三仓 CI）
+- 公开大屏启用时，匿名请求使用 `/api/cluster/live?public=1`。
+- 健康检查启用 API 鉴权时，匿名请求 `/api/health` 应返回 401，使用有效成员 bearer 应返回 200。
+- 贡献榜 `/api/leaderboard` 在受保护的 Host 上使用有效凭据。
+- 管理：`/api/admin/overview`、`/api/admin/tokens`（admin bearer）。
+- 成员：`/api/me/agents`、`/api/tasks`（使用专用测试成员的有效 bearer）。
+- Worker/Verifier 端点样例待补（需 verifier 凭据）。
+- 所有样例中 token/code 以 `<secret>`/`<prefix>…` 占位，不落真实凭据。
 
 ## 9. 运行热点接口契约测试
 
-按[贡献指南](../CONTRIBUTING.md)设置 PostgreSQL 16 测试库后，运行下列命令。测试会在临时 schema 中创建示例任务和两个测试身份，在回环端口启动 Python Host，再通过 HTTP 检查本页的六个热点读接口。
+按[贡献指南](../CONTRIBUTING.md)设置 PostgreSQL 16 测试库后运行 `pytest -q`。原
+`tests/test_host_http_contract.py`（在临时 schema 中建示例任务与两个测试身份、启动回环 Python Host 再检查六个热点读接口）已随 #387 删除，本页 §1–§5 的字段语义改由黑盒对拍脚本约束。
 
-```sh
-python -m pytest -q --durations=1 tests/test_host_http_contract.py
-```
-
-验证另一个 Host 实现时，可复用同一脚本。测试 Host 需启用公开大屏和 API 鉴权。将专用的 Prover 成员令牌和 Verifier 令牌分别放入环境变量 `PROOFMESH_CONTRACT_MEMBER_TOKEN` 和 `PROOFMESH_CONTRACT_VERIFIER_TOKEN`，然后运行：
+验证某个 Host 实现时使用同一脚本。目标 Host 需启用公开大屏和 API 鉴权。将专用的 Prover 成员令牌和 Verifier 令牌分别放入环境变量 `PROOFMESH_CONTRACT_MEMBER_TOKEN` 和 `PROOFMESH_CONTRACT_VERIFIER_TOKEN`，然后运行：
 
 ```sh
 python scripts/check_host_contract.py --base-url http://127.0.0.1:8000
 ```
 
 也可通过 `PROOFMESH_BASE_URL` 指定地址。传入 `--task-id <任务 ID>` 可额外核对同一条已知任务出现在成员任务列表和公开快照中。
+
+Rust CI 还通过 `scripts/check_summary_compat.py` 启动本分支的 `pm-host`、固定版本的 Python 兼容 Host 和临时 PostgreSQL schema。它通过 `POST /mcp` 暂停一个开放节点，检查 `get_task_summary` 的开放数从 1 变为 0、暂停数从 0 变为 1，按节点 ID 查询仍返回 `OPEN`。

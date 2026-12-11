@@ -10,17 +10,12 @@
 
 # If you also serve an IP or alias host alongside {$PROOFMESH_DOMAIN}, redirect it
 # to https://{$PROOFMESH_DOMAIN}{uri} here so browser sessions and __Host- cookies
-# stay on one canonical origin.
+# stay on the canonical OAuth origin configured in PROOFMESH_ORIGIN.
 {$PROOFMESH_DOMAIN} {
     @polling path /api/cluster/live /api/verifiers
     encode @polling zstd gzip
-    # Caddy ignores client-supplied X-Forwarded-* values and sets its own chain, so a forged
-    # header cannot reach the Host. pm-host does not consume X-Forwarded-* yet: native
-    # handlers see the loopback peer, so per-client limits belong to Caddy or to something in
-    # front of it. If a CDN or another proxy sits in front of Caddy, declare those ranges with
-    # the global `trusted_proxies` option so Caddy keeps their chain. Caddy's standard build
-    # has no rate-limit directive; add edge limiting only with a build that ships the
-    # rate_limit module, or rate-limit in front of Caddy.
+    # Engine and Web listen on loopback in this same-host example.
+    # Keep the public origin intact when forwarding browser and OAuth requests.
     @redeem path /api/invites/redeem
     request_body @redeem {
         max_size 4096
@@ -33,18 +28,13 @@
         max_size 16777216
     }
     route {
-        # /metrics is scraped directly on the Host loopback listener
-        # (127.0.0.1:8788/metrics, see PROOFMESH_RUST_BIND) and is not published here.
+        # Scrape the Engine listener directly from the host.
         respond /metrics 404
-        # Every Host call goes to one upstream: the Rust pm-host listener named by
-        # PROOFMESH_HOST_UPSTREAM. Its default must stay equal to PROOFMESH_RUST_BIND
-        # in deploy/pm-host.env.example (127.0.0.1:8788); a mismatch turns every
-        # /api/* and /mcp call into a 502. To roll back to a previous Host build,
-        # point PROOFMESH_HOST_UPSTREAM at that listener instead of editing the
-        # reverse_proxy lines below.
+        # The default matches pm-host.env.example. Override this address in the
+        # Caddy environment to switch all Engine routes together.
         @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
         handle @engine {
-            reverse_proxy {$PROOFMESH_HOST_UPSTREAM:127.0.0.1:8788}
+            reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
         # Browsers navigating to the account page receive the Web application.
         # API clients receive the Host JSON representation; account writes reach the Host.
@@ -57,13 +47,12 @@
             reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}
         }
         handle /auth/github/account {
-            reverse_proxy {$PROOFMESH_HOST_UPSTREAM:127.0.0.1:8788}
+            reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
-        # Set PROOFMESH_RUST_CLIENT_ARTIFACTS=1 when the fallback Host serves
-        # these artifacts, so /api/runtime advertises this release.
+        # Installer and release files follow the Engine, including its fallback.
         @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256 /client-bundle.json
         handle @client {
-            reverse_proxy {$PROOFMESH_HOST_UPSTREAM:127.0.0.1:8788}
+            reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
         handle {
             reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}

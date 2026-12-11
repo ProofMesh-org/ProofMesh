@@ -231,6 +231,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         }
     }
 
+    pub async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
+        self.repo.goldbach_catalogue().await
+    }
+
     pub fn with_planner_can_create_tasks(mut self, allowed: bool) -> Self {
         self.planner_can_create_tasks = allowed;
         self

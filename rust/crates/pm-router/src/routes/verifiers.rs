@@ -11,8 +11,9 @@ use axum::response::{IntoResponse, Response};
 use pm_domain::{
     ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
     ClaimedModuleBuildJob, ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
-    CompleteModuleBuildJobRequest, CooldownScope, SetWorkerCooldownInput, VerifyResultReport,
-    WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    CompleteModuleBuildJobRequest, CooldownScope, DomainError, HeartbeatCertificateInput,
+    SetWorkerCooldownInput, VerifyResultReport, WorkerCaller, WorkerHealthEventRecord,
+    WorkerHeartbeatInput,
 };
 use pm_service::verifier::{hash_admission_session, hash_completion_payload};
 use serde_json::{json, Map, Value};
@@ -303,6 +304,12 @@ fn job_wire_json(job: &ClaimedVerificationJob, now: f64) -> Value {
         "expected_signature": job.expected_signature,
         "allow_sorry": job.allow_sorry,
         "target_module": job.target_module,
+        "allowed_imports": job.allowed_imports,
+        "required_imports": job.required_imports,
+        "required_modules": job.required_modules,
+        "overlay_modules": job.overlay_modules,
+        "overlay_profile": job.overlay_profile,
+        "audit_target": job.audit_target,
         "worker_id": job.worker_id,
         "lease_epoch": job.lease_epoch,
         "lease_expires_at": job.lease_expires_at,
@@ -339,6 +346,15 @@ fn certificate_wire_json(cert: &ClaimedCertificateJob, now: f64) -> Value {
         "task_id": cert.task_id,
         "merge_version": cert.merge_version,
         "source_sha256": cert.source_sha256,
+        "source": cert.source,
+        "module": cert.module,
+        "statement": cert.statement,
+        "allowed_imports": cert.allowed_imports,
+        "overlay_modules": cert.overlay_modules,
+        "required_imports": cert.required_imports,
+        "overlay_profile": cert.overlay_profile,
+        "required_profile": cert.required_profile,
+        "required_modules": cert.required_modules,
         "baseline_id": cert.baseline_id,
         "baseline": baseline,
         "worker_id": cert.worker_id,
@@ -422,6 +438,7 @@ async fn claim_job_inner(state: AppState, request: Request) -> Result<Response, 
     let wait_seconds = parse_wait_seconds(&map)?;
     let input = ClaimJobInput {
         worker_id: required_string(&map, "worker_id")?,
+        instance_id: optional_string(&map, "instance_id")?,
         backend: required_string(&map, "backend")?,
         kinds: optional_string_list(&map, "kinds")?.unwrap_or_default(),
         job_classes,
@@ -439,13 +456,22 @@ async fn claim_job_inner(state: AppState, request: Request) -> Result<Response, 
 
     loop {
         let attempt_now = now_seconds();
-        if let Some(job) = service
+        match service
             .claim_verification_job(&caller, &input, attempt_now)
-            .await?
+            .await
         {
-            return Ok(json_response(&json!({
-                "job": job_wire_json(&job, attempt_now)
-            })));
+            Ok(Some(job)) => {
+                return Ok(json_response(&json!({
+                    "job": job_wire_json(&job, attempt_now)
+                })))
+            }
+            Ok(None) => {}
+            Err(DomainError::SelfcheckRetired) => {
+                return Ok(json_response(&json!({
+                    "job": Value::Null, "selfcheck_retired": true
+                })))
+            }
+            Err(err) => return Err(err.into()),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -535,6 +561,7 @@ async fn claim_build_inner(state: AppState, request: Request) -> Result<Response
     let wait_seconds = parse_wait_seconds(&map)?;
     let input = ClaimBuildInput {
         worker_id: required_string(&map, "worker_id")?,
+        instance_id: optional_string(&map, "instance_id")?,
         backend: required_string(&map, "backend")?,
         baseline_id: optional_string(&map, "baseline_id")?,
         lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
@@ -548,13 +575,22 @@ async fn claim_build_inner(state: AppState, request: Request) -> Result<Response
 
     loop {
         let attempt_now = now_seconds();
-        if let Some(build) = service
+        match service
             .claim_module_build_job(&caller, &input, attempt_now)
-            .await?
+            .await
         {
-            return Ok(json_response(&json!({
-                "build": build_wire_json(&build, attempt_now)
-            })));
+            Ok(Some(build)) => {
+                return Ok(json_response(&json!({
+                    "build": build_wire_json(&build, attempt_now)
+                })))
+            }
+            Ok(None) => {}
+            Err(DomainError::SelfcheckRetired) => {
+                return Ok(json_response(&json!({
+                    "build": Value::Null, "selfcheck_retired": true
+                })))
+            }
+            Err(err) => return Err(err.into()),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -648,16 +684,25 @@ async fn claim_certificate_inner(state: AppState, request: Request) -> Result<Re
     if map.contains_key("paused") {
         return Err(ApiError::bad_request("invalid certificate arguments"));
     }
+    let session = optional_string(&map, "session")?;
+    if session.as_deref() == Some("") {
+        return Err(ApiError::bad_request("session must not be empty"));
+    }
     let input = ClaimCertificateInput {
         worker_id: required_string(&map, "worker_id")?,
+        instance_id: optional_string(&map, "instance_id")?,
         baseline_id: optional_string(&map, "baseline_id")?.unwrap_or_default(),
-        admission_token_hash: parse_admission_hash(&map)?,
+        admission_token_hash: session.as_deref().map(hash_admission_session),
         image: optional_string(&map, "image")?,
         lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
     };
-    let payload = match service.claim_certificate_job(&caller, &input, now).await? {
-        Some(cert) => json!({ "job": certificate_wire_json(&cert, now) }),
-        None => json!({ "job": Value::Null }),
+    let payload = match service.claim_certificate_job(&caller, &input, now).await {
+        Ok(Some(cert)) => json!({ "job": certificate_wire_json(&cert, now) }),
+        Ok(None) => json!({ "job": Value::Null }),
+        Err(DomainError::SelfcheckRetired) => {
+            json!({ "job": Value::Null, "selfcheck_retired": true })
+        }
+        Err(err) => return Err(err.into()),
     };
     Ok(json_response(&payload))
 }
@@ -679,18 +724,16 @@ async fn heartbeat_certificate_inner(
     let now = now_seconds();
     let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
-    let worker_id = required_string(&map, "worker_id")?;
-    let lease_epoch = required_i32(&map, "lease_epoch")?;
-    let lease_ttl_seconds = optional_f64(&map, "lease_ttl_seconds")?;
+    let input = HeartbeatCertificateInput {
+        task_id,
+        worker_id: required_string(&map, "worker_id")?,
+        lease_epoch: required_i32(&map, "lease_epoch")?,
+        merge_version: required_i32(&map, "merge_version")?,
+        admission_token_hash: required_certificate_session_hash(&map)?,
+        lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
+    };
     let lease_expires_at = service
-        .heartbeat_certificate_job(
-            &caller,
-            &task_id,
-            &worker_id,
-            lease_epoch,
-            lease_ttl_seconds,
-            now,
-        )
+        .heartbeat_certificate_job(&caller, &input, now_seconds())
         .await?;
     Ok(json_response(
         &json!({ "ok": true, "lease_expires_at": lease_expires_at }),
@@ -711,17 +754,39 @@ async fn complete_certificate_inner(
     task_id: String,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller) = authenticate_verifier(&state, request.headers(), now_seconds()).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
-    let error_msg = match optional_string(&map, "error")? {
-        Some(msg) => Some(msg),
-        None => optional_string(&map, "diagnostic")?,
+    let req = CompleteCertificateJobRequest {
+        task_id,
+        worker_id: required_string(&map, "worker_id")?,
+        lease_epoch: required_i32(&map, "lease_epoch")?,
+        merge_version: required_i32(&map, "merge_version")?,
+        admission_token_hash: required_certificate_session_hash(&map)?,
+        outcome: certificate_outcome(&map)?,
+        now: now_seconds(),
     };
-    let result_obj = map.get("result").and_then(Value::as_object);
-    if error_msg.is_some() && map.get("result").is_some_and(|v| !v.is_null()) {
-        return Err(ApiError::bad_request("invalid certificate error"));
+    service.complete_certificate_job(&caller, req).await?;
+    Ok(json_response(&json!({ "ok": true })))
+}
+
+fn required_certificate_session_hash(map: &Map<String, Value>) -> Result<String, ApiError> {
+    let session = required_string(map, "session")?;
+    if session.is_empty() {
+        return Err(ApiError::bad_request("session must not be empty"));
     }
+    Ok(hash_admission_session(&session))
+}
+
+fn certificate_outcome(
+    map: &Map<String, Value>,
+) -> Result<pm_domain::CertificateJobOutcome, ApiError> {
+    use pm_domain::CertificateJobOutcome::{Failed, Ready};
+    use pm_service::verifier::decode_certificate_artifact;
+
+    let error_msg = match optional_string(map, "error")? {
+        Some(msg) => Some(msg),
+        None => optional_string(map, "diagnostic")?,
+    };
     if let Some(ref msg) = error_msg {
         if msg.is_empty() || msg.chars().count() > MAX_CERT_ERROR_CHARS {
             return Err(ApiError::bad_request("invalid certificate error"));
@@ -732,35 +797,35 @@ async fn complete_certificate_inner(
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err(ApiError::bad_request("ok must be a boolean")),
     };
-    let artifact_sha256 = match optional_string(&map, "artifact_sha256")? {
-        Some(v) => Some(v),
-        None => result_obj
-            .and_then(|r| r.get("kproof_sha256"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    };
-    let dependency_json = match map.get("dependency_json") {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Null) | None => map
-            .get("dependencies")
-            .or_else(|| result_obj.and_then(|r| r.get("dependencies")))
-            .map(Value::to_string),
-        Some(_) => return Err(ApiError::bad_request("dependency_json must be a string")),
-    };
+    let result = map.get("result").filter(|value| !value.is_null());
+    if !ok && result.is_none() {
+        return Ok(Failed(error_msg));
+    }
+    if !ok || error_msg.is_some() {
+        return Err(ApiError::bad_request("invalid certificate result or error"));
+    }
+    let result = result.ok_or_else(|| ApiError::bad_request("missing certificate result"))?;
+    let artifact = decode_certificate_artifact(result)?;
 
-    let req = CompleteCertificateJobRequest {
-        task_id,
-        worker_id: required_string(&map, "worker_id")?,
-        lease_epoch: required_i32(&map, "lease_epoch")?,
-        ok,
-        diagnostic: error_msg,
-        artifact: None,
-        artifact_sha256,
-        dependency_json,
-        now,
-    };
-    service.complete_certificate_job(&caller, &req).await?;
-    Ok(json_response(&json!({ "ok": true })))
+    // The older Rust endpoint also accepted these top-level metadata fields.
+    // They may accompany a complete result, but cannot supply missing bytes
+    // or replace the validated result's digest and dependencies.
+    if optional_string(map, "artifact_sha256")?.is_some_and(|sha| sha != artifact.sha256)
+        || map
+            .get("dependencies")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| result.get("dependencies") != Some(value))
+    {
+        return Err(ApiError::bad_request("conflicting certificate metadata"));
+    }
+    if let Some(raw) = optional_string(map, "dependency_json")? {
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|_| ApiError::bad_request("invalid dependency_json"))?;
+        if result.get("dependencies") != Some(&value) {
+            return Err(ApiError::bad_request("conflicting certificate metadata"));
+        }
+    }
+    Ok(Ready(artifact))
 }
 
 /// `POST /api/admin/verifiers/cooldown`
@@ -834,4 +899,102 @@ async fn list_health_events_inner(state: AppState, request: Request) -> Result<R
         .await?;
     let wire: Vec<Value> = events.iter().map(health_event_wire_json).collect();
     Ok(json_response(&json!({ "events": wire })))
+}
+
+#[cfg(test)]
+mod certificate_completion_tests {
+    use super::*;
+    use pm_domain::CertificateJobOutcome::{Failed, Ready};
+
+    const SOURCE_SHA256: &str = "e8f9967f4cb7b1b19f35312aeec5923cd37b6250af5fc148a2e110ddc3314be3";
+    const KPROOF_SHA256: &str = "ce9fcb3142ecb21459686b73065c2e80bd63c0c892bcbf2df2212874ab709ced";
+
+    fn worker_result() -> Value {
+        json!({
+            "source_sha256": SOURCE_SHA256,
+            "kproof_sha256": KPROOF_SHA256,
+            "kproof": "S1BSRgEA/4B0ZXN0",
+            "dependencies": [{"module": "Demo.Dependency", "sha256": "a".repeat(64)}],
+        })
+    }
+
+    #[test]
+    fn certificate_completion_recovers_exact_bytes_and_accepts_existing_error_forms() {
+        let result = worker_result();
+        for payload in [
+            json!({"result": result}),
+            json!({
+                "ok": true,
+                "artifact_sha256": KPROOF_SHA256,
+                "dependency_json": result["dependencies"].to_string(),
+                "dependencies": result["dependencies"],
+                "result": result,
+            }),
+        ] {
+            let outcome = certificate_outcome(payload.as_object().unwrap()).unwrap();
+            let Ready(artifact) = outcome else {
+                panic!("successful worker result did not yield an artifact");
+            };
+            assert_eq!(artifact.bytes, b"KPRF\x01\x00\xff\x80test");
+            assert_eq!(artifact.sha256, KPROOF_SHA256);
+            assert_eq!(artifact.source_sha256, SOURCE_SHA256);
+            assert_eq!(artifact.dependencies[0].module, "Demo.Dependency");
+        }
+
+        for payload in [
+            json!({"error": "compiler failed"}),
+            json!({"ok": false, "diagnostic": "compiler failed"}),
+        ] {
+            assert_eq!(
+                certificate_outcome(payload.as_object().unwrap()).unwrap(),
+                Failed(Some("compiler failed".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_or_inconsistent_certificate_completion_is_rejected() {
+        for payload in [
+            json!({"ok": true, "artifact_sha256": KPROOF_SHA256}),
+            json!({"result": null}),
+            json!({"result": "missing artifact"}),
+            json!({"ok": false, "result": worker_result()}),
+            json!({"error": "failure", "result": worker_result()}),
+            json!({"ok": true, "error": "failure"}),
+            json!({"result": worker_result(), "artifact_sha256": SOURCE_SHA256}),
+            json!({"result": worker_result(), "dependency_json": "[]"}),
+        ] {
+            assert!(certificate_outcome(payload.as_object().unwrap()).is_err());
+        }
+        for (key, value) in [
+            ("kproof", json!("not base64")),
+            ("kproof", json!("S1BSRgE=")),
+            ("kproof", json!("Ynl0ZXM=")),
+            ("kproof_sha256", json!(SOURCE_SHA256)),
+            ("source_sha256", json!("not a digest")),
+            (
+                "dependencies",
+                json!([{"module": " Demo.Dep", "sha256": "a".repeat(64)}]),
+            ),
+            (
+                "dependencies",
+                json!([{"module": "Demo.Dep", "sha256": "bad digest"}]),
+            ),
+            (
+                "dependencies",
+                json!([
+                    {"module": "Demo.Dep", "sha256": "a".repeat(64)},
+                    {"module": "Demo.Dep", "sha256": "b".repeat(64)},
+                ]),
+            ),
+        ] {
+            let mut result = worker_result();
+            result[key] = value;
+            let payload = json!({"result": result});
+            assert!(
+                certificate_outcome(payload.as_object().unwrap()).is_err(),
+                "{key}"
+            );
+        }
+    }
 }

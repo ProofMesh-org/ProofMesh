@@ -4,20 +4,23 @@
 
 ## 开关：默认关闭
 
-元认知层是**可选功能，默认关闭**。Host 启动前设置 `PROOFMESH_RUST_METACOGNITION=1`，`/api/health` 与 `/api/runtime` 的 `metacognition` 字段随之为 `true`。数据库 DSN 从 `PROOFMESH_DATABASE_URL` 读取：
+元认知层是**可选功能，默认关闭**。Host 侧用 `PROOFMESH_RUST_METACOGNITION` 开启（原 `--metacognition` 与 `PROOFMESH_METACOGNITION` 已随 #387 退役）。数据库 DSN 从 `PROOFMESH_DATABASE_URL` 读取：
 
 ```sh
-PROOFMESH_RUST_METACOGNITION=1 PROOFMESH_RUST_BIND=127.0.0.1:8788 cargo run --manifest-path rust/Cargo.toml -p pm-host
+PROOFMESH_RUST_METACOGNITION=1 PROOFMESH_RUST_BIND=0.0.0.0:8765 \
+  cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
 
-> `#387` 之后 Python 控制面已删除，`pm-host` 只保留该开关与上述字段。`get_metacognition_report` 仍是 fallback 工具（见 `rust/crates/pm-service/src/mcp/catalog.rs` 的 `COLD_FALLBACK_TOOLS`），Rust 侧没有原生报告实现；未配置 `PROOFMESH_FALLBACK_UPSTREAM` 时它返回 `route_not_taken_over`。本文其余实现细节按已退役的 Python 实现记录。
+> **状态（#387）**：Python 侧监控器 `proofmesh/metacognition.py` 已随控制面删除，`pm-host` 对
+> `get_metacognition_report` 只保留 fallback 路由。本页信号、字段与阈值是契约描述，运行时是否可用
+> 取决于部署侧是否另有实现；CLI 路径已不存在。
 
 | 状态 | 行为 |
 | :--- | :--- |
-| 默认（关闭） | `/api/health` 与 `/api/runtime` 的 `metacognition` 为 `false`；报告工具仍走 fallback 上游 |
-| 开启（`PROOFMESH_RUST_METACOGNITION=1`） | 两个字段为 `true`；报告工具同样走 fallback 上游，原生实现待接入 |
+| 默认（关闭） | 不执行任何监控 SQL；`get_metacognition_report` 返回 `enabled:false` 的一行降级载荷；邀请页生成的 Planner 提示词不含元认知段 |
+| 开启 | 工具按 `detail` 返回真实报告；提示词包含 A–F 元认知层；MCP 与 REST 正常工作 |
 
-关闭时工具仍保留在目录里（客户端工具列表保持稳定）。原显式运维命令 `proofmesh metacognition --db` 已随 Python Host 退役。
+关闭时工具仍保留在目录里（客户端工具列表保持稳定），但调用不会产生任何数据库开销。原显式运维命令 `proofmesh metacognition --db` 已随 #387 退役。
 
 ## 它是不是"一个盯着主 Agent 和子 Agent 的子代理"？
 
@@ -112,13 +115,13 @@ Planner 回应：<逐项支持或反驳的证据、尚需的检查>
 复盘：<整理输入用时、核查意见用时、误报、哪项检查实际改变派单、保留的已验证子树>
 ```
 
-导出既有报表、运行本地复核材料生成器，以及比较手工新会话和自动整理材料的具体步骤见[单次复核试点](REFLECTOR_PILOT.md)。Planner 也可直接按需调用内置只读工具 `reflect_route(task_id, node_id=None, max_findings=3, has_human_lead=None)`（以及 `GET /api/tasks/<task_id>/reflect`、`proofmesh reflect`），在单次原子只读快照中完成路线预评估、Prover 执行反馈总结（解耦验证池环境噪声）、防双层洗白的路线/拆题风险分级以及区分人类负责人（`human_lead`）与自主 Planner Agent（`autonomous_planner_agent`）的路线切换裁决；同时 `[meta]` 解析现已原生兼容中文冒号格式与英文 `expected_tier=` / `falsification=` / `exit_condition=` 格式。该工具严格只读，不修改证明树。
+导出既有报表、运行本地复核材料生成器，以及比较手工新会话和自动整理材料的具体步骤见[单次复核试点](REFLECTOR_PILOT.md)。Planner 也可直接按需调用只读工具 `reflect_route(task_id, node_id=None, max_findings=3, has_human_lead=None)`（以及 `GET /api/tasks/<task_id>/reflect`；CLI 形式 `proofmesh reflect` 已随 #387 退役），在单次原子只读快照中完成路线预评估、Prover 执行反馈总结（解耦验证池环境噪声）、防双层洗白的路线/拆题风险分级以及区分人类负责人（`human_lead`）与自主 Planner Agent（`autonomous_planner_agent`）的路线切换裁决；同时 `[meta]` 解析现已原生兼容中文冒号格式与英文 `expected_tier=` / `falsification=` / `exit_condition=` 格式。该工具严格只读，不修改证明树。
 
 ## 调用成本与干扰
 
 监控器**不是守护进程**：不调用就不运行，不占 CPU、不占上下文，也没有后台线程。主 Planner 每轮"巡检"就是一次普通工具调用，节奏由 Planner 自己定（例如每批操作后或空闲时每 10–15 分钟一次；提示词明确说"不必每次工具调用都跑"）。
 
-- **两档读取**：MCP 与 REST 默认 `detail="summary"`，只返回汇总、全局信号与建议动作；需要逐节点证据时显式传 `detail="full"`（`GET .../metacognition?detail=full`）。CLI 作为显式运维命令默认 `full`。
+- **两档读取**：MCP 与 REST 默认 `detail="summary"`，只返回汇总、全局信号与建议动作；需要逐节点证据时显式传 `detail="full"`（`GET .../metacognition?detail=full`）。
 - **实测体量**（demo 任务，3 个节点）：`summary` ≈ 1.1 KB / 0.5 ms，`full` ≈ 3 KB / 0.1 ms；节点数线性增长，20 节点任务 `summary` 约 2 KB。
 - **只读**：在 `write=False` 事务里执行，不改任何状态、不持写锁、不阻塞认领、提交或合并。
 - **不改原流程**：提示词只在原有 1–4 步后追加一段纪律，拆题、派发、接管、验收的步骤和工具都没有变化；拒绝执行巡检也不影响平台任何功能。
@@ -142,7 +145,7 @@ Planner 回应：<逐项支持或反驳的证据、尚需的检查>
 | 模块导入失败 | 服务启动不受影响；工具返回 `available: false` 的降级载荷 |
 | 报告计算抛错（SQL/字段/分类器） | 捕获并记 warning，返回降级载荷；认领、验证、提交、合并照常 |
 | 任务不存在 | 仍按普通错误返回 404/KeyError，不伪装成降级 |
-| CLI 调用失败 | stderr 打印 `metacognition unavailable`，退出码 0（不打断脚本） |
+| CLI 调用 | `proofmesh metacognition` 已随 #387 退役，没有 CLI 路径 |
 | REST 调用 | 返回 200 + `available: false`；前端/子代理看到后跳过即可 |
 
 降级载荷保持与正常报告相同的键（`summary`/`nodes`/`global_signals`/`recommended_actions` 为空），并带 `degraded: true`。Planner 提示词也写明了回退路径：监控器不可用时直接回到 `get_task_overview` + `list_failure_history`，元认知层在任何情况下都不能阻塞正常调度。

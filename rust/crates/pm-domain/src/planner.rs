@@ -6,9 +6,40 @@
 
 use crate::DomainError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const CATALOGUE_PAUSE_TAG: &str = "goldbach:catalogue-paused";
+
+/// Gateway catalogue keyed by the Host task ID.
+pub type GoldbachCatalogue = BTreeMap<String, GoldbachCatalogueEntry>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GoldbachCatalogueEntry {
+    pub root: String,
+    pub dispatch_enabled: bool,
+    pub priority: i32,
+    pub catalogue_paused: bool,
+    pub tags: Vec<String>,
+}
+
+impl GoldbachCatalogueEntry {
+    pub fn from_task(
+        root: String,
+        dispatch_enabled: bool,
+        priority: i32,
+        mut tags: Vec<String>,
+    ) -> Self {
+        let catalogue_paused = tags.iter().any(|tag| tag == CATALOGUE_PAUSE_TAG);
+        tags.retain(|tag| tag != CATALOGUE_PAUSE_TAG);
+        Self {
+            root,
+            dispatch_enabled,
+            priority,
+            catalogue_paused,
+            tags,
+        }
+    }
+}
 
 pub const DISPATCH_PAUSE_CATEGORIES: &[&str] = &[
     "MANUAL",
@@ -393,11 +424,13 @@ pub fn validate_entity_id(field: &str, raw: &str) -> Result<String, DomainError>
     Ok(trimmed.to_string())
 }
 
-/// Strip control characters except `\n` and `\t` (mirrors `invites.py::clean_peer_text`).
+/// Strip Cc control characters (keeping newlines/tabs) plus invisible bidi/zero-width/tag format characters (#410).
 pub fn clean_planner_text(value: &str) -> String {
     value
         .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .filter(|&c| {
+            c == '\n' || c == '\t' || !c.is_control() && !crate::is_unsafe_invisible_char(c)
+        })
         .collect()
 }
 

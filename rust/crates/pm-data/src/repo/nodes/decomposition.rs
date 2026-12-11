@@ -17,8 +17,10 @@ use super::{
 };
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
+use serde_json::json;
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 struct LockedDecompRow {
     task_id: String,
@@ -39,6 +41,7 @@ pub(super) async fn commit_decomposition(
     repo: &PgRepositories,
     req: &CommitDecompositionRequest,
 ) -> Result<CommitDecompositionOutcome, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
     // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
@@ -354,7 +357,8 @@ pub(super) async fn commit_decomposition(
             }
 
             if let Some(limit) = req.max_active_leases_per_member {
-                let prefix = format!("{}:%", req.member_key);
+                // Literal prefix for strpos; LIKE would treat _ / % as wildcards.
+                let prefix = format!("{}:", req.member_key);
                 let active_count: i64 = sqlx::query_scalar(COUNT_MEMBER_ACTIVE_LEASES)
                     .bind(&req.member_key)
                     .bind(&prefix)
@@ -449,6 +453,28 @@ pub(super) async fn commit_decomposition(
     )
     .await?;
     tx.commit().await?;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let kept_node_id = outcome.kept_claim.as_ref().map(|c| c.node_id.as_str());
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.decompose.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .task_id(Some(outcome.task_id.as_str()))
+            .node_id(Some(outcome.node_id.as_str()))
+            .lease_epoch(Some(outcome.lease_epoch))
+            .submission_id(req.submission_id.as_deref())
+            .member_id(Some(req.member_key.as_str()))
+            .transition(Some("LEASED"), Some("DECOMPOSED"))
+            .detail_kv("operation", json!(req.operation))
+            .detail_kv("children_count", json!(outcome.children.len()))
+            .detail_kv("shared_count", json!(outcome.shared_child_ids.len()))
+            .detail_kv("kept_node_id", json!(kept_node_id))
+            .detail_kv("keep_status", json!(outcome.keep_status))
+            .detail_kv("keep_reason", json!(outcome.keep_reason));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
     Ok(outcome)
 }
 
@@ -524,4 +550,4 @@ SELECT COUNT(*)
 FROM nodes
 WHERE status = 'LEASED'
   AND lease_expires_at > $3
-  AND (claimed_by = $1 OR claimed_by LIKE $2)";
+  AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)";

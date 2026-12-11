@@ -83,15 +83,25 @@ impl LeaseReclaimer for PgRepositories {
                 .rows_affected()
         };
 
+        // Lock expired jobs before touching their attempts. Completion and heartbeat
+        // transactions update the job first, so this establishes one lock order and
+        // prevents a heartbeat commit from stranding an already-expired attempt.
+        let job_ids: Vec<String> = sqlx::query_scalar(LOCK_EXPIRED_VERIFICATION_JOBS)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+
         // Mark expired verification attempt rows before updating job status.
         sqlx::query(EXPIRE_VERIFICATION_ATTEMPTS)
             .bind(now)
+            .bind(&job_ids)
             .execute(&mut *tx)
             .await?;
 
         // Requeue retryable expired verification jobs (`release_verifier_slot` handles active_jobs).
         let retried_verification_jobs = sqlx::query(REQUEUE_EXPIRED_VERIFICATION_JOBS)
             .bind(now)
+            .bind(&job_ids)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -99,6 +109,7 @@ impl LeaseReclaimer for PgRepositories {
         // Mark exhausted or queue-expired verification jobs as EXPIRED.
         let expired_verification_jobs = sqlx::query(EXPIRE_EXHAUSTED_VERIFICATION_JOBS)
             .bind(now)
+            .bind(&job_ids)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -173,6 +184,14 @@ SET state = 'FAILED',
     updated_at = $1
 WHERE node_id = $2 AND lease_epoch = $3 AND agent_id = $4 AND state IN ('QUEUED', 'RUNNING')";
 
+const LOCK_EXPIRED_VERIFICATION_JOBS: &str = "
+SELECT job_id
+FROM verification_jobs
+WHERE (status = 'CLAIMED' AND lease_expires_at <= $1)
+   OR (status = 'QUEUED' AND expires_at <= $1)
+ORDER BY job_id
+FOR UPDATE";
+
 const EXPIRE_VERIFICATION_ATTEMPTS: &str = "
 UPDATE verification_attempts a
 SET expired = 1,
@@ -185,7 +204,8 @@ SET expired = 1,
         ELSE a.duration_seconds
     END
 FROM verification_jobs j
-WHERE a.job_id = j.job_id
+WHERE j.job_id = ANY($2)
+  AND a.job_id = j.job_id
   AND a.epoch = j.lease_epoch
   AND j.status = 'CLAIMED'
   AND j.lease_expires_at <= $1
@@ -202,7 +222,8 @@ SET status = 'QUEUED',
     lease_expires_at = NULL,
     affinity_until = NULL,
     execution_class = 'TRANSPORT'
-WHERE status = 'CLAIMED'
+WHERE job_id = ANY($2)
+  AND status = 'CLAIMED'
   AND lease_expires_at <= $1
   AND attempts - jsonb_array_length(replica_members::jsonb) < max_attempts";
 
@@ -212,10 +233,10 @@ SET status = 'EXPIRED',
     source = '',
     completed_at = $1,
     execution_class = 'TRANSPORT'
-WHERE (status = 'CLAIMED'
-       AND lease_expires_at <= $1
-       AND attempts - jsonb_array_length(replica_members::jsonb) >= max_attempts)
-   OR (status = 'QUEUED' AND expires_at IS NOT NULL AND expires_at <= $1)";
+WHERE job_id = ANY($2)
+  AND ((status = 'CLAIMED' AND lease_expires_at <= $1
+        AND attempts - jsonb_array_length(replica_members::jsonb) >= max_attempts)
+       OR (status = 'QUEUED' AND expires_at <= $1))";
 
 const EXPIRE_CERTIFICATE_JOBS: &str = "
 UPDATE certificate_jobs

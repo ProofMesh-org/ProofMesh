@@ -41,7 +41,7 @@ python -m pip install -e .
 proofmesh db-init
 
 # 2. 启动 Rust Host 控制面（需要静态令牌；裸跑默认只开 Phase 1 六组）
-export PROOFMESH_RUST_HOST_TOKEN=<dev-token>
+: "${PROOFMESH_TOKEN:?请先设置本地 Host 令牌}"
 export PROOFMESH_RUST_ROUTES=health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner
 cargo run --manifest-path rust/Cargo.toml -p pm-host
 

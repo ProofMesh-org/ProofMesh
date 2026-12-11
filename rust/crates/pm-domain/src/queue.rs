@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimVerificationJobRequest {
     pub worker_id: String,
+    pub instance_id: Option<String>,
     pub worker_member_id: Option<String>,
     pub backend: String,
     pub kinds: Vec<String>,
@@ -27,6 +28,12 @@ pub struct ClaimedVerificationJob {
     pub expected_signature: Option<String>,
     pub allow_sorry: bool,
     pub target_module: Option<String>,
+    pub allowed_imports: Vec<String>,
+    pub required_imports: Vec<String>,
+    pub required_modules: Vec<String>,
+    pub overlay_modules: Vec<String>,
+    pub overlay_profile: Option<String>,
+    pub audit_target: Option<String>,
     pub task_id: Option<String>,
     pub node_id: Option<String>,
     pub worker_id: String,
@@ -71,6 +78,8 @@ pub struct CompleteVerificationJobRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimCertificateJobRequest {
     pub worker_id: String,
+    pub instance_id: Option<String>,
+    pub worker_member_id: String,
     pub worker_admission: String,
     pub baseline_id: String,
     pub image: Option<String>,
@@ -83,6 +92,15 @@ pub struct ClaimedCertificateJob {
     pub task_id: String,
     pub merge_version: i32,
     pub source_sha256: String,
+    pub source: String,
+    pub module: String,
+    pub statement: String,
+    pub allowed_imports: Vec<String>,
+    pub overlay_modules: Vec<String>,
+    pub required_imports: Vec<String>,
+    pub overlay_profile: Option<String>,
+    pub required_profile: Option<String>,
+    pub required_modules: Vec<String>,
     pub baseline_id: String,
     pub baseline_json: String,
     pub worker_id: String,
@@ -91,22 +109,53 @@ pub struct ClaimedCertificateJob {
     pub attempts: i32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeartbeatCertificateJobRequest {
+    pub task_id: String,
+    pub worker_id: String,
+    pub lease_epoch: i32,
+    pub merge_version: i32,
+    pub admission_token_hash: String,
+    pub lease_ttl_seconds: f64,
+    pub now: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompleteCertificateJobRequest {
     pub task_id: String,
     pub worker_id: String,
     pub lease_epoch: i32,
-    pub ok: bool,
-    pub diagnostic: Option<String>,
-    pub artifact: Option<Vec<u8>>,
-    pub artifact_sha256: Option<String>,
-    pub dependency_json: Option<String>,
+    pub merge_version: i32,
+    pub admission_token_hash: String,
+    pub outcome: CertificateJobOutcome,
     pub now: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CertificateJobOutcome {
+    Ready(CertificateArtifact),
+    Failed(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CertificateArtifact {
+    pub source_sha256: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+    pub dependencies: Vec<CertificateDependency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateDependency {
+    pub module: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimModuleBuildJobRequest {
     pub worker_id: String,
+    pub instance_id: Option<String>,
     pub backend: String,
     pub baseline_id: Option<String>,
     pub lease_ttl_seconds: f64,

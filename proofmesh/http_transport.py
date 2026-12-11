@@ -4,6 +4,7 @@ import atexit
 import email.message
 import http.client
 import io
+import json
 import select
 import socket
 import threading
@@ -12,11 +13,15 @@ import urllib.request
 import zlib
 from collections import deque
 from urllib.error import URLError
+from urllib.parse import urlsplit
+
+from .redirect import NoRedirect
 
 IDLE_TIMEOUT = 45.0
 MAX_IDLE_PER_HOST = 8
 MAX_IDLE_TOTAL = 32
 _GZIP_CHUNK = 16384
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
 
 
 def _header_get(headers, name):
@@ -258,6 +263,15 @@ class _GzipDecoder:
         return out
 
 
+def _read_http_body_chunk(response, amount):
+    chunk = response.read(amount)
+    # A bounded HTTPResponse.read() can return b"" on early EOF even when the
+    # Content-Length still has bytes outstanding. The standard library gives
+    # bodyless responses a remaining length of zero and chunked bodies None.
+    if not chunk and (remaining := getattr(response, "length", None)):
+        raise http.client.IncompleteRead(b"", remaining)
+    return chunk
+
 class _PooledRawStream(io.RawIOBase):
     """Streaming reader over an HTTPResponse that transparently gunzips and returns healthy connections."""
 
@@ -310,41 +324,44 @@ class _PooledRawStream(io.RawIOBase):
         want = len(view)
         if want == 0:
             return 0
-        if not self._gunzip:
-            if self._eof:
-                return 0
-            chunk = self._response.read(want)
-            if not chunk:
-                self._eof = True
-                self._finish_connection(completed=True)
-                return 0
-            view[:len(chunk)] = chunk
-            if self._response.isclosed():
-                self._eof = True
-                self._finish_connection(completed=True)
-            return len(chunk)
         try:
-            while not self._buf and not self._eof:
-                if self._decoder.has_pending:
-                    # Draining deferred output must not pull from the socket: the
-                    # body may already be complete and handed back to the pool.
-                    self._buf.extend(self._decoder.feed(b"", want))
-                    continue
-                if self._body_done:
-                    self._buf.extend(self._decoder.finish())
-                    self._eof = True
-                    break
-                raw = self._response.read(_GZIP_CHUNK)
-                if not raw:
-                    self._body_done = True
-                    continue
-                self._buf.extend(self._decoder.feed(raw, want))
-                if self._response.isclosed():
-                    self._body_done = True
+            if self._gunzip:
+                return self._read_gzip(view)
+            return self._read_plain(view)
         except (http.client.IncompleteRead, OSError):
             self._eof = True
             self._finish_connection(completed=False)
             raise
+
+    def _read_plain(self, view):
+        if self._eof:
+            return 0
+        chunk = _read_http_body_chunk(self._response, len(view))
+        if not chunk or self._response.isclosed():
+            self._eof = True
+            self._finish_connection(completed=True)
+        view[:len(chunk)] = chunk
+        return len(chunk)
+
+    def _read_gzip(self, view):
+        want = len(view)
+        while not self._buf and not self._eof:
+            if self._decoder.has_pending:
+                # Draining deferred output must not pull from the socket: the
+                # body may already be complete and handed back to the pool.
+                self._buf.extend(self._decoder.feed(b"", want))
+                continue
+            if self._body_done:
+                self._buf.extend(self._decoder.finish())
+                self._eof = True
+                break
+            raw = _read_http_body_chunk(self._response, _GZIP_CHUNK)
+            if not raw:
+                self._body_done = True
+                continue
+            self._buf.extend(self._decoder.feed(raw, want))
+            if self._response.isclosed():
+                self._body_done = True
         if self._decoder.complete:
             self._finish_connection(completed=True)
         if not self._buf:
@@ -474,7 +491,8 @@ class _KeepAliveMixin:
                 response = conn.getresponse()
             except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as exc:
                 _close_quietly(conn)
-                if reused and retryable_body and attempt == 0:
+                # The peer may have committed a mutation before its response was lost.
+                if reused and method in _IDEMPOTENT_METHODS and retryable_body and attempt == 0:
                     continue
                 if isinstance(exc, OSError):
                     raise URLError(exc) from exc
@@ -547,7 +565,7 @@ class _ProxyGzipResponse:
                 self._buf.extend(self._decoder.finish())
                 self._done = True
                 continue
-            raw = self._response.read(_GZIP_CHUNK)
+            raw = _read_http_body_chunk(self._response, _GZIP_CHUNK)
             if not raw:
                 self._body_done = True
                 continue
@@ -598,3 +616,20 @@ def build_opener(*handlers, pool=None):
         _ProxyGzipHandler(),
         *handlers,
     )
+
+
+def request_json(url, token, path, data=None, *, opener_factory=build_opener, timeout=30):
+    if urlsplit(url).scheme not in {"http", "https"}:
+        raise ValueError("expected an HTTP(S) server URL")
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    body = None
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(data).encode("utf-8")
+    request = urllib.request.Request(url.rstrip("/") + path, data=body, headers=headers)
+    with opener_factory(NoRedirect).open(request, timeout=timeout) as response:
+        try:
+            return json.load(response)
+        except (UnicodeDecodeError, ValueError) as exc:
+            status = getattr(response, "status", getattr(response, "code", "unknown"))
+            raise ValueError(f"invalid JSON response from {path} (HTTP {status})") from exc
