@@ -272,6 +272,7 @@ def _read_http_body_chunk(response, amount):
         raise http.client.IncompleteRead(b"", remaining)
     return chunk
 
+
 class _PooledRawStream(io.RawIOBase):
     """Streaming reader over an HTTPResponse that transparently gunzips and returns healthy connections."""
 

@@ -7,6 +7,8 @@ pub struct ClaimVerificationJobRequest {
     pub only_own: bool,
     #[serde(default)]
     pub drafts_only: bool,
+    #[serde(skip)]
+    pub caller_trusted: bool,
     pub worker_id: String,
     pub instance_id: Option<String>,
     pub worker_member_id: Option<String>,

@@ -1,7 +1,6 @@
 """Run local Lean checks for a ProofMesh Host over outbound HTTP(S)."""
 
 import argparse
-import http.client
 import json
 import logging
 import math
@@ -21,7 +20,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache, partial
-from http.client import BadStatusLine, HTTPException
+from http.client import BadStatusLine, HTTPException, IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -1274,7 +1273,7 @@ def load_host_admission(url, token, *, once=False):
     while True:
         try:
             return request_host_json(url, token, "/api/verifiers/admission")
-        except http.client.IncompleteRead:
+        except IncompleteRead:
             # The initial admission policy is a GET, so a truncated body can be retried.
             detail = "IncompleteRead"
         except HTTPError as exc:
