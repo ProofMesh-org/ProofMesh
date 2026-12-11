@@ -849,6 +849,18 @@ async fn dependency_and_pause_state_limit_ready_open_nodes() {
     assert_eq!(before[0]["open_nodes"], 1);
     assert_eq!(before[0]["needs_replan_nodes"], 1);
     assert_eq!(before[0]["paused_count"], 1);
+    let overview = svc
+        .get_task_overview(&ctx, 100., "dependencies")
+        .await
+        .unwrap();
+    let paused = overview["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["node_id"] == "paused")
+        .unwrap();
+    assert_eq!(paused["status"], "OPEN");
+    assert_eq!(paused["dispatch_paused"], true);
     assert_eq!(before[0]["solvability"]["ready_open_nodes"], 0);
     db.seed(|s| s.nodes[1].status = "DECOMPOSED".into());
     let after = svc

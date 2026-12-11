@@ -10,16 +10,15 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 from textwrap import indent
 import time
 import unicodedata
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request
 import uuid
 
 from .guard import check_lean_source
-from .http_transport import build_opener
+from .http_transport import request_json as _http_request_json
+from .local_config import atomic_write
+from .redirect import NoRedirect
 from .verifier_contract import NO_VERIFIER_CAPACITY
 
 MODULE = re.compile(r"Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*")
@@ -55,11 +54,6 @@ _priority: ContextVar[int] = ContextVar("goldbach_job_priority", default=0)
 
 class InvalidFrozenTemplate(ValueError):
     """Lean or the static guard rejected the frozen source."""
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def clean_peer_text(value: str) -> str:
@@ -133,32 +127,8 @@ def static_token_map(path):
     return tokens
 
 
-def atomic_write(path: Path, content: str, *, replace: bool = True) -> None:
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            if hasattr(os, "fchmod"):
-                os.fchmod(out.fileno(), 0o600)
-            out.write(content)
-        if replace:
-            os.replace(temp, path)
-        else:
-            os.link(temp, path)
-    finally:
-        Path(temp).unlink(missing_ok=True)
-
-
 def request_json(args, path: str, data=None):
-    if urlsplit(args.url).scheme not in {"http", "https"}:
-        raise ValueError("expected an HTTP(S) server URL")
-    headers = {"Authorization": "Bearer " + args.token} if args.token else {}
-    body = None
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-        body = json.dumps(data).encode("utf-8")
-    request = Request(args.url.rstrip("/") + path, data=body, headers=headers)
-    with build_opener(NoRedirect).open(request, timeout=30) as response:
-        return json.load(response)
+    return _http_request_json(args.url, args.token, path, data=data)
 
 
 def import_header(imports) -> str:
