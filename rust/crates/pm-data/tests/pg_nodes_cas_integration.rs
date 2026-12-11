@@ -11,7 +11,7 @@
 
 use pm_data::{
     queue_channel_for_schema, DataError, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories,
+    PgRepositories, TaskRepository,
 };
 use pm_domain::*;
 use std::collections::HashSet;
@@ -727,9 +727,10 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     for s in 0..4_usize {
         sqlx::query(
             "INSERT INTO nodes(node_id, task_id, statement, imports, status)
-             VALUES ($1, 'task_dag', 'True', '[]', 'OPEN')",
+             VALUES ($1, 'task_dag', 'True', '[]', $2)",
         )
         .bind(format!("shared_{s}"))
+        .bind(if s == 0 { "VERIFIED" } else { "OPEN" })
         .execute(pool.pool())
         .await
         .expect("seed shared child");
@@ -775,6 +776,17 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             if p % 2 == 1 {
                 shared.reverse();
             }
+            // The final parent reuses existing children exclusively.
+            let children = if p == 7 {
+                Vec::new()
+            } else {
+                vec![ChildNodeSpec {
+                    node_id: format!("par_{p}_c1"),
+                    statement: "True".into(),
+                    difficulty: "normal".into(),
+                    ..Default::default()
+                }]
+            };
             r.commit_decomposition(&CommitDecompositionRequest {
                 operation: "submit_refinement".into(),
                 parent_node_id: lease.node_id.clone(),
@@ -785,12 +797,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 glue_proof: "by trivial".into(),
                 glue_helpers: String::new(),
                 parent_imports: Vec::new(),
-                children: vec![ChildNodeSpec {
-                    node_id: format!("par_{p}_c1"),
-                    statement: "True".into(),
-                    difficulty: "normal".into(),
-                    ..Default::default()
-                }],
+                children,
                 shared_child_ids: shared,
                 keep_child_id: None,
                 keep_fallback: "rollback".into(),
@@ -816,6 +823,35 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         decomposed_count += 1;
     }
     assert_eq!(decomposed_count, 8);
+    // A retained edge to a pruned child must leave the parent a leaf.
+    sqlx::query(
+        "WITH pruned AS (
+            INSERT INTO nodes(node_id, task_id, statement, imports, status)
+            VALUES ('shared_pruned', 'task_dag', 'True', '[]', 'PRUNED')
+            RETURNING task_id, node_id
+         )
+         INSERT INTO node_edges(task_id, parent_id, child_id)
+         SELECT task_id, 'par_6_c1', node_id FROM pruned",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let dag_summary = repo
+        .task_summaries(now + 95.0, &TaskListFilter::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id == "task_dag")
+        .unwrap();
+    // Seven ordinary leaves and four shared leaves, one already verified.
+    assert_eq!(
+        (
+            dag_summary.total_leaves,
+            dag_summary.verified_leaves,
+            dag_summary.open_nodes
+        ),
+        (11, 1, 10)
+    );
 
     // Ancestor cycle guard: child `par_0_c1` referencing its ancestor `par_0` MUST fail!
     let c1_lease = repo

@@ -161,12 +161,18 @@ FROM nodes
 WHERE task_id = ANY($2::text[])
 ORDER BY task_id, seq";
 
+// A leaf has no active children through either the primary parent or a shared edge.
 const SUMMARIES: &str = "
 WITH active AS (
     SELECT task_id, node_id, parent_node_id, dispatch_paused,
         CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status
     FROM nodes WHERE status != 'PRUNED'
-), parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
+), parents AS (
+    SELECT task_id, parent_node_id FROM active WHERE parent_node_id IS NOT NULL
+    UNION
+    SELECT edge.task_id, edge.parent_id FROM node_edges edge
+    JOIN active child ON child.task_id = edge.task_id AND child.node_id = edge.child_id
+)
 SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled,
     count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
         AND NOT (t.tags::jsonb ? 'goldbach:catalogue-paused') AND p.parent_node_id IS NULL) AS open_nodes,
@@ -184,7 +190,8 @@ SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_plan
         UNION ALL SELECT created_at FROM replan_proposals WHERE task_id = t.task_id
         UNION ALL SELECT a.updated_at FROM submission_attempts a JOIN nodes an USING(node_id) WHERE an.task_id = t.task_id
     ) recent) AS recent_activity_at
-FROM tasks t LEFT JOIN active n USING(task_id) LEFT JOIN parents p ON p.parent_node_id = n.node_id
+FROM tasks t LEFT JOIN active n USING(task_id)
+LEFT JOIN parents p ON p.task_id = n.task_id AND p.parent_node_id = n.node_id
 WHERE $2::text IS NULL OR t.owner_planner = $2 OR EXISTS (
     SELECT 1 FROM jsonb_array_elements_text(t.co_planners::jsonb) AS planner WHERE planner = $2)
 GROUP BY t.task_id ORDER BY t.task_id";
