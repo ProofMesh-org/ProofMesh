@@ -1,9 +1,11 @@
 use crate::DataError;
+use pm_domain::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
+use serde_json::json;
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     PgPool, Postgres, Transaction,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct PgPoolConfig {
@@ -101,16 +103,62 @@ impl PgPoolConfig {
 
 const READ_ONLY_BEGIN: &str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
+fn emit_pool_init_checkpoint(config: &PgPoolConfig, mode: &str, elapsed_ms: f64, ok: bool) {
+    if !tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        return;
+    }
+    let timeout_ms = config
+        .statement_timeout
+        .map(|d| d.as_nanos().div_ceil(1_000_000) as u64);
+    let ev = CheckpointEvent::new("data", "pg_sre", "db.pool.init")
+        .outcome(if ok {
+            CheckpointOutcome::Ok
+        } else {
+            CheckpointOutcome::Error
+        })
+        .elapsed_ms(elapsed_ms)
+        .anomaly_if(timeout_ms == Some(0), "statement_timeout_disabled")
+        .detail_kv("mode", json!(mode))
+        .detail_kv("schema", json!(config.schema))
+        .detail_kv("max_connections", json!(config.max_connections))
+        .detail_kv("min_connections", json!(config.min_connections))
+        .detail_kv(
+            "acquire_timeout_ms",
+            json!(config.acquire_timeout.as_millis() as u64),
+        )
+        .detail_kv("statement_timeout_ms", json!(timeout_ms));
+    tracing::info!(
+        target: CHECKPOINT_TARGET,
+        checkpoint_json = %ev.to_json_line()
+    );
+}
+
 #[derive(Clone, Debug)]
 pub struct PgPoolHandle(PgPool);
 impl PgPoolHandle {
     pub async fn connect(config: &PgPoolConfig) -> Result<Self, DataError> {
+        let started = Instant::now();
         let (pool, opts) = config.options()?;
-        Ok(Self(pool.connect_with(opts).await?))
+        let res = pool.connect_with(opts).await;
+        emit_pool_init_checkpoint(
+            config,
+            "eager",
+            started.elapsed().as_secs_f64() * 1000.0,
+            res.is_ok(),
+        );
+        Ok(Self(res?))
     }
     pub fn connect_lazy(config: &PgPoolConfig) -> Result<Self, DataError> {
+        let started = Instant::now();
         let (pool, opts) = config.options()?;
-        Ok(Self(pool.connect_lazy_with(opts)))
+        let handle = Self(pool.connect_lazy_with(opts));
+        emit_pool_init_checkpoint(
+            config,
+            "lazy",
+            started.elapsed().as_secs_f64() * 1000.0,
+            true,
+        );
+        Ok(handle)
     }
     pub async fn health_check(&self) -> Result<(), DataError> {
         let mut tx = self.begin_read_only().await?;

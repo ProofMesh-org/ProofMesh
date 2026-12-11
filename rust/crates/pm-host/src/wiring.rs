@@ -152,8 +152,30 @@ where
         online_window_seconds: f64,
     ) -> Result<LiveSnapshot, DomainError> {
         let cacheable = public && !auth.authenticated();
+        let started = std::time::Instant::now();
         if cacheable {
             if let Some(snapshot) = self.public_live_cache.cached().await {
+                if tracing::enabled!(
+                    target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+                    tracing::Level::INFO
+                ) {
+                    let ev = pm_domain::checkpoint::CheckpointEvent::new(
+                        "host",
+                        "pg_sre",
+                        "cache.live.lookup",
+                    )
+                    .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .detail_kv("hit", serde_json::json!(true))
+                    .detail_kv(
+                        "ttl_secs",
+                        serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
+                    );
+                    tracing::info!(
+                        target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+                        checkpoint_json = %ev.to_json_line()
+                    );
+                }
                 return Ok(snapshot);
             }
         }
@@ -164,6 +186,27 @@ where
             .await?;
         if cacheable {
             self.public_live_cache.store(snapshot.clone()).await;
+            if tracing::enabled!(
+                target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+                tracing::Level::INFO
+            ) {
+                let ev = pm_domain::checkpoint::CheckpointEvent::new(
+                    "host",
+                    "pg_sre",
+                    "cache.live.lookup",
+                )
+                .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .detail_kv("hit", serde_json::json!(false))
+                .detail_kv(
+                    "ttl_secs",
+                    serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
+                );
+                tracing::info!(
+                    target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
         }
         Ok(snapshot)
     }

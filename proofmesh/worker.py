@@ -28,6 +28,7 @@ from urllib.request import Request
 from .http_transport import build_opener
 from .admission import AdmissionPolicy, deprecation_warning, validate_host_url
 from .capacity import MemoryPressure, sample_memory
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
 from .redirect import NoRedirect
@@ -363,6 +364,7 @@ class VerifierWorker:
             self._send_heartbeat(start_selfcheck=start_selfcheck)
 
     def _send_heartbeat(self, *, start_selfcheck=False):
+        hb_started = time.monotonic()
         capabilities = {"kinds": self.kinds, "image_tier": self.tier, "only_own": self.only_own,
                         "classes": list(self.classes), "reserve_short_slot": self.reserve_short_slot,
                         "build": self.build_enabled}
@@ -443,6 +445,7 @@ class VerifierWorker:
         if len(pages) == 1:
             del capabilities["inventory_batch"]
         batch["total"] = len(pages)
+        paged_stalled = False
         for index, page in enumerate(pages):
             batch["index"] = index
             capabilities.update(page)
@@ -457,7 +460,35 @@ class VerifierWorker:
                 break
             if index + 1 < len(pages) and response.get("inventory_batch") != batch["id"]:
                 LOG.warning("Host needs an upgrade to receive the complete verifier module inventory")
+                paged_stalled = True
                 break
+        if is_checkpoint_enabled():
+            hb_flags = []
+            if self.verifier.backend == "lean" and not inventories.get("module_builds"):
+                hb_flags.append("module_builds_empty_container")
+            if (memory_pressure or {}).get("paused"):
+                hb_flags.append("memory_pressure_paused")
+            if paged_stalled:
+                hb_flags.append("paged_inventory_stalled")
+            emit_checkpoint(
+                service="pm-worker",
+                layer="worker",
+                flow="verifier_queue",
+                stage="worker.heartbeat.send",
+                outcome="ok",
+                elapsed_ms=(time.monotonic() - hb_started) * 1000.0,
+                worker_id=self.worker_id,
+                anomaly_flags=hb_flags,
+                detail={
+                    "backend": self.verifier.backend,
+                    "tier": self.tier,
+                    "pages": len(pages),
+                    "active_jobs": payload["active_jobs"],
+                    "max_concurrency": self.max_concurrency,
+                    "health_status": response.get("health_status"),
+                    "module_builds_count": len(inventories.get("module_builds") or ()),
+                },
+            )
         with self._lock:
             if self.selfcheck_interval and response.get("selfcheck_retired"):
                 self._selfcheck_retired = True
@@ -746,6 +777,7 @@ class VerifierWorker:
         certificate_job = False
         build_job = False
         job = None
+        claim_started = time.monotonic()
         try:
             if tier == "heavy" and claim_id is None and certificate_allowed:
                 job = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant, **generation))["job"]
@@ -790,6 +822,35 @@ class VerifierWorker:
         self._claim_ids.value = None
         if job is None:
             return False
+        queue_kind = "certificate" if certificate_job else ("module_build" if build_job else "verification")
+        if is_checkpoint_enabled():
+            wire_flags = []
+            if certificate_job and not job.get("source"):
+                wire_flags.append("wire_missing_required_key")
+            elif not build_job and not certificate_job and "lease_ttl" not in job:
+                wire_flags.append("wire_missing_required_key")
+            emit_checkpoint(
+                service="pm-worker",
+                layer="worker",
+                flow="verifier_queue",
+                stage="worker.slot.claim",
+                outcome="ok",
+                elapsed_ms=(time.monotonic() - claim_started) * 1000.0,
+                worker_id=self.worker_id,
+                job_id=job.get("job_id") or job.get("build_key"),
+                task_id=job.get("task_id"),
+                node_id=job.get("node_id"),
+                claim_id=claim_id,
+                lease_epoch=job.get("lease_epoch"),
+                before_state="QUEUED",
+                after_state="RUNNING",
+                anomaly_flags=wire_flags,
+                detail={
+                    "queue": queue_kind,
+                    "kind": job.get("kind"),
+                    "lease_ttl": job.get("lease_ttl"),
+                },
+            )
         ownership = dict(worker_id=self.worker_id, lease_epoch=job["lease_epoch"], **grant)
         if certificate_job:
             path = "certificates/" + quote(job["task_id"], safe="")
@@ -807,6 +868,7 @@ class VerifierWorker:
 
         with self._lock:
             self._active += 1
+        exec_started = time.monotonic()
         keeper.start()
         try:
             if build_job:
@@ -817,13 +879,73 @@ class VerifierWorker:
                 with compile_lease(lease_lost, job.get("remaining_seconds")):
                     completion = self._verification_result(job)
             if lease_lost.is_set():
+                if is_checkpoint_enabled():
+                    emit_checkpoint(
+                        service="pm-worker",
+                        layer="worker",
+                        flow="verifier_queue",
+                        stage="worker.slot.complete",
+                        outcome="conflict",
+                        elapsed_ms=(time.monotonic() - exec_started) * 1000.0,
+                        worker_id=self.worker_id,
+                        job_id=job.get("job_id") or job.get("build_key"),
+                        task_id=job.get("task_id"),
+                        node_id=job.get("node_id"),
+                        lease_epoch=job.get("lease_epoch"),
+                        before_state="RUNNING",
+                        after_state="LEASE_LOST",
+                        anomaly_flags=["lease_lost_mid_compile"],
+                        detail={"queue": queue_kind},
+                    )
                 return False
             for delay in (1, 2, 4):
                 try:
                     self._post(path + "/complete", dict(**ownership, **completion))
+                    if is_checkpoint_enabled():
+                        res_obj = completion.get("result") if isinstance(completion.get("result"), dict) else {}
+                        ok_val = completion.get("ok") if "ok" in completion else (
+                            res_obj.get("ok", "error" not in completion)
+                        )
+                        emit_checkpoint(
+                            service="pm-worker",
+                            layer="worker",
+                            flow="verifier_queue",
+                            stage="worker.slot.complete",
+                            outcome="ok" if ok_val else "error",
+                            elapsed_ms=(time.monotonic() - exec_started) * 1000.0,
+                            worker_id=self.worker_id,
+                            job_id=job.get("job_id") or job.get("build_key"),
+                            task_id=job.get("task_id"),
+                            node_id=job.get("node_id"),
+                            lease_epoch=job.get("lease_epoch"),
+                            before_state="RUNNING",
+                            after_state="DONE" if ok_val else "FAILED",
+                            detail={
+                                "queue": queue_kind,
+                                "ok": bool(ok_val),
+                                "execution_class": res_obj.get("execution_class"),
+                            },
+                        )
                     return True
                 except TRANSPORT_ERRORS as exc:
                     if isinstance(exc, HTTPError) and 400 <= exc.code < 500:
+                        if is_checkpoint_enabled():
+                            emit_checkpoint(
+                                service="pm-worker",
+                                layer="worker",
+                                flow="verifier_queue",
+                                stage="worker.slot.complete",
+                                outcome="conflict" if exc.code == 409 else "error",
+                                elapsed_ms=(time.monotonic() - exec_started) * 1000.0,
+                                worker_id=self.worker_id,
+                                job_id=job.get("job_id") or job.get("build_key"),
+                                task_id=job.get("task_id"),
+                                node_id=job.get("node_id"),
+                                lease_epoch=job.get("lease_epoch"),
+                                error_code=f"HTTP_{exc.code}",
+                                anomaly_flags=["complete_409_conflict"] if exc.code == 409 else [],
+                                detail={"queue": queue_kind, "http_status": exc.code},
+                            )
                         raise
                     if delay == 4 or self.stop_event.wait(delay):
                         raise
@@ -924,6 +1046,24 @@ class VerifierWorker:
                             detail, delay)
                 self.stop_event.wait(delay)
                 delay = min(delay * 2, MAX_RETRY_DELAY)
+            except Exception as exc:
+                if is_checkpoint_enabled():
+                    emit_checkpoint(
+                        service="pm-worker",
+                        layer="worker",
+                        flow="verifier_queue",
+                        stage="worker.slot.complete",
+                        outcome="error",
+                        worker_id=self.worker_id,
+                        error_code=type(exc).__name__,
+                        anomaly_flags=["slot_thread_fatal_exception"],
+                        detail={
+                            "thread": threading.current_thread().name,
+                            "heartbeat_loop": heartbeat,
+                            "message": str(exc),
+                        },
+                    )
+                raise
 
     def start(self):
         if self._threads:

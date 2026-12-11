@@ -25,6 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .capacity import Capacity, CompileLock, sample_memory
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .guard import (check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
                     signature_present, visible_source)
 from .local_config import build_lean_env, find_lake_in_dir
@@ -898,6 +899,7 @@ class Verifier(VerificationChecks):
         if not isinstance(module, str) or not MODULE_NAME.fullmatch(module):
             raise ValueError("invalid module name")
         verify_toolchain_baseline(self, baseline)
+        started = time.monotonic()
         with self._build_lock:
             command = ["lake", "build", f"+{module}:olean"]
             with tempfile.TemporaryFile() as log:
@@ -905,10 +907,32 @@ class Verifier(VerificationChecks):
                                        timeout=self.l2_timeout, local=True, lean_bin=self.lean_bin)
                 if code:
                     log.seek(0)
-                    raise ValueError(log.read(2048).decode(errors="replace") or "module build failed")
+                    err_text = log.read(2048).decode(errors="replace") or "module build failed"
+                    if is_checkpoint_enabled():
+                        emit_checkpoint(
+                            service="pm-worker",
+                            layer="verifier",
+                            flow="verifier_queue",
+                            stage="worker.slot.compile",
+                            outcome="error",
+                            elapsed_ms=(time.monotonic() - started) * 1000.0,
+                            error_code=f"build_exit_{code}",
+                            detail={"op": "build_module", "module": module, "exit_code": code},
+                        )
+                    raise ValueError(err_text)
             inventory = local_inventory(self)
             if module not in inventory["modules"]:
                 raise ValueError("local project does not contain the requested module")
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-worker",
+                    layer="verifier",
+                    flow="verifier_queue",
+                    stage="worker.slot.compile",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                    detail={"op": "build_module", "module": module, "exit_code": 0},
+                )
             return inventory
 
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
@@ -981,11 +1005,40 @@ class Verifier(VerificationChecks):
             resource_limits["compile_cgroup_oom_kill"] = oom
         if memory is not None:
             resource_limits["memory_pressure"] = memory.evidence(sample_memory())
-        return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
-                            fact, round((time.monotonic() - start) * 1000), backend=backend, compiler_checked=compiled,
-                            diagnostic="\n".join(errors)[:4096], **timings,
-                            resource_limits=resource_limits,
-                            execution_class="LEAN_DIAG" if static_rejection or compile_evidence.get("missing_import_root_built") else None)
+        duration_ms = round((time.monotonic() - start) * 1000)
+        res = VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
+                           fact, duration_ms, backend=backend, compiler_checked=compiled,
+                           diagnostic="\n".join(errors)[:4096], **timings,
+                           resource_limits=resource_limits,
+                           execution_class="LEAN_DIAG" if static_rejection or compile_evidence.get("missing_import_root_built") else None)
+        if is_checkpoint_enabled():
+            cp_flags = []
+            if (oom or 0) > 0 or reported_out_of_memory(res.diagnostic):
+                cp_flags.append("cgroup_oom_detected")
+            if any("Lean overlays require a local compiler environment" in err for err in errors):
+                cp_flags.append("bwrap_overlay_missing")
+            emit_checkpoint(
+                service="pm-worker",
+                layer="verifier",
+                flow="verifier_queue",
+                stage="worker.slot.compile",
+                outcome="ok" if res.ok else "error",
+                elapsed_ms=duration_ms,
+                error_code=res.execution_class if not res.ok else None,
+                anomaly_flags=cp_flags,
+                detail={
+                    "op": "check",
+                    "backend": backend,
+                    "l2": bool(l2),
+                    "sandbox": self.active_sandbox,
+                    "compiler_checked": bool(compiled),
+                    "guard_ok": bool(guard.ok),
+                    "peak_rss_mb": timings.get("peak_rss_mb"),
+                    "lean_compile_ms": timings.get("lean_compile_ms"),
+                    "oom_kill_delta": oom,
+                },
+            )
+        return res
 
     def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
                       certificates=(), max_heartbeats=400000, reviewed_source=False):

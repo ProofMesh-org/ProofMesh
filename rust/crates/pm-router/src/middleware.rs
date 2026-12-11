@@ -7,6 +7,8 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
+use tracing::Instrument;
 
 use crate::error::ApiError;
 use crate::AppState;
@@ -49,9 +51,10 @@ impl RouterTelemetry {
 /// Adds a request id, security headers and a hard deadline to every response.
 pub async fn request_context(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
     let request_id = request
         .headers()
@@ -60,6 +63,11 @@ pub async fn request_context(
         .filter(|value| is_safe_request_id(value))
         .map(str::to_owned)
         .unwrap_or_else(generate_request_id);
+    if let Ok(header_val) = HeaderValue::from_str(&request_id) {
+        request
+            .headers_mut()
+            .insert(HeaderName::from_static(REQUEST_ID), header_val);
+    }
     let started = Instant::now();
 
     // Native handlers keep the short deadline; forwarded requests and `POST /mcp`
@@ -76,25 +84,68 @@ pub async fn request_context(
         state.fallback_timeout()
     };
 
+    let req_span = tracing::info_span!(
+        "pm_req",
+        request_id = %request_id,
+        method = %method,
+        path = %path
+    );
+    let mut timed_out = false;
     let response = match deadline {
-        Some(limit) => match tokio::time::timeout(limit, next.run(request)).await {
-            Ok(response) => response,
-            Err(_) if native => ApiError::service_unavailable("request_timeout").into_response(),
-            Err(_) => ApiError::bad_gateway("upstream_timeout").into_response(),
-        },
-        None => next.run(request).await,
+        Some(limit) => {
+            match tokio::time::timeout(limit, next.run(request).instrument(req_span)).await {
+                Ok(response) => response,
+                Err(_) if native => {
+                    timed_out = true;
+                    ApiError::service_unavailable("request_timeout").into_response()
+                }
+                Err(_) => {
+                    timed_out = true;
+                    ApiError::bad_gateway("upstream_timeout").into_response()
+                }
+            }
+        }
+        None => next.run(request).instrument(req_span).await,
     };
 
     let elapsed = started.elapsed();
+    let status_code = response.status().as_u16();
     state.telemetry().record(elapsed);
 
     tracing::debug!(
         request_id = %request_id,
         path = %path,
-        status = response.status().as_u16(),
+        status = status_code,
         elapsed_ms = elapsed.as_millis() as u64,
         "request completed"
     );
+
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let outcome = if timed_out {
+            CheckpointOutcome::Timeout
+        } else if status_code >= 500 {
+            CheckpointOutcome::Error
+        } else if status_code == 409 {
+            CheckpointOutcome::Conflict
+        } else if !native && status_code == 404 {
+            CheckpointOutcome::Fallback
+        } else {
+            CheckpointOutcome::Ok
+        };
+        let ev = CheckpointEvent::new("router", "http", "http.request.done")
+            .outcome(outcome)
+            .elapsed_ms(elapsed.as_secs_f64() * 1000.0)
+            .request_id(request_id.clone())
+            .anomaly_if(timed_out && native, "request_timeout")
+            .anomaly_if(timed_out && !native, "upstream_timeout")
+            .anomaly_if(status_code >= 500, "http_5xx")
+            .anomaly_if(!native && status_code == 404, "fallback_404")
+            .detail_kv("method", serde_json::json!(method))
+            .detail_kv("path", serde_json::json!(path))
+            .detail_kv("status", serde_json::json!(status_code))
+            .detail_kv("native", serde_json::json!(native));
+        tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+    }
 
     decorate(response, &request_id)
 }

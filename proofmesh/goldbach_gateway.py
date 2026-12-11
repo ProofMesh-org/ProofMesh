@@ -24,6 +24,7 @@ from urllib.error import HTTPError, URLError
 
 from . import goldbach_policy
 from .admission import digest, validate_host_url
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .db import ProofMeshDB
 from .goldbach import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_host import (
@@ -1654,6 +1655,7 @@ class Gateway:
             self.submit(ident, job, task, entry, repo, env, registered=registered)
 
     def cycle(self):
+        cycle_started = time.monotonic()
         for ident, job in self.jobs.items():
             # Advancing the attempt is only possible after the previous lease expires.
             attempt = job.get("attempt", 0)
@@ -1733,7 +1735,42 @@ class Gateway:
         }
         if self.backend.is_pg:
             report_payload["outbox"] = self.outbox.metrics()
-        request_json(self.args, API + "/report", report_payload)
+        try:
+            request_json(self.args, API + "/report", report_payload)
+        except HTTPError as exc:
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="goldbach-gateway",
+                    layer="gateway",
+                    flow="goldbach_sync",
+                    stage="gb.gateway.cycle.done",
+                    outcome="error",
+                    elapsed_ms=(time.monotonic() - cycle_started) * 1000.0,
+                    error_code=f"HTTP_{exc.code}",
+                    anomaly_flags=["gateway_host_404"] if exc.code == 404 else [],
+                    detail={
+                        "is_pg": self.backend.is_pg,
+                        "existing_count": len(existing),
+                        "fresh_count": len(fresh),
+                        "http_status": exc.code,
+                    },
+                )
+            raise
+        if is_checkpoint_enabled():
+            emit_checkpoint(
+                service="goldbach-gateway",
+                layer="gateway",
+                flow="goldbach_sync",
+                stage="gb.gateway.cycle.done",
+                outcome="ok",
+                elapsed_ms=(time.monotonic() - cycle_started) * 1000.0,
+                detail={
+                    "is_pg": self.backend.is_pg,
+                    "existing_count": len(existing),
+                    "fresh_count": len(fresh),
+                    "reported_jobs": len(report_payload["jobs"]),
+                },
+            )
 
 
 def delist_all(args):

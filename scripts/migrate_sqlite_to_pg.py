@@ -46,6 +46,7 @@ if str(_REPO_ROOT) not in sys.path:
 import psycopg
 
 from proofmesh import broadcasts, goldbach_policy, migrations
+from proofmesh.checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from proofmesh.db import TRIGGERS
 from proofmesh.pg import (
     DEFAULT_DATABASE_ENV,
@@ -2377,6 +2378,23 @@ def run_migration(
                         report["legacy_state"]["imported_keys"] = imported_legacy_keys
 
             pg_raw.commit()
+            if is_checkpoint_enabled():
+                emit_checkpoint(
+                    service="pm-migrate",
+                    layer="migration",
+                    flow="migration",
+                    stage="migrate.phase.done",
+                    outcome="ok",
+                    elapsed_ms=(time.monotonic() - started_ts) * 1000.0,
+                    anomaly_flags=["commit_before_verify"],
+                    detail={
+                        "phase": "commit",
+                        "schema": report["schema"],
+                        "total_rows_copied": total_rows_copied,
+                        "tables_copied": len(migration_tables_report),
+                        "sequences_reset": len(sequences_reset),
+                    },
+                )
         except BaseException:
             with suppress(psycopg.Error, OSError, RuntimeError):
                 pg_raw.rollback()
@@ -2412,6 +2430,23 @@ def run_migration(
             finally:
                 pg_raw.rollback()
 
+        if is_checkpoint_enabled():
+            emit_checkpoint(
+                service="pm-migrate",
+                layer="migration",
+                flow="migration",
+                stage="migrate.phase.done",
+                outcome="ok" if verification["ok"] else "error",
+                elapsed_ms=(time.monotonic() - started_ts) * 1000.0,
+                anomaly_flags=["post_commit_verify_failed"] if not verification["ok"] else [],
+                detail={
+                    "phase": "verify",
+                    "schema": report["schema"],
+                    "ok": bool(verification["ok"]),
+                    "tables_checked": len(verification.get("tables") or {}),
+                    "sequences_checked": len(verification.get("sequences") or {}),
+                },
+            )
         if verification["ok"]:
             report["status"] = "ok"
             return 0, report

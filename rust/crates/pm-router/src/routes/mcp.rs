@@ -9,9 +9,10 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use pm_domain::HOST_VERSION;
+use pm_domain::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET, HOST_VERSION};
 use pm_service::mcp::McpOutcome;
 use serde_json::{json, Value};
+use std::time::Instant;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds};
@@ -97,6 +98,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         return crate::fallback::proxy(State(state), request).await;
     }
 
+    let started = Instant::now();
     let now = now_seconds();
     let mcp = match require_mcp_service(&state) {
         Ok(svc) => svc,
@@ -108,6 +110,18 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
     {
         Ok(McpAuthOutcome::Session(session)) => session,
         Ok(McpAuthOutcome::FallbackResearchDelegation) => {
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let no_upstream = state.fallback().is_none();
+                let ev = CheckpointEvent::new("router", "prover_mcp", "mcp.dispatch.route")
+                    .outcome(CheckpointOutcome::Fallback)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .anomaly_if(no_upstream, "fallback_without_upstream")
+                    .detail_kv("route", json!("fallback_research_delegation"));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
             return crate::fallback::proxy(State(state), request).await;
         }
         Err(err) => return ApiError::from(err).into_response(),
@@ -127,8 +141,31 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         Err(_) => return mcp_parse_error_response(),
     };
 
+    let rpc_method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let tool_name = message
+        .get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
     match mcp.dispatch_mcp(&session, &message, now).await {
         McpOutcome::NotificationAccepted => {
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("router", "prover_mcp", "mcp.dispatch.route")
+                    .outcome(CheckpointOutcome::Ok)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .member_id(session.auth.member_id.as_deref())
+                    .detail_kv("route", json!("native_notification"))
+                    .detail_kv("rpc_method", json!(rpc_method));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
             let mut response = Response::new(Body::empty());
             *response.status_mut() = StatusCode::ACCEPTED;
             response
@@ -137,8 +174,55 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             attach_mcp_headers(&mut response);
             response
         }
-        McpOutcome::Reply(payload) => mcp_json_response(StatusCode::OK, &payload),
-        McpOutcome::FallbackPython { .. } => {
+        McpOutcome::Reply(payload) => {
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let is_err = payload.get("error").is_some()
+                    || payload
+                        .get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let ev = CheckpointEvent::new("router", "prover_mcp", "mcp.dispatch.route")
+                    .outcome(if is_err {
+                        CheckpointOutcome::Error
+                    } else {
+                        CheckpointOutcome::Ok
+                    })
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .member_id(session.auth.member_id.as_deref())
+                    .detail_kv("route", json!("native"))
+                    .detail_kv("rpc_method", json!(rpc_method))
+                    .detail_kv("tool_name", json!(tool_name));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            mcp_json_response(StatusCode::OK, &payload)
+        }
+        McpOutcome::FallbackPython {
+            tool_name: fallback_tool,
+        } => {
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let no_upstream = state.fallback().is_none();
+                let resolved_tool = if fallback_tool.is_empty() {
+                    tool_name
+                } else {
+                    Some(fallback_tool)
+                };
+                let ev = CheckpointEvent::new("router", "prover_mcp", "mcp.dispatch.route")
+                    .outcome(CheckpointOutcome::Fallback)
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .member_id(session.auth.member_id.as_deref())
+                    .anomaly_if(no_upstream, "fallback_without_upstream")
+                    .detail_kv("route", json!("fallback"))
+                    .detail_kv("rpc_method", json!(rpc_method))
+                    .detail_kv("tool_name", json!(resolved_tool));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
             let rebuilt = Request::from_parts(parts, Body::from(bytes));
             crate::fallback::proxy(State(state), rebuilt).await
         }

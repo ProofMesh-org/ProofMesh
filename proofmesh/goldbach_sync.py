@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 
 from . import goldbach_policy, goldbach_runtime as exploration
 from .admission import deprecation_warning
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .db import ProofMeshDB
 from .goldbach_host import (
     GoldbachOutboxStore,
@@ -184,6 +185,11 @@ def _grace_pause_reason(detail: dict) -> str:
 
 
 def retire_proved_task(conn, key):
+    started = time.monotonic()
+    prior_status = None
+    if is_checkpoint_enabled():
+        prior_row = conn.execute("SELECT status FROM tasks WHERE task_id=?", (key,)).fetchone()
+        prior_status = prior_row["status"] if prior_row else None
     now = time.time()
     conn.execute(
         """INSERT INTO task_notes(task_id,author_member,author_role,authority,kind,content,created_at)
@@ -213,6 +219,20 @@ def retire_proved_task(conn, key):
         WHERE task_id=? AND status IN ('QUEUED','CLAIMED')""",
         (key,),
     )
+    if is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.task.transition",
+            outcome="conflict" if prior_status == PROVED else "ok",
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+            task_id=key,
+            before_state=prior_status,
+            after_state=PROVED,
+            anomaly_flags=["double_retire_poison"] if prior_status == PROVED else [],
+            detail={"op": "retire_proved_task"},
+        )
 
 
 def pause_grace_period_task(conn, key: str, *, reason: str = "grace_period") -> bool:
@@ -270,6 +290,18 @@ def pause_grace_period_task(conn, key: str, *, reason: str = "grace_period") -> 
             (now, order["work_id"]),
         )
         changed = True
+    if changed and is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.task.transition",
+            outcome="ok",
+            task_id=key,
+            before_state=row["status"],
+            after_state=STANDBY if row["status"] == "ACTIVE" else row["status"],
+            detail={"op": "pause_grace_period_task", "reason": reason},
+        )
     return changed
 
 
@@ -297,6 +329,18 @@ def reopen_grace_period_task(conn, key: str) -> bool:
         AND {exploration.GATEWAY_ORDER} AND status='FOCUS_PAUSED'""",
         (key,),
     )
+    if is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.task.transition",
+            outcome="ok",
+            task_id=key,
+            before_state=row["status"],
+            after_state="ACTIVE" if row["status"] == STANDBY else row["status"],
+            detail={"op": "reopen_grace_period_task"},
+        )
     return True
 
 
@@ -327,6 +371,19 @@ def reopen_task(conn, key):
         VALUES (?,?,'host','authoritative','goldbach_reopened','Goldbach withdrew the proved verdict.',?)""",
         (key, exploration.GATEWAY_AGENT, time.time()),
     )
+    if is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.task.transition",
+            outcome="conflict" if status == PROVED else "ok",
+            task_id=key,
+            before_state=PROVED,
+            after_state=status,
+            anomaly_flags=["reopen_poisoned_proved"] if status == PROVED else [],
+            detail={"op": "reopen_task", "prior_status": row["prior_status"]},
+        )
     return status
 
 
@@ -785,6 +842,7 @@ def apply_focus(service, candidates, limit, owner, errors):
 
 
 def reconcile(service, config, *, include_diagnostics: bool = False, now: float | None = None):
+    sync_started = time.monotonic()
     owner = member_identifier(config["owner"])
     limit = exploration.integer(config.get("focus_limit", 3), "focus_limit", 100)
     targets = [(task_identifier(t["id"]), Path(t["checkout"]).resolve()) for t in config["targets"]]
@@ -851,6 +909,21 @@ def reconcile(service, config, *, include_diagnostics: bool = False, now: float 
     if include_diagnostics:
         report["tier"] = "full"
         report["outbox"] = GoldbachOutboxStore(service.db).metrics()
+    if is_checkpoint_enabled():
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.sync.full.done",
+            outcome="error" if errors else "ok",
+            elapsed_ms=(time.monotonic() - sync_started) * 1000.0,
+            detail={
+                "focused_count": len(focused),
+                "retired_count": len(retired),
+                "errors_count": len(errors),
+                "policy_enabled": bool(policy["enabled"]) if policy is not None else None,
+            },
+        )
     return report
 
 
@@ -868,6 +941,7 @@ def reconcile_priority(
     keeps discovery strictly read-only, respects PG-persisted rate-limit deadlines,
     and immediately pauses grace-period tasks or retires externally solved tasks.
     """
+    prio_started = time.monotonic()
     stamp = time.time() if now is None else float(now)
     owner = member_identifier(config["owner"]) if isinstance(config, dict) and config.get("owner") else "goldbach-gateway"
     sync_state = GoldbachSyncStateStore(service.db)
@@ -942,6 +1016,31 @@ def reconcile_priority(
         retirements=len(retired),
         now=stamp,
     )
+    if is_checkpoint_enabled():
+        prio_flags = []
+        if len(priority_tasks) >= max_tasks:
+            prio_flags.append("priority_limit_32_saturated")
+        if deferred:
+            prio_flags.append("priority_rate_limited")
+        emit_checkpoint(
+            service="goldbach-sync",
+            layer="sync",
+            flow="goldbach_sync",
+            stage="gb.sync.priority.done",
+            outcome="conflict" if deferred else ("error" if errors else "ok"),
+            elapsed_ms=(time.monotonic() - prio_started) * 1000.0,
+            anomaly_flags=prio_flags,
+            detail={
+                "candidate_count": len(priority_tasks),
+                "max_tasks": max_tasks,
+                "checked_count": len(checked),
+                "retired_count": len(retired),
+                "paused_count": len(paused),
+                "reopened_count": len(reopened),
+                "deferred": deferred,
+                "errors_count": len(errors),
+            },
+        )
     return {
         "tier": "priority",
         "checked": checked,

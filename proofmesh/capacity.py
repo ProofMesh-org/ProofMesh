@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import Condition, Lock, local
 
+from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
+
 
 GIB = 1024 ** 3
 
@@ -97,6 +99,7 @@ class MemoryPressure:
             now = time.monotonic() if now is None else now
             if now - self._last_sample >= 1:
                 self._last_sample = now
+                prev_paused = self.paused
                 self.sample = sample_memory()
                 available = self.sample.available_bytes
                 if available is not None and available < 3 * GIB:
@@ -107,6 +110,23 @@ class MemoryPressure:
                     if self.recovery_samples >= 3:
                         self.paused = False
                         self.recovery_samples = 0
+                if self.paused != prev_paused and is_checkpoint_enabled():
+                    emit_checkpoint(
+                        service="pm-worker",
+                        layer="worker",
+                        flow="verifier_queue",
+                        stage="worker.memory_pressure.transition",
+                        outcome="conflict" if self.paused else "ok",
+                        before_state="PAUSED" if prev_paused else "NORMAL",
+                        after_state="PAUSED" if self.paused else "NORMAL",
+                        anomaly_flags=["memory_pressure_paused"] if self.paused else [],
+                        detail={
+                            "available_bytes": self.sample.available_bytes,
+                            "total_bytes": self.sample.total_bytes,
+                            "cgroup_remaining_bytes": self.sample.cgroup_remaining_bytes,
+                            "cgroup_oom_kill": self.sample.cgroup_oom_kill,
+                        },
+                    )
             return dict(asdict(self.sample), paused=self.paused, recovery_samples=self.recovery_samples)
 
 
