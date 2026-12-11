@@ -162,13 +162,12 @@ impl<R: SchemaMigrationRepository> SchemaMigrationService<R> {
             let current_checksum = migration_checksum(&def.name, &def.sql);
             match recorded_map.get(&def.version) {
                 None => missing_versions.push(def.version),
-                Some(rec) if rec.checksum.is_empty() => {
-                    if adopt_empty
-                        && self
-                            .repo
-                            .adopt_migration_checksum(def.version, &current_checksum)
-                            .await
-                            .map_err(DataError::into_domain)?
+                Some(rec) if rec.checksum.is_empty() && adopt_empty => {
+                    if self
+                        .repo
+                        .adopt_migration_checksum(def.version, &current_checksum)
+                        .await
+                        .map_err(DataError::into_domain)?
                     {
                         adopted_checksums.push(def.version);
                     }
@@ -209,12 +208,12 @@ impl<R: SchemaMigrationRepository> SchemaMigrationService<R> {
 #[derive(Clone)]
 pub struct ProverInstanceService<R> {
     repo: R,
-    lease_limit: i32,
+    lease_limit: i64,
     secrets: Arc<dyn SecretGenerator>,
 }
 
 impl<R: AccountAdminRepository> ProverInstanceService<R> {
-    pub fn new(repo: R, lease_limit: i32) -> Self {
+    pub fn new(repo: R, lease_limit: i64) -> Self {
         Self {
             repo,
             lease_limit,
@@ -821,6 +820,16 @@ impl<R: AccountAdminRepository> AdminControlService<R> {
                 "expected notice text of 1–4096 characters".into(),
             ));
         }
+        if [&input.request_key, &input.body]
+            .into_iter()
+            .map(String::as_str)
+            .chain(input.task_id.as_deref())
+            .any(contains_proofmesh_secret)
+        {
+            return Err(DomainError::BadRequest(
+                "submitted data contains a ProofMesh credential".into(),
+            ));
+        }
         if !matches!(input.audience.as_str(), "human" | "agent")
             || !matches!(input.level.as_str(), "info" | "warning" | "critical")
         {
@@ -1222,6 +1231,16 @@ mod tests {
             expires_at: Some(900.0),
             deadline: None,
         };
+        let mut secret_notice = input.clone();
+        secret_notice.audience = "human".into();
+        secret_notice.public = true;
+        secret_notice.action = "inform".into();
+        secret_notice.body = format!("example pm_agent_{}", "x".repeat(43));
+        assert!(matches!(
+            svc.publish_notice(secret_notice, 200.0).await,
+            Err(DomainError::BadRequest(_))
+        ));
+
         let n1 = svc.publish_notice(input.clone(), 200.0).await.unwrap();
         assert_eq!(n1.deadline, Some(500.0));
         let n2 = svc.publish_notice(input.clone(), 205.0).await.unwrap();

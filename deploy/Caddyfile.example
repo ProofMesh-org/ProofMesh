@@ -14,16 +14,8 @@
 {$PROOFMESH_DOMAIN} {
     @polling path /api/cluster/live /api/verifiers
     encode @polling zstd gzip
-    # Bind ProofMesh to loopback and set --trust-proxy-hops 1 for this direct proxy.
-    # Caddy ignores client-supplied X-Forwarded-* values and sets its own, so a forged header
-    # cannot reach the Host. Keep --trust-proxy-hops equal to the number of proxies you actually
-    # trust in front of the Host: 1 here, and 0 when unsure, because the Host then falls back to
-    # the loopback peer and the redemption limiter degrades to one shared bucket. If a CDN or
-    # another proxy sits in front of Caddy, declare those ranges with the global `trusted_proxies`
-    # option so Caddy keeps their chain, then raise --trust-proxy-hops to that chain length.
-    # Caddy's standard build has no rate-limit directive; the Host already caps redemption at 20
-    # attempts per minute per client IP. Add edge limiting only with a build that ships the
-    # rate_limit module, or rate-limit in front of Caddy.
+    # Engine and Web listen on loopback in this same-host example.
+    # Keep the public origin intact when forwarding browser and OAuth requests.
     @redeem path /api/invites/redeem
     request_body @redeem {
         max_size 4096
@@ -36,14 +28,13 @@
         max_size 16777216
     }
     route {
-        # Scrape metrics on the Python Host listener (127.0.0.1:8765/metrics) from the same machine.
+        # Scrape the Engine listener directly from the host.
         respond /metrics 404
-        # Gray rollout with Rust pm-host (#316): replace 127.0.0.1:8765 with 127.0.0.1:8788
-        # in the three Engine upstream blocks below (`@engine`, `/auth/github/account`, `@client`),
-        # and revert to 127.0.0.1:8765 to roll back. Never leave both reverse_proxy lines active.
+        # The default matches pm-host.env.example. Override this address in the
+        # Caddy environment to switch all Engine routes together.
         @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
         handle @engine {
-            reverse_proxy 127.0.0.1:8765
+            reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
         # Browsers navigating to the account page receive the Web application.
         # API clients receive the Host JSON representation; account writes reach the Host.
@@ -56,13 +47,12 @@
             reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}
         }
         handle /auth/github/account {
-            reverse_proxy 127.0.0.1:8765
+            reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
-        # Configure --client-artifacts-dir on the Host so /api/runtime advertises
-        # this release and installer templates receive the configured OAuth origin.
+        # Installer and release files follow the Engine, including its fallback.
         @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256 /client-bundle.json
         handle @client {
-            reverse_proxy 127.0.0.1:8765
+            reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
         handle {
             reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}

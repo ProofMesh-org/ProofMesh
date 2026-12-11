@@ -119,6 +119,10 @@ impl IntoResponse for ApiError {
         let mut response = Json(body).into_response();
         *response.status_mut() = self.status;
         response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-store"),
         );

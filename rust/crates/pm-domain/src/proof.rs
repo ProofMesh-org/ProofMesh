@@ -247,3 +247,140 @@ pub struct LockedNodeSnapshot {
     pub lease_epoch: i32,
     pub claimed_by: Option<String>,
 }
+
+/// Request to enqueue a durable async verification job (`verify_draft` or `submit_proof`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnqueueVerificationJobRequest {
+    pub operation: String,
+    pub node_id: String,
+    pub agent_id: String,
+    pub member_id: String,
+    pub authenticated_member: Option<String>,
+    pub instance_session: Option<String>,
+    #[serde(default)]
+    pub caller_role: Option<String>,
+    pub lease_epoch: Option<i32>,
+    pub submission_id: Option<String>,
+    pub explicit_submission: bool,
+    pub request_digest: String,
+    pub request_json: String,
+    pub lease_ttl_seconds: f64,
+    pub now: f64,
+}
+
+/// Public verification job status & receipt returned by `verify_draft`, `submit_proof`,
+/// and `get_verification_job`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicVerificationJobRecord {
+    pub job_id: String,
+    pub operation: String,
+    pub status: String,
+    pub pending: bool,
+    pub node_id: String,
+    pub node_version: i32,
+    pub lease_epoch: i32,
+    pub submission_id: String,
+    pub authenticated_member: Option<String>,
+    pub instance_session: Option<String>,
+    pub explicit_submission: bool,
+    pub result_json: Option<String>,
+    pub exception_type: Option<String>,
+}
+
+/// Request to commit a verified leaf proof under row-level CAS fencing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommitVerifiedProofRequest {
+    pub node_id: String,
+    pub agent_id: String,
+    pub member_key: String,
+    pub lease_epoch: i32,
+    pub expected_version: i32,
+    pub proof_body: String,
+    pub helpers: String,
+    pub imports: Vec<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub submission_id: Option<String>,
+    pub request_digest: Option<String>,
+    pub now: f64,
+}
+
+/// Outcome of committing a verified leaf proof.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitVerifiedProofOutcome {
+    pub node_id: String,
+    pub task_id: String,
+    pub version: i32,
+    pub lease_epoch: i32,
+    pub status: String,
+    pub task_ready_for_merge: bool,
+    pub merge_version: i32,
+    pub replayed: bool,
+}
+
+/// Child node specification emitted by `submit_skeleton` or `submit_refinement`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildNodeSpec {
+    pub node_id: String,
+    pub hole_name: Option<String>,
+    pub statement: String,
+    pub imports: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub difficulty: String,
+    pub min_tier: Option<String>,
+    pub preferred_tier: Option<String>,
+    pub hypothesis_changes: Vec<String>,
+    pub planner_guidance: String,
+}
+
+/// Request to decompose a leased parent node into child subgoals and optional shared edges
+/// using strictly ascending `node_id` row locks (zero global schema lock, zero AB-BA deadlock).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommitDecompositionRequest {
+    pub operation: String,
+    pub parent_node_id: String,
+    pub agent_id: String,
+    pub member_key: String,
+    pub lease_epoch: Option<i32>,
+    pub expected_version: Option<i32>,
+    pub glue_proof: String,
+    pub glue_helpers: String,
+    pub parent_imports: Vec<String>,
+    pub children: Vec<ChildNodeSpec>,
+    pub shared_child_ids: Vec<String>,
+    pub keep_child_id: Option<String>,
+    pub keep_fallback: String,
+    pub allowed_tiers: Vec<String>,
+    pub max_active_leases_per_member: Option<i64>,
+    pub lease_ttl_seconds: f64,
+    pub initial_activity_ttl_seconds: f64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub submission_id: Option<String>,
+    pub request_digest: Option<String>,
+    pub now: f64,
+}
+
+/// Child summary entry returned by `commit_decomposition`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecomposedChildOutcome {
+    pub node_id: String,
+    pub hole_name: Option<String>,
+    pub leaf_check: String,
+}
+
+/// Outcome of `submit_skeleton` / `submit_refinement`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommitDecompositionOutcome {
+    pub node_id: String,
+    pub task_id: String,
+    pub version: i32,
+    pub lease_epoch: i32,
+    pub status: String,
+    pub children: Vec<DecomposedChildOutcome>,
+    pub shared_child_ids: Vec<String>,
+    pub kept_claim: Option<ClaimedNodeLease>,
+    pub keep_status: Option<String>,
+    pub keep_reason: Option<String>,
+    pub replayed: bool,
+}

@@ -4,6 +4,7 @@ mod auth;
 mod capacity;
 mod cluster;
 mod contribution;
+mod metrics;
 mod nodes;
 mod planner;
 mod rows;
@@ -15,6 +16,7 @@ use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemReposit
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
+pub use metrics::MetricsRepository;
 pub use nodes::NodeWriteRepository;
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
@@ -23,6 +25,11 @@ use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use tasks::TaskRepository;
 pub use verifier_jobs::VerifierQueueRepository;
 pub use verifier_workers::VerifierWorkerRepository;
+
+pub(crate) use nodes::{
+    is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
+    is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
+};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

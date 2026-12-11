@@ -374,6 +374,8 @@ impl AccountAdminRepository for MockAccountRepo {
             }
         }
         Ok(ProverPulseResult {
+            agent_id,
+            broadcasts: None,
             stop,
             enabled,
             node_id: if stop { None } else { held },
@@ -576,6 +578,10 @@ impl AccountAdminRepository for MockAccountRepo {
                 inst.issuer_hash = None;
             }
         }
+        let agent_prefix = format!("{}:", record.member_id);
+        state.active_leases.retain(|lease| {
+            lease.claimed_by != record.member_id && !lease.claimed_by.starts_with(&agent_prefix)
+        });
         Ok(record)
     }
 

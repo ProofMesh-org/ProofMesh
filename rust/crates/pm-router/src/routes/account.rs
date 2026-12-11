@@ -6,29 +6,77 @@
 //! [`crate::AccountControlService`] and [`crate::ReadService`].
 
 use axum::body::to_bytes;
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, Method};
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_domain::{CreateInviteInput, ProverConfigureCommand, PublishNoticeInput, RedeemInviteInput};
 use pm_service::auth::{AuthContext, ReadRoute};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use crate::error::ApiError;
 use crate::extract::{bearer_token, credentials, now_seconds, parse_pairs, query_value};
 use crate::routes::json_response;
 use crate::AppState;
 
-const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+const ACCOUNT_JSON_LIMIT: usize = 4096;
+const ADMIN_JSON_LIMIT: usize = 64 * 1024;
 
-async fn read_json_body<T: for<'de> Deserialize<'de>>(request: Request) -> Result<T, ApiError> {
-    let bytes = to_bytes(request.into_body(), MAX_JSON_BODY_BYTES)
+#[derive(Default)]
+pub(crate) struct InviteAttempts {
+    attempts: VecDeque<(Instant, Option<IpAddr>)>,
+    counts: HashMap<Option<IpAddr>, usize>,
+}
+
+impl InviteAttempts {
+    fn allow(&mut self, ip: Option<IpAddr>, now: Instant) -> bool {
+        while self
+            .attempts
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            let (_, expired) = self.attempts.pop_front().expect("expired attempt");
+            let count = self
+                .counts
+                .get_mut(&expired)
+                .expect("count for expired attempt");
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&expired);
+            }
+        }
+        let count = self.counts.entry(ip).or_default();
+        if *count >= 20 {
+            return false;
+        }
+        *count += 1;
+        self.attempts.push_back((now, ip));
+        true
+    }
+}
+
+async fn read_json_body<T: for<'de> Deserialize<'de>>(
+    request: Request,
+    limit: usize,
+) -> Result<T, ApiError> {
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next());
+    if !content_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json",
+        ));
+    }
+    let bytes = to_bytes(request.into_body(), limit)
         .await
-        .map_err(|e| {
-            ApiError::payload_too_large("payload_too_large").with_message(e.to_string())
-        })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError::bad_request("invalid_json").with_message(e.to_string()))
+        .map_err(|_| ApiError::payload_too_large("payload_too_large"))?;
+    serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("invalid_json"))
 }
 
 async fn authorize_member(
@@ -42,8 +90,10 @@ async fn authorize_member(
         .authorize(creds, ReadRoute::Tasks, now)
         .await
         .map_err(ApiError::from)?;
-    if !auth.authenticated() || auth.member_id.is_none() {
-        return Err(ApiError::unauthorized("authentication_required"));
+    if auth.member_id.is_none() {
+        return Err(ApiError::forbidden(
+            "a named Prover member token is required",
+        ));
     }
     Ok(auth)
 }
@@ -56,25 +106,29 @@ async fn authorize_admin(
     let creds = credentials(headers);
     let auth = state
         .service()
-        .authorize(creds, ReadRoute::Tasks, now)
+        .authorize(creds, ReadRoute::Notices, now)
         .await
         .map_err(ApiError::from)?;
     if !auth.authenticated() {
         return Err(ApiError::unauthorized("authentication_required"));
     }
-    if auth.primary_role.as_deref() != Some("admin") && !auth.roles.contains("admin") {
+    if !auth.is_host_admin() {
         return Err(ApiError::forbidden("admin role required"));
     }
     Ok(auth)
 }
 
-fn ok_json<T: serde::Serialize>(value: &T) -> Response {
+fn status_json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
     match serde_json::to_value(value) {
-        Ok(v) => json_response(&v),
+        Ok(v) => (status, axum::Json(v)).into_response(),
         Err(e) => ApiError::internal("serialize_payload")
             .with_message(e.to_string())
             .into_response(),
     }
+}
+
+fn ok_json<T: serde::Serialize>(value: &T) -> Response {
+    status_json(StatusCode::OK, value)
 }
 
 // ---------------------------------------------------------------------------
@@ -85,7 +139,37 @@ pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> R
     if request.method() != Method::POST {
         return crate::fallback::proxy(State(state), request).await;
     }
-    let input: RedeemInviteInput = match read_json_body(request).await {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().to_canonical());
+    let ip = if state.trust_proxy_hops > 0 && peer.is_some_and(|ip| ip.is_loopback()) {
+        request
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .rev()
+            .flat_map(|value| value.to_str().unwrap_or_default().rsplit(','))
+            .nth(state.trust_proxy_hops - 1)
+            .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .or(peer)
+    } else {
+        peer
+    };
+    if !state
+        .invite_attempts
+        .lock()
+        .expect("invite attempt limiter")
+        .allow(ip, Instant::now())
+    {
+        return ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many invite attempts; try again later",
+        )
+        .into_response();
+    }
+    let input: RedeemInviteInput = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
@@ -94,7 +178,7 @@ pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> R
         .redeem_invite(input, now_seconds())
         .await
     {
-        Ok(token) => ok_json(&token),
+        Ok(token) => status_json(StatusCode::CREATED, &token),
         Err(err) => ApiError::from(err).into_response(),
     }
 }
@@ -104,6 +188,7 @@ pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> R
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProverConfigurePayload {
     count: Option<i32>,
     stop: Option<Vec<i32>>,
@@ -138,10 +223,11 @@ pub async fn me_agents(State(state): State<AppState>, request: Request) -> Respo
                 Ok(a) => a,
                 Err(err) => return err.into_response(),
             };
-            let body: ProverConfigurePayload = match read_json_body(request).await {
-                Ok(v) => v,
-                Err(err) => return err.into_response(),
-            };
+            let body: ProverConfigurePayload =
+                match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
+                    Ok(v) => v,
+                    Err(err) => return err.into_response(),
+                };
             let cmd = match (body.count, body.stop) {
                 (Some(c), None) => ProverConfigureCommand::Count(c),
                 (None, Some(s)) => ProverConfigureCommand::Stop(s),
@@ -164,6 +250,7 @@ pub async fn me_agents(State(state): State<AppState>, request: Request) -> Respo
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AttachPayload {
     slot: i32,
 }
@@ -181,7 +268,7 @@ pub async fn me_agents_attach(State(state): State<AppState>, request: Request) -
         .or_else(|| crate::extract::session_cookie(request.headers()))
         .unwrap_or("")
         .to_string();
-    let body: AttachPayload = match read_json_body(request).await {
+    let body: AttachPayload = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
@@ -190,12 +277,13 @@ pub async fn me_agents_attach(State(state): State<AppState>, request: Request) -
         .prover_attach(&auth, &issuer, body.slot, now)
         .await
     {
-        Ok(res) => ok_json(&res),
+        Ok(res) => status_json(StatusCode::CREATED, &res),
         Err(err) => ApiError::from(err).into_response(),
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RevokeAgentPayload {
     agent_id: String,
     access_id: String,
@@ -210,7 +298,7 @@ pub async fn me_agents_revoke(State(state): State<AppState>, request: Request) -
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
-    let body: RevokeAgentPayload = match read_json_body(request).await {
+    let body: RevokeAgentPayload = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
@@ -219,7 +307,7 @@ pub async fn me_agents_revoke(State(state): State<AppState>, request: Request) -
         .prover_revoke(&auth, &body.agent_id, &body.access_id, now)
         .await
     {
-        Ok(()) => json_response(&json!({"ok": true})),
+        Ok(snapshot) => ok_json(&snapshot),
         Err(err) => ApiError::from(err).into_response(),
     }
 }
@@ -236,12 +324,17 @@ async fn prover_pulse_handler(state: AppState, request: Request, disconnect: boo
     if request.method() != Method::POST {
         return crate::fallback::proxy(State(state), request).await;
     }
-    let Some(token) = bearer_token(request.headers()) else {
+    let Some(token) = bearer_token(request.headers()).map(str::to_owned) else {
         return ApiError::unauthorized("missing_bearer_token").into_response();
     };
+    match read_json_body::<Value>(request, ACCOUNT_JSON_LIMIT).await {
+        Ok(Value::Object(body)) if body.is_empty() => {}
+        Ok(_) => return ApiError::bad_request("expected an empty object").into_response(),
+        Err(err) => return err.into_response(),
+    }
     match state
         .account_service()
-        .prover_pulse(token, disconnect, now_seconds())
+        .prover_pulse(&token, disconnect, now_seconds())
         .await
     {
         Ok(res) => ok_json(&res),
@@ -254,6 +347,7 @@ async fn prover_pulse_handler(state: AppState, request: Request, disconnect: boo
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateInvitePayload {
     #[serde(default = "default_prover_role")]
     role: String,
@@ -285,7 +379,7 @@ pub async fn admin_invites(State(state): State<AppState>, request: Request) -> R
                 Err(err) => return err.into_response(),
             };
             match state.account_service().list_invites(&auth, now).await {
-                Ok(items) => json_response(&json!({"invites": items})),
+                Ok(items) => ok_json(&items),
                 Err(err) => ApiError::from(err).into_response(),
             }
         }
@@ -294,7 +388,7 @@ pub async fn admin_invites(State(state): State<AppState>, request: Request) -> R
                 Ok(a) => a,
                 Err(err) => return err.into_response(),
             };
-            let body: CreateInvitePayload = match read_json_body(request).await {
+            let body: CreateInvitePayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
                 Ok(v) => v,
                 Err(err) => return err.into_response(),
             };
@@ -311,7 +405,16 @@ pub async fn admin_invites(State(state): State<AppState>, request: Request) -> R
                 .create_invite(&auth, input, now)
                 .await
             {
-                Ok(created) => ok_json(&created),
+                Ok(created) => {
+                    // The service generates a URL-safe invite code and a fixed role.
+                    let url = format!(
+                        "/join#invite?code={}&scope={}",
+                        created.code, created.invite.role
+                    );
+                    let mut response = json!(created);
+                    response["url"] = json!(url);
+                    status_json(StatusCode::CREATED, &response)
+                }
                 Err(err) => ApiError::from(err).into_response(),
             }
         }
@@ -332,6 +435,9 @@ pub async fn admin_invite_revoke(
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
+    if let Err(err) = read_json_body::<Value>(request, ADMIN_JSON_LIMIT).await {
+        return err.into_response();
+    }
     match state
         .account_service()
         .revoke_invite(&auth, &invite_id, now)
@@ -352,7 +458,7 @@ pub async fn admin_tokens(State(state): State<AppState>, request: Request) -> Re
         Err(err) => return err.into_response(),
     };
     match state.account_service().list_member_tokens(&auth, now).await {
-        Ok(tokens) => json_response(&json!({"tokens": tokens})),
+        Ok(tokens) => ok_json(&tokens),
         Err(err) => ApiError::from(err).into_response(),
     }
 }
@@ -370,6 +476,9 @@ pub async fn admin_token_revoke(
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
+    if let Err(err) = read_json_body::<Value>(request, ADMIN_JSON_LIMIT).await {
+        return err.into_response();
+    }
     match state
         .account_service()
         .revoke_member_token(&auth, &token_id, now)
@@ -381,6 +490,7 @@ pub async fn admin_token_revoke(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TrustPayload {
     trusted: bool,
 }
@@ -398,7 +508,7 @@ pub async fn admin_token_trust(
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
-    let body: TrustPayload = match read_json_body(request).await {
+    let body: TrustPayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
@@ -413,6 +523,7 @@ pub async fn admin_token_trust(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PublishNoticePayload {
     request_key: String,
     body: String,
@@ -449,14 +560,11 @@ pub async fn admin_notices(State(state): State<AppState>, request: Request) -> R
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
-    let body: PublishNoticePayload = match read_json_body(request).await {
+    let body: PublishNoticePayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
-    let publisher = auth
-        .member_id
-        .clone()
-        .unwrap_or_else(|| "admin".to_string());
+    let publisher = auth.member_id.clone().unwrap_or_else(|| "host".to_string());
     let input = PublishNoticeInput {
         publisher,
         request_key: body.request_key,
@@ -481,6 +589,7 @@ pub async fn admin_notices(State(state): State<AppState>, request: Request) -> R
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RevokeNoticePayload {
     notice_id: i64,
 }
@@ -494,7 +603,7 @@ pub async fn admin_notices_revoke(State(state): State<AppState>, request: Reques
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
-    let body: RevokeNoticePayload = match read_json_body(request).await {
+    let body: RevokeNoticePayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
@@ -509,6 +618,7 @@ pub async fn admin_notices_revoke(State(state): State<AppState>, request: Reques
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MaintenancePayload {
     enabled: bool,
 }
@@ -522,7 +632,7 @@ pub async fn admin_maintenance(State(state): State<AppState>, request: Request) 
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
-    let body: MaintenancePayload = match read_json_body(request).await {
+    let body: MaintenancePayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
@@ -535,6 +645,3 @@ pub async fn admin_maintenance(State(state): State<AppState>, request: Request) 
         Err(err) => ApiError::from(err).into_response(),
     }
 }
-
-#[allow(dead_code)]
-fn _unused_value(_: Value) {}

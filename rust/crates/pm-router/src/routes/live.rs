@@ -115,6 +115,34 @@ pub async fn site_notices(State(state): State<AppState>, request: Request) -> Re
     }
 }
 
+/// `GET /api/notices` — authenticated agent broadcast feed.
+pub async fn agent_notices(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    let credential = credentials(request.headers());
+    let auth = match state
+        .service()
+        .authorize(credential, ReadRoute::Notices, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let unread = query_value(&pairs, "unread");
+    let after_id = query_value(&pairs, "after_id");
+    match state
+        .service()
+        .agent_notices(&auth, now, after_id, unread)
+        .await
+    {
+        Ok(payload) => json_response(&payload),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
 fn snapshot_response(snapshot: &LiveSnapshot, headers: &axum::http::HeaderMap) -> Response {
     conditional_response(&snapshot.payload, &snapshot.etag, headers)
 }

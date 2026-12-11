@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "note": "Cross-repo compatibility matrix manifest for #277. Status values: unmeasured / measured / skipped; skipped carries a reason. Filled in by scripts/check_compat_matrix.py runs or by hand after a measurement pass.",
+  "combinations": [
+    {
+      "id": "dev-main-main-main",
+      "engine": "dev",
+      "engine_url_env": "COMPAT_ENGINE_URL",
+      "web_ref": "main",
+      "web_artifact": null,
+      "client_ref": "main",
+      "client_artifact": null,
+      "worker_ref": "main",
+      "worker_artifact": null,
+      "worker_build": true,
+      "status": "unmeasured",
+      "reason": null
+    }
+  ]
+}

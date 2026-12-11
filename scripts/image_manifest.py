@@ -3,7 +3,8 @@
 The image owner publishes three artefacts that other parts of the cluster consume:
 
 * ``runtime.json`` — read by ``scripts/build_worker.py --runtime-json`` to inject
-  ``--backend lean --tier <basic|heavy>`` into the Worker bundle, and embedded
+  ``--dev-mock`` (only for the mock backend; Lean is the default) and
+  ``--tier <basic|heavy>`` into the Worker bundle, and embedded
   verbatim as ``runtime`` in ``worker-bundle.json``.  The image digests stay in
   ``runtime.images`` as metadata: the Worker now runs *inside* the image, so no
   digest ever reaches its argv again.

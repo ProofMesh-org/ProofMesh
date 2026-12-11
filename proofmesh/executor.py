@@ -21,10 +21,5 @@ def local_verifier(*args, **kwargs) -> Any:
     return Verifier(*args, **kwargs)
 
 
-def remote_verifier(*args, **kwargs) -> Any:
-    from .verifier_pool import RemoteVerifier
-    return RemoteVerifier(*args, **kwargs)
-
-
 def is_remote(executor) -> bool:
     return getattr(executor, "mode", None) == "remote"

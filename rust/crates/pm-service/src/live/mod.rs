@@ -85,6 +85,10 @@ impl<R, S: SystemRepository> LiveService<R, S> {
     }
 }
 impl<R: ClusterRepository, S> LiveService<R, S> {
+    pub fn contains_configured_credential(&self, text: &str) -> bool {
+        self.secrets.iter().any(|secret| text.contains(secret))
+    }
+
     pub async fn site_notices(
         &self,
         auth: &AuthContext,
@@ -137,22 +141,47 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
             .filter(|v| *v >= 0)
             .ok_or_else(|| DomainError::BadRequest("invalid cursor".into()))?;
         let audience = if site_only { "human" } else { "agent" };
+        self.notice_feed(
+            now,
+            pm_domain::NoticeFeedQuery {
+                audience: audience.into(),
+                public_only: !auth.authenticated(),
+                latest: site_only && after_id.is_none(),
+                after_id: cursor,
+                unread_only,
+                member: auth.member_id.clone(),
+            },
+        )
+        .await
+    }
+
+    pub async fn prover_broadcasts(&self, agent_id: &str, now: f64) -> Result<Value, DomainError> {
+        self.notice_feed(
+            now,
+            pm_domain::NoticeFeedQuery {
+                audience: "agent".into(),
+                public_only: false,
+                latest: true,
+                after_id: 0,
+                unread_only: true,
+                member: Some(agent_id.into()),
+            },
+        )
+        .await
+    }
+
+    async fn notice_feed(
+        &self,
+        now: f64,
+        query: pm_domain::NoticeFeedQuery,
+    ) -> Result<Value, DomainError> {
+        let site_only = query.audience == "human";
         let mut entries = self
             .repo
-            .notice_feed(
-                now,
-                &pm_domain::NoticeFeedQuery {
-                    audience: audience.into(),
-                    public_only: !auth.authenticated(),
-                    latest: site_only && after_id.is_none(),
-                    after_id: cursor,
-                    unread_only,
-                    member: auth.member_id.clone(),
-                },
-            )
+            .notice_feed(now, &query)
             .await
             .map_err(DataError::into_domain)?;
-        let cursor = entries.iter().map(|n| n.id).max().unwrap_or(cursor);
+        let cursor = entries.iter().map(|n| n.id).max().unwrap_or(query.after_id);
         if !site_only {
             entries.sort_by_key(|n| n.id)
         }
@@ -176,6 +205,7 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
                     .map_err(DataError::into_domain)?,
             );
         }
+        redact(&mut result, &self.secrets);
         Ok(result)
     }
 }

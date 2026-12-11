@@ -3,7 +3,8 @@
 
 use crate::{
     mock::{MockQueueRepo, MockQueueState, MockWorkerSlot},
-    DataError, LeaseReclaimer, VerifierQueueRepository, VerifierWorkerRepository,
+    DataError, LeaseReclaimer, MetricsRepository, VerifierQueueRepository,
+    VerifierWorkerRepository,
 };
 use async_trait::async_trait;
 use pm_domain::*;
@@ -18,6 +19,7 @@ pub struct MockVerifierWorkerState {
     pub admissions: BTreeMap<String, WorkerAdmissionGrant>,
     pub health_events: Vec<WorkerHealthEventRecord>,
     pub next_event_id: i64,
+    pub metrics: DbMetricsSnapshot,
     pub fault: Option<DataError>,
 }
 
@@ -428,5 +430,12 @@ impl VerifierQueueRepository for MockVerifierRepo {
 impl LeaseReclaimer for MockVerifierRepo {
     async fn reclaim_if_leader(&self, now: f64) -> Result<ReclaimReport, DataError> {
         self.queue.reclaim_if_leader(now).await
+    }
+}
+
+#[async_trait]
+impl MetricsRepository for MockVerifierRepo {
+    async fn metrics_snapshot(&self) -> Result<DbMetricsSnapshot, DataError> {
+        self.with_workers(|state| Ok(state.metrics.clone()))
     }
 }

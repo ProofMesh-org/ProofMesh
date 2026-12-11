@@ -93,7 +93,7 @@ pub struct ProverAgentView {
 pub struct ProverInstancesSnapshot {
     pub desired_count: usize,
     pub max_instances: i32,
-    pub lease_limit: i32,
+    pub lease_limit: i64,
     pub active_leases: usize,
     pub agents: Vec<ProverAgentView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +116,10 @@ pub struct ProverAttachResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProverPulseResult {
+    #[serde(skip)]
+    pub agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broadcasts: Option<serde_json::Value>,
     pub stop: bool,
     pub enabled: bool,
     pub node_id: Option<String>,
@@ -177,6 +181,7 @@ pub struct CreatedInvite {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedeemInviteInput {
     pub code: String,
     pub member_id: String,
@@ -458,10 +463,12 @@ pub fn contains_proofmesh_secret(text: &str) -> bool {
     const PREFIXES: &[(&str, usize)] = &[
         ("pmi_", 24),
         ("pm_device_", 43),
+        ("pm_dev_", 43),
         ("pm_setup_", 43),
         ("pm_recovery_", 43),
         ("pm_web_", 43),
         ("pm_agent_", 43),
+        ("pm_inst_", 43),
         ("pmx_", 43),
         ("pm_", 43),
     ];

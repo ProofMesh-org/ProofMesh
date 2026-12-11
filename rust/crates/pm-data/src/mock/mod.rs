@@ -6,11 +6,14 @@ pub mod planner;
 pub mod queue;
 pub mod verifier_workers;
 use crate::{
-    repo::schedule, AuthRepository, ClusterRepository, DataError, SystemRepository, TaskRepository,
+    repo::schedule, AuthRepository, ClusterRepository, DataError, MetricsRepository,
+    SystemRepository, TaskRepository,
 };
 pub use account::{MockAccountRepo, MockAccountState};
 use async_trait::async_trait;
-pub use nodes::{MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask};
+pub use nodes::{
+    MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask, MockWorkerJob,
+};
 pub use planner::{MockPlannerRepo, MockPlannerState};
 use pm_domain::*;
 pub use queue::{
@@ -55,6 +58,7 @@ pub struct MockState {
     pub github_devices: BTreeMap<String, GitHubDeviceRecord>,
     /// Active prover instance sessions keyed by session hash (includes stopping slots).
     pub prover_instances: BTreeMap<String, ProverInstanceRecord>,
+    pub metrics: DbMetricsSnapshot,
     fault: Option<DataError>,
 }
 
@@ -515,5 +519,12 @@ impl AuthRepository for MockRepo {
         session_hash: &str,
     ) -> Result<Option<ProverInstanceRecord>, DataError> {
         self.read(|s| s.prover_instances.get(session_hash).cloned())
+    }
+}
+
+#[async_trait]
+impl MetricsRepository for MockRepo {
+    async fn metrics_snapshot(&self) -> Result<DbMetricsSnapshot, DataError> {
+        self.read(|s| s.metrics.clone())
     }
 }

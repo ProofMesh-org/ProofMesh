@@ -1,15 +1,17 @@
 //! Zero-database unit tests for `pm-service::mcp` (`#348` Slice 2).
 
-use pm_data::mock::{MockNodeWriteRepo, MockProofNode, MockProofTask};
+use pm_data::mock::{MockNodeWriteRepo, MockProofNode, MockProofTask, MockWorkerJob};
 use pm_service::{
     auth::AuthContext,
     mcp::{
         catalog::{
             tools_for_role, ExplorationDiscovery, McpRoutingPolicy, McpToolRoute, ADMIN_TOOLS,
-            COLD_FALLBACK_TOOLS, PLANNER_TOOLS, PROVER_TOOLS, RESEARCH_PLANNER_TOOLS,
-            RESEARCH_TOOLS, SCOPED_RESEARCH_TOOLS,
+            COLD_FALLBACK_TOOLS, DEFAULT_NATIVE_RUST_TOOLS, PLANNER_TOOLS, PROVER_TOOLS,
+            RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS, SCOPED_RESEARCH_TOOLS,
         },
-        McpConfig, McpOutcome, McpService, McpSession,
+        skeleton::{check_scoped_fragment, validate_module_names},
+        submission_payload_digest, validate_token_usage, McpConfig, McpOutcome, McpService,
+        McpSession,
     },
 };
 use serde_json::{json, Value};
@@ -110,6 +112,19 @@ fn cold_domains_always_route_to_python_fallback() {
         McpRoutingPolicy::fallback_all().route("claim_node"),
         McpToolRoute::FallbackPython
     );
+
+    // Soundness guard: submit_skeleton and submit_refinement stay FallbackPython by default
+    // until Lean L1 glue verification / axiom audit is wired upstream of commit_decomposition.
+    let default_policy = McpRoutingPolicy::default();
+    assert_eq!(
+        default_policy.route("submit_skeleton"),
+        McpToolRoute::FallbackPython
+    );
+    assert_eq!(
+        default_policy.route("submit_refinement"),
+        McpToolRoute::FallbackPython
+    );
+    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 14);
 }
 
 #[tokio::test]
@@ -433,4 +448,731 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
         .await,
     ));
     assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn skeleton_expander_extracts_holes_and_enforces_lean_guards() {
+    use pm_service::mcp::skeleton::expand_skeleton;
+
+    let src = "\
+by
+  -- outer comment mentioning have fake : True := trivial
+  have h_pos : (1 : Nat) + 1 = 2 := by sorry
+  /- nested /- comment -/ -/
+  have h_pair : Exists fun x : Nat => x = x := sorry
+  exact ⟨h_pos, h_pair⟩";
+    let expanded = expand_skeleton(src, "chore", &["Init".into()], "micro_abc")
+        .expect("valid 2-hole skeleton");
+    assert_eq!(expanded.children.len(), 2);
+    assert_eq!(expanded.children[0].hole_name.as_deref(), Some("h_pos"));
+    assert_eq!(expanded.children[0].node_id, "micro_abc_1");
+    assert_eq!(expanded.children[0].statement, "(1 : Nat) + 1 = 2");
+    assert_eq!(expanded.children[1].hole_name.as_deref(), Some("h_pair"));
+    assert_eq!(expanded.children[1].node_id, "micro_abc_2");
+    assert!(expanded.glue.contains("by exact micro_abc_1"));
+    assert!(expanded.glue.contains(":= micro_abc_2"));
+    assert!(!expanded.glue.contains("sorry"));
+
+    // Strings, quoted identifiers, stray sorry in comment, and duplicate names must be rejected.
+    assert!(expand_skeleton("by have h : True := by sorry -- \"str\"", "chore", &[], "p").is_err());
+    assert!(expand_skeleton("by have h : True := by sorry -- sorry", "chore", &[], "p").is_err());
+    assert!(expand_skeleton(
+        "by\n  have h : True := sorry\n  have h : True := sorry",
+        "chore",
+        &[],
+        "p"
+    )
+    .is_err());
+    assert!(expand_skeleton("by have by : True := sorry", "chore", &[], "p").is_err());
+    assert!(expand_skeleton("by /- unclosed", "chore", &[], "p").is_err());
+}
+
+#[tokio::test]
+async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        for id in ["n_verify", "n_skel", "n_refine", "n_shared"] {
+            s.nodes.insert(
+                id.into(),
+                MockProofNode {
+                    node_id: id.into(),
+                    task_id: "t1".into(),
+                    statement: "True".into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let default_svc = McpService::new(repo.clone(), McpConfig::default());
+    let ada = McpSession::from_auth(auth_for("ada", "prover"));
+    let bob = McpSession::from_auth(auth_for("bob", "prover"));
+    let admin = McpSession::from_auth(auth_for("root", "admin"));
+    let now = 5_000.0;
+
+    // Under default routing, unverified decomposition tools MUST fall back to Python Host.
+    for tool in ["submit_skeleton", "submit_refinement"] {
+        assert_eq!(
+            default_svc
+                .dispatch(
+                    &ada,
+                    &json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+                        "name": tool,
+                        "arguments": {"node_id": "n_skel"}
+                    }}),
+                    now,
+                )
+                .await,
+            McpOutcome::FallbackPython {
+                tool_name: tool.into()
+            }
+        );
+    }
+
+    // Opt-in policy enables testing the native decomposition primitives in isolation.
+    let opt_in_config = McpConfig {
+        routing: McpRoutingPolicy::new(
+            DEFAULT_NATIVE_RUST_TOOLS
+                .iter()
+                .copied()
+                .chain(["submit_skeleton", "submit_refinement"]),
+        ),
+        ..Default::default()
+    };
+    let svc = McpService::new(repo, opt_in_config);
+
+    // 1. Claim n_verify -> verify_draft -> submit_proof -> get_verification_job RBAC.
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_verify", "agent_id": "ada:1"}
+            }}),
+            now,
+        )
+        .await,
+    ));
+    let epoch = claimed["lease_epoch"].as_i64().unwrap();
+
+    let draft_job = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "verify_draft",
+                "arguments": {
+                    "node_id": "n_verify",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "d1",
+                    "proof_body": "by sorry"
+                }
+            }}),
+            now + 1.0,
+        )
+        .await,
+    ));
+    assert_eq!(draft_job["status"], "QUEUED");
+    assert_eq!(draft_job["pending"], true);
+    let job_id = draft_job["job_id"].as_str().unwrap().to_string();
+
+    // Another prover cannot read Ada's verification job (-32003), while Ada and Admin can.
+    let bob_poll = unwrap_reply(
+        svc.dispatch(
+            &bob,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 2.0,
+        )
+        .await,
+    );
+    assert_eq!(bob_poll["error"]["code"], -32003);
+
+    let ada_poll = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 2.0,
+        )
+        .await,
+    ));
+    assert_eq!(ada_poll["job_id"], job_id);
+
+    let admin_poll = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &admin,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 2.0,
+        )
+        .await,
+    ));
+    assert_eq!(admin_poll["job_id"], job_id);
+
+    let proof_job = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                "name": "submit_proof",
+                "arguments": {
+                    "node_id": "n_verify",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "p1",
+                    "proof_body": "by trivial",
+                    "input_tokens": 50,
+                    "output_tokens": 20
+                }
+            }}),
+            now + 3.0,
+        )
+        .await,
+    ));
+    assert_eq!(proof_job["operation"], "submit_proof");
+    assert_eq!(proof_job["status"], "QUEUED");
+
+    // 2. Claim n_skel -> submit_skeleton with keep_hole + disconnect replay.
+    let skel_claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_skel", "agent_id": "ada:1"}
+            }}),
+            now + 4.0,
+        )
+        .await,
+    ));
+    let skel_call = json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+        "name": "submit_skeleton",
+        "arguments": {
+            "node_id": "n_skel",
+            "agent_id": "ada:1",
+            "lease_epoch": skel_claim["lease_epoch"],
+            "submission_id": "skel-sub-1",
+            "keep_hole": "h_hard",
+            "skeleton_proof": "by\n  have h_hard : True := by sorry\n  have h_chore : True := sorry\n  exact h_hard"
+        }
+    }});
+    let skel_out = tool_json(&unwrap_reply(
+        svc.dispatch(&ada, &skel_call, now + 5.0).await,
+    ));
+    assert_eq!(skel_out["status"], "DECOMPOSED");
+    assert_eq!(skel_out["children"].as_array().unwrap().len(), 2);
+    assert_eq!(skel_out["kept_claim"]["status"], "LEASED");
+    assert_eq!(skel_out["replayed"], false);
+
+    let skel_replay = tool_json(&unwrap_reply(
+        svc.dispatch(&ada, &skel_call, now + 6.0).await,
+    ));
+    assert_eq!(skel_replay["replayed"], true);
+
+    // 3. Claim n_refine -> submit_refinement (1 new child + 1 shared child = 2 total) + min_tier guard.
+    let ref_claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_refine", "agent_id": "ada:1"}
+            }}),
+            now + 7.0,
+        )
+        .await,
+    ));
+
+    // Prover setting min_tier on child_spec must fail with -32003.
+    let forbidden_tier = unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+                "name": "submit_refinement",
+                "arguments": {
+                    "node_id": "n_refine",
+                    "agent_id": "ada:1",
+                    "lease_epoch": ref_claim["lease_epoch"],
+                    "submission_id": "ref-tier-1",
+                    "glue_proof": "by trivial",
+                    "child_specs": [{"node_id": "c_tier", "statement": "True", "min_tier": "S"}],
+                    "shared_child_ids": ["n_shared"]
+                }
+            }}),
+            now + 8.0,
+        )
+        .await,
+    );
+    assert_eq!(forbidden_tier["error"]["code"], -32003);
+
+    let ref_out = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
+                "name": "submit_refinement",
+                "arguments": {
+                    "node_id": "n_refine",
+                    "agent_id": "ada:1",
+                    "lease_epoch": ref_claim["lease_epoch"],
+                    "submission_id": "ref-sub-1",
+                    "glue_proof": "by exact c_new",
+                    "child_specs": [{"node_id": "c_new", "statement": "True"}],
+                    "shared_child_ids": ["n_shared"]
+                }
+            }}),
+            now + 9.0,
+        )
+        .await,
+    ));
+    assert_eq!(ref_out["status"], "DECOMPOSED");
+    assert_eq!(ref_out["children"][0]["node_id"], "c_new");
+    assert_eq!(ref_out["shared_child_ids"][0], "n_shared");
+}
+
+#[tokio::test]
+async fn input_validation_parity_tokens_paired_submission_fragments_and_modules() {
+    // 1. Token usage validation parity (`proofmesh/service.py::validate_token_usage`).
+    assert_eq!(
+        validate_token_usage(None, Some(10), Some(5)).unwrap(),
+        (10, 5, 15)
+    );
+    assert_eq!(
+        validate_token_usage(Some(20), Some(10), Some(5)).unwrap(),
+        (10, 5, 20)
+    );
+    assert!(validate_token_usage(None, Some(-1), Some(0)).is_err());
+    assert!(validate_token_usage(None, Some(0), Some(-5)).is_err());
+    assert!(validate_token_usage(Some(-1), None, None).is_err());
+    assert!(validate_token_usage(Some((1_i64 << 62) + 1), None, None).is_err());
+    assert!(validate_token_usage(Some(10), Some(8), Some(5)).is_err());
+
+    // 2. Scoped Lean fragment guard (`proofmesh/guard.py::check_scoped_fragment`).
+    assert!(check_scoped_fragment("by trivial", "proof_body", false).is_ok());
+    assert!(check_scoped_fragment("", "helpers", true).is_ok());
+    assert!(check_scoped_fragment(
+        "section S\nlocal instance : Inhabited Unit := ⟨()⟩\nend S",
+        "helpers",
+        false
+    )
+    .is_ok());
+    assert!(check_scoped_fragment("end Foo", "proof_body", false).is_err());
+    assert!(check_scoped_fragment("section Unclosed", "helpers", false).is_err());
+    assert!(check_scoped_fragment("export Nat (succ)", "helpers", false).is_err());
+    assert!(check_scoped_fragment("instance : Inhabited Unit := ⟨()⟩", "helpers", false).is_err());
+    assert!(check_scoped_fragment("by exact ProofMeshHelpers.foo", "proof_body", false).is_err());
+    assert!(check_scoped_fragment("namespace ProofMesh\nend ProofMesh", "helpers", false).is_err());
+    assert!(check_scoped_fragment("/- unclosed", "proof_body", false).is_err());
+
+    // 3. Lean module name validation (`proofmesh/service.py::module_names`).
+    assert_eq!(
+        validate_module_names(&["Mathlib.Data.Nat".into(), "Init".into(), "Init".into()]).unwrap(),
+        vec!["Init".to_string(), "Mathlib.Data.Nat".to_string()]
+    );
+    for bad in ["", "1Bad", "Foo..Bar", "Foo Bar", ".Init", "Init."] {
+        assert!(
+            validate_module_names(&[bad.into()]).is_err(),
+            "expected invalid module name: {bad}"
+        );
+    }
+
+    // 4. Paired (lease_epoch, submission_id) & negative token rejection via MCP dispatch.
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "True".into(),
+                depends_on: vec!["dep_allowed".into()],
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "dep_allowed".into(),
+            MockProofNode {
+                node_id: "dep_allowed".into(),
+                task_id: "t1".into(),
+                status: "VERIFIED".into(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n_inst".into(),
+            MockProofNode {
+                node_id: "n_inst".into(),
+                task_id: "t1".into(),
+                statement: "True".into(),
+                ..Default::default()
+            },
+        );
+    });
+    let opt_in = McpConfig {
+        routing: McpRoutingPolicy::new(
+            DEFAULT_NATIVE_RUST_TOOLS
+                .iter()
+                .copied()
+                .chain(["submit_skeleton"]),
+        ),
+        ..Default::default()
+    };
+    let svc = McpService::new(repo, opt_in);
+    let ada = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 6_000.0;
+    let claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:1"}
+            }}),
+            now,
+        )
+        .await,
+    ));
+    let epoch = claim["lease_epoch"].as_i64().unwrap();
+
+    // Passing lease_epoch without submission_id (or vice versa) MUST return tool isError=true.
+    for args in [
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "lease_epoch": epoch}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "submission_id": "only-sub"}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "input_tokens": -5}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "input_tokens": 10, "output_tokens": 10, "tokens_used": 5}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "end Evil"}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "proof_body": "by trivial", "imports": ["Bad Module"]}),
+    ] {
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &ada,
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "submit_proof",
+                    "arguments": args
+                }}),
+                now + 1.0,
+            )
+            .await,
+        );
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "expected error for {args}"
+        );
+    }
+
+    // `hole_dependencies` referencing an undeclared parent dependency MUST fail.
+    let bad_hole_dep = unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "submit_skeleton",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "skel-bad-dep",
+                    "skeleton_proof": "by\n  have h1 : True := sorry\n  exact h1",
+                    "hole_dependencies": {"h1": ["dep_not_on_parent"]}
+                }
+            }}),
+            now + 2.0,
+        )
+        .await,
+    );
+    assert_eq!(bad_hole_dep["result"]["isError"], true);
+
+    // 5. Explicit `"imports": []` MUST change request_digest vs omitted `imports`
+    //    (matching `proofmesh/service.py:3874`), and cross-session replay MUST return -32003.
+    let draft_no_imp = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "verify_draft",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "imp-digest-1",
+                    "proof_body": "by trivial"
+                }
+            }}),
+            now + 3.0,
+        )
+        .await,
+    ));
+    assert_eq!(draft_no_imp["status"], "QUEUED");
+
+    let draft_empty_imp = unwrap_reply(
+        svc.dispatch(
+            &ada,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "verify_draft",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:1",
+                    "lease_epoch": epoch,
+                    "submission_id": "imp-digest-1",
+                    "proof_body": "by trivial",
+                    "imports": []
+                }
+            }}),
+            now + 4.0,
+        )
+        .await,
+    );
+    assert_eq!(draft_empty_imp["result"]["isError"], true);
+
+    let mut inst_auth = auth_for("ada", "prover");
+    inst_auth.agent_id = Some("ada:inst".into());
+    inst_auth.instance_enabled = Some(true);
+    let mut inst_a = McpSession::from_auth(inst_auth.clone());
+    inst_a.instance_session = Some("sess-a".into());
+    let mut inst_b = McpSession::from_auth(inst_auth);
+    inst_b.instance_session = Some("sess-b".into());
+
+    let inst_claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &inst_a,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_inst", "agent_id": "ada:inst"}
+            }}),
+            now + 5.0,
+        )
+        .await,
+    ));
+    let inst_epoch = inst_claim["lease_epoch"].as_i64().unwrap();
+    let inst_call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+        "name": "verify_draft",
+        "arguments": {
+            "node_id": "n_inst",
+            "agent_id": "ada:inst",
+            "lease_epoch": inst_epoch,
+            "submission_id": "inst-sub-1",
+            "proof_body": "by trivial"
+        }
+    }});
+    let inst_ok = tool_json(&unwrap_reply(
+        svc.dispatch(&inst_a, &inst_call, now + 6.0).await,
+    ));
+    assert_eq!(inst_ok["status"], "QUEUED");
+
+    let cross_session = unwrap_reply(svc.dispatch(&inst_b, &inst_call, now + 7.0).await);
+    assert_eq!(cross_session["error"]["code"], -32003);
+}
+
+#[tokio::test]
+async fn explicit_submission_retry_recovers_resumable_failures_and_guards_auth() {
+    // 1. Submission payload digest matches Python `json.dumps(payload, sort_keys=True, separators=(",", ":"))`
+    //    byte-for-byte including Unicode Lean symbols (`∀`, `ℕ`).
+    let unicode_payload = json!({
+        "proof_body": "by intro n; exact Nat.zero_le n -- ∀ n : ℕ",
+        "helpers": "",
+        "imports": [],
+    });
+    assert_eq!(
+        submission_payload_digest(&unicode_payload),
+        "54e427c35ddd2a318c3541dfd914bae520e3d94eb7df323011f9981891726da9"
+    );
+
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n_retry".into(),
+            MockProofNode {
+                node_id: "n_retry".into(),
+                task_id: "t1".into(),
+                statement: "True".into(),
+                max_verify_attempts: Some(1),
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let now = 5000.0;
+
+    let mut inst_auth = auth_for("ada", "prover");
+    inst_auth.agent_id = Some("ada:inst".into());
+    inst_auth.instance_enabled = Some(true);
+    let mut inst_a = McpSession::from_auth(inst_auth.clone());
+    inst_a.instance_session = Some("sess-a".into());
+    let mut inst_b = McpSession::from_auth(inst_auth);
+    inst_b.instance_session = Some("sess-b".into());
+
+    let claim = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &inst_a,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n_retry", "agent_id": "ada:inst"}
+            }}),
+            now,
+        )
+        .await,
+    ));
+    let epoch = claim["lease_epoch"].as_i64().unwrap() as i32;
+
+    let retry_call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "verify_draft",
+        "arguments": {
+            "node_id": "n_retry",
+            "agent_id": "ada:inst",
+            "lease_epoch": epoch,
+            "submission_id": "retry-sub-1",
+            "proof_body": "by trivial"
+        }
+    }});
+    let first = tool_json(&unwrap_reply(
+        svc.dispatch(&inst_a, &retry_call, now + 1.0).await,
+    ));
+    assert_eq!(first["status"], "QUEUED");
+    let job_id = first["job_id"].as_str().unwrap().to_string();
+
+    // Park the job with `verification_pending=true` and settle backing worker with RESOURCE_LIMIT.
+    let expected_digest = submission_payload_digest(&json!({
+        "proof_body": "by trivial",
+        "helpers": "",
+    }));
+    repo.seed(|s| {
+        let (_, rec) = s.public_jobs.get_mut(&job_id).unwrap();
+        rec.status = "FAILED".into();
+        rec.pending = false;
+        rec.result_json = Some(
+            json!({
+                "ok": false,
+                "execution_class": "ENV_FAULT",
+                "verification_pending": true,
+                "failure_stage": "worker_exec",
+            })
+            .to_string(),
+        );
+        s.worker_jobs.push(MockWorkerJob {
+            operation: "verify_draft".into(),
+            member_id: "ada".into(),
+            agent_id: "ada:inst".into(),
+            node_id: "n_retry".into(),
+            lease_epoch: epoch,
+            submission_id: "retry-sub-1".into(),
+            request_digest: expected_digest.clone(),
+            status: "FAILED".into(),
+            execution_class: Some("RESOURCE_LIMIT".into()),
+            result_json: json!({
+                "ok": false,
+                "execution_class": "RESOURCE_LIMIT",
+                "retryable": true,
+                "errors": ["RESOURCE_LIMIT: OOM"],
+                "suggested_action": "Provision a larger trusted verifier.",
+            })
+            .to_string(),
+        });
+    });
+
+    // Polling syncs the settled worker verdict and normalizes `error_code` / `retryable`.
+    let polled = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &inst_a,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 5.0,
+        )
+        .await,
+    ));
+    assert_eq!(polled["status"], "FAILED");
+    assert_eq!(polled["pending"], false);
+    assert_eq!(polled["result"]["execution_class"], "RESOURCE_LIMIT");
+    assert_eq!(polled["result"]["error_code"], "RESOURCE_LIMIT");
+    assert_eq!(polled["result"]["retryable"], true);
+    assert!(polled["result"].get("verification_pending").is_none());
+    assert!(polled["result"].get("failure_stage").is_none());
+
+    // Unauthorized cross-session caller MUST get -32003 and MUST NOT requeue `inst_a`'s job!
+    let unauthorized = unwrap_reply(svc.dispatch(&inst_b, &retry_call, now + 6.0).await);
+    assert_eq!(unauthorized["error"]["code"], -32003);
+    let still_failed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &inst_a,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "get_verification_job",
+                "arguments": {"job_id": job_id}
+            }}),
+            now + 7.0,
+        )
+        .await,
+    ));
+    assert_eq!(still_failed["status"], "FAILED");
+
+    // Authorized owner retries the same explicit submission -> resets to QUEUED (same job_id),
+    // without exceeding `max_verify_attempts = 1`.
+    let requeued = tool_json(&unwrap_reply(
+        svc.dispatch(&inst_a, &retry_call, now + 8.0).await,
+    ));
+    assert_eq!(requeued["job_id"], job_id);
+    assert_eq!(requeued["status"], "QUEUED");
+    assert_eq!(requeued["pending"], true);
+    assert!(requeued["result"].is_null());
+
+    // Non-retryable `COMPILE_ERROR` stays FAILED on retry.
+    repo.seed(|s| {
+        let (_, rec) = s.public_jobs.get_mut(&job_id).unwrap();
+        rec.status = "FAILED".into();
+        rec.pending = false;
+        rec.result_json = Some(
+            json!({
+                "ok": false,
+                "execution_class": "COMPILE_ERROR",
+                "retryable": false,
+                "errors": ["type mismatch"],
+            })
+            .to_string(),
+        );
+    });
+    let compile_err = tool_json(&unwrap_reply(
+        svc.dispatch(&inst_a, &retry_call, now + 9.0).await,
+    ));
+    assert_eq!(compile_err["status"], "FAILED");
+    assert_eq!(compile_err["pending"], false);
+    assert_eq!(compile_err["result"]["error_code"], "COMPILE_ERROR");
+    assert_eq!(compile_err["result"]["retryable"], false);
+
+    // Retryable failure after lease expiration MUST return tool error and NOT requeue.
+    repo.seed(|s| {
+        let (_, rec) = s.public_jobs.get_mut(&job_id).unwrap();
+        rec.status = "FAILED".into();
+        rec.pending = false;
+        rec.result_json = Some(
+            json!({
+                "ok": false,
+                "execution_class": "TRANSPORT",
+                "retryable": true,
+            })
+            .to_string(),
+        );
+    });
+    let expired = unwrap_reply(svc.dispatch(&inst_a, &retry_call, now + 5000.0).await);
+    assert_eq!(expired["result"]["isError"], true);
 }

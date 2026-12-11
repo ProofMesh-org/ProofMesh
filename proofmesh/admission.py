@@ -148,11 +148,10 @@ class AdmissionPolicy:
             raise ValueError("session_seconds must be between 60 and 86400")
         # Transitional attributes: the certificate layer still reads this version
         # while the execution layer moves to tier/probe coverage.  The image
-        # whitelist and the per-Worker advanced overrides are inert metadata.
+        # whitelist and revocation set stay as inert metadata for one release.
         self.version = fingerprint(data)
         self.images = frozenset()
         self.revoked = frozenset()
-        self.worker_bindings = {}
 
     def describe(self, member_id, worker_id=None):
         return dict(baseline=self.baseline, baseline_id=self.baseline_id,

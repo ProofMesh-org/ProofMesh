@@ -143,8 +143,48 @@ async fn exercise_account_admin(config: PgPoolConfig) {
         .unwrap();
     assert_eq!(promoted.roles, vec!["planner", "trusted_verifier"]);
 
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+         VALUES ('revoke-task', 'Example', 'True', '[]', 'mock');
+         INSERT INTO nodes(node_id, task_id, statement, imports, status, claimed_by, lease_expires_at)
+         VALUES ('revoke-node', 'revoke-task', 'True', '[]', 'LEASED', 'Euler_PG:agent', 2500);
+         INSERT INTO contribution_sessions(task_id, node_id, agent_id, member_key, started_at, last_activity_at)
+         VALUES ('revoke-task', 'revoke-node', 'Euler_PG:agent', 'Euler_PG', 2100, 2120);
+         INSERT INTO exploration_settings(task_id, max_active, draft_limit) VALUES ('revoke-task', 1, 1);
+         INSERT INTO explorations(work_id, task_id, node_id, version, direction, delegated_by, planner_agent,
+                                  operations, minutes, token_budget, status, epoch, created_at)
+         VALUES (100, 'revoke-task', 'revoke-node', 1, 'example', 'host', 'host', '[]', 30, 1000, 'LEASED', 2, 2100),
+                (101, 'revoke-task', 'revoke-node', 1, 'example', 'host', 'host', '[]', 30, 1000, 'LEASED', 3, 2100);
+         INSERT INTO exploration_grants(credential, work_id, epoch, operator, parent_credential, handoff_until)
+         VALUES ('fixture-current', 100, 2, 'Euler_PG', 'tok_hash_0001', 2500),
+                ('fixture-old', 101, 2, 'Euler_PG', 'tok_hash_0001', 2500);",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
     let revoked_tok = repo.revoke_member_token("tok_0001", 2130.0).await.unwrap();
     assert!(!revoked_tok.active);
+
+    assert_eq!(
+        sqlx::query_as::<_, (String, Option<String>, Option<f64>)>(
+            "SELECT status, claimed_by, lease_expires_at FROM nodes WHERE node_id = 'revoke-node'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        ("OPEN".into(), None, None)
+    );
+    assert_eq!(sqlx::query_as::<_, (String, f64, f64)>(
+        "SELECT outcome, ended_at, active_seconds FROM contribution_sessions WHERE task_id = 'revoke-task'",
+    ).fetch_one(pool.pool()).await.unwrap(), ("REVOKED".into(), 2130.0, 20.0));
+    assert_eq!(sqlx::query_as::<_, (String, f64)>(
+        "SELECT w.status, g.handoff_until FROM explorations w JOIN exploration_grants g USING(work_id) ORDER BY w.work_id",
+    ).fetch_all(pool.pool()).await.unwrap(), vec![("OPEN".into(), 2130.0), ("LEASED".into(), 2130.0)]);
+    repo.revoke_member_token("tok_0001", 2140.0).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM exploration_events WHERE kind = 'revoked' AND work_id IN (100, 101)",
+    ).fetch_one(pool.pool()).await.unwrap(), 1);
 
     // 5. GitHub OAuth flow (single-use) & session lifecycle
     repo.create_github_flow("state_h1", "verifier_pkce_1", 2200.0, 2800.0)

@@ -7,11 +7,17 @@ import re
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import Request, HTTPRedirectHandler
+from urllib.request import Request
 
-from .db import ProofMeshDB
+from .goldbach_runtime import (
+    MODULE,
+    GoldbachSyncRuntime,
+    NoRedirect,
+    module_names,
+    proposition,
+    task_identifier,
+)
 from .http_transport import build_opener
-from .service import MODULE, ProofMeshService, module_names, proposition, task_identifier
 
 
 def normalize_goldbach_statement(statement):
@@ -35,11 +41,6 @@ def public_gap(gap):
                 imports=imports)
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("lease", nargs="?", default=".git/goldbach-lease.json")
@@ -59,9 +60,16 @@ def main(argv=None):
                                        if key in child} for child in skeleton["child_specs"]]
         payload.update(glue_proof=skeleton.get("glue_proof"), helpers=skeleton.get("glue_helpers", ""))
     if args.db:
+        from .db import ProofMeshDB
         from .executor import local_verifier
         with closing(ProofMeshDB(args.db)) as db:
-            ProofMeshService(db, local_verifier(args.verifier_backend)).create_task(**payload)
+            GoldbachSyncRuntime(db, local_verifier(args.verifier_backend)).create_task(
+                task_id=payload["task_id"],
+                module_name=payload["module_name"],
+                frozen_statement=payload["frozen_statement"],
+                imports=payload["imports"],
+                shared_prelude=payload.get("shared_prelude", ""),
+            )
     else:
         if urlsplit(args.url).scheme not in ("http", "https"):
             raise ValueError("--url must be an http(s) endpoint")

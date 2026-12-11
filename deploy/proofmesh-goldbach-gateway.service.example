@@ -8,6 +8,8 @@ User=proofmesh-gateway
 StateDirectory=proofmesh-goldbach
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/proofmesh-goldbach
+# The gateway keeps its state in PostgreSQL; server.env carries PROOFMESH_DATABASE_URL.
+EnvironmentFile=/etc/proofmesh/server.env
 EnvironmentFile=/etc/proofmesh/goldbach-gateway.env
 ExecStart=/opt/proofmesh/venv/bin/proofmesh goldbach-gateway run --url ${PROOFMESH_URL} --repo ${GOLDBACH_CHECKOUT} --state /var/lib/proofmesh-goldbach
 Restart=on-failure

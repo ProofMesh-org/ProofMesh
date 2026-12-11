@@ -3,7 +3,7 @@
 //! Credentials are checked before the query string is parsed so anonymous
 //! callers get `401` even with a malformed query, matching the Python Host.
 
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use pm_domain::TaskQuery;
 use pm_service::auth::ReadRoute;
@@ -38,6 +38,28 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     };
     match state.service().list_tasks(&auth, now, query).await {
         Ok(tasks) => json_response(&serde_json::json!(tasks)),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+/// `GET /api/tasks/{task_id}` — single task overview.
+pub async fn overview(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    request: Request,
+) -> Response {
+    let now = now_seconds();
+    let credential = credentials(request.headers());
+    let auth = match state
+        .service()
+        .authorize(credential, ReadRoute::Tasks, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    match state.service().task_overview(&auth, now, &task_id).await {
+        Ok(payload) => json_response(&payload),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

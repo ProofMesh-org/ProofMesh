@@ -83,6 +83,8 @@ pub trait PlannerWriteRepository: Send + Sync {
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
 
+    async fn node_task_id(&self, node_id: &str) -> Result<Option<String>, DomainError>;
+
     async fn reject_replan_proposal(
         &self,
         actor: &PlannerActor,
@@ -654,6 +656,22 @@ impl PlannerWriteRepository for PgRepositories {
             released: true,
             reason: reason.to_string(),
         })
+    }
+
+    async fn node_task_id(&self, node_id: &str) -> Result<Option<String>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_only()
+            .await
+            .map_err(DataError::into_domain)?;
+        let row = sqlx::query("SELECT task_id FROM nodes WHERE node_id = $1")
+            .bind(node_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        row.map(|r| r.try_get("task_id").map_err(map_sqlx))
+            .transpose()
     }
 
     async fn reject_replan_proposal(

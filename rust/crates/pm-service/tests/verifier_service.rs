@@ -446,6 +446,23 @@ async fn certificate_admission_and_trusted_build_guards_work() {
         });
     });
 
+    // Roles alone cannot claim a private certificate source.
+    for caller in [&trusted, &admin_caller()] {
+        assert!(matches!(
+            svc.claim_certificate_job(
+                caller,
+                &ClaimCertificateInput {
+                    worker_id: "w-alice".into(),
+                    baseline_id: "base-v1".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await,
+            Err(DomainError::Forbidden(_))
+        ));
+    }
+
     // Draft worker without admission cannot claim certificate or module build.
     assert!(matches!(
         svc.claim_certificate_job(
@@ -474,45 +491,50 @@ async fn certificate_admission_and_trusted_build_guards_work() {
         Err(DomainError::Forbidden(_))
     ));
 
-    // basic-tier admission is insufficient for certificates; heavy tier succeeds.
     repo.seed_workers(|s| {
-        s.admissions.insert(
-            "tok_shared".into(),
-            WorkerAdmissionGrant {
-                token_hash: "tok_shared".into(),
-                member_id: "bob".into(),
-                worker_id: "w-bob".into(),
-                tier: "basic".into(),
-                baseline_id: "base-v1".into(),
-                expires_at: now + 600.0,
-            },
-        );
-        s.admissions.insert(
-            "tok_adv".into(),
-            WorkerAdmissionGrant {
-                token_hash: "tok_adv".into(),
-                member_id: "bob".into(),
-                worker_id: "w-bob".into(),
-                tier: "heavy".into(),
-                baseline_id: "base-v1".into(),
-                expires_at: now + 600.0,
-            },
-        );
+        for (token_hash, tier, member_id, worker_id, expires_at) in [
+            ("tok_shared", "basic", "bob", "w-bob", now + 600.0),
+            ("tok_adv", "heavy", "bob", "w-bob", now + 600.0),
+            ("tok_expired", "heavy", "bob", "w-bob", now),
+            ("tok_worker", "heavy", "bob", "w-other", now + 600.0),
+            ("tok_member", "heavy", "alice", "w-bob", now + 600.0),
+        ] {
+            s.admissions.insert(
+                token_hash.into(),
+                WorkerAdmissionGrant {
+                    token_hash: token_hash.into(),
+                    member_id: member_id.into(),
+                    worker_id: worker_id.into(),
+                    tier: tier.into(),
+                    baseline_id: "base-v1".into(),
+                    expires_at,
+                },
+            );
+        }
     });
-    assert!(matches!(
-        svc.claim_certificate_job(
-            &draft,
-            &ClaimCertificateInput {
-                worker_id: "w-bob".into(),
-                baseline_id: "base-v1".into(),
-                admission_token_hash: Some("tok_shared".into()),
-                ..Default::default()
-            },
-            now,
-        )
-        .await,
-        Err(DomainError::Forbidden(_))
-    ));
+    for (caller, token_hash, baseline_id) in [
+        (&draft, "tok_shared", "base-v1"),
+        (&draft, "tok_expired", "base-v1"),
+        (&draft, "tok_worker", "base-v1"),
+        (&draft, "tok_member", "base-v1"),
+        (&draft, "tok_adv", "base-other"),
+        (&admin_caller(), "tok_adv", "base-v1"),
+    ] {
+        assert!(matches!(
+            svc.claim_certificate_job(
+                caller,
+                &ClaimCertificateInput {
+                    worker_id: "w-bob".into(),
+                    baseline_id: baseline_id.into(),
+                    admission_token_hash: Some(token_hash.into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await,
+            Err(DomainError::Forbidden(_))
+        ));
+    }
 
     let cert = svc
         .claim_certificate_job(
@@ -690,4 +712,110 @@ fn classification_handles_oom_lean_diag_and_transport() {
     });
     assert_eq!(transport.execution_class, Some(ExecutionClass::Transport));
     assert!(transport.retryable);
+}
+
+#[tokio::test]
+async fn job_heartbeat_enforces_worker_ownership_and_metrics_render_includes_pool() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 6_000.0;
+    let alice = trusted_caller("alice");
+    let bob = draft_caller(Some("bob"));
+
+    svc.record_heartbeat(
+        &alice,
+        &heartbeat_req("w-own", "2.14.0", r#"{"protocol_version":2}"#),
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Another member cannot renew or complete Alice's worker leases.
+    assert!(matches!(
+        svc.heartbeat_verification_job(&bob, "vj_1", "w-own", 1, None, now + 5.0)
+            .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    assert!(matches!(
+        svc.heartbeat_module_build_job(&bob, "mb_1", "w-own", 1, None, now + 5.0)
+            .await,
+        Err(DomainError::Forbidden(_))
+    ));
+
+    // Certificate claim infers baseline_id from heavy admission grant when omitted.
+    svc.record_heartbeat(
+        &bob,
+        &heartbeat_req("w-bob-cert", "2.14.0", r#"{"protocol_version":2}"#),
+        now,
+    )
+    .await
+    .unwrap();
+    repo.seed_workers(|s| {
+        s.admissions.insert(
+            "tok_heavy_infer".into(),
+            WorkerAdmissionGrant {
+                token_hash: "tok_heavy_infer".into(),
+                member_id: "bob".into(),
+                worker_id: "w-bob-cert".into(),
+                tier: "heavy".into(),
+                baseline_id: "base-infer".into(),
+                expires_at: now + 600.0,
+            },
+        );
+        s.metrics = DbMetricsSnapshot {
+            verification_jobs: vec![VerificationJobBucket {
+                status: "QUEUED".into(),
+                memory_tier: "8g".into(),
+                count: 2,
+            }],
+            shared_sampling_total: 1.0,
+            ..Default::default()
+        };
+    });
+    repo.seed_queue(|q| {
+        q.certificate_jobs.push(MockCertificateJob {
+            task_id: "task-infer".into(),
+            merge_version: 1,
+            source_sha256: "abc".into(),
+            baseline_id: "base-infer".into(),
+            baseline_json: "{}".into(),
+            status: "QUEUED".into(),
+            created_at: now - 1.0,
+            ..Default::default()
+        });
+    });
+
+    let claimed = svc
+        .claim_certificate_job(
+            &bob,
+            &ClaimCertificateInput {
+                worker_id: "w-bob-cert".into(),
+                baseline_id: String::new(),
+                admission_token_hash: Some("tok_heavy_infer".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("baseline inferred from heavy admission");
+    assert_eq!(claimed.task_id, "task-infer");
+
+    let text = svc
+        .render_prometheus_metrics(
+            Some(&HostRuntimeMetrics {
+                db_pool_connections: 4,
+                db_pool_idle_connections: 3,
+                reclaim_leader_runs_total: 2,
+                http_requests_total: 11,
+                ..Default::default()
+            }),
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(text.contains("proofmesh_verification_jobs{memory_tier=\"8g\",status=\"QUEUED\"} 2\n"));
+    assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 2\n"));
+    assert!(text.contains("proofmesh_rust_db_pool_connections{state=\"active\"} 1\n"));
+    assert!(text.contains("proofmesh_rust_http_requests_total 11\n"));
 }

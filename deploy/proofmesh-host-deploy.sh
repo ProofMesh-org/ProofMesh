@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Forced-command receiver for ProofMesh Rust pm-host + worker.pyz staging deploys.
+# Installed at /usr/local/libexec/proofmesh-host-deploy (root:root, 0755) and invoked
+# via a locked-down sudoers wrapper from ~proofmesh-deploy/.ssh/authorized_keys.
+#
+# Expected stdin: tar.gz archive containing:
+#   bin/pm-host                 (x86_64 static ELF binary)
+#   bin/pm-host.sha256          ("<hex>  bin/pm-host" or "<hex>  pm-host")
+#   worker/worker.pyz
+#   worker/worker.pyz.sha256
+#   worker/worker-bundle.json
+#   proofmesh/                  (Python PG 16 schema/migrations package)
+set -euo pipefail
+
+BASE_DIR="/opt/proofmesh"
+BIN_DIR="${BASE_DIR}/bin"
+WORKER_RELEASES_DIR="${BASE_DIR}/worker/releases"
+LOCK_FILE="${BASE_DIR}/.deploy-host.lock"
+VENV_PYTHON="${BASE_DIR}/venv/bin/python"
+SERVER_ENV="/etc/proofmesh/server.env"
+SERVICE_NAME="pm-host.service"
+SERVICE_USER="proofmesh"
+SERVICE_GROUP="proofmesh"
+HEALTH_BIND="${PM_HOST_HEALTH_URL:-http://127.0.0.1:8788}"
+KEEP_RELEASES=5
+
+sha="${1:-${SSH_ORIGINAL_COMMAND:-}}"
+sha="$(printf '%s' "$sha" | tr -d ' \t\r\n')"
+if [[ ! "$sha" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+  echo "Rejected deploy: invalid release SHA '${sha}'" >&2
+  exit 1
+fi
+short_sha="${sha:0:12}"
+
+mkdir -p "$BIN_DIR" "$WORKER_RELEASES_DIR"
+exec 9>"$LOCK_FILE"
+flock -w 120 9
+
+stage="$(mktemp -d "${BASE_DIR}/.host-stage-${short_sha}-XXXXXX")"
+cleanup() {
+  rm -rf "$stage"
+}
+trap cleanup EXIT
+
+tar -xzf - -C "$stage" --no-same-owner --no-same-permissions
+
+# 1. Verify release archive contents and SHA-256 digests.
+for req in "bin/pm-host" "bin/pm-host.sha256" "worker/worker.pyz" "worker/worker.pyz.sha256" "worker/worker-bundle.json" "proofmesh/db.py"; do
+  if [ ! -f "${stage}/${req}" ]; then
+    echo "Rejected archive: missing ${req}" >&2
+    exit 1
+  fi
+done
+
+expected_bin_sha="$(awk '{print $1}' "${stage}/bin/pm-host.sha256")"
+actual_bin_sha="$(sha256sum "${stage}/bin/pm-host" | awk '{print $1}')"
+if [ -z "$expected_bin_sha" ] || [ "$expected_bin_sha" != "$actual_bin_sha" ]; then
+  echo "Rejected archive: pm-host sha256 mismatch" >&2
+  exit 1
+fi
+
+expected_worker_sha="$(awk '{print $1}' "${stage}/worker/worker.pyz.sha256")"
+actual_worker_sha="$(sha256sum "${stage}/worker/worker.pyz" | awk '{print $1}')"
+if [ -z "$expected_worker_sha" ] || [ "$expected_worker_sha" != "$actual_worker_sha" ]; then
+  echo "Rejected archive: worker.pyz sha256 mismatch" >&2
+  exit 1
+fi
+
+chmod 0755 "${stage}/bin/pm-host"
+chmod -R a+rX "${stage}/proofmesh" "${stage}/worker"
+chmod 0755 "$stage"
+
+echo "==> Pre-switch check: worker.pyz self-check..."
+worker_ver="$("$VENV_PYTHON" -I "${stage}/worker/worker.pyz" --version)"
+echo "    worker.pyz version=${worker_ver}"
+
+# 2. Run idempotent PostgreSQL 16 schema/migration check before switching pm-host.
+echo "==> Pre-switch check: PostgreSQL 16 schema/migrations (proofmesh db-init)..."
+if [ ! -f "$SERVER_ENV" ]; then
+  echo "Missing ${SERVER_ENV}; cannot run db-init" >&2
+  exit 1
+fi
+su -s /bin/bash "$SERVICE_USER" -c "set -a; source '${SERVER_ENV}'; set +a; PYTHONPATH='${stage}' '${VENV_PYTHON}' -m proofmesh.cli db-init"
+
+# 3. Install binary and worker artifacts atomically (never touch /opt/proofmesh/current fallback).
+ts="$(date -u +%Y%m%dT%H%M%SZ)"
+prev_bin="$(readlink -f "${BIN_DIR}/pm-host" 2>/dev/null || true)"
+target_bin="${BIN_DIR}/pm-host-${short_sha}-${ts}"
+install -o root -g "$SERVICE_GROUP" -m 0755 "${stage}/bin/pm-host" "$target_bin"
+
+worker_target="${WORKER_RELEASES_DIR}/${short_sha}-${ts}"
+mkdir -p "$worker_target"
+install -o root -g "$SERVICE_GROUP" -m 0644 "${stage}/worker/worker.pyz" "${worker_target}/worker.pyz"
+install -o root -g "$SERVICE_GROUP" -m 0644 "${stage}/worker/worker.pyz.sha256" "${worker_target}/worker.pyz.sha256"
+install -o root -g "$SERVICE_GROUP" -m 0644 "${stage}/worker/worker-bundle.json" "${worker_target}/worker-bundle.json"
+chown -R root:"$SERVICE_GROUP" "$worker_target"
+chmod 0755 "$worker_target"
+
+echo "==> Switching ${BIN_DIR}/pm-host -> ${target_bin} (prev: ${prev_bin:-none})"
+ln -sfn "$target_bin" "${BIN_DIR}/.pm-host.next"
+mv -Tf "${BIN_DIR}/.pm-host.next" "${BIN_DIR}/pm-host"
+
+# 4. Restart pm-host.service and verify loopback health, rolling back automatically on failure.
+echo "==> Restarting ${SERVICE_NAME}..."
+rollback() {
+  echo "ERROR: ${SERVICE_NAME} failed health check; rolling back to ${prev_bin:-none}" >&2
+  journalctl -u "$SERVICE_NAME" -n 30 --no-pager >&2 || true
+  if [ -n "$prev_bin" ] && [ -x "$prev_bin" ]; then
+    ln -sfn "$prev_bin" "${BIN_DIR}/.pm-host.rollback"
+    mv -Tf "${BIN_DIR}/.pm-host.rollback" "${BIN_DIR}/pm-host"
+    systemctl restart "$SERVICE_NAME" || true
+  fi
+  rm -f "$target_bin"
+  rm -rf "$worker_target"
+  exit 1
+}
+
+if ! systemctl restart "$SERVICE_NAME"; then
+  rollback
+fi
+
+healthy=0
+for _ in $(seq 1 20); do
+  if curl -fsS --max-time 3 "${HEALTH_BIND}/api/runtime" >/dev/null 2>&1 \
+     && curl -fsS --max-time 3 "${HEALTH_BIND}/api/cluster/live?public=1" >/dev/null 2>&1; then
+    healthy=1
+    break
+  fi
+  sleep 1
+done
+
+if [ "$healthy" -ne 1 ]; then
+  rollback
+fi
+
+# Commit worker symlink and release markers only after pm-host passes health check.
+ln -sfn "$worker_target" "${BASE_DIR}/worker/.current.next"
+mv -Tf "${BASE_DIR}/worker/.current.next" "${BASE_DIR}/worker/current"
+
+if [ -n "$prev_bin" ] && [ "$prev_bin" != "$target_bin" ] && [ -x "$prev_bin" ]; then
+  ln -sfn "$prev_bin" "${BIN_DIR}/.pm-host.prev.next"
+  mv -Tf "${BIN_DIR}/.pm-host.prev.next" "${BIN_DIR}/pm-host.previous"
+fi
+printf 'sha=%s\ndeployed_at=%s\nbinary=%s\nworker=%s\n' "$sha" "$ts" "$target_bin" "$worker_target" > "${BIN_DIR}/pm-host.release"
+chmod 0644 "${BIN_DIR}/pm-host.release"
+
+# 5. Prune old binaries and worker releases while protecting current & previous.
+curr_bin="$(readlink -f "${BIN_DIR}/pm-host" 2>/dev/null || true)"
+prev_bin_real="$(readlink -f "${BIN_DIR}/pm-host.previous" 2>/dev/null || true)"
+count=0
+while IFS= read -r bin_file; do
+  [ -z "$bin_file" ] && continue
+  count=$((count + 1))
+  if [ "$count" -gt "$KEEP_RELEASES" ] && [ "$bin_file" != "$curr_bin" ] && [ "$bin_file" != "$prev_bin_real" ]; then
+    echo "==> Pruning old binary: ${bin_file}"
+    rm -f "$bin_file"
+  fi
+done < <(ls -1t "${BIN_DIR}"/pm-host-* 2>/dev/null || true)
+
+curr_worker="$(readlink -f "${BASE_DIR}/worker/current" 2>/dev/null || true)"
+count=0
+while IFS= read -r dir; do
+  [ -z "$dir" ] && continue
+  count=$((count + 1))
+  if [ "$count" -gt "$KEEP_RELEASES" ] && [ "$dir" != "$curr_worker" ]; then
+    echo "==> Pruning old worker release: ${dir}"
+    rm -rf "$dir"
+  fi
+done < <(ls -1dt "${WORKER_RELEASES_DIR}"/* 2>/dev/null || true)
+
+echo "DEPLOY_OK sha=${sha} binary=${target_bin} worker=${worker_ver}"

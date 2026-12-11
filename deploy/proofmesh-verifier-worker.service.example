@@ -11,7 +11,7 @@ StateDirectory=proofmesh-verifier
 # Docker resolves L2 bind mounts in the daemon namespace, outside PrivateTmp.
 Environment=TMPDIR=/var/lib/proofmesh-verifier
 EnvironmentFile=/etc/proofmesh/verifier.env
-ExecStart=/opt/proofmesh/venv/bin/proofmesh verifier-worker --url ${PROOFMESH_URL} --backend lean
+ExecStart=/opt/proofmesh/venv/bin/proofmesh verifier-worker --url ${PROOFMESH_URL}
 Restart=on-failure
 RestartSec=5
 UMask=0077

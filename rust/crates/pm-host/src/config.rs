@@ -25,6 +25,12 @@ pub(crate) const DEFAULT_PG_MAX_CONNECTIONS: u32 = 8;
 /// snapshots are reused for this long.
 pub(crate) const DEFAULT_PUBLIC_LIVE_CACHE_SECS: u64 = 2;
 pub(crate) const DEFAULT_L1_SANDBOX: &str = "remote";
+pub(crate) const DEFAULT_BACKEND: &str = "lean";
+pub(crate) const DEFAULT_RECLAIM_INTERVAL_SECS: u64 = 5;
+pub(crate) const DEFAULT_QUEUE_POLL_MS: u64 = 1000;
+pub(crate) const DEFAULT_WORKER_STALE_SECS: u64 = 90;
+pub(crate) const DEFAULT_JOB_LEASE_TTL_SECS: u64 = 60;
+pub(crate) const DEFAULT_MCP_LEASE_TTL_SECS: u64 = 1800;
 
 /// A static member credential declared on the command line/environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +55,7 @@ pub struct HostConfig {
     pub bind: SocketAddr,
     pub database_url: Option<String>,
     pub fallback_upstream: Option<String>,
+    pub trust_proxy_hops: usize,
     pub routes: BTreeSet<RouteGroup>,
     pub timeout: Duration,
     /// Router deadline for forwarded requests; `None` means no router deadline.
@@ -69,6 +76,16 @@ pub struct HostConfig {
     pub pg_schema: Option<String>,
     pub pg_max_connections: u32,
     pub pg_statement_timeout: Option<Duration>,
+    pub backend: String,
+    pub reclaim_interval: Duration,
+    pub queue_poll_interval: Duration,
+    pub background_tasks: bool,
+    pub worker_stale_window: Duration,
+    pub job_lease_ttl: Duration,
+    pub mcp_fallback_all: bool,
+    pub mcp_lease_ttl: Duration,
+    pub max_active_leases_per_member: Option<i64>,
+    pub planner_can_create_tasks: bool,
 }
 
 impl HostConfig {
@@ -109,6 +126,15 @@ impl HostConfig {
                 ));
             }
         }
+
+        let trust_proxy_hops = lookup("PROOFMESH_TRUST_PROXY_HOPS")
+            .map(|raw| {
+                raw.parse::<usize>().map_err(|_| {
+                    "PROOFMESH_TRUST_PROXY_HOPS must be a nonnegative integer".to_string()
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
 
         let timeout_secs = match lookup("PROOFMESH_RUST_TIMEOUT_SECS") {
             Some(raw) => raw
@@ -176,7 +202,7 @@ impl HostConfig {
             }
             (Some(raw), None) => parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)?,
             (None, Some(raw)) => parse_routes(&raw, "PROOFMESH_RUST_TAKEOVER", true)?,
-            (None, None) => RouteGroup::ALL.into_iter().collect(),
+            (None, None) => RouteGroup::PHASE_ONE.into_iter().collect(),
         };
 
         let allow_unwired = flag(&lookup, "PROOFMESH_RUST_ALLOW_UNWIRED");
@@ -235,6 +261,142 @@ impl HostConfig {
             }
             None => None,
         };
+        let backend = match lookup("PROOFMESH_RUST_BACKEND")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => {
+                if !matches!(value.as_str(), "lean" | "mock") {
+                    return Err(format!(
+                        "invalid PROOFMESH_RUST_BACKEND {value:?}; expected lean or mock"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_BACKEND.to_string(),
+        };
+        let reclaim_interval_secs = match lookup("PROOFMESH_RUST_RECLAIM_INTERVAL_SECS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_RECLAIM_INTERVAL_SECS {raw:?}: {error}")
+                })?;
+                if !(1..=300).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_RECLAIM_INTERVAL_SECS {raw:?} must be between 1 and 300"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_RECLAIM_INTERVAL_SECS,
+        };
+        let queue_poll_ms = match lookup("PROOFMESH_RUST_QUEUE_POLL_MS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_QUEUE_POLL_MS {raw:?}: {error}")
+                })?;
+                if !(50..=30_000).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_QUEUE_POLL_MS {raw:?} must be between 50 and 30000"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_QUEUE_POLL_MS,
+        };
+        let worker_stale_secs = match lookup("PROOFMESH_RUST_WORKER_STALE_SECS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_WORKER_STALE_SECS {raw:?}: {error}")
+                })?;
+                if !(1..=3600).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_WORKER_STALE_SECS {raw:?} must be between 1 and 3600"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_WORKER_STALE_SECS,
+        };
+        let job_lease_ttl_secs = match lookup("PROOFMESH_RUST_JOB_LEASE_TTL_SECS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_JOB_LEASE_TTL_SECS {raw:?}: {error}")
+                })?;
+                if !(1..=3600).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_JOB_LEASE_TTL_SECS {raw:?} must be between 1 and 3600"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_JOB_LEASE_TTL_SECS,
+        };
+        let mcp_fallback_all = flag(&lookup, "PROOFMESH_RUST_MCP_FALLBACK_ALL");
+        let mcp_lease_ttl_secs = match lookup("PROOFMESH_RUST_MCP_LEASE_TTL_SECS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_MCP_LEASE_TTL_SECS {raw:?}: {error}")
+                })?;
+                if !(60..=86_400).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_MCP_LEASE_TTL_SECS {raw:?} must be between 60 and 86400"
+                    ));
+                }
+                value
+            }
+            None => DEFAULT_MCP_LEASE_TTL_SECS,
+        };
+        let max_active_leases_per_member =
+            match lookup("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                Some(raw) => {
+                    let value = raw.parse::<i64>().map_err(|error| {
+                        format!(
+                            "invalid PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER {raw:?}: {error}"
+                        )
+                    })?;
+                    if value <= 0 {
+                        return Err(
+                        "PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER must be a positive integer"
+                            .into(),
+                    );
+                    }
+                    Some(value)
+                }
+                None => None,
+            };
+        let planner_can_create_tasks = match lookup("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS")
+            .map(|value| value.trim().to_lowercase())
+        {
+            None => true,
+            Some(value) => match value.as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    return Err(format!(
+                        "invalid PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS {value:?}; \
+                         expected 1/0, true/false, yes/no or on/off"
+                    ))
+                }
+            },
+        };
+        let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
+            .map(|value| value.trim().to_lowercase())
+        {
+            None => database_url.is_some() && routes.contains(&RouteGroup::Verifiers),
+            Some(value) => match value.as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    return Err(format!(
+                        "invalid PROOFMESH_RUST_BACKGROUND_TASKS {value:?}; \
+                         expected 1/0, true/false, yes/no or on/off"
+                    ))
+                }
+            },
+        };
         // A database deployment can authenticate member tokens and GitHub
         // sessions enrolled in PostgreSQL, so static credentials are optional
         // there. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database has no
@@ -256,6 +418,7 @@ impl HostConfig {
             bind,
             database_url,
             fallback_upstream,
+            trust_proxy_hops,
             routes,
             timeout: Duration::from_secs(timeout_secs),
             fallback_timeout,
@@ -289,6 +452,16 @@ impl HostConfig {
             pg_schema,
             pg_max_connections,
             pg_statement_timeout,
+            backend,
+            reclaim_interval: Duration::from_secs(reclaim_interval_secs),
+            queue_poll_interval: Duration::from_millis(queue_poll_ms),
+            background_tasks,
+            worker_stale_window: Duration::from_secs(worker_stale_secs),
+            job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
+            mcp_fallback_all,
+            mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
+            max_active_leases_per_member,
+            planner_can_create_tasks,
         })
     }
 }
@@ -718,7 +891,7 @@ pub(crate) fn runtime_info(config: &HostConfig) -> RuntimeInfo {
         version: HOST_VERSION.to_string(),
         api_mode: "headless".to_string(),
         database_backend: "postgresql".to_string(),
-        backend: "lean".to_string(),
+        backend: config.backend.clone(),
         verifier_mode: "remote".to_string(),
         public_dashboard: config.public_dashboard,
         auth_required: true,

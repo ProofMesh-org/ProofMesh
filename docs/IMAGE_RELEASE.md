@@ -1,19 +1,17 @@
 # Verifier 镜像发布
 
-> **状态（2026-12-10）**：A1/A2（容器即沙箱）正在推进，`dev` 当前仍是本文描述的
-> “镜像 digest 进入 Worker argv”形态；A1/A2 落地后 Worker 直接在 `basic`/`heavy`
-> 镜像内运行，启动参数改为 `--tier`，`runtime.images` 只保留为元数据。下方“digest
-> 回填”是**过渡期**操作；A1/A2 后的目标契约见文末。
+> 本文以 `dev` 上已落地的 A1/A2（容器即沙箱）为准。Worker 直接在 `basic` 或
+> `heavy` 验证镜像内运行，`--tier` 指定档位，镜像 digest 保存在 `runtime.images` 元数据中。
 
-本文只讲**镜像负责人**这条线：谁构建、怎么触发、产出什么、digest 怎么回填。角色与准入语义见[运维与部署](OPERATIONS_AND_DEPLOYMENT.md)，Worker 打包见 `scripts/build_worker.py`。
+本文说明怎样构建和发布镜像，以及怎样把发布产物交接给 Worker 与 Host 运维。
 
 ## 分工
 
 | 角色 | 负责 |
 | :--- | :--- |
 | 镜像负责人（人或 CI） | 构建 `basic` / `heavy` 两档镜像，推送 GHCR，给出 manifest list 与每架构 digest，产出 baseline 三元组、`runtime.json` 与准入策略 |
-| Worker 发布方 | `python scripts/build_worker.py --runtime-json <runtime.json>` 把 digest 注入 `worker-bundle.json` 的 `runtime` 与 `argv`，不再手改镜像摘要 (#301) |
-| Host 运维 | 用生成的 `admission-policy.json` 启动 `proofmesh serve --verifier-mode remote --verifier-admission-policy <policy>` |
+| Worker 发布方 | 用 `python scripts/build_worker.py --runtime-json <runtime.json>` 生成 `worker.pyz` 和 `worker-bundle.json`，在清单的 `runtime` 中保存交接元数据 |
+| Host 运维 | 用 [Rust Host 的 systemd 单元](../deploy/pm-host.service.example)和[环境变量模板](../deploy/pm-host.env.example)部署 `pm-host` |
 
 两档镜像来自同一份 `deploy/Dockerfile.verifier`：
 
@@ -22,10 +20,13 @@
 
 ## 触发
 
+GitHub [要求默认分支包含此工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)才能手动触发。`--ref dev` 选择本仓的工作流版本。
+将示例中的 `project_ref` 和社区目标换成要构建的值。
+
 ```sh
-gh workflow run images.yml \
+gh workflow run images.yml --ref dev \
   -f project_repo=CGandGameEngineLearner/goldbach-proofs \
-  -f project_ref=<分支|tag|commit> \
+  -f 'project_ref=<分支|tag|commit>' \
   -f context_subdir=lean \
   -f baseline_kind=goldbach \
   -f probes=project=Mathlib \
@@ -34,7 +35,7 @@ gh workflow run images.yml \
   -f publish=true
 ```
 
-- `baseline_kind=goldbach` 构建官方目标，`baseline_kind=project` 构建普通 Lake 项目；**两种模式产出的准入策略形状完全相同**（`project_revision` + `probes`），因为 Host 只接受这一种。`-f probes=name=Import[,Import]`（分号分隔多组）至少给一组。
+- `baseline_kind=goldbach` 构建官方目标，`baseline_kind=project` 构建普通 Lake 项目。两种模式生成相同的准入策略字段，`baseline.project_revision` 记录构建使用的项目提交。用 `-f probes=name=Import[,Import]` 至少给一组探针，多组用分号分隔。
 - `publish=false` 只构建不推送，`heavy-merge` 与 `manifest` 作业会跳过——dry run 用来验证 arm64/QEMU 与上下文，不产出可引用的 digest。
 - 工作流**没有** push / 定时触发：一次完整运行要为两个架构各下载一次 Lean 发行包并编译项目，发布必须是显式动作。
 
@@ -49,7 +50,7 @@ gh workflow run images.yml \
 
 约定：
 
-- 不使用 `latest`；服务端与 Worker 只引用 `name@sha256:<digest>`。`proofmesh/admission.py` 的镜像正则只接受**小写**路径 + digest，`github.repository_owner` 里有大写时工作流会先转小写。
+- 部署时用 `name@sha256:<digest>` 固定镜像。交接生成器 `scripts/image_manifest.py` 要求镜像引用使用小写路径和摘要，工作流会先将 `github.repository_owner` 转成小写。
 - **tag 带 `build_key`**：`build_key = sha256(project_revision + dockerfile_sha256 + context_subdir + community_targets + baseline_kind + runtime_tier + prewarmed_modules)[:8]`。凡是会改变镜像内容的输入都进 tag，**包括本次运行所用的 `deploy/Dockerfile.verifier` 指纹**：两个 ProofMesh ref 可以在外部项目同一 commit 上并行发布，各自带着不同的构建定义，build_key 不同即 tag 不同，不会互相覆盖。
 - `manifest` 作业只用 `needs.*.outputs.digest` 组装不可变引用，从不使用 tag。
 - **heavy 的合并与读取都按 digest**：每个架构的 `docker/build-push-action` 输出 `digest`，作业把它写进 `digest-<arch>.txt` 并上传 artifact `heavy-digest-<arch>`；`heavy-merge` 下载后用 `sha256:[0-9a-f]{64}` 校验格式，再 `imagetools create -t <merged_tag> <image>@<amd64> <image>@<arm64>`，合并出的清单 digest 从 `--metadata-file` 读取而不是回读 tag，per-arch 也按 `<image>@<merged_digest>` 读取。任一 digest 缺失或格式非法即失败。
@@ -58,27 +59,28 @@ gh workflow run images.yml \
 - heavy 的每架构 tag 是构建中间物，稳定引用请用合并后的清单。两个架构的预热产物各自构建，不跨架构复用（DAEMON-9）。
 - **只发布 Dockerfile 钉住的 Lean 版本**：`context` 作业会比对项目 `lean-toolchain` 与 `deploy/Dockerfile.verifier` 的 `ARG LEAN_VERSION`，不一致立即失败并提示要先改 ARG 与双架构摘要。不做静默降级。
 
-## digest 回填
+## 镜像和 Worker 制品交接
 
-1. Worker bundle：
+1. 构建 Worker 制品。
 
    ```sh
    python scripts/build_worker.py --out dist/worker --runtime-json dist/image/runtime.json
    ```
 
-   `worker-bundle.json` 的 `argv` 会自动带上 `--backend lean` 与 `--tier <basic|heavy>`；镜像 digest 留在 `runtime.images` 元数据里，**不再进 argv**（Worker 本身就运行在该镜像内）。旧 `--l1-image`/`--l2-image` 仅在兼容窗口内接受并打 deprecation 警告。
+   `worker-bundle.json` 的 `argv` 会自动带上 `--tier <basic|heavy>`（Lean 是默认后端，argv 里不再出现后端参数）；镜像 digest 留在 `runtime.images` 元数据里，**不再进 argv**（Worker 本身就运行在该镜像内）。旧 `--l1-image`/`--l2-image` 仅在兼容窗口内接受并打 deprecation 警告。
 
-2. Host 准入策略：
+2. Worker 本地准入策略。生成的 `admission-policy.json` 包含 `baseline`、`probes`
+   和 `session_seconds`。需要构建缺失模块的 Worker 可以用
+   `--policy dist/image/admission-policy.json` 加载该文件，也可以设置
+   `PROOFMESH_WORKER_BASELINE_POLICY` 指向容器内可读的策略路径。生成器用
+   `baseline` 和 `probes` 计算 `baseline_id`，用来核对 Worker 加载的基线与交接材料是否一致。
 
-   ```sh
-   proofmesh serve --verifier-mode remote --verifier-admission-policy dist/image/admission-policy.json
-   ```
+3. Rust Host 部署。按 [README 的运行引擎步骤](../README.md#运行引擎)初始化数据库并启动
+   `pm-host`。systemd 部署可参考[环境变量模板](../deploy/pm-host.env.example)，其中
+   `PROOFMESH_RUST_L1_SANDBOX=remote` 选择远程验证，Worker 使用上一步的本地策略。
 
-   `baseline_id` 由脚本按与 Host 完全相同的指纹算出：哈希 `{"baseline","probes"}`。改 baseline 或 probes 会换 id，已登记的 Worker 必须按新策略重新准入。
-
-3. Worker 侧要按同一份策略构建模块时，启动参数是 `--baseline-policy dist/image/admission-policy.json`（等价环境变量 `PROOFMESH_WORKER_BASELINE_POLICY`）；不传这个策略，Worker 不会构建缺失模块。
-
-4. 预热模块随镜像发布，不再进策略：heavy 档的额外产物由 `-f prewarmed_modules=MODULE@sha256,...` 填进构建上下文，Host 侧只按 Worker 心跳上报的本地构建清单授权。留空合法，heavy 档只是没有额外预热模块。
+4. 预热模块随镜像发布。heavy 档的额外产物由
+   `-f prewarmed_modules=MODULE@sha256,...` 填进构建上下文。留空时 heavy 档仍可发布。
 
 ## 本地能验证什么
 
@@ -89,8 +91,8 @@ python scripts/check_verifier_image.py
 # BuildKit 语法/结构 lint，不构建
 docker buildx build --call=check -f deploy/Dockerfile.verifier --build-context prewarmed=/tmp/empty .
 
-# 交接文件生成与契约（含与 Host 的 baseline_id 一致性、与 build_worker 的联动）
-pytest -q tests/test_image_release.py
+# Worker 打包、档位校验与镜像摘要元数据
+pytest -q tests/test_worker_bundle.py
 ```
 
 ## 只能在 CI / 真机上验证的部分
@@ -99,7 +101,6 @@ pytest -q tests/test_image_release.py
 - **GHCR 推送与可见性**：`packages: write`、包是否公开、匿名 `docker pull` 是否可用。
 - **真实 Lean 项目上下文**：`lake-manifest.json`、`GRH` / `checklemma` / `COMMUNITY_TARGETS` 里的目标是否真实存在。
 - **heavy 预热树**：日志里的 `du -sh prewarmed` 必须非空；为空说明 `basic` 阶段没有产出 `.lake/build/lib/lean/`。
-- 本工作流尚未在 GitHub 上实跑过，第一次运行请按上面的 dry run → 单架构 → 双架构顺序推进。
 
 ## 常见失败
 
@@ -111,7 +112,7 @@ pytest -q tests/test_image_release.py
 | `the basic stage did not produce .lake/build/lib/lean` | 项目没有可构建目标，或 `lake build` 被跳过 |
 | arm64 构建超时 / exec format error | 未启用 QEMU，或缓存下载链路受限 |
 | GHCR 403 / 404 | token 缺 `packages: write`，或镜像路径含大写 |
-| `baseline_id` 与 Host 不一致 | 策略里的 baseline/probes 与生成时不同（改过 probe 列表或 manifest sha） |
+| Worker 策略计算出的 `baseline_id` 与 `runtime.json` 不一致 | 核对 `baseline`、`probes`，以及两个文件是否来自同一次发布 |
 | heavy 镜像发布了但 Worker 只拿到 basic 授权 | Worker 上报的是 `--tier basic`，或没有通过 heavy 档的策略探针 / L2 预检 / 整题证书探针；策略里已没有按镜像或按 Worker 的白名单 |
 
 ## 与工具链单一真相源的关系
@@ -119,10 +120,9 @@ pytest -q tests/test_image_release.py
 Lean 版本与资产摘要仍由 `deploy/Dockerfile.verifier` 的 `LEAN_VERSION` / `LEAN_SHA256` / `LEAN_ARM64_SHA256` 三个 `ARG` 决定；REF-1 会把它们的取值钉到 `proofmesh/toolchain.py` 上，因此升级 Lean 版本时必须同时改三处（单一真相源 + Dockerfile + 工作流的版本 tag 会自动跟随 `lean-toolchain`）。
 
 
-## A1/A2 后的目标契约（容器即沙箱）
+## A1/A2 的当前契约（容器即沙箱）
 
-A1/A2 合入后，Worker 不再在宿主机上用 Docker 启动兄弟容器，而是直接运行在
-`basic` / `heavy` 验证镜像内：
+Worker 在 `basic` 或 `heavy` 验证镜像内直接运行 Lean：
 
 ```text
 Host（控制面）
@@ -132,22 +132,15 @@ Host（控制面）
 
 因此：
 
-- Worker 启动参数变为：
+- Worker 的主要启动参数：
 
   ```text
-  --url / --token-file / --backend / --tier basic|heavy
+  --url / --token-file / --tier basic|heavy
   ```
 
-  不再注入 `--l1-image` / `--l2-image` / `--admission shared`。
-
-- `runtime.json` 的 `images` 保留为**元数据**，表示该 Worker 来自哪个镜像/baseline；
-  `scripts/build_worker.py` 不再把它注入 `argv`。
-- `--l1-image` / `--l2-image` 保留 1 个 release 的 deprecation warning，之后移除。
-- 准入策略收敛为 `baseline` + `probes` + `images`；`image_profiles` /
-  `worker_bindings` 等旧字段保留 1 个 release 的“接受并忽略 + warning”窗口。
-- `--admission` 由三档改为布尔，`--tier` 由 Worker 自报、Host 编译探针验真。
-- `worker-bundle.json` 暂保持 `schema: 1`；后续与生成器一起升 `schema: 2`（带
-  `tier` / `baseline`）。
-
-在 A1/A2 合入前，本文上面的 digest 回填步骤仍然有效；合入后以 A1/A2 PR 和
-`docs/IMAGE_RELEASE.md` 的更新为准。
+- `--admission` 是布尔开关，`--tier` 接受 `basic` 或 `heavy`。
+- 兼容期内，Worker 仍接受旧的 `--l1-image`、`--l2-image`，策略读取器仍接受
+  `images`、`image_profiles`、`worker_bindings` 等旧字段。这些值会被忽略并打印弃用提示。
+- 生成的 `worker-bundle.json` 使用 `schema: 1`，`runtime` 保存交接的元数据。
+  [ProofMesh Client](https://github.com/ProofMesh-org/proofmesh-client) 读取该清单，
+  使用其中的 `argv` 启动 Worker。

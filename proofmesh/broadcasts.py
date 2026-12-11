@@ -1,6 +1,8 @@
 """Durable global notices and scheduler policy. Times are Unix seconds."""
 import time
 
+HANDOFF_GRACE_SECONDS = 300
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS global_notices (
@@ -148,7 +150,6 @@ def apply_grace(conn, now):
     state = policy(conn, now)
     if state["deadline"] is None:
         return
-    from .exploration import HANDOFF_GRACE_SECONDS
     cutoff = state["deadline"] + HANDOFF_GRACE_SECONDS
     conn.execute("""UPDATE exploration_grants SET handoff_until=?
         WHERE handoff_until>? AND (work_id,epoch) IN (

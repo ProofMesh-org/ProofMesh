@@ -1,6 +1,10 @@
 //! In-memory `MockNodeWriteRepo` implementing Phase 3 `NodeWriteRepository`
 //! for zero-DB unit testing in `pm-service::mcp` and `pm-service::proof`.
 
+use crate::repo::{
+    is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
+    is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
+};
 use crate::{DataError, NodeWriteRepository};
 use async_trait::async_trait;
 use pm_domain::*;
@@ -15,6 +19,7 @@ pub struct MockProofTask {
     pub status: String,
     pub dispatch_enabled: bool,
     pub priority: i32,
+    pub merge_version: i32,
     pub tags: Vec<String>,
 }
 
@@ -25,6 +30,7 @@ impl Default for MockProofTask {
             status: "ACTIVE".into(),
             dispatch_enabled: true,
             priority: 10,
+            merge_version: 0,
             tags: Vec::new(),
         }
     }
@@ -45,6 +51,9 @@ pub struct MockProofNode {
     pub claimed_by: Option<String>,
     pub lease_expires_at: Option<f64>,
     pub initial_activity_deadline_at: Option<f64>,
+    pub session_deadline_at: Option<f64>,
+    pub max_verify_attempts: Option<i32>,
+    pub verify_attempts_used: i32,
     pub draft_checkpoint: Option<String>,
     pub planner_guidance: String,
     pub difficulty: String,
@@ -69,6 +78,9 @@ impl Default for MockProofNode {
             claimed_by: None,
             lease_expires_at: None,
             initial_activity_deadline_at: None,
+            session_deadline_at: None,
+            max_verify_attempts: None,
+            verify_attempts_used: 0,
             draft_checkpoint: None,
             planner_guidance: String::new(),
             difficulty: "normal".into(),
@@ -79,10 +91,31 @@ impl Default for MockProofNode {
     }
 }
 
+/// In-memory settled worker verification job row mirroring `verification_jobs`.
+#[derive(Debug, Clone, Default)]
+pub struct MockWorkerJob {
+    pub operation: String,
+    pub member_id: String,
+    pub agent_id: String,
+    pub node_id: String,
+    pub lease_epoch: i32,
+    pub submission_id: String,
+    pub request_digest: String,
+    pub status: String,
+    pub execution_class: Option<String>,
+    pub result_json: String,
+}
+
 #[derive(Debug, Default)]
 pub struct MockNodeWriteState {
     pub tasks: BTreeMap<String, MockProofTask>,
     pub nodes: BTreeMap<String, MockProofNode>,
+    pub shared_edges: BTreeSet<(String, String, String)>,
+    pub public_jobs: BTreeMap<String, (String, PublicVerificationJobRecord)>,
+    /// Auxiliary metadata per `job_id`: `(member_id, agent_id, request_json, seq)`.
+    pub public_job_meta: BTreeMap<String, (String, String, Option<String>, u64)>,
+    pub worker_jobs: Vec<MockWorkerJob>,
+    pub prover_instances: BTreeMap<String, bool>,
     pub schedule: SchedulePolicyRecord,
     pub receipts: BTreeMap<SubmissionReceiptKey, (String, String)>,
     pub notes: Vec<TaskNoteRecord>,
@@ -90,6 +123,7 @@ pub struct MockNodeWriteState {
     pub failures: Vec<(i64, ReportFailureRequest)>,
     pub next_note_id: i64,
     pub next_failure_id: i64,
+    pub next_job_seq: u64,
     pub fault: Option<DataError>,
 }
 
@@ -151,6 +185,77 @@ impl MockNodeWriteRepo {
                 .get(dep_id)
                 .is_some_and(|d| matches!(d.status.as_str(), "VERIFIED" | "DECOMPOSED"))
         })
+    }
+
+    fn node_budget_snapshot(n: &MockProofNode) -> NodeBudgetSnapshot {
+        NodeBudgetSnapshot {
+            status: n.status.clone(),
+            claimed_by: n.claimed_by.clone(),
+            lease_epoch: n.lease_epoch,
+            lease_expires_at: n.lease_expires_at,
+            session_deadline_at: n.session_deadline_at,
+            verify_attempts_used: n.verify_attempts_used,
+            max_verify_attempts: n.max_verify_attempts,
+        }
+    }
+
+    fn sync_mock_terminal(state: &mut MockNodeWriteState, job_id: &str, now: f64) {
+        let Some((digest, rec)) = state.public_jobs.get(job_id).cloned() else {
+            return;
+        };
+        if !is_awaiting_worker(&rec.status, rec.result_json.as_deref()) {
+            return;
+        }
+        let Some(parked_raw) = rec.result_json.as_deref() else {
+            return;
+        };
+        let (member_id, agent_id) = state
+            .public_job_meta
+            .get(job_id)
+            .map(|(m, a, _, _)| (m.clone(), a.clone()))
+            .unwrap_or_default();
+        let Some(worker) = state
+            .worker_jobs
+            .iter()
+            .rev()
+            .find(|w| {
+                w.operation == rec.operation
+                    && w.member_id == member_id
+                    && w.agent_id == agent_id
+                    && w.node_id == rec.node_id
+                    && w.lease_epoch == rec.lease_epoch
+                    && w.submission_id == rec.submission_id
+                    && w.request_digest == digest
+                    && matches!(w.status.as_str(), "DONE" | "FAILED" | "EXPIRED")
+                    && !w.result_json.is_empty()
+            })
+            .map(|w| WorkerJobVerdict {
+                status: w.status.clone(),
+                execution_class: w.execution_class.clone(),
+                result_json: w.result_json.clone(),
+            })
+        else {
+            return;
+        };
+        let node_snap = state
+            .nodes
+            .get(&rec.node_id)
+            .map(Self::node_budget_snapshot);
+        if let Some((updated_json, _)) = merge_settled_worker_verdict(
+            parked_raw,
+            &worker,
+            &agent_id,
+            rec.lease_epoch,
+            node_snap.as_ref(),
+            now,
+        ) {
+            if let Some((_, entry)) = state.public_jobs.get_mut(job_id) {
+                if entry.status == "FAILED" && entry.result_json.as_deref() == Some(parked_raw) {
+                    entry.result_json = Some(updated_json);
+                    entry.pending = false;
+                }
+            }
+        }
     }
 
     fn to_claimed(n: &MockProofNode) -> ClaimedNodeLease {
@@ -686,6 +791,641 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                     claimed_by: n.claimed_by.clone(),
                 })
                 .collect())
+        })
+    }
+
+    async fn enqueue_verification_job(
+        &self,
+        req: &EnqueueVerificationJobRequest,
+    ) -> Result<PublicVerificationJobRecord, DataError> {
+        if !matches!(req.operation.as_str(), "verify_draft" | "submit_proof") {
+            return Err(DataError::Conflict(
+                "operation must be verify_draft or submit_proof".into(),
+            ));
+        }
+        self.with_state(|state| {
+            let node = state
+                .nodes
+                .get(&req.node_id)
+                .ok_or_else(|| DataError::NotFound(format!("node {}", req.node_id)))?
+                .clone();
+
+            let lease_is_active = |epoch: i32| {
+                node.status == "LEASED"
+                    && node.claimed_by.as_deref() == Some(req.agent_id.as_str())
+                    && node.lease_expires_at.is_some_and(|exp| exp > req.now)
+                    && epoch == node.lease_epoch
+            };
+
+            // 1. Resolve existing `public_verification_jobs` row (explicit or implicit recovery).
+            let (effective_epoch, submission_id, existing_job_id) = if req.explicit_submission {
+                let epoch = req.lease_epoch.unwrap_or(node.lease_epoch);
+                let sub_id = req.submission_id.clone().unwrap_or_else(|| {
+                    state.next_job_seq += 1;
+                    format!("sub_{:032x}", state.next_job_seq)
+                });
+                let found = state.public_jobs.iter().find_map(|(jid, (_, r))| {
+                    let owner_match = state
+                        .public_job_meta
+                        .get(jid)
+                        .is_none_or(|(m, a, _, _)| m == &req.member_id && a == &req.agent_id);
+                    if owner_match
+                        && r.operation == req.operation
+                        && r.node_id == req.node_id
+                        && r.lease_epoch == epoch
+                        && r.submission_id == sub_id
+                    {
+                        Some(jid.clone())
+                    } else {
+                        None
+                    }
+                });
+                (epoch, sub_id, found)
+            } else {
+                if !lease_is_active(node.lease_epoch) {
+                    return Err(DataError::Conflict(
+                        "active lease required for verification submission".into(),
+                    ));
+                }
+                let mut candidates: Vec<(u64, String, String)> = state
+                    .public_jobs
+                    .iter()
+                    .filter_map(|(jid, (digest, r))| {
+                        let (m, a, _, seq) = state.public_job_meta.get(jid)?;
+                        if m == &req.member_id
+                            && a == &req.agent_id
+                            && r.operation == req.operation
+                            && r.node_id == req.node_id
+                            && r.lease_epoch == node.lease_epoch
+                            && digest == &req.request_digest
+                            && r.authenticated_member == req.authenticated_member
+                            && r.instance_session == req.instance_session
+                            && !r.explicit_submission
+                            && r.status == "FAILED"
+                            && is_implicit_recoverable(r.result_json.as_deref())
+                        {
+                            Some((*seq, jid.clone(), r.submission_id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+                if let Some((_, jid, sub_id)) = candidates.into_iter().next() {
+                    (node.lease_epoch, sub_id, Some(jid))
+                } else {
+                    let sub_id = req.submission_id.clone().unwrap_or_else(|| {
+                        state.next_job_seq += 1;
+                        format!("sub_{:032x}", state.next_job_seq)
+                    });
+                    (node.lease_epoch, sub_id, None)
+                }
+            };
+
+            if let Some(job_id) = existing_job_id {
+                let (stored_digest, rec) = state.public_jobs.get(&job_id).unwrap().clone();
+                if !is_caller_authorized_for_job(req, &rec) {
+                    return Ok(rec);
+                }
+                if stored_digest != req.request_digest {
+                    return Err(DataError::Conflict(
+                        "SUBMISSION_CONFLICT: submission_id already used with different arguments"
+                            .into(),
+                    ));
+                }
+                Self::sync_mock_terminal(state, &job_id, req.now);
+                let synced = state.public_jobs.get(&job_id).unwrap().1.clone();
+                if is_resumable_failed_job(
+                    &synced.status,
+                    synced.exception_type.as_deref(),
+                    synced.result_json.as_deref(),
+                ) {
+                    if !lease_is_active(effective_epoch) {
+                        return Err(DataError::Conflict(
+                            "active lease required for verification submission".into(),
+                        ));
+                    }
+                    let entry = state.nodes.get_mut(&req.node_id).unwrap();
+                    entry.initial_activity_deadline_at = None;
+                    entry.lease_expires_at = Some(req.now + req.lease_ttl_seconds.max(1.0));
+
+                    let (_, job_entry) = state.public_jobs.get_mut(&job_id).unwrap();
+                    job_entry.status = "QUEUED".into();
+                    job_entry.pending = true;
+                    job_entry.result_json = None;
+                    job_entry.exception_type = None;
+                    if let Some(meta) = state.public_job_meta.get_mut(&job_id) {
+                        meta.2 = Some(req.request_json.clone());
+                    }
+                    return Ok(job_entry.clone());
+                }
+                return Ok(synced);
+            }
+
+            // 2. Check durable submission_receipts BEFORE lease check.
+            let receipt_key = SubmissionReceiptKey {
+                operation: req.operation.clone(),
+                member_id: req.member_id.clone(),
+                agent_id: req.agent_id.clone(),
+                node_id: req.node_id.clone(),
+                lease_epoch: effective_epoch,
+                submission_id: submission_id.clone(),
+            };
+            if let Some((stored_digest, cached)) = state.receipts.get(&receipt_key) {
+                if stored_digest != &req.request_digest {
+                    return Err(DataError::Conflict(
+                        "submission_id already used with a different request digest".into(),
+                    ));
+                }
+                let ok = serde_json::from_str::<serde_json::Value>(cached)
+                    .ok()
+                    .and_then(|v| v.get("ok").and_then(serde_json::Value::as_bool))
+                    .unwrap_or(false);
+                state.next_job_seq += 1;
+                let seq = state.next_job_seq;
+                let job_id = format!("vj_{seq:032x}");
+                let rec = PublicVerificationJobRecord {
+                    job_id: job_id.clone(),
+                    operation: req.operation.clone(),
+                    status: if ok { "DONE".into() } else { "FAILED".into() },
+                    pending: false,
+                    node_id: req.node_id.clone(),
+                    node_version: node.version,
+                    lease_epoch: effective_epoch,
+                    submission_id,
+                    authenticated_member: req.authenticated_member.clone(),
+                    instance_session: req.instance_session.clone(),
+                    explicit_submission: req.explicit_submission,
+                    result_json: Some(cached.clone()),
+                    exception_type: None,
+                };
+                state
+                    .public_jobs
+                    .insert(job_id.clone(), (req.request_digest.clone(), rec.clone()));
+                state.public_job_meta.insert(
+                    job_id,
+                    (req.member_id.clone(), req.agent_id.clone(), None, seq),
+                );
+                return Ok(rec);
+            }
+
+            // 3. Enforce active lease CAS.
+            if !lease_is_active(effective_epoch) {
+                return Err(DataError::Conflict(
+                    "active lease required for verification submission".into(),
+                ));
+            }
+            let is_draft = req.operation == "verify_draft";
+            if is_draft
+                && node
+                    .max_verify_attempts
+                    .is_some_and(|max| node.verify_attempts_used >= max)
+            {
+                return Err(DataError::Conflict(
+                    "verify attempt budget exhausted; call save_checkpoint(release=true) or \
+                     report_failure"
+                        .into(),
+                ));
+            }
+
+            let entry = state.nodes.get_mut(&req.node_id).unwrap();
+            entry.initial_activity_deadline_at = None;
+            entry.lease_expires_at = Some(req.now + req.lease_ttl_seconds.max(1.0));
+            if is_draft {
+                entry.verify_attempts_used += 1;
+            }
+
+            state.next_job_seq += 1;
+            let seq = state.next_job_seq;
+            let job_id = format!("vj_{seq:032x}");
+            let rec = PublicVerificationJobRecord {
+                job_id: job_id.clone(),
+                operation: req.operation.clone(),
+                status: "QUEUED".into(),
+                pending: true,
+                node_id: req.node_id.clone(),
+                node_version: node.version,
+                lease_epoch: effective_epoch,
+                submission_id,
+                authenticated_member: req.authenticated_member.clone(),
+                instance_session: req.instance_session.clone(),
+                explicit_submission: req.explicit_submission,
+                result_json: None,
+                exception_type: None,
+            };
+            state
+                .public_jobs
+                .insert(job_id.clone(), (req.request_digest.clone(), rec.clone()));
+            state.public_job_meta.insert(
+                job_id,
+                (
+                    req.member_id.clone(),
+                    req.agent_id.clone(),
+                    Some(req.request_json.clone()),
+                    seq,
+                ),
+            );
+            Ok(rec)
+        })
+    }
+
+    async fn get_verification_job(
+        &self,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Option<PublicVerificationJobRecord>, DataError> {
+        self.with_state(|state| {
+            Self::sync_mock_terminal(state, job_id, now);
+            Ok(state.public_jobs.get(job_id).map(|(_, r)| r.clone()))
+        })
+    }
+
+    async fn commit_verified_proof(
+        &self,
+        req: &CommitVerifiedProofRequest,
+    ) -> Result<CommitVerifiedProofOutcome, DataError> {
+        self.with_state(|state| {
+            let task_id = state
+                .nodes
+                .get(&req.node_id)
+                .ok_or_else(|| DataError::NotFound(format!("node {}", req.node_id)))?
+                .task_id
+                .clone();
+
+            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
+                let key = SubmissionReceiptKey {
+                    operation: "submit_proof".into(),
+                    member_id: req.member_key.clone(),
+                    agent_id: req.agent_id.clone(),
+                    node_id: req.node_id.clone(),
+                    lease_epoch: req.lease_epoch,
+                    submission_id: sub_id.clone(),
+                };
+                if let Some((stored_digest, cached)) = state.receipts.get(&key) {
+                    if stored_digest != digest {
+                        return Err(DataError::Conflict("submission_id digest mismatch".into()));
+                    }
+                    let mut out: CommitVerifiedProofOutcome = serde_json::from_str(cached)
+                        .map_err(|e| DataError::Decode(e.to_string()))?;
+                    out.replayed = true;
+                    return Ok(out);
+                }
+            }
+
+            let entry = state.nodes.get_mut(&req.node_id).unwrap();
+            if entry.status != "LEASED"
+                || entry.claimed_by.as_deref() != Some(req.agent_id.as_str())
+                || !entry.lease_expires_at.is_some_and(|exp| exp > req.now)
+                || entry.lease_epoch != req.lease_epoch
+                || entry.version != req.expected_version
+            {
+                return Err(DataError::Conflict(
+                    "stale, expired, or mismatched lease for submit_proof".into(),
+                ));
+            }
+            entry.status = "VERIFIED".into();
+            entry.imports = req.imports.clone();
+            entry.claimed_by = None;
+            entry.lease_expires_at = None;
+            entry.initial_activity_deadline_at = None;
+
+            let ready = !state.nodes.values().any(|n| {
+                n.task_id == task_id
+                    && !matches!(n.status.as_str(), "DECOMPOSED" | "VERIFIED" | "PRUNED")
+            });
+            let merge_version = if let Some(task) = state.tasks.get_mut(&task_id) {
+                if ready {
+                    task.merge_version += 1;
+                }
+                task.merge_version
+            } else {
+                0
+            };
+
+            let out = CommitVerifiedProofOutcome {
+                node_id: req.node_id.clone(),
+                task_id,
+                version: req.expected_version,
+                lease_epoch: req.lease_epoch,
+                status: "VERIFIED".into(),
+                task_ready_for_merge: ready,
+                merge_version,
+                replayed: false,
+            };
+            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
+                let key = SubmissionReceiptKey {
+                    operation: "submit_proof".into(),
+                    member_id: req.member_key.clone(),
+                    agent_id: req.agent_id.clone(),
+                    node_id: req.node_id.clone(),
+                    lease_epoch: req.lease_epoch,
+                    submission_id: sub_id.clone(),
+                };
+                let encoded =
+                    serde_json::to_string(&out).map_err(|e| DataError::Decode(e.to_string()))?;
+                state.receipts.insert(key, (digest.clone(), encoded));
+            }
+            Ok(out)
+        })
+    }
+
+    async fn commit_decomposition(
+        &self,
+        req: &CommitDecompositionRequest,
+    ) -> Result<CommitDecompositionOutcome, DataError> {
+        self.with_state(|state| {
+            let parent = state
+                .nodes
+                .get(&req.parent_node_id)
+                .ok_or_else(|| DataError::NotFound(format!("node {}", req.parent_node_id)))?
+                .clone();
+
+            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
+                let key = SubmissionReceiptKey {
+                    operation: req.operation.clone(),
+                    member_id: req.member_key.clone(),
+                    agent_id: req.agent_id.clone(),
+                    node_id: req.parent_node_id.clone(),
+                    lease_epoch: req.lease_epoch.unwrap_or(parent.lease_epoch),
+                    submission_id: sub_id.clone(),
+                };
+                if let Some((stored_digest, cached)) = state.receipts.get(&key) {
+                    if stored_digest != digest {
+                        return Err(DataError::Conflict("submission_id digest mismatch".into()));
+                    }
+                    let mut out: CommitDecompositionOutcome = serde_json::from_str(cached)
+                        .map_err(|e| DataError::Decode(e.to_string()))?;
+                    out.replayed = true;
+                    return Ok(out);
+                }
+            }
+
+            if parent.status != "LEASED"
+                || parent.claimed_by.as_deref() != Some(req.agent_id.as_str())
+                || !parent.lease_expires_at.is_some_and(|exp| exp > req.now)
+                || req.lease_epoch.is_some_and(|e| e != parent.lease_epoch)
+                || req.expected_version.is_some_and(|v| v != parent.version)
+            {
+                return Err(DataError::Conflict(
+                    "stale, expired, or mismatched lease for decomposition".into(),
+                ));
+            }
+
+            if req.operation == "submit_skeleton" {
+                let allowed: BTreeSet<&str> =
+                    parent.depends_on.iter().map(String::as_str).collect();
+                for child in &req.children {
+                    for dep in &child.depends_on {
+                        if !allowed.contains(dep.as_str()) {
+                            return Err(DataError::Conflict(
+                                "hole_dependencies may only select the parent's declared \
+                                 depends_on IDs"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let mut unique_shared = Vec::new();
+            let mut seen_shared = BTreeSet::new();
+            for shared_id in &req.shared_child_ids {
+                if !seen_shared.insert(shared_id.clone()) {
+                    continue;
+                }
+                if shared_id == &req.parent_node_id {
+                    return Err(DataError::Conflict(
+                        "cannot reference parent node as its own shared child".into(),
+                    ));
+                }
+                let shared_node = state
+                    .nodes
+                    .get(shared_id)
+                    .ok_or_else(|| DataError::NotFound(format!("shared child {shared_id}")))?;
+                if shared_node.task_id != parent.task_id {
+                    return Err(DataError::Conflict("shared child in different task".into()));
+                }
+                if shared_node.status == "PRUNED" {
+                    return Err(DataError::Conflict("shared child is PRUNED".into()));
+                }
+                // Check ancestor chain for cycles.
+                let mut stack = vec![parent.node_id.clone()];
+                let mut visited = BTreeSet::new();
+                while let Some(cur) = stack.pop() {
+                    if !visited.insert(cur.clone()) {
+                        continue;
+                    }
+                    if cur == *shared_id {
+                        return Err(DataError::Conflict(
+                            "shared_child_ids would introduce a DAG cycle".into(),
+                        ));
+                    }
+                    if let Some(p) = state
+                        .nodes
+                        .get(&cur)
+                        .and_then(|n| n.parent_node_id.as_ref())
+                    {
+                        stack.push(p.clone());
+                    }
+                    for (t, p, c) in &state.shared_edges {
+                        if t == &parent.task_id && c == &cur {
+                            stack.push(p.clone());
+                        }
+                    }
+                }
+                unique_shared.push(shared_id.clone());
+            }
+
+            let mut seen_children = BTreeSet::new();
+            let mut child_effective_tiers: BTreeMap<String, Option<String>> = BTreeMap::new();
+            for child in &req.children {
+                if !seen_children.insert(child.node_id.clone())
+                    || state.nodes.contains_key(&child.node_id)
+                {
+                    return Err(DataError::Conflict(format!(
+                        "child node {} already exists",
+                        child.node_id
+                    )));
+                }
+                let eff_tier = if child.difficulty == "hard" && child.min_tier.is_none() {
+                    parent.min_tier.clone()
+                } else {
+                    child.min_tier.clone()
+                };
+                child_effective_tiers.insert(child.node_id.clone(), eff_tier);
+            }
+
+            let mut keep_status = None;
+            let mut keep_reason = None;
+            let mut will_keep = false;
+            if let Some(ref keep_id) = req.keep_child_id {
+                if !seen_children.contains(keep_id) {
+                    return Err(DataError::Conflict(
+                        "keep_child_id is not among created children".into(),
+                    ));
+                }
+                let task_status = state
+                    .tasks
+                    .get(&parent.task_id)
+                    .map(|t| t.status.as_str())
+                    .unwrap_or("ACTIVE");
+                let mut soft_blocker = if task_status == "GOLDBACH_STANDBY" {
+                    Some("GOLDBACH_STANDBY")
+                } else if !Self::schedule_permits(state, &parent.task_id) {
+                    Some("GLOBAL_SCHEDULE")
+                } else {
+                    None
+                };
+                if soft_blocker.is_none() && !req.allowed_tiers.is_empty() {
+                    if let Some(Some(req_tier)) = child_effective_tiers.get(keep_id) {
+                        if !req.allowed_tiers.iter().any(|t| t == req_tier) {
+                            soft_blocker = Some("KEEP_TIER_CHANGED");
+                        }
+                    }
+                }
+                if let Some(reason) = soft_blocker {
+                    if req.keep_fallback == "rollback" {
+                        return Err(DataError::Conflict(format!(
+                            "{reason}: parent lease retained"
+                        )));
+                    }
+                    keep_status = Some("OPEN".into());
+                    keep_reason = Some(reason.into());
+                } else {
+                    if let Some(&enabled) = state.prover_instances.get(&req.agent_id) {
+                        if !enabled {
+                            return Err(DataError::Conflict(
+                                "INSTANCE_STOPPING: Prover instance is stopping".into(),
+                            ));
+                        }
+                        let busy = state.nodes.values().any(|n| {
+                            n.node_id != req.parent_node_id
+                                && n.status == "LEASED"
+                                && n.claimed_by.as_deref() == Some(req.agent_id.as_str())
+                                && n.lease_expires_at.is_some_and(|e| e > req.now)
+                        });
+                        if busy {
+                            return Err(DataError::Conflict(
+                                "INSTANCE_BUSY: Prover instance already has a task".into(),
+                            ));
+                        }
+                    }
+                    if let Some(limit) = req.max_active_leases_per_member {
+                        let prefix = format!("{}:", req.member_key);
+                        let active = state
+                            .nodes
+                            .values()
+                            .filter(|n| {
+                                n.node_id != req.parent_node_id
+                                    && n.status == "LEASED"
+                                    && n.lease_expires_at.is_some_and(|e| e > req.now)
+                                    && n.claimed_by.as_deref().is_some_and(|c| {
+                                        c == req.member_key || c.starts_with(&prefix)
+                                    })
+                            })
+                            .count() as i64;
+                        if active >= limit {
+                            return Err(DataError::Conflict(
+                                "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
+                            ));
+                        }
+                    }
+                    will_keep = true;
+                }
+            }
+
+            let mut child_outcomes = Vec::with_capacity(req.children.len());
+            let next_seq_base = state.nodes.values().map(|n| n.seq).max().unwrap_or(0);
+            for (idx, child) in req.children.iter().enumerate() {
+                let min_tier = if child.difficulty == "hard" && child.min_tier.is_none() {
+                    parent.min_tier.clone()
+                } else {
+                    child.min_tier.clone()
+                };
+                state.nodes.insert(
+                    child.node_id.clone(),
+                    MockProofNode {
+                        node_id: child.node_id.clone(),
+                        task_id: parent.task_id.clone(),
+                        parent_node_id: Some(parent.node_id.clone()),
+                        statement: child.statement.clone(),
+                        imports: child.imports.clone(),
+                        depends_on: child.depends_on.clone(),
+                        status: "OPEN".into(),
+                        difficulty: child.difficulty.clone(),
+                        min_tier,
+                        preferred_tier: child.preferred_tier.clone(),
+                        planner_guidance: child.planner_guidance.clone(),
+                        seq: next_seq_base + (idx as i64) + 1,
+                        ..Default::default()
+                    },
+                );
+                child_outcomes.push(DecomposedChildOutcome {
+                    node_id: child.node_id.clone(),
+                    hole_name: child.hole_name.clone(),
+                    leaf_check: "UNVERIFIED".into(),
+                });
+            }
+            for shared_id in &unique_shared {
+                state.shared_edges.insert((
+                    parent.task_id.clone(),
+                    parent.node_id.clone(),
+                    shared_id.clone(),
+                ));
+            }
+            let p_mut = state.nodes.get_mut(&req.parent_node_id).unwrap();
+            p_mut.status = "DECOMPOSED".into();
+            p_mut.imports = req.parent_imports.clone();
+            p_mut.claimed_by = None;
+            p_mut.lease_expires_at = None;
+            p_mut.initial_activity_deadline_at = None;
+
+            let kept_claim = if will_keep {
+                let keep_id = req.keep_child_id.as_ref().unwrap();
+                let exp = req.now + req.lease_ttl_seconds.max(1.0);
+                let init_dl = if req.initial_activity_ttl_seconds > 0.0 {
+                    Some((req.now + req.initial_activity_ttl_seconds).min(exp))
+                } else {
+                    None
+                };
+                let c_mut = state.nodes.get_mut(keep_id).unwrap();
+                c_mut.status = "LEASED".into();
+                c_mut.lease_epoch += 1;
+                c_mut.claimed_by = Some(req.agent_id.clone());
+                c_mut.lease_expires_at = Some(exp);
+                c_mut.initial_activity_deadline_at = init_dl;
+                Some(Self::to_claimed(c_mut))
+            } else {
+                None
+            };
+
+            let out = CommitDecompositionOutcome {
+                node_id: parent.node_id.clone(),
+                task_id: parent.task_id.clone(),
+                version: parent.version,
+                lease_epoch: parent.lease_epoch,
+                status: "DECOMPOSED".into(),
+                children: child_outcomes,
+                shared_child_ids: unique_shared,
+                kept_claim,
+                keep_status,
+                keep_reason,
+                replayed: false,
+            };
+            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
+                let key = SubmissionReceiptKey {
+                    operation: req.operation.clone(),
+                    member_id: req.member_key.clone(),
+                    agent_id: req.agent_id.clone(),
+                    node_id: req.parent_node_id.clone(),
+                    lease_epoch: parent.lease_epoch,
+                    submission_id: sub_id.clone(),
+                };
+                let encoded =
+                    serde_json::to_string(&out).map_err(|e| DataError::Decode(e.to_string()))?;
+                state.receipts.insert(key, (digest.clone(), encoded));
+            }
+            Ok(out)
         })
     }
 }
