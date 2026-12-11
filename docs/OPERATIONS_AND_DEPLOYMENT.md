@@ -346,6 +346,8 @@ proofmesh verifier-worker --url "$BASE" --admission
 
    运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --tier heavy --admission --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。证书导出与 L1/L2 走同一个编译域：同一把编译锁、同一组槽位、同样的 `-M`/`-j` 与沙箱，不再裸跑 `run_compiler`。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
 
+Worker 的准入失败日志会区分 Host 挑战、基线核对、L1 编译、L2 预检和证书导出。出现 `RESOURCE_LIMIT` 时检查编译内存和超时配置。Host 挑战编译失败后，Worker 会等待重试并重新获取挑战。
+
 更新策略时以原子替换文件的方式发布新基线，新认领要重新探针。旧的 `images`、`revoked_images`、`advanced_workers`、`image_profiles` 字段在下个大版本前仍被接受，但**已不参与授权**（加载时打 deprecation warning）。镜像由部署方构建，Worker 跑在镜像内，运行期不再需要 Docker socket；有效的旧租约可按原基线收尾。探针基于成员宿主机如实执行这一假设，Host 下发的一次性挑战使其结果不可重放。
 
 ### 整题证书取件

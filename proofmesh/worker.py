@@ -37,8 +37,9 @@ from . import goldbach
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
 from .presets import WORKER_PRESETS, apply_preset, preset_names, render_command, stated_options
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
-from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts,
-                       apply_execution_class, compile_lease, lean_overlays, local_toolchain)
+from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, AdmissionProbeError, Verifier, VerifyResult,
+                       _sandbox_timeouts, admission_probe, apply_execution_class, compile_lease, lean_overlays,
+                       local_toolchain)
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
 from .verifier_inventory import local_environment_id, local_inventory, project_inventory
 from .verifier_modules import (BUILD_REF, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, inventory_pages)
@@ -304,9 +305,13 @@ class VerifierWorker:
         if not isinstance(challenge, dict) or "probe" not in challenge:
             return None
         probe = challenge["probe"]
-        result = self.verifier.verify(probe["source"], f"theorem {probe['declaration']} : True",
-                                      allow_sorry=False, audit_target=probe["declaration"],
-                                      allowed_imports=set(probe["allowed_imports"]))
+        with admission_probe("challenge"):
+            result = self.verifier.verify(probe["source"], f"theorem {probe['declaration']} : True",
+                                          allow_sorry=False, audit_target=probe["declaration"],
+                                          allowed_imports=set(probe["allowed_imports"]))
+        # A failed challenge cannot authorize a grant, so skip the remaining local probes.
+        if not result.ok or not result.compiler_checked:
+            raise AdmissionProbeError("challenge", resource_limit=result.execution_class == "RESOURCE_LIMIT")
         return dict(challenge_id=challenge["challenge_id"], nonce=challenge["nonce"],
                     source_sha256=probe["source_sha256"], ok=result.ok,
                     compiler_checked=result.compiler_checked,
@@ -321,17 +326,20 @@ class VerifierWorker:
         verifier image.
         """
         verify_toolchain_baseline, compile_probes = probe_primitives()
-        verify_toolchain_baseline(self.verifier, policy["baseline"])
+        with admission_probe("baseline"):
+            verify_toolchain_baseline(self.verifier, policy["baseline"])
         probes = compile_probes(self.verifier, policy["probes"])
         if self.tier == "heavy":
             imports = probe_imports(policy["probes"])
             signature = "theorem proofMeshL2Probe : True"
-            result = self.verifier.preflight(probe_source(imports, "proofMeshL2Probe"), signature,
-                                             allowed_imports=set(imports))
+            with admission_probe("L2 preflight"):
+                result = self.verifier.preflight(probe_source(imports, "proofMeshL2Probe"), signature,
+                                                 allowed_imports=set(imports))
             if not result.ok or not result.compiler_checked:
-                raise ValueError(f"L2 compilation probe failed: {result.lean_error_digest}")
+                raise AdmissionProbeError("L2 preflight", resource_limit=result.execution_class == "RESOURCE_LIMIT")
             module = CERTIFICATE_PROBE_MODULE
-            goldbach.certificate(self.verifier, probe_source(imports, module), module, "True", list(imports))
+            with admission_probe("certificate export"):
+                goldbach.certificate(self.verifier, probe_source(imports, module), module, "True", list(imports))
             probes.update(L2=True, CERTIFICATE=True)
         return probes
 
@@ -1043,7 +1051,7 @@ class VerifierWorker:
                         self.stop_event.wait(sleep_for)
                 delay = 1
             except (*TRANSPORT_ERRORS, subprocess.SubprocessError) as exc:
-                detail = str(exc) if isinstance(exc, CertificateSessionTooShort) else type(exc).__name__
+                detail = str(exc) if isinstance(exc, (AdmissionProbeError, CertificateSessionTooShort)) else type(exc).__name__
                 LOG.warning("%s failed (%s), retrying in %ss", "Heartbeat" if heartbeat else "Claim or completion",
                             detail, delay)
                 self.stop_event.wait(delay)
