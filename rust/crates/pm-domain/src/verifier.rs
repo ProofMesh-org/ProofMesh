@@ -306,6 +306,29 @@ pub struct WorkerHeartbeatInput {
     pub capabilities_json: String,
 }
 
+/// Bounds shared with `proofmesh.verifier_modules` and the legacy Host.
+pub const MAX_INVENTORY_PARTS: u16 = 256;
+pub const MAX_STAGED_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryBatch {
+    pub id: String,
+    pub index: u16,
+    pub total: u16,
+}
+
+impl InventoryBatch {
+    pub fn is_valid(&self) -> bool {
+        self.index < self.total
+            && self.total <= MAX_INVENTORY_PARTS
+            && self.id.len() == 32
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
 /// Service-level worker heartbeat response matching `proofmesh/verifier_pool.py`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerHeartbeatResponse {
@@ -318,6 +341,8 @@ pub struct WorkerHeartbeatResponse {
     pub health_status: String,
     pub protocol_version: Option<u64>,
     pub effective_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_batch: Option<String>,
     #[serde(flatten)]
     pub selfcheck: serde_json::Map<String, serde_json::Value>,
 }

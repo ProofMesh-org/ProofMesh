@@ -54,6 +54,8 @@
 - 凭据边界：instance credential 仅限其 Prover session；named Prover member token 必需；
   verifier role 可访问 Worker 端点及健康、节点池、公开快照等明确允许的查询；越权一律 403。
 
+模块清单过大时，Worker 在每次心跳的 `capabilities.inventory_batch` 中携带同一 `id`（32 位小写十六进制）和 `total`，按从 0 开始的 `index` 顺序发送。Host 暂存中间页，响应顶层的 `inventory_batch` 为已接收的批次 ID；Worker 核对后再发送下一页。最后一页提交完整清单后返回正常心跳响应。上传期间继续使用上一次完整清单。单页心跳可省略批次字段。
+
 ### 2.6 动态子路由（regex 全匹配）
 - `GET /api/verification-jobs/(vj_[0-9a-f]{32})`
 - `/api/admin/goldbach/<GAP>`、`/api/admin/goldbach/catalogue/<GAP>`
