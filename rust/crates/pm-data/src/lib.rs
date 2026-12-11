@@ -7,6 +7,7 @@ use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
+pub(crate) mod inventory;
 pub mod migrate;
 pub mod mock;
 pub mod notify;

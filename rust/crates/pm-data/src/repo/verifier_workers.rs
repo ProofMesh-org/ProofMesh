@@ -15,6 +15,16 @@ pub struct SelfcheckSnapshot {
     pub known_instance: bool,
     pub incumbent: Option<WorkerControlRecord>,
     pub handoff_challenge: Option<String>,
+    /// Completed paged report used to derive the probe plan before publication.
+    pub published_capabilities_json: Option<String>,
+}
+
+impl SelfcheckSnapshot {
+    pub fn is_retired(&self, instance: Option<&str>) -> bool {
+        let current = self.current_instance.as_ref().map(|(id, _)| id.as_str());
+        current != instance
+            && (self.known_instance || (instance.is_none() && self.interval.is_some()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -214,19 +224,40 @@ impl VerifierWorkerRepository for PgRepositories {
             ));
         }
 
-        let snapshot = read_selfcheck(&mut tx, &req.worker_id, instance).await?;
-        let change = transition(snapshot)?;
-        if change.retired {
+        let mut snapshot = read_selfcheck(&mut tx, &req.worker_id, instance).await?;
+        if snapshot.is_retired(instance) {
+            let change = transition(snapshot)?;
             let record = fetch_worker_control(&mut tx, &req.worker_id)
                 .await?
-                .unwrap_or_else(|| WorkerControlRecord {
-                    worker_id: req.worker_id.clone(),
-                    ..Default::default()
-                });
+                .unwrap_or_default();
             tx.commit().await?;
             return Ok((record, change.response));
         }
-
+        let (mut caps, batch) = crate::inventory::parse_page(&req.capabilities_json)?;
+        let width = i32::from(pm_domain::MAX_INVENTORY_PARTS);
+        let lane = if instance.is_some() { width } else { 0 };
+        if batch.as_ref().is_none_or(|page| page.index == 0) {
+            clear_inventory(&mut tx, &req.worker_id, lane, width).await?;
+        }
+        if let Some(page) = &batch {
+            if !stage_inventory(&mut tx, req, instance, lane, page, &mut caps).await? {
+                let record = fetch_worker_control(&mut tx, &req.worker_id)
+                    .await?
+                    .ok_or_else(|| DataError::NotFound(req.worker_id.clone()))?;
+                let mut response = serde_json::Map::new();
+                response.insert(
+                    "inventory_batch".into(),
+                    serde_json::Value::String(page.id.clone()),
+                );
+                tx.commit().await?;
+                return Ok((record, response));
+            }
+            clear_inventory(&mut tx, &req.worker_id, lane, width).await?;
+        }
+        crate::inventory::stamp_inventory(&mut caps, &req.backend, req.now);
+        let capabilities_json = serde_json::Value::Object(caps).to_string();
+        snapshot.published_capabilities_json = batch.map(|_| capabilities_json.clone());
+        let change = transition(snapshot)?;
         if let Some(challenge) = change.handoff_challenge {
             let record = fetch_worker_control(&mut tx, &req.worker_id)
                 .await?
@@ -252,7 +283,7 @@ impl VerifierWorkerRepository for PgRepositories {
             .bind(&req.backend)
             .bind(req.max_concurrency)
             .bind(req.active_jobs)
-            .bind(&req.capabilities_json)
+            .bind(&capabilities_json)
             .bind(req.now)
             .bind(&req.worker_version)
             .bind(i32::from(req.trusted))
@@ -510,6 +541,95 @@ impl VerifierWorkerRepository for PgRepositories {
     }
 }
 
+async fn clear_inventory(
+    db: &mut PgConnection,
+    worker: &str,
+    lane: i32,
+    width: i32,
+) -> Result<(), DataError> {
+    sqlx::query(
+        "DELETE FROM verifier_inventory_parts WHERE worker_id = $1 AND part >= $2 AND part < $3",
+    )
+    .bind(worker)
+    .bind(lane)
+    .bind(lane + width)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The owner lock serializes writers. Bind modern uploads to their exact instance
+/// in the private storage key while preserving the public batch id in the ACK.
+async fn stage_inventory(
+    db: &mut PgConnection,
+    req: &UpsertWorkerHeartbeat,
+    instance: Option<&str>,
+    lane: i32,
+    batch: &pm_domain::InventoryBatch,
+    caps: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<bool, DataError> {
+    let key = instance.map_or_else(|| batch.id.clone(), |id| format!("{id}:{}", batch.id));
+    let bytes = crate::inventory::encode_inventory(caps)?;
+    let part = lane + i32::from(batch.index);
+    let total = i32::from(batch.total);
+    let trust = i32::from(req.trusted);
+    let (count, size): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(octet_length(inventory)),0) FROM verifier_inventory_parts
+         WHERE worker_id=$1 AND batch_id=$2 AND total=$3 AND backend=$4 AND trusted=$5
+         AND part >= $6 AND part < $7 AND expires_at > $8",
+    )
+    .bind(&req.worker_id)
+    .bind(&key)
+    .bind(total)
+    .bind(&req.backend)
+    .bind(trust)
+    .bind(lane)
+    .bind(part)
+    .bind(req.now)
+    .fetch_one(&mut *db)
+    .await?;
+    if count != i64::from(batch.index) {
+        return Err(DataError::Conflict(
+            "incomplete or superseded verifier inventory batch".into(),
+        ));
+    }
+    if size + bytes.len() as i64 > pm_domain::MAX_STAGED_INVENTORY_BYTES as i64 {
+        return Err(DataError::Conflict(
+            "verifier inventory batch exceeds storage limit".into(),
+        ));
+    }
+    if batch.index + 1 < batch.total {
+        if batch.index == 0 {
+            sqlx::query("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING")
+                .bind(&req.worker_id).bind(&req.member_id).bind(&req.backend).execute(&mut *db).await?;
+        }
+        let inserted = sqlx::query("INSERT INTO verifier_inventory_parts(worker_id,batch_id,part,total,backend,trusted,inventory,expires_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
+            .bind(&req.worker_id).bind(key).bind(part).bind(total).bind(&req.backend).bind(trust).bind(bytes).bind(req.now+300.0).execute(db).await?;
+        if inserted.rows_affected() != 1 {
+            return Err(DataError::Conflict(
+                "duplicate verifier inventory page".into(),
+            ));
+        }
+        return Ok(false);
+    }
+    let pages: Vec<Vec<u8>> = sqlx::query_scalar("SELECT inventory FROM verifier_inventory_parts WHERE worker_id=$1 AND batch_id=$2 AND part >= $3 AND part < $4 ORDER BY part")
+        .bind(&req.worker_id).bind(key).bind(lane).bind(part).fetch_all(db).await?;
+    if pages.len() != usize::from(batch.index) {
+        return Err(DataError::Conflict(
+            "incomplete verifier inventory batch".into(),
+        ));
+    }
+    crate::inventory::merge_inventory(
+        caps,
+        pages
+            .iter()
+            .map(Vec::as_slice)
+            .chain(std::iter::once(bytes.as_slice())),
+    )?;
+    Ok(true)
+}
+
 // Heartbeat updates the worker row before writing its generation. Lock that
 // row first, then read the generation in a fresh READ COMMITTED snapshot.
 pub(super) async fn lock_claim_instance(
@@ -578,7 +698,8 @@ async fn read_selfcheck(
                 w.backend, w.worker_version, w.last_heartbeat_at,
                 CASE WHEN incumbent.instance_id IS NULL AND $2::text IS NOT NULL
                      THEN w.capabilities END AS incumbent_capabilities,
-                handoff.challenge AS handoff_challenge, incumbent.instance_id, incumbent.generation,
+                handoff.challenge AS handoff_challenge,
+                incumbent.instance_id, incumbent.generation,
                 EXISTS(SELECT 1 FROM verifier_worker_instances
                        WHERE worker_id = $1 AND instance_id = $2) AS known_instance
          FROM (SELECT $1::text AS worker_id) requested
@@ -616,6 +737,7 @@ async fn read_selfcheck(
         known_instance: row.try_get("known_instance")?,
         incumbent,
         handoff_challenge: row.try_get("handoff_challenge")?,
+        published_capabilities_json: None,
     })
 }
 
@@ -660,6 +782,7 @@ const CHECK_WORKER_OWNER: &str = "
 SELECT 1
 FROM verifier_worker_owners
 WHERE worker_id = $1 AND member_id IS NOT DISTINCT FROM $2
+  AND NOT EXISTS (SELECT 1 FROM verifier_workers w WHERE w.worker_id = $1 AND w.member_id IS DISTINCT FROM $2)
 FOR UPDATE";
 
 const UPSERT_WORKER: &str = "

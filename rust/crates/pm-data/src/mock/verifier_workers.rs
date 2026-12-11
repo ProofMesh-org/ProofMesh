@@ -11,12 +11,88 @@ use pm_domain::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug)]
+struct StagedInventory {
+    batch_id: String,
+    total: u16,
+    instance: Option<String>,
+    backend: String,
+    trusted: bool,
+    first_expiry: f64,
+    pages: Vec<Vec<u8>>,
+    size: usize,
+}
+
+fn stage_mock_inventory(
+    inventory: &mut BTreeMap<(String, bool), StagedInventory>,
+    key: &(String, bool),
+    caps: &mut serde_json::Map<String, serde_json::Value>,
+    batch: InventoryBatch,
+    req: &UpsertWorkerHeartbeat,
+    instance: Option<&str>,
+) -> Result<Option<String>, DataError> {
+    let page = crate::inventory::encode_inventory(caps)?;
+    let prior = if batch.index == 0 {
+        None
+    } else {
+        Some(
+            inventory
+                .get(key)
+                .filter(|upload| {
+                    upload.batch_id == batch.id
+                        && upload.total == batch.total
+                        && upload.backend == req.backend
+                        && upload.trusted == req.trusted
+                        && upload.instance.as_deref() == instance
+                        && upload.pages.len() == usize::from(batch.index)
+                })
+                .ok_or_else(|| {
+                    DataError::Conflict("incomplete or superseded verifier inventory batch".into())
+                })?,
+        )
+    };
+    let size = prior.map_or(0, |upload| upload.size) + page.len();
+    if size > MAX_STAGED_INVENTORY_BYTES {
+        return Err(DataError::Conflict(
+            "verifier inventory batch exceeds storage limit".into(),
+        ));
+    }
+    if batch.index + 1 < batch.total {
+        if batch.index == 0 {
+            inventory.insert(
+                key.clone(),
+                StagedInventory {
+                    batch_id: batch.id.clone(),
+                    total: batch.total,
+                    instance: instance.map(str::to_owned),
+                    backend: req.backend.clone(),
+                    trusted: req.trusted,
+                    first_expiry: req.now + 300.0,
+                    pages: vec![],
+                    size: 0,
+                },
+            );
+        }
+        let upload = inventory.get_mut(key).expect("validated upload");
+        upload.pages.push(page);
+        upload.size = size;
+        return Ok(Some(batch.id));
+    }
+    let pages = prior
+        .into_iter()
+        .flat_map(|upload| upload.pages.iter().map(Vec::as_slice))
+        .chain(std::iter::once(page.as_slice()));
+    crate::inventory::merge_inventory(caps, pages)?;
+    Ok(None)
+}
+
 #[derive(Debug, Default)]
 pub struct MockVerifierWorkerState {
     pub owners: BTreeMap<String, Option<String>>,
     pub workers: BTreeMap<String, WorkerControlRecord>,
     pub member_cooldowns: BTreeMap<String, (Option<f64>, Option<String>)>,
     selfchecks: BTreeMap<String, SelfcheckSnapshot>,
+    inventory: BTreeMap<(String, bool), StagedInventory>,
     instances: BTreeMap<String, BTreeMap<String, i32>>,
     pub admissions: BTreeMap<String, WorkerAdmissionGrant>,
     pub health_events: Vec<WorkerHealthEventRecord>,
@@ -127,47 +203,86 @@ impl VerifierWorkerRepository for MockVerifierRepo {
               + Sync),
     ) -> Result<HeartbeatResult, DataError> {
         let (mut record, response, published) = self.with_workers(|state| {
-            let owner = state
-                .owners
-                .entry(req.worker_id.clone())
-                .or_insert_with(|| req.member_id.clone());
-            if *owner != req.member_id {
-                return Err(DataError::Conflict(
-                    "worker_id registered to another member".into(),
-                ));
-            }
-
             let incumbent = state.workers.get(&req.worker_id).cloned();
-            let entry = state
-                .workers
-                .entry(req.worker_id.clone())
-                .or_insert_with(|| WorkerControlRecord {
-                    worker_id: req.worker_id.clone(),
-                    member_id: req.member_id.clone(),
-                    ..Default::default()
-                });
-            if entry.member_id != req.member_id {
+            if state
+                .owners
+                .get(&req.worker_id)
+                .is_some_and(|owner| *owner != req.member_id)
+                || incumbent
+                    .as_ref()
+                    .is_some_and(|w| w.member_id != req.member_id)
+            {
                 return Err(DataError::Conflict(
                     "worker_id registered to another member".into(),
                 ));
             }
+            let mut record = incumbent.clone().unwrap_or_else(|| WorkerControlRecord {
+                worker_id: req.worker_id.clone(),
+                member_id: req.member_id.clone(),
+                backend: req.backend.clone(),
+                worker_version: "unknown".into(),
+                capabilities_json: "{}".into(),
+                ..Default::default()
+            });
             let saved = state.selfchecks.entry(req.worker_id.clone()).or_default();
             let instances = state.instances.entry(req.worker_id.clone()).or_default();
-            let change = transition(SelfcheckSnapshot {
-                interval: entry.selfcheck_interval,
-                state: entry.selfcheck_state_json.clone(),
+            let mut snapshot = SelfcheckSnapshot {
+                interval: record.selfcheck_interval,
+                state: record.selfcheck_state_json.clone(),
                 challenge: saved.challenge.clone(),
                 confirmed: saved.confirmed.clone(),
                 current_instance: saved.current_instance.clone(),
                 incumbent,
                 handoff_challenge: saved.handoff_challenge.clone(),
                 known_instance: instance.is_some_and(|id| instances.contains_key(id)),
-            })?;
-            if change.retired {
-                let mut out = entry.clone();
-                Self::hydrate_member_cooldown(state, &mut out);
-                return Ok((out, change.response, false));
+                published_capabilities_json: None,
+            };
+            if snapshot.is_retired(instance) {
+                let change = transition(snapshot)?;
+                Self::hydrate_member_cooldown(state, &mut record);
+                return Ok((record, change.response, false));
             }
+            let key = (req.worker_id.clone(), instance.is_some());
+            state
+                .inventory
+                .retain(|_, upload| upload.first_expiry > req.now);
+            let (mut caps, batch) = crate::inventory::parse_page(&req.capabilities_json)?;
+            let paged = batch.is_some();
+            if let Some(batch) = batch {
+                if let Some(id) = stage_mock_inventory(
+                    &mut state.inventory,
+                    &key,
+                    &mut caps,
+                    batch,
+                    req,
+                    instance,
+                )? {
+                    state
+                        .owners
+                        .insert(req.worker_id.clone(), req.member_id.clone());
+                    state
+                        .workers
+                        .entry(req.worker_id.clone())
+                        .or_insert_with(|| record.clone());
+                    Self::hydrate_member_cooldown(state, &mut record);
+                    let mut ack = serde_json::Map::new();
+                    ack.insert("inventory_batch".into(), serde_json::Value::String(id));
+                    return Ok((record, ack, false));
+                }
+            }
+            crate::inventory::stamp_inventory(&mut caps, &req.backend, req.now);
+            let capabilities_json = serde_json::Value::Object(caps).to_string();
+            snapshot.published_capabilities_json = paged.then(|| capabilities_json.clone());
+            let change = transition(snapshot)?;
+            if change.retired {
+                Self::hydrate_member_cooldown(state, &mut record);
+                return Ok((record, change.response, false));
+            }
+            state.inventory.remove(&key);
+            state
+                .owners
+                .insert(req.worker_id.clone(), req.member_id.clone());
+            let entry = state.workers.entry(req.worker_id.clone()).or_insert(record);
             if let Some(challenge) = change.handoff_challenge {
                 saved.handoff_challenge = Some(challenge.to_string());
                 let mut out = entry.clone();
@@ -202,7 +317,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             entry.active_jobs = req.active_jobs;
             entry.memory_tier = req.memory_tier.clone();
             entry.available_memory_bytes = req.available_memory_bytes;
-            entry.capabilities_json = req.capabilities_json.clone();
+            entry.capabilities_json = capabilities_json;
             if req.hardware.is_some() {
                 entry.hardware = req.hardware.clone();
                 entry.hardware_at = req.hardware_at;

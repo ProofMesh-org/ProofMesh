@@ -1,6 +1,7 @@
 //! Pure validation and capability sanitization for Phase 2 verifier control plane.
 
-use pm_domain::{DomainError, MemoryTier, HOST_VERSION};
+use pm_domain::{DomainError, InventoryBatch, MemoryTier, HOST_VERSION};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub const KINDS: &[&str] = &["L1", "L2", "AXIOMS"];
@@ -308,6 +309,67 @@ pub fn validate_capabilities(raw_json: &str) -> Result<ValidatedCapabilities, Do
         only_own,
         hardware,
     })
+}
+
+/// Validate each incoming inventory page before staging. A completed, stored inventory
+/// can span many pages and therefore does not have this per-page entry limit.
+pub(super) fn normalize_inventory_page(caps: &mut Map<String, Value>) -> Result<(), DomainError> {
+    if let Some(raw) = caps.get("inventory_batch") {
+        if raw.is_null() {
+            caps.remove("inventory_batch");
+        } else {
+            let invalid = || DomainError::BadRequest("invalid verifier inventory batch".into());
+            let batch = InventoryBatch::deserialize(raw).map_err(|_| invalid())?;
+            if !batch.is_valid() {
+                return Err(invalid());
+            }
+        }
+    }
+
+    for field in pm_domain::INVENTORY_FIELDS {
+        let Some(value) = caps.get_mut(field) else {
+            continue;
+        };
+        let invalid = || DomainError::BadRequest(format!("invalid verifier {field}"));
+        let entries = value
+            .as_array()
+            .filter(|items| items.len() <= 16_384)
+            .ok_or_else(invalid)?;
+        let builds = field.ends_with("_builds");
+        let mut names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let text = entry.as_str().ok_or_else(invalid)?;
+            let name = if builds {
+                let (name, digest) = text.split_once('@').ok_or_else(invalid)?;
+                if digest.len() != 64
+                    || !digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(invalid());
+                }
+                name
+            } else {
+                text
+            };
+            if name.len() > 2 * 1024 * 1024
+                || !name.split('.').all(|part| {
+                    let mut bytes = part.bytes();
+                    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+                        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+            {
+                return Err(invalid());
+            }
+            if builds || (name != "Mathlib" && !name.starts_with("Mathlib.")) {
+                names.push(text);
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        *value = serde_json::json!(names);
+    }
+    Ok(())
 }
 
 /// Validate claim kinds and job classes filters.

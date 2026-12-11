@@ -140,15 +140,10 @@ pub(super) struct Selfcheck {
     result: Option<Value>,
     starting: bool,
     running: Option<String>,
-    plan: Value,
 }
 
 impl Selfcheck {
-    pub fn parse(
-        caps: &mut Map<String, Value>,
-        backend: &str,
-        baseline: Option<&ProbeBaseline>,
-    ) -> Result<Self, DomainError> {
+    pub fn parse(caps: &mut Map<String, Value>) -> Result<Self, DomainError> {
         let invalid = || DomainError::BadRequest("invalid verifier self-check".into());
         let (interval, result) = match caps.remove("selfcheck") {
             None => (None, None),
@@ -193,13 +188,13 @@ impl Selfcheck {
             result,
             starting,
             running: running.as_str().map(str::to_owned),
-            plan: probe_plan(caps, backend, baseline),
         })
     }
 
     pub fn transition(
         &self,
         prior: SelfcheckSnapshot,
+        environments: Value,
         worker_id: &str,
         now: f64,
         stale_seconds: f64,
@@ -208,9 +203,7 @@ impl Selfcheck {
         let mut generation = prior.current_instance.as_ref().map(|(_, gen)| *gen);
         let same_instance =
             prior.current_instance.as_ref().map(|(id, _)| id.as_str()) == self.instance.as_deref();
-        if !same_instance
-            && (prior.known_instance || (self.instance.is_none() && prior.interval.is_some()))
-        {
+        if prior.is_retired(self.instance.as_deref()) {
             change.retired = true;
             change
                 .response
@@ -223,7 +216,7 @@ impl Selfcheck {
         let handoff = prior.incumbent.as_ref().filter(|worker| {
             self.instance.is_some()
                 && prior.current_instance.is_none()
-                && self.plan["L1"]["backend"] == worker.backend
+                && environments["L1"]["backend"] == worker.backend
                 && worker.worker_version != "unknown"
                 && (worker.last_heartbeat_at > now - stale_seconds
                     || prior.handoff_challenge.is_some())
@@ -247,7 +240,7 @@ impl Selfcheck {
         } else {
             saved(prior.challenge)
         };
-        if challenge["environments"] != self.plan
+        if challenge["environments"] != environments
             || !challenge["expires_at"]
                 .as_f64()
                 .is_some_and(|expiry| expiry > now)
@@ -261,7 +254,7 @@ impl Selfcheck {
         {
             challenge["running"] = json!(true);
         }
-        let plan = self.plan.as_object().expect("probe plan is an object");
+        let plan = environments.as_object().expect("probe plan is an object");
         let accepted = self.result.as_ref().filter(|result| {
             !challenge.is_null()
                 && result["id"] == challenge["id"]
@@ -288,7 +281,7 @@ impl Selfcheck {
                 DataError::Unavailable(format!("self-check nonce generation failed: {err}"))
             })?;
             challenge = json!({"id": hex::encode(bytes), "expires_at": now + CHALLENGE_SECONDS,
-                "environments": self.plan});
+                "environments": environments});
         }
         if self.starting {
             challenge["running"] = json!(true);
@@ -431,7 +424,11 @@ fn handoff_passed(worker: &WorkerControlRecord, plan: &Map<String, Value>, resul
             || checks["L2"]["ok"] == true)
 }
 
-fn probe_plan(caps: &Map<String, Value>, backend: &str, policy: Option<&ProbeBaseline>) -> Value {
+pub(super) fn probe_plan(
+    caps: &Map<String, Value>,
+    backend: &str,
+    policy: Option<&ProbeBaseline>,
+) -> Value {
     let cap = |key| caps.get(key).unwrap_or(&Value::Null);
     let sandbox = match cap("selfcheck_sandbox").as_str() {
         Some("bwrap") => "bwrap",

@@ -1,8 +1,8 @@
 //! Real PostgreSQL 16 integration contract for Phase 2 `VerifierWorkerRepository` (#347).
 
 use pm_data::{
-    queue_channel_for_schema, DataError, MetricsRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories, VerifierWorkerRepository,
+    queue_channel_for_schema, DataError, LeaseReclaimer, MetricsRepository, PgPoolConfig,
+    PgPoolHandle, PgRepositories, VerifierWorkerRepository,
 };
 use pm_domain::*;
 use serde_json::json;
@@ -96,6 +96,37 @@ async fn postgres_verifier_worker_repository_contract() {
     assert_eq!(rec.hardware.as_ref().unwrap()["cpu"]["model"], "EPYC");
     assert_eq!(rec.hardware_at, Some(now));
     assert!(rec.trusted);
+
+    // A reclaimer racing an upload must skip the owner's staging area. Once the
+    // heartbeat releases the lock, each tick removes at most 256 expired pages.
+    sqlx::query("INSERT INTO verifier_inventory_parts(worker_id,batch_id,part,total,backend,trusted,inventory,expires_at)
+        SELECT 'w-pg-1','abandoned',n,256,'lean',1,'{}',CASE WHEN n=257 THEN $1::double precision+10 ELSE $1 END
+        FROM generate_series(0,257) n")
+        .bind(now).execute(pool.pool()).await.unwrap();
+    let mut upload = pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT 1 FROM verifier_worker_owners WHERE worker_id='w-pg-1' FOR UPDATE")
+        .execute(&mut *upload)
+        .await
+        .unwrap();
+    let remaining = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM verifier_inventory_parts WHERE worker_id='w-pg-1'",
+        )
+        .fetch_one(pool.pool())
+    };
+    assert!(repo.reclaim_if_leader(now).await.unwrap().acquired_lock);
+    assert_eq!(remaining().await.unwrap(), 258);
+    upload.commit().await.unwrap();
+    assert!(repo.reclaim_if_leader(now).await.unwrap().acquired_lock);
+    assert_eq!(remaining().await.unwrap(), 2);
+    assert!(repo.reclaim_if_leader(now).await.unwrap().acquired_lock);
+    assert_eq!(remaining().await.unwrap(), 1);
+    let surviving: i32 =
+        sqlx::query_scalar("SELECT part FROM verifier_inventory_parts WHERE worker_id='w-pg-1'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(surviving, 257);
 
     // The service sanitizer rejects a NUL in a whitelisted text field before
     // constructing the repository request, so JSONB never receives it.
@@ -312,6 +343,8 @@ async fn postgres_verifier_worker_repository_contract() {
             && (c.value - 4.0).abs() < f64::EPSILON
     }));
 
+    inventory_final_page_is_retryable_after_rollback(&repo, now).await;
+
     // Clean teardown of disposable test schema.
     pool.close().await;
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
@@ -322,4 +355,56 @@ async fn postgres_verifier_worker_repository_contract() {
         .await
         .expect("drop test schema");
     admin.close().await;
+}
+
+async fn inventory_final_page_is_retryable_after_rollback(repo: &PgRepositories, now: f64) {
+    let batch = "ab".repeat(16);
+    let page = |index, module: &str| UpsertWorkerHeartbeat {
+        worker_id: "inventory-retry".into(),
+        member_id: Some("alice".into()),
+        trusted: true,
+        backend: "lean".into(),
+        worker_version: "3.0.0".into(),
+        max_concurrency: 1,
+        active_jobs: 0,
+        memory_tier: "8g".into(),
+        available_memory_bytes: None,
+        capabilities_json:
+            json!({"modules":[module], "inventory_batch": {"id":batch,"index":index,"total":2}})
+                .to_string(),
+        hardware: None,
+        hardware_at: None,
+        now,
+    };
+    let accepted = |_| Ok(pm_data::HeartbeatTransition::default());
+    let first = page(0, "A");
+    let last = page(1, "B");
+    let (pending, ack) = repo
+        .transition_worker_heartbeat(&first, Some("one"), &accepted)
+        .await
+        .unwrap();
+    assert_eq!(ack["inventory_batch"], batch);
+    assert_eq!(pending.last_heartbeat_at, 0.0);
+    assert!(matches!(
+        repo.transition_worker_heartbeat(&last, Some("two"), &accepted)
+            .await,
+        Err(DataError::Conflict(_))
+    ));
+    let fail = |_| Err(DataError::Unavailable("synthetic callback failure".into()));
+    assert!(matches!(
+        repo.transition_worker_heartbeat(&last, Some("one"), &fail)
+            .await,
+        Err(DataError::Unavailable(_))
+    ));
+    let (published, _) = repo
+        .transition_worker_heartbeat(&last, Some("one"), &accepted)
+        .await
+        .unwrap();
+    let caps: serde_json::Value = serde_json::from_str(&published.capabilities_json).unwrap();
+    assert_eq!(caps["modules"], json!(["A", "B"]));
+    assert!(matches!(
+        repo.transition_worker_heartbeat(&last, Some("one"), &accepted)
+            .await,
+        Err(DataError::Conflict(_))
+    ));
 }

@@ -990,6 +990,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_heartbeat_publishes_inventory_only_on_final_page() {
+        use pm_data::{PgPoolConfig, PgPoolHandle};
+        use serde_json::{json, Value};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        async fn worker(pool: &PgPoolHandle) -> (Value, f64) {
+            let (raw, at): (String, f64) = sqlx::query_as(
+                "SELECT capabilities, last_heartbeat_at FROM verifier_workers WHERE worker_id='paged'",
+            )
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            (serde_json::from_str(&raw).unwrap(), at)
+        }
+
+        let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+            assert_ne!(
+                std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+                Ok("1"),
+                "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+            );
+            return;
+        };
+        let schema = format!(
+            "pm_inventory_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+            .await
+            .unwrap();
+        pm_data::ensure_migration_schema(&admin, &schema)
+            .await
+            .unwrap();
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", &dsn),
+            ("PROOFMESH_RUST_PG_SCHEMA", &schema),
+            ("PROOFMESH_RUST_ROUTES", "verifiers"),
+            (
+                "PROOFMESH_RUST_MEMBER_TOKENS",
+                "Inventory:fixture-key:trusted_verifier",
+            ),
+        ]))
+        .unwrap();
+        let fixture_config = PgPoolConfig::new(dsn).with_schema(&schema);
+        let local = tokio::task::LocalSet::new();
+        let result = local.run_until(local.spawn_local(async move {
+            let fixture = PgPoolHandle::connect(&fixture_config).await.unwrap();
+            pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
+            let url = format!("{}/api/verifiers/heartbeat", spawn(build_host_router(&config).await.unwrap()).await);
+            let client = reqwest::Client::new();
+            let heartbeat = |capabilities: Value| {
+                let request = client.post(&url).bearer_auth("fixture-key")
+                    .header("content-type", "application/json")
+                    .body(json!({"worker_id":"paged", "backend":"lean", "worker_version":"2.14.0", "capabilities":capabilities}).to_string());
+                async move {
+                    let response = request.send().await.unwrap();
+                    let status = response.status();
+                    let body = response.text().await.unwrap();
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    let reply: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(reply["ok"], true);
+                    assert_eq!(reply["worker_id"], "paged");
+                    reply
+                }
+            };
+            let legacy = heartbeat(json!({"modules":["Old"]})).await;
+            assert!(legacy.get("inventory_batch").is_none());
+            let incumbent = worker(&fixture).await;
+            assert_eq!(incumbent.0["modules"], json!(["Old"]));
+
+            let id = "0123456789abcdef0123456789abcdef";
+            let page = |index: u8, modules: Value| json!({
+                "inventory_batch": {"id": id, "index": index, "total": 2},
+                "local_environment_id": format!("sha256:{}", "ab".repeat(32)),
+                "modules": modules,
+                "module_builds": [],
+                "profile_inventory_at": 10
+            });
+            let pending = heartbeat(page(0, json!(["Zeta", "Shared"]))).await;
+            assert_eq!(pending["inventory_batch"], id);
+            assert_eq!(worker(&fixture).await, incumbent);
+
+            let complete = heartbeat(page(1, json!(["Shared", "Alpha"]))).await;
+            assert!(complete.get("inventory_batch").is_none());
+            let (published, at) = worker(&fixture).await;
+            assert_eq!(published["modules"], json!(["Alpha", "Shared", "Zeta"]));
+            assert!(published.get("inventory_batch").is_none());
+            assert!(at > incumbent.1);
+            assert!((published["profile_inventory_at"].as_f64().unwrap() - at).abs() < 1e-6);
+            fixture.close().await;
+        })).await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        admin.close().await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
     async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
         use std::env;
         use std::path::Path;

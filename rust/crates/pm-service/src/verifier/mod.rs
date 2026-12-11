@@ -185,12 +185,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let mut capabilities: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&caps.sanitized_json)
                 .map_err(|err| DomainError::Internal(err.to_string()))?;
-        let probe = selfcheck::Selfcheck::parse(
-            &mut capabilities,
-            &input.backend,
-            self.selfcheck_baseline.as_ref(),
-        )?;
-        let (record, selfcheck) = self
+        validation::normalize_inventory_page(&mut capabilities)?;
+        let probe = selfcheck::Selfcheck::parse(&mut capabilities)?;
+        let (record, mut selfcheck) = self
             .repo
             .transition_worker_heartbeat(
                 &UpsertWorkerHeartbeat {
@@ -203,15 +200,28 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     active_jobs: input.active_jobs,
                     memory_tier: memory_tier.as_str().to_string(),
                     available_memory_bytes: input.available_memory_bytes,
-                    capabilities_json: serde_json::Value::Object(capabilities).to_string(),
+                    capabilities_json: serde_json::to_string(&capabilities)
+                        .map_err(|err| DomainError::Internal(err.to_string()))?,
                     hardware: sanitized_hardware.as_ref().map(|h| h.value.clone()),
                     hardware_at: sanitized_hardware.as_ref().map(|h| h.collected_at),
                     now,
                 },
                 probe.instance.as_deref(),
                 &|prior| {
+                    let merged = prior
+                        .published_capabilities_json
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|err| DataError::Decode(err.to_string()))?;
+                    let environments = selfcheck::probe_plan(
+                        merged.as_ref().unwrap_or(&capabilities),
+                        &input.backend,
+                        self.selfcheck_baseline.as_ref(),
+                    );
                     probe.transition(
                         prior,
+                        environments,
                         &input.worker_id,
                         now,
                         self.policy.worker_stale_seconds,
@@ -238,6 +248,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 checkpoint_json = %ev.to_json_line()
             );
         }
+        let inventory_batch = selfcheck
+            .remove("inventory_batch")
+            .and_then(|id| id.as_str().map(str::to_owned));
         Ok(WorkerHeartbeatResponse {
             ok: true,
             worker_id: record.worker_id,
@@ -248,6 +261,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             health_status: status.as_str().to_string(),
             protocol_version: caps.protocol_version,
             effective_kinds,
+            inventory_batch,
             selfcheck,
         })
     }
