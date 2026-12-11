@@ -269,7 +269,7 @@ and `Sort _` continue through Lean's type checks.
 
 `POST /api/tasks/<task_id>/nodes/<node_id>/replan` 调用 `replan_node`。空对象重新开放该节点。提供 `child_specs`、`glue_proof` 和可选的 `glue_helpers` 时先验证胶水，再原子替换子树。现有后代标记为 PRUNED 并释放租约，保留历史，新增节点使用全新的 ID。节点版本递增，旧草稿、已合并文件及当前失败标记清空。要调整已被父胶水引用的命题，重规划其父节点。根命题始终冻结。
 
-闭合命题可跨行。建题、证明及拆分使用 `helpers` 传递节点局部 Lean 声明。导入器的骨架使用 `glue_helpers`，内部映射到建题的 `helpers`。网关可运行 `proofmesh-import-gap --db "$PROOFMESH_DATABASE_URL" --verifier-backend lean`，或通过 HTTPS POST 到完整建题 URL。
+闭合命题可跨行。建题、证明及拆分使用 `helpers` 传递节点局部 Lean 声明。网关可运行 `proofmesh-import-gap --db "$PROOFMESH_DATABASE_URL" --verifier-backend lean` 直接创建根任务，并用 `--skeleton` 提供 `shared_prelude`。带子节点、胶水证明或局部声明的骨架需要用 `--url` 发送到支持拆分建题的 HTTPS 端点。导入器将文件中的 `glue_helpers` 映射为建题请求的 `helpers`。
 
 `PROOFMESH_TOKENS_FILE` 指定令牌文件（原 `--tokens-file` 已随 #387 退役），也可用 `PROOFMESH_TOKENS` 传入相同 JSON。每个键为随机生成的内部令牌，值含 `member_id` 和 `role`。planner 可建题和重规划，prover 的写工具仅接受自己的成员名或以“成员名:”开头的客户端 ID。单令牌模式保留 planner 权限。例如，在私有配置目录准备多 Planner、Prover 和 Admin 的令牌文件，再分别向对应成员分发令牌。以服务账户读取该文件。
 
