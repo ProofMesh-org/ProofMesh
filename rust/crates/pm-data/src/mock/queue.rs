@@ -33,6 +33,11 @@ pub struct MockVerificationJob {
     pub lease_expires_at: Option<f64>,
     pub attempts: i32,
     pub max_attempts: i32,
+    pub required_replicas: i32,
+    pub replicas: Vec<String>,
+    pub replica_members: Vec<String>,
+    pub replica_digests: Vec<String>,
+    pub quorum_conflict: bool,
     pub priority: i32,
     pub trust_tier: String,
     pub created_at: f64,
@@ -70,6 +75,11 @@ impl Default for MockVerificationJob {
             lease_expires_at: None,
             attempts: 0,
             max_attempts: 3,
+            required_replicas: 1,
+            replicas: Vec::new(),
+            replica_members: Vec::new(),
+            replica_digests: Vec::new(),
+            quorum_conflict: false,
             priority: 0,
             trust_tier: "AUTHORITATIVE".into(),
             created_at: 0.0,
@@ -278,6 +288,12 @@ impl VerifierQueueRepository for MockQueueRepo {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         self.with_state(|s| {
+            let voter_id = req
+                .worker_member_id
+                .as_deref()
+                .filter(|member| !member.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("worker:{}", req.worker_id));
             let candidate_idx = s
                 .verification_jobs
                 .iter()
@@ -292,6 +308,8 @@ impl VerifierQueueRepository for MockQueueRepo {
                         && !j.expires_at.is_some_and(|exp| exp <= req.now)
                         && (!j.affinity_until.is_some_and(|until| until > req.now)
                             || j.preferred_member_id == req.worker_member_id)
+                        && (j.required_replicas <= 1
+                            || !j.replica_members.contains(&voter_id))
                 })
                 .min_by(|(_, a), (_, b)| {
                     b.priority
@@ -384,6 +402,71 @@ impl VerifierQueueRepository for MockQueueRepo {
                 .ok_or_else(|| stale_lease("verification job"))?;
             let old_worker = s.verification_jobs[idx].worker_id.clone();
             let job = &mut s.verification_jobs[idx];
+            if job.required_replicas > 1
+                && matches!(
+                    req.terminal_status,
+                    VerificationTerminalStatus::Done | VerificationTerminalStatus::Failed
+                )
+            {
+                let voter = job
+                    .worker_member_id
+                    .clone()
+                    .filter(|member| !member.is_empty())
+                    .unwrap_or_else(|| format!("worker:{}", req.worker_id));
+                if req.counts_toward_job_outcome == Some(true)
+                    && req.completion_digest.is_some()
+                    && !job.replica_members.contains(&voter)
+                {
+                    job.replica_members.push(voter);
+                    job.replicas
+                        .push(req.result_json.clone().unwrap_or_else(|| "null".into()));
+                    job.replica_digests
+                        .push(req.completion_digest.clone().unwrap());
+                }
+                let quorum = job.required_replicas as usize;
+                let matching = req.completion_digest.as_ref().is_some_and(|digest| {
+                    job.replica_digests
+                        .iter()
+                        .filter(|vote| *vote == digest)
+                        .count()
+                        >= quorum
+                });
+                let quorum_reached = job.replica_digests.len() >= quorum;
+                let conflict = quorum_reached && !matching;
+                if conflict {
+                    job.status = "FAILED".into();
+                    job.quorum_conflict = true;
+                    job.source.clear();
+                    job.result_json = Some("{\"quorum_conflict\":true}".into());
+                } else if matching {
+                    job.status = match req.terminal_status {
+                        VerificationTerminalStatus::Done => "DONE".into(),
+                        VerificationTerminalStatus::Failed => "FAILED".into(),
+                        VerificationTerminalStatus::Requeue => unreachable!(),
+                    };
+                    job.source.clear();
+                    job.result_json = req.result_json.clone();
+                } else {
+                    let retries_used = job
+                        .attempts
+                        .saturating_sub(job.replica_members.len() as i32);
+                    job.status = if retries_used >= job.max_attempts {
+                        job.source.clear();
+                        "EXPIRED".into()
+                    } else {
+                        "QUEUED".into()
+                    };
+                }
+                if job.status == "QUEUED" || job.status == "EXPIRED" {
+                    job.worker_id = None;
+                    job.worker_member_id = None;
+                    job.lease_expires_at = None;
+                }
+                s.dec_worker_slot(old_worker.as_deref());
+                s.emitted_events
+                    .push(format!("verification_completed:{}", req.job_id));
+                return Ok(());
+            }
             match req.terminal_status {
                 VerificationTerminalStatus::Requeue => {
                     job.status = "QUEUED".into();
