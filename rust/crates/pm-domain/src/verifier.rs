@@ -307,6 +307,14 @@ pub struct WorkerHeartbeatInput {
 }
 
 /// Bounds shared with `proofmesh.verifier_modules` and the legacy Host.
+pub const INVENTORY_FIELDS: [&str; 6] = [
+    "modules",
+    "l2_modules",
+    "certificate_modules",
+    "module_builds",
+    "l2_module_builds",
+    "certificate_module_builds",
+];
 pub const MAX_INVENTORY_PARTS: u16 = 256;
 pub const MAX_STAGED_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
 
