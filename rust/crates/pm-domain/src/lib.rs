@@ -24,6 +24,8 @@ pub enum DomainError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("self-check instance retired")]
+    SelfcheckRetired,
     #[error("{0}")]
     ServiceUnavailable(String),
     #[error("{0}")]
@@ -91,6 +93,27 @@ pub struct RuntimeInfo {
     pub endpoints: RuntimeEndpoints,
 }
 
+/// Invisible characters that `char::is_control()` (Unicode `Cc`) does not cover but
+/// that enable text spoofing in untrusted planner/peer free text: Unicode bidi
+/// controls (embeddings, overrides, isolates), zero-width and joiner characters,
+/// soft hyphen, the byte-order mark, and the Unicode tag block. The text cleaners
+/// strip these in addition to `Cc`; see #410. Targeted at the realistic vectors —
+/// pm-domain stays dependency-free, so this is not an exhaustive `Cf` filter.
+pub(crate) fn is_unsafe_invisible_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD              // SOFT HYPHEN
+        | 0x061C            // ARABIC LETTER MARK
+        | 0x180E            // MONGOLIAN VOWEL SEPARATOR
+        | 0x200B..=0x200F   // ZWSP, ZWNJ, ZWJ, LRM, RLM
+        | 0x202A..=0x202E   // LRE, RLE, PDF, LRO, RLO
+        | 0x2060..=0x2064   // WORD JOINER + invisible operators
+        | 0x2066..=0x2069   // LRI, RLI, FSI, PDI
+        | 0xFEFF            // BOM / ZWNBSP
+        | 0xE0000..=0xE007F // Unicode tag block
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +132,23 @@ mod tests {
     fn domain_error_displays_inner_message() {
         let err = DomainError::Conflict("lease epoch mismatch".to_string());
         assert_eq!(err.to_string(), "lease epoch mismatch");
+    }
+
+    #[test]
+    fn cleaners_strip_bidi_and_zero_width_but_keep_nl_tab() {
+        let nl = char::from_u32(0x0A).unwrap();
+        let tab = char::from_u32(0x09).unwrap();
+        let rlo = char::from_u32(0x202E).unwrap();
+        let zwsp = char::from_u32(0x200B).unwrap();
+        let soft_hyphen = char::from_u32(0x00AD).unwrap();
+        let tag = char::from_u32(0xE0041).unwrap();
+        let dirty = format!(
+            "ab{}cd{}{}ef{}gh{}ij{}kl",
+            rlo, zwsp, soft_hyphen, nl, tab, tag
+        );
+        let expected = format!("abcdef{}gh{}ijkl", nl, tab);
+        assert_eq!(crate::clean_planner_text(&dirty), expected);
+        assert_eq!(crate::clean_peer_text(&dirty), expected);
     }
 }
 

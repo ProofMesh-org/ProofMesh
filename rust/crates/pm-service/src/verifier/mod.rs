@@ -7,6 +7,7 @@
 mod certificate;
 pub mod classification;
 pub mod health;
+mod selfcheck;
 pub mod validation;
 
 pub use certificate::decode_certificate_artifact;
@@ -78,6 +79,7 @@ pub struct VerifierService<R> {
     repo: R,
     backend: String,
     policy: HealthPolicyConfig,
+    selfcheck_baseline: Option<selfcheck::ProbeBaseline>,
 }
 
 impl<R> VerifierService<R> {
@@ -86,7 +88,14 @@ impl<R> VerifierService<R> {
             repo,
             backend: backend.into(),
             policy,
+            selfcheck_baseline: None,
         }
+    }
+
+    /// Load the same baseline policy JSON used by the Python Worker.
+    pub fn with_selfcheck_baseline(mut self, policy: &str) -> Result<Self, String> {
+        self.selfcheck_baseline = Some(selfcheck::ProbeBaseline::parse(policy)?);
+        Ok(self)
     }
 
     pub fn backend(&self) -> &str {
@@ -168,21 +177,40 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         );
         let update_available = worker_update_available(&version, caps.protocol_version);
 
-        let record = self
+        let mut capabilities: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&caps.sanitized_json)
+                .map_err(|err| DomainError::Internal(err.to_string()))?;
+        let probe = selfcheck::Selfcheck::parse(
+            &mut capabilities,
+            &input.backend,
+            self.selfcheck_baseline.as_ref(),
+        )?;
+        let (record, selfcheck) = self
             .repo
-            .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
-                worker_id: input.worker_id.clone(),
-                member_id: caller.member_id.clone(),
-                trusted,
-                backend: input.backend.clone(),
-                worker_version: version,
-                max_concurrency: input.max_concurrency,
-                active_jobs: input.active_jobs,
-                memory_tier: memory_tier.as_str().to_string(),
-                available_memory_bytes: input.available_memory_bytes,
-                capabilities_json: caps.sanitized_json,
-                now,
-            })
+            .transition_worker_heartbeat(
+                &UpsertWorkerHeartbeat {
+                    worker_id: input.worker_id.clone(),
+                    member_id: caller.member_id.clone(),
+                    trusted,
+                    backend: input.backend.clone(),
+                    worker_version: version,
+                    max_concurrency: input.max_concurrency,
+                    active_jobs: input.active_jobs,
+                    memory_tier: memory_tier.as_str().to_string(),
+                    available_memory_bytes: input.available_memory_bytes,
+                    capabilities_json: serde_json::Value::Object(capabilities).to_string(),
+                    now,
+                },
+                probe.instance.as_deref(),
+                &|prior| {
+                    probe.transition(
+                        prior,
+                        &input.worker_id,
+                        now,
+                        self.policy.worker_stale_seconds,
+                    )
+                },
+            )
             .await
             .map_err(DataError::into_domain)?;
 
@@ -213,6 +241,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             health_status: status.as_str().to_string(),
             protocol_version: caps.protocol_version,
             effective_kinds,
+            selfcheck,
         })
     }
 
@@ -241,6 +270,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             )));
         };
         check_worker_ownership(caller, &worker)?;
+        if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            self.repo
+                .check_claim_instance(&input.worker_id, input.instance_id.as_deref())
+                .await
+                .map_err(DataError::into_domain)?;
+            return Ok(None);
+        }
 
         if worker.backend != input.backend {
             return Err(DomainError::BadRequest(
@@ -248,14 +284,6 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             ));
         }
 
-        // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
-        if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
-            || worker.active_jobs >= worker.max_concurrency
-        {
-            return Ok(None);
-        }
-
-        // Validate admission token if provided (or required for non-trusted workers on Lean).
         if let Some(ref token_hash) = input.admission_token_hash {
             let grant = self
                 .repo
@@ -272,6 +300,17 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     "verifier admission does not match worker identity".into(),
                 ));
             }
+        } else if worker.backend == "lean" && !caller.trusted_verifier && !caller.is_admin() {
+            return Err(DomainError::Forbidden(
+                "Lean verification claims require verifier admission".into(),
+            ));
+        }
+
+        // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
+        if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
+            || worker.active_jobs >= worker.max_concurrency
+        {
+            return Ok(None);
         }
 
         let caps = validate_capabilities(&worker.capabilities_json)?;
@@ -300,6 +339,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         let worker_trusted = worker.trusted;
         let req = ClaimVerificationJobRequest {
+            instance_id: input.instance_id.clone(),
             worker_id: worker.worker_id,
             worker_member_id: worker.member_id,
             worker_admission: input.admission_token_hash.clone(),
@@ -565,6 +605,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {} is not registered", input.worker_id))
             })?;
         check_worker_ownership(caller, &worker)?;
+        if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            self.repo
+                .check_claim_instance(&input.worker_id, input.instance_id.as_deref())
+                .await
+                .map_err(DataError::into_domain)?;
+            return Ok(None);
+        }
 
         let token_hash = input.admission_token_hash.as_deref().ok_or_else(|| {
             DomainError::Forbidden("certificate claims require heavy admission".into())
@@ -606,6 +653,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let claimed = self
             .repo
             .claim_certificate_job(&ClaimCertificateJobRequest {
+                instance_id: input.instance_id.clone(),
                 worker_id: worker.worker_id,
                 worker_member_id: grant.member_id,
                 worker_admission: token_hash.to_string(),
@@ -788,6 +836,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {} is not registered", input.worker_id))
             })?;
         check_worker_ownership(caller, &worker)?;
+        if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            self.repo
+                .check_claim_instance(&input.worker_id, input.instance_id.as_deref())
+                .await
+                .map_err(DataError::into_domain)?;
+            return Ok(None);
+        }
 
         if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
             || worker.active_jobs >= worker.max_concurrency
@@ -798,6 +853,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let claimed = self
             .repo
             .claim_module_build_job(&ClaimModuleBuildJobRequest {
+                instance_id: input.instance_id.clone(),
                 worker_id: worker.worker_id,
                 backend: input.backend.clone(),
                 baseline_id: input.baseline_id.clone(),

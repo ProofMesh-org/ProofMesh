@@ -77,6 +77,7 @@ pub struct HostConfig {
     pub pg_max_connections: u32,
     pub pg_statement_timeout: Option<Duration>,
     pub backend: String,
+    pub verifier_baseline_policy: Option<String>,
     pub reclaim_interval: Duration,
     pub queue_poll_interval: Duration,
     pub background_tasks: bool,
@@ -453,6 +454,8 @@ impl HostConfig {
             pg_max_connections,
             pg_statement_timeout,
             backend,
+            verifier_baseline_policy: lookup("PROOFMESH_VERIFIER_BASELINE_POLICY")
+                .filter(|path| !path.trim().is_empty()),
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
             queue_poll_interval: Duration::from_millis(queue_poll_ms),
             background_tasks,

@@ -666,3 +666,84 @@ async fn postgres_pool_rejects_missing_configured_schema() {
     );
     lazy.close().await;
 }
+
+/// #410 §5: member keys match as literal prefixes, never as LIKE patterns.
+///
+/// `list_active_leases` used to build `claimed_by LIKE '<member_key>:%'`, so a member
+/// key containing `_` (e.g. `a_b`) also matched a wildcard-sibling member (`axb:1`) and
+/// leaked its lease. The query now matches `strpos(claimed_by, '<member_key>:') = 1`.
+#[tokio::test]
+async fn postgres_member_lease_prefix_is_literal() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!(
+            "Skipping PostgreSQL member-lease prefix contract (PROOFMESH_DATABASE_URL unset)"
+        );
+        return;
+    };
+    let schema = format!(
+        "pm_lease_prefix_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    // Create explicitly so even an unexpected name collision never reuses another schema.
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let config = PgPoolConfig {
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..PgPoolConfig::new(dsn).with_schema(schema.clone())
+    };
+    let result = tokio::spawn(async move {
+        bootstrap_schema(&config);
+        let schema_name = config.schema.clone().unwrap();
+        member_lease_prefix_is_literal(config).await;
+        eprintln!("Verified member-lease literal-prefix contract against schema {schema_name}");
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+async fn member_lease_prefix_is_literal(config: PgPoolConfig) {
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    for statement in [
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners,tags,merged_source)
+            VALUES ('t','Demo','True','["Mathlib"]','lean','owner','[]','[]','merged')"#,
+        r#"INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('t','root','VERIFIED','True','[]')"#,
+        r#"INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,depends_on,lease_expires_at,
+                lease_epoch,claimed_by,model_id,harness,dispatch_paused)
+            VALUES ('t','lease_underscore','root','LEASED','True','[]','[]',101,1,'a_b:1','model','cli',0),
+                   ('t','lease_wildcard','root','LEASED','True','[]','[]',101,1,'axb:1','model','cli',0)"#,
+    ] {
+        sqlx::query(statement).execute(pool.pool()).await.unwrap();
+    }
+    let repo = PgRepositories::new(pool.clone());
+    // `_` in "a_b" is a literal character, not a LIKE single-char wildcard: the query
+    // must not pick up the wildcard-sibling member's "axb:1" lease.
+    let leases = repo.list_active_leases("a_b", 100.).await.unwrap();
+    assert_eq!(
+        leases.len(),
+        1,
+        "a member key containing `_` must not match a wildcard-sibling lease"
+    );
+    assert_eq!(leases[0].node_id, "lease_underscore");
+    // A plain member key still resolves to exactly its own lease.
+    let plain = repo.list_active_leases("axb", 100.).await.unwrap();
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain[0].node_id, "lease_wildcard");
+}

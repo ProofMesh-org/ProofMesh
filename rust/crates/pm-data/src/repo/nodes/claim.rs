@@ -460,7 +460,8 @@ pub(super) async fn list_active_leases(
     now: f64,
 ) -> Result<Vec<MemberLeaseItem>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
-    let prefix = format!("{member_key}:%");
+    // Literal prefix for strpos; LIKE would treat _ / % in member_key as wildcards.
+    let prefix = format!("{member_key}:");
     let rows = sqlx::query(SELECT_MEMBER_ACTIVE_LEASES)
         .bind(member_key)
         .bind(&prefix)
@@ -1044,7 +1045,7 @@ SELECT node_id, task_id, lease_epoch, claimed_by, lease_expires_at
 FROM nodes
 WHERE status = 'LEASED'
   AND lease_expires_at > $3
-  AND (claimed_by = $1 OR claimed_by LIKE $2)
+  AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)
 ORDER BY lease_expires_at ASC, node_id ASC";
 
 const INSERT_SUBMISSION_RECEIPT: &str = "

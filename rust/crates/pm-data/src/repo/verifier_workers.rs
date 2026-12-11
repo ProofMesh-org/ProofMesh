@@ -5,12 +5,68 @@ use crate::notify::emit_notify;
 use async_trait::async_trait;
 use sqlx::{postgres::PgRow, Row};
 
+#[derive(Debug, Default)]
+pub struct SelfcheckSnapshot {
+    pub interval: Option<f64>,
+    pub state: Option<String>,
+    pub challenge: Option<String>,
+    pub confirmed: Option<String>,
+    pub current_instance: Option<(String, i32)>,
+    pub known_instance: bool,
+    pub incumbent: Option<WorkerControlRecord>,
+    pub handoff_challenge: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct SelfcheckUpdate {
+    pub interval: f64,
+    pub state: serde_json::Value,
+    pub challenge: Option<serde_json::Value>,
+    pub confirmed: Option<String>,
+    pub measurements: serde_json::Map<String, serde_json::Value>,
+    pub events: Vec<NewHealthEvent>,
+}
+
+#[derive(Debug, Default)]
+pub struct HeartbeatTransition {
+    pub retired: bool,
+    pub handoff_challenge: Option<serde_json::Value>,
+    pub register_instance: Option<(String, i32)>,
+    pub update: Option<SelfcheckUpdate>,
+    pub response: serde_json::Map<String, serde_json::Value>,
+}
+
+pub type HeartbeatResult = (
+    WorkerControlRecord,
+    serde_json::Map<String, serde_json::Value>,
+);
+
 #[async_trait]
 pub trait VerifierWorkerRepository: Send + Sync {
     async fn upsert_worker_heartbeat(
         &self,
         req: &UpsertWorkerHeartbeat,
-    ) -> Result<WorkerControlRecord, DataError>;
+    ) -> Result<WorkerControlRecord, DataError> {
+        let (worker, _) = self
+            .transition_worker_heartbeat(req, None, &|_| Ok(HeartbeatTransition::default()))
+            .await?;
+        Ok(worker)
+    }
+
+    async fn transition_worker_heartbeat(
+        &self,
+        req: &UpsertWorkerHeartbeat,
+        instance: Option<&str>,
+        transition: &(dyn Fn(SelfcheckSnapshot) -> Result<HeartbeatTransition, DataError>
+              + Send
+              + Sync),
+    ) -> Result<HeartbeatResult, DataError>;
+
+    async fn check_claim_instance(
+        &self,
+        worker_id: &str,
+        instance: Option<&str>,
+    ) -> Result<bool, DataError>;
 
     async fn get_worker(
         &self,
@@ -117,10 +173,25 @@ async fn insert_health_event(
 
 #[async_trait]
 impl VerifierWorkerRepository for PgRepositories {
-    async fn upsert_worker_heartbeat(
+    async fn check_claim_instance(
+        &self,
+        worker_id: &str,
+        instance: Option<&str>,
+    ) -> Result<bool, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let allowed = lock_claim_instance(&mut tx, worker_id, instance).await?;
+        tx.commit().await?;
+        Ok(allowed)
+    }
+
+    async fn transition_worker_heartbeat(
         &self,
         req: &UpsertWorkerHeartbeat,
-    ) -> Result<WorkerControlRecord, DataError> {
+        instance: Option<&str>,
+        transition: &(dyn Fn(SelfcheckSnapshot) -> Result<HeartbeatTransition, DataError>
+              + Send
+              + Sync),
+    ) -> Result<HeartbeatResult, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
 
         sqlx::query(BIND_WORKER_OWNER)
@@ -139,6 +210,38 @@ impl VerifierWorkerRepository for PgRepositories {
             return Err(DataError::Conflict(
                 "worker_id registered to another member".into(),
             ));
+        }
+
+        let snapshot = read_selfcheck(&mut tx, &req.worker_id, instance).await?;
+        let change = transition(snapshot)?;
+        if change.retired {
+            let record = fetch_worker_control(&mut tx, &req.worker_id)
+                .await?
+                .unwrap_or_else(|| WorkerControlRecord {
+                    worker_id: req.worker_id.clone(),
+                    ..Default::default()
+                });
+            tx.commit().await?;
+            return Ok((record, change.response));
+        }
+
+        if let Some(challenge) = change.handoff_challenge {
+            let record = fetch_worker_control(&mut tx, &req.worker_id)
+                .await?
+                .filter(|record| record.member_id == req.member_id)
+                .ok_or_else(|| {
+                    DataError::Conflict("worker_id registered to another member".into())
+                })?;
+            sqlx::query(
+                "INSERT INTO verifier_legacy_handoffs(worker_id, challenge) VALUES ($1, $2)
+                 ON CONFLICT(worker_id) DO UPDATE SET challenge = excluded.challenge",
+            )
+            .bind(&req.worker_id)
+            .bind(challenge.to_string())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok((record, change.response));
         }
 
         let updated = sqlx::query(UPSERT_WORKER)
@@ -161,6 +264,23 @@ impl VerifierWorkerRepository for PgRepositories {
             ));
         }
 
+        if let Some((instance, generation)) = change.register_instance {
+            sqlx::query(
+                "INSERT INTO verifier_worker_instances(worker_id, instance_id, generation) VALUES ($1, $2, $3)",
+            )
+            .bind(&req.worker_id)
+            .bind(instance)
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM verifier_legacy_handoffs WHERE worker_id = $1")
+                .bind(&req.worker_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(update) = change.update {
+            write_selfcheck(&mut tx, &req.worker_id, update).await?;
+        }
         let record = fetch_worker_control(&mut tx, &req.worker_id)
             .await?
             .ok_or_else(|| DataError::NotFound(format!("worker {}", req.worker_id)))?;
@@ -171,7 +291,7 @@ impl VerifierWorkerRepository for PgRepositories {
         )
         .await?;
         tx.commit().await?;
-        Ok(record)
+        Ok((record, change.response))
     }
 
     async fn get_worker(
@@ -386,6 +506,147 @@ impl VerifierWorkerRepository for PgRepositories {
     }
 }
 
+// Heartbeat updates the worker row before writing its generation. Lock that
+// row first, then read the generation in a fresh READ COMMITTED snapshot.
+pub(super) async fn lock_claim_instance(
+    db: &mut PgConnection,
+    worker_id: &str,
+    instance: Option<&str>,
+) -> Result<bool, DataError> {
+    let Some(row) = sqlx::query(
+        "SELECT selfcheck_interval, pm_json_text(capabilities, '$.selfcheck_instance') AS legacy_instance
+         FROM verifier_workers WHERE worker_id = $1 FOR UPDATE",
+    )
+    .bind(worker_id)
+    .fetch_optional(&mut *db)
+    .await?
+    else {
+        return Ok(false);
+    };
+    if row
+        .try_get::<Option<f64>, _>("selfcheck_interval")?
+        .is_none()
+    {
+        return Ok(instance.is_none());
+    }
+
+    let row_generation = sqlx::query(
+        "SELECT (SELECT instance_id FROM verifier_worker_instances
+                 WHERE worker_id = $1 ORDER BY generation DESC LIMIT 1) AS active,
+                EXISTS(SELECT 1 FROM verifier_worker_instances
+                       WHERE worker_id = $1 AND instance_id = $2) AS known",
+    )
+    .bind(worker_id)
+    .bind(instance)
+    .fetch_one(db)
+    .await?;
+    let active: Option<String> = row_generation.try_get("active")?;
+    let active = active.or(row.try_get("legacy_instance")?);
+    if active.as_deref() == instance {
+        return Ok(true);
+    }
+    if instance.is_none() || row_generation.try_get::<bool, _>("known")? {
+        return Err(DataError::SelfcheckRetired);
+    }
+    Ok(false)
+}
+
+async fn read_selfcheck(
+    db: &mut PgConnection,
+    worker_id: &str,
+    instance: Option<&str>,
+) -> Result<SelfcheckSnapshot, DataError> {
+    // Preserve the incumbent process identity when importing a registration from an older Host.
+    sqlx::query(
+        "INSERT INTO verifier_worker_instances(worker_id, instance_id, generation)
+         SELECT worker_id, pm_json_text(capabilities, '$.selfcheck_instance'), 1
+         FROM verifier_workers w
+         WHERE worker_id = $1 AND selfcheck_interval IS NOT NULL
+           AND pm_json_text(capabilities, '$.selfcheck_instance') IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM verifier_worker_instances i WHERE i.worker_id = w.worker_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(worker_id)
+    .execute(&mut *db)
+    .await?;
+    let row = sqlx::query(
+        "SELECT w.selfcheck_interval, w.selfcheck_state, w.selfcheck_challenge, w.selfcheck_id,
+                w.backend, w.worker_version, w.last_heartbeat_at,
+                CASE WHEN incumbent.instance_id IS NULL AND $2::text IS NOT NULL
+                     THEN w.capabilities END AS incumbent_capabilities,
+                handoff.challenge AS handoff_challenge, incumbent.instance_id, incumbent.generation,
+                EXISTS(SELECT 1 FROM verifier_worker_instances
+                       WHERE worker_id = $1 AND instance_id = $2) AS known_instance
+         FROM (SELECT $1::text AS worker_id) requested
+         LEFT JOIN verifier_workers w USING (worker_id)
+         LEFT JOIN verifier_legacy_handoffs handoff USING (worker_id)
+         LEFT JOIN LATERAL (
+             SELECT instance_id, generation FROM verifier_worker_instances
+             WHERE worker_id = requested.worker_id ORDER BY generation DESC LIMIT 1
+         ) incumbent ON TRUE",
+    )
+    .bind(worker_id)
+    .bind(instance)
+    .fetch_one(db)
+    .await?;
+    let instance_id: Option<String> = row.try_get("instance_id")?;
+    let generation: Option<i32> = row.try_get("generation")?;
+    let capabilities: Option<String> = row.try_get("incumbent_capabilities")?;
+    let incumbent = if let Some(capabilities_json) = capabilities {
+        Some(WorkerControlRecord {
+            backend: row.try_get("backend")?,
+            worker_version: row.try_get("worker_version")?,
+            last_heartbeat_at: row.try_get("last_heartbeat_at")?,
+            capabilities_json,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+    Ok(SelfcheckSnapshot {
+        interval: row.try_get("selfcheck_interval")?,
+        state: row.try_get("selfcheck_state")?,
+        challenge: row.try_get("selfcheck_challenge")?,
+        confirmed: row.try_get("selfcheck_id")?,
+        current_instance: instance_id.zip(generation),
+        known_instance: row.try_get("known_instance")?,
+        incumbent,
+        handoff_challenge: row.try_get("handoff_challenge")?,
+    })
+}
+
+async fn write_selfcheck(
+    db: &mut PgConnection,
+    worker_id: &str,
+    update: SelfcheckUpdate,
+) -> Result<(), DataError> {
+    let l1 = &update.state["L1"];
+    sqlx::query(
+        "UPDATE verifier_workers SET selfcheck_interval = $2, selfcheck_state = $3,
+             selfcheck_challenge = $4, selfcheck_id = $5, selfcheck_at = $6,
+             selfcheck_due_at = $7, selfcheck_ok = $8, selfcheck_result = $9
+         WHERE worker_id = $1",
+    )
+    .bind(worker_id)
+    .bind(update.interval)
+    .bind(update.state.to_string())
+    .bind(update.challenge.map(|value| value.to_string()))
+    .bind(update.confirmed)
+    .bind(l1["at"].as_f64())
+    .bind(l1["due_at"].as_f64())
+    .bind(l1["ok"].as_bool().map(i32::from))
+    .bind(
+        (!update.measurements.is_empty())
+            .then(|| serde_json::Value::Object(update.measurements).to_string()),
+    )
+    .execute(&mut *db)
+    .await?;
+    for event in update.events {
+        insert_health_event(db, &event).await?;
+    }
+    Ok(())
+}
+
 const BIND_WORKER_OWNER: &str = "
 INSERT INTO verifier_worker_owners(worker_id, member_id, first_seen_at)
 VALUES ($1, $2, $3)
@@ -394,7 +655,8 @@ ON CONFLICT(worker_id) DO NOTHING";
 const CHECK_WORKER_OWNER: &str = "
 SELECT 1
 FROM verifier_worker_owners
-WHERE worker_id = $1 AND member_id IS NOT DISTINCT FROM $2";
+WHERE worker_id = $1 AND member_id IS NOT DISTINCT FROM $2
+FOR UPDATE";
 
 const UPSERT_WORKER: &str = "
 INSERT INTO verifier_workers(

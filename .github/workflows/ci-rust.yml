@@ -5,6 +5,7 @@ on:
     paths:
       - 'rust/**'
       - 'scripts/check_rust_layers.py'
+      - 'scripts/check_summary_compat.py'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
       - 'proofmesh/broadcasts.py'
@@ -15,6 +16,7 @@ on:
     paths:
       - 'rust/**'
       - 'scripts/check_rust_layers.py'
+      - 'scripts/check_summary_compat.py'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
       - 'proofmesh/broadcasts.py'
@@ -77,6 +79,17 @@ jobs:
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Run workspace tests (including PostgreSQL 16 contract)
         run: cargo test --manifest-path rust/Cargo.toml --workspace -- --nocapture
+      - name: Check out the staging Python fallback for the MCP contract
+        uses: actions/checkout@v4
+        with:
+          ref: 5f9530f3eb5fd0ba2c94d26f1b7f4baf23afc8b8
+          path: .compat-host
+          sparse-checkout: proofmesh
+          persist-credentials: false
+      - name: Check get_task_summary over the Rust and Python compatibility route
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p pm-host
+          PYTHONPATH="$GITHUB_WORKSPACE/.compat-host" python3 scripts/check_summary_compat.py rust/target/debug/pm-host
       - name: Check the minimum supported Rust version
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("rust/Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
