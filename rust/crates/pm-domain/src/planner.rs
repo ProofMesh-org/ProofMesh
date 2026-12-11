@@ -424,11 +424,13 @@ pub fn validate_entity_id(field: &str, raw: &str) -> Result<String, DomainError>
     Ok(trimmed.to_string())
 }
 
-/// Strip control characters except `\n` and `\t` (mirrors `invites.py::clean_peer_text`).
+/// Strip Cc control characters (keeping newlines/tabs) plus invisible bidi/zero-width/tag format characters (#410).
 pub fn clean_planner_text(value: &str) -> String {
     value
         .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .filter(|&c| {
+            c == '\n' || c == '\t' || !c.is_control() && !crate::is_unsafe_invisible_char(c)
+        })
         .collect()
 }
 

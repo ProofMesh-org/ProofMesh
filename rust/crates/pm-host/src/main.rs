@@ -146,6 +146,7 @@ mod tests {
             pg_max_connections: 8,
             pg_statement_timeout: None,
             backend: "lean".to_string(),
+            verifier_baseline_policy: None,
             reclaim_interval: Duration::from_secs(5),
             queue_poll_interval: Duration::from_secs(1),
             background_tasks: false,
@@ -940,6 +941,11 @@ mod tests {
                 roles: vec!["trusted_verifier".to_string()],
             },
             StaticMemberToken {
+                member_id: "bob".into(),
+                token: "tok-replica".into(),
+                roles: vec!["trusted_verifier".into()],
+            },
+            StaticMemberToken {
                 member_id: "ops".to_string(),
                 token: "tok-admin".to_string(),
                 roles: vec!["admin".to_string()],
@@ -959,6 +965,7 @@ mod tests {
                 job_class: "SHORT".to_string(),
                 memory_tier: "8g".to_string(),
                 source: "theorem demo : True := trivial".to_string(),
+                required_replicas: 2,
                 max_attempts: 3,
                 trust_tier: "AUTHORITATIVE".to_string(),
                 created_at: 100.0,
@@ -994,7 +1001,7 @@ mod tests {
         let router_telemetry = Arc::new(RouterTelemetry::new());
         let host_telemetry = Arc::new(HostTelemetry::new(router_telemetry.clone(), None));
         let verifier_svc = Arc::new(VerifierService::new(
-            verifier_repo,
+            verifier_repo.clone(),
             "lean",
             HealthPolicyConfig::default(),
         ));
@@ -1024,73 +1031,65 @@ mod tests {
                 ),
         );
 
-        let hb_req = Request::builder()
-            .method("POST")
-            .uri("/api/verifiers/heartbeat")
-            .header(header::AUTHORIZATION, "Bearer tok-verifier")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
+        for (worker, token, duration_ms, expected_status) in [
+            ("w-e2e", "tok-verifier", 88, "QUEUED"),
+            ("w-e2e-replica", "tok-replica", 131, "DONE"),
+        ] {
+            let post = |uri: &str, body: serde_json::Value| {
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            };
+            let heartbeat = post(
+                "/api/verifiers/heartbeat",
                 serde_json::json!({
-                    "worker_id": "w-e2e",
-                    "backend": "lean",
-                    "worker_version": "2.14.0",
-                    "max_concurrency": 2,
-                    "capabilities": {"protocol_version": 2, "kinds": ["L1", "AXIOMS"]}
-                })
-                .to_string(),
-            ))
-            .expect("hb req");
-        let (status, _, body) = call(enabled_app.clone(), hb_req).await;
-        assert_eq!(status, StatusCode::OK);
-        let hb: serde_json::Value = serde_json::from_slice(&body).expect("hb json");
-        assert_eq!(hb["ok"], true);
-        assert_eq!(hb["worker_id"], "w-e2e");
-
-        let claim_req = Request::builder()
-            .method("POST")
-            .uri("/api/verifiers/jobs/claim")
-            .header(header::AUTHORIZATION, "Bearer tok-verifier")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
+                    "worker_id": worker, "backend": "lean", "worker_version": "2.14.0",
+                    "max_concurrency": 2, "capabilities": {"protocol_version": 2, "kinds": ["L1", "AXIOMS"]}
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), heartbeat).await;
+            assert_eq!(status, StatusCode::OK);
+            let hb: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(hb["worker_id"], worker);
+            assert_eq!(hb["ok"], true);
+            let claim = post(
+                "/api/verifiers/jobs/claim",
                 serde_json::json!({
-                    "worker_id": "w-e2e",
-                    "backend": "lean",
-                    "kinds": ["L1"],
-                    "classes": ["SHORT"]
-                })
-                .to_string(),
-            ))
-            .expect("claim req");
-        let (status, _, body) = call(enabled_app.clone(), claim_req).await;
-        assert_eq!(status, StatusCode::OK);
-        let claimed: serde_json::Value = serde_json::from_slice(&body).expect("claim json");
-        assert_eq!(claimed["job"]["job_id"], "vj_e2e_1");
-        let epoch = claimed["job"]["lease_epoch"].as_i64().expect("epoch");
-
-        let complete_req = Request::builder()
-            .method("POST")
-            .uri("/api/verifiers/jobs/vj_e2e_1/complete")
-            .header(header::AUTHORIZATION, "Bearer tok-verifier")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
+                    "worker_id": worker, "backend": "lean", "kinds": ["L1"], "classes": ["SHORT"]
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), claim).await;
+            assert_eq!(status, StatusCode::OK);
+            let claimed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(claimed["job"]["job_id"], "vj_e2e_1");
+            let complete = post(
+                "/api/verifiers/jobs/vj_e2e_1/complete",
                 serde_json::json!({
-                    "worker_id": "w-e2e",
-                    "lease_epoch": epoch,
-                    "result": {
-                        "ok": true,
-                        "guard_ok": true,
-                        "backend": "lean",
-                        "compiler_checked": true,
-                        "duration_ms": 88
-                    }
-                })
-                .to_string(),
-            ))
-            .expect("complete req");
-        let (status, _, body) = call(enabled_app.clone(), complete_req).await;
-        assert_eq!(status, StatusCode::OK);
-        let done: serde_json::Value = serde_json::from_slice(&body).expect("complete json");
-        assert_eq!(done["ok"], true);
+                    "worker_id": worker, "lease_epoch": claimed["job"]["lease_epoch"], "artifact_sha256": "a".repeat(64),
+                    "result": {"ok": true, "guard_ok": true, "backend": "lean", "compiler_checked": true,
+                        "duration_ms": duration_ms, "peak_rss_mb": duration_ms + 100}
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), complete).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["ok"],
+                true
+            );
+            verifier_repo.seed_queue(|q| {
+                let job = &q.verification_jobs[0];
+                assert_eq!(job.status, expected_status);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(job.replicas.last().unwrap())
+                        .unwrap()["artifact_sha256"],
+                    "a".repeat(64)
+                );
+            });
+        }
 
         // `/metrics` rejects verifier token with 403 and serves admin token with 200.
         let verifier_metrics = Request::builder()
@@ -1118,7 +1117,7 @@ mod tests {
         assert!(
             text.contains("proofmesh_verification_jobs{memory_tier=\"8g\",status=\"QUEUED\"} 1")
         );
-        assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 1"));
+        assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 2"));
         assert!(text.contains("proofmesh_rust_http_requests_total "));
 
         // 2. Rollback: dropping `verifiers` forwards `/api/verifiers/heartbeat` to Python upstream.
@@ -1203,6 +1202,169 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), tasks.shutdown())
             .await
             .expect("background reclaimer should shut down cleanly");
+    }
+
+    #[tokio::test]
+    async fn host_mcp_discovers_exploration_from_authenticated_fallback() {
+        use axum::http::header;
+        use pm_domain::ProverInstanceRecord;
+        use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
+        use pm_service::auth::{sha256_bearer, AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::mcp::McpConfig;
+        use pm_service::McpService;
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        struct ExplorationUpstream(AtomicU8);
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for ExplorationUpstream {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                let token = req.headers()[header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let encoding = if token == "Bearer pmx_scoped" {
+                    "gzip"
+                } else {
+                    "identity"
+                };
+                assert_eq!(req.headers()[header::ACCEPT_ENCODING], encoding);
+                let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rpc["method"], "tools/list");
+                let schema = json!({"type": "object", "required": ["work_id"]});
+                let tool = |name| json!({"name": name, "inputSchema": schema});
+                let tools = match token.as_str() {
+                    "Bearer pmx_scoped" => {
+                        vec![tool("list_exploration"), tool("publish_exploration")]
+                    }
+                    "Bearer planner-key" | "Bearer prover-key" => match self
+                        .0
+                        .load(Ordering::SeqCst)
+                    {
+                        0 => vec![tool("claim_node")],
+                        1 => vec![
+                            tool("claim_node"),
+                            tool("list_exploration"),
+                            tool("resolve_exploration"),
+                        ],
+                        2 => vec![
+                            tool("claim_next_exploration"),
+                            tool("delegate_exploration"),
+                            tool("upstream_only"),
+                        ],
+                        _ => return Response::builder().status(503).body(Body::empty()).unwrap(),
+                    },
+                    _ => panic!("unexpected upstream credential"),
+                };
+                Response::new(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": tools},
+                    })
+                    .to_string(),
+                ))
+            }
+        }
+
+        let mut tokens = StaticTokenConfig::default();
+        for (key, member, role) in [
+            ("planner-key", "Planner", "planner"),
+            ("prover-key", "Prover", "prover"),
+        ] {
+            tokens.members.insert(
+                key.into(),
+                StaticMember {
+                    member_id: member.into(),
+                    roles: vec![role.into()],
+                },
+            );
+        }
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        auth_repo.seed(|state| {
+            state.prover_instances.insert(
+                sha256_bearer("pm_inst_fixture"),
+                ProverInstanceRecord {
+                    member_id: "Prover".into(),
+                    agent_id: "Prover:1".into(),
+                    enabled: true,
+                    issuer_hash: Some(sha256_bearer("prover-key")),
+                    last_seen_at: Some(pm_router::now_seconds()),
+                    ..Default::default()
+                },
+            );
+        });
+        let auth = Arc::new(AuthService::new(auth_repo, tokens));
+        let mcp = Arc::new(McpService::new(
+            pm_data::MockNodeWriteRepo::new(),
+            McpConfig::default(),
+        ));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(auth, mcp, true));
+        let upstream = Arc::new(ExplorationUpstream(AtomicU8::new(0)));
+        let state = AppState::new(mock_registry_service(
+            Duration::ZERO,
+            HealthExtras {
+                l1_sandbox: "remote".into(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ))
+        .with_mcp_service(Some(host_mcp))
+        .with_routes(RouteGroup::ALL.into_iter().collect());
+        let app = build_router(state.clone().with_fallback(Some(upstream.clone())));
+        let list = |app, token| async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
+                ))
+                .unwrap();
+            let (status, _, body) = call(app, request).await;
+            assert_eq!(status, StatusCode::OK);
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["id"], "catalog");
+            reply["result"]["tools"].as_array().unwrap().clone()
+        };
+        let find =
+            |tools: Vec<Value>, name: &str| tools.into_iter().find(|tool| tool["name"] == name);
+
+        let disabled = list(app.clone(), "planner-key").await;
+        assert!(find(disabled.clone(), "claim_node").is_some());
+        assert!(find(disabled.clone(), "list_exploration").is_none());
+
+        upstream.0.store(1, Ordering::SeqCst);
+        let inbox = list(app.clone(), "planner-key").await;
+        assert!(find(inbox.clone(), "list_exploration").is_some());
+        assert!(find(inbox.clone(), "resolve_exploration").is_some());
+        assert!(find(inbox, "claim_next_exploration").is_none());
+
+        upstream.0.store(2, Ordering::SeqCst);
+        let planner = list(app.clone(), "planner-key").await;
+        assert_eq!(
+            find(planner.clone(), "claim_next_exploration").unwrap()["inputSchema"]["required"],
+            json!(["work_id"]),
+        );
+        assert!(find(planner.clone(), "delegate_exploration").is_some());
+        assert!(find(planner, "upstream_only").is_none());
+        let prover = list(app.clone(), "prover-key").await;
+        assert!(find(prover.clone(), "claim_next_exploration").is_some());
+        assert!(find(prover, "delegate_exploration").is_none());
+
+        let scoped = list(app.clone(), "pmx_scoped").await;
+        assert_eq!(scoped.len(), 2);
+        assert!(find(scoped, "list_exploration").is_some());
+        let instance = list(app.clone(), "pm_inst_fixture").await;
+        assert!(find(instance.clone(), "claim_node").is_some());
+        assert!(find(instance, "claim_next_exploration").is_none());
+
+        upstream.0.store(3, Ordering::SeqCst);
+        assert_eq!(list(app, "planner-key").await, disabled);
+        assert_eq!(list(build_router(state), "planner-key").await, disabled);
     }
 
     #[tokio::test]

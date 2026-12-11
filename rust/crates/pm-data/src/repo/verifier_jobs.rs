@@ -7,7 +7,7 @@
 //!   `release_verifier_slot`, `release_certificate_slot`, and `release_build_slot`
 //!   decrement it automatically whenever `status` leaves `'CLAIMED'`.
 
-use super::*;
+use super::{verifier_workers::lock_claim_instance, *};
 use crate::notify::emit_notify;
 use async_trait::async_trait;
 use sqlx::{types::Json, Row};
@@ -76,6 +76,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_VERIFICATION_JOB)
             .bind(&req.backend)
@@ -209,63 +212,24 @@ impl VerifierQueueRepository for PgRepositories {
             VerificationTerminalStatus::Done | VerificationTerminalStatus::Failed
                 if required_replicas > 1 =>
             {
-                let mut replica_members: Vec<String> = serde_json::from_str(
-                    &locked.try_get::<String, _>("replica_members")?,
-                )
-                .map_err(|err| DataError::Decode(format!("invalid replica_members: {err}")))?;
-                let mut replicas: Vec<serde_json::Value> = serde_json::from_str(
-                    &locked.try_get::<String, _>("replicas")?,
-                )
-                .map_err(|err| DataError::Decode(format!("invalid replicas: {err}")))?;
+                let mut replica_members: Vec<String> =
+                    serde_json::from_str(&locked.try_get::<String, _>("replica_members")?)
+                        .map_err(|err| {
+                            DataError::Decode(format!("invalid replica_members: {err}"))
+                        })?;
+                let mut replicas: Vec<serde_json::Value> =
+                    serde_json::from_str(&locked.try_get::<String, _>("replicas")?)
+                        .map_err(|err| DataError::Decode(format!("invalid replicas: {err}")))?;
                 let voter_id = replica_voter_id(worker_member_id.as_deref(), &req.worker_id);
-                let current_digest = req.completion_digest.as_deref();
-                let may_vote = req.counts_toward_job_outcome == Some(true)
-                    && current_digest.is_some()
-                    && !replica_members.contains(&voter_id);
-
-                let mut vote_digests: Vec<(String, String)> = Vec::new();
-                if may_vote {
-                    let prior = sqlx::query(
-                        "SELECT worker_id, member_id, completion_digest
-                         FROM verification_attempts
-                         WHERE job_id = $1 AND finished_at IS NOT NULL
-                           AND completion_digest IS NOT NULL
-                         ORDER BY epoch",
-                    )
-                    .bind(&req.job_id)
-                    .fetch_all(&mut *tx)
-                    .await?;
-                    for vote in prior {
-                        let worker_id: String = vote.try_get("worker_id")?;
-                        let member_id: Option<String> = vote.try_get("member_id")?;
-                        let digest: String = vote.try_get("completion_digest")?;
-                        let prior_voter = replica_voter_id(member_id.as_deref(), &worker_id);
-                        if replica_members.contains(&prior_voter)
-                            && !vote_digests.iter().any(|(seen, _)| seen == &prior_voter)
-                        {
-                            vote_digests.push((prior_voter, digest));
-                        }
-                    }
-                    let result: serde_json::Value = match req.result_json.as_deref() {
-                        Some(value) => serde_json::from_str(value).map_err(|err| {
-                            DataError::Decode(format!("invalid quorum result_json: {err}"))
-                        })?,
-                        None => serde_json::Value::Null,
-                    };
-                    replicas.push(result);
-                    replica_members.push(voter_id.clone());
-                    vote_digests.push((voter_id, current_digest.unwrap().to_string()));
+                if req.counts_toward_job_outcome == Some(true)
+                    && !replica_members.contains(&voter_id)
+                {
+                    let receipt = crate::quorum::receipt(req.result_json.as_deref())?;
+                    replicas.push(receipt);
+                    replica_members.push(voter_id);
                 }
-
-                let quorum = required_replicas as usize;
-                let matching_quorum = vote_digests.iter().any(|(_, digest)| {
-                    vote_digests
-                        .iter()
-                        .filter(|(_, candidate)| candidate == digest)
-                        .count()
-                        >= quorum
-                });
-                let quorum_reached = vote_digests.len() >= quorum;
+                let quorum_reached = replicas.len() >= required_replicas as usize;
+                let matching_quorum = quorum_reached && crate::quorum::agree(&replicas);
                 let quorum_conflict = quorum_reached && !matching_quorum;
                 // Successful replica votes do not consume the retry budget. Keep
                 // this aligned with the lease reclaimer, which subtracts accepted
@@ -288,16 +252,15 @@ impl VerifierQueueRepository for PgRepositories {
                         }
                     };
                     let result_json = if quorum_conflict {
-                        Some(serde_json::json!({
-                            "ok": false,
-                            "quorum_conflict": true,
-                            "required_replicas": required_replicas,
-                            "replica_members": replica_members,
-                            "completion_digests": vote_digests
-                                .iter()
-                                .map(|(_, digest)| digest)
-                                .collect::<Vec<_>>(),
-                        }).to_string())
+                        Some(
+                            serde_json::json!({
+                                "ok": false,
+                                "quorum_conflict": true,
+                                "required_replicas": required_replicas,
+                                "replica_members": replica_members,
+                            })
+                            .to_string(),
+                        )
                     } else {
                         req.result_json.clone()
                     };
@@ -401,6 +364,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimCertificateJobRequest,
     ) -> Result<Option<ClaimedCertificateJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_CERTIFICATE_JOB)
             .bind(&req.baseline_id)
@@ -554,6 +520,9 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimModuleBuildJobRequest,
     ) -> Result<Option<ClaimedModuleBuildJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_MODULE_BUILD_JOB)
             .bind(&req.backend)
@@ -668,7 +637,7 @@ WHERE worker_id = $1";
 const CLAIM_VERIFICATION_JOB: &str = "
 WITH candidate AS (
     SELECT job_id
-    FROM verification_jobs
+    FROM verification_jobs AS job
     WHERE status = 'QUEUED'
       AND backend = $1
       AND (cardinality($2::text[]) = 0 OR kind = ANY($2))
@@ -677,6 +646,21 @@ WITH candidate AS (
       AND (expires_at IS NULL OR expires_at > $5)
       AND (affinity_until IS NULL OR affinity_until <= $5 OR preferred_member_id = $6)
       AND (required_replicas <= 1 OR NOT (replica_members::jsonb ? COALESCE(NULLIF($6, ''), 'worker:' || $7)))
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers AS worker
+          CROSS JOIN LATERAL (SELECT CASE
+              WHEN job.kind = 'L2' THEN '$.L2'
+              WHEN job.requires_mathlib <> 0 AND job.backend = 'lean' THEN '$.L1_MATHLIB'
+              ELSE '$.L1' END AS path) probe
+          WHERE worker.worker_id = $7
+            AND (worker.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(worker.selfcheck_state, probe.path || '.ok') = 1
+                AND pm_json_num(worker.selfcheck_state, probe.path || '.due_at') > $5
+                AND (job.kind <> 'L2' OR job.requires_mathlib = 0 OR job.backend = 'mock'
+                     OR EXISTS(SELECT 1 FROM pm_json_each(worker.selfcheck_state, '$.L2.environment.imports')
+                               WHERE value = 'Mathlib'))
+            ))
+      )
     ORDER BY priority DESC, created_at ASC, seq ASC
     FOR UPDATE SKIP LOCKED
     LIMIT 1
@@ -852,6 +836,13 @@ WITH candidate AS (
       ON a.token_hash = $3 AND a.worker_id = $2 AND a.baseline_id = c.baseline_id
       AND a.member_id = $6 AND a.tier = 'heavy' AND a.expires_at > $7
     WHERE c.status = 'QUEUED'
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers w WHERE w.worker_id = $2
+            AND (w.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(w.selfcheck_state, '$.CERTIFICATE.ok') = 1
+                AND pm_json_num(w.selfcheck_state, '$.CERTIFICATE.due_at') > $7
+            ))
+      )
       AND c.baseline_id = $1
       AND t.merged_source IS NOT NULL
       AND encode(sha256(convert_to(t.merged_source, 'UTF8')), 'hex') = c.source_sha256
@@ -952,6 +943,13 @@ WITH candidate AS (
     SELECT build_key
     FROM module_build_jobs
     WHERE status = 'QUEUED'
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers w WHERE w.worker_id = $3
+            AND (w.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(w.selfcheck_state, '$.L1.ok') = 1
+                AND pm_json_num(w.selfcheck_state, '$.L1.due_at') > $5
+            ))
+      )
       AND backend = $1
       AND ($2::text IS NULL OR baseline_id = $2)
       AND (assigned_worker IS NULL OR assigned_worker = $3)

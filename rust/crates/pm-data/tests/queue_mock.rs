@@ -101,6 +101,7 @@ async fn mock_queue_claim_fence_complete_and_reclaim() {
     // Higher-priority job claimed first and active_jobs increments.
     let claimed = repo
         .claim_verification_job(&ClaimVerificationJobRequest {
+            instance_id: None,
             worker_id: "w1".into(),
             backend: "lean".into(),
             lease_ttl_seconds: 30.0,
@@ -175,6 +176,7 @@ async fn mock_queue_claim_fence_complete_and_reclaim() {
     // Claim cert + build, let them expire, verify single-active leader election and reclaim.
     let cert = repo
         .claim_certificate_job(&ClaimCertificateJobRequest {
+            instance_id: None,
             worker_id: "w1".into(),
             worker_member_id: "m1".into(),
             worker_admission: "adm".into(),
@@ -189,6 +191,7 @@ async fn mock_queue_claim_fence_complete_and_reclaim() {
     assert_eq!(cert.task_id, "t_cert");
     let build = repo
         .claim_module_build_job(&ClaimModuleBuildJobRequest {
+            instance_id: None,
             worker_id: "w1".into(),
             backend: "lean".into(),
             baseline_id: Some("base1".into()),
@@ -363,8 +366,8 @@ async fn mock_quorum_waits_for_distinct_replica_votes() {
         worker_id: second_retry.worker_id.clone(),
         lease_epoch: second_retry.lease_epoch,
         terminal_status: VerificationTerminalStatus::Done,
-        result_json: Some(r#"{"ok":true}"#.into()),
-        completion_digest: Some("matching-result".into()),
+        result_json: Some(r#"{"ok":true,"duration_ms":200}"#.into()),
+        completion_digest: Some("different-receipt".into()),
         execution_class: Some("LEAN_DIAG".into()),
         retryable: Some(false),
         counts_toward_job_outcome: Some(true),
@@ -381,7 +384,10 @@ async fn mock_quorum_waits_for_distinct_replica_votes() {
             .unwrap();
         assert_eq!(job.status, "DONE");
         assert_eq!(job.replica_members, vec!["member-1", "member-2"]);
-        assert_eq!(job.replica_digests, vec!["matching-result", "matching-result"]);
+        assert_eq!(
+            job.replica_digests,
+            vec!["matching-result", "different-receipt"]
+        );
         assert!(!job.quorum_conflict);
     });
     assert_eq!(repo.active_jobs("q-worker-2"), Some(0));

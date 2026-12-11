@@ -197,10 +197,22 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
     .await
     .unwrap();
     assert_eq!(first_vote.get::<String, _>("status"), "QUEUED");
-    assert_eq!(first_vote.get::<String, _>("source"), "theorem quorum : True := by trivial");
+    assert_eq!(
+        first_vote.get::<String, _>("source"),
+        "theorem quorum : True := by trivial"
+    );
     assert_eq!(first_vote.get::<i32, _>("votes"), 1);
     assert_eq!(first_vote.get::<i32, _>("members"), 1);
-    assert_eq!(repo.active_jobs("quorum-worker-1"), Some(0));
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT active_jobs FROM verifier_workers WHERE worker_id = $1"
+        )
+        .bind("quorum-worker-1")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        0
+    );
 
     assert!(repo
         .claim_verification_job(&ClaimVerificationJobRequest {
@@ -235,7 +247,7 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
         lease_epoch: second.lease_epoch,
         terminal_status: VerificationTerminalStatus::Failed,
         result_json: Some(r#"{"ok":false}"#.into()),
-        completion_digest: None,
+        completion_digest: Some("transport-receipt".into()),
         execution_class: Some("TRANSPORT".into()),
         retryable: Some(true),
         counts_toward_job_outcome: Some(false),
@@ -263,7 +275,7 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
             worker_id: second.worker_id.clone(),
             lease_epoch: second.lease_epoch,
             terminal_status: VerificationTerminalStatus::Done,
-            result_json: Some(r#"{"ok":true}"#.into()),
+            result_json: Some(r#"{"ok":true,"verifiable_fact":"different fact"}"#.into()),
             completion_digest: Some("digest-b".into()),
             execution_class: Some("LEAN_DIAG".into()),
             retryable: Some(false),
@@ -311,14 +323,22 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories) {
     assert_eq!(conflict.get::<i32, _>("quorum_conflict"), 1);
     assert_eq!(conflict.get::<i32, _>("votes"), 2);
     assert_eq!(conflict.get::<i32, _>("members"), 2);
-    let conflict_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM verification_jobs WHERE quorum_conflict = 1",
-    )
-    .fetch_one(pool.pool())
-    .await
-    .unwrap();
+    let conflict_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM verification_jobs WHERE quorum_conflict = 1")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
     assert_eq!(conflict_count, 1);
-    assert_eq!(repo.active_jobs("quorum-worker-2"), Some(0));
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT active_jobs FROM verifier_workers WHERE worker_id = $1"
+        )
+        .bind("quorum-worker-2")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        0
+    );
 }
 
 async fn certificate_snapshot(
@@ -411,6 +431,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             for _ in 0..20 {
                 let job = repo
                     .claim_verification_job(&ClaimVerificationJobRequest {
+                        instance_id: None,
                         worker_id: worker_id.clone(),
                         worker_member_id: Some("ada".into()),
                         backend: "lean".into(),
@@ -439,6 +460,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     // Queue is now drained.
     assert!(repo
         .claim_verification_job(&ClaimVerificationJobRequest {
+            instance_id: None,
             worker_id: "worker-0".into(),
             backend: "lean".into(),
             lease_ttl_seconds: 60.0,
@@ -676,6 +698,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     }
 
     let certificate_claim = ClaimCertificateJobRequest {
+        instance_id: Some("b".repeat(32)),
         worker_id: "worker-0".into(),
         worker_member_id: "ada".into(),
         worker_admission: "adm_ok".into(),
@@ -684,6 +707,144 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         lease_ttl_seconds: 30.0,
         now: 300.0,
     };
+    let build_claim = ClaimModuleBuildJobRequest {
+        instance_id: certificate_claim.instance_id.clone(),
+        worker_id: "worker-0".into(),
+        backend: "lean".into(),
+        baseline_id: Some("base1".into()),
+        lease_ttl_seconds: 30.0,
+        now: 300.0,
+    };
+    let old_instance = Some("a".repeat(32));
+    let verification_claim = ClaimVerificationJobRequest {
+        instance_id: old_instance.clone(),
+        worker_id: "worker-0".into(),
+        worker_member_id: Some("ada".into()),
+        backend: "lean".into(),
+        kinds: vec!["L1".into()],
+        lease_ttl_seconds: 30.0,
+        now: 300.0,
+        ..Default::default()
+    };
+    let old_certificate_claim = ClaimCertificateJobRequest {
+        instance_id: old_instance.clone(),
+        ..certificate_claim.clone()
+    };
+    let old_build_claim = ClaimModuleBuildJobRequest {
+        instance_id: old_instance,
+        ..build_claim.clone()
+    };
+    sqlx::query(
+        r#"UPDATE verifier_workers SET selfcheck_interval = 1800,
+             selfcheck_state = '{"L1":{"ok":true,"due_at":900},"CERTIFICATE":{"ok":true,"due_at":900}}'
+         WHERE worker_id = 'worker-0'"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO verifier_worker_instances VALUES ('worker-0', repeat('a', 32), 1)")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at)
+         VALUES ('generation-race', 'L1', 'lean', '', 300.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    // Simulate a replacement heartbeat that has written its new generation
+    // but has not committed. Independent claim connections see the old
+    // generation until they acquire the row lock and take a fresh snapshot.
+    let mut replacement = pool.begin_read_write().await.unwrap();
+    sqlx::query(
+        "UPDATE verifier_workers SET last_heartbeat_at = 299.0 WHERE worker_id = 'worker-0'",
+    )
+    .execute(&mut *replacement)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO verifier_worker_instances VALUES ('worker-0', repeat('b', 32), 2)")
+        .execute(&mut *replacement)
+        .await
+        .unwrap();
+    let (verification, certificate, build) = {
+        let claims = async {
+            tokio::join!(
+                repo.claim_verification_job(&verification_claim),
+                repo.claim_certificate_job(&old_certificate_claim),
+                repo.claim_module_build_job(&old_build_claim),
+            )
+        };
+        tokio::pin!(claims);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut claims)
+                .await
+                .is_err()
+        );
+        replacement.commit().await.unwrap();
+        claims.await
+    };
+    assert!(matches!(verification, Err(DataError::SelfcheckRetired)));
+    assert!(matches!(certificate, Err(DataError::SelfcheckRetired)));
+    assert!(matches!(build, Err(DataError::SelfcheckRetired)));
+
+    let verification = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            instance_id: certificate_claim.instance_id.clone(),
+            ..verification_claim
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(verification.job_id, "generation-race");
+    assert_eq!(verification.lease_epoch, 1);
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: verification.job_id,
+        worker_id: verification.worker_id,
+        lease_epoch: verification.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Done,
+        result_json: Some("{}".into()),
+        completion_digest: None,
+        execution_class: None,
+        retryable: None,
+        counts_toward_job_outcome: None,
+        now: 301.0,
+    })
+    .await
+    .unwrap();
+
+    // The same instance invalidates CERTIFICATE and expires L1 while both claims wait.
+    let update = "UPDATE verifier_workers SET selfcheck_state = $1 WHERE worker_id = 'worker-0'";
+    let mut heartbeat = pool.begin_read_write().await.unwrap();
+    sqlx::query(update)
+        .bind(r#"{"L1":{"ok":true,"due_at":300},"CERTIFICATE":{"ok":false,"due_at":900}}"#)
+        .execute(&mut *heartbeat)
+        .await
+        .unwrap();
+    {
+        let claims = async {
+            tokio::join!(
+                repo.claim_certificate_job(&certificate_claim),
+                repo.claim_module_build_job(&build_claim),
+            )
+        };
+        tokio::pin!(claims);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut claims)
+                .await
+                .is_err()
+        );
+        heartbeat.commit().await.unwrap();
+        let (certificate, build) = claims.await;
+        assert!(certificate.unwrap().is_none());
+        assert!(build.unwrap().is_none());
+    }
+    sqlx::query(update)
+        .bind(r#"{"L1":{"ok":true,"due_at":900},"CERTIFICATE":{"ok":true,"due_at":900}}"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
     for rejected_claim in [
         ClaimCertificateJobRequest {
             now: 900.0,
@@ -745,13 +906,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     .unwrap();
     assert_eq!(unclaimed, 3);
     let build = repo
-        .claim_module_build_job(&ClaimModuleBuildJobRequest {
-            worker_id: "worker-0".into(),
-            backend: "lean".into(),
-            baseline_id: Some("base1".into()),
-            lease_ttl_seconds: 30.0,
-            now: 300.0,
-        })
+        .claim_module_build_job(&build_claim)
         .await
         .unwrap()
         .unwrap();
@@ -1032,6 +1187,13 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             .await
             .unwrap();
     assert_eq!(w0_active_after, 0);
+
+    sqlx::query(
+        "UPDATE verifier_workers SET selfcheck_interval = NULL WHERE worker_id = 'worker-0'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
 
     // 5. Single-active LeaseReclaimer leader election + PG triggers (`clear_participant_budget` & slot release).
     {

@@ -18,6 +18,26 @@
 - `basic`：Lean 工具链 + L1/公理审计所需的项目构建；
 - `heavy`：在 `basic` 之上用 `--build-context prewarmed=DIR` 覆盖 `/project/.lake/build/lib/lean/`，用于 L2、证书导出和预热模块。
 
+## 发布参与者的一键安装镜像
+
+在包含发布工作流的 Engine 提交上创建唯一的镜像版本标签，然后推送该标签：
+
+```sh
+git tag verifier-image-v1-YYYYMMDD.N
+git push origin verifier-image-v1-YYYYMMDD.N
+```
+
+工作流固定同一个 Goldbach 提交，用原生 amd64 和 arm64 runner 构建 Lean + Mathlib L1 参与者镜像，断网编译 `Nat.prime_two` 后再设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。发布后，`verify-anonymous` 作业在独立 runner 上匿名读取该标签的 manifest，验收 `linux/amd64` 和 `linux/arm64`。
+
+GHCR 首次创建包时默认为 Private。如果匿名验收报 `unauthorized` 或 `denied`，由具备包管理权限的维护者到 [proofmesh-verifier 包设置](https://github.com/orgs/ProofMesh-org/packages/container/proofmesh-verifier/settings) 核实可见性，按组织发布流程将包设为 Public，然后在该次 Actions 运行中单独重跑 `verify-anonymous` 作业。作业通过后，再从没有 GHCR 登录信息的机器验证当前平台的安装：
+
+```sh
+docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
+docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version
+```
+
+参与者镜像内提供 Worker、Lean 和预编译项目。参与者从团队 Host 的安装入口登录并启动一个 verifier 容器。
+
 ## 触发
 
 GitHub [要求默认分支包含此工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)才能手动触发。`--ref dev` 选择本仓的工作流版本。
@@ -89,7 +109,9 @@ gh workflow run images.yml --ref dev \
 python scripts/check_verifier_image.py
 
 # BuildKit 语法/结构 lint，不构建
-docker buildx build --call=check -f deploy/Dockerfile.verifier --build-context prewarmed=/tmp/empty .
+worker_bundle=$(mktemp -d)
+python3 scripts/build_worker.py --out "$worker_bundle"
+docker buildx build --call=check --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-context prewarmed=/tmp/empty .
 
 # Worker 打包、档位校验与镜像摘要元数据
 pytest -q tests/test_worker_bundle.py

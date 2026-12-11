@@ -280,7 +280,9 @@ and `Sort _` continue through Lean's type checks.
 较高配 Linux 节点使用部署模板时，将固定版本的 Lake 项目和公开依赖作为独立 Docker 构建上下文，排除 .git、凭据和私有证明。以仓库根目录为当前目录执行：
 
 ```sh
-docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"
+worker_bundle=$(mktemp -d)
+python3 scripts/build_worker.py --out "$worker_bundle"
+docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"
 ```
 
 模板使用 Linux x86_64 工具链，在构建阶段预热项目缓存。服务账户需要能找到同版本的 lake；在 systemd EnvironmentFile 配置 PATH、PROOFMESH_LEAN_PROJECT、PROOFMESH_ORIGIN 和可选的 PROOFMESH_L2_IMAGE。Caddy 使用 PROOFMESH_DOMAIN 指定对外域名。

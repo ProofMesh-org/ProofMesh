@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use pm_domain::{
     ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
     ClaimedModuleBuildJob, ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
-    CompleteModuleBuildJobRequest, CooldownScope, HeartbeatCertificateInput,
+    CompleteModuleBuildJobRequest, CooldownScope, DomainError, HeartbeatCertificateInput,
     SetWorkerCooldownInput, VerifyResultReport, WorkerCaller, WorkerHealthEventRecord,
     WorkerHeartbeatInput,
 };
@@ -289,6 +289,16 @@ fn parse_verify_result(value: &Value) -> Result<VerifyResultReport, ApiError> {
         execution_class: optional_string(obj, "execution_class")?,
         compile_cgroup_oom_kill,
         result_json: None,
+        artifact_sha256: None,
+        resource_limits: match obj.get("resource_limits") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(limits)) => Some(limits.clone()),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "result.resource_limits must be an object",
+                ))
+            }
+        },
         completion_digest: Some(completion_digest),
     })
 }
@@ -438,6 +448,7 @@ async fn claim_job_inner(state: AppState, request: Request) -> Result<Response, 
     let wait_seconds = parse_wait_seconds(&map)?;
     let input = ClaimJobInput {
         worker_id: required_string(&map, "worker_id")?,
+        instance_id: optional_string(&map, "instance_id")?,
         backend: required_string(&map, "backend")?,
         kinds: optional_string_list(&map, "kinds")?.unwrap_or_default(),
         job_classes,
@@ -455,13 +466,22 @@ async fn claim_job_inner(state: AppState, request: Request) -> Result<Response, 
 
     loop {
         let attempt_now = now_seconds();
-        if let Some(job) = service
+        match service
             .claim_verification_job(&caller, &input, attempt_now)
-            .await?
+            .await
         {
-            return Ok(json_response(&json!({
-                "job": job_wire_json(&job, attempt_now)
-            })));
+            Ok(Some(job)) => {
+                return Ok(json_response(&json!({
+                    "job": job_wire_json(&job, attempt_now)
+                })))
+            }
+            Ok(None) => {}
+            Err(DomainError::SelfcheckRetired) => {
+                return Ok(json_response(&json!({
+                    "job": Value::Null, "selfcheck_retired": true
+                })))
+            }
+            Err(err) => return Err(err.into()),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -527,11 +547,22 @@ async fn complete_job_inner(
         .get("result")
         .or_else(|| map.get("result_payload"))
         .ok_or_else(|| ApiError::bad_request("result is required"))?;
+    let mut report = parse_verify_result(result_value)?;
+    report.artifact_sha256 = optional_string(&map, "artifact_sha256")?;
+    if let Some(sha) = &report.artifact_sha256 {
+        if sha.len() != 64
+            || !sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ApiError::bad_request("invalid replica artifact hash"));
+        }
+    }
     let input = CompleteJobInput {
         job_id,
         worker_id: required_string(&map, "worker_id")?,
         lease_epoch: required_i32(&map, "lease_epoch")?,
-        report: parse_verify_result(result_value)?,
+        report,
     };
     service
         .complete_verification_job(&caller, &input, now)
@@ -551,6 +582,7 @@ async fn claim_build_inner(state: AppState, request: Request) -> Result<Response
     let wait_seconds = parse_wait_seconds(&map)?;
     let input = ClaimBuildInput {
         worker_id: required_string(&map, "worker_id")?,
+        instance_id: optional_string(&map, "instance_id")?,
         backend: required_string(&map, "backend")?,
         baseline_id: optional_string(&map, "baseline_id")?,
         lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
@@ -564,13 +596,22 @@ async fn claim_build_inner(state: AppState, request: Request) -> Result<Response
 
     loop {
         let attempt_now = now_seconds();
-        if let Some(build) = service
+        match service
             .claim_module_build_job(&caller, &input, attempt_now)
-            .await?
+            .await
         {
-            return Ok(json_response(&json!({
-                "build": build_wire_json(&build, attempt_now)
-            })));
+            Ok(Some(build)) => {
+                return Ok(json_response(&json!({
+                    "build": build_wire_json(&build, attempt_now)
+                })))
+            }
+            Ok(None) => {}
+            Err(DomainError::SelfcheckRetired) => {
+                return Ok(json_response(&json!({
+                    "build": Value::Null, "selfcheck_retired": true
+                })))
+            }
+            Err(err) => return Err(err.into()),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -670,14 +711,19 @@ async fn claim_certificate_inner(state: AppState, request: Request) -> Result<Re
     }
     let input = ClaimCertificateInput {
         worker_id: required_string(&map, "worker_id")?,
+        instance_id: optional_string(&map, "instance_id")?,
         baseline_id: optional_string(&map, "baseline_id")?.unwrap_or_default(),
         admission_token_hash: session.as_deref().map(hash_admission_session),
         image: optional_string(&map, "image")?,
         lease_ttl_seconds: optional_f64(&map, "lease_ttl_seconds")?,
     };
-    let payload = match service.claim_certificate_job(&caller, &input, now).await? {
-        Some(cert) => json!({ "job": certificate_wire_json(&cert, now) }),
-        None => json!({ "job": Value::Null }),
+    let payload = match service.claim_certificate_job(&caller, &input, now).await {
+        Ok(Some(cert)) => json!({ "job": certificate_wire_json(&cert, now) }),
+        Ok(None) => json!({ "job": Value::Null }),
+        Err(DomainError::SelfcheckRetired) => {
+            json!({ "job": Value::Null, "selfcheck_retired": true })
+        }
+        Err(err) => return Err(err.into()),
     };
     Ok(json_response(&payload))
 }

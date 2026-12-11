@@ -10,7 +10,10 @@ use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_domain::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET, HOST_VERSION};
-use pm_service::mcp::McpOutcome;
+use pm_service::mcp::{
+    catalog::{RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS},
+    McpOutcome,
+};
 use serde_json::{json, Value};
 use std::time::Instant;
 
@@ -79,6 +82,72 @@ pub(crate) fn is_valid_verification_job_id(job_id: &str) -> bool {
         && hex_part
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+async fn add_exploration_catalog(
+    state: &AppState,
+    mut request: Request,
+    payload: &mut Value,
+    planner: bool,
+) {
+    let Some(fallback) = state.fallback() else {
+        return;
+    };
+    let rpc_id = payload.get("id").cloned();
+    let Some(tools) = payload
+        .pointer_mut("/result/tools")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+
+    // The Python Host owns exploration settings, pending decisions and tool schemas.
+    // Ask it with the same credential on each discovery request so policy edits take effect.
+    request.headers_mut().insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    let upstream = async {
+        let response = fallback.forward(request).await;
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_MCP_BODY_BYTES)
+            .await
+            .ok()?;
+        serde_json::from_slice::<Value>(&bytes).ok()
+    };
+    // Catalog enrichment is a read. Keep native discovery usable if the upstream stalls.
+    let timeout = state
+        .fallback_timeout()
+        .map_or(state.timeout(), |deadline| {
+            state.timeout().min(deadline / 2)
+        });
+    let Ok(Some(upstream)) = tokio::time::timeout(timeout, upstream).await else {
+        return;
+    };
+    if upstream.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || upstream.get("id") != rpc_id.as_ref()
+        || upstream.get("error").is_some()
+    {
+        return;
+    }
+    let Some(upstream_tools) = upstream.pointer("/result/tools").and_then(Value::as_array) else {
+        return;
+    };
+    for tool in upstream_tools {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if (RESEARCH_TOOLS.contains(&name) || (planner && RESEARCH_PLANNER_TOOLS.contains(&name)))
+            && tool.get("inputSchema").is_some_and(Value::is_object)
+            && !tools
+                .iter()
+                .any(|existing| existing.get("name") == tool.get("name"))
+        {
+            tools.push(tool.clone());
+        }
+    }
 }
 
 /// `POST /mcp` (native dispatch + per-tool Python fallback) and `GET /mcp` (`405`).
@@ -174,7 +243,19 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             attach_mcp_headers(&mut response);
             response
         }
-        McpOutcome::Reply(payload) => {
+        McpOutcome::Reply(mut payload) => {
+            if rpc_method == "tools/list"
+                && session.auth.member_id.is_some()
+                && !session.is_instance()
+            {
+                add_exploration_catalog(
+                    &state,
+                    Request::from_parts(parts, Body::from(bytes)),
+                    &mut payload,
+                    matches!(session.discovery_role(), "planner" | "admin"),
+                )
+                .await;
+            }
             if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
                 let is_err = payload.get("error").is_some()
                     || payload

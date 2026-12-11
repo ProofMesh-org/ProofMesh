@@ -8,6 +8,8 @@ pub enum DataError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("self-check instance retired")]
+    SelfcheckRetired,
     #[error("pool timeout: {0}")]
     PoolTimeout(String),
     #[error("storage unavailable: {0}")]
@@ -21,6 +23,7 @@ pub enum DataError {
 impl DataError {
     pub fn into_domain(self) -> DomainError {
         match self {
+            Self::SelfcheckRetired => DomainError::SelfcheckRetired,
             Self::NotFound(msg) => DomainError::NotFound(msg),
             Self::Conflict(msg) => DomainError::Conflict(msg),
             Self::PoolTimeout(msg) | Self::Unavailable(msg) => DomainError::ServiceUnavailable(msg),

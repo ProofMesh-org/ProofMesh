@@ -308,8 +308,7 @@ impl VerifierQueueRepository for MockQueueRepo {
                         && !j.expires_at.is_some_and(|exp| exp <= req.now)
                         && (!j.affinity_until.is_some_and(|until| until > req.now)
                             || j.preferred_member_id == req.worker_member_id)
-                        && (j.required_replicas <= 1
-                            || !j.replica_members.contains(&voter_id))
+                        && (j.required_replicas <= 1 || !j.replica_members.contains(&voter_id))
                 })
                 .min_by(|(_, a), (_, b)| {
                     b.priority
@@ -413,25 +412,24 @@ impl VerifierQueueRepository for MockQueueRepo {
                     .clone()
                     .filter(|member| !member.is_empty())
                     .unwrap_or_else(|| format!("worker:{}", req.worker_id));
+                let mut receipts = job
+                    .replicas
+                    .iter()
+                    .map(|raw| crate::quorum::receipt(Some(raw)))
+                    .collect::<Result<Vec<_>, _>>()?;
                 if req.counts_toward_job_outcome == Some(true)
-                    && req.completion_digest.is_some()
                     && !job.replica_members.contains(&voter)
                 {
+                    let receipt = crate::quorum::receipt(req.result_json.as_deref())?;
                     job.replica_members.push(voter);
-                    job.replicas
-                        .push(req.result_json.clone().unwrap_or_else(|| "null".into()));
-                    job.replica_digests
-                        .push(req.completion_digest.clone().unwrap());
+                    job.replicas.push(receipt.to_string());
+                    receipts.push(receipt);
+                    if let Some(digest) = &req.completion_digest {
+                        job.replica_digests.push(digest.clone());
+                    }
                 }
-                let quorum = job.required_replicas as usize;
-                let matching = req.completion_digest.as_ref().is_some_and(|digest| {
-                    job.replica_digests
-                        .iter()
-                        .filter(|vote| *vote == digest)
-                        .count()
-                        >= quorum
-                });
-                let quorum_reached = job.replica_digests.len() >= quorum;
+                let quorum_reached = receipts.len() >= job.required_replicas as usize;
+                let matching = quorum_reached && crate::quorum::agree(&receipts);
                 let conflict = quorum_reached && !matching;
                 if conflict {
                     job.status = "FAILED".into();
