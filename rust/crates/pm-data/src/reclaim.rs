@@ -134,6 +134,13 @@ impl LeaseReclaimer for PgRepositories {
             .await?
             .rows_affected();
 
+        // An abandoned upload may never send another heartbeat. Clean it on the
+        // leader's periodic sweep without holding up writers or waking claimers.
+        sqlx::query(DELETE_EXPIRED_INVENTORY_PARTS)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
         let report = ReclaimReport {
             acquired_lock: true,
             expired_nodes,
@@ -151,6 +158,20 @@ impl LeaseReclaimer for PgRepositories {
         Ok(report)
     }
 }
+
+// Bound both the expiry-index scan and the number of worker-owner locks taken
+// per tick. Heartbeats hold this same owner lock through validation and merge.
+const DELETE_EXPIRED_INVENTORY_PARTS: &str = "
+WITH candidates AS MATERIALIZED (
+    SELECT worker_id, part, batch_id, expires_at FROM verifier_inventory_parts
+    WHERE expires_at <= $1 ORDER BY expires_at LIMIT 256
+), idle AS (
+    SELECT c.* FROM candidates c JOIN verifier_worker_owners o USING (worker_id)
+    FOR UPDATE OF o SKIP LOCKED
+)
+DELETE FROM verifier_inventory_parts p USING idle
+WHERE p.worker_id = idle.worker_id AND p.part = idle.part AND p.batch_id = idle.batch_id
+  AND p.expires_at = idle.expires_at AND p.expires_at <= $1";
 
 const SELECT_EXPIRED_NODES: &str = "
 SELECT node_id, lease_epoch, claimed_by,
