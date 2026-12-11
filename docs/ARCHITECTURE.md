@@ -228,7 +228,7 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 
 ## 验证与合并
 
-**L1 单节点。** 统一规范化局部 simp 属性，执行 `guard.check_lean_source`，检查冻结声明，再运行选定后端。mock 只模拟静态规则和显式失败 tactic，不提供 Lean 编译证据，也不做公理审计；后端必须显式请求（`--verifier-backend mock` 或 `Verifier("mock")`），找不到 Lean 工具链时直接报错而不是静默回退到 mock，选用 mock 时记录警告。lean 通过 `lake env lean -DmaxHeartbeats=400000 -DautoImplicit=false` 在指定的 `PROOFMESH_LEAN_PROJECT` 下编译，启用两个 Lake artifact cache 环境变量，默认限时 180 秒（Worker 侧可用 `proofmesh verifier-worker --l1-timeout` 指定；原 Host 的 `PROOFMESH_L1_TIMEOUT` 与 `--l1-timeout` 未随 `pm-host` 保留）。真实任务须在隔离的私有 worker 中运行 L1。草稿可有占位，提交必须通过严格检查。
+**L1 单节点。** 统一规范化局部 simp 属性，执行 `guard.check_lean_source`，拒绝 variable 命令，要求命题参数在冻结声明中显式量化，检查冻结声明，再运行选定后端。mock 只模拟静态规则和显式失败 tactic，不提供 Lean 编译证据，也不做公理审计；后端必须显式请求（`--verifier-backend mock` 或 `Verifier("mock")`），找不到 Lean 工具链时直接报错而不是静默回退到 mock，选用 mock 时记录警告。lean 通过 `lake env lean -DmaxHeartbeats=400000 -DautoImplicit=false` 在指定的 `PROOFMESH_LEAN_PROJECT` 下编译，启用两个 Lake artifact cache 环境变量，默认限时 180 秒（Worker 侧可用 `proofmesh verifier-worker --l1-timeout` 指定；原 Host 的 `PROOFMESH_L1_TIMEOUT` 与 `--l1-timeout` 未随 `pm-host` 保留）。真实任务须在隔离的私有 worker 中运行 L1。草稿可有占位，提交必须通过严格检查。
 
 **L1 沙箱策略。** 建题、提交证明与重规划在本地 Lean 后端上每次编译前都执行同一项沙箱策略检查：无沙箱且已启用鉴权或邀请码时拒绝编译并提示 `--unsafe-host-l1`；不产生编译的建题（无 `shared_prelude` 且无初始子题）不受该门禁约束。`PROOFMESH_UNSAFE_HOST_L1` 对直接构造的 `Verifier` 仍然生效（例如测试夹具与本地单人运行）；编译远程成员源码的入口（Host 与 Worker）显式传 `allow_unsafe_host_env=False`，因此残留的环境变量无法在那里关闭沙箱要求，只有显式的 `--unsafe-host-l1` 才放行，`--no-unsafe-host-l1` 可覆盖配置文件中的同名字段。含 `token` 或 `unsafe_host_l1` 的 `verifier.json` 必须为 `0600`；配置文件本身必须属于当前用户且不可被组或其他用户写入，其上级目录（配置在 `$HOME` 下时至 `$HOME`，否则只到直接父目录）只需不可被组或其他用户写入，因此 root 拥有的 `0755` 目录仍然可用。
 

@@ -70,6 +70,7 @@ _FORBIDDEN_RE = re.compile(
             + r"postfix"
             + _BOUND_R,
             r"|set_option|binder_predicate|unif_hint|^\s*add_\w+|unseal|compile_inductive|irreducible_def",
+            r"|" + _BOUND_L + r"variable" + _BOUND_R,
         ]
     ),
     re.MULTILINE,
@@ -312,7 +313,8 @@ def check_lean_source(
             errors.append(
                 f"line {line_no}: use @[local simp] instead of global @[simp] inside sub-lemma blocks"
             )
-        cleaned = _SIMP_ATTR_RE.sub("", bounded_lines[line_no - 1])
+        # Keep a separator so stripping an attribute cannot join adjacent tokens.
+        cleaned = _SIMP_ATTR_RE.sub(" ", bounded_lines[line_no - 1])
         if allow_sorry:
             cleaned = re.sub(r"(?<![A-Za-z0-9_])sorry(?![A-Za-z0-9_])", "", cleaned)
         bad = _FORBIDDEN_RE.search(cleaned)

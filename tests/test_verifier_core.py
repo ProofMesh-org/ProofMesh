@@ -20,6 +20,34 @@ def test_guard_accepts_clean_proof_and_rejects_forbidden_constructs():
     assert not check_lean_source("import Custom.Unapproved\ntheorem goal : True := by trivial\n", allowed_imports=set()).ok
 
 
+def test_guard_preserves_token_boundaries_after_local_simp():
+    assert check_lean_source("@[local simp] theorem goal : True := by trivial\n").ok
+    for declaration in ("axiom evil : False", "partial def loop : Nat := loop"):
+        source = (
+            "def benign := 1@[local simp]" + declaration + "\n"
+            "theorem goal : True := by trivial\n"
+        )
+        result = check_lean_source(source)
+        assert not result.ok
+        assert any("not allowed" in error for error in result.errors)
+
+
+def test_guard_rejects_variable_hypotheses_for_frozen_statements():
+    assert check_lean_source("def variable_count : Nat := 1\ntheorem goal : True := by trivial\n").ok
+    signature = "theorem goal : 1 = 2"
+    source = "variable (h : False)\n" + signature + " := False.elim h\n"
+    verifier = Verifier("mock")
+
+    result = verifier.verify(source, signature, target_module=None, allowed_imports=())
+
+    assert not result.ok
+    assert not result.guard_ok
+    assert result.errors == [
+        'line 1: "variable" is not allowed in a proof file (code or comment)'
+    ]
+    assert not result.compiler_checked
+
+
 def test_mock_verifier_checks_proof_and_template():
     v = Verifier("mock")
     sig = "theorem Conjectures.Demo.Check : True"
