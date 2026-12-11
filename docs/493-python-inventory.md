@@ -1,133 +1,137 @@
-# #493 Python 残余清单与逐入口证据
+# #493 Python 残余清单与逐入口退役判据
 
-## 固定范围
+## 固定范围与方法
 
-固定提交为 `adabfedabd7be03030bcb60322021de6360df675`，通过 `git ls-tree -r --name-only adabfed | awk '/\.py$/'` 得到 81 个跟踪 Python 文件。下面每个文件恰有一行，路径不重复。
+固定提交为 `adabfedabd7be03030bcb60322021de6360df675`。命令 `git ls-tree -r --name-only adabfed | awk '/\.py$/'` 重建出 81 个跟踪文件。逐行消费者由固定提交 AST 的 `Import`/`ImportFrom` 解析，并补充 `pyproject.toml` console scripts、`scripts/build_worker.py` 生成的 `__main__.py`、Docker ENTRYPOINT 和 CI 调用。每个跟踪 `.py` 在下面恰出现一行。
 
 ## 逐文件清单
 
-- `proofmesh/__init__.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/admission.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/broadcasts.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/capacity.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/checkpoint_log.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/cli.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/db.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/executor.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach.py` — Goldbach 支撑；goldbach_sync/goldbach_host 运行时消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach_contract.py` — Goldbach 支撑；goldbach_sync/goldbach_host 运行时消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach_gateway.py` — Goldbach 支撑；goldbach_sync/goldbach_host 运行时消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach_host.py` — Goldbach 支撑；goldbach_sync/goldbach_host 运行时消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach_kproof_submit.py` — Goldbach 支撑；goldbach_sync/goldbach_host 运行时消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach_policy.py` — Goldbach 支撑；goldbach_sync/goldbach_host 运行时消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach_runtime.py` — Goldbach 支撑；goldbach_sync/goldbach_host 运行时消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach_sources.py` — Goldbach 支撑；goldbach_sync/goldbach_host 运行时消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/goldbach_sync.py` — Goldbach 网关；pyproject console_scripts 与人工 CLI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/guard.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/hardware.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/http_transport.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/import_gap.py` — Goldbach 网关；pyproject console_scripts 与人工 CLI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/local_config.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/migrations.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/overlays.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/pg.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/presets.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/redirect.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/schema/__init__.py` — Python schema；proofmesh.migrations/数据库引导消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/schema/collaboration.py` — Python schema；proofmesh.migrations/数据库引导消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/schema/exploration.py` — Python schema；proofmesh.migrations/数据库引导消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/schema/identity.py` — Python schema；proofmesh.migrations/数据库引导消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/schema/metadata.py` — Python schema；proofmesh.migrations/数据库引导消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/schema/tasks.py` — Python schema；proofmesh.migrations/数据库引导消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/schema/verification.py` — Python schema；proofmesh.migrations/数据库引导消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/timeouts.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/toolchain.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/updater.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/verifier.py` — Worker；scripts/build_worker.py 打包，deploy/Dockerfile.verifier 以 worker.pyz 启动；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/verifier_contract.py` — Worker；scripts/build_worker.py 打包，deploy/Dockerfile.verifier 以 worker.pyz 启动；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/verifier_health.py` — Worker；scripts/build_worker.py 打包，deploy/Dockerfile.verifier 以 worker.pyz 启动；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/verifier_inventory.py` — Worker；scripts/build_worker.py 打包，deploy/Dockerfile.verifier 以 worker.pyz 启动；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/verifier_modules.py` — Worker；scripts/build_worker.py 打包，deploy/Dockerfile.verifier 以 worker.pyz 启动；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/worker.py` — Worker；scripts/build_worker.py 打包，deploy/Dockerfile.verifier 以 worker.pyz 启动；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/worker_protocol.py` — Worker；scripts/build_worker.py 打包，deploy/Dockerfile.verifier 以 worker.pyz 启动；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `proofmesh/worker_version.py` — Host 兼容层；proofmesh.cli、Python 测试或旧版运维入口消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `rust/crates/pm-service/tests/live_parity.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/build_worker.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/check_compat_matrix.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/check_host_contract.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/check_rust_layers.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/check_summary_compat.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/check_verifier_image.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/checkpoint_inspector.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/export_pg_schema_bundle.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/image_manifest.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `scripts/migrate_sqlite_to_pg.py` — 维护脚本；CI、发布或人工命令消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/conftest.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_capacity.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_checkpoint_log.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_compiler_cleanup.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_deleted_modules_have_no_importers.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_deploy_templates.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_deploy_topology.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_goldbach_core.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_goldbach_pg_state.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_goldbach_recovery.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_goldbach_sources.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_hardware.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_http_transport_replay.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_import_boundaries.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_import_gap.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_pg_schema_migrations.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_presets.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_sqlite_to_pg_migration.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_verifier_core.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_verifier_inventory.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_worker_admission.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_worker_admission_retry.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_worker_admission_startup.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_worker_bundle.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
-- `tests/test_worker_compile_lock.py` — 测试/兼容；pytest 或 Rust CI 消费；固定提交 `adabfed` 已盘点，替代状态见本表分类。
+- `proofmesh/__init__.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/admission.py` — 消费者：proofmesh/goldbach.py, proofmesh/goldbach_gateway.py, proofmesh/goldbach_sync.py, proofmesh/verifier.py, proofmesh/worker.py, proofmesh/worker_protocol.py, tests/test_verifier_core.py, tests/test_worker_bundle.py；分项：#502；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/broadcasts.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#501；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/capacity.py` — 消费者：proofmesh/verifier.py, proofmesh/worker.py；分项：#500/#502；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/checkpoint_log.py` — 消费者：proofmesh/capacity.py, proofmesh/db.py, proofmesh/goldbach_gateway.py, proofmesh/goldbach_host.py, proofmesh/goldbach_sync.py, proofmesh/verifier.py, proofmesh/worker.py, scripts/migrate_sqlite_to_pg.py, tests/test_checkpoint_log.py, tests/test_goldbach_core.py；分项：#501/#504；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/cli.py` — 消费者：pyproject.toml [project.scripts] proofmesh → proofmesh.cli:main；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/db.py` — 消费者：proofmesh/cli.py, proofmesh/goldbach_gateway.py, proofmesh/goldbach_sync.py, proofmesh/import_gap.py, rust/crates/pm-service/tests/live_parity.py, scripts/check_summary_compat.py, scripts/migrate_sqlite_to_pg.py, tests/conftest.py, tests/test_goldbach_pg_state.py, tests/test_goldbach_recovery.py, tests/test_pg_schema_migrations.py；分项：#495/#503；仍阻塞；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；SQLite 导入替代仍缺口；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/executor.py` — 消费者：proofmesh/goldbach_sync.py, proofmesh/import_gap.py；分项：#500；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach.py` — 消费者：proofmesh/goldbach_gateway.py；分项：#496；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach_contract.py` — 消费者：proofmesh/goldbach.py, proofmesh/goldbach_host.py, proofmesh/goldbach_runtime.py, proofmesh/goldbach_sources.py；分项：#496/#497；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach_gateway.py` — 消费者：proofmesh/cli.py, tests/test_goldbach_core.py, tests/test_goldbach_pg_state.py；分项：#496/#497；仍阻塞；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach_host.py` — 消费者：proofmesh/goldbach_gateway.py, proofmesh/goldbach_sync.py, tests/test_goldbach_core.py, tests/test_goldbach_pg_state.py；分项：#496/#497；仍阻塞；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach_kproof_submit.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#497；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach_policy.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#496；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach_runtime.py` — 消费者：proofmesh/cli.py, proofmesh/goldbach_gateway.py, proofmesh/goldbach_host.py, proofmesh/goldbach_sync.py, proofmesh/import_gap.py, tests/test_goldbach_core.py, tests/test_goldbach_recovery.py；分项：#496；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach_sources.py` — 消费者：proofmesh/goldbach_gateway.py, proofmesh/guard.py；分项：#496；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/goldbach_sync.py` — 消费者：proofmesh/cli.py, tests/test_worker_bundle.py, pyproject.toml [project.scripts] proofmesh-goldbach-sync → goldbach_sync:main；分项：#496/#497；仍阻塞；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/guard.py` — 消费者：proofmesh/goldbach.py, proofmesh/goldbach_runtime.py, proofmesh/goldbach_sources.py, proofmesh/overlays.py, proofmesh/verifier.py, proofmesh/verifier_contract.py, proofmesh/verifier_modules.py, tests/test_verifier_core.py；分项：#500/#502；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/hardware.py` — 消费者：proofmesh/worker.py, tests/test_hardware.py；分项：#500；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/http_transport.py` — 消费者：proofmesh/goldbach_gateway.py, proofmesh/goldbach_runtime.py, proofmesh/goldbach_sync.py, proofmesh/import_gap.py, proofmesh/worker.py, tests/test_http_transport_replay.py, tests/test_worker_admission_startup.py；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/import_gap.py` — 消费者：proofmesh/goldbach_gateway.py, proofmesh/goldbach_sync.py, tests/test_goldbach_core.py, pyproject.toml [project.scripts] proofmesh-import-gap → import_gap:main；分项：#496；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/local_config.py` — 消费者：proofmesh/goldbach_gateway.py, proofmesh/goldbach_host.py, proofmesh/goldbach_policy.py, proofmesh/goldbach_runtime.py, proofmesh/verifier.py, proofmesh/worker.py；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/migrations.py` — 消费者：scripts/export_pg_schema_bundle.py；分项：#495；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/overlays.py` — 消费者：proofmesh/worker.py, tests/test_verifier_inventory.py；分项：#500；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/pg.py` — 消费者：proofmesh/db.py, proofmesh/goldbach_sync.py, rust/crates/pm-service/tests/live_parity.py, scripts/check_summary_compat.py, scripts/migrate_sqlite_to_pg.py, tests/conftest.py；分项：#495/#503；仍阻塞；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；SQLite 导入替代仍缺口；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/presets.py` — 消费者：proofmesh/worker.py, tests/test_presets.py；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/redirect.py` — 消费者：proofmesh/goldbach_runtime.py, proofmesh/http_transport.py, proofmesh/worker.py；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/schema/__init__.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#495；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/schema/collaboration.py` — 消费者：proofmesh/db.py；分项：#495；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/schema/exploration.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#495；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/schema/identity.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#495；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/schema/metadata.py` — 消费者：proofmesh/migrations.py；分项：#495；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/schema/tasks.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#495；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/schema/verification.py` — 消费者：proofmesh/db.py, scripts/migrate_sqlite_to_pg.py；分项：#495；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/timeouts.py` — 消费者：proofmesh/db.py, proofmesh/verifier.py；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/toolchain.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#500/#502；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/updater.py` — 消费者：proofmesh/worker.py；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `proofmesh/verifier.py` — 消费者：proofmesh/executor.py, proofmesh/goldbach.py, proofmesh/verifier_inventory.py, proofmesh/worker.py, scripts/check_summary_compat.py, tests/test_goldbach_core.py, tests/test_goldbach_recovery.py, tests/test_verifier_core.py, tests/test_worker_admission.py, tests/test_worker_compile_lock.py；分项：#500/#502；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `proofmesh/verifier_contract.py` — 消费者：proofmesh/db.py, proofmesh/goldbach_runtime.py, proofmesh/verifier.py, tests/test_goldbach_sources.py；分项：#502；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `proofmesh/verifier_health.py` — 消费者：proofmesh/db.py, proofmesh/worker.py；分项：#502；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `proofmesh/verifier_inventory.py` — 消费者：proofmesh/verifier.py, proofmesh/worker.py；分项：#502；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `proofmesh/verifier_modules.py` — 消费者：proofmesh/overlays.py, proofmesh/verifier.py, proofmesh/verifier_health.py, proofmesh/verifier_inventory.py, proofmesh/worker.py, tests/test_verifier_inventory.py；分项：#502；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `proofmesh/worker.py` — 消费者：tests/test_hardware.py, tests/test_presets.py, tests/test_verifier_inventory.py, tests/test_worker_admission.py, tests/test_worker_bundle.py, tests/test_worker_compile_lock.py, scripts/build_worker.py generates __main__.py; Docker ENTRYPOINT worker.pyz；分项：#502；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `proofmesh/worker_protocol.py` — 消费者：proofmesh/local_config.py, proofmesh/worker.py；分项：#502；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `proofmesh/worker_version.py` — 消费者：proofmesh/worker.py, tests/test_worker_bundle.py；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `rust/crates/pm-service/tests/live_parity.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `scripts/build_worker.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498/#502；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `scripts/check_compat_matrix.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `scripts/check_host_contract.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `scripts/check_rust_layers.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `scripts/check_summary_compat.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `scripts/check_verifier_image.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498/#502；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：bundle/image CI。
+- `scripts/checkpoint_inspector.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498；迁移后可删；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `scripts/export_pg_schema_bundle.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#495/#498；迁移后可删；Rust 对应：pm-host --migrate / pm-data embedded schema bundle；SQLite 导入替代仍缺口；回归：对应 issue 的入口验收尚未完成。
+- `scripts/image_manifest.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#498/#505；迁移后可删；Rust 对应：两个分项均未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `scripts/migrate_sqlite_to_pg.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#503；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：对应 issue 的入口验收尚未完成。
+- `tests/conftest.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/conftest.py。
+- `tests/test_capacity.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_capacity.py。
+- `tests/test_checkpoint_log.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_checkpoint_log.py。
+- `tests/test_compiler_cleanup.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_compiler_cleanup.py。
+- `tests/test_deleted_modules_have_no_importers.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_deleted_modules_have_no_importers.py。
+- `tests/test_deploy_templates.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_deploy_templates.py。
+- `tests/test_deploy_topology.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_deploy_topology.py。
+- `tests/test_goldbach_core.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_goldbach_core.py。
+- `tests/test_goldbach_pg_state.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_goldbach_pg_state.py。
+- `tests/test_goldbach_recovery.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_goldbach_recovery.py。
+- `tests/test_goldbach_sources.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_goldbach_sources.py。
+- `tests/test_hardware.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_hardware.py。
+- `tests/test_http_transport_replay.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_http_transport_replay.py。
+- `tests/test_import_boundaries.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_import_boundaries.py。
+- `tests/test_import_gap.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_import_gap.py。
+- `tests/test_pg_schema_migrations.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_pg_schema_migrations.py。
+- `tests/test_presets.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_presets.py。
+- `tests/test_sqlite_to_pg_migration.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_sqlite_to_pg_migration.py。
+- `tests/test_verifier_core.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_verifier_core.py。
+- `tests/test_verifier_inventory.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_verifier_inventory.py。
+- `tests/test_worker_admission.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_worker_admission.py。
+- `tests/test_worker_admission_retry.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_worker_admission_retry.py。
+- `tests/test_worker_admission_startup.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_worker_admission_startup.py。
+- `tests/test_worker_bundle.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_worker_bundle.py。
+- `tests/test_worker_compile_lock.py` — 消费者：无直接静态 import；由动态/打包入口消费；分项：#499；仍阻塞；Rust 对应：未发现同功能直接入口，缺口留在对应 issue；回归：pytest tests/test_worker_compile_lock.py。
 
-## 入口与消费证据
+## 三类统计
 
-- `proofmesh`、`proofmesh-goldbach-sync`、`proofmesh-import-gap` 来自 `pyproject.toml` 的三个 console entry point，分别调用 `proofmesh.cli:main`、`proofmesh.goldbach_sync:main`、`proofmesh.import_gap:main`。
-- `scripts/build_worker.py` 从 AST 闭包构建 `/tmp/pm493-worker/worker.pyz`，`deploy/Dockerfile.verifier` 的入口是 `python3 -I /opt/proofmesh/worker.pyz`，因此 Worker 文件不能仅凭仓库内静态引用判断可删。
-- `.github/workflows/ci.yml`、`ci-rust.yml`、`deploy-staging.yml`、`participant-image.yml` 和 `images.yml` 直接调用构建、schema、边界与镜像检查脚本。
-- `proofmesh/schema/*.py` 由 schema 导出和迁移入口读取，`proofmesh/db.py`、`proofmesh/pg.py`、`proofmesh/migrations.py` 共同承担旧版数据库兼容入口。
-- `rust/crates/pm-service/tests/live_parity.py` 是 Rust parity 测试的 Python 夹具入口，不能按生产运行时静态引用结论删除。
+| 分类 | 数量 | 判定 |
+|---|---:|---|
+| 已有 Rust 替代可删 | 0 | #493 要求的入口级受控证据尚未覆盖任何 Python 文件，保留回退。 |
+| 迁移后可删 | 47 | Rust 已有部分替代，但所属 #495–#505 尚未完成入口验收，完成后按对应回归删除。 |
+| 仍阻塞 | 34 | 仍有 Python 动态/打包/外部/PG/测试消费者，缺少等价 Rust 入口或受控证据。 |
+| 合计 | 81 | 与固定 SHA 的 `git ls-tree` 一致。 |
 
-## 可重复制的合成证据
+“迁移后可删”不表示当前可删除。#312 是 Rust Host 主体迁移，#349 是 MCP/Planner 与 verifier 路由，#396 是 observability/PG 保留路径，#416 是 verifier/worker 迁移验收。本清单把它们作为前置实现证据，不把未完成 issue 当成已替代。
 
-环境使用 Python 3.14.10、版本 `2.14.0`、固定提交 `adabfed`，使用 `/home/arcane/Projects/Project-Index/ProofMesh/proofmesh-288/.venv/bin/python`，没有真实凭据或外部提交。
+## 实际受控调用记录
+
+环境为 Python 3.14.10、`proofmesh 2.14.0`，解释器 `/home/arcane/Projects/Project-Index/ProofMesh/proofmesh-288/.venv/bin/python`，固定 SHA 为 `adabfed`，未设置任何真实凭据，未访问官方写入接口。
 
 ```text
 $ python -m proofmesh.cli --version
 proofmesh 2.14.0
 
 $ python scripts/build_worker.py --out /tmp/pm493-worker
-worker.pyz 与 worker-bundle.json 已生成，bundle engine_commit=adabfedabd7be03030bcb60322021de6360df675
+生成 worker.pyz、worker.pyz.sha256、worker-bundle.json；bundle.engine_commit=adabfedabd7be03030bcb60322021de6360df675
 
 $ python scripts/check_verifier_image.py deploy/Dockerfile.verifier --json
-ok=true，发现 runtime/participant/basic/heavy/verifier 五个阶段，入口为 python3 -I /opt/proofmesh/worker.pyz
+ok=true；runtime、participant、basic、heavy、verifier 五阶段；ENTRYPOINT=python3 -I /opt/proofmesh/worker.pyz
 
 $ python scripts/check_rust_layers.py --self-test
-check_rust_layers.py --self-test: OK (1 positive + 7 negative boundary checks passed)
+OK (1 positive + 7 negative boundary checks passed)
 
 $ python -m pytest -q tests/test_worker_bundle.py tests/test_goldbach_sources.py
-189 passed, 2 skipped in 4.48s
+189 passed, 2 skipped
 ```
 
-`import_gap` 的网络路径以 `http://127.0.0.1:9` 合成端点验证失败闭环，未提供 token，预期为连接失败且不产生外部提交。数据库路径需要 psycopg 和测试数据库，当前环境未宣称通过。
+Gateway dry-run 使用合成 lease `L-493`、模块 `Conjectures.Demo.Goldbach` 和 `http://127.0.0.1:9` 拒绝端口，无 token，实际返回 HTTP 502、退出码 1，未产生外部提交。Host 的 `--version` 和 Worker bundle 已实际调用。PG16 受控检查实际命令为 `$HOME/.cargo/bin/cargo test --manifest-path ../proofmesh-412-retry/rust/Cargo.toml -p pm-data --test pg_integration -- --nocapture`，结果 `4 passed, 0 failed`，其中需要 `PROOFMESH_DATABASE_URL` 的热读/契约 fixture 明确跳过，不能视为 PG16 连接验收。
 
-## 迁移结论与后继工单
+## 缺口和后继工单
 
-- **已有 Rust 替代、可在替代入口验收后删除**：`proofmesh/cli.py` 所覆盖的 Host 管理入口、`proofmesh/worker.py` 之外的纯协议校验，以及已由 `pm-host`、`pm-service`、`pm-router` 覆盖的控制面适配代码；删除前继续运行本清单中的 bundle、镜像和 parity 检查。
-- **迁移后可删除**：Goldbach gateway 与 import-gap 的 Python 外壳、schema 导出维护脚本、SQLite 到 PostgreSQL 一次性迁移脚本，前提是 Rust gateway、PG migration runner 和 release pipeline 完成验收。
-- **仍被阻塞**：`proofmesh/goldbach_sync.py` 的官方状态读取、`goldbach_kproof_submit.py` 的受控提交、`goldbach_host.py` 的本地 outbox、`proofmesh/pg.py` 和 `proofmesh/db.py` 的生产 PG 兼容路径，以及所有 `tests/` 与 parity 夹具；这些入口涉及网络、凭据、数据库或 CI 消费，当前只完成合成和静态证据。
-- **后继工单 #493-R1**：为 Rust Host 提供 Goldbach status/import/sync 的无凭据 dry-run API，补充对应 CI fixture 并让 `proofmesh-goldbach-sync` 指向 Rust binary。
-- **后继工单 #493-R2**：将 schema bundle 导出、迁移和 parity 检查迁移到 Rust/`pm-host`，保留 checksum 兼容测试后删除 Python maintainer scripts。
-- **后继工单 #493-R3**：建立带临时 PostgreSQL、合成 lease 和拒绝外联策略的 CI 作业，覆盖 `db.py`、`pg.py`、`goldbach_host.py` 与 `import_gap.py` 的实际受控消费。
+- #495 负责 schema 真相源、bundle 导出和历史迁移，清除 `schema/`、`migrations.py`、`export_pg_schema_bundle.py` 的 Python 维护入口。
+- #496/#497 负责 Goldbach sync/import/submit、官方 CLI 适配、未知回执和 PG 恢复状态机，完成后清除 gateway 组的 Python runtime。
+- #498 负责 build/check/compat/image 维护脚本和兼容命令，#505 负责纯 Rust 制品、零 Python 构建和跨版本回滚门禁。
+- #499 负责 pytest/live parity 到 Rust，当前全部测试文件仍阻塞删除。
+- #500 负责本地 verifier、资源约束和结果归一化，#502 负责 worker 协议、准入和独立制品。
+- #501/#504 负责事务 outbox、回放和离线排障 CLI，当前 checkpoint/inspector 入口仍阻塞。
+- #503 负责 SQLite→PG 导入和中断重跑，当前迁移脚本仍阻塞。
 
-## 回退与验收规则
+## 回退规则
 
-未通过 Rust 替代入口、受控运行证据和回归测试的文件继续保留。提交和网络推送由后续维护者执行，本次只提交本地清单与证据。
+每一项在对应 issue 的 Rust 入口、无凭据受控调用和回归结果齐备前保持 Python 路径。外部官方 CLI、PG、Docker 平台和旧版客户端未在本地 fixture 中完全替代时，不标为可删。
