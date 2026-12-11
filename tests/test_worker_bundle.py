@@ -50,7 +50,7 @@ def test_build_worker_zipapp_is_host_free_and_runnable(tmp_path):
     assert not (set(manifest["modules"]) & FORBIDDEN_HOST_MODS)
     with zipfile.ZipFile(tmp_path / "worker.pyz") as archive:
         names = set(archive.namelist())
-    assert {"__main__.py", "proofmesh/worker.py", "proofmesh/redirect.py", "proofmesh/worker_version.py"} <= names
+    assert {"__main__.py", "proofmesh/worker.py", "proofmesh/redirect.py", "proofmesh/worker_version.py", "proofmesh/hardware.py"} <= names
     assert not any(n.startswith(("proofmesh/db", "proofmesh/server")) for n in names)
 
     ver = subprocess.run([sys.executable, "-I", str(tmp_path / "worker.pyz"), "--version"], capture_output=True, text=True, timeout=30)

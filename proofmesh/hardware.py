@@ -3,6 +3,7 @@
 import os
 import platform
 import re
+import shutil
 import time
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from pathlib import Path
 def _meminfo(path=Path("/proc/meminfo")):
     try:
         values = {}
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             key, _, rest = line.partition(":")
             match = re.match(r"\s*(\d+)\s+kB", rest)
             if match:
@@ -22,7 +23,7 @@ def _meminfo(path=Path("/proc/meminfo")):
 
 def _cpuinfo(path=Path("/proc/cpuinfo")):
     try:
-        return path.read_text(errors="replace")
+        return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
 
@@ -59,22 +60,25 @@ def _cpu_fields(proc=Path("/proc")):
 def _cgroup_v2(proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
     """Return cgroup v2 limits/counters only; v1 is intentionally unknown."""
     try:
-        lines = (proc / "self/cgroup").read_text().splitlines()
+        lines = (proc / "self/cgroup").read_text(encoding="utf-8", errors="replace").splitlines()
         rel = next(line.partition(":")[2].partition(":")[2] for line in lines
                    if line.startswith("0::"))
-        group = root / rel.lstrip("/")
+        relative = Path(rel.lstrip("/"))
+        group = root if ".." in relative.parts else root / relative
+        while group != root and not group.is_dir():
+            group = group.parent
         if not group.is_dir():
             return None, None, None, None, None, None
         def counter(name):
             try:
-                value = (group / name).read_text().strip()
+                value = (group / name).read_text(encoding="utf-8", errors="replace").strip()
                 return int(value) if value.isdecimal() else None
             except (OSError, ValueError):
                 return None
         memory = counter("memory.max")
         quota = period = None
         try:
-            q, p = (group / "cpu.max").read_text().split()
+            q, p = (group / "cpu.max").read_text(encoding="utf-8", errors="replace").split()
             if q != "max":
                 quota, period = int(q), int(p)
                 if quota < 0 or period <= 0:
@@ -83,7 +87,8 @@ def _cgroup_v2(proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
             pass
         throttled = None
         try:
-            data = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
+            stats = (group / "cpu.stat").read_text(encoding="utf-8", errors="replace")
+            data = dict(parts for line in stats.splitlines() if len(parts := line.split()) == 2)
             nr = int(data["nr_throttled"])
             usec = int(data["throttled_usec"])
             throttled = (nr, usec) if nr >= 0 and usec >= 0 else None
@@ -116,8 +121,7 @@ def sample_hardware(*, now=None, proc=Path("/proc"), cgroups=Path("/sys/fs/cgrou
         except (AttributeError, OSError, ValueError):
             available = None
     try:
-        st = os.statvfs(disk_path)
-        disk_total, disk_free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        disk_total, _, disk_free = shutil.disk_usage(disk_path)
     except (OSError, AttributeError):
         disk_total = disk_free = 0
     # Reuse injected roots when testing and avoid confusing cgroup v1 with v2.

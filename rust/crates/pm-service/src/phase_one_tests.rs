@@ -674,6 +674,22 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         .find(|w| w["worker_id"] == "online")
         .unwrap();
     assert!(private_worker.get("hardware").is_none());
+    let unbound = AuthContext {
+        member_id: None,
+        ..member("prover", "unused")
+    };
+    let unbound_snapshot = svc
+        .cluster_live(&unbound, 100., false, Some(80.), 10.)
+        .await
+        .unwrap();
+    let unowned_worker = unbound_snapshot.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "stale")
+        .unwrap();
+    assert!(unowned_worker.get("hardware").is_none());
+    assert!(unowned_worker.get("hardware_at").is_none());
     let admin = svc
         .cluster_live(&member("admin", "ops"), 100., false, Some(80.), 10.)
         .await

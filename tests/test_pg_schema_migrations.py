@@ -155,6 +155,7 @@ def recorded_through_version_three(db):
     """
     with db.transaction() as conn:
         conn.execute("DROP TABLE runtime_settings")
+        conn.execute("ALTER TABLE verifier_workers DROP COLUMN hardware, DROP COLUMN hardware_at")
         conn.execute("ALTER TABLE exploration_events DROP COLUMN model_id, DROP COLUMN harness")
         conn.execute("DROP INDEX exploration_claim_attribution")
         conn.execute(f"DELETE FROM {migrations.MIGRATION_TABLE} WHERE version > 3")
@@ -170,8 +171,11 @@ def test_upgrade_from_migration_three_applies_all_pending_versions(pg_db):
             (4, "runtime-settings"),
             (5, "exploration-attribution"),
             (6, "bootstrap-data-repair"),
+            (7, "verifier-hardware"),
         ]
-        assert migrations.applied_versions(conn) == (0, 1, 2, 3, 4, 5, 6)
+        assert migrations.applied_versions(conn) == (0, 1, 2, 3, 4, 5, 6, 7)
+
+        assert {"hardware", "hardware_at"} <= set(columns(conn, "verifier_workers"))
 
         # Migration 4 creates runtime_settings (proofmesh/schema/metadata.py SETTINGS_SQL).
         assert exists(conn, "runtime_settings")
@@ -208,14 +212,14 @@ def test_upgrade_replay_is_idempotent_and_enforces_the_settings_version(pg_db):
     recorded_through_version_three(pg_db)
     with pg_db.transaction() as conn:
         applied = migrations.apply_pending(conn)
-        assert [migration.version for migration in applied] == [4, 5, 6]
+        assert [migration.version for migration in applied] == [4, 5, 6, 7]
         # Replay: apply_pending returns only what it applied, so the second start is a
         # no-op and every version stays recorded exactly once.
         assert migrations.apply_pending(conn) == ()
         records = [tuple(row) for row in conn.execute(
             f"SELECT version, count(*) FROM {migrations.MIGRATION_TABLE} "
             "GROUP BY version ORDER BY version")]
-        assert records == [(version, 1) for version in (0, 1, 2, 3, 4, 5, 6)]
+        assert records == [(version, 1) for version in (0, 1, 2, 3, 4, 5, 6, 7)]
         # migrations.py requires every migration to be re-runnable against the current
         # shape: replaying 4/5 by hand must not drop the table or clobber its rows.
         conn.execute(

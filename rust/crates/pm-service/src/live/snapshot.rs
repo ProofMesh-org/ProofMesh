@@ -121,7 +121,8 @@ pub(super) fn project<R, S: SystemRepository>(
             "update_available":caps["protocol_version"].is_null() && older_version(&w.worker_version,&runtime.version),
             "only_own":!w.trusted || caps["only_own"].as_bool().unwrap_or(false),
         });
-        if !public && (admin || w.member_id.as_deref() == viewer_member.as_deref()) {
+        let owner = w.member_id.is_some() && w.member_id == viewer_member;
+        if !public && (admin || owner) {
             row["hardware"] = w.hardware.clone().unwrap_or(Value::Null);
             row["hardware_at"] = json!(w.hardware_at);
         }

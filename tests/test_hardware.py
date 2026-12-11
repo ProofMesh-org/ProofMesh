@@ -44,3 +44,22 @@ def test_hardware_cache_is_first_sample_then_at_sixty_seconds(monkeypatch):
     assert fourth is not first
     assert len(samples) == 2
     assert json.dumps(fourth)
+
+
+def test_sample_uses_mounted_cgroup_and_portable_disk_usage(tmp_path):
+    import shutil
+    from proofmesh.hardware import sample_hardware
+
+    proc, mount = tmp_path / "proc", tmp_path / "cgroup"
+    (proc / "self").mkdir(parents=True)
+    mount.mkdir()
+    (mount / "memory.max").write_text("4096", encoding="utf-8")
+    (mount / "cpu.stat").write_bytes(b"invalid\xff field count\n\nnr_throttled 3\nthrottled_usec 77\n")
+    (tmp_path / "memory.max").write_text("9999", encoding="utf-8")
+    for path in ("/container/child", "/.."):
+        (proc / "self/cgroup").write_text(f"0::{path}\n", encoding="utf-8")
+        sample = sample_hardware(proc=proc, cgroups=mount, disk_path=tmp_path)
+        assert sample["container"]["memory_max_bytes"] == 4096
+        assert sample["cpu_throttle"] == {"nr_throttled": 3, "throttled_usec": 77}
+        assert sample["disk"]["total_bytes"] == shutil.disk_usage(tmp_path).total
+        assert sample["disk"]["free_bytes"] > 0

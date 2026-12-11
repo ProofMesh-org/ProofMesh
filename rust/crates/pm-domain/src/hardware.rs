@@ -66,9 +66,6 @@ pub fn sanitize_hardware(raw: &Value, now: f64) -> Option<SanitizedHardware> {
     if collected_at > now + HARDWARE_MAX_CLOCK_SKEW_SECONDS {
         return None;
     }
-    if collected_at < 0.0 {
-        return None;
-    }
 
     let cpu = object(root.get("cpu"))?;
     let cpu_model = text(cpu.get("model"), 120)?;
