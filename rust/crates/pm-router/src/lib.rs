@@ -1757,19 +1757,28 @@ mod tests {
         async fn heartbeat_certificate_job(
             &self,
             _caller: &pm_domain::WorkerCaller,
-            _task_id: &str,
-            _worker_id: &str,
-            _lease_epoch: i32,
-            _lease_ttl_seconds: Option<f64>,
+            input: &pm_domain::HeartbeatCertificateInput,
             now: f64,
         ) -> Result<f64, DomainError> {
+            let expected =
+                pm_service::verifier::hash_admission_session(CERTIFICATE_SESSION_FIXTURE);
+            if input.admission_token_hash != expected {
+                return Err(DomainError::Forbidden("heavy admission required".into()));
+            }
+            if input.task_id != "t1"
+                || input.worker_id != "w-1"
+                || input.lease_epoch != 1
+                || input.merge_version != 2
+            {
+                return Err(DomainError::Conflict("certificate lease mismatch".into()));
+            }
             Ok(now + 300.0)
         }
 
         async fn complete_certificate_job(
             &self,
             _caller: &pm_domain::WorkerCaller,
-            _req: &pm_domain::CompleteCertificateJobRequest,
+            _req: pm_domain::CompleteCertificateJobRequest,
         ) -> Result<(), DomainError> {
             Ok(())
         }
@@ -1907,6 +1916,38 @@ mod tests {
         assert_eq!(job.get("required_profile"), Some(&Value::Null));
         assert_eq!(job["lease_epoch"], 1);
         assert_eq!(job["lease_ttl"], 300.0);
+    }
+
+    #[tokio::test]
+    async fn certificate_heartbeat_requires_the_session_and_merge_version() {
+        let app = build_router(
+            state_with(&[RouteGroup::Verifiers])
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+        let path = "/api/verifiers/certificates/t1/heartbeat";
+        let payload = json!({
+            "worker_id": "w-1",
+            "lease_epoch": 1,
+            "merge_version": 2,
+            "session": CERTIFICATE_SESSION_FIXTURE,
+        });
+        for key in ["session", "merge_version"] {
+            let mut missing = payload.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            let (status, _, _) =
+                call(app.clone(), post_json(path, Some("verifier"), missing)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let mut stale = payload.clone();
+        stale["merge_version"] = json!(1);
+        let (status, _, _) = call(app.clone(), post_json(path, Some("verifier"), stale)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _, body) = call(app, post_json(path, Some("verifier"), payload)).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["ok"], true);
+        assert!(response["lease_expires_at"].as_f64().is_some());
     }
 
     #[tokio::test]

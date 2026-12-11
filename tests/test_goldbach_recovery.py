@@ -18,6 +18,7 @@ import json
 import random
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from io import BytesIO
@@ -140,7 +141,8 @@ def _http_error(url: str, code: int, reason: str) -> HTTPError:
 # ---------------------------------------------------------------------------
 
 
-def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("retry_case", ["automatic", "dead-claim", "dead-submit", "saved-receipt"])
+def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db, tmp_path, monkeypatch, retry_case):
     """远端接受上传后网络超时，重启后按官方状态对账成 accepted，全程只 claim/submit 一次。
 
     来源：``tests/test_v286_goldbach_sync_outbox.py::
@@ -193,6 +195,8 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
     def fake_official(repo, argv, env=None, *, certificate=None):
         lease = repo / ".git/goldbach-lease.json"
         if argv[0] == "claim":
+            if retry_case == "dead-claim" and repo.name == ident:
+                raise gw.GatewayError("claim rejected")
             claims.append(env["login"])
             _git(repo, "switch", "-qc", "proof")
             gw.save(lease, {"handle": env["login"], "branch": "proof", "gap": _GAP})
@@ -221,6 +225,16 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
     # 第 1 个 tick：claim 成功，submit 在远端接受后抛超时。
     gw.Gateway(args).cycle()
     job = backend.read_jobs()[ident]
+    if retry_case == "dead-claim":
+        old_key = host.make_idempotency_key("claim", ident, attempt_scope="attempt-0:team")
+        assert job["state"] == "blocked"
+        assert backend.outbox.get(old_key)["state"] == "FAILED_TERMINAL"
+        gw.Gateway(args).manual_retry(ident)
+        gw.Gateway(args).cycle()
+        job = backend.read_jobs()[ident]
+        assert job["attempt"] == 1
+        assert job["claim_outbox_key"] == host.make_idempotency_key("claim", ident, attempt_scope="attempt-1:team")
+        assert backend.outbox.get(old_key)["attempts"] == 1
     assert job["state"] == "submitting"
     assert claims == ["Team"]
     assert uploads == [_SOURCE]
@@ -230,6 +244,20 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
     assert failed["state"] == host.OutboxState.FAILED_RETRYABLE.value
     assert failed["attempts"] == 1
     uuid_before_restart = failed["submission_uuid"]
+
+    if retry_case == "dead-submit":
+        # A later terminal failure blocks the same upload while its receipt is in flight.
+        backend.outbox.record_failure(submit_key, ValueError("terminal error"))
+        gw.Gateway(args).record(ident, state="blocked", resume_state="submitting", failures=3)
+        gw.Gateway(args).manual_retry(ident)
+        assert backend.read_jobs()[ident]["attempt"] == job["attempt"]
+        assert backend.outbox.get(submit_key)["attempts"] == 0
+    elif retry_case == "saved-receipt":
+        backend.outbox.record_remote_accepted(submit_key, remote_ref="sub-99", recovered=True)
+        gw.Gateway(args).record(ident, state="blocked", resume_state="submitting", failures=3)
+        gw.Gateway(args).manual_retry(ident)
+        assert backend.read_jobs()[ident]["state"] == "submitted"
+        assert backend.read_jobs()[ident]["submission_id"] == "sub-99"
 
     # 第 2 个 tick（模拟网关进程重启）：只靠官方 status 对账，不重新上传。
     remote.update(state="accepted", published_sha="b" * 40)
@@ -1011,6 +1039,73 @@ def alternating_sync_desk(tmp_path, monkeypatch):
     return config, catalogue, details, calls
 
 
+def test_retirement_records_one_prior_status_with_concurrent_writers(pg_db):
+    task_id = "L-concurrent-retirement"
+    _create_recovery_tasks(GoldbachSyncRuntime(pg_db, Verifier("mock")), (task_id,))
+    entered = threading.Event()
+    retry_pid = None
+
+    def retry_retirement():
+        nonlocal retry_pid
+        with pg_db.transaction(lock="none") as conn:
+            conn.execute("SET LOCAL statement_timeout = '10s'")
+            retry_pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+            entered.set()
+            return sync.retire_proved_task(conn, task_id)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        # Independent transactions can hold different advisory locks. Both writes
+        # must still be serialized on the task row.
+        with pg_db.transaction(lock="none") as conn:
+            retired = sync.retire_proved_task(conn, task_id)
+            pending = executor.submit(retry_retirement)
+            assert entered.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while not conn.execute(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids(?))", (retry_pid,)
+            ).fetchone()[0]:
+                assert time.monotonic() < deadline, "retry never waited for the task row"
+                time.sleep(0.01)
+        duplicate = pending.result(timeout=5)
+
+    with pg_db.transaction(write=False) as conn:
+        notes = conn.execute(
+            "SELECT content FROM task_notes WHERE task_id=? AND kind='goldbach_retired_from' ORDER BY note_id",
+            (task_id,),
+        ).fetchall()
+    assert [note[0] for note in notes] == ["ACTIVE"]
+    assert retired is True
+    assert duplicate is False
+
+
+@pytest.mark.parametrize(
+    "prior_status,expected", [(sync.STANDBY, sync.STANDBY), (None, "ACTIVE")],
+    ids=["restore-prior-status", "use-legacy-fallback"],
+)
+def test_full_sync_reopens_task_with_legacy_duplicate_retirement(
+    pg_db, alternating_sync_desk, prior_status, expected,
+):
+    config, catalogue, details, _ = alternating_sync_desk
+    task_id = "L-legacy-duplicate-retirement"
+    runtime = GoldbachSyncRuntime(pg_db, Verifier("mock"))
+    _create_recovery_tasks(runtime, (task_id,))
+    with pg_db.transaction() as conn:
+        conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (sync.PROVED, task_id))
+        if prior_status is not None:
+            _seed_note(conn, task_id, "goldbach_retired_from", prior_status)
+        _seed_note(conn, task_id, "goldbach_retired_from", sync.PROVED)
+        # The old reopen path could announce recovery while leaving the task retired.
+        _seed_note(conn, task_id, "goldbach_reopened", "Goldbach withdrew the proved verdict.")
+
+    catalogue[task_id] = {"id": task_id, "proved": False}
+    details[task_id] = {
+        **catalogue[task_id], "module": "Conjectures.Demo.OutboxGap", "statement": "True", "status": "open",
+    }
+    assert sync.reconcile(runtime, config, now=6000)["errors"] == []
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0] == expected
+
+
 @pytest.mark.parametrize(
     "verdict",
     [{"refutation": True}, {"resolved": True}, {"status": " CLOSED "}],
@@ -1075,8 +1170,8 @@ def test_full_and_priority_keep_focus_paused_even_with_working_checkout(
     task_id = "L-alternating-focus"
     runtime = GoldbachSyncRuntime(pg_db, Verifier("mock"))
     _create_recovery_tasks(runtime, (task_id,))
-    checkout = tmp_path / task_id
-    checkout.mkdir()
+    checkout = tmp_path / "证明工作区" / task_id
+    checkout.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     target = {"id": task_id, "module": "Conjectures.Demo.OutboxGap", "statement": "True", "imports": []}
     (checkout / ".git/goldbach-lease.json").write_text(json.dumps({"gap": target}), encoding="utf-8")
@@ -1177,3 +1272,43 @@ def test_sync_tiers_keep_grace_paused_while_focus_disabled(pg_db, alternating_sy
         assert [row[0] for row in conn.execute("SELECT kind FROM task_notes WHERE task_id=?", (paused_id,))] == [
             "goldbach_created",
         ]
+
+
+@pytest.mark.parametrize("marker", gw.LEASE_FILES)
+def test_manual_retry_preserves_bound_claim_checkout(tmp_path, marker):
+    args = SimpleNamespace(state=tmp_path, db=_MemorySettingsDB())
+    backend = gw.PgGatewayStateBackend(args.db)
+    backend.save_catalogue({})
+    ident = "L-bound-claim"
+    agent = gw.Gateway(args)
+    agent.record(ident, state="claiming", account="Team", attempt=2, submission_id="")
+    git_dir = agent.checkout_path(ident) / ".git"
+    git_dir.mkdir(parents=True)
+    (git_dir / marker).touch()
+    outbox, _ = backend.outbox.enqueue_intent("claim", ident, attempt_scope="attempt-2:team")
+    key = outbox["idempotency_key"]
+    backend.outbox.begin_dispatch(key)
+    backend.outbox.record_failure(key, ValueError("claim failed"))
+    agent.record(ident, state="blocked", resume_state="claiming")
+    gw.Gateway(args).manual_retry(ident)
+    assert backend.read_jobs()[ident]["attempt"] == 2
+    assert (git_dir / marker).exists()
+    reopened = backend.outbox.get(key)
+    assert reopened["state"] == "FAILED_RETRYABLE"
+    assert reopened["submission_uuid"] == outbox["submission_uuid"]
+
+
+def test_manual_retry_allows_failed_upload_with_same_uuid_once():
+    store = host.GoldbachOutboxStore(_MemorySettingsDB())
+    entry, _ = store.enqueue_intent("submit", "L-retry-upload", artifact_sha256="artifact", max_attempts=1)
+    key = entry["idempotency_key"]
+    store.begin_dispatch(key)
+    assert store.record_failure(key, TimeoutError())["state"] == "FAILED_TERMINAL"
+    store.reopen_for_manual_retry(key)
+    retried, acquired = store.begin_dispatch(key)
+    assert acquired and retried["attempts"] == 1
+    assert retried["submission_uuid"] == entry["submission_uuid"]
+    store.record_remote_accepted(key, remote_ref="receipt")
+    store.reopen_for_manual_retry(key)
+    accepted, acquired = store.begin_dispatch(key)
+    assert not acquired and accepted["remote_ref"] == "receipt"

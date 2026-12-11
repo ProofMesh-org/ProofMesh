@@ -1025,6 +1025,37 @@ class Gateway:
     def outbox_metrics(self) -> dict:
         return self.outbox.metrics()
 
+    def manual_retry(self, ident: str) -> None:
+        """Resume the recorded checkout, rotating only a failed, unbound claim."""
+        job = self.jobs[ident]
+        if job["state"] != "blocked":
+            raise GatewayError("task is not blocked")
+        resume = job["resume_state"]
+        updates = {}
+        if resume == "claiming":
+            attempt = job.get("attempt", 0)
+            scope = f"attempt-{attempt}:{job['account'].lower()}"
+            key = make_idempotency_key("claim", ident, attempt_scope=scope)
+            entry = self.outbox.get(key)
+            if entry and entry["state"] == OutboxState.FAILED_TERMINAL.value:
+                git_dir = self.checkout_path(ident) / ".git"
+                if any((git_dir / name).exists() for name in LEASE_FILES):
+                    self.outbox.reopen_for_manual_retry(key)
+                else:
+                    updates.update(attempt=attempt + 1, claim_outbox_key="")
+        elif resume == "submitting" and job.get("outbox_key"):
+            key = job["outbox_key"]
+            entry = self.outbox.get(key)
+            if entry and entry["state"] == OutboxState.FAILED_TERMINAL.value:
+                # step() checks the official receipt before any further upload.
+                self.outbox.reopen_for_manual_retry(key)
+            elif entry and entry["state"] in {OutboxState.REMOTE_ACCEPTED.value, OutboxState.RECONCILED.value}:
+                if entry.get("remote_ref"):
+                    resume = "submitted"
+                    updates["submission_id"] = entry["remote_ref"]
+                    self.outbox.mark_reconciled(key, remote_ref=entry["remote_ref"], reason="manual_retry_receipt")
+        self.record(ident, state=resume, failures=0, diagnostic="", **updates)
+
     def record(self, ident, **fields):
         current_state = self.jobs.get(ident, {}).get("state")
         if "state" in fields:
@@ -1660,7 +1691,7 @@ class Gateway:
     def cycle(self):
         cycle_started = time.monotonic()
         for ident, job in self.jobs.items():
-            # Advancing the attempt is only possible after the previous lease expires.
+            # Retired attempts no longer own a lease.
             attempt = job.get("attempt", 0)
             for expired_attempt in range(attempt):
                 self.clean_checkout(self.checkout_path(ident, expired_attempt))
@@ -1868,7 +1899,7 @@ def main(argv=None):
                 job = gateway.jobs.get(args.task)
                 if not job or job["state"] != "blocked":
                     parser.error("--task must identify a blocked gateway job")
-                gateway.record(args.task, state=job["resume_state"], failures=0, diagnostic="")
+                gateway.manual_retry(args.task)
                 return 0
             retry_sync_at = 0
             retry_partial = False

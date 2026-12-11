@@ -114,6 +114,48 @@ async fn exercise(config: PgPoolConfig) {
     assert!(legacy.task_nodes.is_empty());
     assert!(legacy.task_failures.is_empty());
 
+    // NUMERIC preserves the scale of an imported whole value, even in SUM.
+    sqlx::query(
+        "UPDATE contribution_sessions
+         SET reported_total_tokens = 340282366920938463463374607431768211455.00,
+             reported_input_tokens = 8.00, reported_output_tokens = 0.000
+         WHERE node_id = 'done'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let scaled = repo.live_projection(100., 10., true).await.unwrap();
+    assert_eq!(scaled.usage.proof_tokens, u128::MAX);
+    assert_eq!(scaled.usage.input_tokens, 8);
+    assert_eq!(scaled.usage.output_tokens, 0);
+    assert_eq!(
+        scaled.recent_completions[0].reported_total_tokens,
+        u128::MAX
+    );
+    assert_eq!(
+        scaled.contributions.sessions[0].reported_total_tokens,
+        u128::MAX
+    );
+
+    for invalid in [
+        "0.01",
+        "-1.00",
+        "340282366920938463463374607431768211456.00",
+    ] {
+        sqlx::query(
+            "UPDATE contribution_sessions SET reported_total_tokens = $1::text::numeric
+             WHERE node_id = 'done'",
+        )
+        .bind(invalid)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            repo.cluster_live_snapshot(100., 10.).await,
+            Err(DataError::Decode(_))
+        ));
+    }
+
     let mut tx = pool.begin_read_only().await.unwrap();
     let stored: String = sqlx::query("SELECT status FROM nodes WHERE node_id=$1")
         .bind("expired")

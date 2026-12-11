@@ -18,6 +18,7 @@ from urllib.error import HTTPError, URLError
 
 from . import goldbach_policy
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
+from .goldbach_contract import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_runtime import CATALOGUE_PAUSE_TAG, GITHUB_LOGIN
 from .goldbach_runtime import GOLDBACH_GAP_ID as GAP
 from .local_config import StaleSetting
@@ -657,6 +658,29 @@ class GoldbachOutboxStore:
             )
         return updated
 
+    def reopen_for_manual_retry(self, idempotency_key: str) -> None:
+        """Grant a fresh retry budget on the same intent, preserving receipt recovery."""
+        stamp = time.time()
+
+        def _apply(doc):
+            entry = doc["entries"][idempotency_key]
+            if entry["state"] != OutboxState.FAILED_TERMINAL.value:
+                return False, None
+            entry.update(
+                state=OutboxState.FAILED_RETRYABLE.value,
+                attempts=0,
+                next_retry_at=0.0,
+                last_error="",
+                error_class="",
+                updated_at=stamp,
+            )
+            history = list(entry.get("history") or [])
+            history.append({"state": entry["state"], "at": stamp, "reason": "manual_retry"})
+            entry["history"] = history[-MAX_OUTBOX_HISTORY:]
+            return True, None
+
+        self._mutate(_apply)
+
     def begin_dispatch(self, idempotency_key: str, *, now: float | None = None, reason: str = "dispatch") -> tuple[dict, bool]:
         """Atomically move a ready ``PENDING``/``FAILED_RETRYABLE`` entry to ``DISPATCHING``."""
         stamp = time.time() if now is None else float(now)
@@ -871,9 +895,13 @@ class OutboxReconciler:
             current = self.store.get(key)
             if current is None:
                 return entry, "deferred"  # The terminal entry was pruned.
-            return self._execute_locked(current, dispatch, local_commit, probe_remote, stamp)
+            return self._execute_locked(
+                current, dispatch, local_commit, probe_remote, stamp, started=exec_started
+            )
 
-    def _execute_locked(self, entry, dispatch, local_commit, probe_remote, stamp) -> tuple[dict, str]:
+    def _execute_locked(
+        self, entry, dispatch, local_commit, probe_remote, stamp, *, started: float
+    ) -> tuple[dict, str]:
         key = entry["idempotency_key"]
         state = entry["state"]
         dispatch_flags: list[str] = []
@@ -894,15 +922,15 @@ class OutboxReconciler:
                     flow="goldbach_outbox",
                     stage="gb.outbox.dispatch",
                     outcome="ok" if status_label == "reconciled" else ("conflict" if status_label == "deferred" else "error"),
-                    elapsed_ms=(time.monotonic() - exec_started) * 1000.0,
-                    task_id=task_id,
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                    task_id=result_entry.get("task_id"),
                     outbox_key=key,
                     before_state=state,
                     after_state=result_entry.get("state"),
                     error_code=result_entry.get("error_class") or None,
                     anomaly_flags=dispatch_flags,
                     detail={
-                        "action": action,
+                        "action": result_entry.get("action"),
                         "result_status": status_label,
                         "attempts": result_entry.get("attempts"),
                     },
@@ -1217,24 +1245,36 @@ def gateway_snapshot(settings, task_id=None, *, submit_format=None):
                 GROUP BY t.task_id ORDER BY (t.merged_source IS NOT NULL) DESC,t.task_id"""
             )
             return {**result, "candidates": [row[0] for row in rows]}
+        # This path looks up one task and one certificate by primary key. Use
+        # the same verified artifact once for readiness and source visibility.
         task = conn.execute(
-            """SELECT t.task_id,t.backend,t.frozen_statement,t.shared_prelude,t.module_name,t.imports,
-                t.merge_version,t.status,t.dispatch_enabled,t.tags,n.node_id AS root,
-                EXISTS(SELECT 1 FROM nodes p WHERE p.task_id=t.task_id
-                       AND p.status IN ('DECOMPOSED','VERIFIED') AND
-                       (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
-                        WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
-                EXISTS(SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
-                       AND c.merge_version=t.merge_version) AS certificate_ready,
-                CASE WHEN t.backend='lean' AND ((t.status='PREFLIGHT_PASSED' AND
+            """WITH snapshot AS MATERIALIZED (
+                SELECT t.task_id,t.backend,t.frozen_statement,t.shared_prelude,t.module_name,t.imports,
+                    t.merge_version,t.status,t.dispatch_enabled,t.tags,t.merged_source,n.node_id AS root,
+                    EXISTS(SELECT 1 FROM nodes p WHERE p.task_id=t.task_id
+                           AND p.status IN ('DECOMPOSED','VERIFIED') AND
+                           (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
+                            WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
+                    EXISTS(SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
+                           AND c.merge_version=t.merge_version
+                           AND t.merged_source<>''
+                           AND c.source_sha256=encode(sha256(convert_to(t.merged_source,'UTF8')),'hex')
+                           AND c.dependency_json IS JSON ARRAY
+                           AND CASE WHEN octet_length(c.artifact) BETWEEN ? AND ?
+                                    AND substring(c.artifact from 1 for ?)=?
+                               THEN c.artifact_sha256=encode(sha256(c.artifact),'hex')
+                               ELSE FALSE END) AS certificate_ready,
+                    (t.status='PREFLIGHT_PASSED' AND
                        (SELECT v.backend='docker' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
-                        WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1))
-                       OR EXISTS(
-                       SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
-                       AND c.merge_version=t.merge_version)) THEN t.merged_source END AS source
+                        WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1)) AS preflight_ready
                 FROM tasks t JOIN nodes n ON n.task_id=t.task_id AND n.parent_node_id IS NULL
-                WHERE t.task_id=?""",
-            (task_id,),
+                WHERE t.task_id=?
+            )
+            SELECT task_id,backend,frozen_statement,shared_prelude,module_name,imports,merge_version,
+                status,dispatch_enabled,tags,root,progress,certificate_ready,
+                CASE WHEN backend='lean' AND (preflight_ready OR certificate_ready) THEN merged_source END AS source
+            FROM snapshot""",
+            (len(KPROOF_MAGIC) + 1, MAX_KPROOF_BYTES, len(KPROOF_MAGIC), KPROOF_MAGIC, task_id),
         ).fetchone()
     if task is None:
         raise KeyError(task_id)

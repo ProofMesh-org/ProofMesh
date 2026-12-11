@@ -1605,15 +1605,40 @@ def verify_toolchain_baseline(verifier, baseline):
         raise ValueError("project revision does not match the pinned verifier baseline")
 
 
+class AdmissionProbeError(ValueError):
+    """An admission failure whose message is safe for routine Worker logs."""
+
+    def __init__(self, stage, *, resource_limit=False):
+        if resource_limit:
+            detail = " (RESOURCE_LIMIT). Check the Worker's compiler memory and timeout settings."
+        elif stage == "certificate export":
+            detail = ". Check the pinned project and its checklemma executable."
+        else:
+            detail = ". Check the pinned Lean toolchain, Lake project and probe imports."
+        super().__init__(f"Verifier admission {stage} failed{detail}")
+
+
+@contextmanager
+def admission_probe(stage):
+    """Label local probe failures without copying compiler output into logs."""
+    try:
+        yield
+    except AdmissionProbeError:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise AdmissionProbeError(stage, resource_limit=isinstance(exc, subprocess.TimeoutExpired)) from exc
+
+
 def compile_probes(verifier, probes):
     """Compile every admission probe here; raise on the first one that fails."""
     signature = "theorem proofMeshAdmission : True"
     passed = {}
     for name, imports in probes.items():
         source = "".join(f"import {module}\n" for module in imports) + signature + " := by trivial\n"
-        result = verifier.verify(source, signature, allow_sorry=True, allowed_imports=imports)
+        with admission_probe("L1 compilation"):
+            result = verifier.verify(source, signature, allow_sorry=True, allowed_imports=imports)
         if not result.ok or not result.compiler_checked:
-            raise ValueError(f"{name} compilation probe failed: {result.lean_error_digest}")
+            raise AdmissionProbeError("L1 compilation", resource_limit=result.execution_class == "RESOURCE_LIMIT")
         passed[name] = True
     return passed
 

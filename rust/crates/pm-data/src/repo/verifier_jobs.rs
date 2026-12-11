@@ -36,7 +36,10 @@ pub trait VerifierQueueRepository: Send + Sync {
         req: &ClaimCertificateJobRequest,
     ) -> Result<Option<ClaimedCertificateJob>, DataError>;
 
-    async fn heartbeat_certificate_job(&self, req: &HeartbeatJobRequest) -> Result<f64, DataError>;
+    async fn heartbeat_certificate_job(
+        &self,
+        req: &HeartbeatCertificateJobRequest,
+    ) -> Result<f64, DataError>;
 
     async fn complete_certificate_job(
         &self,
@@ -290,15 +293,24 @@ impl VerifierQueueRepository for PgRepositories {
         Ok(Some(job))
     }
 
-    async fn heartbeat_certificate_job(&self, req: &HeartbeatJobRequest) -> Result<f64, DataError> {
+    async fn heartbeat_certificate_job(
+        &self,
+        req: &HeartbeatCertificateJobRequest,
+    ) -> Result<f64, DataError> {
+        let started = std::time::Instant::now();
         let mut tx = self.pool.begin_read_write().await?;
-        let next_expiry = req.now + req.lease_ttl_seconds;
+        let (_, source_sha256) =
+            lock_certificate_source(&mut tx, &req.task_id, req.merge_version).await?;
+        let now = req.now + started.elapsed().as_secs_f64();
         let updated: Option<f64> = sqlx::query_scalar(HEARTBEAT_CERTIFICATE_JOB)
-            .bind(next_expiry)
-            .bind(&req.job_id)
+            .bind(now + req.lease_ttl_seconds)
+            .bind(&req.task_id)
+            .bind(req.merge_version)
+            .bind(source_sha256)
             .bind(&req.worker_id)
             .bind(req.lease_epoch)
-            .bind(req.now)
+            .bind(now)
+            .bind(&req.admission_token_hash)
             .fetch_optional(&mut *tx)
             .await?;
         let Some(expiry) = updated else {
@@ -312,28 +324,56 @@ impl VerifierQueueRepository for PgRepositories {
         &self,
         req: &CompleteCertificateJobRequest,
     ) -> Result<(), DataError> {
+        let started = std::time::Instant::now();
         let mut tx = self.pool.begin_read_write().await?;
-        let result = if req.ok {
-            sqlx::query(COMPLETE_CERTIFICATE_READY)
-                .bind(&req.artifact)
-                .bind(&req.artifact_sha256)
-                .bind(&req.dependency_json)
-                .bind(&req.task_id)
-                .bind(&req.worker_id)
-                .bind(req.lease_epoch)
-                .bind(req.now)
-                .execute(&mut *tx)
-                .await?
-        } else {
-            sqlx::query(COMPLETE_CERTIFICATE_FAILED)
-                .bind(&req.diagnostic)
-                .bind(&req.task_id)
-                .bind(&req.worker_id)
-                .bind(req.lease_epoch)
-                .bind(req.now)
-                .execute(&mut *tx)
-                .await?
+        let (module, source_sha256) =
+            lock_certificate_source(&mut tx, &req.task_id, req.merge_version).await?;
+
+        let (status, diagnostic, artifact, artifact_sha256, dependencies) = match &req.outcome {
+            CertificateJobOutcome::Ready(result) => {
+                if result.source_sha256 != source_sha256 {
+                    return Err(stale_lease("certificate job"));
+                }
+                if result
+                    .dependencies
+                    .iter()
+                    .any(|dependency| dependency.module == module)
+                {
+                    return Err(DataError::Conflict(
+                        "certificate dependency matches the task module".into(),
+                    ));
+                }
+                let dependencies = serde_json::to_string(&result.dependencies)
+                    .map_err(|error| DataError::Query(error.to_string()))?;
+                (
+                    "READY",
+                    None,
+                    Some(result.bytes.as_slice()),
+                    Some(result.sha256.as_str()),
+                    Some(dependencies),
+                )
+            }
+            CertificateJobOutcome::Failed(diagnostic) => {
+                ("FAILED", diagnostic.as_deref(), None, None, None)
+            }
         };
+        let result = sqlx::query(COMPLETE_CERTIFICATE_JOB)
+            .bind(status)
+            .bind(diagnostic)
+            .bind(artifact)
+            .bind(artifact_sha256)
+            .bind(dependencies)
+            .bind(&req.task_id)
+            .bind(req.merge_version)
+            .bind(source_sha256)
+            .bind(&req.worker_id)
+            .bind(req.lease_epoch)
+            // Charge time spent waiting on the task and certificate locks
+            // against both expirations, while retaining the testable clock.
+            .bind(req.now + started.elapsed().as_secs_f64())
+            .bind(&req.admission_token_hash)
+            .execute(&mut *tx)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(stale_lease("certificate job"));
         }
@@ -530,8 +570,20 @@ WHERE job_id = $6
   AND lease_expires_at > $9
 RETURNING started_at";
 
+// Capture the attempt start time while locking the claimed row. PostgreSQL 16
+// RETURNING exposes the updated row, whose start time has already been cleared.
 const REQUEUE_VERIFICATION_JOB: &str = "
-UPDATE verification_jobs
+WITH claimed AS (
+    SELECT job_id, started_at
+    FROM verification_jobs
+    WHERE job_id = $3
+      AND status = 'CLAIMED'
+      AND worker_id = $4
+      AND lease_epoch = $5
+      AND lease_expires_at > $6
+    FOR UPDATE
+)
+UPDATE verification_jobs j
 SET status = 'QUEUED',
     worker_id = NULL,
     worker_member_id = NULL,
@@ -540,14 +592,11 @@ SET status = 'QUEUED',
     started_at = NULL,
     lease_expires_at = NULL,
     affinity_until = NULL,
-    result_json = COALESCE($1, result_json),
-    execution_class = COALESCE($2, execution_class)
-WHERE job_id = $3
-  AND status = 'CLAIMED'
-  AND worker_id = $4
-  AND lease_epoch = $5
-  AND lease_expires_at > $6
-RETURNING started_at";
+    result_json = COALESCE($1, j.result_json),
+    execution_class = COALESCE($2, j.execution_class)
+FROM claimed
+WHERE j.job_id = claimed.job_id
+RETURNING claimed.started_at";
 
 const FINISH_VERIFICATION_ATTEMPT: &str = "
 UPDATE verification_attempts
@@ -598,37 +647,75 @@ RETURNING c.task_id, c.merge_version, c.source_sha256, c.baseline_id, c.baseline
           c.required_modules::jsonb AS required_modules";
 
 const HEARTBEAT_CERTIFICATE_JOB: &str = "
-UPDATE certificate_jobs
+UPDATE certificate_jobs c
 SET lease_expires_at = $1
-WHERE task_id = $2
-  AND status = 'CLAIMED'
-  AND worker_id = $3
-  AND lease_epoch = $4
-  AND lease_expires_at > $5
+WHERE c.task_id = $2
+  AND c.status = 'CLAIMED'
+  AND c.merge_version = $3
+  AND c.source_sha256 = $4
+  AND c.worker_id = $5
+  AND c.lease_epoch = $6
+  AND c.lease_expires_at > $7
+  AND c.worker_admission = $8
+  AND EXISTS (
+      SELECT 1 FROM verifier_admissions a
+      WHERE a.token_hash = $8 AND a.worker_id = c.worker_id
+        AND a.baseline_id = c.baseline_id AND a.tier = 'heavy'
+        AND a.expires_at > $7
+  )
 RETURNING lease_expires_at";
 
-const COMPLETE_CERTIFICATE_READY: &str = "
-UPDATE certificate_jobs
-SET status = 'READY',
-    diagnostic = NULL,
-    artifact = $1,
-    artifact_sha256 = $2,
-    dependency_json = $3
-WHERE task_id = $4
-  AND status = 'CLAIMED'
-  AND worker_id = $5
-  AND lease_epoch = $6
-  AND lease_expires_at > $7";
+async fn lock_certificate_source(
+    db: &mut PgConnection,
+    task_id: &str,
+    merge_version: i32,
+) -> Result<(String, String), DataError> {
+    // Acquire locks in the same order as replans and new merges. Callers check
+    // both expirations after the potentially blocking lock acquisitions.
+    let source = sqlx::query_as(LOCK_CERTIFICATE_SOURCE)
+        .bind(task_id)
+        .bind(merge_version)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or_else(|| stale_lease("certificate job"))?;
+    sqlx::query_scalar::<_, i32>(LOCK_CERTIFICATE_JOB)
+        .bind(task_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| stale_lease("certificate job"))?;
+    Ok(source)
+}
 
-const COMPLETE_CERTIFICATE_FAILED: &str = "
-UPDATE certificate_jobs
-SET status = 'FAILED',
-    diagnostic = $1
-WHERE task_id = $2
-  AND status = 'CLAIMED'
-  AND worker_id = $3
-  AND lease_epoch = $4
-  AND lease_expires_at > $5";
+const LOCK_CERTIFICATE_SOURCE: &str = "
+SELECT module_name, encode(sha256(convert_to(merged_source, 'UTF8')), 'hex')
+FROM tasks
+WHERE task_id = $1 AND merge_version = $2 AND merged_source IS NOT NULL
+FOR NO KEY UPDATE";
+
+const LOCK_CERTIFICATE_JOB: &str = "
+SELECT 1 FROM certificate_jobs WHERE task_id = $1 FOR NO KEY UPDATE";
+
+const COMPLETE_CERTIFICATE_JOB: &str = "
+UPDATE certificate_jobs c
+SET status = $1,
+    diagnostic = $2,
+    artifact = $3,
+    artifact_sha256 = $4,
+    dependency_json = $5
+WHERE c.task_id = $6
+  AND c.status = 'CLAIMED'
+  AND c.merge_version = $7
+  AND c.source_sha256 = $8
+  AND c.worker_id = $9
+  AND c.lease_epoch = $10
+  AND c.lease_expires_at > $11
+  AND c.worker_admission = $12
+  AND EXISTS (
+      SELECT 1 FROM verifier_admissions a
+      WHERE a.token_hash = $12 AND a.worker_id = c.worker_id
+        AND a.baseline_id = c.baseline_id AND a.tier = 'heavy'
+        AND a.expires_at > $11
+  )";
 
 const CLAIM_MODULE_BUILD_JOB: &str = "
 WITH candidate AS (

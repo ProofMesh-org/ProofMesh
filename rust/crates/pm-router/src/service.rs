@@ -11,12 +11,12 @@ use pm_domain::{
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
     CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
-    GoldbachCatalogue, InviteRecord, MaintenanceState, PlannerActor, ProverAttachResult,
-    ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
-    SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
-    UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
-    WorkerHeartbeatResponse,
+    GoldbachCatalogue, HeartbeatCertificateInput, InviteRecord, MaintenanceState, PlannerActor,
+    ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult,
+    PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult,
+    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord,
+    TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord,
+    WorkerHeartbeatInput, WorkerHeartbeatResponse,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::live::LiveSnapshot;
@@ -178,17 +178,14 @@ pub trait VerifierControlService: Send + Sync {
     async fn heartbeat_certificate_job(
         &self,
         caller: &WorkerCaller,
-        task_id: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
+        input: &HeartbeatCertificateInput,
         now: f64,
     ) -> Result<f64, DomainError>;
 
     async fn complete_certificate_job(
         &self,
         caller: &WorkerCaller,
-        req: &CompleteCertificateJobRequest,
+        req: CompleteCertificateJobRequest,
     ) -> Result<(), DomainError>;
 
     async fn set_worker_cooldown(
