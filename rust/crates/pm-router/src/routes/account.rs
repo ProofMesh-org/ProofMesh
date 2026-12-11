@@ -664,9 +664,7 @@ struct AdminSettingsPayload {
     value: Value,
 }
 
-/// `GET` lists every stored override keyed by name; `POST` saves a new value or,
-/// when `value` is `null`, CAS-deletes the override to restore the startup value
-/// (docs/OPERATIONS_AND_DEPLOYMENT.md contract). Any other method falls back.
+/// Read or update operator controls. JSON null restores the process startup value.
 pub async fn admin_settings(State(state): State<AppState>, request: Request) -> Response {
     match *request.method() {
         Method::GET => {
@@ -694,19 +692,9 @@ pub async fn admin_settings(State(state): State<AppState>, request: Request) -> 
                 Ok(service) => service,
                 Err(err) => return err.into_response(),
             };
-            if body.value.is_null() {
-                match settings.restore_setting_cas(&body.key, body.expected).await {
-                    Ok(()) => json_response(&json!({"restored": true})),
-                    Err(err) => ApiError::from(err).into_response(),
-                }
-            } else {
-                match settings
-                    .save_setting_cas(&body.key, body.expected, &body.value.to_string())
-                    .await
-                {
-                    Ok(record) => ok_json(&record),
-                    Err(err) => ApiError::from(err).into_response(),
-                }
+            match settings.set(&body.key, body.expected, &body.value).await {
+                Ok(record) => ok_json(&record),
+                Err(err) => ApiError::from(err).into_response(),
             }
         }
         _ => crate::fallback::proxy(State(state), request).await,

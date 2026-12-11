@@ -7,16 +7,16 @@
 
 use async_trait::async_trait;
 use pm_domain::{
-    AdminMemberTokenRecord, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
+    AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
     CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
     GoldbachCatalogue, HeartbeatCertificateInput, InviteRecord, MaintenanceState, PlannerActor,
     ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult,
-    PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo, RuntimeSettingRecord,
-    SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput,
-    SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller,
-    WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult,
+    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord,
+    TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord,
+    WorkerHeartbeatInput, WorkerHeartbeatResponse,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::live::LiveSnapshot;
@@ -310,24 +310,14 @@ pub trait PlannerControlService: Send + Sync {
 /// free of `pm-data`.
 #[async_trait]
 pub trait SettingsControlService: Send + Sync {
-    /// Every stored setting keyed by name, ordered by name.
-    async fn list_settings(&self) -> Result<BTreeMap<String, RuntimeSettingRecord>, DomainError>;
+    async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError>;
 
-    /// Optimistic CAS write; a version mismatch is a [`DomainError::Conflict`].
-    async fn save_setting_cas(
+    async fn set(
         &self,
         name: &str,
-        expected_version: i64,
-        value_json: &str,
-    ) -> Result<RuntimeSettingRecord, DomainError>;
-
-    /// CAS-deletes the override row to restore the startup value; a missing row
-    /// is already at startup state (idempotent Ok).
-    async fn restore_setting_cas(
-        &self,
-        name: &str,
-        expected_version: i64,
-    ) -> Result<(), DomainError>;
+        expected: i64,
+        value: &Value,
+    ) -> Result<AdminSetting, DomainError>;
 }
 
 /// Phase 4 account, Prover instance, invite/token, and admin control service boundary.

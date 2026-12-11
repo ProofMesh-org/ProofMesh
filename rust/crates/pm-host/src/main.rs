@@ -108,6 +108,8 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    mod settings_pg;
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1543,7 +1545,14 @@ mod tests {
             pm_data::MockNodeWriteRepo::new(),
             McpConfig::default(),
         ));
-        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(auth, mcp, true));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
+            auth,
+            mcp,
+            Arc::new(pm_service::AdminSettingsService::new(
+                pm_data::MockPlannerRepo::new(),
+                true,
+            )),
+        ));
         let upstream = Arc::new(ExplorationUpstream(AtomicU8::new(0)));
         let state = AppState::new(mock_registry_service(
             Duration::ZERO,
@@ -1616,7 +1625,7 @@ mod tests {
         use pm_data::MockPlannerRepo;
         use pm_router::{build_router, AppState, FallbackHandler, SettingsControlService};
         use pm_service::auth::{StaticMember, StaticTokenConfig};
-        use pm_service::RuntimeSettingsService;
+        use pm_service::AdminSettingsService;
 
         struct UpstreamEcho;
 
@@ -1669,7 +1678,7 @@ mod tests {
         ));
 
         let host_settings: Arc<dyn SettingsControlService> = Arc::new(HostSettingsService::new(
-            Arc::new(RuntimeSettingsService::new(MockPlannerRepo::new())),
+            Arc::new(AdminSettingsService::new(MockPlannerRepo::new(), true)),
         ));
         let app = build_router(
             AppState::new(read_service.clone())
@@ -1705,115 +1714,41 @@ mod tests {
         let (status, _, _) = call(app.clone(), get("tok-ada")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        // Empty store reads as an empty object.
-        let (status, _, body) = call(app.clone(), get("tok-admin")).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({})
-        );
-
-        // CAS save: expected 0 inserts version 1; replaying expected 0 conflicts.
-        let (status, _, body) = call(
-            app.clone(),
-            post(
-                "tok-admin",
-                serde_json::json!({"key": "pool", "expected": 0, "value": {"focus_limit": 3}}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let saved: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(saved["name"], "pool");
-        assert_eq!(saved["version"], 1);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(saved["value_json"].as_str().unwrap())
-                .unwrap(),
-            serde_json::json!({"focus_limit": 3})
-        );
-        let (status, _, _) = call(
-            app.clone(),
-            post(
-                "tok-admin",
-                serde_json::json!({"key": "pool", "expected": 0, "value": {"focus_limit": 4}}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-
-        // Fresh expected version updates to version 2 and shows up in the list.
-        let (status, _, body) = call(
-            app.clone(),
-            post(
-                "tok-admin",
-                serde_json::json!({"key": "pool", "expected": 1, "value": {"focus_limit": 5}}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["version"],
-            2
-        );
+        let key = "planner_can_create_tasks";
         let (status, _, body) = call(app.clone(), get("tok-admin")).await;
         assert_eq!(status, StatusCode::OK);
         let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(listed["pool"]["version"], 2);
-
-        // Stale restore conflicts; a matching restore removes the override and is
-        // idempotent when the row is already gone.
-        let (status, _, _) = call(
-            app.clone(),
-            post(
-                "tok-admin",
-                serde_json::json!({"key": "pool", "expected": 1, "value": null}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        let (status, _, body) = call(
-            app.clone(),
-            post(
-                "tok-admin",
-                serde_json::json!({"key": "pool", "expected": 2, "value": null}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({"restored": true})
+            listed[key],
+            serde_json::json!({"value":true,"startup":true,"overridden":false,"version":0})
         );
-        let (status, _, body) = call(
-            app.clone(),
-            post(
-                "tok-admin",
-                serde_json::json!({"key": "pool", "expected": 2, "value": null}),
+        for (key, expected, value, status) in [
+            (key, 0, serde_json::json!(false), StatusCode::OK),
+            (key, 0, serde_json::json!(true), StatusCode::CONFLICT),
+            (key, 1, serde_json::Value::Null, StatusCode::OK),
+            (key, 2, serde_json::json!(false), StatusCode::OK),
+            (key, 1, serde_json::Value::Null, StatusCode::CONFLICT),
+            (key, 1, serde_json::json!(true), StatusCode::CONFLICT),
+            (key, 3, serde_json::json!("false"), StatusCode::BAD_REQUEST),
+            (
+                "goldbach_outbox",
+                0,
+                serde_json::Value::Null,
+                StatusCode::BAD_REQUEST,
             ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
+        ] {
+            let body = serde_json::json!({"key":key,"expected":expected,"value":value});
+            assert_eq!(call(app.clone(), post("tok-admin", body)).await.0, status);
+        }
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({"restored": true})
+            call(
+                app.clone(),
+                post("tok-admin", serde_json::json!({"key":key,"expected":3}))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
         );
-        let (status, _, body) = call(app.clone(), get("tok-admin")).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({})
-        );
-
-        // The contract requires all three fields; a missing `value` is rejected.
-        let (status, _, _) = call(
-            app.clone(),
-            post(
-                "tok-admin",
-                serde_json::json!({"key": "pool", "expected": 0}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Without a wired settings service the route fails closed with 503.
         let unwired_app = build_router(
@@ -1965,10 +1900,16 @@ mod tests {
             node_repo,
             load_mcp_config(&deployment).unwrap(),
         ));
-        let host_mcp: Arc<dyn McpControlService> =
-            Arc::new(HostMcpService::new(auth_svc.clone(), mcp_svc, true));
-
         let planner_repo = MockPlannerRepo::new();
+        let operator_settings = Arc::new(pm_service::AdminSettingsService::new(
+            planner_repo.clone(),
+            true,
+        ));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
+            auth_svc.clone(),
+            mcp_svc,
+            operator_settings.clone(),
+        ));
         let planner_svc = Arc::new(PlannerWriteService::new(planner_repo));
         let host_planner: Arc<dyn PlannerControlService> =
             Arc::new(HostPlannerService::new(auth_svc, planner_svc, "lean"));
@@ -2144,23 +2085,54 @@ mod tests {
             .contains("list_exploration"));
 
         // 4. Planner create_task -> update_task_policy -> set_node_guidance & routing.
-        let create_req = Request::builder()
-            .method("POST")
-            .uri("/api/tasks")
+        let create_req = || {
+            Request::builder()
+                .method("POST")
+                .uri("/api/tasks")
+                .header(header::AUTHORIZATION, "Bearer tok-plan")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "task_id": "T-e2e",
+                        "root_node_id": "N-e2e",
+                        "module_name": "Conjectures.Test.E2E",
+                        "frozen_statement": "theorem e2e : True",
+                        "priority": 25
+                    })
+                    .to_string(),
+                ))
+                .expect("create req")
+        };
+        let setting = "planner_can_create_tasks";
+        operator_settings
+            .set(setting, 0, &false.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            call(app.clone(), create_req()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let mcp_create = || {
+            Request::post("/mcp")
             .header(header::AUTHORIZATION, "Bearer tok-plan")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                serde_json::json!({
-                    "task_id": "T-e2e",
-                    "root_node_id": "N-e2e",
-                    "module_name": "Conjectures.Test.E2E",
-                    "frozen_statement": "theorem e2e : True",
-                    "priority": 25
-                })
-                .to_string(),
-            ))
-            .expect("create req");
-        let (status, _, body) = call(app.clone(), create_req).await;
+            .body(Body::from(serde_json::json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":"create_task","arguments":{}}}).to_string())).unwrap()
+        };
+        let (status, _, body) = call(app.clone(), mcp_create()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            -32003
+        );
+        operator_settings
+            .set(setting, 1, &serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(
+            call(app.clone(), mcp_create()).await.0,
+            StatusCode::IM_A_TEAPOT
+        );
+        let (status, _, body) = call(app.clone(), create_req()).await;
         assert_eq!(status, StatusCode::CREATED);
         let created: serde_json::Value = serde_json::from_slice(&body).expect("created json");
         assert_eq!(created["task_id"], "T-e2e");

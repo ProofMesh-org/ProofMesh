@@ -21,7 +21,7 @@ pub use account::{
 pub use auth::AuthService;
 pub use live::LiveService;
 pub use mcp::McpService;
-pub use planner::{PlannerWriteService, RuntimeSettingsService};
+pub use planner::{AdminSettingsService, PlannerWriteService, RuntimeSettingsService};
 pub use verifier::VerifierService;
 pub use workbench::WorkbenchService;
 

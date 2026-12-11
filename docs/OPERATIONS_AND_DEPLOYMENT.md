@@ -124,6 +124,8 @@ fi
 
 只读接口为 `GET /api/admin/overview`（监控摘要与配置）和 `GET /api/admin/settings`（配置）。`POST /api/admin/settings` 接收 `key`、读取时的 `expected` 与新 `value`，传 `null` 恢复启动值。三个接口均校验管理员凭据，匿名本机模式也需先配置管理员身份才能使用。
 
+Rust Host 的 `AdminControl` 路由组目前开放 `planner_can_create_tasks`（布尔值），控制具名 Planner 的建题权限。启动值读取 `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS`，默认 `true`。GET 按键返回 `value`（当前生效值）、`startup`、`overridden` 和 `version`。POST 的 `expected` 使用该版本；传 `null` 清除覆盖后仍保留版本。收到 HTTP 409 时重新读取再编辑。其余部署参数沿用各自的启动或专用管理入口。
+
 要在空集群预先启用协同探索，可在 Host 的环境文件设置 `PROOFMESH_EXPLORATION_BY_DEFAULT=1` 后重启，或在启动时传入 `--exploration-by-default`。管理员可在「部署配置与生效值」核对该设置。具名 Planner 或 Admin 创建的任务会自动开启，管理员仍可逐题关闭。
 
 ## Host 实时集群大屏

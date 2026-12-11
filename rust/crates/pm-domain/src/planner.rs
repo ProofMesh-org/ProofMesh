@@ -63,6 +63,15 @@ pub struct RuntimeSettingRecord {
     pub version: i64,
 }
 
+/// An operator-owned boolean setting, including its durable edit version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSetting {
+    pub value: bool,
+    pub startup: bool,
+    pub overridden: bool,
+    pub version: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoldbachPolicyValue {
     pub enabled: bool,

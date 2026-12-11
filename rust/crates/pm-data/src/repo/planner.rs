@@ -39,22 +39,6 @@ pub trait RuntimeSettingsRepository: Send + Sync {
         expected_version: i64,
         value_json: &str,
     ) -> Result<RuntimeSettingRecord, DataError>;
-
-    /// Every stored setting keyed by name, ordered by name. Backs the
-    /// admin settings read surface (#416 B).
-    async fn read_all_runtime_settings(
-        &self,
-    ) -> Result<BTreeMap<String, RuntimeSettingRecord>, DataError>;
-
-    /// CAS delete backing the `value = null` restore-to-startup semantics
-    /// (#416 B): removes the override row only when `version = expected_version`;
-    /// returns `true` when a row was removed. Callers map a false result by
-    /// re-reading: missing row = already at startup state, present row = Conflict.
-    async fn delete_runtime_setting_cas(
-        &self,
-        name: &str,
-        expected_version: i64,
-    ) -> Result<bool, DataError>;
 }
 
 /// Planner write control-plane repository and its gateway catalogue projection.
@@ -164,41 +148,6 @@ impl RuntimeSettingsRepository for PgRepositories {
             out.insert(rec.name.clone(), rec);
         }
         Ok(out)
-    }
-
-    async fn read_all_runtime_settings(
-        &self,
-    ) -> Result<BTreeMap<String, RuntimeSettingRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let rows = sqlx::query("SELECT name, value, version FROM runtime_settings ORDER BY name")
-            .fetch_all(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        let mut out = BTreeMap::new();
-        for r in rows {
-            let rec = RuntimeSettingRecord {
-                name: r.try_get("name")?,
-                value_json: r.try_get("value")?,
-                version: r.try_get("version")?,
-            };
-            out.insert(rec.name.clone(), rec);
-        }
-        Ok(out)
-    }
-
-    async fn delete_runtime_setting_cas(
-        &self,
-        name: &str,
-        expected_version: i64,
-    ) -> Result<bool, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        let result = sqlx::query("DELETE FROM runtime_settings WHERE name = $1 AND version = $2")
-            .bind(name)
-            .bind(expected_version)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(result.rows_affected() == 1)
     }
 
     async fn save_runtime_setting_cas(

@@ -96,26 +96,6 @@ impl RuntimeSettingsRepository for MockPlannerRepo {
         Ok(out)
     }
 
-    async fn read_all_runtime_settings(
-        &self,
-    ) -> Result<BTreeMap<String, RuntimeSettingRecord>, DataError> {
-        let state = self.state.read().expect("mock planner lock");
-        Ok(state.runtime_settings.clone())
-    }
-
-    async fn delete_runtime_setting_cas(
-        &self,
-        name: &str,
-        expected_version: i64,
-    ) -> Result<bool, DataError> {
-        let mut state = self.state.write().expect("mock planner lock");
-        let current = state.runtime_settings.get(name).map_or(0, |r| r.version);
-        if current != expected_version {
-            return Ok(false);
-        }
-        Ok(state.runtime_settings.remove(name).is_some())
-    }
-
     async fn save_runtime_setting_cas(
         &self,
         name: &str,

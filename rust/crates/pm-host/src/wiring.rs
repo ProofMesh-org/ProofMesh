@@ -17,17 +17,17 @@ use pm_data::{
     SchemaMigrationRepository, VerifierQueueRepository, VerifierWorkerRepository,
 };
 use pm_domain::{
-    AdminMemberTokenRecord, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
+    AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
     CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
     GoldbachCatalogue, HealthPolicyConfig, HeartbeatCertificateInput, InviteRecord,
     MaintenanceState, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RedeemInviteInput, RedeemedToken, RuntimeInfo, RuntimeSettingRecord, SetNodeGuidanceResult,
-    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord,
-    TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord,
-    WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
+    SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
+    UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    WorkerHeartbeatResponse,
 };
 use pm_router::{
     build_router, now_seconds, AccountControlService, AppState, FallbackHandler, McpAuthOutcome,
@@ -42,9 +42,8 @@ use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession};
 use pm_service::{
-    AdminControlService, InviteTokenService, McpService, PlannerWriteService,
-    ProverInstanceService, RuntimeSettingsService, SchemaMigrationService, ServiceRegistry,
-    VerifierService,
+    AdminControlService, AdminSettingsService, InviteTokenService, McpService, PlannerWriteService,
+    ProverInstanceService, SchemaMigrationService, ServiceRegistry, VerifierService,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -474,40 +473,47 @@ where
 
 /// Composition adapter exposing `AuthService` + `McpService` across the router's
 /// [`McpControlService`] boundary.
-pub struct HostMcpService<A, N> {
+pub struct HostMcpService<A, N, S> {
     auth: Arc<AuthService<A>>,
     mcp: Arc<McpService<N>>,
-    planner_can_create_tasks: bool,
+    settings: Arc<AdminSettingsService<S>>,
 }
 
-impl<A, N> HostMcpService<A, N> {
+impl<A, N, S: RuntimeSettingsRepository> HostMcpService<A, N, S> {
     pub fn new(
         auth: Arc<AuthService<A>>,
         mcp: Arc<McpService<N>>,
-        planner_can_create_tasks: bool,
+        settings: Arc<AdminSettingsService<S>>,
     ) -> Self {
         Self {
             auth,
             mcp,
-            planner_can_create_tasks,
+            settings,
         }
     }
 
-    fn build_session(&self, auth: AuthContext, bearer: Option<&str>) -> McpSession {
+    async fn build_session(
+        &self,
+        auth: AuthContext,
+        bearer: Option<&str>,
+    ) -> Result<McpSession, DomainError> {
         let mut session = McpSession::from_auth(auth);
-        session.planner_can_create_tasks = self.planner_can_create_tasks;
+        if session.discovery_role() == "planner" && session.auth.member_id.is_some() {
+            session.planner_can_create_tasks = self.settings.planner_permission().await?.value;
+        }
         if session.is_instance() {
             if let Some(secret) = bearer {
                 session.instance_session = Some(sha256_bearer(secret));
             }
         }
-        session
+        Ok(session)
     }
 }
 
 #[async_trait]
-impl<A, N> McpControlService for HostMcpService<A, N>
+impl<A, N, S> McpControlService for HostMcpService<A, N, S>
 where
+    S: RuntimeSettingsRepository + 'static,
     A: AuthRepository + Send + Sync + 'static,
     N: NodeWriteRepository + Send + Sync + 'static,
 {
@@ -526,7 +532,9 @@ where
             }
         }
         let ctx = self.auth.authenticate_mcp(credentials, now).await?;
-        Ok(McpAuthOutcome::Session(self.build_session(ctx, bearer)))
+        Ok(McpAuthOutcome::Session(
+            self.build_session(ctx, bearer).await?,
+        ))
     }
 
     async fn authenticate_verification_job(
@@ -539,7 +547,7 @@ where
             Credentials::Anonymous => None,
         };
         let ctx = self.auth.authenticate_mcp(credentials, now).await?;
-        Ok(self.build_session(ctx, bearer))
+        self.build_session(ctx, bearer).await
     }
 
     async fn dispatch_mcp(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome {
@@ -595,7 +603,7 @@ impl<A, P> HostPlannerService<A, P> {
 impl<A, P> PlannerControlService for HostPlannerService<A, P>
 where
     A: AuthRepository + Send + Sync + 'static,
-    P: PlannerWriteRepository + Send + Sync + 'static,
+    P: PlannerWriteRepository + RuntimeSettingsRepository + Send + Sync + 'static,
 {
     fn default_backend(&self) -> &str {
         &self.backend
@@ -665,14 +673,14 @@ where
     }
 }
 
-/// Composition adapter exposing `RuntimeSettingsService` across the router's
+/// Composition adapter exposing `AdminSettingsService` across the router's
 /// [`SettingsControlService`] boundary (#416 B admin settings surface).
 pub struct HostSettingsService<S> {
-    settings: Arc<RuntimeSettingsService<S>>,
+    settings: Arc<AdminSettingsService<S>>,
 }
 
 impl<S> HostSettingsService<S> {
-    pub fn new(settings: Arc<RuntimeSettingsService<S>>) -> Self {
+    pub fn new(settings: Arc<AdminSettingsService<S>>) -> Self {
         Self { settings }
     }
 }
@@ -682,29 +690,17 @@ impl<S> SettingsControlService for HostSettingsService<S>
 where
     S: RuntimeSettingsRepository + Send + Sync + 'static,
 {
-    async fn list_settings(&self) -> Result<BTreeMap<String, RuntimeSettingRecord>, DomainError> {
+    async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
         self.settings.list_settings().await
     }
 
-    async fn save_setting_cas(
+    async fn set(
         &self,
         name: &str,
-        expected_version: i64,
-        value_json: &str,
-    ) -> Result<RuntimeSettingRecord, DomainError> {
-        self.settings
-            .save_setting_cas(name, expected_version, value_json)
-            .await
-    }
-
-    async fn restore_setting_cas(
-        &self,
-        name: &str,
-        expected_version: i64,
-    ) -> Result<(), DomainError> {
-        self.settings
-            .restore_setting_cas(name, expected_version)
-            .await
+        expected: i64,
+        value: &Value,
+    ) -> Result<AdminSetting, DomainError> {
+        self.settings.set(name, expected, value).await
     }
 }
 
@@ -1342,11 +1338,15 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
             let metrics: Arc<dyn MetricsService> = control.clone();
             let verifier: Arc<dyn VerifierControlService> = control;
 
+            let operator_settings = Arc::new(AdminSettingsService::new(
+                repositories.clone(),
+                config.planner_can_create_tasks,
+            ));
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),
                 mcp_svc,
-                config.planner_can_create_tasks,
+                operator_settings.clone(),
             ));
 
             let account = Arc::new(RegistryAccountService::new(
@@ -1357,9 +1357,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                 registry,
             ));
             let host_settings: Arc<dyn SettingsControlService> =
-                Arc::new(HostSettingsService::new(Arc::new(
-                    RuntimeSettingsService::new(repositories.clone()),
-                )));
+                Arc::new(HostSettingsService::new(operator_settings));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks),

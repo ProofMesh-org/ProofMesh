@@ -57,49 +57,6 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
     }
 
     /// Build the Goldbach policy snapshot matching `proofmesh/goldbach_policy.py::snapshot`.
-    /// Every stored runtime setting keyed by name (#416 B admin read surface).
-    pub async fn list_settings(
-        &self,
-    ) -> Result<BTreeMap<String, RuntimeSettingRecord>, DomainError> {
-        self.repo
-            .read_all_runtime_settings()
-            .await
-            .map_err(DataError::into_domain)
-    }
-
-    /// Restore-to-startup for the `value = null` contract (#416 B): CAS-delete
-    /// the override row. A missing row is already at startup state (idempotent
-    /// Ok); a version mismatch is a Conflict, matching `save_setting_cas`.
-    pub async fn restore_setting_cas(
-        &self,
-        name: &str,
-        expected_version: i64,
-    ) -> Result<(), DomainError> {
-        if name.trim().is_empty() {
-            return Err(DomainError::BadRequest("setting name is required".into()));
-        }
-        if expected_version < 0 {
-            return Err(DomainError::BadRequest(
-                "expected_version must be non-negative".into(),
-            ));
-        }
-        let deleted = self
-            .repo
-            .delete_runtime_setting_cas(name, expected_version)
-            .await
-            .map_err(DataError::into_domain)?;
-        if deleted {
-            return Ok(());
-        }
-        match self.read_setting(name).await {
-            Ok(None) => Ok(()),
-            Ok(Some(_)) => Err(DomainError::Conflict(format!(
-                "setting {name} was modified concurrently"
-            ))),
-            Err(err) => Err(err),
-        }
-    }
-
     pub async fn goldbach_policy_snapshot(
         &self,
         default_limit: i32,
@@ -247,6 +204,99 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
     }
 }
 
+/// Operator controls are distinct from gateway-owned rows in `runtime_settings`.
+const PLANNER_CAN_CREATE_TASKS: &str = "planner_can_create_tasks";
+
+pub struct AdminSettingsService<R> {
+    repo: R,
+    startup: bool,
+}
+
+impl<R: RuntimeSettingsRepository> AdminSettingsService<R> {
+    pub fn new(repo: R, planner_can_create_tasks: bool) -> Self {
+        Self {
+            repo,
+            startup: planner_can_create_tasks,
+        }
+    }
+
+    pub async fn planner_permission(&self) -> Result<AdminSetting, DomainError> {
+        planner_permission(&self.repo, self.startup).await
+    }
+
+    pub async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
+        Ok(BTreeMap::from([(
+            PLANNER_CAN_CREATE_TASKS.into(),
+            self.planner_permission().await?,
+        )]))
+    }
+
+    pub async fn set(
+        &self,
+        name: &str,
+        expected: i64,
+        value: &serde_json::Value,
+    ) -> Result<AdminSetting, DomainError> {
+        if name != PLANNER_CAN_CREATE_TASKS || expected < 0 {
+            return Err(DomainError::BadRequest(
+                "unknown operator setting or invalid version".into(),
+            ));
+        }
+        let override_value: Option<bool> = match value {
+            serde_json::Value::Bool(b) => Some(*b),
+            serde_json::Value::Null => None,
+            _ => {
+                return Err(DomainError::BadRequest(
+                    "planner_can_create_tasks requires a boolean".into(),
+                ))
+            }
+        };
+        if override_value.is_none() {
+            let current = self.planner_permission().await?;
+            if current.version == expected && !current.overridden {
+                return Ok(current);
+            }
+        }
+        // A JSON null restores the process startup value while retaining the CAS generation.
+        let record = self
+            .repo
+            .save_runtime_setting_cas(name, expected, &value.to_string())
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(AdminSetting {
+            value: override_value.unwrap_or(self.startup),
+            startup: self.startup,
+            overridden: override_value.is_some(),
+            version: record.version,
+        })
+    }
+}
+
+async fn planner_permission<R: RuntimeSettingsRepository>(
+    repo: &R,
+    startup: bool,
+) -> Result<AdminSetting, DomainError> {
+    let row = repo
+        .read_runtime_setting(PLANNER_CAN_CREATE_TASKS)
+        .await
+        .map_err(DataError::into_domain)?;
+    let (value, version) = match row {
+        Some(row) => (
+            serde_json::from_str::<Option<bool>>(&row.value_json).map_err(|_| {
+                DomainError::Internal("invalid stored planner_can_create_tasks".into())
+            })?,
+            row.version,
+        ),
+        None => (None, 0),
+    };
+    Ok(AdminSetting {
+        value: value.unwrap_or(startup),
+        startup,
+        overridden: value.is_some(),
+        version,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 2. Planner write service (service.py Planner control-plane mutations)
 // ---------------------------------------------------------------------------
@@ -287,14 +337,20 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         &self,
         actor: &PlannerActor,
         input: CreateTaskInput,
-    ) -> Result<TaskPolicyMetadata, DomainError> {
+    ) -> Result<TaskPolicyMetadata, DomainError>
+    where
+        R: RuntimeSettingsRepository,
+    {
         if !matches!(actor.role.as_str(), "planner" | "admin") {
             return Err(DomainError::Forbidden("planner role required".into()));
         }
         let mut owner_planner = input.owner_planner.clone();
         if actor.role == "planner" {
             if let Some(member) = actor.member_id.as_deref() {
-                if !self.planner_can_create_tasks {
+                if !planner_permission(&self.repo, self.planner_can_create_tasks)
+                    .await?
+                    .value
+                {
                     return Err(DomainError::Forbidden(
                         "planner task creation disabled by host".into(),
                     ));
@@ -683,22 +739,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_settings_restore_to_startup_is_cas_and_idempotent() {
+    async fn restored_admin_setting_retains_version_across_recreation() {
         let repo = MockPlannerRepo::new();
-        let svc = RuntimeSettingsService::new(repo.clone());
-        svc.save_setting_cas("pool", 0, r#"{"focus_limit":5}"#)
+        let svc = AdminSettingsService::new(repo.clone(), true);
+        let key = PLANNER_CAN_CREATE_TASKS;
+        let initial = svc.set(key, 0, &serde_json::Value::Null).await.unwrap();
+        assert_eq!(initial.version, 0);
+        let first = svc.set(key, 0, &false.into()).await.unwrap();
+        let restored = svc
+            .set(key, first.version, &serde_json::Value::Null)
             .await
             .unwrap();
-        // Stale expected version is a Conflict, mirroring save semantics.
-        let stale = svc.restore_setting_cas("pool", 0).await.unwrap_err();
-        assert!(matches!(stale, DomainError::Conflict(_)));
-        // The matching version removes the override, back to startup state.
-        svc.restore_setting_cas("pool", 1).await.unwrap();
-        assert!(svc.read_setting("pool").await.unwrap().is_none());
-        // Restoring a missing row is an idempotent no-op, not an error.
-        svc.restore_setting_cas("pool", 0).await.unwrap();
-        // list_settings backs the admin read surface (#416 B).
-        assert!(svc.list_settings().await.unwrap().is_empty());
+        assert!(restored.value && !restored.overridden);
+        assert_eq!(
+            svc.set(key, restored.version, &serde_json::Value::Null)
+                .await
+                .unwrap(),
+            restored
+        );
+        let restarted = AdminSettingsService::new(repo, false);
+        assert!(!restarted.planner_permission().await.unwrap().value);
+        let replacement = restarted
+            .set(key, restored.version, &true.into())
+            .await
+            .unwrap();
+        for value in [false.into(), serde_json::Value::Null] {
+            assert!(matches!(
+                restarted.set(key, first.version, &value).await,
+                Err(DomainError::Conflict(_))
+            ));
+        }
+        assert_eq!(restarted.planner_permission().await.unwrap(), replacement);
     }
 
     #[tokio::test]

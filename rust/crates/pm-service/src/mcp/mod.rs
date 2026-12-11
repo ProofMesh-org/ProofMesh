@@ -68,6 +68,12 @@ impl McpSession {
         }
     }
 
+    fn can_create_tasks(&self) -> bool {
+        self.discovery_role() != "planner"
+            || self.auth.member_id.is_none()
+            || self.planner_can_create_tasks
+    }
+
     pub fn is_verifier_role(&self) -> bool {
         self.auth.verifier_only()
             || self
@@ -1900,14 +1906,11 @@ impl<R: NodeWriteRepository> McpService<R> {
             session.exploration
         };
         let role = session.discovery_role();
-        let can_create = role != "planner"
-            || session.auth.member_id.is_none()
-            || session.planner_can_create_tasks;
         let names = tools_for_role(
             role,
             session.allow_agent_approve_replan,
             exploration,
-            can_create,
+            session.can_create_tasks(),
         );
         let tools: Vec<Value> = names
             .into_iter()
@@ -1988,6 +1991,9 @@ impl<R: NodeWriteRepository> McpService<R> {
         }
         if is_planner_tool(tool_name) && !matches!(primary_role, "planner" | "admin") {
             return rpc_error(rpc_id, -32003, "planner role required");
+        }
+        if tool_name == "create_task" && !session.can_create_tasks() {
+            return rpc_error(rpc_id, -32003, "planner task creation disabled by host");
         }
         if tool_name == "review_replan_proposal" && !session.allow_agent_approve_replan {
             return rpc_error(
