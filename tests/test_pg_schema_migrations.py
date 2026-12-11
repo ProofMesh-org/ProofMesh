@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 from pathlib import Path
@@ -81,6 +83,47 @@ def test_schema_migrations_partial_indexes_and_drift_detection(pg_db):
         conn.execute(f"UPDATE {migrations.MIGRATION_TABLE} SET checksum = 'corrupted' WHERE version = 1")
     with pytest.raises(migrations.MigrationDriftError):
         ProofMeshDB(pg_db.dsn, schema=pg_db.schema)
+
+
+@pytest.mark.parametrize("failure_first", [False, True], ids=["node-first", "failure-first"])
+def test_concurrent_summary_changes_advance_cursor(pg_db, failure_first):
+    summary = "SELECT change_id FROM node_summary_changes WHERE node_id='n' AND task_id='t'"
+    node = "UPDATE nodes SET version=version+1 WHERE node_id='n'"
+    failure = """INSERT INTO negative_cache(node_id, version, failure_class, strategy_fingerprint,
+        tried_approach, lean_error_digest, verifiable_fact, recommended_action, model_family,
+        compiler_fact, compiler_digest) VALUES ('n',1,'LOCAL_STUCK','','','','','','','','')"""
+    with pg_db.transaction() as conn:
+        conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) "
+                     "VALUES ('t','M','True','[]','lean')")
+        conn.execute("INSERT INTO nodes(node_id,task_id,statement,imports) VALUES ('n','t','True','[]')")
+        initial = conn.execute(summary).fetchone()[0]
+
+    # Independent writers use the runtime schema without the Python wrapper's advisory lock.
+    options = f"-c search_path={pg_db.schema} -c statement_timeout=10000"
+    with (
+        psycopg.connect(pg_db.dsn, options=options) as first,
+        psycopg.connect(pg_db.dsn, options=options, autocommit=True) as second,
+    ):
+        first_sql, second_sql = (failure, node) if failure_first else (node, failure)
+        first.execute(first_sql)
+        intermediate = first.execute(summary).fetchone()[0]
+        assert intermediate > initial
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            second_pid = second.info.backend_pid
+            pending = executor.submit(second.execute, second_sql)
+            try:
+                deadline = time.monotonic() + 5
+                while not first.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",
+                                        (second_pid,)).fetchone()[0]:
+                    assert time.monotonic() < deadline, "second writer never waited for first writer"
+                    time.sleep(0.01)
+            finally:
+                first.commit()
+            pending.result()
+        [(latest,)] = first.execute(summary).fetchall()
+        assert latest > intermediate
+        assert first.execute("SELECT version FROM nodes WHERE node_id='n'").fetchone() == (2,)
+        assert first.execute("SELECT count(*) FROM negative_cache WHERE node_id='n'").fetchone() == (1,)
 
 
 def test_db_reclaim_runs_cleanly_without_legacy_host(pg_db):

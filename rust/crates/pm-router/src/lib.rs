@@ -521,12 +521,13 @@ fn is_mcp_native_route(method: &axum::http::Method, path: &str) -> bool {
 }
 
 fn is_planner_native_route(method: &axum::http::Method, path: &str) -> bool {
+    if path == "/api/admin/goldbach/catalogue" {
+        return matches!(*method, axum::http::Method::GET | axum::http::Method::POST);
+    }
     if method != axum::http::Method::POST {
         return false;
     }
-    if matches!(path, "/api/tasks" | "/api/admin/goldbach/catalogue")
-        || is_single_segment_suffix(path, "/api/admin/goldbach/catalogue/")
-    {
+    if path == "/api/tasks" || is_single_segment_suffix(path, "/api/admin/goldbach/catalogue/") {
         return true;
     }
     let Some(rest) = path.strip_prefix("/api/tasks/") else {
@@ -787,7 +788,13 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route(
                 "/api/admin/goldbach/catalogue",
-                post_route!(routes::planner::catalogue_create),
+                any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
+                    match *request.method() {
+                        axum::http::Method::GET => routes::planner::catalogue_get(state, request).await,
+                        axum::http::Method::POST => routes::planner::catalogue_create(state, request).await,
+                        _ => crate::fallback::proxy(state, request).await,
+                    }
+                }),
             )
             .route(
                 "/api/admin/goldbach/catalogue/{task_id}",
@@ -1529,6 +1536,8 @@ mod tests {
             "/api/tasks/T-1/nodes/n-1/release"
         ));
         assert!(!full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/nodes/n-1/replan"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/catalogue"));
+        assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/goldbach/catalogue"));
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach/catalogue"));
         assert!(full.serves_natively(
             &axum::http::Method::POST,
@@ -2241,6 +2250,10 @@ mod tests {
                 Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
                 _ => Err(DomainError::Unauthorized("bearer token required".into())),
             }
+        }
+
+        async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
+            Ok(Default::default())
         }
 
         async fn create_task(

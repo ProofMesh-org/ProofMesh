@@ -11,11 +11,12 @@ use pm_domain::{
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
     CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
-    InviteRecord, MaintenanceState, PlannerActor, ProverAttachResult, ProverConfigureCommand,
-    ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RedeemInviteInput,
-    RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult,
-    SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
-    WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    GoldbachCatalogue, InviteRecord, MaintenanceState, PlannerActor, ProverAttachResult,
+    ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
+    RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
+    SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
+    UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    WorkerHeartbeatResponse,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::live::LiveSnapshot;
@@ -254,7 +255,7 @@ pub trait McpControlService: Send + Sync {
     ) -> Result<Value, DomainError>;
 }
 
-/// Phase 4 Planner write control-plane boundary consumed by `/api/tasks`,
+/// Planner control-plane boundary consumed by `/api/tasks`,
 /// `/api/tasks/{task_id}/policy`, `/api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release}`,
 /// and `/api/admin/goldbach/catalogue*`.
 #[async_trait]
@@ -266,6 +267,8 @@ pub trait PlannerControlService: Send + Sync {
         credentials: Credentials<'_>,
         now: f64,
     ) -> Result<AuthContext, DomainError>;
+
+    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError>;
 
     async fn create_task(
         &self,

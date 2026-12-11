@@ -17,6 +17,7 @@ IDLE_TIMEOUT = 45.0
 MAX_IDLE_PER_HOST = 8
 MAX_IDLE_TOTAL = 32
 _GZIP_CHUNK = 16384
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
 
 
 def _header_get(headers, name):
@@ -474,7 +475,8 @@ class _KeepAliveMixin:
                 response = conn.getresponse()
             except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as exc:
                 _close_quietly(conn)
-                if reused and retryable_body and attempt == 0:
+                # The peer may have committed a mutation before its response was lost.
+                if reused and method in _IDEMPOTENT_METHODS and retryable_body and attempt == 0:
                     continue
                 if isinstance(exc, OSError):
                     raise URLError(exc) from exc

@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,9 +24,11 @@ from .admission import deprecation_warning
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .db import ProofMeshDB
 from .goldbach_host import (
+    ErrorClass,
     GoldbachOutboxStore,
     GoldbachSyncStateStore,
     OutboxState,
+    classify_external_error,
     list_priority_sync_tasks,
     make_idempotency_key,
 )
@@ -93,8 +96,18 @@ def official(tool, checkout, *args):
         check=False,
     )
     if result.returncode:
-        # The official client's output can include private lease or submission fields.
-        raise ValueError(f"official {args[0]} failed (exit {result.returncode})")
+        # Classify the diagnostic locally. Only its status may enter the journal:
+        # either output stream can contain private lease or submission fields.
+        diagnostic = (result.stderr or result.stdout or b"").decode("utf-8", errors="replace")
+        status = re.search(r"\bDesk (?:claim|submit|status) failed \(([45]\d{2})\)", diagnostic)
+        code = int(status[1]) if status else None
+        kind, _ = classify_external_error(ValueError(diagnostic), status_code=code)
+        message = f"official {args[0]} failed (exit {result.returncode})"
+        if code is not None:
+            message += f" HTTP {code}"
+        if kind == ErrorClass.RETRYABLE:
+            raise StatusUnavailable(message)
+        raise ValueError(message)
     return result.stdout
 
 

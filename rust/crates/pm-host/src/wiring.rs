@@ -19,12 +19,12 @@ use pm_domain::{
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
     CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
-    HealthPolicyConfig, InviteRecord, MaintenanceState, MigrationCheckReport, MigrationDefinition,
-    PlannerActor, ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot,
-    ProverPulseResult, PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo,
-    SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput,
-    SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller,
-    WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    GoldbachCatalogue, HealthPolicyConfig, InviteRecord, MaintenanceState, MigrationCheckReport,
+    MigrationDefinition, PlannerActor, ProverAttachResult, ProverConfigureCommand,
+    ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RedeemInviteInput,
+    RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult,
+    SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
+    WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
 };
 use pm_router::{
     build_router, now_seconds, AccountControlService, AppState, FallbackHandler, McpAuthOutcome,
@@ -614,6 +614,10 @@ where
         self.auth.authenticate_strict(credentials, now).await
     }
 
+    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
+        self.planner.goldbach_catalogue().await
+    }
+
     async fn create_task(
         &self,
         actor: &PlannerActor,
@@ -810,6 +814,54 @@ fn require_admin_role(auth: &AuthContext) -> Result<(), DomainError> {
     }
 }
 
+fn attach_prover_broadcasts(
+    mut pulse: ProverPulseResult,
+    feed: Result<Value, DomainError>,
+) -> Result<ProverPulseResult, DomainError> {
+    let feed = match feed {
+        Ok(feed) => feed,
+        Err(error) if pulse.stop => {
+            // The stop already committed and invalidated the instance credential.
+            tracing::warn!(%error, agent_id = %pulse.agent_id, "prover broadcasts unavailable after stop");
+            return Ok(pulse);
+        }
+        Err(error) => return Err(error),
+    };
+    if feed["notices"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+        || feed["schedule"]["generation"].as_i64().unwrap_or_default() != 0
+    {
+        pulse.broadcasts = Some(feed);
+    }
+    Ok(pulse)
+}
+
+#[cfg(test)]
+#[test]
+fn stopped_prover_keeps_committed_result_if_broadcasts_fail() {
+    let pulse = ProverPulseResult {
+        agent_id: "test-agent".into(),
+        stop: true,
+        enabled: true,
+        node_id: None,
+        broadcasts: None,
+    };
+    let error = DomainError::ServiceUnavailable("broadcast query timed out".into());
+    assert_eq!(
+        attach_prover_broadcasts(pulse.clone(), Err(error.clone())).unwrap(),
+        pulse,
+    );
+    let running_pulse = ProverPulseResult {
+        stop: false,
+        ..pulse
+    };
+    assert_eq!(
+        attach_prover_broadcasts(running_pulse, Err(error.clone())).unwrap_err(),
+        error,
+    );
+}
+
 #[async_trait]
 impl<R, S> AccountControlService for RegistryAccountService<R, S>
 where
@@ -884,20 +936,13 @@ where
         now: f64,
     ) -> Result<ProverPulseResult, DomainError> {
         let session_hash = sha256_hex(session_token);
-        let mut result = self.provers.pulse(&session_hash, disconnect, now).await?;
+        let result = self.provers.pulse(&session_hash, disconnect, now).await?;
         let feed = self
             .registry
             .live
             .prover_broadcasts(&result.agent_id, now)
-            .await?;
-        if feed["notices"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-            || feed["schedule"]["generation"].as_i64().unwrap_or_default() != 0
-        {
-            result.broadcasts = Some(feed);
-        }
-        Ok(result)
+            .await;
+        attach_prover_broadcasts(result, feed)
     }
 
     async fn list_invites(

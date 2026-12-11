@@ -105,8 +105,13 @@ jobs:
           path: ${{ runner.temp }}/pm-host-release.tar.gz
           retention-days: 1
 
+  rust:
+    # Pull requests use the standalone Rust CI trigger.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
+    uses: ./.github/workflows/ci-rust.yml
+
   deploy:
-    needs: [verify, build]
+    needs: [verify, build, rust]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     environment: staging

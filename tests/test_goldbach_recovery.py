@@ -565,6 +565,30 @@ def test_retry_backoff_budget_exhaustion_enters_terminal_failure():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("diagnostic", "retryable"), [
+    (b"Desk claim failed (429): rate_limited", True),
+    (b"HTTP 503: try later", True),
+    (b"connection reset by peer", True),
+    (b"Desk claim failed (403): forbidden", False),
+    (b"unrecognized CLI argument", False),
+])
+def test_official_cli_failure_class_survives_redaction(monkeypatch, tmp_path, diagnostic, retryable):
+    private = b"fixture-private-lease"
+    failed = subprocess.CompletedProcess([], 1, stdout=private, stderr=diagnostic + b" " + private)
+    monkeypatch.setattr(sync.subprocess, "run", lambda *args, **kwargs: failed)
+    store = host.GoldbachOutboxStore(_MemorySettingsDB())
+    reconciler = host.OutboxReconciler(store, jitter_ratio=0)
+    intent = dict(action="claim", task_id="L-demo-cli", attempt_scope="initial")
+    entry, _ = reconciler.execute(**intent, dispatch=lambda _: sync.official("tool", tmp_path, "claim"), now=100.)
+    expected = host.OutboxState.FAILED_RETRYABLE if retryable else host.OutboxState.FAILED_TERMINAL
+    assert entry["state"] == expected.value
+    assert private.decode() not in json.dumps(store.snapshot())
+    if retryable:
+        assert entry["next_retry_at"] > 100.
+        recovered, outcome = reconciler.execute(**intent, dispatch=lambda _: "remote-ref", now=entry["next_retry_at"] + 1)
+        assert outcome == "reconciled" and recovered["attempts"] == 2
+
+
 @pytest.mark.parametrize("status_code", [400, 403, 404, 409, 422])
 def test_terminal_4xx_rejection_dead_letters_without_retry(status_code):
     """远端 4xx 策略拒绝立即 terminal，第二次 tick 不再派发。

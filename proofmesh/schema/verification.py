@@ -1,5 +1,11 @@
 """Verifier fleet, queues, and results."""
 
+BACKFILL_WORKER_OWNERS = """
+    INSERT INTO verifier_worker_owners(worker_id, member_id)
+    SELECT worker_id, member_id FROM verifier_workers
+    ON CONFLICT (worker_id) DO NOTHING
+"""
+
 DDL = (
     """CREATE TABLE IF NOT EXISTS verifier_worker_owners (
     worker_id TEXT PRIMARY KEY, member_id TEXT, first_seen_at DOUBLE PRECISION
