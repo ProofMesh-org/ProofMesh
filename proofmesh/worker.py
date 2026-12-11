@@ -23,7 +23,7 @@ from functools import lru_cache, partial
 from http.client import BadStatusLine, HTTPException, IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import Request
 
 from .http_transport import build_opener
@@ -60,6 +60,16 @@ MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
 HARDWARE_SAMPLE_INTERVAL = 60.0
 INVENTORY_HEARTBEAT_TIMEOUT = 30
 CERTIFICATE_PROBE_MODULE = "Conjectures.Demo.ProofMeshCertificateProbe"
+PROBE_ERROR_BODY_BYTES = 2048
+PROBE_HOST_TIMEOUT = 30
+
+
+def _read_error_body(exc):
+    """Read a bounded, decoded error body from an HTTPError; empty when unreadable."""
+    try:
+        return exc.read(PROBE_ERROR_BODY_BYTES).decode("utf-8", "replace").strip()
+    except (OSError, ValueError):
+        return ""
 
 
 def probe_primitives():
@@ -257,6 +267,9 @@ class VerifierWorker:
             with self._opener.open(req, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as exc:
+            # Keep the Host's own error text: the compatibility probe and operator
+            # diagnostics quote it, and it is gone once the connection closes.
+            exc.probe_body = _read_error_body(exc)
             exc.close()
             raise
 
@@ -1395,6 +1408,106 @@ def replay_command():
     return "proofmesh verifier-worker"
 
 
+def _probe_url_text(url):
+    """The Host URL as printed in the probe report: no userinfo, no query."""
+    parts = urlsplit(url)
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, netloc, parts.path.rstrip("/"), "", ""))
+
+
+def _probe_http_error(exc):
+    """Describe an HTTPError for the probe report, quoting the Host error body."""
+    detail = {"http_status": exc.code}
+    body = getattr(exc, "probe_body", None)
+    if body is None:
+        body = _read_error_body(exc)
+    if body:
+        detail["body"] = body
+    return detail
+
+
+def _probe_step(call, describe=None):
+    """Run one Host call and return ``(ok, detail)``; HTTP and transport problems do not raise."""
+    try:
+        response = call()
+        detail = {"ok": True}
+        if describe is not None:
+            detail.update(describe(response))
+    except HTTPError as exc:
+        detail = _probe_http_error(exc)
+        detail["ok"] = False
+        return False, detail
+    except (URLError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        return False, {"ok": False, "error": f"{type(reason).__name__}: {reason}"}
+    except (ValueError, TypeError) as exc:
+        return False, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return True, detail
+
+
+def probe_host(worker, out=None):
+    """Prove that one heartbeat, one admission read and one claim reached the Host.
+
+    ``--once`` cannot answer this question. ``run_once`` returns ``False`` both
+    when the Host answered with no job and when the Worker never sent a claim at
+    all (compile slot busy, memory pressure, unpromoted self-check), and the CLI
+    discards that return value. This probe issues the three requests itself, so a
+    step is green only when the Host really answered it with a 2xx.
+
+    The claim is deliberately limited to this member's own nodes and does not
+    wait, but the Host may still return a job: it is reported and never executed
+    (the Host reclaims the lease when it expires). One JSON document goes to
+    stdout; the return value is the process exit code.
+    """
+    out = sys.stdout if out is None else out
+    admission_path = ("admission?worker_id=" + quote(worker.worker_id, safe="")
+                      + "&tier=" + quote(worker.tier, safe=""))
+    claim = dict(worker_id=worker.worker_id, backend=worker.verifier.backend,
+                 kinds=list(worker.kinds), classes=list(worker.classes),
+                 wait_seconds=0, only_own=True, claim_id=uuid.uuid4().hex)
+
+    def describe_admission(policy):
+        if not isinstance(policy, dict):
+            raise ValueError("admission policy is not a JSON object")
+        probes = policy.get("probes")
+        return {"baseline_id": policy.get("baseline_id"),
+                "session_seconds": policy.get("session_seconds"),
+                "probe_groups": sorted(probes) if isinstance(probes, dict) else [],
+                "challenge": "admission_challenge" in policy}
+
+    def describe_claim(response):
+        if not isinstance(response, dict) or "job" not in response:
+            raise ValueError("claim response has no job field")
+        job = response["job"]
+        detail = {"claimed_job": job is not None}
+        if job is not None:
+            detail["job_id"] = job.get("job_id") or job.get("task_id")
+            detail["warning"] = ("the probe claimed a job and will not run it; "
+                                 "the Host reclaims the lease when it expires")
+        return detail
+
+    steps = {}
+    _, steps["heartbeat"] = _probe_step(lambda: worker._heartbeat(), lambda _response: {"answered": True})
+    _, steps["admission"] = _probe_step(lambda: worker._request(admission_path), describe_admission)
+    _, steps["claim"] = _probe_step(lambda: worker._post("jobs/claim", claim, timeout=PROBE_HOST_TIMEOUT),
+                                    describe_claim)
+    report = {
+        "probe": "host_compatibility",
+        "url": _probe_url_text(worker.url),
+        "worker_id": worker.worker_id,
+        "tier": worker.tier,
+        "backend": worker.verifier.backend,
+        "worker_version": WORKER_VERSION,
+        "protocol_version": WORKER_PROTOCOL,
+        "steps": steps,
+        "ok": all(step["ok"] for step in steps.values()),
+    }
+    json.dump(report, out, indent=2, sort_keys=True)
+    out.write("\n")
+    out.flush()
+    return 0 if report["ok"] else 1
+
+
 def parse_worker_arguments(parser, argv):
     """Parse ``argv`` and let the preset fill in every option it did not state."""
     args = parser.parse_args(argv)
@@ -1446,6 +1559,9 @@ def worker_parser():
     parser.add_argument("--selfcheck-interval", type=float,
                         help=f"seconds between Lean self-checks (default {SELFCHECK_INTERVAL}, max {MAX_SELFCHECK_INTERVAL}; 0 disables)")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--probe-host", action="store_true",
+                        help="send one heartbeat, one admission read and one claim to the Host, "
+                             "print per-step JSON and exit non-zero unless all three answered")
     parser.add_argument("--auto-update", action="store_true")
     parser.add_argument("--update-source", help="trusted local directory or HTTPS git repository")
     parser.add_argument("--update-cooldown", type=float, default=300)
@@ -1463,6 +1579,10 @@ def main(argv=None):
     # A preset never overrides a stated flag; ``--print-command`` reports the
     # expanded command without starting anything differently.
     args = parse_worker_arguments(parser, argv)
+    if args.probe_host and args.once:
+        parser.error("--probe-host already sends one heartbeat and one claim; drop --once")
+    if args.probe_host and args.admission:
+        parser.error("--probe-host reads the admission policy itself; drop --admission")
     if args.print_command:
         # What --print-command writes is a log line, an issue report or a unit file,
         # so the URL-bearing options are validated *before* anything is rendered: an
@@ -1543,6 +1663,8 @@ def main(argv=None):
                                     argv=argv, admission=args.admission, baseline_policy=baseline_policy,
                                     l1_image=args.l1_image, l2_image=args.l2_image,
                                     reexec=restart, backend=backend, **options)
+            if args.probe_host:
+                return probe_host(worker)
             if args.once:
                 worker._heartbeat()
                 worker._drain_and_upgrade()
