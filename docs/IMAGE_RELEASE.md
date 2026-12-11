@@ -89,7 +89,9 @@ gh workflow run images.yml --ref dev \
 python scripts/check_verifier_image.py
 
 # BuildKit 语法/结构 lint，不构建
-docker buildx build --call=check -f deploy/Dockerfile.verifier --build-context prewarmed=/tmp/empty .
+worker_bundle=$(mktemp -d)
+python3 scripts/build_worker.py --out "$worker_bundle"
+docker buildx build --call=check --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-context prewarmed=/tmp/empty .
 
 # Worker 打包、档位校验与镜像摘要元数据
 pytest -q tests/test_worker_bundle.py

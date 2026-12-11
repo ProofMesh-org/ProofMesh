@@ -517,6 +517,14 @@ class VerifierWorker:
             feed = response.get("broadcasts", {})
             self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
             self._lock.notify_all()
+        # Participant containers signal readiness only after an authenticated,
+        # complete heartbeat. Direct installations need no readiness file.
+        if os.environ.get("PROOFMESH_CONTAINER_READINESS") == "1":
+            marker = Path("/tmp/proofmesh-heartbeat")
+            if self._selfcheck_retired or paged_stalled:
+                marker.unlink(missing_ok=True)
+            else:
+                marker.touch()
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
                 and is_newer_version(WORKER_VERSION, response.get("host_version"))):
             with self._lock:

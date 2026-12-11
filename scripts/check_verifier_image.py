@@ -155,6 +155,12 @@ def check(text):
         has_heavy_copy,
         "COPY --from=prewarmed present" if has_heavy_copy else "heavy stage does not copy a prewarmed context"))
 
+    entrypoint = 'ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]'
+    results.append(Check(
+        "unprivileged Worker entrypoint",
+        entrypoint in text and "COPY --from=worker_bundle --chmod=0444 worker.pyz /opt/proofmesh/worker.pyz" in text
+        and "python3 -I /opt/proofmesh/worker.pyz --version" in text,
+        "both image tiers inherit the readable Worker bundle and check it during build"))
     return results
 
 

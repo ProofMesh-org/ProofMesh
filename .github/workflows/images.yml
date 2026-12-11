@@ -34,7 +34,7 @@ on:
         description: goldbach builds the official targets; project builds a generic Lake project
         type: choice
         options: [goldbach, project]
-        default: project
+        default: goldbach
       community_targets:
         description: Space-separated Conjectures.* modules to bake into the image
         default: ''
@@ -148,7 +148,8 @@ jobs:
           dockerfile_sha256=$(sha256sum "${SERVER_DIR}/deploy/Dockerfile.verifier" | cut -d' ' -f1)
           [[ "$dockerfile_sha256" =~ ^[a-f0-9]{64}$ ]] \
             || { echo "cannot fingerprint deploy/Dockerfile.verifier" >&2; exit 1; }
-          build_key=$(printf '%s\n' "$revision" "$dockerfile_sha256" "${{ inputs.context_subdir }}" \
+          engine_revision=$(git -C "$SERVER_DIR" rev-parse HEAD)
+          build_key=$(printf '%s\n' "$revision" "$engine_revision" "$dockerfile_sha256" "${{ inputs.context_subdir }}" \
             "${{ inputs.community_targets }}" "${{ inputs.baseline_kind }}" \
             "${{ inputs.runtime_tier }}" "${{ inputs.prewarmed_modules }}" \
             | sha256sum | cut -c1-8)
@@ -203,6 +204,8 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf -- "project/.git" "project/${{ inputs.context_subdir }}/.git"
+      - name: Build the Worker for the image entrypoint
+        run: python3 server/scripts/build_worker.py --out "$RUNNER_TEMP/worker-bundle"
       - name: Resolve the image reference
         id: ref
         shell: bash
@@ -241,6 +244,7 @@ jobs:
           context: project/${{ inputs.context_subdir }}
           file: server/deploy/Dockerfile.verifier
           target: basic
+          build-contexts: worker_bundle=${{ runner.temp }}/worker-bundle
           platforms: linux/amd64,linux/arm64
           push: ${{ inputs.publish }}
           tags: ${{ steps.ref.outputs.ref }}
@@ -252,6 +256,12 @@ jobs:
           cache-to: type=gha,mode=max,scope=basic
           provenance: true
           sbom: true
+      - name: Publish participant tag for the official Goldbach basic image
+        if: inputs.publish && inputs.baseline_kind == 'goldbach' && inputs.project_repo == 'CGandGameEngineLearner/goldbach-proofs' && inputs.project_ref == 'main' && inputs.context_subdir == 'lean' && inputs.image_name == 'proofmesh-verifier' && github.ref == 'refs/heads/main'
+        env:
+          SOURCE: ${{ steps.ref.outputs.ref }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create -t "${SOURCE%:*}:participant-v1" "${SOURCE%:*}@$DIGEST"
       - name: Collect per-architecture digests
         id: collect
         if: inputs.publish
@@ -305,6 +315,8 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf -- "project/.git" "project/${{ inputs.context_subdir }}/.git"
+      - name: Build the Worker for the image entrypoint
+        run: python3 server/scripts/build_worker.py --out "$RUNNER_TEMP/worker-bundle"
       - name: Resolve the heavy per-architecture tag
         id: heavyref
         shell: bash
@@ -342,6 +354,7 @@ jobs:
           context: project/${{ inputs.context_subdir }}
           file: server/deploy/Dockerfile.verifier
           target: basic
+          build-contexts: worker_bundle=${{ runner.temp }}/worker-bundle
           platforms: linux/${{ matrix.arch }}
           load: true
           tags: local-basic:${{ github.run_id }}-${{ matrix.arch }}
@@ -375,6 +388,7 @@ jobs:
           tags: ${{ steps.heavyref.outputs.ref }}
           build-args: ${{ steps.args.outputs.args }}
           build-contexts: |
+            worker_bundle=${{ runner.temp }}/worker-bundle
             prewarmed=prewarmed
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
