@@ -87,20 +87,34 @@ def installer_commands(origin):
     return f"curl -fsSL {origin}/install.sh | sh", f"irm {origin}/install.ps1 | iex"
 
 
-def installer_prompt(origin):
+RESEARCHER_INSTALL_GUIDANCE = (
+    "Researcher 参与已开启的协同探索。加入团队时选 Prover，"
+    "安装角色选「Prover（仅注册交互式 MCP，不启动后台服务）」；"
+    "配置所用客户端后，用 Researcher 开工提示词开始探索。"
+)
+VERIFIER_INSTALL_GUIDANCE = (
+    "Verifier 默认只接本人草稿；只加入 Verifier 的成员没有提交草稿的权限，Worker 在线也可能无单。"
+    "Host 开启共享草稿准入且 Worker 通过准入后，可接同一基线的团队草稿。"
+    "正式作业需要管理员授予可信算力，并将 Worker 配置为团队共享。"
+)
+
+
+def installer_prompt(origin, remote_verifier):
     linux, windows = installer_commands(origin)
+    verifier = VERIFIER_INSTALL_GUIDANCE + "\n" if remote_verifier else ""
     return ("请帮我在本机接入 ProofMesh。先确认操作系统，再运行对应的一行命令。\n\n"
             f"macOS / Linux / WSL\n{linux}\n\n"
             f"Windows PowerShell\n{windows}\n\n"
             "请让我在浏览器完成 GitHub 设备授权。首次加入时在向导输入团队邀请码，"
             "再选择本机承担的角色。选择 Planner 或仅 MCP 的 Prover 后，核对检测结果并勾选要配置的客户端。"
+            f"\n{RESEARCHER_INSTALL_GUIDANCE}\n{verifier}"
             "无终端时默认只预览。手动接入可使用团队提供的客户端配置。")
 
 
 def render_join_guide(remote_verifier, installer_origin=None):
     """A fetch-only client reads the same guide a member can copy in the browser."""
     return ('<!doctype html><html lang="zh"><meta charset="utf-8"><title>加入 ProofMesh</title>'
-            '<h1>加入 ProofMesh</h1><pre>' + escape(installer_prompt(installer_origin) if installer_origin else join_prompt(remote_verifier)) + '</pre>'
+            '<h1>加入 ProofMesh</h1><pre>' + escape(installer_prompt(installer_origin, remote_verifier) if installer_origin else join_prompt(remote_verifier)) + '</pre>'
             '<script>location.replace("join/form" + (location.hash || "#invite"))</script></html>')
 
 
@@ -3549,7 +3563,10 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
                     '<button type="button" data-copy="install-linux">复制 shell 命令</button>'
                     f'<h3>Windows PowerShell</h3><pre id="install-windows">{windows}</pre>'
                     '<button type="button" data-copy="install-windows">复制 Windows 命令</button>'
-                    '<p>需要 Python 3.11 或更高版本。向导先检测本机 Agent，再使用 GitHub 授权。首次加入时输入邀请码。</p>')
+                    '<p>需要 Python 3.11 或更高版本。首次加入时输入邀请码，并在浏览器完成 GitHub 授权。</p>'
+                    f'<p id="researcher-install-guide">{escape(RESEARCHER_INSTALL_GUIDANCE)}</p>')
+        if remote_verifier:
+            commands += f'<p id="verifier-install-guide">{escape(VERIFIER_INSTALL_GUIDANCE)}</p>'
     return (page.replace("__INSTALLER_COMMANDS__", commands)
             .replace("__INSTALLER_ORIGIN__", json.dumps(installer_origin))
             .replace("__GITHUB_JOIN_CARD__", join_card if github else "")
@@ -3560,7 +3577,7 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
             .replace("__GITHUB_INVITE_HANDLER__", github_view.INVITE_HANDLER if github else "")
             .replace("__GITHUB_ADMIN__", github_view.ADMIN if github else "")
             .replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
-            .replace("__PROOFMESH_JOIN_PROMPT__", escape(installer_prompt(installer_origin) if installer_origin else join_prompt(remote_verifier)))
+            .replace("__PROOFMESH_JOIN_PROMPT__", escape(installer_prompt(installer_origin, remote_verifier) if installer_origin else join_prompt(remote_verifier)))
             .replace("__VERIFIER_PREREQUISITES__", f'<p class="note">{escape(VERIFIER_PREREQUISITES)}</p>' if remote_verifier else "")
             .replace("__VERIFIER_DISABLED__", "" if remote_verifier else "disabled")
             .replace("__VERIFIER_LABEL__", "贡献 Lean 算力，Linux 默认勾选，可取消" if remote_verifier
