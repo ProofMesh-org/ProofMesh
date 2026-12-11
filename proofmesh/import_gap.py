@@ -49,16 +49,27 @@ def main(argv=None):
     dest.add_argument("--url")
     parser.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
-    parser.add_argument("--skeleton")
+    parser.add_argument("--skeleton", metavar="FILE",
+                        help="read a task skeleton (direct database imports only support shared_prelude)")
     args = parser.parse_args(argv)
     payload = load_goldbach_lease(args.lease)
     if args.skeleton:
         skeleton = json.loads(Path(args.skeleton).read_text(encoding="utf-8"))
+        if not isinstance(skeleton, dict):
+            parser.error("--skeleton must contain a JSON object")
+        glue_proof = skeleton.get("glue_proof")
+        glue_helpers = skeleton.get("glue_helpers", "")
         payload["shared_prelude"] = skeleton.get("shared_prelude", "")
-        if "child_specs" in skeleton:
-            payload["child_specs"] = [{key: child[key] for key in ("node_id", "statement", "imports", "depends_on")
-                                       if key in child} for child in skeleton["child_specs"]]
-        payload.update(glue_proof=skeleton.get("glue_proof"), helpers=skeleton.get("glue_helpers", ""))
+        if args.db:
+            if (skeleton.get("child_specs") not in (None, []) or glue_proof is not None
+                    or not isinstance(glue_helpers, str) or glue_helpers.strip()):
+                parser.error("--db cannot import a decomposed skeleton (child_specs, glue_proof or glue_helpers). "
+                             "Use --url with a Host that supports decomposed task creation.")
+        else:
+            if "child_specs" in skeleton:
+                payload["child_specs"] = [{key: child[key] for key in ("node_id", "statement", "imports", "depends_on")
+                                           if key in child} for child in skeleton["child_specs"]]
+            payload.update(glue_proof=glue_proof, helpers=glue_helpers)
     if args.db:
         from .db import ProofMeshDB
         from .executor import local_verifier

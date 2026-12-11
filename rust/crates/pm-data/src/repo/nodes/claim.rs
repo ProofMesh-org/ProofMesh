@@ -181,24 +181,20 @@ pub(super) async fn claim_next_node(
         tx.commit().await?;
         return Ok(None);
     }
-    let effective_task_id = if policy.mode == "focus" {
-        match (&req.task_id, &policy.task_id) {
-            (Some(wanted), Some(focused)) if wanted != focused => {
-                tx.commit().await?;
-                return Ok(None);
-            }
-            (_, Some(focused)) => Some(focused.clone()),
-            _ => req.task_id.clone(),
+    let mut task_ids = req.task_ids.as_deref();
+    if let ("focus", Some(focused)) = (policy.mode.as_str(), policy.task_id.as_ref()) {
+        if task_ids.is_some_and(|ids| !ids.contains(focused)) {
+            tx.commit().await?;
+            return Ok(None);
         }
-    } else {
-        req.task_id.clone()
-    };
+        task_ids = Some(std::slice::from_ref(focused));
+    }
 
     let next_expiry = req.now + req.lease_ttl_seconds;
     let init_deadline = (req.now + req.initial_activity_ttl_seconds).min(next_expiry);
 
     let row = sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
-        .bind(&effective_task_id)
+        .bind(task_ids)
         .bind(PAUSED_TAG)
         .bind(req.allowed_tiers.as_slice())
         .bind(&req.agent_id)
@@ -974,7 +970,7 @@ WITH candidate AS (
     WHERE t.status = 'ACTIVE'
       AND t.dispatch_enabled = 1
       AND NOT (t.tags::jsonb ? $2)
-      AND ($1::text IS NULL OR n.task_id = $1)
+      AND ($1::text[] IS NULL OR n.task_id = ANY($1))
       AND n.status = 'OPEN'
       AND n.dispatch_paused = 0
       AND (

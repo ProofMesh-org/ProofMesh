@@ -8,7 +8,7 @@ import pytest
 
 import proofmesh.verifier as verifier_module
 from proofmesh.admission import digest, fingerprint, normalize_tier, validate_host_url
-from proofmesh.guard import check_lean_source
+from proofmesh.guard import check_lean_source, check_scoped_fragment
 from proofmesh.verifier import Verifier
 
 
@@ -28,6 +28,27 @@ def test_guard_accepts_clean_proof_and_rejects_forbidden_constructs():
     assert not check_lean_source("axiom bad : False\ntheorem goal : True := by trivial\n").ok
     assert not check_lean_source("theorem goal : True := by\n  native_decide\n").ok
     assert not check_lean_source("import Custom.Unapproved\ntheorem goal : True := by trivial\n", allowed_imports=set()).ok
+
+
+def test_scoped_fragment_accepts_local_modifier_instances():
+    """#410 §4 addenda: `local` anywhere in the command prefix scopes the instance."""
+    assert check_scoped_fragment("local instance : Inhabited Unit := ⟨()⟩") == []
+    assert check_scoped_fragment("local noncomputable instance : Inhabited Unit := ⟨()⟩") == []
+    assert check_scoped_fragment("noncomputable local instance : Inhabited Unit := ⟨()⟩") == []
+    assert check_scoped_fragment(
+        "section S\nlocal noncomputable instance : Inhabited Unit := ⟨()⟩\nend S"
+    ) == []
+
+
+def test_scoped_fragment_rejects_global_instances_and_orphan_block_end():
+    assert check_scoped_fragment("instance : Inhabited Unit := ⟨()⟩") != []
+    assert check_scoped_fragment("noncomputable instance : Inhabited Unit := ⟨()⟩") != []
+    assert check_scoped_fragment("export Nat (succ)") != []
+    assert check_scoped_fragment("-/ orphan terminator") != []
+    assert check_scoped_fragment(
+        "local instance : Inhabited Unit := ⟨()⟩\ninstance : Inhabited Foo := ⟨()⟩"
+    ) != []
+    assert check_scoped_fragment("/- ok -/\ntheorem goal : True := by trivial") == []
 
 
 def test_guard_preserves_token_boundaries_after_local_simp():

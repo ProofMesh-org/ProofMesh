@@ -95,6 +95,11 @@ pub fn visible_lean_source(source: &str) -> Result<String, DomainError> {
             i += 2;
             continue;
         }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+            return Err(DomainError::BadRequest(
+                "unbalanced comment in skeleton".into(),
+            ));
+        }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
             block_depth = 1;
             out.extend_from_slice(b"  ");
@@ -409,6 +414,37 @@ pub fn expand_skeleton(
     Ok(ExpandedSkeleton { children, glue })
 }
 
+/// `local` anywhere in the current command prefix scopes the instance
+/// (`local instance`, `local noncomputable instance`, ...), mirroring
+/// `proofmesh/guard.py::_instance_is_local_scoped`.
+fn instance_is_local_scoped(visible: &str, token_start: usize) -> bool {
+    let cut = visible[..token_start]
+        .rfind([';', '\n'])
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let prefix = &visible[cut..token_start];
+    let mut start = 0;
+    while let Some(rel) = prefix[start..].find("local") {
+        let lo = start + rel;
+        let hi = lo + "local".len();
+        let before_ok = lo == 0
+            || !prefix[..lo]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'');
+        let after_ok = hi == prefix.len()
+            || !prefix[hi..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = hi;
+    }
+    false
+}
+
 /// Validate a member-supplied Lean fragment (`proof_body`, `helpers`, `glue_proof`)
 /// for size, comment balance, reserved ProofMesh identifiers, block scoping, and
 /// forbidden global `export` / non-`local` `instance` declarations, matching
@@ -497,7 +533,9 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
                     "{name}: unbalanced 'end' escapes enclosing scope"
                 )));
             }
-        } else if word == "export" || (word == "instance" && previous != Some("local")) {
+        } else if word == "export"
+            || (word == "instance" && !instance_is_local_scoped(&visible, token_start))
+        {
             return Err(DomainError::BadRequest(format!(
                 "{name}: global instance or export in fragment"
             )));

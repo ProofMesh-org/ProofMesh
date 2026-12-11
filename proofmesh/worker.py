@@ -30,19 +30,20 @@ from .http_transport import build_opener
 from .admission import AdmissionPolicy, deprecation_warning, validate_host_url
 from .capacity import MemoryPressure, sample_memory
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
-from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options, add_local_options,
+from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options, add_local_options, atomic_write,
                            load_verifier_config, resolve_local_paths)
 from .redirect import NoRedirect
 from . import goldbach
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
 from .presets import WORKER_PRESETS, apply_preset, preset_names, render_command, stated_options
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
-from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts,
-                       apply_execution_class, compile_lease, lean_overlays, local_toolchain)
+from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, AdmissionProbeError, Verifier, VerifyResult,
+                       _sandbox_timeouts, admission_probe, apply_execution_class, compile_lease, lean_overlays,
+                       local_toolchain)
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
 from .verifier_inventory import local_environment_id, local_inventory, project_inventory
 from .verifier_modules import (BUILD_REF, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, inventory_pages)
-from .worker_protocol import JOB_CLASSES, worker_identity
+from .worker_protocol import JOB_CLASSES, MEMORY_TIERS, worker_identity, worker_job_classes
 from .worker_version import WORKER_PROTOCOL, WORKER_VERSION
 
 
@@ -123,14 +124,7 @@ class VerifierWorker:
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
         self.only_own = only_own
-        if isinstance(classes, str):
-            classes = [part.strip().upper() for part in classes.split(",") if part.strip()]
-        if classes is None:
-            classes = JOB_CLASSES
-        if (not isinstance(classes, (list, tuple)) or not classes
-                or any(c not in JOB_CLASSES for c in classes)):
-            raise ValueError("job classes must be a non-empty subset of SHORT, LONG")
-        self.classes = tuple(dict.fromkeys(classes))
+        self.classes = worker_job_classes(JOB_CLASSES if classes is None else classes)
         if type(reserve_short_slot) is not bool:
             raise ValueError("reserve_short_slot must be boolean")
         self.reserve_short_slot = reserve_short_slot
@@ -172,8 +166,7 @@ class VerifierWorker:
         self._memory_pressure = MemoryPressure()
         limit = self.verifier.l1_memory_limit.lower()
         limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
-        tiers = ("8g", "16g", "32g")
-        actual_tier = next((tier for tier in reversed(tiers)
+        actual_tier = next((tier for tier in reversed(MEMORY_TIERS)
                             if int(tier[:-1]) * 1024**3 <= limit_bytes), None)
         if actual_tier is None:
             if memory_tier is not None:
@@ -181,9 +174,9 @@ class VerifierWorker:
             # Sub-8g sandboxes use the entry tier without changing the operator's limit.
             actual_tier = "8g"
         if memory_tier is not None:
-            if memory_tier not in tiers:
+            if memory_tier not in MEMORY_TIERS:
                 raise ValueError("worker memory tier must be 8g, 16g or 32g")
-            if tiers.index(memory_tier) > tiers.index(actual_tier):
+            if MEMORY_TIERS.index(memory_tier) > MEMORY_TIERS.index(actual_tier):
                 raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
         self.memory_tier = memory_tier or actual_tier
         self.baseline_policy = baseline_policy or os.getenv("PROOFMESH_WORKER_BASELINE_POLICY")
@@ -218,6 +211,11 @@ class VerifierWorker:
         # capacity (for example Windows without procfs) does not reduce slots;
         # an explicit compile-lock path remains an intentional single-slot opt-in.
         self.max_concurrency = 1 if self.verifier.compile_lock.enabled else max_concurrency
+        if self.verifier.compile_lock.enabled:
+            # The host-wide compile lock serialises builds, so the verifier's
+            # slot capacity and per-compile thread split must follow the
+            # single-slot worker instead of dividing cores by the old limit.
+            self.verifier.max_concurrency = 1
         self.poll_wait = poll_wait
         self.heartbeat_interval = heartbeat_interval
         # REF-9: the reported tier plus the admission probes decide coverage.  A
@@ -304,9 +302,13 @@ class VerifierWorker:
         if not isinstance(challenge, dict) or "probe" not in challenge:
             return None
         probe = challenge["probe"]
-        result = self.verifier.verify(probe["source"], f"theorem {probe['declaration']} : True",
-                                      allow_sorry=False, audit_target=probe["declaration"],
-                                      allowed_imports=set(probe["allowed_imports"]))
+        with admission_probe("challenge"):
+            result = self.verifier.verify(probe["source"], f"theorem {probe['declaration']} : True",
+                                          allow_sorry=False, audit_target=probe["declaration"],
+                                          allowed_imports=set(probe["allowed_imports"]))
+        # A failed challenge cannot authorize a grant, so skip the remaining local probes.
+        if not result.ok or not result.compiler_checked:
+            raise AdmissionProbeError("challenge", resource_limit=result.execution_class == "RESOURCE_LIMIT")
         return dict(challenge_id=challenge["challenge_id"], nonce=challenge["nonce"],
                     source_sha256=probe["source_sha256"], ok=result.ok,
                     compiler_checked=result.compiler_checked,
@@ -321,17 +323,20 @@ class VerifierWorker:
         verifier image.
         """
         verify_toolchain_baseline, compile_probes = probe_primitives()
-        verify_toolchain_baseline(self.verifier, policy["baseline"])
+        with admission_probe("baseline"):
+            verify_toolchain_baseline(self.verifier, policy["baseline"])
         probes = compile_probes(self.verifier, policy["probes"])
         if self.tier == "heavy":
             imports = probe_imports(policy["probes"])
             signature = "theorem proofMeshL2Probe : True"
-            result = self.verifier.preflight(probe_source(imports, "proofMeshL2Probe"), signature,
-                                             allowed_imports=set(imports))
+            with admission_probe("L2 preflight"):
+                result = self.verifier.preflight(probe_source(imports, "proofMeshL2Probe"), signature,
+                                                 allowed_imports=set(imports))
             if not result.ok or not result.compiler_checked:
-                raise ValueError(f"L2 compilation probe failed: {result.lean_error_digest}")
+                raise AdmissionProbeError("L2 preflight", resource_limit=result.execution_class == "RESOURCE_LIMIT")
             module = CERTIFICATE_PROBE_MODULE
-            goldbach.certificate(self.verifier, probe_source(imports, module), module, "True", list(imports))
+            with admission_probe("certificate export"):
+                goldbach.certificate(self.verifier, probe_source(imports, module), module, "True", list(imports))
             probes.update(L2=True, CERTIFICATE=True)
         return probes
 
@@ -1043,7 +1048,7 @@ class VerifierWorker:
                         self.stop_event.wait(sleep_for)
                 delay = 1
             except (*TRANSPORT_ERRORS, subprocess.SubprocessError) as exc:
-                detail = str(exc) if isinstance(exc, CertificateSessionTooShort) else type(exc).__name__
+                detail = str(exc) if isinstance(exc, (AdmissionProbeError, CertificateSessionTooShort)) else type(exc).__name__
                 LOG.warning("%s failed (%s), retrying in %ss", "Heartbeat" if heartbeat else "Claim or completion",
                             detail, delay)
                 self.stop_event.wait(delay)
@@ -1097,22 +1102,6 @@ class VerifierWorker:
 
     def __exit__(self, *exc):
         self.stop()
-
-
-def atomic_write(path, content, *, replace=True):
-    import tempfile
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            if hasattr(os, "fchmod"):
-                os.fchmod(stream.fileno(), 0o600)
-            stream.write(content)
-        if replace:
-            os.replace(temporary, path)
-        else:
-            os.link(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 def request_host_json(url, token, path):
@@ -1273,7 +1262,7 @@ def worker_parser():
     parser.add_argument("--build", action=argparse.BooleanOptionalAction, default=None,
                         help="claim module build jobs for imports no online verifier can provide")
     parser.add_argument("--l1-timeout", type=int)
-    parser.add_argument("--memory-tier", choices=("8g", "16g", "32g"),
+    parser.add_argument("--memory-tier", choices=MEMORY_TIERS,
                         help="memory capacity tier advertised to the Host (defaults to the L1 sandbox limit)")
     parser.add_argument("--l2-timeout", type=int)
     parser.add_argument("--poll-wait", type=float)
