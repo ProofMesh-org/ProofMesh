@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 pub struct MockPlannerNodeRow {
     pub node_id: String,
     pub task_id: String,
+    pub parent_node_id: Option<String>,
     pub status: String,
     pub difficulty: String,
     pub min_tier: Option<String>,
@@ -118,6 +119,26 @@ impl RuntimeSettingsRepository for MockPlannerRepo {
 
 #[async_trait]
 impl PlannerWriteRepository for MockPlannerRepo {
+    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
+        Ok(self.inspect(|state| {
+            state
+                .nodes
+                .values()
+                .filter(|node| node.parent_node_id.is_none() && node.task_id.starts_with("L-"))
+                .filter_map(|node| {
+                    let task = state.tasks.get(&node.task_id)?;
+                    let entry = GoldbachCatalogueEntry::from_task(
+                        node.node_id.clone(),
+                        task.dispatch_enabled,
+                        task.priority,
+                        task.tags.clone(),
+                    );
+                    Some((node.task_id.clone(), entry))
+                })
+                .collect()
+        }))
+    }
+
     async fn create_root_task(
         &self,
         params: &CreateTaskDbParams,
@@ -152,6 +173,7 @@ impl PlannerWriteRepository for MockPlannerRepo {
             MockPlannerNodeRow {
                 node_id: params.root_node_id.clone(),
                 task_id: params.task_id.clone(),
+                parent_node_id: None,
                 status: "OPEN".into(),
                 difficulty: "normal".into(),
                 min_tier: None,
