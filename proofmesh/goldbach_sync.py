@@ -186,17 +186,21 @@ def _is_externally_open(detail: dict) -> bool:
     return status == "open" or (not status and detail.get("proved") is False)
 
 
-def retire_proved_task(conn, key):
+def retire_proved_task(conn, key: str) -> bool:
     started = time.monotonic()
-    prior_status = None
-    if is_checkpoint_enabled():
-        prior_row = conn.execute("SELECT status FROM tasks WHERE task_id=?", (key,)).fetchone()
-        prior_status = prior_row["status"] if prior_row else None
+    # PostgreSQL rechecks the status after waiting for a concurrent retirement.
+    prior = conn.execute(
+        "SELECT status FROM tasks WHERE task_id=? AND status<>? FOR NO KEY UPDATE",
+        (key, PROVED),
+    ).fetchone()
+    if prior is None:
+        return False
+    prior_status = prior["status"]
     now = time.time()
     conn.execute(
         """INSERT INTO task_notes(task_id,author_member,author_role,authority,kind,content,created_at)
-        SELECT task_id,?,'host','authoritative','goldbach_retired_from',status,? FROM tasks WHERE task_id=?""",
-        (exploration.GATEWAY_AGENT, now, key),
+        VALUES (?,?,'host','authoritative','goldbach_retired_from',?,?)""",
+        (key, exploration.GATEWAY_AGENT, prior_status, now),
     )
     conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (PROVED, key))
     conn.execute(
@@ -227,14 +231,14 @@ def retire_proved_task(conn, key):
             layer="sync",
             flow="goldbach_sync",
             stage="gb.task.transition",
-            outcome="conflict" if prior_status == PROVED else "ok",
+            outcome="ok",
             elapsed_ms=(time.monotonic() - started) * 1000.0,
             task_id=key,
             before_state=prior_status,
             after_state=PROVED,
-            anomaly_flags=["double_retire_poison"] if prior_status == PROVED else [],
             detail={"op": "retire_proved_task"},
         )
+    return True
 
 
 def pause_grace_period_task(conn, key: str, *, reason: str = "grace_period") -> bool:
@@ -347,12 +351,13 @@ def reopen_grace_period_task(conn, key: str) -> bool:
 
 
 def reopen_task(conn, key):
+    # Older sync builds could append a duplicate retirement with PROVED as its prior state.
     row = conn.execute(
         f"""SELECT t.status,t.merged_source IS NOT NULL AS merged,{exploration.GATEWAY_TASK} AS gateway_created,
         (SELECT content FROM task_notes WHERE task_id=t.task_id AND author_role='host'
-         AND kind='goldbach_retired_from' ORDER BY note_id DESC LIMIT 1) AS prior_status
+         AND kind='goldbach_retired_from' AND content<>? ORDER BY note_id DESC LIMIT 1) AS prior_status
         FROM tasks t WHERE t.task_id=?""",
-        (key,),
+        (PROVED, key),
     ).fetchone()
     if row["status"] != PROVED:
         return row["status"]
@@ -379,11 +384,10 @@ def reopen_task(conn, key):
             layer="sync",
             flow="goldbach_sync",
             stage="gb.task.transition",
-            outcome="conflict" if status == PROVED else "ok",
+            outcome="ok",
             task_id=key,
             before_state=PROVED,
             after_state=status,
-            anomaly_flags=["reopen_poisoned_proved"] if status == PROVED else [],
             detail={"op": "reopen_task", "prior_status": row["prior_status"]},
         )
     return status
@@ -904,9 +908,7 @@ def reconcile(service, config, *, include_diagnostics: bool = False, now: float 
                 pause_reason = _grace_pause_reason(detail)
                 with service.db.transaction() as conn:
                     if solved:
-                        current = conn.execute("SELECT status FROM tasks WHERE task_id=?", (key,)).fetchone()
-                        if current and current["status"] != PROVED:
-                            retire_proved_task(conn, key)
+                        if retire_proved_task(conn, key):
                             retired.append(key)
                         task["status"] = PROVED
                     elif pause_reason:
@@ -1024,9 +1026,7 @@ def reconcile_priority(
                 continue
             if _is_externally_solved(detail):
                 with service.db.transaction() as conn:
-                    current = conn.execute("SELECT status FROM tasks WHERE task_id=?", (key,)).fetchone()
-                    if current and current["status"] != PROVED:
-                        retire_proved_task(conn, key)
+                    if retire_proved_task(conn, key):
                         retired.append(key)
             else:
                 reason = _grace_pause_reason(detail)

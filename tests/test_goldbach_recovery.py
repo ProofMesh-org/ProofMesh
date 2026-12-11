@@ -18,6 +18,7 @@ import json
 import random
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from io import BytesIO
@@ -1009,6 +1010,73 @@ def alternating_sync_desk(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "official", official)
     monkeypatch.setattr(sync, "build_opener", lambda _: SimpleNamespace(open=read_detail))
     return config, catalogue, details, calls
+
+
+def test_retirement_records_one_prior_status_with_concurrent_writers(pg_db):
+    task_id = "L-concurrent-retirement"
+    _create_recovery_tasks(GoldbachSyncRuntime(pg_db, Verifier("mock")), (task_id,))
+    entered = threading.Event()
+    retry_pid = None
+
+    def retry_retirement():
+        nonlocal retry_pid
+        with pg_db.transaction(lock="none") as conn:
+            conn.execute("SET LOCAL statement_timeout = '10s'")
+            retry_pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+            entered.set()
+            return sync.retire_proved_task(conn, task_id)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        # Independent transactions can hold different advisory locks. Both writes
+        # must still be serialized on the task row.
+        with pg_db.transaction(lock="none") as conn:
+            retired = sync.retire_proved_task(conn, task_id)
+            pending = executor.submit(retry_retirement)
+            assert entered.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while not conn.execute(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids(?))", (retry_pid,)
+            ).fetchone()[0]:
+                assert time.monotonic() < deadline, "retry never waited for the task row"
+                time.sleep(0.01)
+        duplicate = pending.result(timeout=5)
+
+    with pg_db.transaction(write=False) as conn:
+        notes = conn.execute(
+            "SELECT content FROM task_notes WHERE task_id=? AND kind='goldbach_retired_from' ORDER BY note_id",
+            (task_id,),
+        ).fetchall()
+    assert [note[0] for note in notes] == ["ACTIVE"]
+    assert retired is True
+    assert duplicate is False
+
+
+@pytest.mark.parametrize(
+    "prior_status,expected", [(sync.STANDBY, sync.STANDBY), (None, "ACTIVE")],
+    ids=["restore-prior-status", "use-legacy-fallback"],
+)
+def test_full_sync_reopens_task_with_legacy_duplicate_retirement(
+    pg_db, alternating_sync_desk, prior_status, expected,
+):
+    config, catalogue, details, _ = alternating_sync_desk
+    task_id = "L-legacy-duplicate-retirement"
+    runtime = GoldbachSyncRuntime(pg_db, Verifier("mock"))
+    _create_recovery_tasks(runtime, (task_id,))
+    with pg_db.transaction() as conn:
+        conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (sync.PROVED, task_id))
+        if prior_status is not None:
+            _seed_note(conn, task_id, "goldbach_retired_from", prior_status)
+        _seed_note(conn, task_id, "goldbach_retired_from", sync.PROVED)
+        # The old reopen path could announce recovery while leaving the task retired.
+        _seed_note(conn, task_id, "goldbach_reopened", "Goldbach withdrew the proved verdict.")
+
+    catalogue[task_id] = {"id": task_id, "proved": False}
+    details[task_id] = {
+        **catalogue[task_id], "module": "Conjectures.Demo.OutboxGap", "statement": "True", "status": "open",
+    }
+    assert sync.reconcile(runtime, config, now=6000)["errors"] == []
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0] == expected
 
 
 @pytest.mark.parametrize(
