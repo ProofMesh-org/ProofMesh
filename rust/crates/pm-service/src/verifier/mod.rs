@@ -346,6 +346,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         let worker_trusted = worker.trusted;
         let req = ClaimVerificationJobRequest {
+            caller_trusted: caller.trusted_verifier || caller.is_admin(),
             instance_id: input.instance_id.clone(),
             worker_id: worker.worker_id,
             worker_member_id: worker.member_id,

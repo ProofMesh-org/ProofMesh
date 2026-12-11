@@ -261,7 +261,9 @@ Worker 验证 SHA-256 后将源码在目标 Docker 镜像或有资源限制的 `
 
 ```sh
 revision=$(git -C "$LAKE_PROJECT" rev-parse HEAD)
-docker build -f deploy/Dockerfile.verifier --build-arg "PROJECT_REVISION=$revision" \
+worker_bundle=$(mktemp -d)
+python3 scripts/build_worker.py --out "$worker_bundle"
+docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-arg "PROJECT_REVISION=$revision" \
   -t "$PRIVATE_IMAGE_TAG" "$LAKE_PROJECT"
 docker push "$PRIVATE_IMAGE_TAG"
 sha256sum "$LAKE_PROJECT/lake-manifest.json"
@@ -305,7 +307,9 @@ proofmesh verifier-worker --url "$BASE" --admission
    git -C "$PUBLIC_GOLDBACH_REPO" archive "$commit:lean" | tar -x -C "$context"
    cp .dockerignore "$context/.dockerignore"
    lock_sha=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
-   docker buildx build -f deploy/Dockerfile.verifier --platform linux/amd64,linux/arm64 \
+   worker_bundle=$(mktemp -d)
+   python3 scripts/build_worker.py --out "$worker_bundle"
+   docker buildx build --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --platform linux/amd64,linux/arm64 \
      --build-arg "GOLDBACH_COMMIT=$commit" \
      --build-arg "GOLDBACH_MANIFEST_SHA256=$lock_sha" \
      -t "$TEAM_IMAGE_TAG" --push "$context"
