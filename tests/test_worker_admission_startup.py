@@ -3,10 +3,10 @@
 import gzip
 import threading
 from contextlib import contextmanager
-from http.client import IncompleteRead
+from http.client import IncompleteRead, LineTooLong
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.error import HTTPError
 from unittest.mock import Mock
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler
 
 import pytest
@@ -28,6 +28,7 @@ def fixed_response(body, *, missing=0, gzipped=False):
 
 
 SUCCESS_RESPONSE = fixed_response(POLICY)
+BAD_STATUS_RESPONSE = b"invalid status from temporary proxy\r\n"
 
 
 @contextmanager
@@ -38,7 +39,10 @@ def policy_host(responses):
         def do_GET(self):
             requests.append(self.path)
             if len(requests) <= len(responses):
-                self.wfile.write(responses[len(requests) - 1])
+                try:
+                    self.wfile.write(responses[len(requests) - 1])
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         def log_message(self, *args):
             pass
@@ -81,8 +85,35 @@ def test_admission_startup_retries_an_incomplete_body(first_response, proxy, mon
     assert "Host admission unavailable (IncompleteRead)" in caplog.text
 
 
+def test_admission_startup_retries_a_bad_status_line(monkeypatch, caplog):
+    monkeypatch.setattr(worker, "build_opener", lambda *handlers: build_opener(ProxyHandler({}), *handlers))
+    waits = []
+    monkeypatch.setattr(worker.time, "sleep", waits.append)
+
+    with policy_host([BAD_STATUS_RESPONSE, SUCCESS_RESPONSE]) as (url, requests):
+        assert worker.load_host_admission(url, None, once=True) == {"member_id": "fixture"}
+        assert requests == [ADMISSION_PATH, ADMISSION_PATH]
+    assert waits == [1]
+    assert "Host admission unavailable (BadStatusLine)" in caplog.text
+
+
+def test_admission_startup_bad_status_line_respects_once_limit(monkeypatch):
+    monkeypatch.setattr(worker, "build_opener", lambda *handlers: build_opener(ProxyHandler({}), *handlers))
+    waits = []
+    monkeypatch.setattr(worker.time, "sleep", waits.append)
+    attempts = worker.ONCE_ADMISSION_RETRIES + 1
+
+    with policy_host([BAD_STATUS_RESPONSE] * attempts + [SUCCESS_RESPONSE]) as (url, requests):
+        message = rf"Host admission still unavailable after {attempts} attempts \(BadStatusLine\)"
+        with pytest.raises(ValueError, match=message):
+            worker.load_host_admission(url, None, once=True)
+        assert requests == [ADMISSION_PATH] * attempts
+    assert waits == [1, 2, 4, 8, 15, 15]
+
+
 @pytest.mark.parametrize(("response", "error"), [
     (fixed_response(b"{"), ValueError),
+    (b"HTTP/1.1 200 " + b"x" * 65537 + b"\r\n", LineTooLong),
     (b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", HTTPError),
 ])
 def test_admission_startup_does_not_retry_complete_invalid_response(response, error, monkeypatch):

@@ -21,7 +21,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache, partial
-from http.client import HTTPException
+from http.client import BadStatusLine, HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -1138,6 +1138,10 @@ def load_host_admission(url, token, *, once=False):
                     or isinstance(cause, socket.gaierror) and cause.errno != socket.EAI_AGAIN):
                 raise
             detail = type(cause).__name__
+        except BadStatusLine:
+            # Transient transport noise (proxy/Host hiccup): retry the GET.
+            # InvalidURL/LineTooLong signal configuration errors and stay permanent.
+            detail = "BadStatusLine"
         if once and retries >= ONCE_ADMISSION_RETRIES:
             raise ValueError(f"Host admission still unavailable after {retries + 1} attempts ({detail})")
         LOG.warning("Host admission unavailable (%s), retrying in %ss", detail, delay)
