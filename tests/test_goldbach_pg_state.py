@@ -85,6 +85,7 @@ def test_resolve_backend_requires_database_or_file_opt_in(tmp_path):
         _resolve_backend(_namespace(tmp_path / "state"))
 
 
+@posix_only
 def test_allow_file_state_uses_memory_outbox_and_clears_the_cli_gate(tmp_path, monkeypatch):
     monkeypatch.delenv("PROOFMESH_DATABASE_URL", raising=False)
     monkeypatch.setenv("PROOFMESH_TOKEN", "test-token")
