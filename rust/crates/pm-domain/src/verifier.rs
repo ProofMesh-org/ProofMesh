@@ -314,6 +314,8 @@ pub struct WorkerHeartbeatResponse {
     pub health_status: String,
     pub protocol_version: Option<u64>,
     pub effective_kinds: Vec<String>,
+    #[serde(flatten)]
+    pub selfcheck: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Raw verification result submitted by a worker on `complete`.
@@ -350,6 +352,7 @@ pub struct ClassifiedOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimJobInput {
     pub worker_id: String,
+    pub instance_id: Option<String>,
     pub backend: String,
     pub kinds: Vec<String>,
     pub job_classes: Vec<String>,
@@ -372,6 +375,7 @@ pub struct CompleteJobInput {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimCertificateInput {
     pub worker_id: String,
+    pub instance_id: Option<String>,
     pub baseline_id: String,
     pub admission_token_hash: Option<String>,
     pub image: Option<String>,
@@ -382,6 +386,7 @@ pub struct ClaimCertificateInput {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimBuildInput {
     pub worker_id: String,
+    pub instance_id: Option<String>,
     pub backend: String,
     pub baseline_id: Option<String>,
     pub lease_ttl_seconds: Option<f64>,

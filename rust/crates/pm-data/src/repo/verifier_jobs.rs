@@ -467,7 +467,7 @@ WHERE worker_id = $1";
 const CLAIM_VERIFICATION_JOB: &str = "
 WITH candidate AS (
     SELECT job_id
-    FROM verification_jobs
+    FROM verification_jobs AS job
     WHERE status = 'QUEUED'
       AND backend = $1
       AND (cardinality($2::text[]) = 0 OR kind = ANY($2))
@@ -475,6 +475,21 @@ WITH candidate AS (
       AND (cardinality($4::text[]) = 0 OR memory_tier = ANY($4))
       AND (expires_at IS NULL OR expires_at > $5)
       AND (affinity_until IS NULL OR affinity_until <= $5 OR preferred_member_id = $6)
+      AND EXISTS (
+          SELECT 1 FROM verifier_workers AS worker
+          CROSS JOIN LATERAL (SELECT CASE
+              WHEN job.kind = 'L2' THEN '$.L2'
+              WHEN job.requires_mathlib <> 0 AND job.backend = 'lean' THEN '$.L1_MATHLIB'
+              ELSE '$.L1' END AS path) probe
+          WHERE worker.worker_id = $7
+            AND (worker.selfcheck_interval IS NULL OR (
+                pm_json_bool_int(worker.selfcheck_state, probe.path || '.ok') = 1
+                AND pm_json_num(worker.selfcheck_state, probe.path || '.due_at') > $5
+                AND (job.kind <> 'L2' OR job.requires_mathlib = 0 OR job.backend = 'mock'
+                     OR EXISTS(SELECT 1 FROM pm_json_each(worker.selfcheck_state, '$.L2.environment.imports')
+                               WHERE value = 'Mathlib'))
+            ))
+      )
     ORDER BY priority DESC, created_at ASC, seq ASC
     FOR UPDATE SKIP LOCKED
     LIMIT 1

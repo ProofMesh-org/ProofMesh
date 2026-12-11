@@ -1486,6 +1486,7 @@ mod tests {
                 health_status: "LEGACY".to_string(),
                 protocol_version: Some(2),
                 effective_kinds: vec!["L1".to_string(), "AXIOMS".to_string()],
+                selfcheck: Default::default(),
             })
         }
 

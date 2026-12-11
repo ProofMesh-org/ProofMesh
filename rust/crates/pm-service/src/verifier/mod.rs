@@ -6,6 +6,7 @@
 
 pub mod classification;
 pub mod health;
+mod selfcheck;
 pub mod validation;
 
 use crate::verifier::{
@@ -165,21 +166,29 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         );
         let update_available = worker_update_available(&version, caps.protocol_version);
 
-        let record = self
+        let mut capabilities: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&caps.sanitized_json)
+                .map_err(|err| DomainError::Internal(err.to_string()))?;
+        let probe = selfcheck::Selfcheck::parse(&mut capabilities, &input.backend)?;
+        let (record, selfcheck) = self
             .repo
-            .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
-                worker_id: input.worker_id.clone(),
-                member_id: caller.member_id.clone(),
-                trusted,
-                backend: input.backend.clone(),
-                worker_version: version,
-                max_concurrency: input.max_concurrency,
-                active_jobs: input.active_jobs,
-                memory_tier: memory_tier.as_str().to_string(),
-                available_memory_bytes: input.available_memory_bytes,
-                capabilities_json: caps.sanitized_json,
-                now,
-            })
+            .transition_worker_heartbeat(
+                &UpsertWorkerHeartbeat {
+                    worker_id: input.worker_id.clone(),
+                    member_id: caller.member_id.clone(),
+                    trusted,
+                    backend: input.backend.clone(),
+                    worker_version: version,
+                    max_concurrency: input.max_concurrency,
+                    active_jobs: input.active_jobs,
+                    memory_tier: memory_tier.as_str().to_string(),
+                    available_memory_bytes: input.available_memory_bytes,
+                    capabilities_json: serde_json::Value::Object(capabilities).to_string(),
+                    now,
+                },
+                probe.instance.as_deref(),
+                &|prior| probe.transition(prior, &input.worker_id, now),
+            )
             .await
             .map_err(DataError::into_domain)?;
 
@@ -210,6 +219,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             health_status: status.as_str().to_string(),
             protocol_version: caps.protocol_version,
             effective_kinds,
+            selfcheck,
         })
     }
 
@@ -238,6 +248,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             )));
         };
         check_worker_ownership(caller, &worker)?;
+        if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            return Ok(None);
+        }
 
         if worker.backend != input.backend {
             return Err(DomainError::BadRequest(
@@ -562,6 +575,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {} is not registered", input.worker_id))
             })?;
         check_worker_ownership(caller, &worker)?;
+        if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            return Ok(None);
+        }
 
         let token_hash = input.admission_token_hash.as_deref().ok_or_else(|| {
             DomainError::Forbidden("certificate claims require heavy admission".into())
@@ -751,6 +767,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {} is not registered", input.worker_id))
             })?;
         check_worker_ownership(caller, &worker)?;
+        if !selfcheck::instance_can_claim(&worker, input.instance_id.as_deref())? {
+            return Ok(None);
+        }
 
         if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
             || worker.active_jobs >= worker.max_concurrency

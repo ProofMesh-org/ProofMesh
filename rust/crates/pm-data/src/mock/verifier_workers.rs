@@ -3,8 +3,8 @@
 
 use crate::{
     mock::{MockQueueRepo, MockQueueState, MockWorkerSlot},
-    DataError, LeaseReclaimer, MetricsRepository, VerifierQueueRepository,
-    VerifierWorkerRepository,
+    DataError, HeartbeatResult, HeartbeatTransition, LeaseReclaimer, MetricsRepository,
+    SelfcheckSnapshot, VerifierQueueRepository, VerifierWorkerRepository,
 };
 use async_trait::async_trait;
 use pm_domain::*;
@@ -16,6 +16,8 @@ pub struct MockVerifierWorkerState {
     pub owners: BTreeMap<String, Option<String>>,
     pub workers: BTreeMap<String, WorkerControlRecord>,
     pub member_cooldowns: BTreeMap<String, (Option<f64>, Option<String>)>,
+    selfchecks: BTreeMap<String, SelfcheckSnapshot>,
+    instances: BTreeMap<String, BTreeMap<String, i32>>,
     pub admissions: BTreeMap<String, WorkerAdmissionGrant>,
     pub health_events: Vec<WorkerHealthEventRecord>,
     pub next_event_id: i64,
@@ -87,11 +89,15 @@ impl MockVerifierRepo {
 
 #[async_trait]
 impl VerifierWorkerRepository for MockVerifierRepo {
-    async fn upsert_worker_heartbeat(
+    async fn transition_worker_heartbeat(
         &self,
         req: &UpsertWorkerHeartbeat,
-    ) -> Result<WorkerControlRecord, DataError> {
-        let mut record = self.with_workers(|state| {
+        instance: Option<&str>,
+        transition: &(dyn Fn(SelfcheckSnapshot) -> Result<HeartbeatTransition, DataError>
+              + Send
+              + Sync),
+    ) -> Result<HeartbeatResult, DataError> {
+        let (mut record, response) = self.with_workers(|state| {
             let owner = state
                 .owners
                 .entry(req.worker_id.clone())
@@ -115,6 +121,41 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                     "worker_id registered to another member".into(),
                 ));
             }
+            let saved = state.selfchecks.entry(req.worker_id.clone()).or_default();
+            let instances = state.instances.entry(req.worker_id.clone()).or_default();
+            let change = transition(SelfcheckSnapshot {
+                interval: entry.selfcheck_interval,
+                state: entry.selfcheck_state_json.clone(),
+                challenge: saved.challenge.clone(),
+                confirmed: saved.confirmed.clone(),
+                current_instance: saved.current_instance.clone(),
+                known_instance: instance.is_some_and(|id| instances.contains_key(id)),
+            })?;
+            if change.retired {
+                let mut out = entry.clone();
+                Self::hydrate_member_cooldown(state, &mut out);
+                return Ok((out, change.response));
+            }
+            if let Some((instance, generation)) = change.register_instance {
+                instances.insert(instance.clone(), generation);
+                saved.current_instance = Some((instance, generation));
+            }
+            if let Some(update) = change.update {
+                entry.selfcheck_interval = Some(update.interval);
+                entry.selfcheck_state_json = Some(update.state.to_string());
+                saved.challenge = update.challenge.map(|value| value.to_string());
+                saved.confirmed = update.confirmed;
+                for event in update.events {
+                    state.next_event_id += 1;
+                    state.health_events.push(WorkerHealthEventRecord {
+                        id: state.next_event_id,
+                        worker_id: event.worker_id,
+                        at: event.at,
+                        event: event.event,
+                        payload_json: event.payload_json,
+                    });
+                }
+            }
             entry.trusted = req.trusted;
             entry.backend = req.backend.clone();
             entry.worker_version = req.worker_version.clone();
@@ -127,8 +168,14 @@ impl VerifierWorkerRepository for MockVerifierRepo {
 
             let mut out = entry.clone();
             Self::hydrate_member_cooldown(state, &mut out);
-            Ok(out)
+            Ok((out, change.response))
         })?;
+        if response
+            .get("selfcheck_retired")
+            .is_some_and(|value| value == true)
+        {
+            return Ok((record, response));
+        }
 
         self.queue.seed(|q| {
             q.workers.insert(
@@ -141,7 +188,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             );
         });
         self.sync_worker_active_jobs(&mut record);
-        Ok(record)
+        Ok((record, response))
     }
 
     async fn get_worker(
