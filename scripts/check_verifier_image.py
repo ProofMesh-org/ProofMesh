@@ -158,7 +158,8 @@ def check(text):
     entrypoint = 'ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]'
     results.append(Check(
         "unprivileged Worker entrypoint",
-        entrypoint in text and "COPY --from=worker_bundle --chmod=0444 worker.pyz /opt/proofmesh/worker.pyz" in text
+        entrypoint in text and "COPY --from=worker_bundle worker.pyz /opt/proofmesh/worker.pyz" in text
+        and "chmod 0755 /opt/proofmesh && chmod 0444 /opt/proofmesh/worker.pyz" in text
         and "python3 -I /opt/proofmesh/worker.pyz --version" in text,
         "both image tiers inherit the readable Worker bundle and check it during build"))
     return results

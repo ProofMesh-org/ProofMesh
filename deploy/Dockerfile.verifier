@@ -31,7 +31,8 @@ WORKDIR /project
 # In-place execution reads the pinned project from PROOFMESH_LEAN_PROJECT and keeps
 # module builds / overlay artifacts writable for the unprivileged worker user.
 ENV PROOFMESH_LEAN_PROJECT=/project
-COPY --from=worker_bundle --chmod=0444 worker.pyz /opt/proofmesh/worker.pyz
+COPY --from=worker_bundle worker.pyz /opt/proofmesh/worker.pyz
+RUN chmod 0755 /opt/proofmesh && chmod 0444 /opt/proofmesh/worker.pyz
 ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]
 USER verifier
 # A participant only needs the pinned Lake dependencies for ordinary L1 proofs.
