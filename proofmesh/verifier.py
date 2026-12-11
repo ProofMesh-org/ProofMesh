@@ -225,7 +225,20 @@ def _cgroup_event(path):
     return None
 
 
+LEAN_MEMORY_LIMIT_ABORT = re.compile(
+    r"^libc\+\+abi: terminating due to uncaught exception of type lean::memory_exception: "
+    r"excessive memory consumption detected at '[^'\r\n]+' "
+    r"\(potential solution: increase memory consumption threshold\)\r?$",
+    re.M,
+)
 OUT_OF_MEMORY = re.compile(r"\bout of memory\b", re.I)
+
+
+def lean_memory_limit_diagnostic(diagnostic, code):
+    # On POSIX, Lake reports a child SIGABRT as exit status 134.
+    if code in (134, -signal.SIGABRT) and (match := LEAN_MEMORY_LIMIT_ABORT.search(diagnostic)):
+        return "Lean reached its configured memory limit (-M)\n" + match[0].rstrip("\r")
+    return None
 
 
 def reported_out_of_memory(diagnostic):
@@ -1244,6 +1257,8 @@ class Verifier(VerificationChecks):
                     return ["compiler cgroup reported an OOM kill"], False, usage
                 if code in (137, -getattr(signal, "SIGKILL", 9)):
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
+                if memory_limit := lean_memory_limit_diagnostic(diagnostic, code):
+                    return [memory_limit], False, usage
                 if reported_out_of_memory(diagnostic):
                     # A container kill may not surface as 137; Lean still says so.
                     return ["compiler reported out of memory"], False, usage
@@ -1463,6 +1478,9 @@ class Verifier(VerificationChecks):
                 observed["termination_signal"] = -code
             if timed_out or code == 124:
                 observed["status"] = "TIMEOUT"
+            elif memory_limit := lean_memory_limit_diagnostic(normalized, code):
+                observed["status"] = "RESOURCE_LIMIT"
+                errors.append(memory_limit)
             elif (code in (137, -getattr(signal, "SIGKILL", 9)) or reported_out_of_memory(normalized)):
                 # A cgroup OOM kill inside a container does not always reach the
                 # launcher as 137, so Lean's own message is an equivalent verdict.

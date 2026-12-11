@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import signal
+
 import pytest
 
+import proofmesh.verifier as verifier_module
 from proofmesh.admission import digest, fingerprint, normalize_tier, validate_host_url
 from proofmesh.guard import check_lean_source
 from proofmesh.verifier import Verifier
+
+
+LEAN_MEMORY_ABORT = (
+    "libc++abi: terminating due to uncaught exception of type lean::memory_exception: "
+    "excessive memory consumption detected at 'interpreter' "
+    "(potential solution: increase memory consumption threshold)"
+)
 
 
 def test_guard_accepts_clean_proof_and_rejects_forbidden_constructs():
@@ -31,6 +41,49 @@ def test_mock_verifier_checks_proof_and_template():
 
     tpl = v.verify_template(f"{sig} := by sorry\n", sig, target_module="Conjectures.Demo.Check", allowed_imports=())
     assert tpl.ok
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "diagnostic", "execution_class", "module_status"),
+    [
+        (134, LEAN_MEMORY_ABORT, "RESOURCE_LIMIT", "RESOURCE_LIMIT"),
+        (-signal.SIGABRT, LEAN_MEMORY_ABORT, "RESOURCE_LIMIT", "RESOURCE_LIMIT"),
+        (1, "{path}:2:5: error: " + LEAN_MEMORY_ABORT, "LEAN_DIAG", "COMPILE_FAILED"),
+        (134, "{path}:2:5: error: " + LEAN_MEMORY_ABORT, "ENV_FAULT", "COMPILE_FAILED"),
+        (134, "note: Lean mentioned lean::memory_exception", "ENV_FAULT", "COMPILE_FAILED"),
+        (0, f'{LEAN_MEMORY_ABORT}\n"{verifier_module.LEAN_START_MARKER}" : String', None, "VERIFIED"),
+    ],
+)
+def test_lean_memory_limit_requires_a_runtime_abort(
+    tmp_path, monkeypatch, exit_code, diagnostic, execution_class, module_status
+):
+    def compile_fixture(command, *, output, **_options):
+        output.write(diagnostic.format(path=command[-1]).encode("utf-8") + b"\n")
+        return exit_code, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_fixture)
+    monkeypatch.setattr(verifier_module, "cgroup_v2_memory", lambda: None)
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True,
+                        compile_lock_path=tmp_path / "compiler.lock")
+    sig = "theorem demo : True"
+    result = verifier.verify(f"{sig} := by\n  trivial\n", sig, allow_sorry=True)
+    assert result.execution_class == execution_class
+    assert result.ok == (exit_code == 0)
+
+    observed = {}
+    errors, _, _ = verifier._module_result(diagnostic.format(path="demo.lean"), exit_code, None, (), observed)
+    assert observed["status"] == module_status
+
+    if execution_class == "RESOURCE_LIMIT":
+        receipt = result.receipt()
+        assert "memory limit (-M)" in receipt["diagnostic"]
+        assert LEAN_MEMORY_ABORT in receipt["diagnostic"]
+        assert any("memory limit (-M)" in item for item in errors)
+        assert receipt["retryable"] and not receipt["counts_toward_job_outcome"]
+        assert not receipt["compiler_checked"]
+        assert "compile_cgroup_oom_kill" not in receipt["resource_limits"]
+    elif execution_class == "LEAN_DIAG":
+        assert result.compiler_checked and result.counts_toward_job_outcome
 
 
 def test_admission_url_tier_and_digest_contracts():
