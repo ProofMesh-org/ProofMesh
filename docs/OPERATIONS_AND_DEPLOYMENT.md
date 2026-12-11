@@ -200,6 +200,7 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 ```
 
 - `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_memory_limit`、`tier`、`sandbox_external` 等字段（CLI 参数优先于配置文件）。
+- 可在 `verifier.json` 中持久化调度选项。`classes` 接受由 `SHORT` 和 `LONG` 组成的非空数组或逗号分隔字符串。`reserve_short_slot` 和 `build` 使用 JSON 布尔值，`memory_tier` 可设为 `8g`、`16g` 或 `32g`。启用 `build` 仍需提供 `policy`，显式指定的 `memory_tier` 不得超过 L1 内存上限。
 
 ### Verifier 节点自检与冷静期
 
@@ -345,6 +346,8 @@ proofmesh verifier-worker --url "$BASE" --admission
    启动器使用 Verifier 令牌，默认给本机实例生成随机身份并持久化到 `~/.config/proofmesh/verifier.instance-id`。同机运行多个实例时，用 `--instance-file` 为每个实例指定不同的文件；容器重启时保留各自的文件。需要沿用已有授权时传入原来的 `--worker-id`。节点以 `basic` 档加入。升级到 `heavy` 不再是管理员按 Worker ID 逐个点授权：按成员授予 `trusted_verifier` 角色（或直接用 `--tier heavy --admission` 启动），Worker 领单前自行通过 L2 预检与整题证书探针，Host 只接受绑定该 Worker、基线与 tier 的一次性挑战证据。探针失败或准入窗口过短时，Worker 继续用 `basic` 档验证并定期重试升级；证书权限随会话到期自动失效。
 
    运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --tier heavy --admission --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。证书导出与 L1/L2 走同一个编译域：同一把编译锁、同一组槽位、同样的 `-M`/`-j` 与沙箱，不再裸跑 `run_compiler`。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
+
+Worker 的准入失败日志会区分 Host 挑战、基线核对、L1 编译、L2 预检和证书导出。出现 `RESOURCE_LIMIT` 时检查编译内存和超时配置。Host 挑战编译失败后，Worker 会等待重试并重新获取挑战。
 
 更新策略时以原子替换文件的方式发布新基线，新认领要重新探针。旧的 `images`、`revoked_images`、`advanced_workers`、`image_profiles` 字段在下个大版本前仍被接受，但**已不参与授权**（加载时打 deprecation warning）。镜像由部署方构建，Worker 跑在镜像内，运行期不再需要 Docker socket；有效的旧租约可按原基线收尾。探针基于成员宿主机如实执行这一假设，Host 下发的一次性挑战使其结果不可重放。
 

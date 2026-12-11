@@ -9,7 +9,7 @@ use pm_service::{
             COLD_FALLBACK_TOOLS, DEFAULT_NATIVE_RUST_TOOLS, PLANNER_TOOLS, PROVER_TOOLS,
             RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS, SCOPED_RESEARCH_TOOLS,
         },
-        skeleton::{check_scoped_fragment, validate_module_names},
+        skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source},
         submission_payload_digest, validate_token_usage, McpConfig, McpOutcome, McpService,
         McpSession,
     },
@@ -773,6 +773,35 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
     assert!(check_scoped_fragment("by exact ProofMeshHelpers.foo", "proof_body", false).is_err());
     assert!(check_scoped_fragment("namespace ProofMesh\nend ProofMesh", "helpers", false).is_err());
     assert!(check_scoped_fragment("/- unclosed", "proof_body", false).is_err());
+    // #410 §4 addenda: a `local` modifier anywhere in the command prefix scopes the
+    // instance, and orphan block-comment terminators are rejected like Python does.
+    assert!(check_scoped_fragment(
+        "local noncomputable instance : Inhabited Unit := ⟨()⟩",
+        "helpers",
+        false
+    )
+    .is_ok());
+    assert!(check_scoped_fragment(
+        "noncomputable local instance : Inhabited Unit := ⟨()⟩",
+        "helpers",
+        false
+    )
+    .is_ok());
+    assert!(check_scoped_fragment(
+        "noncomputable instance : Inhabited Unit := ⟨()⟩",
+        "helpers",
+        false
+    )
+    .is_err());
+    assert!(check_scoped_fragment(
+        "local instance : Inhabited Unit := ⟨()⟩\ninstance : Inhabited Foo := ⟨()⟩",
+        "helpers",
+        false
+    )
+    .is_err());
+    assert!(visible_lean_source("a -/ b").is_err());
+    assert!(visible_lean_source("/- ok -/ b").is_ok());
+    assert!(visible_lean_source("-- -/ inside a line comment\nb").is_ok());
 
     // 3. Lean module name validation (`proofmesh/service.py::module_names`).
     assert_eq!(

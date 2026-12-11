@@ -16,7 +16,7 @@ from pathlib import Path
 from .admission import digest
 from .goldbach_contract import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .guard import check_lean_source
-from .verifier import compile_probes, verify_toolchain_baseline
+from .verifier import admission_probe, compile_probes, verify_toolchain_baseline
 
 COMMUNITY_PROBE = "Conjectures.Demo.ProofMeshBaseline"
 # The Host policy now supplies the probe import sets; the Goldbach in-place
@@ -124,10 +124,13 @@ def certificate(verifier, source, module, statement, allowed_imports, *, overlay
 
 
 def probe(verifier, baseline, *, advanced=False):
-    verify_toolchain_baseline(verifier, baseline)
+    with admission_probe("baseline"):
+        verify_toolchain_baseline(verifier, baseline)
     passed = compile_probes(verifier, dict(zip(PROBES, PROBE_IMPORTS, strict=True)))
     if advanced:
         module = "Conjectures.Demo.ProofMeshCertificateProbe"
-        certificate(verifier, f"import Mathlib\n\ntheorem {module} : True := by trivial\n", module, "True", ["Mathlib"])
+        with admission_probe("certificate export"):
+            certificate(verifier, f"import Mathlib\n\ntheorem {module} : True := by trivial\n", module, "True",
+                        ["Mathlib"])
         passed["kproof"] = True
     return passed

@@ -133,6 +133,23 @@ async fn exercise_reclaim_race(pool: &PgPoolHandle, repo: &PgRepositories, compl
         .unwrap();
 }
 
+async fn certificate_snapshot(
+    pool: &PgPoolHandle,
+    task_id: &str,
+    worker_id: &str,
+) -> (String, i32) {
+    sqlx::query_as(
+        "SELECT to_jsonb(c)::text, w.active_jobs
+         FROM certificate_jobs c CROSS JOIN verifier_workers w
+         WHERE c.task_id = $1 AND w.worker_id = $2",
+    )
+    .bind(task_id)
+    .bind(worker_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap()
+}
+
 async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 16,
@@ -296,6 +313,45 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         .unwrap();
     assert_eq!(new_expiry, 300.0);
 
+    // Requeue one attempt, then finish the same job on its next lease.
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: sample_job.job_id.clone(),
+        worker_id: sample_worker.clone(),
+        lease_epoch: sample_job.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Requeue,
+        result_json: None,
+        completion_digest: None,
+        execution_class: Some("ENV_FAULT".into()),
+        retryable: Some(true),
+        counts_toward_job_outcome: Some(false),
+        now: 211.5,
+    })
+    .await
+    .unwrap();
+    let requeued: (String, Option<f64>) =
+        sqlx::query_as("SELECT status, started_at FROM verification_jobs WHERE job_id = $1")
+            .bind(&sample_job.job_id)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(requeued, ("QUEUED".into(), None));
+    let reclaimed = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: sample_worker.clone(),
+            worker_member_id: Some("ada".into()),
+            backend: "lean".into(),
+            kinds: vec!["L1".into()],
+            lease_ttl_seconds: 60.0,
+            now: 212.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.job_id, sample_job.job_id);
+    assert_eq!(reclaimed.lease_epoch, sample_job.lease_epoch + 1);
+    all_claimed[0].1 = reclaimed;
+
     // 3. Connect PgQueueNotifier BEFORE completing jobs to verify cross-connection LISTEN/NOTIFY.
     let mut notifier = PgQueueNotifier::connect(&pool, channel.clone(), Duration::from_millis(80))
         .await
@@ -328,6 +384,22 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         res.unwrap();
     }
 
+    let attempts: Vec<(i32, Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT epoch, finished_at, duration_seconds FROM verification_attempts
+         WHERE job_id = $1 ORDER BY epoch",
+    )
+    .bind(&sample_job.job_id)
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        attempts,
+        [
+            (sample_job.lease_epoch, Some(211.5), Some(11.5)),
+            (sample_job.lease_epoch + 1, Some(220.0), Some(8.0)),
+        ]
+    );
+
     let event = notifier
         .wait_for_event()
         .await
@@ -356,7 +428,8 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         let mut tx = pool.begin_read_write().await.unwrap();
         sqlx::query(
             "INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, expires_at)
-             VALUES ('adm_ok', 'ada', 'worker-0', 'heavy', 'base1', 900.0)",
+             VALUES ('adm_ok', 'ada', 'worker-0', 'heavy', 'base1', 900.0),
+                    ('other-admission', 'ada', 'worker-0', 'heavy', 'base1', 900.0)",
         )
         .execute(&mut *tx)
         .await
@@ -492,26 +565,266 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         .await
         .unwrap()
         .unwrap();
-    let w0_active: i32 =
-        sqlx::query_scalar("SELECT active_jobs FROM verifier_workers WHERE worker_id = 'worker-0'")
+    let claimed = certificate_snapshot(&pool, &cert.task_id, &certificate_claim.worker_id).await;
+    assert_eq!(claimed.1, 2);
+
+    // Complete the same frozen Unicode source returned by the native claim.
+    // The synthetic artifact includes non-UTF-8 bytes to check exact readback.
+    let artifact = b"KPRF\x01\x00\xff\x80test";
+    let artifact_sha256 = "ce9fcb3142ecb21459686b73065c2e80bd63c0c892bcbf2df2212874ab709ced";
+    let dependencies = [CertificateDependency {
+        module: "Demo.Dependency".into(),
+        sha256: "a".repeat(64),
+    }];
+    let receipt = CertificateArtifact {
+        source_sha256: cert.source_sha256,
+        sha256: artifact_sha256.into(),
+        bytes: artifact.to_vec(),
+        dependencies: dependencies.to_vec(),
+    };
+    let completion = CompleteCertificateJobRequest {
+        task_id: cert.task_id,
+        worker_id: certificate_claim.worker_id,
+        lease_epoch: cert.lease_epoch,
+        merge_version: cert.merge_version,
+        admission_token_hash: certificate_claim.worker_admission,
+        outcome: CertificateJobOutcome::Ready(receipt.clone()),
+        now: 310.0,
+    };
+    let heartbeat = HeartbeatCertificateJobRequest {
+        task_id: completion.task_id.clone(),
+        worker_id: completion.worker_id.clone(),
+        lease_epoch: completion.lease_epoch,
+        merge_version: completion.merge_version,
+        admission_token_hash: completion.admission_token_hash.clone(),
+        lease_ttl_seconds: 45.0,
+        now: completion.now,
+    };
+    for (reason, invalid) in [
+        (
+            "stale lease epoch",
+            HeartbeatCertificateJobRequest {
+                lease_epoch: heartbeat.lease_epoch - 1,
+                ..heartbeat.clone()
+            },
+        ),
+        (
+            "expired lease",
+            HeartbeatCertificateJobRequest {
+                now: cert.lease_expires_at,
+                ..heartbeat.clone()
+            },
+        ),
+        (
+            "wrong merge version",
+            HeartbeatCertificateJobRequest {
+                merge_version: heartbeat.merge_version + 1,
+                ..heartbeat.clone()
+            },
+        ),
+        (
+            "missing admission",
+            HeartbeatCertificateJobRequest {
+                admission_token_hash: String::new(),
+                ..heartbeat.clone()
+            },
+        ),
+        (
+            "different active admission",
+            HeartbeatCertificateJobRequest {
+                admission_token_hash: "other-admission".into(),
+                ..heartbeat.clone()
+            },
+        ),
+    ] {
+        assert!(
+            matches!(
+                repo.heartbeat_certificate_job(&invalid).await,
+                Err(DataError::Conflict(_))
+            ),
+            "heartbeat accepted {reason}"
+        );
+        let invalid_completion = CompleteCertificateJobRequest {
+            lease_epoch: invalid.lease_epoch,
+            merge_version: invalid.merge_version,
+            admission_token_hash: invalid.admission_token_hash,
+            now: invalid.now,
+            ..completion.clone()
+        };
+        assert!(
+            matches!(
+                repo.complete_certificate_job(&invalid_completion).await,
+                Err(DataError::Conflict(_))
+            ),
+            "completion accepted {reason}"
+        );
+        assert_eq!(
+            certificate_snapshot(&pool, &completion.task_id, &completion.worker_id).await,
+            claimed,
+            "{reason} changed the certificate row or worker slots"
+        );
+    }
+    let wrong_source = CompleteCertificateJobRequest {
+        outcome: CertificateJobOutcome::Ready(CertificateArtifact {
+            source_sha256: "0".repeat(64),
+            ..receipt
+        }),
+        ..completion.clone()
+    };
+    assert!(matches!(
+        repo.complete_certificate_job(&wrong_source).await,
+        Err(DataError::Conflict(_))
+    ));
+
+    // A lease can expire while renewal or completion waits on a row lock.
+    let mut held = pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT task_id FROM certificate_jobs WHERE task_id = $1 FOR UPDATE")
+        .bind(&completion.task_id)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let before_expiry = cert.lease_expires_at - 0.1;
+    let late_heartbeat = HeartbeatCertificateJobRequest {
+        now: before_expiry,
+        ..heartbeat.clone()
+    };
+    let late_completion = CompleteCertificateJobRequest {
+        now: before_expiry,
+        ..completion.clone()
+    };
+    let (late_heartbeat, late_completion, ()) = tokio::join!(biased;
+        repo.heartbeat_certificate_job(&late_heartbeat),
+        repo.complete_certificate_job(&late_completion),
+        async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            held.rollback().await.unwrap();
+        },
+    );
+    assert!(matches!(late_heartbeat, Err(DataError::Conflict(_))));
+    assert!(matches!(late_completion, Err(DataError::Conflict(_))));
+
+    for (baseline, expiry, tier) in [
+        ("base1", 309.0, "heavy"),
+        ("other-baseline", 900.0, "heavy"),
+        ("base1", 900.0, "basic"),
+    ] {
+        sqlx::query(
+            "UPDATE verifier_admissions SET baseline_id = $1, expires_at = $2, tier = $3
+             WHERE token_hash = 'adm_ok'",
+        )
+        .bind(baseline)
+        .bind(expiry)
+        .bind(tier)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            repo.heartbeat_certificate_job(&heartbeat).await,
+            Err(DataError::Conflict(_))
+        ));
+        assert!(matches!(
+            repo.complete_certificate_job(&completion).await,
+            Err(DataError::Conflict(_))
+        ));
+    }
+    sqlx::query(
+        "UPDATE verifier_admissions SET baseline_id = 'base1', expires_at = 900.0, tier = 'heavy'
+         WHERE token_hash = 'adm_ok'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    // An unchanged epoch and matching request digest are insufficient if the
+    // task was replanned or its source differs from the queued source.
+    sqlx::query("UPDATE tasks SET merged_source = 'changed' WHERE task_id = $1")
+        .bind(&completion.task_id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.heartbeat_certificate_job(&heartbeat).await,
+        Err(DataError::Conflict(_))
+    ));
+    assert!(matches!(
+        repo.complete_certificate_job(&completion).await,
+        Err(DataError::Conflict(_))
+    ));
+    sqlx::query("UPDATE tasks SET merged_source = $1 WHERE task_id = $2")
+        .bind(CERTIFICATE_SOURCE)
+        .bind(&completion.task_id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let pending: bool = sqlx::query_scalar(
+        "SELECT status = 'CLAIMED' AND artifact IS NULL
+                AND artifact_sha256 IS NULL AND dependency_json IS NULL
+         FROM certificate_jobs WHERE task_id = $1",
+    )
+    .bind(&completion.task_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(pending);
+    assert_eq!(
+        certificate_snapshot(&pool, &completion.task_id, &completion.worker_id).await,
+        claimed,
+        "rejected requests changed the certificate row or worker slots"
+    );
+
+    let renewed_expiry = repo.heartbeat_certificate_job(&heartbeat).await.unwrap();
+    let stored_expiry: f64 =
+        sqlx::query_scalar("SELECT lease_expires_at FROM certificate_jobs WHERE task_id = $1")
+            .bind(&completion.task_id)
             .fetch_one(pool.pool())
             .await
             .unwrap();
-    assert_eq!(w0_active, 2);
+    assert_eq!(stored_expiry, renewed_expiry);
+    assert!(renewed_expiry >= heartbeat.now + heartbeat.lease_ttl_seconds);
+    assert_eq!(
+        certificate_snapshot(&pool, &completion.task_id, &completion.worker_id)
+            .await
+            .1,
+        claimed.1
+    );
 
-    repo.complete_certificate_job(&CompleteCertificateJobRequest {
-        task_id: cert.task_id,
-        worker_id: "worker-0".into(),
-        lease_epoch: cert.lease_epoch,
-        ok: true,
-        diagnostic: None,
-        artifact: Some(b"kproof".to_vec()),
-        artifact_sha256: Some("ksha".into()),
-        dependency_json: Some("[]".into()),
-        now: 310.0,
-    })
+    let completion = CompleteCertificateJobRequest {
+        now: cert.lease_expires_at + 1.0,
+        ..completion
+    };
+    repo.complete_certificate_job(&completion).await.unwrap();
+    let persisted: (String, i32, String, Vec<u8>, String, String) = sqlx::query_as(
+        "SELECT status, merge_version, source_sha256, artifact, artifact_sha256, dependency_json
+         FROM certificate_jobs WHERE task_id = $1",
+    )
+    .bind(&completion.task_id)
+    .fetch_one(pool.pool())
     .await
     .unwrap();
+    assert_eq!(persisted.0, "READY");
+    assert_eq!(persisted.1, completion.merge_version);
+    assert_eq!(persisted.2, SOURCE_SHA256);
+    assert_eq!(persisted.3, artifact);
+    assert_eq!(persisted.4, artifact_sha256);
+    assert_eq!(
+        serde_json::from_str::<Vec<CertificateDependency>>(&persisted.5).unwrap(),
+        dependencies
+    );
+    let ready = certificate_snapshot(&pool, &completion.task_id, &completion.worker_id).await;
+    assert_eq!(
+        ready.1, 1,
+        "completion must release exactly one worker slot"
+    );
+    assert!(matches!(
+        repo.complete_certificate_job(&completion).await,
+        Err(DataError::Conflict(_))
+    ));
+    assert_eq!(
+        certificate_snapshot(&pool, &completion.task_id, &completion.worker_id).await,
+        ready,
+        "a repeated receipt changed the ready certificate or worker slots"
+    );
+
     repo.complete_module_build_job(&CompleteModuleBuildJobRequest {
         build_key: build.build_key,
         worker_id: "worker-0".into(),
