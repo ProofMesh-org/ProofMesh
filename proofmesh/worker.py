@@ -661,6 +661,75 @@ class VerifierWorker:
         return self.verifier.verify(job["source"], job["expected_signature"], allow_sorry=job["allow_sorry"],
                                     audit_target=job.get("audit_target"), **kwargs)
 
+    @staticmethod
+    def _job_wire_errors(job):
+        """Return missing or malformed fields before any compiler work starts.
+
+        The Rust queue is versioned independently from the Python Worker.  A
+        partially upgraded Host must therefore produce a retryable transport
+        receipt, rather than letting a direct ``job[...]`` lookup kill a slot
+        thread.  Presence is checked separately from optional values: a
+        present ``target_module`` or ``expected_signature`` may legitimately be
+        ``None`` for jobs whose audit target supplies the frozen declaration.
+        """
+        if not isinstance(job, dict):
+            return ["job must be an object"]
+
+        errors = []
+        required = ["kind", "backend", "source", "allowed_imports"]
+        kind = job.get("kind")
+        if kind in ("L1", "L2"):
+            required.extend(("target_module", "expected_signature"))
+        if kind == "L1":
+            required.append("allow_sorry")
+        elif kind == "AXIOMS":
+            required.append("audit_target")
+        for field in required:
+            if field not in job:
+                errors.append(field)
+
+        if kind not in ("L1", "L2", "AXIOMS"):
+            errors.append("kind")
+        if "backend" in job and job["backend"] not in ("lean", "mock"):
+            errors.append("backend (must be lean or mock)")
+        if "source" in job and not isinstance(job["source"], str):
+            errors.append("source (must be text)")
+        if "allowed_imports" in job and not isinstance(job["allowed_imports"], (list, tuple, set)):
+            errors.append("allowed_imports (must be a list)")
+        for field in ("target_module", "expected_signature"):
+            if field in job and job[field] is not None and not isinstance(job[field], str):
+                errors.append(f"{field} (must be text or null)")
+        if kind == "L1" and "allow_sorry" in job and type(job["allow_sorry"]) is not bool:
+            errors.append("allow_sorry (must be boolean)")
+        if kind == "AXIOMS" and "audit_target" in job and (
+                not isinstance(job["audit_target"], str) or not job["audit_target"].strip()):
+            errors.append("audit_target (must be a non-empty string)")
+
+        # Overlay metadata is optional only when no profile was negotiated.  If
+        # a profile is present, all lists consumed by ``_job_overlays`` must be
+        # on the wire so an old Host cannot silently run without its pins.
+        if job.get("overlay_profile") is not None:
+            for field in ("overlay_modules", "required_imports", "required_modules"):
+                if field not in job:
+                    errors.append(field)
+                elif not isinstance(job[field], (list, tuple, set)):
+                    errors.append(f"{field} (must be a list)")
+        return list(dict.fromkeys(errors))
+
+    def _wire_failure(self, errors):
+        detail = ", ".join(errors)
+        result = VerifyResult.failure(
+            self.verifier.backend,
+            "verification job missing or malformed required field(s): " + detail,
+        )
+        result.execution_class = "TRANSPORT"
+        result.retryable = True
+        result.counts_toward_job_outcome = False
+        result.suggested_action = "Retry after the Host sends a complete verification job."
+        result.failure_stage = "wire"
+        result.failure_source = "worker"
+        return result
+
     def _check_compiler(self, path, environment, identity=None):
         start = time.monotonic()
         l2 = path == "L2"
@@ -979,6 +1048,20 @@ class VerifierWorker:
             return {"ok": False, "diagnostic": (str(exc) or type(exc).__name__).encode()[:8192].decode(errors="ignore")}
 
     def _verification_result(self, job):
+        if errors := self._job_wire_errors(job):
+            result = self._wire_failure(errors)
+            is_wire_object = isinstance(job, dict)
+            payload = result.receipt(provenance=(
+                is_wire_object and job.get("supports_failure_provenance", False)
+            ))
+            if not is_wire_object or not job.get("supports_phase_timings"):
+                for field in RESULT_TIMING_FIELDS:
+                    del payload[field]
+            if not is_wire_object or not job.get("supports_execution_classes"):
+                for field in RESULT_EXECUTION_FIELDS:
+                    payload.pop(field, None)
+            return {"result": payload, "environment_fingerprint": None,
+                    "environment_verified": False}
         memory = sample_memory() if self.verifier.backend == "lean" else None
         confirmed = None
         try:

@@ -16,7 +16,7 @@ import pytest
 import proofmesh.admission as admission_module
 import proofmesh.goldbach_sync as goldbach_sync_module
 import proofmesh.worker as worker_module
-from proofmesh.worker import read_token_file, request_host_json
+from proofmesh.worker import read_token_file, request_host_json, VerifierWorker
 from proofmesh.worker_version import WORKER_PROTOCOL
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,6 +108,69 @@ def test_worker_token_file_and_url_validation(tmp_path):
 
     with pytest.raises(ValueError, match="http"):
         request_host_json("ftp://example.invalid", "secret", "/api/verifiers/admission")
+
+
+def test_worker_rejects_incomplete_verification_wire_before_execution():
+    missing_imports = {
+        "kind": "L1",
+        "backend": "mock",
+        "source": "theorem goal : True := by trivial\n",
+        "target_module": None,
+        "expected_signature": "theorem goal : True",
+        "allow_sorry": False,
+    }
+    assert VerifierWorker._job_wire_errors(missing_imports) == ["allowed_imports"]
+
+    missing_axiom_target = {
+        "kind": "AXIOMS",
+        "backend": "lean",
+        "source": "theorem goal : True := by trivial\n",
+        "allowed_imports": [],
+    }
+    assert VerifierWorker._job_wire_errors(missing_axiom_target) == ["audit_target"]
+
+    malformed_source = {
+        **missing_imports,
+        "allowed_imports": [],
+        "source": None,
+        "backend": "unknown",
+    }
+    assert VerifierWorker._job_wire_errors(malformed_source) == [
+        "backend (must be lean or mock)",
+        "source (must be text)",
+    ]
+
+
+def test_worker_incomplete_wire_returns_retryable_transport_receipt():
+    worker = object.__new__(VerifierWorker)
+    worker.verifier = type("VerifierStub", (), {"backend": "mock"})()
+    job = {
+        "kind": "L1",
+        "backend": "mock",
+        "source": "theorem goal : True := by trivial\n",
+        "target_module": None,
+        "expected_signature": "theorem goal : True",
+        "allow_sorry": False,
+        "supports_failure_provenance": True,
+        "supports_execution_classes": True,
+    }
+    completion = worker._verification_result(job)
+    result = completion["result"]
+    assert result["execution_class"] == "TRANSPORT"
+    assert result["retryable"] is True
+    assert result["counts_toward_job_outcome"] is False
+    assert result["compiler_checked"] is False
+    assert "allowed_imports" in result["diagnostic"]
+
+
+def test_worker_non_object_wire_returns_retryable_transport_receipt():
+    worker = object.__new__(VerifierWorker)
+    worker.verifier = type("VerifierStub", (), {"backend": "mock"})()
+    completion = worker._verification_result(None)
+    result = completion["result"]
+    assert result["ok"] is False
+    assert result["compiler_checked"] is False
+    assert "job must be an object" in result["diagnostic"]
 
 
 def test_repo_gates_rust_layers_and_verifier_image():
