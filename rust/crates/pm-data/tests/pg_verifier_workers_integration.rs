@@ -97,6 +97,30 @@ async fn postgres_verifier_worker_repository_contract() {
     assert_eq!(rec.hardware_at, Some(now));
     assert!(rec.trusted);
 
+    // Invalid hardware (a NUL in a whitelisted text field) is omitted before
+    // JSONB binding: the heartbeat advances while the last valid sample remains.
+    let bad_hardware = repo
+        .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
+            worker_id: "w-pg-1".into(),
+            member_id: Some("alice".into()),
+            trusted: true,
+            backend: "lean".into(),
+            worker_version: "2.14.0".into(),
+            max_concurrency: 4,
+            active_jobs: 1,
+            memory_tier: "16g".into(),
+            available_memory_bytes: Some(15_000_000_000),
+            capabilities_json: r#"{"protocol_version":2}"#.into(),
+            hardware: None,
+            hardware_at: None,
+            now: now + 1.0,
+        })
+        .await
+        .expect("invalid hardware must not fail heartbeat");
+    assert_eq!(bad_hardware.last_heartbeat_at, now + 1.0);
+    assert_eq!(bad_hardware.hardware.as_ref().unwrap()["cpu"]["model"], "EPYC");
+    assert_eq!(bad_hardware.hardware_at, Some(now));
+
     let hijack = repo
         .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
             worker_id: "w-pg-1".into(),

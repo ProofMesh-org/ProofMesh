@@ -18,6 +18,9 @@ pub struct SanitizedHardware {
 
 fn text(value: Option<&Value>, max_chars: usize) -> Option<String> {
     let raw = value?.as_str()?;
+    if raw.contains('\0') {
+        return None;
+    }
     Some(raw.chars().take(max_chars).collect())
 }
 
@@ -229,6 +232,10 @@ mod tests {
             },
             |raw: &mut Value| raw["disk"]["free_bytes"] = json!(-1),
             |raw: &mut Value| raw["system"]["os"] = json!(42),
+            |raw: &mut Value| raw["cpu"]["model"] = json!("unsafe\0cpu"),
+            |raw: &mut Value| raw["cpu"]["arch"] = json!("bad\0arch"),
+            |raw: &mut Value| raw["system"]["kernel"] = json!("bad\0kernel"),
+            |raw: &mut Value| raw["system"]["os"] = json!("bad\0os"),
             |raw: &mut Value| raw["cpu_throttle"] = json!({"nr_throttled": 1}),
         ] {
             let mut raw = sample();

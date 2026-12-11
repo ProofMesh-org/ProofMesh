@@ -163,6 +163,21 @@ async fn heartbeat_sanitizes_hardware_and_preserves_last_sample() {
         .expect("malformed hardware must not fail heartbeat");
     let stored = repo.get_worker("w-hw", now + 2.0).await.unwrap().unwrap();
     assert_eq!(stored.hardware_at, Some(4_900.0));
+
+    // JSON can represent U+0000 in a string, but PostgreSQL JSONB cannot.
+    // Reject the complete sample before persistence while accepting heartbeat.
+    let nul = heartbeat_req(
+        "w-hw",
+        "2.14.0",
+        r#"{"protocol_version":2,"hardware":{"collected_at":4999.0,"cpu":{"model":"bad\\u0000cpu","arch":"x86_64","logical_cores":2},"memory":{"total_bytes":1024},"disk":{"total_bytes":1024,"free_bytes":1024},"system":{"kernel":"6.8","os":"Linux"}}}"#,
+    );
+    svc.record_heartbeat(&alice, &nul, now + 3.0)
+        .await
+        .expect("NUL hardware must not fail heartbeat");
+    let stored = repo.get_worker("w-hw", now + 3.0).await.unwrap().unwrap();
+    assert_eq!(stored.last_heartbeat_at, now + 3.0);
+    assert_eq!(stored.hardware_at, Some(4_900.0));
+    assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
 }
 
 #[tokio::test]
