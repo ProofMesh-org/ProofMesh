@@ -27,7 +27,7 @@ git tag verifier-image-v1-YYYYMMDD.N
 git push origin verifier-image-v1-YYYYMMDD.N
 ```
 
-工作流固定同一个 Goldbach 提交，用原生 amd64 和 arm64 runner 构建 basic 镜像，再设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。首次发布后在 GHCR 将包可见性设为 Public，并在没有 GHCR 登录信息的机器上验收：
+工作流固定同一个 Goldbach 提交，用原生 amd64 和 arm64 runner 构建 Lean + Mathlib L1 参与者镜像，断网编译 `Nat.prime_two` 后再设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。首次发布后在 GHCR 将包可见性设为 Public，并在没有 GHCR 登录信息的机器上验收：
 
 ```sh
 docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
