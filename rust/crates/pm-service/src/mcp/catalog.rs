@@ -126,7 +126,8 @@ pub const COLD_FALLBACK_TOOLS: &[&str] = &[
     "resolve_exploration",
 ];
 
-/// 14 high-frequency Phase 3 proof/collaboration tools natively executed by Rust `McpService`.
+/// 18 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
+/// executed by Rust `McpService`.
 ///
 /// NOTE: `submit_skeleton` and `submit_refinement` intentionally remain routed to
 /// `McpToolRoute::FallbackPython` by default until Lean L1 glue verification, static
@@ -147,6 +148,10 @@ pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "post_note",
     "list_notes",
     "report_presence",
+    "get_task_overview",
+    "get_allowed_import_signatures",
+    "search_task_imports",
+    "search_toolkit_catalog",
 ];
 
 pub const FAILURE_CLASSES: &[&str] = &[

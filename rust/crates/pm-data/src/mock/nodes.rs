@@ -5,7 +5,7 @@ use crate::repo::{
     is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
     is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
 };
-use crate::{DataError, NodeWriteRepository};
+use crate::{DataError, McpReadRepository, NodeWriteRepository};
 use async_trait::async_trait;
 use pm_domain::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,22 +16,46 @@ const PAUSED_TAG: &str = "goldbach:catalogue-paused";
 #[derive(Debug, Clone)]
 pub struct MockProofTask {
     pub task_id: String,
+    pub module_name: String,
     pub status: String,
+    pub backend: String,
+    pub owner_planner: Option<String>,
+    pub co_planners: Vec<String>,
     pub dispatch_enabled: bool,
     pub priority: i32,
     pub merge_version: i32,
     pub tags: Vec<String>,
+    pub frozen_statement: String,
+    pub imports: Vec<String>,
+    pub allowed_imports: Vec<String>,
+    pub trusted_module_versions: String,
+    pub shared_prelude: String,
+    pub overlay_pins: String,
+    pub merged_source: Option<String>,
+    pub merge_error: Option<String>,
 }
 
 impl Default for MockProofTask {
     fn default() -> Self {
         Self {
             task_id: String::new(),
+            module_name: String::new(),
             status: "ACTIVE".into(),
+            backend: "lean".into(),
+            owner_planner: None,
+            co_planners: Vec::new(),
             dispatch_enabled: true,
             priority: 10,
             merge_version: 0,
             tags: Vec::new(),
+            frozen_statement: "True".into(),
+            imports: Vec::new(),
+            allowed_imports: Vec::new(),
+            trusted_module_versions: "{}".into(),
+            shared_prelude: String::new(),
+            overlay_pins: "{}".into(),
+            merged_source: None,
+            merge_error: None,
         }
     }
 }
@@ -60,6 +84,9 @@ pub struct MockProofNode {
     pub min_tier: Option<String>,
     pub preferred_tier: Option<String>,
     pub seq: i64,
+    pub hypothesis_changes: Option<String>,
+    pub has_assembly_body: Option<bool>,
+    pub has_glue: Option<bool>,
 }
 
 impl Default for MockProofNode {
@@ -87,6 +114,9 @@ impl Default for MockProofNode {
             min_tier: None,
             preferred_tier: None,
             seq: 0,
+            hypothesis_changes: None,
+            has_assembly_body: None,
+            has_glue: None,
         }
     }
 }
@@ -121,6 +151,10 @@ pub struct MockNodeWriteState {
     pub notes: Vec<TaskNoteRecord>,
     pub presence: BTreeMap<String, ReportPresenceRequest>,
     pub failures: Vec<(i64, ReportFailureRequest)>,
+    pub failure_aggregates: Vec<(String, OverviewFailureAggregateRecord)>,
+    pub pending_proposals: Vec<OverviewProposalRecord>,
+    pub negative_cache_entries: Vec<OverviewNegativeCacheRecord>,
+    pub exploration_settings: BTreeMap<String, OverviewExplorationSettings>,
     pub next_note_id: i64,
     pub next_failure_id: i64,
     pub next_job_seq: u64,
@@ -1428,6 +1462,206 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 state.receipts.insert(key, (digest.clone(), encoded));
             }
             Ok(out)
+        })
+    }
+}
+
+#[async_trait]
+impl McpReadRepository for MockNodeWriteRepo {
+    async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError> {
+        self.with_state(|state| {
+            Ok(state.tasks.get(task_id).map(|t| TaskScopeRecord {
+                task_id: t.task_id.clone(),
+                module_name: if t.module_name.is_empty() {
+                    format!("Task_{}", t.task_id)
+                } else {
+                    t.module_name.clone()
+                },
+                status: t.status.clone(),
+                backend: t.backend.clone(),
+                priority: t.priority,
+                tags: t.tags.clone(),
+                dispatch_enabled: t.dispatch_enabled,
+                allowed_imports: t.allowed_imports.clone(),
+                trusted_module_versions: t.trusted_module_versions.clone(),
+                overlay_pins: t.overlay_pins.clone(),
+            }))
+        })
+    }
+
+    async fn get_task_overview_bundle(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Option<TaskOverviewBundle>, DataError> {
+        self.with_state(|state| {
+            let Some(t) = state.tasks.get(task_id) else {
+                return Ok(None);
+            };
+            let task = TaskRecord {
+                task_id: t.task_id.clone(),
+                module_name: if t.module_name.is_empty() {
+                    format!("Task_{}", t.task_id)
+                } else {
+                    t.module_name.clone()
+                },
+                status: t.status.clone(),
+                backend: t.backend.clone(),
+                owner_planner: t.owner_planner.clone(),
+                co_planners: t.co_planners.clone(),
+                priority: t.priority,
+                tags: t.tags.clone(),
+                dispatch_enabled: t.dispatch_enabled,
+                frozen_statement: t.frozen_statement.clone(),
+                imports: t.imports.clone(),
+                merged_source: t.merged_source.clone(),
+                merge_error: t.merge_error.clone(),
+                merge_version: t.merge_version,
+                allowed_imports: t.allowed_imports.clone(),
+                trusted_module_versions: t.trusted_module_versions.clone(),
+                shared_prelude: t.shared_prelude.clone(),
+                overlay_pins: t.overlay_pins.clone(),
+            };
+            let mut task_nodes: Vec<&MockProofNode> = state
+                .nodes
+                .values()
+                .filter(|n| n.task_id == task_id)
+                .collect();
+            task_nodes.sort_by_key(|n| n.seq);
+            let nodes: Vec<OverviewNodeRecord> = task_nodes
+                .into_iter()
+                .map(|n| {
+                    let expired =
+                        n.status == "LEASED" && n.lease_expires_at.is_some_and(|exp| exp <= now);
+                    OverviewNodeRecord {
+                        node_id: n.node_id.clone(),
+                        parent_node_id: n.parent_node_id.clone(),
+                        status: if expired {
+                            "OPEN".into()
+                        } else {
+                            n.status.clone()
+                        },
+                        statement: n.statement.clone(),
+                        imports: n.imports.clone(),
+                        depends_on: n.depends_on.clone(),
+                        version: n.version,
+                        replan_count: 0,
+                        dispatch_paused: n.dispatch_paused,
+                        pause_reason: String::new(),
+                        pause_category: String::new(),
+                        has_glue: n.has_glue.unwrap_or(n.status == "DECOMPOSED"),
+                        difficulty: n.difficulty.clone(),
+                        min_tier: n.min_tier.clone(),
+                        preferred_tier: n.preferred_tier.clone(),
+                        claimed_by: n.claimed_by.clone(),
+                        lease_expires_at: n.lease_expires_at,
+                        contributor: None,
+                        model_id: "unknown".into(),
+                        model_family: None,
+                        harness: None,
+                        harness_version: "unknown".into(),
+                        planner_guidance: n.planner_guidance.clone(),
+                        hypothesis_changes: n.hypothesis_changes.clone(),
+                        has_assembly_body: n
+                            .has_assembly_body
+                            .unwrap_or(matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED")),
+                    }
+                })
+                .collect();
+
+            let shared_edges: Vec<(String, String)> = state
+                .shared_edges
+                .iter()
+                .filter(|(tid, _, _)| tid == task_id)
+                .map(|(_, p, c)| (p.clone(), c.clone()))
+                .collect();
+
+            let mut recent_notes: Vec<TaskNoteRecord> = state
+                .notes
+                .iter()
+                .filter(|n| n.task_id == task_id)
+                .cloned()
+                .collect();
+            recent_notes.sort_by_key(|n| n.note_id);
+            if recent_notes.len() > 20 {
+                let start = recent_notes.len() - 20;
+                recent_notes = recent_notes.split_off(start);
+            }
+
+            let mut failure_counts: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+            for (fid, f) in &state.failures {
+                let Some(node) = state.nodes.get(&f.node_id) else {
+                    continue;
+                };
+                if node.task_id != task_id {
+                    continue;
+                }
+                let is_open = node.status == "OPEN"
+                    || (node.status == "LEASED"
+                        && node.lease_expires_at.is_some_and(|exp| exp <= now));
+                if !is_open || f.expected_version.is_some_and(|v| v != node.version) {
+                    continue;
+                }
+                let entry = failure_counts
+                    .entry((node.node_id.clone(), f.failure_class.clone()))
+                    .or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.max(*fid);
+            }
+            let failure_history = failure_counts
+                .into_iter()
+                .map(
+                    |((node_id, failure_class), (count, latest_id))| TaskFailureClassRecord {
+                        node_id,
+                        failure_class,
+                        count,
+                        latest_id,
+                    },
+                )
+                .collect();
+
+            let focus_paused = state.notes.iter().any(|n| {
+                n.task_id == task_id && n.author_role == "host" && n.kind == "goldbach_focus_paused"
+            });
+
+            let failure_aggregates: Vec<OverviewFailureAggregateRecord> = state
+                .failure_aggregates
+                .iter()
+                .filter(|(tid, _)| tid == task_id)
+                .map(|(_, agg)| agg.clone())
+                .collect();
+            let pending_proposals: Vec<OverviewProposalRecord> = state
+                .pending_proposals
+                .iter()
+                .filter(|p| p.task_id == task_id && p.status == "PENDING")
+                .cloned()
+                .collect();
+            let task_node_versions: BTreeMap<&str, i32> = state
+                .nodes
+                .values()
+                .filter(|n| n.task_id == task_id)
+                .map(|n| (n.node_id.as_str(), n.version))
+                .collect();
+            let mut negative_cache: Vec<OverviewNegativeCacheRecord> = state
+                .negative_cache_entries
+                .iter()
+                .filter(|c| task_node_versions.get(c.node_id.as_str()) == Some(&c.version))
+                .cloned()
+                .collect();
+            negative_cache.sort_by_key(|a| std::cmp::Reverse(a.id));
+
+            Ok(Some(TaskOverviewBundle {
+                task,
+                nodes,
+                shared_edges,
+                recent_notes,
+                failure_history,
+                failure_aggregates,
+                pending_proposals,
+                negative_cache,
+                focus_paused,
+                exploration: state.exploration_settings.get(task_id).cloned(),
+            }))
         })
     }
 }

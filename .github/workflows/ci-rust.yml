@@ -5,6 +5,7 @@ on:
     paths:
       - 'rust/**'
       - 'scripts/check_rust_layers.py'
+      - 'scripts/export_pg_schema_bundle.py'
       - 'scripts/check_summary_compat.py'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'rust/**'
       - 'scripts/check_rust_layers.py'
+      - 'scripts/export_pg_schema_bundle.py'
       - 'scripts/check_summary_compat.py'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
@@ -61,6 +63,8 @@ jobs:
           python-version: '3.11'
       - name: Install Python PG bootstrap driver
         run: python3 -m pip install "psycopg[binary]"
+      - name: Check committed PostgreSQL schema bundle
+        run: python3 scripts/export_pg_schema_bundle.py --check
       - name: Enforce 3-layer crate & import boundaries
         run: |
           python3 scripts/check_rust_layers.py

@@ -23,12 +23,50 @@ pm-host  (composition root: config, pool wiring, DI, graceful shutdown)
 ## Verification Commands
 
 ```bash
+python3 scripts/export_pg_schema_bundle.py --check
 python3 scripts/check_rust_layers.py
 python3 scripts/check_rust_layers.py --self-test
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --workspace
 ```
+
+## Schema Migrations
+
+`pm-host` embeds a JSON snapshot of the Python PostgreSQL schema and ordered
+migrations at compile time (`crates/pm-data/src/schema_bundle.json`). The file
+is generated from `proofmesh/schema`, `proofmesh/broadcasts`,
+`proofmesh/pg.py`, `proofmesh/db.py` and `proofmesh/migrations.py`; never edit
+it by hand. After changing any of those sources, run:
+
+```bash
+python3 scripts/export_pg_schema_bundle.py
+```
+
+CI runs `python3 scripts/export_pg_schema_bundle.py --check` and fails when the
+committed bundle is stale.
+
+Normal `pm-host` startup **does not** run migrations. Apply them explicitly
+before switching a deployment to the new binary:
+
+```bash
+pm-host --migrate          # or: pm-host migrate
+```
+
+The migration command reads `PROOFMESH_DATABASE_URL` (falling back to
+`DATABASE_URL`) plus the PostgreSQL pool variables below. It bootstraps an
+empty schema directly to the current shape, applies missing ordered migrations,
+adopts legacy rows that predate checksums, and is a no-op when everything is
+already recorded. The whole run is one transaction under the same
+`schema_migrations` advisory lock as the Python Host, so concurrent migrators
+serialize.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Migrations applied or already up to date (no-op) |
+| `2` | Migration drift: an applied migration was edited or renamed |
+| `3` | Database connection failure |
+| `1` | Any other SQL or configuration error |
 
 ## Running the Host
 

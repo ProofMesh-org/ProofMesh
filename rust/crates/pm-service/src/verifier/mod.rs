@@ -494,6 +494,8 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     "diagnostic": input.report.diagnostic,
                     "lean_error_digest": input.report.lean_error_digest,
                     "verifiable_fact": input.report.verifiable_fact,
+                    "artifact_sha256": input.report.artifact_sha256,
+                    "resource_limits": input.report.resource_limits,
                     "execution_class": classified.execution_class.map(ExecutionClass::as_str),
                     "retryable": classified.retryable,
                     "counts_toward_job_outcome": classified.counts_toward_job_outcome,

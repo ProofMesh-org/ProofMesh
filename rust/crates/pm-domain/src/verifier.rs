@@ -334,6 +334,8 @@ pub struct VerifyResultReport {
     pub execution_class: Option<String>,
     pub compile_cgroup_oom_kill: bool,
     pub result_json: Option<String>,
+    pub artifact_sha256: Option<String>,
+    pub resource_limits: Option<serde_json::Map<String, serde_json::Value>>,
     pub completion_digest: Option<String>,
 }
 

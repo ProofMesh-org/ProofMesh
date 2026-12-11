@@ -83,6 +83,8 @@ pub struct HostConfig {
     pub worker_stale_window: Duration,
     pub job_lease_ttl: Duration,
     pub mcp_fallback_all: bool,
+    pub signature_index: Option<std::path::PathBuf>,
+    pub toolkit_catalog: Option<std::path::PathBuf>,
     pub mcp_lease_ttl: Duration,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
@@ -231,9 +233,20 @@ impl HostConfig {
             // upstream still cannot hold a connection forever.
             None => Some(DEFAULT_FALLBACK_TIMEOUT),
         };
-        let pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
+        let rust_pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        let legacy_pg_schema = lookup("PROOFMESH_DB_SCHEMA")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let (Some(rust), Some(legacy)) = (&rust_pg_schema, &legacy_pg_schema) {
+            if rust != legacy {
+                return Err(format!(
+                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
+                ));
+            }
+        }
+        let pg_schema = rust_pg_schema.or(legacy_pg_schema);
         let pg_max_connections = match lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS") {
             Some(raw) => raw.trim().parse::<u32>().map_err(|error| {
                 format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
@@ -451,6 +464,8 @@ impl HostConfig {
             worker_stale_window: Duration::from_secs(worker_stale_secs),
             job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
             mcp_fallback_all,
+            signature_index: lookup("PROOFMESH_IMPORT_SIGNATURE_INDEX").map(Into::into),
+            toolkit_catalog: lookup("PROOFMESH_TOOLKIT_CATALOG").map(Into::into),
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             max_active_leases_per_member,
             planner_can_create_tasks,
