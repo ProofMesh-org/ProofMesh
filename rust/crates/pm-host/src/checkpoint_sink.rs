@@ -19,8 +19,8 @@ use pm_domain::checkpoint::{
 use serde_json::Value;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id};
-use tracing::subscriber::Interest;
 use tracing::{Event, Subscriber};
+use tracing_subscriber::filter::{filter_fn, FilterFn};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
@@ -168,6 +168,17 @@ impl CheckpointLayer {
         })
     }
 
+    /// Returns a per-layer filter so `CheckpointLayer` only inspects spans and
+    /// `pm_checkpoint` events without globally suppressing sibling layers such
+    /// as `tracing_subscriber::fmt::layer()`.
+    pub fn layer_filter(
+        enabled: bool,
+    ) -> FilterFn<impl Fn(&tracing::Metadata<'_>) -> bool + Clone> {
+        filter_fn(move |metadata| {
+            enabled && (metadata.is_span() || metadata.target() == CHECKPOINT_TARGET)
+        })
+    }
+
     fn enrich_line(&self, raw_json: &str, span_request_id: Option<&str>) -> String {
         let Ok(mut val) = serde_json::from_str::<Value>(raw_json) else {
             return redact_checkpoint_text(raw_json);
@@ -199,24 +210,6 @@ impl<S> Layer<S> for CheckpointLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> Interest {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return Interest::never();
-        }
-        if metadata.target() == CHECKPOINT_TARGET || metadata.is_span() {
-            Interest::always()
-        } else {
-            Interest::never()
-        }
-    }
-
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return false;
-        }
-        metadata.is_span() || metadata.target() == CHECKPOINT_TARGET
-    }
-
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
@@ -302,6 +295,102 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "slow_stage"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CaptureTargetsLayer {
+        targets: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S: Subscriber> Layer<S> for CaptureTargetsLayer {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            if let Ok(mut guard) = self.targets.lock() {
+                guard.push(event.metadata().target().to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn sibling_layer_receives_normal_logs_when_checkpoint_disabled_and_enabled() {
+        use tracing_subscriber::EnvFilter;
+
+        let make_env_filter = || {
+            let mut f = EnvFilter::new("info");
+            f = f.add_directive(format!("{CHECKPOINT_TARGET}=off").parse().unwrap());
+            f
+        };
+
+        // 1) Disabled mode: normal INFO logs must still pass through sibling layer,
+        //    while checkpoint events are dropped by both layers.
+        let disabled_targets = Arc::new(Mutex::new(Vec::new()));
+        let disabled_cfg = CheckpointSinkConfig {
+            enabled: false,
+            path: None,
+            slow_ms: 250.0,
+        };
+        let disabled_cp = CheckpointLayer::from_config(&disabled_cfg).expect("layer");
+        let disabled_sub = tracing_subscriber::registry()
+            .with(
+                CaptureTargetsLayer {
+                    targets: disabled_targets.clone(),
+                }
+                .with_filter(make_env_filter()),
+            )
+            .with(disabled_cp.with_filter(CheckpointLayer::layer_filter(disabled_cfg.enabled)));
+
+        tracing::subscriber::with_default(disabled_sub, || {
+            tracing::info!(target: "pm_host", "pm-host listening");
+            let ev = CheckpointEvent::new("host", "prover_mcp", "disabled.test")
+                .outcome(CheckpointOutcome::Ok);
+            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+        });
+
+        let captured = disabled_targets.lock().unwrap().clone();
+        assert_eq!(captured, vec!["pm_host".to_string()]);
+
+        // 2) Enabled mode: sibling layer STILL receives normal INFO logs (and NOT
+        //    pm_checkpoint), while CheckpointLayer captures enriched checkpoint JSONL.
+        let dir = std::env::temp_dir().join(format!(
+            "pm-cp-sibling-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("checkpoints.jsonl");
+        let enabled_targets = Arc::new(Mutex::new(Vec::new()));
+        let enabled_cfg = CheckpointSinkConfig {
+            enabled: true,
+            path: Some(path.clone()),
+            slow_ms: 250.0,
+        };
+        let enabled_cp = CheckpointLayer::from_config(&enabled_cfg).expect("layer");
+        let enabled_sub = tracing_subscriber::registry()
+            .with(
+                CaptureTargetsLayer {
+                    targets: enabled_targets.clone(),
+                }
+                .with_filter(make_env_filter()),
+            )
+            .with(enabled_cp.with_filter(CheckpointLayer::layer_filter(enabled_cfg.enabled)));
+
+        tracing::subscriber::with_default(enabled_sub, || {
+            let span = tracing::info_span!("pm_req", request_id = "pm-sibling-req-7");
+            let _enter = span.enter();
+            tracing::info!(target: "pm_host", "pm-host listening");
+            let ev = CheckpointEvent::new("host", "prover_mcp", "enabled.test")
+                .outcome(CheckpointOutcome::Ok);
+            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+        });
+
+        let captured_enabled = enabled_targets.lock().unwrap().clone();
+        assert_eq!(captured_enabled, vec!["pm_host".to_string()]);
+
+        let text = std::fs::read_to_string(&path).expect("read jsonl");
+        let parsed: Value = serde_json::from_str(text.trim()).expect("parse jsonl");
+        assert_eq!(parsed["schema"], "pm.checkpoint.v1");
+        assert_eq!(parsed["stage"], "enabled.test");
+        assert_eq!(parsed["request_id"], "pm-sibling-req-7");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
