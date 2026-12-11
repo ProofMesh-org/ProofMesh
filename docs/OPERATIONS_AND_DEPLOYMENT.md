@@ -143,27 +143,16 @@ proofmesh live --db "$PROOFMESH_DATABASE_URL" --json     # 离线快照
 
 ## 两档自由组合邀请与令牌治理
 
-管理员登录 `/admin#invite` 或通过 CLI，只需签发**两类邀请码**（免重启立即生效）：
+在同一团队的 Web 入口使用已获授权的管理员身份登录，打开 `/admin#invite` 签发邀请码。可选**两类邀请码**，签发后即时生效：
 
 1. **无 Planner 权限（`prover`）**：成员兑换时可自由勾选 `Prover`、`Verifier` 或 `Prover + Verifier`。勾选 `Verifier` 默认签发低信任 `draft_verifier`（仅能验证本人草稿，防陌生人伪造集群严格结果）；管理员可在后台「成员令牌列表」一键点击 **「设为可信算力」** 将信得过的节点即时升为 `trusted_verifier`（或随时「取消可信」）。
 2. **有 Planner 权限（`planner`）**：成员兑换时可自由组合 `Planner`、`Prover`、`Verifier`；勾选 `Verifier` 同样只签发低信任 `draft_verifier`，`trusted_verifier` 必须由管理员在「成员令牌列表」显式授予。
 
-```sh
-proofmesh invite create --url "$PROOFMESH_URL" --role prover --max-uses 20
-proofmesh invite create --url "$PROOFMESH_URL" --role planner --max-uses 5
-proofmesh invite list --url "$PROOFMESH_URL"
-proofmesh invite revoke "$INVITE_ID" --url "$PROOFMESH_URL"
-proofmesh tokens list --url "$PROOFMESH_URL"
-proofmesh tokens trust "$TOKEN_ID" --url "$PROOFMESH_URL"     # 一键设为可信算力
-proofmesh tokens untrust "$TOKEN_ID" --url "$PROOFMESH_URL"   # 降回草稿验证器
-proofmesh tokens revoke "$TOKEN_ID" --url "$PROOFMESH_URL"    # 立即吊销并释放活跃租约
-```
-
-- 通过团队的 HTTPS Web 入口分享 `/join#invite?code=…&scope=…`。邀请表单由 proofmesh-web 提供，按 Host 的 verifier 模式显示 Verifier 选项。使用 GitHub 的团队通过安装向导授权设备。
+- 自动化使用管理 HTTP API。经认证后，`GET /api/admin/invites` 列出邀请，`POST /api/admin/invites` 签发邀请，`POST /api/admin/invites/<id>/revoke` 撤销邀请。`GET /api/admin/tokens` 列出成员令牌，`POST /api/admin/tokens/<id>/revoke` 撤销令牌，`POST /api/admin/tokens/<id>/trust` 通过 JSON 字段 `trusted` 设置或取消算力信任。授权条件见[自助邀请与动态身份](ARCHITECTURE.md#自助邀请与动态身份)，路径登记见[接口契约](INTERFACE_CONTRACT.md#23-管理admin)。
+- 通过私密渠道发送团队 HTTPS 邀请链接 `/join#invite?code=…&scope=…`。启用 GitHub 登录的团队，新成员登录后在 `/account` 使用团队邀请码加入，再运行发行版 Client 安装向导完成设备授权。旧版 `POST /api/invites/redeem` 适用于旧令牌迁移前的自助兑换；Host 开始迁移后停用。
 - 邀请码不再授予可信算力：兑换时请求 `trusted_verifier` 会被拒绝（`invite does not grant requested role`）。已签发的 `trusted_verifier` 令牌继续按可信算力工作，管理员可随时用 `tokens untrust` 降级。
 - 成员 ID 限制为 1–32 位 ASCII 字母/数字/点/下划线/连字符，忽略大小写永久保留（吊销后仍保留）。
 - 受邀 Planner 建题与后续调优的 priority 默认最高为 80；Host 可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100。Admin 不受此上限限制，仍可设 1–100。
-- 上述命令也支持 `--db "$PROOFMESH_DATABASE_URL"` 直接操作数据库；离线读取前需先由 Host 建表。
 
 ## L1 验证沙箱与公理审计
 
