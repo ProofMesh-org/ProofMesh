@@ -106,13 +106,107 @@ async fn retire(db: &mut PgConnection, id: &str, prior: &str, at: f64) -> Result
     Ok(())
 }
 
+const ROTATION: &str = "goldbach_host_priority_rotation";
+
+/// A read-only choice of tasks. Dropping this value leaves both cursors unchanged.
+pub struct Batch {
+    checkpoint: Checkpoint,
+    ids: Vec<String>,
+    rotation: Option<String>,
+}
+impl Batch {
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+    /// Keep the highest-ranked tasks and reserve the final slot for a cyclic
+    /// scan in task ID order. The cursor survives removal of the previous ID.
+    pub async fn plan(pool: &PgPoolHandle, now: f64, limit: u16) -> Result<Self, DataError> {
+        let mut tx = pool.begin_read_only().await?;
+        let checkpoint = Checkpoint::load(&mut tx, Source::Host).await?;
+        if now < checkpoint.progress.retry_after {
+            return Err(DataError::Conflict("priority sync deferred".into()));
+        }
+        let ranked = super::priority_tasks(&mut tx, now, limit).await?;
+        let mut ids: Vec<_> = ranked.into_iter().map(|row| row.task_id).collect();
+        let mut rotation = None;
+        if ids.len() == usize::from(limit.clamp(1, 256)) {
+            let last = ids.pop().unwrap();
+            let cursor: Option<String> = sqlx::query_scalar(
+                "SELECT value::jsonb->>'after' FROM runtime_settings WHERE name=$1",
+            )
+            .bind(ROTATION)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+            let sql = format!(
+                "SELECT task_id FROM ({}) eligible WHERE NOT (task_id=ANY($2::text[]))
+                ORDER BY (task_id>$3) DESC,task_id LIMIT 1",
+                super::ELIGIBLE
+            );
+            // Retain the old top-N selection on the first round, even when
+            // migrating a scheduler that has run many times without rotation.
+            let chosen = if let Some(cursor) = cursor {
+                sqlx::query_scalar::<_, String>(&sql)
+                    .bind(now)
+                    .bind(&ids)
+                    .bind(cursor)
+                    .fetch_one(&mut *tx)
+                    .await?
+            } else {
+                last
+            };
+            rotation = Some(chosen.clone());
+            ids.push(chosen);
+        }
+        tx.commit().await?;
+        Ok(Self {
+            checkpoint,
+            ids,
+            rotation,
+        })
+    }
+    pub async fn apply(
+        self,
+        pool: &PgPoolHandle,
+        details: Vec<Detail>,
+        now: f64,
+    ) -> Result<Checkpoint, DataError> {
+        let mut expected = self.ids;
+        expected.sort();
+        let mut received: Vec<_> = details.iter().map(|d| d.task_id.as_str()).collect();
+        received.sort();
+        if expected != received {
+            return Err(DataError::Conflict("incomplete priority scan".into()));
+        }
+        apply(pool, self.checkpoint, details, now, self.rotation).await
+    }
+    /// Rate limits never consume the reserved slot or mark the batch as finished.
+    pub async fn defer(self, pool: &PgPoolHandle, until: f64) -> Result<Checkpoint, DataError> {
+        self.checkpoint
+            .commit(
+                pool.begin_read_write().await?,
+                Update::RateLimited { until },
+            )
+            .await
+    }
+}
+
 /// Fetch details outside this transaction. Lock tasks in a deterministic order,
 /// recheck the frozen contract and commit the Host cursor exactly once.
 pub async fn reconcile(
     pool: &PgPoolHandle,
     checkpoint: Checkpoint,
+    details: Vec<Detail>,
+    now: f64,
+) -> Result<Checkpoint, DataError> {
+    apply(pool, checkpoint, details, now, None).await
+}
+async fn apply(
+    pool: &PgPoolHandle,
+    checkpoint: Checkpoint,
     mut details: Vec<Detail>,
     now: f64,
+    rotation: Option<String>,
 ) -> Result<Checkpoint, DataError> {
     if checkpoint.source != Source::Host
         || details.len() > 256
@@ -166,6 +260,11 @@ pub async fn reconcile(
                 }
             }
         }
+    }
+    if let Some(after) = rotation {
+        sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)
+            ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value,version=runtime_settings.version+1")
+            .bind(ROTATION).bind(serde_json::json!({"after":after}).to_string()).execute(&mut *tx).await?;
     }
     checkpoint
         .commit(

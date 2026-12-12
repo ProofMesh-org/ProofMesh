@@ -135,6 +135,7 @@ async fn exercise(config: PgPoolConfig) {
     tx.commit().await.unwrap();
 
     transitions(&pool, host).await;
+    rotate(&config).await;
 }
 
 async fn transitions(pool: &PgPoolHandle, host: Checkpoint) {
@@ -307,4 +308,43 @@ async fn transitions(pool: &PgPoolHandle, host: Checkpoint) {
         .unwrap(),
         2
     );
+}
+
+async fn rotate(config: &PgPoolConfig) {
+    use pm_data::goldbach_sync::priority::Batch;
+    use pm_domain::goldbach_sync::Detail;
+    use serde_json::json;
+    let pool = PgPoolHandle::connect(config).await.unwrap();
+    let plan = Batch::plan(&pool, 6000., 2).await.unwrap();
+    let first = plan.ids().to_vec();
+    assert!(plan.apply(&pool, Vec::new(), 6000.).await.is_err());
+    let retry = Batch::plan(&pool, 6000., 2).await.unwrap();
+    assert_eq!(retry.ids(), first);
+    retry.defer(&pool, 6100.).await.unwrap();
+    assert!(Batch::plan(&pool, 6099., 2).await.is_err());
+    let mut seen = std::collections::BTreeSet::new();
+    for round in 0..3 {
+        let fresh = PgPoolHandle::connect(config).await.unwrap();
+        let at = 6100. + f64::from(round) * 15.;
+        let batch = Batch::plan(&fresh, at, 2).await.unwrap();
+        assert_eq!(batch.ids()[0], "L-focus");
+        if round == 0 {
+            assert_eq!(batch.ids(), first);
+        }
+        seen.insert(batch.ids()[1].clone());
+        let details = batch
+            .ids()
+            .iter()
+            .map(|id| {
+                Detail::parse(
+                    id,
+                    &json!({"id":id,"module":"Synthetic","statement":"fixture"}),
+                )
+                .unwrap()
+            })
+            .collect();
+        batch.apply(&fresh, details, at).await.unwrap();
+        fresh.close().await;
+    }
+    assert_eq!(seen.len(), 3);
 }

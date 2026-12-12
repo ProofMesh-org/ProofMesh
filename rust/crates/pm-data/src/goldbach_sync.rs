@@ -91,22 +91,15 @@ pub async fn priority_tasks(
     if !now.is_finite() || now < 0. {
         return Err(DataError::Query("invalid sync time".into()));
     }
-    let rows=sqlx::query("SELECT * FROM (
-        SELECT t.task_id,t.status,t.priority,COALESCE(s.enabled,0)<>0 AS research_enabled,
-          (SELECT count(*) FROM nodes n WHERE n.task_id=t.task_id AND n.status='LEASED'
-            AND (n.lease_expires_at IS NULL OR n.lease_expires_at>$1)) AS leased_nodes,
-          (SELECT count(*) FROM explorations w WHERE w.task_id=t.task_id AND w.status='LEASED'
-            AND (w.expires_at IS NULL OR w.expires_at>$1)) AS leased_explorations,
-          EXISTS(SELECT FROM task_notes f WHERE f.task_id=t.task_id AND f.author_role='host'
-            AND f.kind='goldbach_focus_selected') AS focused,
-          EXISTS(SELECT FROM task_notes g WHERE g.task_id=t.task_id AND g.author_role='host'
-            AND g.kind='goldbach_grace_period') AS grace_paused
-        FROM tasks t LEFT JOIN exploration_settings s ON s.task_id=t.task_id
-        WHERE t.task_id LIKE 'L-%' AND t.status IN ('ACTIVE','GOLDBACH_STANDBY','MERGED','PREFLIGHT_PASSED')
-    ) q WHERE leased_nodes>0 OR leased_explorations>0 OR focused OR grace_paused
-        OR (priority>=50 AND status IN ('ACTIVE','GOLDBACH_STANDBY'))
-    ORDER BY (leased_nodes+leased_explorations) DESC,focused DESC,priority DESC,task_id LIMIT $2")
-        .bind(now).bind(i64::from(limit.clamp(1,256))).fetch_all(&mut **tx).await?;
+    let sql = format!(
+        "{ELIGIBLE}
+    ORDER BY (leased_nodes+leased_explorations) DESC,focused DESC,priority DESC,task_id LIMIT $2"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(now)
+        .bind(i64::from(limit.clamp(1, 256)))
+        .fetch_all(&mut **tx)
+        .await?;
     rows.into_iter()
         .map(|row| {
             Ok(PriorityTask {
@@ -121,3 +114,18 @@ pub async fn priority_tasks(
         })
         .collect()
 }
+
+const ELIGIBLE: &str = "SELECT * FROM (
+        SELECT t.task_id,t.status,t.priority,COALESCE(s.enabled,0)<>0 AS research_enabled,
+          (SELECT count(*) FROM nodes n WHERE n.task_id=t.task_id AND n.status='LEASED'
+            AND (n.lease_expires_at IS NULL OR n.lease_expires_at>$1)) AS leased_nodes,
+          (SELECT count(*) FROM explorations w WHERE w.task_id=t.task_id AND w.status='LEASED'
+            AND (w.expires_at IS NULL OR w.expires_at>$1)) AS leased_explorations,
+          EXISTS(SELECT FROM task_notes f WHERE f.task_id=t.task_id AND f.author_role='host'
+            AND f.kind='goldbach_focus_selected') AS focused,
+          EXISTS(SELECT FROM task_notes g WHERE g.task_id=t.task_id AND g.author_role='host'
+            AND g.kind='goldbach_grace_period') AS grace_paused
+        FROM tasks t LEFT JOIN exploration_settings s ON s.task_id=t.task_id
+        WHERE t.task_id LIKE 'L-%' AND t.status IN ('ACTIVE','GOLDBACH_STANDBY','MERGED','PREFLIGHT_PASSED')
+    ) q WHERE leased_nodes>0 OR leased_explorations>0 OR focused OR grace_paused
+        OR (priority>=50 AND status IN ('ACTIVE','GOLDBACH_STANDBY'))";
