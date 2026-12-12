@@ -1,10 +1,22 @@
 use super::{build_host_router, lookup, spawn, HostConfig};
 use pm_data::{PgPoolConfig, PgPoolHandle};
+use pm_worker::inventory::{Heartbeat, LocalInventory, SelfCheck};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]
 async fn rust_worker_http_roundtrip() {
+    with_schema(check_worker).await;
+}
+
+#[tokio::test]
+async fn rust_worker_inventory_http_pg16() {
+    with_schema(check_inventory).await;
+}
+
+async fn with_schema<F: std::future::Future<Output = ()> + 'static>(
+    check: fn(HostConfig, PgPoolConfig) -> F,
+) {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
             std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
@@ -40,7 +52,7 @@ async fn rust_worker_http_roundtrip() {
     .unwrap();
     let local = tokio::task::LocalSet::new();
     let fixture_config = PgPoolConfig::new(dsn).with_schema(&schema);
-    let test = local.spawn_local(check_worker(config, fixture_config));
+    let test = local.spawn_local(check(config, fixture_config));
     let result = local.run_until(test).await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
@@ -50,7 +62,7 @@ async fn rust_worker_http_roundtrip() {
     result.unwrap();
 }
 
-async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
+async fn migrated_pool(fixture_config: PgPoolConfig) -> PgPoolHandle {
     let pool = PgPoolHandle::connect(&fixture_config).await.unwrap();
     pm_data::apply_schema_migrations(
         &pool,
@@ -59,6 +71,11 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
     )
     .await
     .unwrap();
+    pool
+}
+
+async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
+    let pool = migrated_pool(fixture_config).await;
     sqlx::query("INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority) VALUES
         ('mine','L1','lean','',1,'DRAFT','Alice',1),('other','L1','lean','',1,'DRAFT','Bob',10)")
         .execute(pool.pool()).await.unwrap();
@@ -71,14 +88,31 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
         let timeout=Duration::from_secs(15);
         let host=Host::new(&url,"worker-fixture",timeout).unwrap();
         let mut reg=Registration::new("rust-http".into()).unwrap();
-        let env=format!("sha256:{}","c".repeat(64));
-        let toolchain="leanprover/lean4:v4.36.0";
-        let payload=|result:Value|json!({"backend":"lean","capabilities":{"modules":(0..16385).map(|i|format!("Http.M{i}")).collect::<Vec<_>>(),"toolchain":toolchain,"local_environment_id":env,"mathlib_available":true,"selfcheck":{"interval_seconds":1800,"result":result}}});
-        let first=host.heartbeat(&mut reg,payload(Value::Null)).unwrap();
+        let toolchain = "leanprover/lean4:v4.36.0";
+        let names: Vec<_> = (0..16_385).map(|i| format!("Http.M{i:05}")).collect();
+        let inventory = LocalInventory {
+            toolchain: Some(toolchain),
+            mathlib_available: Some(true),
+            modules: Some(&names),
+            ..Default::default()
+        };
+        let env = inventory.environment_id().unwrap();
+        let send = |reg: &mut Registration, result: Option<&Value>| {
+            let mut heartbeat = Heartbeat::for_registration(reg, "none");
+            heartbeat.inventory = Some(inventory);
+            heartbeat.selfcheck.as_mut().unwrap().result = result;
+            let payload = heartbeat.payload().unwrap();
+            host.heartbeat(reg, payload).unwrap()
+        };
+        let first = send(&mut reg, None);
+        assert_eq!(first["health_status"], "SELFCHECK_PENDING");
+        assert_eq!(first["selfcheck_challenge"]["environments"]["L1"]["environment_id"], env);
         assert!(matches!(host.claim_personal(&mut reg),Err(Error::NotReady)));
         let check=json!({"ok":true,"execution_class":null,"duration_ms":1,"local_environment_id":env,"lean_version":"4.36.0","reported_toolchain":toolchain});
         let result=json!({"id":first["selfcheck_challenge"]["id"],"checks":{"L1":check,"L1_MATHLIB":check}});
-        let healthy = host.heartbeat(&mut reg,payload(result)).unwrap();
+        let healthy = send(&mut reg, Some(&result));
+        assert_eq!(healthy["selfcheck_accepted"], result["id"]);
+        assert_eq!(healthy["health_status"], "HEALTHY");
         let mut lease=host.claim_personal(&mut reg).unwrap().unwrap();
         assert_eq!(lease.job().job_id,"mine");
         host.renew(&mut lease).unwrap();
@@ -93,13 +127,14 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
         failed["execution_class"] = json!("ENV_FAULT");
         let next = &healthy["selfcheck_challenge"]["id"];
         let result = json!({"id":next,"checks":{"L1":failed,"L1_MATHLIB":check}});
-        let grace = host.heartbeat(&mut reg, payload(result)).unwrap();
+        let grace = send(&mut reg, Some(&result));
         assert_eq!(grace["selfcheck_accepted"], *next);
         assert_eq!(grace["health_status"], "HEALTHY");
         assert!(matches!(host.claim_personal(&mut reg), Err(Error::NotReady)));
 
         let result = json!({"id":grace["selfcheck_challenge"]["id"],"checks":{"L1":check,"L1_MATHLIB":check}});
-        host.heartbeat(&mut reg, payload(result)).unwrap();
+        let recovered = send(&mut reg, Some(&result));
+        assert_eq!(recovered["selfcheck_accepted"], result["id"]);
         assert!(host.claim_personal(&mut reg).unwrap().is_none());
 
         // The Host must deliver schedule changes even with no new L1 result.
@@ -111,11 +146,11 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
             ).bind(action).execute(notices.pool())).unwrap();
         };
         publish("pause");
-        let paused = host.heartbeat(&mut reg, payload(Value::Null)).unwrap();
+        let paused = send(&mut reg, None);
         assert_eq!(paused["broadcasts"]["schedule"]["mode"], "pause");
         assert!(matches!(host.claim_personal(&mut reg), Err(Error::NotReady)));
         publish("normal");
-        let resumed = host.heartbeat(&mut reg, payload(Value::Null)).unwrap();
+        let resumed = send(&mut reg, None);
         assert_eq!(resumed["broadcasts"]["schedule"]["mode"], "normal");
         assert!(host.claim_personal(&mut reg).unwrap().is_none());
     }).await.unwrap();
@@ -167,5 +202,156 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
             ("other".into(), "QUEUED".into())
         ]
     );
+    pool.close().await;
+}
+
+async fn check_inventory(mut config: HostConfig, fixture_config: PgPoolConfig) {
+    use axum::{body::Body, http::Request};
+    const WORKER: &str = "inventory-http";
+    const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+    let pool = migrated_pool(fixture_config).await;
+    config.background_tasks = false;
+    let router = build_host_router(&config).await.unwrap();
+
+    // Batteries is absent from the final page. The probe plan must see the merged lists.
+    let mut names = vec!["Batteries".to_owned()];
+    names.extend((0..16_384).map(|i| format!("Toy.M{i:05}")));
+    let builds = [format!("Batteries@{}", "a".repeat(64))];
+    let inventory = LocalInventory {
+        toolchain: Some(TOOLCHAIN),
+        mathlib_available: Some(true),
+        modules: Some(&names),
+        module_builds: Some(&builds),
+        ..Default::default()
+    };
+    let env = inventory.environment_id().unwrap();
+    let pass = json!({"ok":true, "execution_class":null, "duration_ms":1,
+        "local_environment_id":env, "lean_version":"4.36.0", "reported_toolchain":TOOLCHAIN});
+    let mut fail = pass.clone();
+    fail["ok"] = json!(false);
+    fail["execution_class"] = json!("ENV_FAULT");
+    let mut other = pass.clone();
+    other["local_environment_id"] = json!(format!("sha256:{}", "f".repeat(64)));
+    let mut challenge = Value::Null;
+    // A foreign environment gets no receipt. A matching failure gets a receipt
+    // even during grace, before the second failure changes the health status.
+    for (round, (l1, accepted, health)) in [
+        (None, false, "SELFCHECK_PENDING"),
+        (Some(&other), false, "SELFCHECK_PENDING"),
+        (Some(&pass), true, "HEALTHY"),
+        (Some(&fail), true, "HEALTHY"),
+        (Some(&fail), true, "SELFCHECK_FAILED"),
+        (Some(&pass), true, "HEALTHY"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = l1.map(|check| {
+            json!({"id": challenge, "checks": {
+                "L1": check, "L1_MATHLIB": pass, "L2": pass, "CERTIFICATE": pass
+            }})
+        });
+        let heartbeat = Heartbeat {
+            image_tier: "heavy",
+            admission: true,
+            selfcheck: Some(SelfCheck {
+                instance: "00112233445566778899aabbccddeeff",
+                sandbox: "none",
+                interval_seconds: 1800.0,
+                start: false,
+                result: result.as_ref(),
+            }),
+            inventory: Some(inventory),
+            ..Heartbeat::new(WORKER)
+        };
+        let batch = format!("{:032x}", round + 1);
+        let pages = heartbeat.pages(&batch).unwrap();
+        let total = pages.len();
+        assert_eq!(total, 4);
+        for (index, page) in pages.enumerate() {
+            let request = Request::post("/api/verifiers/heartbeat")
+                .header("authorization", "Bearer worker-fixture")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&page).unwrap()))
+                .unwrap();
+            let (status, _, body) = super::call(router.clone(), request).await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["worker_id"], WORKER);
+            let (parts, published, current, state): (
+                i64,
+                Option<i32>,
+                Option<String>,
+                Option<Value>,
+            ) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM verifier_inventory_parts WHERE worker_id = $1),
+                            jsonb_array_length(capabilities::jsonb -> 'modules'),
+                            selfcheck_challenge::jsonb ->> 'id', selfcheck_state::jsonb -> 'L1'
+                     FROM verifier_workers WHERE worker_id = $1",
+            )
+            .bind(WORKER)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            if index + 1 < total {
+                assert_eq!(reply["inventory_batch"], batch);
+                assert!(reply.get("selfcheck_accepted").is_none());
+                assert!(reply.get("selfcheck_challenge").is_none());
+                assert_eq!(parts, (index + 1) as i64);
+                assert_eq!(published, (!challenge.is_null()).then_some(16_385));
+                assert_eq!(current.as_deref(), challenge.as_str());
+                continue;
+            }
+            assert_eq!(parts, 0);
+            assert_eq!(published, Some(16_385));
+            assert!(reply.get("inventory_batch").is_none());
+            assert_eq!(reply["health_status"], health);
+            assert_eq!(reply["selfcheck_generation"], 1);
+            assert_eq!(
+                reply.get("selfcheck_accepted"),
+                accepted.then_some(&challenge)
+            );
+            let state = state.unwrap();
+            if accepted {
+                assert_eq!(&state["last"], l1.unwrap());
+                assert_eq!(state["ok"], health == "HEALTHY");
+            } else {
+                assert!(state.get("last").is_none());
+            }
+            let next = &reply["selfcheck_challenge"];
+            assert_eq!(next["id"], current.unwrap());
+            for path in ["L1_MATHLIB", "L2", "CERTIFICATE"] {
+                let plan = &next["environments"][path];
+                assert_eq!(plan["environment_id"], env);
+                assert_eq!(plan["imports"], json!(["Lean", "Batteries", "Mathlib"]));
+            }
+            challenge = next["id"].clone();
+        }
+    }
+    let caps: Value =
+        sqlx::query_scalar("SELECT capabilities::jsonb FROM verifier_workers WHERE worker_id = $1")
+            .bind(WORKER)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(caps["local_environment_id"], env);
+    assert!(caps["profile_inventory_at"].is_number());
+    assert!(caps.get("inventory_batch").is_none());
+    for field in pm_domain::INVENTORY_FIELDS {
+        let expected: &[String] = if field.ends_with("_builds") {
+            &builds
+        } else {
+            &names
+        };
+        let stored = caps[field].as_array().unwrap();
+        assert!(
+            stored
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .eq(expected.iter().map(String::as_str)),
+            "{field}"
+        );
+    }
     pool.close().await;
 }
