@@ -6,7 +6,13 @@ COPY toolchain/bin/lean toolchain/bin/lake /opt/lean/bin/
 COPY toolchain/lib/lean/ /opt/lean/lib/lean/
 COPY pm-worker /usr/local/bin/pm-worker
 ENV PROOFMESH_LEAN_BIN=/opt/lean/bin
-RUN test ! -x /usr/bin/python3 && test ! -x /usr/bin/python && pm-worker --version && pm-worker --bundle-info && /opt/lean/bin/lean --version && /opt/lean/bin/lake --version
+# Debian includes libstdc++ debugger helpers even without an interpreter.
+RUN set -eu; \
+    find /usr/share/gcc/python/libstdcxx /usr/share/gdb/auto-load -type f -name '*.py' -delete; \
+    test ! -x /usr/bin/python3 && test ! -x /usr/bin/python; \
+    test -z "$(find /usr /opt -type f \( -name '*.py' -o -name '*.pyc' -o -name 'python3*' -o -name python \) -print -quit)"; \
+    pm-worker --version; pm-worker --bundle-info; \
+    /opt/lean/bin/lean --version; /opt/lean/bin/lake --version
 USER 65534:65534
 ENTRYPOINT ["/usr/local/bin/pm-worker"]
 CMD ["--personal"]
