@@ -123,6 +123,26 @@ async fn seed(db: &sqlx::PgPool, state: &str) {
         },
         "other":{"untouched":true}
     }});
+    let (state, jobs) = if matches!(state, "BLOCKED_UPLOAD" | "BLOCKED_SAVED" | "BLOCKED_CLAIM") {
+        let mut jobs = jobs;
+        let job = &mut jobs["jobs"]["L-demo"];
+        job["state"] = json!("blocked");
+        job["resume_state"] = json!(if state == "BLOCKED_CLAIM" {
+            "claiming"
+        } else {
+            "submitting"
+        });
+        (
+            if state == "BLOCKED_SAVED" {
+                "REMOTE_ACCEPTED"
+            } else {
+                "FAILED_TERMINAL"
+            },
+            jobs,
+        )
+    } else {
+        (state, jobs)
+    };
     let receipt = if state == "REMOTE_ACCEPTED" {
         "synthetic-receipt"
     } else {
@@ -189,6 +209,11 @@ async fn exercise(config: PgPoolConfig) {
         ("DISPATCHING", &unknown, "unconfirmed\n", REVIEW),
         ("FAILED_RETRYABLE", &mismatch, "unconfirmed\n", REVIEW),
         ("FAILED_TERMINAL", &evidence, "dead_letter\n", REVIEW),
+        ("BLOCKED_UPLOAD", &key_only, "dead_letter\n", REVIEW),
+        ("BLOCKED_CLAIM", &evidence, "dead_letter\n", REVIEW),
+        ("BLOCKED_UPLOAD", &wrong, "", INVALID),
+        ("BLOCKED_UPLOAD", &mismatch, "unconfirmed\n", REVIEW),
+        ("BLOCKED_UPLOAD", &unknown, "unconfirmed\n", REVIEW),
     ] {
         seed(db, state).await;
         let before = snapshot().await.unwrap();
@@ -199,7 +224,12 @@ async fn exercise(config: PgPoolConfig) {
     }
 
     // A positive remote status only establishes registration.
-    for (state, input) in [("DISPATCHING", &evidence), ("REMOTE_ACCEPTED", &key_only)] {
+    for (state, input) in [
+        ("DISPATCHING", &evidence),
+        ("REMOTE_ACCEPTED", &key_only),
+        ("BLOCKED_UPLOAD", &evidence),
+        ("BLOCKED_SAVED", &key_only),
+    ] {
         seed(db, state).await;
         let before = snapshot().await.unwrap();
         run(false, input, "would_record\n", None);
@@ -216,6 +246,7 @@ async fn exercise(config: PgPoolConfig) {
         assert_eq!(job["state"], "submitted");
         assert_eq!(job["submission_id"], "synthetic-receipt");
         assert_eq!(job["failures"], 0);
+        assert!(job.get("resume_state").is_none());
         assert_eq!(jobs["jobs"]["other"], json!({"untouched":true}));
         let outbox: Value = serde_json::from_str(&after[1].0).unwrap();
         let entry = &outbox["entries"][KEY];
@@ -226,7 +257,14 @@ async fn exercise(config: PgPoolConfig) {
         assert_eq!(outbox["stats"]["reconciled"], 4);
         assert_eq!(outbox["stats"]["reconciled_from_recovery"], 2);
         let history = entry["history"].as_array().unwrap();
-        assert_eq!(history.len(), if state == "DISPATCHING" { 2 } else { 1 });
+        assert_eq!(
+            history.len(),
+            if matches!(state, "REMOTE_ACCEPTED" | "BLOCKED_SAVED") {
+                1
+            } else {
+                2
+            }
+        );
         assert_eq!(history.last().unwrap()["state"], "RECONCILED");
 
         // Each invocation starts a fresh host with no in-memory state.
@@ -235,6 +273,9 @@ async fn exercise(config: PgPoolConfig) {
             assert_eq!(snapshot().await.unwrap(), after);
         }
     }
+
+    #[cfg(unix)]
+    check_status_tool(&config, &pool, &evidence).await;
 
     // Unchanged versions alone cannot prove the preview transaction was read-only.
     seed(db, "REMOTE_ACCEPTED").await;
@@ -250,4 +291,121 @@ async fn exercise(config: PgPoolConfig) {
     .unwrap();
     run(false, &key_only, "would_record\n", None);
     pool.close().await;
+}
+
+#[cfg(unix)]
+async fn check_status_tool(config: &PgPoolConfig, pool: &PgPoolHandle, evidence: &Value) {
+    use pm_data::goldbach_receipt::PendingObservation;
+    use pm_domain::goldbach_receipt::Observation;
+    use std::{
+        fs,
+        os::unix::fs::{symlink, DirBuilderExt},
+        path::PathBuf,
+    };
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = env::current_exe()
+        .unwrap()
+        .with_file_name(config.schema.as_ref().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let _scratch = Scratch(root.clone());
+    fs::create_dir(root.join(".git")).unwrap();
+    let marker = root.join(".git/goldbach-lease.json");
+    let lease = json!({"requested":evidence["requested"],"token":CANARY}).to_string();
+    let response = root.join("response");
+    fs::write(&response, evidence["status"].to_string()).unwrap();
+    let invoke = |apply: bool, expected: &str, success: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pm-host"));
+        cmd.env("PROOFMESH_DATABASE_URL", &config.dsn)
+            .env("PROOFMESH_RUST_PG_SCHEMA", config.schema.as_ref().unwrap())
+            .env_remove("PROOFMESH_DB_SCHEMA")
+            .arg("--reconcile-upload")
+            .arg("--status-cli")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/receipt-status.sh"
+            ))
+            .arg(&root);
+        if apply {
+            cmd.arg("--apply");
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(json!({"key":KEY}).to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), success);
+        assert!(output.stdout == expected.as_bytes());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(CANARY));
+    };
+    let db = pool.pool();
+    let snapshot = || {
+        sqlx::query_as::<_,(String,i64)>("SELECT value,version FROM runtime_settings WHERE name IN ('goldbach_gateway_jobs','goldbach_outbox') ORDER BY name").fetch_all(db)
+    };
+    seed(db, "BLOCKED_UPLOAD").await;
+    for name in ["goldbach_gateway_jobs", "goldbach_outbox"] {
+        let pending = PendingObservation::start(pool, KEY, 20.)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE runtime_settings SET version=version+1 WHERE name=$1")
+            .bind(name)
+            .execute(db)
+            .await
+            .unwrap();
+        let before = snapshot().await.unwrap();
+        assert!(pending
+            .finish(
+                pool,
+                21.,
+                Observation {
+                    status: &evidence["status"],
+                    requested: &evidence["requested"]
+                },
+                true
+            )
+            .await
+            .is_err());
+        assert_eq!(snapshot().await.unwrap(), before);
+    }
+    let before = snapshot().await.unwrap();
+    symlink(&response, &marker).unwrap();
+    invoke(true, "", false);
+    fs::remove_file(&marker).unwrap();
+    assert!(!root.join("calls").exists());
+    for mode in ["malformed", "unavailable", "changed"] {
+        fs::write(&marker, &lease).unwrap();
+        fs::write(root.join(mode), b"").unwrap();
+        invoke(true, "", false);
+        fs::remove_file(root.join(mode)).unwrap();
+        assert_eq!(snapshot().await.unwrap(), before);
+    }
+    fs::write(&marker, &lease).unwrap();
+    invoke(false, "would_record\n", true);
+    assert_eq!(snapshot().await.unwrap(), before);
+    invoke(true, "recorded\n", true);
+    let after = snapshot().await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&after[0].0).unwrap()["jobs"]["L-demo"]["state"],
+        "submitted"
+    );
+    assert!(after.iter().all(|(value, _)| !value.contains(CANARY)));
+    invoke(true, "already_recorded\n", true);
+    assert_eq!(snapshot().await.unwrap(), after);
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        "status\n".repeat(5)
+    );
 }

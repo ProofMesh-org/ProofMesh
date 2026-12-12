@@ -209,3 +209,100 @@ pub async fn enqueue(
     }
     Err(invalid())
 }
+
+/// Reserve one local attempt after the caller has revalidated policy, checkout,
+/// verified source and account. This transition does not authorize remote I/O.
+/// If the process dies after commit, leave DISPATCHING for receipt recovery.
+pub async fn reserve_attempt(
+    pool: &PgPoolHandle,
+    intent: SubmissionIntent<'_>,
+    account: &str,
+    expected_jobs: i64,
+    expected_outbox: i64,
+    now: f64,
+) -> Result<Option<i64>, DataError> {
+    let identity = intent.identity(now)?;
+    if expected_jobs < 1 || expected_outbox < 1 || account.trim().is_empty() {
+        return Err(invalid());
+    }
+    let key = &identity.idempotency_key;
+    let mut tx = pool.begin_read_write().await?;
+    super::goldbach_receipt::isolate_schema(&mut tx).await?;
+    let (jobs, j) = super::goldbach_receipt::load(&mut tx, "goldbach_gateway_jobs", true).await?;
+    let (mut doc, o) = super::goldbach_receipt::load(&mut tx, OUTBOX, true).await?;
+    if (j, o) != (expected_jobs, expected_outbox) || doc["schema_version"] != 1 {
+        return Err(invalid());
+    }
+    let job = &jobs["jobs"][intent.task_id];
+    let entry = &doc["entries"][key];
+    if job["state"] != "submitting"
+        || job["submission_id"] != ""
+        || job["account"]
+            .as_str()
+            .is_none_or(|s| !s.eq_ignore_ascii_case(account))
+        || job["outbox_key"] != key.as_str()
+        || job["outbox_uuid"] != identity.submission_uuid
+        || job["head"] != intent.head
+        || job["version"] != intent.merge_version
+        || job["submit_format"] != intent.submit_format
+        || job["updated"]
+            .as_f64()
+            .is_none_or(|t| !(0.0..=now).contains(&t))
+        || entry["action"] != "submit"
+        || entry["task_id"] != intent.task_id
+        || entry["artifact_sha256"] != identity.artifact_sha256
+        || entry["submission_uuid"] != identity.submission_uuid
+        || entry["idempotency_key"] != key.as_str()
+        || ["head", "version", "submit_format"]
+            .iter()
+            .any(|k| entry["payload"][*k] != job[*k])
+    {
+        return Err(invalid());
+    }
+    let attempts = entry["attempts"].as_u64().ok_or_else(invalid)?;
+    let max = entry["max_attempts"].as_u64().ok_or_else(invalid)?;
+    let updated = entry["updated_at"].as_f64().ok_or_else(invalid)?;
+    let deadline = entry["next_retry_at"].as_f64().ok_or_else(invalid)?;
+    let last = entry["history"]
+        .as_array()
+        .and_then(|h| h.last())
+        .ok_or_else(invalid)?;
+    if entry["remote_ref"] != ""
+        || !(0.0..=now).contains(&updated)
+        || !(0.0..=now).contains(&deadline)
+        || attempts >= max
+        || last["state"] != entry["state"]
+        || last["at"].as_f64() != Some(updated)
+    {
+        return Ok(None);
+    }
+    match entry["state"].as_str() {
+        Some("PENDING") if attempts == 0 && last["reason"] == "enqueued" => {}
+        Some("FAILED_RETRYABLE")
+            if attempts > 0
+                && last["confirmed_absent"] == true
+                && last["reason"] == "retryable_failure" => {}
+        Some("FAILED_RETRYABLE")
+            if attempts == 0
+                && last["reason"] == "manual_retry"
+                && last["confirmed_absent"] == true => {}
+        _ => return Ok(None),
+    }
+    let count = doc["stats"]["dispatched"]
+        .as_u64()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(invalid)?;
+    let entry = &mut doc["entries"][key];
+    entry["state"] = json!("DISPATCHING");
+    entry["attempts"] = json!(attempts + 1);
+    entry["updated_at"] = json!(now);
+    entry["next_retry_at"] = json!(0.0);
+    let history = entry["history"].as_array_mut().ok_or_else(invalid)?;
+    history.push(json!({"state":"DISPATCHING","at":now,"reason":"gateway_submit"}));
+    history.drain(..history.len().saturating_sub(16));
+    doc["stats"]["dispatched"] = json!(count);
+    let version=sqlx::query_scalar("UPDATE runtime_settings SET value=$1,version=version+1 WHERE name=$2 AND version=$3 RETURNING version")
+       .bind(doc.to_string()).bind(OUTBOX).bind(o).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
+    tx.commit().await?;
+    Ok(Some(version))
+}

@@ -70,6 +70,15 @@ pub fn recover(outbox: &mut Value, jobs: &mut Value, key: &str, now: f64) -> Opt
     }
     let update_job = match job["state"].as_str()? {
         "submitting" if job["submission_id"] == "" => true,
+        "blocked"
+            if job["resume_state"] == "submitting"
+                && job["submission_id"] == ""
+                && entry["attempts"].as_u64()? > 0
+                && entry["submission_uuid"]
+                    == crate::submission_identity::deterministic_submission_uuid(key)? =>
+        {
+            true
+        }
         "submitted" | "checking" | "kernel_verified" | "accepted" | "rejected"
             if job["submission_id"] == receipt =>
         {
@@ -87,6 +96,10 @@ pub fn recover(outbox: &mut Value, jobs: &mut Value, key: &str, now: f64) -> Opt
     }
     if update_job {
         let job = &mut jobs["jobs"][task];
+        if job["state"] == "blocked" {
+            job.as_object_mut()?.remove("resume_state");
+            job["diagnostic"] = json!("");
+        }
         job["submission_id"] = json!(receipt);
         job["state"] = json!("submitted");
         job["failures"] = json!(0);
@@ -125,18 +138,36 @@ pub fn reconcile_observation(
     observation: Observation<'_>,
 ) -> Option<Recovery> {
     let entry = outbox["entries"].get(key)?;
-    if !matches!(entry["state"].as_str()?, "DISPATCHING" | "FAILED_RETRYABLE") {
+    let state = entry["state"].as_str()?;
+    if !matches!(
+        state,
+        "DISPATCHING" | "FAILED_RETRYABLE" | "FAILED_TERMINAL"
+    ) {
         return recover(outbox, jobs, key, now);
     }
     let task = entry["task_id"].as_str()?;
     let job = jobs["jobs"].get(task)?;
+    let blocked = state == "FAILED_TERMINAL";
+    if blocked {
+        // A late receipt may arrive after the legacy gateway has blocked an
+        // upload. Only an explicit submitting resume point can be reconciled.
+        if job["state"] != "blocked" || job["resume_state"] != "submitting" {
+            return recover(outbox, jobs, key, now);
+        }
+        if entry["submission_uuid"]
+            != crate::submission_identity::deterministic_submission_uuid(key)?
+            || job["submission_id"] != ""
+        {
+            return None;
+        }
+    }
     let Observation { status, requested } = observation;
     let account = job["account"].as_str()?;
     if status["gap"] != task
         || status["kind"] != "prove"
         || account.trim().is_empty()
         || !status["handle"].as_str()?.eq_ignore_ascii_case(account)
-        || job["state"] != "submitting"
+        || (!blocked && job["state"] != "submitting")
         || entry["remote_ref"] != ""
         || entry["attempts"].as_u64()? == 0
         || now < entry["updated_at"].as_f64()?

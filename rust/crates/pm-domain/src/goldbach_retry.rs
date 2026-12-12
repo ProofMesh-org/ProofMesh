@@ -190,7 +190,7 @@ pub fn reopen_for_manual_retry(doc: &mut Value, key: &str, now: f64) -> Option<b
         _ => return None,
     }
     let history = entry["history"].as_array_mut()?;
-    history.push(json!({"state":"FAILED_RETRYABLE","at":now,"reason":"manual_retry"}));
+    history.push(json!({"state":"FAILED_RETRYABLE","at":now,"reason":"manual_retry","confirmed_absent":true}));
     history.drain(..history.len().saturating_sub(16));
     entry["state"] = json!("FAILED_RETRYABLE");
     entry["attempts"] = json!(0);
@@ -242,7 +242,7 @@ mod tests {
             entry["updated_at"] = json!(101.);
             let history = entry["history"].as_array_mut().unwrap();
             history.remove(0);
-            history.push(json!({"state":"FAILED_RETRYABLE","at":101.,"reason":"manual_retry"}));
+            history.push(json!({"state":"FAILED_RETRYABLE","at":101.,"reason":"manual_retry","confirmed_absent":true}));
 
             assert_eq!(reopen_for_manual_retry(&mut doc, &key, 101.), Some(true));
             assert_eq!(doc, expected);

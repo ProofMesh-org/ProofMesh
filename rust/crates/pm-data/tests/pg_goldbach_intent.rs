@@ -152,6 +152,7 @@ async fn exercise(config: PgPoolConfig) {
         })
     );
 
+    let pending = doc.clone();
     // Preserve a completed legacy entry and a separate action while another
     // connection enqueues a different artifact for the same task.
     let entry = &mut doc["entries"][KEY];
@@ -192,8 +193,19 @@ async fn exercise(config: PgPoolConfig) {
     assert_eq!(stored, doc);
     assert!(!raw.contains(&source) && !raw.contains(&cert));
 
-    reject_invalid(&one, intent, &doc).await;
     assert_eq!(other_settings(&one).await, untouched);
+    seed(&one, &pending.to_string()).await;
+    check_reservation(
+        &one,
+        &two,
+        SubmissionIntent {
+            merge_version: version,
+            ..intent
+        },
+    )
+    .await;
+    seed(&one, &doc.to_string()).await;
+    reject_invalid(&one, intent, &doc).await;
 }
 
 async fn reject_invalid(pool: &PgPoolHandle, intent: SubmissionIntent<'_>, good: &Value) {
@@ -267,4 +279,82 @@ async fn reject_invalid(pool: &PgPoolHandle, intent: SubmissionIntent<'_>, good:
     .unwrap();
     assert!(enqueue(pool, intent, 40.).await.is_err());
     assert_eq!(snapshot(pool).await, before);
+}
+
+async fn check_reservation(one: &PgPoolHandle, two: &PgPoolHandle, intent: SubmissionIntent<'_>) {
+    use pm_data::{goldbach_intent::reserve_attempt, goldbach_receipt::record_failure};
+    use pm_domain::goldbach_retry::{Backoff, Decision, Failure};
+    let jobs = json!({"jobs":{"L-demo":{"state":"submitting","head":intent.head,"version":intent.merge_version,"submit_format":"source","account":"Team","outbox_key":KEY,"outbox_uuid":UUID,"submission_id":"","updated":12.}}});
+    sqlx::query(
+        "INSERT INTO runtime_settings(name,value,version) VALUES ('goldbach_gateway_jobs',$1,1)",
+    )
+    .bind(jobs.to_string())
+    .execute(one.pool())
+    .await
+    .unwrap();
+    let before = snapshot(one).await;
+    assert!(reserve_attempt(one, intent, "other", 1, before.1, 13.)
+        .await
+        .is_err());
+    assert!(reserve_attempt(one, intent, "team", 2, before.1, 13.)
+        .await
+        .is_err());
+    assert_eq!(snapshot(one).await, before);
+    let (a, b) = tokio::join!(
+        reserve_attempt(one, intent, "Team", 1, before.1, 13.),
+        reserve_attempt(two, intent, "team", 1, before.1, 13.)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let version = a.or(b).unwrap().unwrap();
+    let sent = snapshot(two).await;
+    assert_eq!(version, before.1 + 1);
+    assert_eq!(
+        reserve_attempt(two, intent, "team", 1, version, 14.)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        record_failure(
+            one,
+            KEY,
+            version,
+            14.,
+            Failure::Ambiguous,
+            Backoff::default(),
+            0.5
+        )
+        .await
+        .unwrap(),
+        Decision::AwaitEvidence
+    );
+    assert_eq!(snapshot(one).await, sent);
+    let known = Failure::ConfirmedAbsent {
+        status: 429,
+        retry_after: Some(100.),
+    };
+    assert_eq!(
+        record_failure(one, KEY, version, 15., known, Backoff::default(), 0.5)
+            .await
+            .unwrap(),
+        Decision::DeferUntil(100.)
+    );
+    let deferred = snapshot(one).await;
+    assert_eq!(
+        reserve_attempt(two, intent, "team", 1, deferred.1, 99.)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(snapshot(one).await, deferred);
+    assert_eq!(
+        reserve_attempt(two, intent, "team", 1, deferred.1, 100.)
+            .await
+            .unwrap(),
+        Some(deferred.1 + 1)
+    );
+    let saved: Value = serde_json::from_str(&snapshot(one).await.0).unwrap();
+    assert_eq!(saved["stats"]["dispatched"], 2);
+    assert_eq!(saved["entries"][KEY]["attempts"], 2);
+    assert_eq!(saved["entries"][KEY]["submission_uuid"], UUID);
 }

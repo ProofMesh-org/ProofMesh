@@ -9,17 +9,21 @@ const OUTBOX: &str = "goldbach_outbox";
 fn invalid() -> DataError {
     DataError::Conflict("invalid or mismatched gateway receipt".into())
 }
-async fn load(db: &mut PgConnection, name: &str, apply: bool) -> Result<Value, DataError> {
-    let raw: String = sqlx::query_scalar(if apply {
-        "SELECT value FROM runtime_settings WHERE name=$1 FOR UPDATE"
+pub(super) async fn load(
+    db: &mut PgConnection,
+    name: &str,
+    apply: bool,
+) -> Result<(Value, i64), DataError> {
+    let (raw, version): (String, i64) = sqlx::query_as(if apply {
+        "SELECT value,version FROM runtime_settings WHERE name=$1 FOR UPDATE"
     } else {
-        "SELECT value FROM runtime_settings WHERE name=$1"
+        "SELECT value,version FROM runtime_settings WHERE name=$1"
     })
     .bind(name)
     .fetch_optional(db)
     .await?
     .ok_or_else(invalid)?;
-    serde_json::from_str(&raw).map_err(|_| invalid())
+    Ok((serde_json::from_str(&raw).map_err(|_| invalid())?, version))
 }
 /// Call only with the legacy gateway stopped. Lock in lexical order, then
 /// write the job and reconcile its outbox entry in the same transaction.
@@ -39,7 +43,7 @@ pub async fn reconcile(
     now: f64,
     observed: Option<Observation<'_>>,
 ) -> Result<Recovery, DataError> {
-    evaluate(pool, key, now, observed, true).await
+    evaluate(pool, key, now, observed, true, None).await
 }
 
 /// Simulate the identical checks on an immutable snapshot, with no row locks.
@@ -49,7 +53,53 @@ pub async fn preview(
     now: f64,
     observed: Option<Observation<'_>>,
 ) -> Result<Recovery, DataError> {
-    evaluate(pool, key, now, observed, false).await
+    evaluate(pool, key, now, observed, false, None).await
+}
+
+/// Version pair pinned before a read-only tool call. Never hold a lock across it.
+pub struct PendingObservation {
+    key: String,
+    versions: (i64, i64),
+}
+impl PendingObservation {
+    pub async fn start(
+        pool: &PgPoolHandle,
+        key: &str,
+        now: f64,
+    ) -> Result<Option<Self>, DataError> {
+        let mut tx = pool.begin_read_only().await?;
+        isolate_schema(&mut tx).await?;
+        let (mut jobs, j) = load(&mut tx, JOBS, false).await?;
+        let (mut outbox, o) = load(&mut tx, OUTBOX, false).await?;
+        tx.commit().await?;
+        let result = recover(&mut outbox, &mut jobs, key, now).ok_or_else(invalid)?;
+        if matches!(result, Recovery::Recorded | Recovery::AlreadyRecorded)
+            || outbox["entries"][key]["state"] == "PENDING"
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            key: key.to_owned(),
+            versions: (j, o),
+        }))
+    }
+    pub async fn finish(
+        self,
+        pool: &PgPoolHandle,
+        now: f64,
+        observed: Observation<'_>,
+        apply: bool,
+    ) -> Result<Recovery, DataError> {
+        evaluate(
+            pool,
+            &self.key,
+            now,
+            Some(observed),
+            apply,
+            Some(self.versions),
+        )
+        .await
+    }
 }
 
 async fn evaluate(
@@ -58,6 +108,7 @@ async fn evaluate(
     now: f64,
     observed: Option<Observation<'_>>,
     apply: bool,
+    versions: Option<(i64, i64)>,
 ) -> Result<Recovery, DataError> {
     let mut tx = if apply {
         pool.begin_read_write().await?
@@ -65,8 +116,11 @@ async fn evaluate(
         pool.begin_read_only().await?
     };
     isolate_schema(&mut tx).await?;
-    let mut jobs = load(&mut tx, JOBS, apply).await?;
-    let mut outbox = load(&mut tx, OUTBOX, apply).await?;
+    let (mut jobs, j) = load(&mut tx, JOBS, apply).await?;
+    let (mut outbox, o) = load(&mut tx, OUTBOX, apply).await?;
+    if versions.is_some_and(|expected| expected != (j, o)) {
+        return Err(invalid());
+    }
     let before = jobs.clone();
     let result = match observed {
         None => recover(&mut outbox, &mut jobs, key, now),
@@ -94,7 +148,7 @@ async fn evaluate(
     Ok(result)
 }
 
-async fn isolate_schema(db: &mut PgConnection) -> Result<(), DataError> {
+pub(super) async fn isolate_schema(db: &mut PgConnection) -> Result<(), DataError> {
     // A configured but unmigrated schema must not fall through to public.
     sqlx::query(
         "SELECT pg_catalog.set_config('search_path',pg_catalog.quote_ident(current_schema()),true)",
@@ -150,7 +204,7 @@ async fn update_outbox<T>(
     isolate_schema(&mut tx).await?;
     // Always take the jobs lock before the outbox lock, as in reconcile().
     let jobs = if reopening.is_some() {
-        Some(load(&mut tx, JOBS, true).await?)
+        Some(load(&mut tx, JOBS, true).await?.0)
     } else {
         None
     };

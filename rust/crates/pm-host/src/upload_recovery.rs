@@ -1,4 +1,4 @@
-//! Operator-only local recovery. No network calls other than PostgreSQL.
+//! Local recovery. Only an explicit status command can query the upstream.
 use pm_data::{
     goldbach_receipt::{preview, reconcile},
     PgPoolHandle,
@@ -35,12 +35,26 @@ fn input(reader: impl Read) -> Result<Value, &'static str> {
     Ok(doc)
 }
 pub(super) async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-    let apply = match args.as_slice() {
-        [] => false,
-        [flag] if flag == "--apply" => true,
+    let (args, apply) = match args.split_last() {
+        Some((flag, rest)) if flag == "--apply" => (rest, true),
+        _ => (args.as_slice(), false),
+    };
+    let tool = match args {
+        [] => None::<(std::path::PathBuf, std::path::PathBuf)>,
+        #[cfg(unix)]
+        [flag, cli, checkout]
+            if flag == "--status-cli"
+                && std::path::Path::new(cli).is_absolute()
+                && std::path::Path::new(checkout).is_absolute() =>
+        {
+            Some((cli.into(), checkout.into()))
+        }
         _ => return Err(USAGE.into()),
     };
     let doc = input(io::stdin().lock())?;
+    if tool.is_some() && doc.get("status").is_some() {
+        return Err(USAGE.into());
+    }
     let key = doc["key"].as_str().ok_or(USAGE)?;
     let observed = doc.get("status").map(|status| Observation {
         status,
@@ -52,12 +66,81 @@ pub(super) async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         .await
         .map_err(|_| "database unavailable")?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
+    #[cfg(unix)]
+    if let Some((cli, checkout)) = tool {
+        use pm_data::goldbach_receipt::PendingObservation;
+        if let Some(pending) = PendingObservation::start(&pool, key, now)
+            .await
+            .map_err(|_| "invalid local upload state")?
+        {
+            let (status, requested) =
+                tokio::task::spawn_blocking(move || read_evidence(&cli, &checkout))
+                    .await
+                    .map_err(|_| "status check failed")?
+                    .ok_or("status check failed")?;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
+            let result = pending
+                .finish(
+                    &pool,
+                    now,
+                    Observation {
+                        status: &status,
+                        requested: &requested,
+                    },
+                    apply,
+                )
+                .await
+                .map_err(|_| "unable to reconcile upload; check evidence and database state")?;
+            return report(result, apply);
+        }
+    }
     let result = if apply {
         reconcile(&pool, key, now, observed).await
     } else {
         preview(&pool, key, now, observed).await
     }
     .map_err(|_| "unable to reconcile upload; check evidence and database state")?;
+    report(result, apply)
+}
+
+#[cfg(unix)]
+fn read_evidence(cli: &std::path::Path, checkout: &std::path::Path) -> Option<(Value, Value)> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, time::Duration};
+    let git = checkout.join(".git");
+    if !git.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let path = git.join("goldbach-lease.json");
+    let marker = || -> Option<Value> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > LIMIT {
+            return None;
+        }
+        let lease: Value = serde_json::from_slice(&bytes).ok()?;
+        let requested = lease.get("requested")?.as_object()?;
+        Some(
+            serde_json::json!({"head":requested.get("head"),"uploaded":requested.get("uploaded"),"submission_id":requested.get("submission_id")}),
+        )
+    };
+    let requested = marker()?;
+    let status =
+        pm_host::gateway_status::read_status(cli, checkout, Duration::from_secs(30)).ok()?;
+    if marker()? != requested {
+        return None;
+    }
+    Some((status, requested))
+}
+
+fn report(result: Recovery, apply: bool) -> Result<(), Box<dyn Error>> {
     let state = match result {
         Recovery::Recorded if apply => "recorded",
         Recovery::Recorded => "would_record",
