@@ -452,8 +452,13 @@ pub async fn update_task_policy(
     if let Err(err) = reject_unknown_keys(&map, UPDATE_POLICY_ALLOWED_KEYS) {
         return err.into_response();
     }
-    let needs_py_fallback = update_policy_needs_python_fallback(&map);
-    if needs_py_fallback && state.fallback().is_some() {
+    if update_policy_needs_python_fallback(&map) {
+        // Reject the entire update before applying any accompanying native fields.
+        if state.fallback().is_none() {
+            return ApiError::not_implemented("exploration_policy_unsupported")
+                .with_message("Exploration settings require a configured Python Host fallback")
+                .into_response();
+        }
         if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
             let ev =
                 CheckpointEvent::new("router", "planner_policy", "planner.policy_or_notice.done")

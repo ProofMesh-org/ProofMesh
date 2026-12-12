@@ -1018,6 +1018,7 @@ mod tests {
                 },
                 Credentials::Bearer("verifier") => context(Some("Vera"), "draft_verifier"),
                 Credentials::Bearer("planner") => context(None, "planner"),
+                Credentials::Bearer("named-planner") => context(Some("PlanA"), "planner"),
                 Credentials::Bearer("admin") => context(Some("Ops"), "admin"),
                 _ => AuthContext::default(),
             };
@@ -1394,6 +1395,78 @@ mod tests {
         assert_eq!(payload["member_id"], "Ada");
         assert_eq!(payload["version"], HOST_VERSION);
         assert_eq!(payload["backend"], "lean");
+    }
+
+    #[tokio::test]
+    async fn health_reads_only_current_policy_flags_for_the_same_member() {
+        struct PolicyFallback(Value);
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for PolicyFallback {
+            async fn forward(&self, request: Request<Body>) -> Response {
+                assert_eq!(request.uri(), "/api/health");
+                assert_eq!(
+                    request.headers()[header::AUTHORIZATION],
+                    "Bearer named-planner"
+                );
+                assert!(!request.headers().contains_key(header::COOKIE));
+                routes::json_response(&self.0)
+            }
+        }
+
+        let mut upstream = json!({
+            "ok": true, "role": "planner", "member_id": "PlanA",
+            "version": "legacy", "roles": ["admin"],
+            "planner_configures_exploration": true,
+            "allow_planner_adopt": true,
+            "allow_agent_approve_replan": true,
+        });
+        let router = |value: Value| {
+            build_router(
+                state_with(&[RouteGroup::Health])
+                    .with_fallback(Some(Arc::new(PolicyFallback(value)))),
+            )
+        };
+        let app = router(upstream.clone());
+        let (status, _, _) = call(app.clone(), request("/api/health")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let mut req = request_with_token("/api/health?ignored=1", "named-planner");
+        req.headers_mut()
+            .insert(header::COOKIE, "other=value".parse().unwrap());
+        let (status, _, body) = call(app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["version"], HOST_VERSION);
+        assert!(payload.get("roles").is_none());
+        assert_eq!(payload["planner_configures_exploration"], true);
+        assert_eq!(payload["allow_planner_adopt"], true);
+        assert_eq!(payload["allow_agent_approve_replan"], true);
+
+        upstream["planner_configures_exploration"] = json!("true");
+        upstream["allow_planner_adopt"] = json!(false);
+        let req = || request_with_token("/api/health", "named-planner");
+        let (_, _, body) = call(router(upstream.clone()), req()).await;
+        let payload = json(&body);
+        assert!(payload.get("planner_configures_exploration").is_none());
+        assert!(payload.get("allow_planner_adopt").is_none());
+        assert_eq!(payload["allow_agent_approve_replan"], true);
+
+        upstream["member_id"] = json!("PlanB");
+        let (_, _, body) = call(router(upstream), req()).await;
+        assert!(json(&body).get("allow_agent_approve_replan").is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_policy_upstream_preserves_native_health() {
+        let app = build_router(
+            state_with(&[RouteGroup::Health]).with_fallback(Some(Arc::new(StubFallback))),
+        );
+        let (status, _, body) = call(app, request_with_token("/api/health", "named-planner")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["member_id"], "PlanA");
+        assert!(payload.get("planner_configures_exploration").is_none());
     }
 
     #[tokio::test]
@@ -3338,6 +3411,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exploration_policy_requires_fallback_before_any_native_update() {
+        let app = build_router(
+            state_with(&[RouteGroup::Planner]).with_planner_service(Some(Arc::new(StubPlanner))),
+        );
+        let path = "/api/tasks/T-1/policy";
+        for changes in [
+            json!({"exploration_enabled": true}),
+            json!({"exploration_enabled": false, "priority": 42}),
+            json!({"exploration_active_limit": 8}),
+            json!({"exploration_draft_limit": 0}),
+        ] {
+            let (status, _, body) =
+                call(app.clone(), post_json(path, Some("named-planner"), changes)).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(json(&body)["error"], "exploration_policy_unsupported");
+        }
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(path, Some("member"), json!({"exploration_enabled":true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, body) = call(
+            app,
+            post_json(
+                path,
+                Some("named-planner"),
+                json!({"priority":42, "exploration_enabled":null}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["priority"], 42);
+    }
+
+    #[tokio::test]
     async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
         let app = build_router(
             state_with(&RouteGroup::ALL)
@@ -3419,17 +3528,22 @@ mod tests {
         assert_eq!(json(&body)["priority"], 42);
         assert_eq!(json(&body)["catalogue_paused"], false);
 
-        // Policy update with `exploration_enabled` replays to Python fallback.
-        let (status, _, _) = call(
+        // Mixed policy updates must be forwarded intact, including false and zero.
+        let changes =
+            json!({"exploration_enabled": false, "exploration_draft_limit": 0, "priority": 42});
+        let (status, _, body) = call(
             app.clone(),
             post_json(
                 "/api/tasks/T-1/policy",
-                Some("planner"),
-                json!({"exploration_enabled": true}),
+                Some("named-planner"),
+                changes.clone(),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed = json(&body);
+        assert_eq!(echoed["auth"], "Bearer named-planner");
+        assert_eq!(json(echoed["body"].as_str().unwrap().as_bytes()), changes);
 
         // Node mutations enforce task ownership (404 on wrong task_id, 200 on match).
         let (status, _, _) = call(
