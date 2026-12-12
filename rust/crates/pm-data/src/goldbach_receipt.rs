@@ -116,6 +116,35 @@ pub async fn record_failure(
     sample: f64,
 ) -> Result<pm_domain::goldbach_retry::Decision, DataError> {
     use pm_domain::goldbach_retry::{self, Decision};
+    update_outbox(pool, expected_version, |doc| {
+        let outcome = goldbach_retry::record_failure(doc, key, now, failure, policy, sample)?;
+        let changed = outcome != Decision::AwaitEvidence;
+        Some((outcome, changed))
+    })
+    .await
+}
+
+/// Reset only the local budget of a confirmed dead letter while senders are
+/// stopped. The operator must resolve uncertain receipts before reopening.
+/// This operation neither resumes the gateway job nor dispatches a request.
+pub async fn reopen_for_manual_retry(
+    pool: &PgPoolHandle,
+    key: &str,
+    expected_version: i64,
+    now: f64,
+) -> Result<bool, DataError> {
+    update_outbox(pool, expected_version, |doc| {
+        let changed = pm_domain::goldbach_retry::reopen_for_manual_retry(doc, key, now)?;
+        Some((changed, changed))
+    })
+    .await
+}
+
+async fn update_outbox<T>(
+    pool: &PgPoolHandle,
+    expected_version: i64,
+    change: impl FnOnce(&mut Value) -> Option<(T, bool)>,
+) -> Result<T, DataError> {
     let mut tx = pool.begin_read_write().await?;
     isolate_schema(&mut tx).await?;
     let raw: String = sqlx::query_scalar(
@@ -127,9 +156,8 @@ pub async fn record_failure(
     .await?
     .ok_or_else(invalid)?;
     let mut doc: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
-    let outcome = goldbach_retry::record_failure(&mut doc, key, now, failure, policy, sample)
-        .ok_or_else(invalid)?;
-    if outcome != Decision::AwaitEvidence
+    let (outcome, changed) = change(&mut doc).ok_or_else(invalid)?;
+    if changed
         && sqlx::query(
             "UPDATE runtime_settings SET value=$1,version=version+1 WHERE name=$2 AND version=$3",
         )

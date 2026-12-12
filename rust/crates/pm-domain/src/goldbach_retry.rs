@@ -142,6 +142,59 @@ pub fn record_failure(
     Some(deadline.map_or(Decision::DeadLetter, Decision::DeferUntil))
 }
 
+/// Explicit operator action on a v1 submit record. The caller fences the version.
+/// Resolve uncertain receipts first. Resetting attempts to zero prevents
+/// observation-based reconciliation. Reopening never authorizes a send.
+/// Some(false) means no change. None rejects inconsistent input.
+pub fn reopen_for_manual_retry(doc: &mut Value, key: &str, now: f64) -> Option<bool> {
+    if doc["schema_version"] != 1 || !now.is_finite() || now < 0. {
+        return None;
+    }
+    let entry = doc.get_mut("entries")?.get_mut(key)?;
+    let task = entry["task_id"].as_str()?;
+    let uuid = crate::submission_identity::deterministic_submission_uuid(key)?;
+    if entry["action"] != "submit"
+        || entry["idempotency_key"] != key
+        || submit_key(task, entry["artifact_sha256"].as_str()?)? != key
+        || entry["submission_uuid"] != uuid
+        || !(0.0..=now).contains(&entry["updated_at"].as_f64()?)
+    {
+        return None;
+    }
+    match entry["state"].as_str()? {
+        "FAILED_TERMINAL" => {}
+        "PENDING" | "DISPATCHING" | "FAILED_RETRYABLE" | "REMOTE_ACCEPTED" | "RECONCILED" => {
+            return Some(false);
+        }
+        _ => return None,
+    }
+    if entry["remote_ref"] != ""
+        || entry["attempts"].as_u64()? == 0
+        || entry["max_attempts"].as_u64()? == 0
+    {
+        return None;
+    }
+    let history = entry["history"].as_array_mut()?;
+    let terminal = history.last()?;
+    if terminal["state"] != "FAILED_TERMINAL"
+        || !matches!(
+            terminal["reason"].as_str()?,
+            "terminal_rejection" | "retry_budget_exhausted"
+        )
+    {
+        return None;
+    }
+    history.push(json!({"state":"FAILED_RETRYABLE","at":now,"reason":"manual_retry"}));
+    history.drain(..history.len().saturating_sub(16));
+    entry["state"] = json!("FAILED_RETRYABLE");
+    entry["attempts"] = json!(0);
+    entry["next_retry_at"] = json!(0.0);
+    entry["last_error"] = json!("");
+    entry["error_class"] = json!("");
+    entry["updated_at"] = json!(now);
+    Some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +204,79 @@ mod tests {
         let doc = json!({"schema_version":1,"entries":{(key.clone()):{"task_id":"L-demo","artifact_sha256":artifact,"idempotency_key":key,"state":"DISPATCHING","remote_ref":"","action":"submit","max_attempts":3,"attempts":attempts,"updated_at":90.,"history":[]}},"stats":{"retried":0,"dead_lettered":0}});
         (key, doc)
     }
+
+    fn dead_letter(attempts: u64, status: u16) -> (String, Value) {
+        let (key, mut doc) = intent(attempts);
+        let entry = &mut doc["entries"][&key];
+        entry["submission_uuid"] = json!("07a90a3e-3e70-5bd5-b07f-8d821156c153");
+        entry["history"] = json!(vec![json!({"state":"DISPATCHING","at":90.}); 15]);
+        let failure = Failure::ConfirmedAbsent {
+            status,
+            retry_after: None,
+        };
+        assert_eq!(
+            record_failure(&mut doc, &key, 100., failure, Backoff::default(), 0.5),
+            Some(Decision::DeadLetter)
+        );
+        (key, doc)
+    }
+
+    #[test]
+    fn manual_retry_resets_only_the_local_budget_once() {
+        for (attempts, status) in [(1, 403), (3, 503)] {
+            let (key, mut doc) = dead_letter(attempts, status);
+            doc["entries"][&key]["next_retry_at"] = json!(200.);
+            let mut expected = doc.clone();
+            let entry = &mut expected["entries"][&key];
+            entry["state"] = json!("FAILED_RETRYABLE");
+            entry["attempts"] = json!(0);
+            entry["next_retry_at"] = json!(0.0);
+            entry["last_error"] = json!("");
+            entry["error_class"] = json!("");
+            entry["updated_at"] = json!(101.);
+            let history = entry["history"].as_array_mut().unwrap();
+            history.remove(0);
+            history.push(json!({"state":"FAILED_RETRYABLE","at":101.,"reason":"manual_retry"}));
+
+            assert_eq!(reopen_for_manual_retry(&mut doc, &key, 101.), Some(true));
+            assert_eq!(doc, expected);
+            assert_eq!(reopen_for_manual_retry(&mut doc, &key, 102.), Some(false));
+            assert_eq!(doc, expected);
+        }
+    }
+
+    #[test]
+    fn manual_retry_preserves_receipts_and_rejects_invalid_records_atomically() {
+        let (key, mut doc) = dead_letter(3, 503);
+        for now in [99., f64::NAN, f64::INFINITY] {
+            let before = doc.clone();
+            assert_eq!(reopen_for_manual_retry(&mut doc, &key, now), None);
+            assert_eq!(doc, before);
+        }
+        for (field, bad) in [
+            ("action", json!("claim")),
+            ("artifact_sha256", json!("b".repeat(64))),
+            ("submission_uuid", json!("wrong")),
+            ("remote_ref", json!("receipt")),
+            ("max_attempts", json!(0)),
+            ("history", Value::Null),
+            ("history", json!([{"state":"DISPATCHING"}])),
+        ] {
+            let mut invalid = doc.clone();
+            invalid["entries"][&key][field] = bad;
+            let before = invalid.clone();
+            assert_eq!(reopen_for_manual_retry(&mut invalid, &key, 101.), None);
+            assert_eq!(invalid, before);
+        }
+        for state in ["REMOTE_ACCEPTED", "RECONCILED"] {
+            doc["entries"][&key]["state"] = json!(state);
+            doc["entries"][&key]["remote_ref"] = json!("receipt");
+            let before = doc.clone();
+            assert_eq!(reopen_for_manual_retry(&mut doc, &key, 101.), Some(false));
+            assert_eq!(doc, before);
+        }
+    }
+
     #[test]
     fn bounded_jitter_and_exhaustion_match_legacy_cases() {
         let policy = Backoff {

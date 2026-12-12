@@ -273,4 +273,31 @@ async fn exercise(config: PgPoolConfig) {
             16
         );
     }
+
+    use pm_data::goldbach_receipt::reopen_for_manual_retry;
+    let dead = snapshot().await.unwrap();
+    let version = dead[1].1;
+    let (one, two) = tokio::join!(
+        reopen_for_manual_retry(&pool, KEY, version, 101.),
+        reopen_for_manual_retry(&fresh, KEY, version, 101.)
+    );
+    assert!(matches!(
+        (one, two),
+        (Ok(true), Err(pm_data::DataError::Conflict(_)))
+            | (Err(pm_data::DataError::Conflict(_)), Ok(true))
+    ));
+    let after = snapshot().await.unwrap();
+    assert_eq!(after[0], dead[0]);
+    assert_eq!(after[1].1, version + 1);
+    let doc: Value = serde_json::from_str(&after[1].0).unwrap();
+    let entry = &doc["entries"][KEY];
+    assert_eq!(entry["state"], "FAILED_RETRYABLE");
+    assert_eq!(entry["attempts"], 0);
+    assert_eq!(entry["submission_uuid"], UUID);
+    assert_eq!(entry["history"][15]["reason"], "manual_retry");
+    assert_eq!(doc["stats"]["dead_lettered"], 1);
+    assert!(!reopen_for_manual_retry(&fresh, KEY, version + 1, 102.)
+        .await
+        .unwrap());
+    assert_eq!(snapshot().await.unwrap(), after);
 }
