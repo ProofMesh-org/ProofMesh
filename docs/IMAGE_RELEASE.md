@@ -99,6 +99,10 @@ docker buildx build \
 
 这样"验的是哪一版镜像"不会含糊：稳定别名永远是上一次验收通过的版本，候选在冒烟前不可能被装上。
 
+### 启用顺序
+
+维护者先通过正常发布流程将带 `workflow_dispatch` 的工作流交付至默认分支 `main`，在 Actions 确认手动提升入口可用，随后才能为候选打标签。仅合入 `dev` 时不得启动候选式发布。构建前会比对默认分支与候选提交的工作流文件，内容不一致时停止。提升必须填写实际测试过的索引 `expected_digest`，格式为 `sha256:` 后跟 64 个小写十六进制字符。
+
 ### 第一步：构建候选（推版本 tag）
 
 在包含该工作流的 Engine 提交上创建一个新版本标签（每次发布唯一一个），然后推送：
@@ -185,7 +189,7 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 
 ### 判断对面是哪条线：看 `component`，不看 `version`
 
-`/api/health` 的 `version` 不能用来判断版本线：Rust Host 为了兼容也上报 `version: "2.14.0"`
+`/api/health` 的 `version` 随构建变化。例如 `dev@66bb00f` 返回 `2.14.0`，`v3.0.0` 返回 `3.0.0`
 （`rust/crates/pm-domain/src/lib.rs:9` 的 `HOST_VERSION` 注释就写着「aligned with proofmesh/__init__.py」）。
 要看 `component`：
 
@@ -239,6 +243,8 @@ docker run --rm \
 然后把三步结果打成 JSON 写到 stdout；任一步没拿到 2xx（含 400/404/连接失败）就以非零退出。`--once`
 做不到这件事：`run_once()` 在编译槽不可用、内存压力暂停、自检未被接受时会**在发认领之前**返回
 `False`，而 CLI 丢弃这个返回值照常退出 0。
+
+收到自检代际时，探针使用同一实例 ID 认领。心跳判定实例退役会停止认领，认领响应标记退役也会使探针失败。成功仅证明协议交互，实际作业执行仍需独立验证。
 
 成功时 JSON 形如：
 

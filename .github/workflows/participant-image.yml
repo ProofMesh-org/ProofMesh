@@ -14,8 +14,8 @@ on:
         description: 'Existing version tag to publish as participant-v1 (verifier-image-v1-YYYYMMDD.N)'
         required: true
       expected_digest:
-        description: 'Optional index digest the smoke test ran against; promotion fails when it differs'
-        required: false
+        description: 'Required index digest the smoke test ran against; promotion fails when it differs'
+        required: true
 
 permissions:
   contents: read
@@ -34,6 +34,17 @@ jobs:
     outputs:
       revision: ${{ steps.project.outputs.revision }}
     steps:
+      - name: Require the promotion workflow on the default branch first
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          workflow="repos/$GITHUB_REPOSITORY/contents/.github/workflows/participant-image.yml"
+          default_blob=$(gh api "$workflow?ref=$DEFAULT_BRANCH" --jq .sha)
+          candidate_blob=$(gh api "$workflow?ref=$GITHUB_SHA" --jq .sha)
+          test -n "$default_blob" && test "$default_blob" = "$candidate_blob" || {
+            echo '::error::Release the matching promotion workflow on the default branch before tagging'; exit 1; }
       - name: Pin the public Goldbach project for both architectures
         id: project
         run: |
@@ -151,11 +162,13 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Validate the requested version tag
+      - name: Validate the requested version tag and tested index digest
         env:
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
           VERSION_TAG: ${{ inputs.promote_version_tag }}
         run: |
           set -euo pipefail
+          [[ "$EXPECTED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::Invalid expected_digest"; exit 1; }
           if ! [[ "$VERSION_TAG" =~ ^verifier-image-v1-[0-9]{8}\.[0-9]+$ ]]; then
             echo "::error::promote_version_tag must look like verifier-image-v1-YYYYMMDD.N, got '$VERSION_TAG'"
             exit 1
@@ -176,10 +189,10 @@ jobs:
             --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$version_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
             echo "::error::$VERSION_TAG is not a published image index"; exit 1; }
-          if [ -n "$EXPECTED_DIGEST" ] && [ "$EXPECTED_DIGEST" != "$version_digest" ]; then
+          if [ "$EXPECTED_DIGEST" != "$version_digest" ]; then
             echo "::error::$VERSION_TAG is $version_digest but promotion expected $EXPECTED_DIGEST"; exit 1
           fi
-          docker buildx imagetools create -t "$IMAGE:participant-v1" "$IMAGE@$version_digest"
+          docker buildx imagetools create -t "$IMAGE:participant-v1" "$IMAGE@$EXPECTED_DIGEST"
           promoted=$(docker buildx imagetools inspect "$IMAGE:participant-v1" \
             --format '{{json .Manifest}}' | jq -r .digest)
           test "$promoted" = "$version_digest"
