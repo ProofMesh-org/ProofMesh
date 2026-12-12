@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import secrets
+import socket
+import subprocess
+import sys
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 from pathlib import Path
 
@@ -32,7 +39,18 @@ EXPECTED_TRIGGERS = {
 
 def test_rust_startup_checks_the_canonical_migration_definitions():
     manifest = Path(__file__).resolve().parents[1] / "rust/crates/pm-data/src/schema_bundle.json"
-    assert json.loads(manifest.read_text(encoding="utf-8"))["migrations"] == [
+    from proofmesh import broadcasts, schema
+    from proofmesh.db import TRIGGERS
+    from proofmesh.pg import PG_HELPER_FUNCTIONS
+
+    bundle = json.loads(manifest.read_text(encoding="utf-8"))
+    assert bundle["base_schema"] == PG_HELPER_FUNCTIONS + schema.SCHEMA + broadcasts.SCHEMA + TRIGGERS
+    assert bundle["triggers"] == TRIGGERS
+    assert bundle["migration_table_sql"] == migrations.MIGRATION_TABLE_SQL
+    assert bundle["migration_table_upgrade_sql"] == migrations.MIGRATION_TABLE_UPGRADE_SQL
+    assert bundle["baseline"] == dict(version=migrations.BASELINE_VERSION, name=migrations.BASELINE_NAME,
+                                      checksum=migrations.BASELINE_CHECKSUM)
+    assert bundle["migrations"] == [
         {"version": item.version, "name": item.name, "sql": item.sql, "checksum": migrations.checksum_for(item.name, item.sql)}
         for item in migrations.MIGRATIONS
     ]
@@ -246,3 +264,245 @@ def test_upgrade_replay_is_idempotent_and_enforces_the_settings_version(pg_db):
         conn.execute(
             "INSERT INTO runtime_settings(name, value, version) VALUES('one', '{}', 1)")
         assert conn.execute("SELECT count(*) FROM runtime_settings").fetchone()[0] == 2
+
+
+# Published v3.0.0. Use the released package for both the reference migration
+# and the rollback reader, even when the working tree contains newer SQL.
+RELEASE_COMMIT = "ef31e318d60a1030b9af24a958aa6f0e462f28d5"
+
+
+@pytest.fixture
+def migration_lab(tmp_path):
+    binary = os.getenv("PROOFMESH_MIGRATION_TEST_HOST")
+    if not binary:
+        pytest.skip("set PROOFMESH_MIGRATION_TEST_HOST to run the release compatibility matrix")
+    dsn = os.environ["PROOFMESH_DATABASE_URL"]
+    with psycopg.connect(dsn) as conn:
+        assert conn.info.server_version // 10000 == 16
+    release = tmp_path / "v3.0.0.zip"
+    subprocess.run(["git", "archive", "--format=zip", "-o", release, RELEASE_COMMIT, "proofmesh"],
+                   cwd=Path(__file__).resolve().parents[1], check=True)
+    return Path(binary).resolve(), release
+
+
+def release_db(lab, schema, *, read_only=False):
+    _, release = lab
+    dsn = os.environ["PROOFMESH_DATABASE_URL"]
+    source = """
+import json, sys
+from contextlib import closing
+from proofmesh import goldbach_policy, __version__
+from proofmesh.db import ProofMeshDB
+assert __version__ == '3.0.0'
+reader = sys.argv[1] == 'read'
+with closing(ProofMeshDB(read_only=reader, must_exist=reader)) as db:
+    if reader:
+        print(json.dumps(goldbach_policy.snapshot(db)))
+"""
+    result = subprocess.run([sys.executable, "-c", source, "read" if read_only else "write"],
+                            cwd=release.parent, check=True, text=True, stdout=subprocess.PIPE,
+                            env=dict(os.environ, PYTHONPATH=str(release), PROOFMESH_DATABASE_URL=dsn,
+                                     PROOFMESH_DB_SCHEMA=schema), timeout=45)
+    if read_only:
+        return json.loads(result.stdout)
+
+
+def host_process(lab, schema, *args, **overrides):
+    binary, _ = lab
+    dsn = os.environ["PROOFMESH_DATABASE_URL"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PROOFMESH_")}
+    env.update(PROOFMESH_DATABASE_URL=dsn, PROOFMESH_DB_SCHEMA=schema,
+               PROOFMESH_RUST_BACKEND="mock", **overrides)
+    return subprocess.Popen([binary, *args], env=env)
+
+
+def schema_snapshot(conn, *, include_times=False):
+    """Compare catalog definitions and every row. Ignore only installation time across installs."""
+    schema = conn.execute("SELECT current_schema()").fetchone()[0]
+    assert schema.startswith("pm_matrix_")
+    queries = {
+        "columns": """SELECT table_name, column_name, data_type, is_nullable, column_default,
+                             is_identity, identity_generation FROM information_schema.columns
+                      WHERE table_schema=current_schema() ORDER BY table_name,ordinal_position""",
+        "indexes": """SELECT tablename,indexname,indexdef FROM pg_indexes
+                     WHERE schemaname=current_schema() ORDER BY tablename,indexname""",
+        "constraints": """SELECT conrelid::regclass::text,conname,pg_get_constraintdef(oid)
+                  FROM pg_constraint WHERE connamespace=current_schema()::regnamespace ORDER BY 1,2""",
+        "triggers": """SELECT tgrelid::regclass::text,tgname,pg_get_triggerdef(t.oid)
+                  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+                  WHERE c.relnamespace=current_schema()::regnamespace AND NOT tgisinternal ORDER BY 1,2""",
+        "functions": """SELECT proname,pg_get_functiondef(oid) FROM pg_proc
+                  WHERE pronamespace=current_schema()::regnamespace ORDER BY 1,2""",
+    }
+    result = {label: [tuple(v.replace(schema + '.', '@schema.') if isinstance(v, str) else v
+                            for v in row) for row in conn.execute(query)] for label, query in queries.items()}
+    for table, in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() ORDER BY 1"):
+        value = "to_jsonb(t)"
+        if table == 'schema_migrations' and not include_times:
+            value += " - 'applied_at'"
+        query = psycopg.sql.SQL(f"SELECT ({value})::text FROM {{}} t ORDER BY 1").format(psycopg.sql.Identifier(table))
+        result[table] = [row[0] for row in conn.execute(query)]
+    for seq, in conn.execute("SELECT sequencename FROM pg_sequences WHERE schemaname=current_schema() ORDER BY 1"):
+        result[seq] = conn.execute(psycopg.sql.SQL("SELECT last_value,is_called FROM {}").format(
+            psycopg.sql.Identifier(seq))).fetchone()
+    return result
+
+
+def seed_history(conn, historical):
+    conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) "
+                 "VALUES ('fixture','Fixture','synthetic','[]','mock')")
+    conn.execute("INSERT INTO task_notes(task_id,author_member,author_role,kind,authority,content,created_at) "
+                 "VALUES ('fixture','fixture','host','note','fixture','synthetic text',123)")
+    conn.execute("INSERT INTO runtime_settings VALUES ('pool','{\"focus_limit\":2,\"ids\":[\"fixture\"]}',4)")
+    if historical:
+        conn.execute("DELETE FROM schema_migrations WHERE version>=6")
+        conn.execute("UPDATE schema_migrations SET checksum='' WHERE version=1")
+        conn.execute("ALTER TABLE verifier_workers DROP COLUMN hardware, DROP COLUMN hardware_at")
+        conn.execute("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) "
+                     "VALUES ('fixture-worker','fixture-member','mock',123)")
+
+
+def schema_connection(dsn, schema):
+    return psycopg.connect(dsn, options=f"-c search_path={schema}", autocommit=True)
+
+
+@pytest.mark.parametrize('scenario', ['empty', 'v3-release', 'historical-data'])
+def test_release_migration_matrix(migration_lab, scenario):
+    from proofmesh.pg import temporary_schema
+
+    dsn = os.environ["PROOFMESH_DATABASE_URL"]
+    snapshots = []
+    for implementation in ('released-python', 'current-rust'):
+        with temporary_schema(dsn, prefix='pm_matrix') as (_, schema), schema_connection(dsn, schema) as conn:
+            if scenario != 'empty':
+                release_db(migration_lab, schema)
+                seed_history(conn, scenario == 'historical-data')
+            if implementation == 'released-python':
+                release_db(migration_lab, schema)
+            else:
+                with host_process(migration_lab, schema, '--migrate') as process:
+                    assert process.wait(timeout=45) == 0
+            snapshot = schema_snapshot(conn)
+            assert len(snapshot['schema_migrations']) == 8
+            if scenario == 'historical-data':
+                assert conn.execute("SELECT worker_id,member_id FROM verifier_worker_owners").fetchall() == [
+                    ('fixture-worker', 'fixture-member')]
+            old_read = release_db(migration_lab, schema, read_only=True)
+            assert old_read['candidates'] == ([] if scenario == 'empty' else ['fixture'])
+            assert old_read['pool_version'] == (0 if scenario == 'empty' else 4)
+            snapshots.append(snapshot)
+    assert snapshots[0] == snapshots[1]
+    digest = hashlib.sha256(json.dumps(snapshots[1], sort_keys=True).encode()).hexdigest()
+    print(f"{scenario}: {digest}")
+
+
+def blocked_by(conn, blocker, count=1):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        matches = conn.execute("SELECT pid FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))",
+                               (blocker,)).fetchall()
+        if len(matches) == count:
+            return matches[0][0]
+        time.sleep(0.05)
+    pytest.fail('migration did not reach the controlled PostgreSQL lock')
+
+
+def test_release_migration_cancel_and_retry(migration_lab):
+    from proofmesh.pg import temporary_schema
+
+    dsn = os.environ["PROOFMESH_DATABASE_URL"]
+    with temporary_schema(dsn, prefix='pm_matrix') as (_, schema), schema_connection(dsn, schema) as conn:
+        release_db(migration_lab, schema)
+        seed_history(conn, historical=True)
+        # Stop inside the last INSERT, after v6's repair and v7's ALTER TABLE.
+        conn.execute("""CREATE FUNCTION pause_last_migration() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN PERFORM pg_advisory_xact_lock(hashtext(current_schema()),7); RETURN NEW; END $$""")
+        conn.execute("""CREATE TRIGGER pause_v7 BEFORE INSERT ON schema_migrations FOR EACH ROW
+                      WHEN (NEW.version=7) EXECUTE FUNCTION pause_last_migration()""")
+        before = schema_snapshot(conn, include_times=True)
+        conn.execute('SELECT pg_advisory_lock(hashtext(current_schema()),7)')
+        with host_process(migration_lab, schema, '--migrate') as process:
+            try:
+                victim = blocked_by(conn, conn.info.backend_pid)
+                assert conn.execute('SELECT pg_cancel_backend(%s)', (victim,)).fetchone() == (True,)
+                assert process.wait(timeout=15) == 1
+            finally:
+                conn.execute('SELECT pg_advisory_unlock(hashtext(current_schema()),7)')
+        assert schema_snapshot(conn, include_times=True) == before
+        with host_process(migration_lab, schema, '--migrate') as process:
+            assert process.wait(timeout=45) == 0
+        assert conn.execute('SELECT member_id FROM verifier_worker_owners').fetchall() == [('fixture-member',)]
+        assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone() == (7,)
+
+
+def test_release_migration_backup_restore(migration_lab, tmp_path):
+    from proofmesh.pg import temporary_schema
+
+    dsn = os.environ["PROOFMESH_DATABASE_URL"]
+    with temporary_schema(dsn, prefix='pm_matrix') as (_, schema), schema_connection(dsn, schema) as conn:
+        release_db(migration_lab, schema)
+        seed_history(conn, historical=True)
+        before = schema_snapshot(conn, include_times=True)
+        # Pass connection credentials through libpq environment, never argv.
+        env = os.environ.copy()
+        for option in psycopg.pq.Conninfo.parse(dsn.encode()):
+            if option.val is not None and option.envvar:
+                env[option.envvar.decode()] = option.val.decode()
+        archive = tmp_path / 'pre-upgrade.dump'
+        subprocess.run(['pg_dump', '--format=custom', '--schema', schema, '--file', archive],
+                       env=env, check=True, timeout=60)
+        with host_process(migration_lab, schema, '--migrate') as process:
+            assert process.wait(timeout=45) == 0
+        assert schema_snapshot(conn, include_times=True) != before
+        conn.execute(psycopg.sql.SQL('DROP SCHEMA {} CASCADE').format(psycopg.sql.Identifier(schema)))
+        subprocess.run(['pg_restore', '--single-transaction', '--exit-on-error', '--no-owner',
+                        '--no-acl', '--dbname', conn.info.dbname, archive], check=True, env=env, timeout=60)
+        assert schema_snapshot(conn, include_times=True) == before
+        assert release_db(migration_lab, schema, read_only=True)['candidates'] == ['fixture']
+
+
+def test_release_migration_concurrent_hosts(migration_lab):
+    from proofmesh.pg import temporary_schema
+
+    dsn = os.environ["PROOFMESH_DATABASE_URL"]
+    with temporary_schema(dsn, prefix='pm_matrix') as (_, schema), schema_connection(dsn, schema) as conn:
+        # Hold the migration lock until both processes are live and queued.
+        conn.execute('SELECT pg_advisory_lock(hashtext(current_schema()))')
+        with ExitStack() as stack:
+            migrators = [stack.enter_context(host_process(migration_lab, schema, '--migrate')) for _ in range(2)]
+            try:
+                blocked_by(conn, conn.info.backend_pid, count=2)
+            finally:
+                conn.execute('SELECT pg_advisory_unlock(hashtext(current_schema()))')
+            assert [p.wait(timeout=45) for p in migrators] == [0, 0]
+        before = schema_snapshot(conn, include_times=True)
+        with ExitStack() as stack:
+            hosts = []
+            token = secrets.token_urlsafe()
+            for _ in range(2):
+                with socket.socket() as sock:
+                    sock.bind(('127.0.0.1', 0))
+                    port = sock.getsockname()[1]
+                process = stack.enter_context(host_process(migration_lab, schema,
+                        PROOFMESH_RUST_BIND=f'127.0.0.1:{port}', PROOFMESH_RUST_HOST_TOKEN=token))
+                stack.callback(process.terminate)
+                hosts.append((process, port))
+            for process, port in hosts:
+                deadline = time.monotonic() + 20
+                request = urllib.request.Request(f'http://127.0.0.1:{port}/api/health',
+                                                 headers={'Authorization': f'Bearer {token}'})
+                while time.monotonic() < deadline:
+                    assert process.poll() is None, 'pm-host exited during startup'
+                    try:
+                        with urllib.request.urlopen(request, timeout=1) as health:
+                            assert health.status == 200
+                            break
+                    except ConnectionError:
+                        pass
+                    except urllib.error.URLError as exc:
+                        if not isinstance(exc.reason, ConnectionRefusedError):
+                            raise
+                    time.sleep(0.05)
+                else:
+                    pytest.fail('pm-host did not serve /api/health')
+        assert schema_snapshot(conn, include_times=True) == before

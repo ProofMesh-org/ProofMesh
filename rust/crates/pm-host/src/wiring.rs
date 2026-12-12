@@ -1138,7 +1138,7 @@ where
     }
 }
 
-/// Verifies `schema_migrations` at startup without duplicating Python's DDL truth source.
+/// Verifies `schema_migrations` at startup against the embedded SQL bundle.
 ///
 /// Fails fast if `schema_migrations` is unreadable, if the baseline row is missing, or if
 /// any supplied expected migration checksum drifts from the recorded SHA-256 fingerprint.

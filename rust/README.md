@@ -23,7 +23,7 @@ pm-host  (composition root: config, pool wiring, DI, graceful shutdown)
 ## Verification Commands
 
 ```bash
-python3 scripts/export_pg_schema_bundle.py --check
+cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle | cmp - rust/crates/pm-data/src/schema_bundle.json
 python3 scripts/check_rust_layers.py
 python3 scripts/check_rust_layers.py --self-test
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
@@ -33,18 +33,34 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 
 ## Schema Migrations
 
-`pm-host` embeds a JSON snapshot of the Python PostgreSQL schema and ordered
-migrations at compile time (`crates/pm-data/src/schema_bundle.json`). The file
-is generated from `proofmesh/schema`, `proofmesh/broadcasts`,
-`proofmesh/pg.py`, `proofmesh/db.py` and `proofmesh/migrations.py`; never edit
-it by hand. After changing any of those sources, run:
+The ordered manifest is `proofmesh/schema/sql/manifest.json`. Its UTF-8 SQL
+resources supply both the embedded Rust bundle and the legacy Python readers.
+`base_schema` lists the helper functions, table/index fragments, broadcasts and
+triggers in execution order. Each published migration has a version, name, SQL
+path and SHA-256 fingerprint over `name + NUL + sql`. Preserve its bytes,
+including whitespace. Append a new migration and update the current base DDL
+when changing the schema. A fresh database receives both, so migrations must be
+idempotent on the current layout.
+
+From the repository root, regenerate the committed artifact with the standalone
+Rust exporter. It builds without Python, PostgreSQL or the generated artifact:
 
 ```bash
-python3 scripts/export_pg_schema_bundle.py
+bundle=rust/crates/pm-data/src/schema_bundle.json
+cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle > "$bundle.new" && mv "$bundle.new" "$bundle"
 ```
 
-CI runs `python3 scripts/export_pg_schema_bundle.py --check` and fails when the
-committed bundle is stale.
+CI compares two independent invocations byte-for-byte with each other and the
+committed result. `pm-host` embeds that artifact at compile time; a deployed
+binary needs only its PostgreSQL connection to migrate. Python's `ProofMeshDB`
+continues to own its transaction, pool, adapters and submission recovery. Its
+bootstrap and the SQLite importer read the same packaged SQL. Goldbach and
+broadcast business logic, including their data queries, retain their existing
+entry points. The Python migration executor still verifies recorded checksums
+and handles legacy adoption. The Rust migration executor remains in `pm-data`.
+
+The [PostgreSQL 16 compatibility matrix](../docs/pg-migration-evidence.md) records the
+release checks, cancellation, concurrent startup and schema backup restore.
 
 Normal `pm-host` startup **does not** run migrations. Apply them explicitly
 before switching a deployment to the new binary:
