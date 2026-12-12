@@ -52,3 +52,9 @@ PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml 
 ```
 
 在合成工具的独立场景中，三次错误、一次预览和一次应用共五次只读查询，重复应用不再调用工具。无外部提交。另有两个数据库连接竞争一次登记，模拟丢失回复后没有第二次登记，收到明确未注册证据并度过退避窗口后才允许下一次登记。
+
+## 已验证源码的分包对照
+
+`pm_domain::goldbach_sources::submission_sources` 输入已通过验证的规范合并文本，返回按编译顺序排列的相对路径和内容。根据 [CLI 2.8.0 的源码规则](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/blob/925e91bcf2478e89c4955a18add75047c49c6603/goldbach_cli/lean_guard.py#L147-L215)，源码单文件最多 128 KiB，合计最多 128 个文件、16 MiB，包含生成的 import 和入口模块。分包仅沿完整节点边界切分。旧证书模式下保持原始字节，超过 2 MiB 时拒绝分割。不支持的前导命令、非规范节点和无法识别的冻结契约会停止分包。该纯函数不写入工作目录，不授予提交权限，也不替代 Lean 验证。
+
+使用独立、只读的 Python 参考检出目录（#625 的 `ddf5b0c17ff5544c32575bf3fe839c3d95b7368f`）和装有测试依赖的解释器，配置 `PM_REFERENCE_ROOT`、`PM_REFERENCE_PYTHON` 绝对路径并选用 Lean 4.36.0。执行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-domain --test goldbach_sources -- --include-ignored`。两个合成样本分别使用简单和带 witness 的冻结契约。比较三个文件的顺序、相对路径、每个字节，再在独立目录按顺序编译。该对照验证分包结果，不触发正式 CLI 上传。

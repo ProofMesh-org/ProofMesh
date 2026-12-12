@@ -161,6 +161,7 @@ pub mod goldbach_gap;
 pub mod goldbach_policy;
 pub mod goldbach_receipt;
 pub mod goldbach_retry;
+pub mod goldbach_sources;
 pub mod goldbach_sync;
 mod hardware;
 mod metrics;

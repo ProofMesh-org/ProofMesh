@@ -32,7 +32,7 @@ pub fn public_gap(gap: &Value) -> Result<PublicGap, DomainError> {
     })
 }
 
-fn valid_module(name: &str) -> bool {
+pub(crate) fn valid_module(name: &str) -> bool {
     let Some((area, target)) = name
         .strip_prefix("Conjectures.")
         .and_then(|s| s.split_once('.'))
