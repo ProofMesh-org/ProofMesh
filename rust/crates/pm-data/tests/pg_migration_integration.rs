@@ -69,6 +69,15 @@ async fn recorded_versions(pool: &PgPoolHandle) -> Vec<(i32, String, String)> {
     .collect()
 }
 
+fn versions_after(bundle: &pm_domain::SchemaMigrationBundle, version: i32) -> Vec<i32> {
+    bundle
+        .migrations
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| *v > version)
+        .collect()
+}
+
 async fn run_contract(
     dsn: &str,
     bundle: &pm_domain::SchemaMigrationBundle,
@@ -96,15 +105,19 @@ async fn run_contract(
     let fresh = apply_schema_migrations(&pool, bundle, 1234.5)
         .await
         .expect("fresh apply");
-    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let versions = versions_after(bundle, bundle.baseline.version);
+    let latest = *versions.last().unwrap();
+    assert_eq!(fresh.applied_versions, versions);
     assert!(fresh.adopted_versions.is_empty());
-    assert_eq!(fresh.highest_version, 9);
+    assert_eq!(fresh.highest_version, latest);
     assert!(!fresh.baseline_recorded);
 
     let recorded = recorded_versions(&pool).await;
     assert_eq!(
         recorded.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        std::iter::once(0)
+            .chain(versions.iter().copied())
+            .collect::<Vec<_>>()
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
@@ -156,7 +169,7 @@ async fn run_contract(
         .expect("second apply");
     assert!(second.applied_versions.is_empty());
     assert!(second.adopted_versions.is_empty());
-    assert_eq!(second.highest_version, 9);
+    assert_eq!(second.highest_version, latest);
     assert!(second.baseline_recorded);
 
     // Empty-board housekeeping must really acquire leadership. A standby
@@ -174,17 +187,50 @@ async fn run_contract(
     parity::summary_cursor(&pool, false).await;
     parity::summary_cursor(&pool, true).await;
 
+    // A local successor catches accidental caps on the number of pending migrations.
+    // Never write the test-only definition into the distributed bundle.
+    let mut extended = bundle.clone();
+    let name = "test-append-only";
+    let sql = "CREATE TABLE IF NOT EXISTS migration_append_test(id INTEGER PRIMARY KEY)";
+    extended
+        .migrations
+        .push(pm_domain::SchemaMigrationDefinition {
+            version: latest + 1,
+            name: name.into(),
+            sql: sql.into(),
+            checksum: pm_data::migration_checksum(name, sql),
+        });
+    let appended = apply_schema_migrations(&pool, &extended, 2400.)
+        .await
+        .unwrap();
+    assert_eq!(appended.applied_versions, [latest + 1]);
+    sqlx::query("DROP TABLE migration_append_test")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    parity::upgrade_from_three(&pool, &extended).await;
+    let present: bool = sqlx::query_scalar(
+        "SELECT to_regclass(current_schema() || '.migration_append_test') IS NOT NULL",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(
+        present,
+        "the appended migration must execute during upgrade"
+    );
+
     // A row recorded by an older build without checksums is adopted in place.
     sqlx::query("UPDATE schema_migrations SET checksum='' WHERE version=2")
         .execute(pool.pool())
         .await
         .unwrap();
-    let adopted = apply_schema_migrations(&pool, bundle, 3000.0)
+    let adopted = apply_schema_migrations(&pool, &extended, 3000.0)
         .await
         .expect("adopt apply");
     assert!(adopted.applied_versions.is_empty());
     assert_eq!(adopted.adopted_versions, vec![2]);
-    assert_eq!(adopted.highest_version, 9);
+    assert_eq!(adopted.highest_version, latest + 1);
 
     // Drift: editing an applied migration must fail with version and both
     // checksums, and must roll the attempt back untouched.
@@ -192,7 +238,7 @@ async fn run_contract(
         .execute(pool.pool())
         .await
         .unwrap();
-    let error = apply_schema_migrations(&pool, bundle, 4000.0)
+    let error = apply_schema_migrations(&pool, &extended, 4000.0)
         .await
         .expect_err("drift must fail");
     match error {
@@ -234,17 +280,17 @@ async fn run_contract(
     let second = second.expect("second concurrent apply");
     assert_eq!(
         first.applied_versions.len() + second.applied_versions.len(),
-        9,
+        versions.len(),
         "exactly one racer must apply every migration"
     );
     assert!(
         first.applied_versions.is_empty() || second.applied_versions.is_empty(),
         "one racer must observe the other's committed rows"
     );
-    assert_eq!(first.highest_version, 9);
-    assert_eq!(second.highest_version, 9);
+    assert_eq!(first.highest_version, latest);
+    assert_eq!(second.highest_version, latest);
     let race_rows = recorded_versions(&first_pool).await;
-    assert_eq!(race_rows.len(), 10, "baseline plus nine migrations");
+    assert_eq!(race_rows, recorded, "concurrent and fresh ledgers differ");
     first_pool.close().await;
     second_pool.close().await;
     admin.close().await;
@@ -283,7 +329,7 @@ async fn run_schema_bootstrap_contract(
         .unwrap();
     assert_eq!(current_schema, schema);
     let mut previous = bundle.clone();
-    previous.migrations.truncate(8);
+    previous.migrations.retain(|m| m.version <= 8);
     let report = apply_schema_migrations(&pool, &previous, 1234.5)
         .await
         .unwrap();
@@ -301,7 +347,7 @@ async fn run_schema_bootstrap_contract(
         .await
         .unwrap();
     let report = apply_schema_migrations(&pool, bundle, 1235.).await.unwrap();
-    assert_eq!(report.applied_versions, vec![9]);
+    assert_eq!(report.applied_versions, versions_after(bundle, 8));
     let trigger_modes:Vec<(String,String)>=sqlx::query_as("SELECT tgname,tgenabled::text FROM pg_trigger WHERE tgrelid IN
         ('verification_jobs'::regclass,'verifications'::regclass,'runtime_settings'::regclass) AND tgname LIKE 'capture_%' ORDER BY tgname")
         .fetch_all(pool.pool()).await.unwrap();
@@ -415,7 +461,7 @@ async fn run_legacy_repair_contract(
     sqlx::query("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('repair_worker','worker-owner','lean',1.0)")
         .execute(pool.pool()).await.unwrap();
     let applied = apply_schema_migrations(&pool, bundle, 2.0).await.unwrap();
-    assert_eq!(applied.applied_versions, vec![6, 7, 8, 9]);
+    assert_eq!(applied.applied_versions, versions_after(bundle, 5));
     let owner: Option<String> = sqlx::query_scalar(
         "SELECT member_id FROM verifier_worker_owners WHERE worker_id='repair_worker'",
     )

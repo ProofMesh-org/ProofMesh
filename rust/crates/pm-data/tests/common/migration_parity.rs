@@ -223,21 +223,22 @@ pub async fn upgrade_from_three(pool: &PgPoolHandle, bundle: &SchemaMigrationBun
     .await
     .unwrap();
     assert_eq!(recorded_versions(pool).await, before[..4]);
-    let pending = &bundle.migrations[3..];
+    let pending = &bundle.migrations[bundle.migrations.partition_point(|m| m.version <= 3)..];
     let names: Vec<_> = pending
         .iter()
         .map(|m| (m.version, m.name.as_str()))
         .collect();
-    assert_eq!(
-        names,
-        [
+    // This is the historical fixture prefix. Later migrations must run too.
+    assert!(
+        names.starts_with(&[
             (4, "runtime-settings"),
             (5, "exploration-attribution"),
             (6, "bootstrap-data-repair"),
             (7, "verifier-hardware"),
             (8, "event-outbox"),
             (9, "event-results")
-        ]
+        ]),
+        "changed historical migration sequence: {names:?}"
     );
 
     // Prove the upgrade SQL works without the current base DDL repairing objects first.
@@ -252,7 +253,7 @@ pub async fn upgrade_from_three(pool: &PgPoolHandle, bundle: &SchemaMigrationBun
     trial.rollback().await.unwrap();
 
     let applied = apply_schema_migrations(pool, bundle, 2200.).await.unwrap();
-    assert_eq!(applied.applied_versions, [4, 5, 6, 7, 8, 9]);
+    assert_eq!(applied.applied_versions, super::versions_after(bundle, 3));
     check_upgrade_shape(&mut db.acquire().await.unwrap()).await;
     let again = apply_schema_migrations(pool, bundle, 2300.).await.unwrap();
     assert!(again.applied_versions.is_empty());
