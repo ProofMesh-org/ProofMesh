@@ -1,4 +1,5 @@
 //! Private, single-writer Unix archive. Only normalized F1 rows reach either file.
+pub mod capacity;
 pub mod delivery;
 pub mod replay;
 use pm_domain::event_stream::{Reader, Record};
