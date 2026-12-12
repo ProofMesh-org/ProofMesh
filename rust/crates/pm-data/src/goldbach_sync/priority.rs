@@ -249,6 +249,32 @@ pub(super) async fn apply(
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
         .execute(&mut *tx)
         .await?;
+    // Planner writes lock nodes or proposals before checking the task policy.
+    // Lock the entire retiring batch before any task row, since one dispatch
+    // can span several tasks. A currently open node can be leased concurrently.
+    let retiring: Vec<_> = details
+        .iter()
+        .filter(|detail| detail.state == ExternalState::Solved)
+        .map(|detail| detail.task_id.as_str())
+        .collect();
+    if !retiring.is_empty() {
+        sqlx::query(
+            "SELECT 1 FROM nodes n JOIN tasks t USING (task_id)
+             WHERE n.task_id = ANY($1) AND t.status <> 'GOLDBACH_PROVED'
+             ORDER BY n.node_id FOR UPDATE OF n",
+        )
+        .bind(&retiring)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "SELECT 1 FROM replan_proposals p JOIN tasks t USING (task_id)
+             WHERE p.task_id = ANY($1) AND t.status <> 'GOLDBACH_PROVED'
+             AND p.status = 'PENDING' ORDER BY p.proposal_id FOR UPDATE OF p",
+        )
+        .bind(&retiring)
+        .execute(&mut *tx)
+        .await?;
+    }
     let (mut pauses, mut retirements) = (0, 0);
     for detail in &details {
         let id = &detail.task_id;

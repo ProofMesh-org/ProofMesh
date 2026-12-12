@@ -261,18 +261,46 @@ async fn transitions(pool: &PgPoolHandle, host: Checkpoint) {
             .unwrap(),
         "GOLDBACH_STANDBY"
     );
-    let mut host = host;
-    for at in [5260., 5280.] {
-        host = reconcile(
-            pool,
-            host,
-            vec![status("L-exp", "proved"), status("L-leased", "resolved")],
-            at,
-        )
+    // Hold the same node lock as force_release_node. While retirement waits,
+    // the Planner must still be able to check both tasks without a lock cycle.
+    let mut planner = pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT 1 FROM nodes WHERE node_id='L-leased' FOR UPDATE")
+        .execute(&mut *planner)
         .await
         .unwrap();
-        assert_eq!(host.progress().fast_retirements, 2);
+    let solved = || vec![status("L-exp", "proved"), status("L-leased", "resolved")];
+    let retirement = reconcile(pool, host, solved(), 5260.);
+    tokio::pin!(retirement);
+    let waiting = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *planner)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        result = &mut retirement => panic!("retirement bypassed Planner lock: {:?}", result.err()),
+        result = tokio::time::timeout(std::time::Duration::from_secs(4), waiting) => {
+            result.expect("retirement did not wait for the node");
+        }
     }
+    sqlx::query("SELECT 1 FROM tasks WHERE task_id IN ('L-exp','L-leased') ORDER BY task_id FOR SHARE NOWAIT")
+        .execute(&mut *planner)
+        .await
+        .expect("retirement locked a task before all nodes");
+    planner.commit().await.unwrap();
+    let host = retirement.await.unwrap();
+    assert_eq!(host.progress().fast_retirements, 2);
+    let host = reconcile(pool, host, solved(), 5280.).await.unwrap();
+    assert_eq!(host.progress().fast_retirements, 2);
     assert_eq!(
         read("SELECT status FROM nodes WHERE task_id='L-leased'")
             .await
