@@ -6,6 +6,9 @@ use std::{
     thread,
 };
 
+#[cfg(target_os = "linux")]
+mod startup;
+
 fn worker_binary() -> std::path::PathBuf {
     std::env::var_os("PM_NATIVE_TEST_DIR")
         .map(|dir| std::path::Path::new(&dir).join("pm-worker"))
@@ -20,6 +23,13 @@ fn read(listener: &TcpListener) -> (String, Value, std::net::TcpStream) {
     read_stream(listener.accept().unwrap().0)
 }
 fn read_stream(stream: std::net::TcpStream) -> (String, Value, std::net::TcpStream) {
+    read_request(stream, None)
+}
+fn read_request(
+    stream: std::net::TcpStream,
+    expected_auth: Option<&str>,
+) -> (String, Value, std::net::TcpStream) {
+    let mut authorized = false;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -32,11 +42,16 @@ fn read_stream(stream: std::net::TcpStream) -> (String, Value, std::net::TcpStre
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("authorization") && expected_auth.is_some() {
+                assert!(!authorized && Some(v.trim()) == expected_auth);
+                authorized = true;
+            }
             if k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap();
             }
         }
     }
+    assert_eq!(authorized, expected_auth.is_some());
     let mut body = vec![0; len];
     std::io::Read::read_exact(&mut reader, &mut body).unwrap();
     (
