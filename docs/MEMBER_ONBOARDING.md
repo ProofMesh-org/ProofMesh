@@ -35,6 +35,7 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
   在受信任的 Engine 检出运行 `python3 scripts/build_worker.py --out dist`。
   设置 `PROOFMESH_LEAN_PROJECT` 和 `PROOFMESH_WORKER_PYZ` 为项目与 dist/worker.pyz 的绝对路径，
   然后执行 `sh install.sh verifier --direct`。默认仅验证本人草稿。Worker 在前台运行，退出终端即停止。
+  基础模式扫描扩展库失败时，本次进程只申报 Lean 和 Mathlib，仍需通过 Host 自检。需要扩展时请修复项目并重启 Worker。
   不要在普通宿主机使用容器专用的 --sandbox-external。
 - 需要单独授权时使用 `proofmesh-client login --url "$PROOFMESH_URL" --role draft_verifier --token-out ~/.config/proofmesh/verifier.token`。
   正式验证需管理员手动授予 `trusted_verifier` 并配置可信 Worker。安装脚本的两种方式都只接草稿。

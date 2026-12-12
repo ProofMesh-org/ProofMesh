@@ -178,6 +178,7 @@ class VerifierWorker:
         # The participant image supports Lean and Mathlib only. Do not advertise
         # unrelated extension modules from the entire Lean toolchain.
         self.participant = os.environ.get("PROOFMESH_PARTICIPANT") == "1"
+        self.basic_inventory = self.participant
         self._memory_pressure = MemoryPressure()
         limit = self.verifier.l1_memory_limit.lower()
         limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
@@ -409,8 +410,17 @@ class VerifierWorker:
             return self._hardware_sample
 
     def _heartbeat_inventory(self):
-        if not self.participant:
-            return local_inventory(self.verifier)
+        if not self.basic_inventory:
+            try:
+                return local_inventory(self.verifier)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                if not (self.only_own and self.tier == "basic" and self.selfcheck_interval
+                        and self.verifier.project_dir and not self.baseline_policy):
+                    raise
+                # A slow extension scan must not prevent the personal Lean probes.
+                # Advertise no extensions for the remainder of this process.
+                LOG.warning("Extension scan failed, checking personal Lean and Mathlib only")
+                self.basic_inventory = True
         # Use Lake metadata and the installed Mathlib library. Host still
         # challenges both compilers and validates the reported environment.
         metadata = local_inventory(self.verifier, required_modules=())
@@ -880,7 +890,7 @@ class VerifierWorker:
         # One inventory scan per round; every probe is stamped with the same identity.
         with self.verifier.workspace_reader():
             try:
-                identity = (inventory_environment_id(self._heartbeat_inventory()) if self.participant
+                identity = (inventory_environment_id(self._heartbeat_inventory()) if self.basic_inventory
                             else environment_identity(self.verifier))
             except (OSError, ValueError, subprocess.SubprocessError):
                 identity = None

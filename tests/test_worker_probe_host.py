@@ -290,3 +290,27 @@ def test_retired_heartbeat_stops_probe_claim(tmp_path, monkeypatch):
     assert code == 1
     assert not report["steps"]["heartbeat"]["ok"]
     assert all(entry["path"] != CLAIM for entry in seen)
+
+
+def test_extension_timeout_only_falls_back_for_personal_lean(tmp_path, monkeypatch):
+    personal = make_worker("https://example.org", tmp_path, monkeypatch, only_own=True, selfcheck_interval=60)
+    shared = make_worker("https://example.org", tmp_path, monkeypatch, selfcheck_interval=60)
+    scans = []
+
+    def inventory(verifier, required_modules=None):
+        scans.append(required_modules)
+        if required_modules is None:
+            raise TimeoutError("extension scan")
+        return {"toolchain": "leanprover/lean4:v4.36.0"}
+
+    monkeypatch.setattr(worker_module, "local_inventory", inventory)
+    library = tmp_path / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+    library.parent.mkdir(parents=True)
+    library.touch()
+    basic = personal._heartbeat_inventory()
+    assert basic == {"toolchain": "leanprover/lean4:v4.36.0", "mathlib_available": True}
+    assert personal._heartbeat_inventory() == basic
+    assert scans == [None, (), ()]
+    assert personal.only_own and not personal.participant
+    with pytest.raises(TimeoutError):
+        shared._heartbeat_inventory()
