@@ -26,6 +26,28 @@ fn env_usize(key: &str, default: usize) -> usize {
         .max(1)
 }
 
+async fn measure(
+    request: reqwest::RequestBuilder,
+    expected: u16,
+) -> Result<(f64, bool), reqwest::Error> {
+    let began = Instant::now();
+    let response = request.send().await?;
+    let status = response.status().as_u16();
+    let is_json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    // Include the entire transfer, even for an expected 401. A short read is a
+    // transport error; local JSON validation is outside the latency sample.
+    let body = response.bytes().await?;
+    let latency_ms = began.elapsed().as_secs_f64() * 1000.0;
+    let matched = status == expected
+        && (status != 200
+            || (is_json && serde_json::from_slice::<serde_json::Value>(&body).is_ok()));
+    Ok((latency_ms, matched))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base = std::env::var("BENCH_BASE_URL").expect("BENCH_BASE_URL required");
@@ -70,34 +92,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(t) = &token {
                     request = request.bearer_auth(t);
                 }
-                let began = Instant::now();
-                match request.send().await {
-                    Ok(response) => {
-                        let latency = began.elapsed().as_secs_f64() * 1000.0;
-                        let status = response.status().as_u16();
-                        let mut matched = status == expect;
-                        if matched && status == 200 {
-                            let is_json = response
-                                .headers()
-                                .get(reqwest::header::CONTENT_TYPE)
-                                .and_then(|v| v.to_str().ok())
-                                .is_some_and(|v| v.starts_with("application/json"));
-                            match response.bytes().await {
-                                Ok(body) => {
-                                    matched = is_json
-                                        && serde_json::from_slice::<serde_json::Value>(&body)
-                                            .is_ok()
-                                }
-                                Err(_) => matched = false,
-                            }
-                        }
-                        let mut guard = stats.lock().expect("stats lock");
-                        guard[index].record(latency, matched);
-                    }
-                    Err(_) => {
-                        let mut guard = stats.lock().expect("stats lock");
-                        guard[index].record_transport_error();
-                    }
+                let result = measure(request, expect).await;
+                let mut guard = stats.lock().expect("stats lock");
+                match result {
+                    Ok((latency, matched)) => guard[index].record(latency, matched),
+                    Err(_) => guard[index].record_transport_error(),
                 }
             }
         }));
