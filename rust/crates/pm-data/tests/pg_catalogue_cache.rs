@@ -51,11 +51,15 @@ async fn settings(pool: &PgPoolHandle) -> Vec<(String, String, i64)> {
 }
 
 async fn plan(pool: &PgPoolHandle, at: f64) -> Plan<'_> {
-    with_metadata(pool, at, json!({"proved":false})).await
+    with_metadata(
+        pool,
+        at,
+        json!({"proved":false,"statement_sha256":"synthetic"}),
+    )
+    .await
 }
 async fn with_metadata(pool: &PgPoolHandle, at: f64, mut row: serde_json::Value) -> Plan<'_> {
     row["id"] = json!("L-admitted");
-    row["statement_sha256"] = json!("synthetic");
     let existing: GoldbachCatalogue = ["L-admitted", "L-legacy"]
         .into_iter()
         .map(|id| {
@@ -165,7 +169,12 @@ async fn exercise(config: PgPoolConfig) {
         legacy["first_seen"],
         json!({"L-admitted":10.0,"L-waiting":10.0})
     );
-    assert_eq!(legacy["public_details"], json!({}));
+    assert_eq!(
+        legacy["public_details"],
+        json!({"L-admitted":{
+            "gap":admitted["gap"],"revision":"synthetic","catalogue_revision":"a".repeat(40)
+        }})
+    );
 
     // A legacy detail writer changes just the cache version.
     let stale_cache = plan(&pool, 20.).await;
@@ -186,7 +195,13 @@ async fn exercise(config: PgPoolConfig) {
         Err(DataError::Conflict(_))
     ));
     assert_eq!(settings(&pool).await, after_legacy);
-    let second = plan(&pool, 30.).await.apply(complete()).await.unwrap();
+    // A missing statement revision must preserve the last verified detail.
+    let second = with_metadata(&pool, 30., json!({"proved":false}))
+        .await
+        .apply(complete())
+        .await
+        .unwrap();
+    legacy["catalogue"]["L-admitted"]["revision"] = json!(null);
     assert_eq!(second.progress().full_sync_runs, 2);
     assert_eq!(second.version(), 2);
     pool.close().await;
@@ -199,6 +214,7 @@ async fn exercise(config: PgPoolConfig) {
     let baseline = settings(&pool).await;
     for row in [
         json!({}),
+        json!({"proved":false,"statement_sha256":{"unrelated":"omit"}}),
         json!({"proved":false,"generated":true,"depth":1}),
         json!({"proved":false,"generated":true,"depth":null}),
         json!({"proved":false,"statement":"False","file":"lean/Conjectures/Demo/Gap.lean"}),
@@ -287,7 +303,12 @@ async fn exercise(config: PgPoolConfig) {
 
     // Only the Gateway cursor changes. Even a successful cache UPDATE must
     // roll back when the checkpoint compare-and-set loses.
-    let stale_cursor = plan(&pool, 40.).await;
+    let stale_cursor = with_metadata(
+        &pool,
+        40.,
+        json!({"proved":false,"statement_sha256":"stale"}),
+    )
+    .await;
     let deferred = plan(&pool, 41.).await.defer(60.).await.unwrap();
     assert_eq!(deferred.progress().full_sync_runs, 2);
     assert_eq!(deferred.progress().retry_after, 60.);
@@ -296,34 +317,37 @@ async fn exercise(config: PgPoolConfig) {
         Err(DataError::Conflict(_))
     ));
     let after_defer = settings(&pool).await;
-    let excluded = vec![
-        ("L-admitted".into(), Resolution::Excluded),
-        ("L-waiting".into(), Resolution::Excluded),
-    ];
     assert!(matches!(
-        stale_cursor.apply(excluded).await,
+        stale_cursor.apply(complete()).await,
         Err(DataError::Conflict(_))
     ));
     assert_eq!(settings(&pool).await, after_defer);
     let final_scan = with_metadata(
         &pool,
         60.,
-        json!({"proved":false,"generated":true,"depth":2}),
+        json!({"proved":false,"generated":true,"depth":2,"statement_sha256":"next"}),
     )
     .await
     .apply(complete())
     .await
     .unwrap();
+    let published = Snapshot::load(&pool, 60.).await.unwrap();
+    let doc = published.document();
+    let gap = &doc["catalogue"]["L-admitted"]["gap"];
+    assert_eq!(gap["depth"], 2);
     assert_eq!(
-        Snapshot::load(&pool, 60.).await.unwrap().document()["catalogue"]["L-admitted"]["gap"]
-            ["depth"],
-        2
+        doc["public_details"]["L-admitted"],
+        json!({"gap":gap,"revision":"next","catalogue_revision":"a".repeat(40)})
+    );
+    assert_eq!(
+        doc["public_details"]["L-waiting"],
+        legacy["public_details"]["L-waiting"]
     );
     assert_eq!(final_scan.progress().retry_after, 0.);
     assert_eq!(final_scan.progress().last_full_sync_at, 60.);
     assert_eq!(final_scan.progress().full_sync_runs, 3);
     assert_eq!(final_scan.progress().priority_sync_runs, 0);
-    assert_eq!(Snapshot::load(&pool, 60.).await.unwrap().version(), 4);
+    assert_eq!(published.version(), 4);
     let after = settings(&pool).await;
     for row in before {
         assert!(after.contains(&row));

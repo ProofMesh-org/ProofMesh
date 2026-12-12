@@ -144,7 +144,7 @@ impl Plan<'_> {
     /// Each merged ID must be accounted for exactly once. Unvisited desks and
     /// historical conflict markers remain in the cache supplied by the merge.
     pub async fn apply(
-        self,
+        mut self,
         decisions: Vec<(String, Resolution)>,
     ) -> Result<Checkpoint, DataError> {
         let MergedCatalogue {
@@ -218,9 +218,21 @@ impl Plan<'_> {
                 )
             });
             gap["module"] = json!(detail.module);
+            let revision = match &item.metadata["statement_sha256"] {
+                Value::Null => None,
+                Value::String(s) if s.trim().is_empty() => None,
+                Value::String(s) => Some(s.as_str()),
+                _ => return Err(invalid()),
+            };
+            // Only the filtered gap enters the same CAS as the catalogue.
+            if let Some(revision) = revision {
+                self.snapshot.document["public_details"][id.as_str()] = json!({
+                    "gap": gap, "revision": revision, "catalogue_revision": item.revision,
+                });
+            }
             let entry = json!({
                 "problem":item.problem,"root":root,"inactive":inactive,"gap":gap,
-                "catalogue_revision":item.revision,"revision":item.metadata["statement_sha256"],
+                "catalogue_revision":item.revision,"revision":revision,
                 "first_seen_at":item.first_seen_at,"points":item.points,
                 "readiness":item.readiness,"generated":generated,
                 "claims_only_pause":claims_only_pause,
