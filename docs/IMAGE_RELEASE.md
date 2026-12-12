@@ -9,7 +9,7 @@
 
 [Participant v3](../.github/workflows/participant-v3.yml) 在原生 amd64 和 arm64 上复用已发布的
 Lean 4.36 和 Mathlib 层，叠加本次构建的独立 Worker。两种架构都要通过 Rust Host、PostgreSQL、
-Docker Compose 与真实 Lean 的正反例验收。合入 dev 后自动发布 Compose 所声明的新版本镜像，
+Docker Compose 与真实 Lean 的正反例验收。PR 和 dev 推送只执行验收。工作流进入默认分支后，维护者在默认分支手动运行 Participant v3，填写与 Compose 完全一致的 `version_tag`。本次运行重新验收两种架构后才发布镜像并
 验证匿名拉取，不移动 participant-v1。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
 客户端用自带的 Compose 和 GitHub 设备授权启动，Host 无须额外提供 Compose 文件。
 

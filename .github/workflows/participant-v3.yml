@@ -1,5 +1,11 @@
 name: Participant v3
 on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: Exact participant-v3 tag from the reviewed Compose file
+        required: true
+        type: string
   pull_request:
     paths:
       - 'deploy/verifier/**'
@@ -51,14 +57,14 @@ jobs:
           docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && runner.arch == 'X64'
+        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && runner.arch == 'X64'
         with:
           name: tested-worker
           path: ${{ runner.temp }}/worker/worker.pyz
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -72,6 +78,15 @@ jobs:
         with:
           name: tested-worker
           path: worker
+      - name: Require the explicitly requested release version
+        env:
+          REQUESTED_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED_TAG" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
+          image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
+          [[ "$image" == "ghcr.io/proofmesh-org/proofmesh-verifier:$REQUESTED_TAG" ]]
+          chmod 644 worker/worker.pyz
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -83,8 +98,12 @@ jobs:
           set -euo pipefail
           image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
           [[ "$image" =~ ^ghcr\.io/proofmesh-org/proofmesh-verifier:participant-v3\.[0-9]+\.[0-9]+$ ]]
-          if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+          if docker buildx imagetools inspect "$image" >/dev/null 2>"$RUNNER_TEMP/lookup-error"; then
             echo "Existing tag left unchanged. Bump the image version for a new release."
+            exit 1
+          fi
+          if ! grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
+            echo "Unable to confirm tag availability. Refusing to publish."
             exit 1
           fi
           docker buildx build --platform linux/amd64,linux/arm64 --network=none \
