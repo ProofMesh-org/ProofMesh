@@ -77,13 +77,29 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
         assert!(matches!(host.claim_personal(&mut reg),Err(Error::NotReady)));
         let check=json!({"ok":true,"execution_class":null,"duration_ms":1,"local_environment_id":env,"lean_version":"4.36.0","reported_toolchain":toolchain});
         let result=json!({"id":first["selfcheck_challenge"]["id"],"checks":{"L1":check,"L1_MATHLIB":check}});
-        host.heartbeat(&mut reg,payload(result)).unwrap();
+        let healthy = host.heartbeat(&mut reg,payload(result)).unwrap();
         let mut lease=host.claim_personal(&mut reg).unwrap().unwrap();
         assert_eq!(lease.job().job_id,"mine");
         host.renew(&mut lease).unwrap();
         host.complete(&mut lease,json!({"ok":false,"guard_ok":true,"compiler_checked":true,"backend":"lean","execution_class":"LEAN_DIAG","duration_ms":1})).unwrap();
         assert_eq!(lease.state(Instant::now()),State::Confirmed);
         assert!(matches!(host.renew(&mut lease),Err(Error::NotReady)));
+
+        // A first failed follow-up keeps the Host healthy during its grace
+        // period. The Worker already knows its local L1 check failed.
+        let mut failed = check.clone();
+        failed["ok"] = json!(false);
+        failed["execution_class"] = json!("ENV_FAULT");
+        let next = &healthy["selfcheck_challenge"]["id"];
+        let result = json!({"id":next,"checks":{"L1":failed,"L1_MATHLIB":check}});
+        let grace = host.heartbeat(&mut reg, payload(result)).unwrap();
+        assert_eq!(grace["selfcheck_accepted"], *next);
+        assert_eq!(grace["health_status"], "HEALTHY");
+        assert!(matches!(host.claim_personal(&mut reg), Err(Error::NotReady)));
+
+        let result = json!({"id":grace["selfcheck_challenge"]["id"],"checks":{"L1":check,"L1_MATHLIB":check}});
+        host.heartbeat(&mut reg, payload(result)).unwrap();
+        assert!(host.claim_personal(&mut reg).unwrap().is_none());
     }).await.unwrap();
     #[cfg(target_os = "linux")]
     {

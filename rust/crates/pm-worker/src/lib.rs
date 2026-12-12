@@ -48,6 +48,10 @@ fn nonce() -> Result<String, Error> {
     Ok(hex::encode(bytes))
 }
 
+fn valid_path_segment(id: &str) -> bool {
+    !id.is_empty() && !matches!(id, "." | "..") && !id.contains(['/', '\\'])
+}
+
 type Object = Map<String, Value>;
 
 /// Partition the six inventory fields together. Reserve the largest possible
@@ -115,6 +119,7 @@ pub struct Registration {
     worker: String,
     instance: String,
     generation: Option<u64>,
+    passed_l1: Option<String>,
     ready: bool,
     retired: bool,
     pressure: MemoryPressure,
@@ -127,6 +132,7 @@ impl Registration {
             worker,
             instance: nonce()?,
             generation: None,
+            passed_l1: None,
             ready: false,
             retired: false,
             pressure: MemoryPressure::default(),
@@ -179,6 +185,15 @@ impl Registration {
         if !caps.get("selfcheck").is_some_and(Value::is_object) {
             return Err(Error::InvalidInventory);
         }
+        // The Host can keep an earlier success healthy for a grace period.
+        // A new local failure must revoke that evidence even if delivery fails.
+        let result = &caps["selfcheck"]["result"];
+        if !result.is_null() {
+            self.passed_l1 = result["id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && result["checks"]["L1"]["ok"] == true)
+                .map(str::to_owned);
+        }
         let id = nonce()?;
         let pages = split(&mut payload, &id, PAGE_BYTES)?;
         let total = pages.len() as u16;
@@ -215,6 +230,9 @@ impl Registration {
             self.generation = generation;
             self.ready = !self.pressure.paused()
                 && generation.is_some()
+                && self.passed_l1.as_deref().is_some_and(|id| {
+                    reply["selfcheck_accepted"] == id || reply["selfcheck_confirmed"] == id
+                })
                 && reply["protocol_version"] == 1
                 && reply["effective_kinds"]
                     .as_array()
@@ -243,11 +261,53 @@ impl Registration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const CHECK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     fn input(n: usize) -> Value {
-        json!({"backend":"lean","capabilities":{"selfcheck":{"interval_seconds":1800,"result":null},"modules":(0..n).map(|i|format!("Test.M{i}")).collect::<Vec<_>>()}})
+        json!({"backend":"lean","capabilities":{
+            "selfcheck":{"interval_seconds":1800,"result":{"id":CHECK,"checks":{"L1":{"ok":true}}}},
+            "modules":(0..n).map(|i|format!("Test.M{i}")).collect::<Vec<_>>()
+        }})
     }
     fn healthy() -> Value {
-        json!({"ok":true,"worker_id":"test","selfcheck_generation":1,"health_status":"HEALTHY","protocol_version":1,"effective_kinds":["L1"]})
+        json!({"ok":true,"worker_id":"test","selfcheck_generation":1,"selfcheck_confirmed":CHECK,
+            "health_status":"HEALTHY","protocol_version":1,"effective_kinds":["L1"]})
+    }
+
+    #[test]
+    fn healthy_status_needs_matching_local_l1_evidence() {
+        let mut reg = Registration::new("test".into()).unwrap();
+        let mut idle = input(0);
+        idle["capabilities"]["selfcheck"]["result"] = Value::Null;
+        reg.heartbeat(idle.clone(), |_| Ok(healthy())).unwrap();
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+
+        let mut ack = healthy();
+        ack["selfcheck_confirmed"] = Value::Null;
+        reg.heartbeat(input(0), |_| Ok(ack.clone())).unwrap();
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+        ack["selfcheck_accepted"] = json!(CHECK);
+        reg.heartbeat(input(0), |_| Ok(ack.clone())).unwrap();
+        assert!(reg.personal_claim().is_ok());
+        reg.heartbeat(idle.clone(), |_| Ok(healthy())).unwrap();
+        assert!(reg.personal_claim().is_ok());
+
+        // The Host can retain HEALTHY while it waits for a second failure.
+        let mut failed = input(0);
+        let next = "b".repeat(32);
+        failed["capabilities"]["selfcheck"]["result"] =
+            json!({"id":next,"checks":{"L1":{"ok":false}}});
+        let mut reply = healthy();
+        reply["selfcheck_confirmed"] = json!(next);
+        reg.heartbeat(failed, |_| Ok(reply.clone())).unwrap();
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+        reg.heartbeat(idle, |_| Ok(healthy())).unwrap();
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+
+        // A healthy response for another challenge is not a receipt.
+        reg.heartbeat(input(0), |_| Ok(reply.clone())).unwrap();
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+        reg.heartbeat(input(0), |_| Ok(healthy())).unwrap();
+        assert!(reg.personal_claim().is_ok());
     }
 
     #[test]
@@ -341,6 +401,7 @@ mod tests {
     #[test]
     fn wire_limit_accounts_for_escaped_values_and_descriptor() {
         let mut payload = input(0);
+        payload["capabilities"]["selfcheck"]["result"] = Value::Null;
         payload["capabilities"]["modules"] = json!(["A".repeat(110), "B".repeat(110)]);
         let id = "f".repeat(32);
         let parts = split(&mut payload, &id, 350).unwrap();

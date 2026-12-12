@@ -94,7 +94,7 @@ impl Host {
             let mut path = url.path_segments_mut().map_err(|_| Error::Configuration)?;
             path.pop_if_empty().extend(["api", "verifiers"]);
             for segment in segments {
-                if matches!(*segment, "" | "." | "..") || segment.contains(['/', '\\']) {
+                if !crate::valid_path_segment(segment) {
                     return Err(Error::InvalidReply);
                 }
                 path.push(segment);
@@ -131,6 +131,7 @@ impl Host {
 
     pub fn heartbeat(&self, reg: &mut Registration, mut payload: Value) -> Result<Value, Error> {
         if !payload["capabilities"].is_object() {
+            reg.ready = false;
             return Err(Error::InvalidInventory);
         }
         let status = reg.sample_capacity(Instant::now(), local_memory);
@@ -241,6 +242,18 @@ mod tests {
                 Err(Error::Configuration)
             ));
         }
+    }
+
+    #[test]
+    fn invalid_heartbeat_clears_previous_readiness_before_io() {
+        let host = Host::new("https://example.invalid", "fixture", Duration::from_secs(1)).unwrap();
+        let mut reg = Registration::new("test".into()).unwrap();
+        reg.ready = true;
+        assert_eq!(
+            host.heartbeat(&mut reg, json!({})),
+            Err(Error::InvalidInventory)
+        );
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
     }
 
     #[test]

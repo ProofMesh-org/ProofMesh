@@ -54,7 +54,7 @@ impl Registration {
             .checked_add(Duration::from_secs_f64(ttl))
             .ok_or(Error::InvalidReply)?;
         if job.worker_id != self.worker
-            || job.job_id.is_empty()
+            || !crate::valid_path_segment(&job.job_id)
             || job.kind != "L1"
             || job.job_class != "SHORT"
             || job.trust_tier != "DRAFT"
@@ -210,6 +210,23 @@ mod tests {
             Err(Error::Retired)
         ));
         assert_eq!(reg.personal_claim(), Err(Error::Retired));
+    }
+
+    #[test]
+    fn claims_reject_job_ids_that_cannot_be_transport_path_segments() {
+        let now = Instant::now();
+        let mut reg = Registration::new("fixture".into()).unwrap();
+        reg.ready = true;
+        let mut raw = json!({"job":assigned(now).job()});
+        raw["job"]["lease_ttl"] = json!(1);
+        for job_id in ["", ".", "..", "nested/job", r"nested\job"] {
+            let mut invalid = raw.clone();
+            invalid["job"]["job_id"] = json!(job_id);
+            assert!(matches!(
+                reg.accept_claim(&invalid, now, now),
+                Err(Error::InvalidReply)
+            ));
+        }
     }
 
     #[test]
