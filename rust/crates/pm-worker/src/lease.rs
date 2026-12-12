@@ -1,5 +1,6 @@
 //! Personal draft lease lifecycle. The caller owns I/O and keeps the original
 //! claim request until the Host reply is known. Never retry ambiguous POSTs.
+mod execution;
 use crate::{Error, Registration};
 use pm_domain::ClaimedVerificationJob;
 use serde_json::{json, Value};
@@ -244,5 +245,137 @@ mod tests {
             lease.acknowledge(&json!({"ok":true})).unwrap();
         }
         assert_eq!(lease.state(later), State::Confirmed);
+    }
+
+    #[test]
+    fn successful_renewal_extends_execution_and_stop_prevents_start() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        let stop = AtomicBool::new(false);
+        let mut lease = assigned(Instant::now());
+        lease.deadline = Instant::now() + Duration::from_millis(600);
+        let (tx, rx) = mpsc::channel();
+        let mut calls = 0;
+        let result = execution::supervise(
+            &mut lease,
+            &stop,
+            move |_| rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            |l| {
+                calls += 1;
+                if calls == 1 {
+                    return Err(Error::Transport);
+                }
+                let now = Instant::now();
+                l.renewed(200, &json!({"ok":true,"lease_expires_at":110}), now, now)?;
+                tx.send(42).unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(42));
+        assert_eq!(
+            lease.state(Instant::now() + Duration::from_secs(1)),
+            State::Running
+        );
+        let stopped = AtomicBool::new(true);
+        assert_eq!(
+            execution::supervise(
+                &mut lease,
+                &stopped,
+                |_| panic!("started after stop"),
+                |_| panic!()
+            ),
+            Err::<(), _>(Error::NotReady)
+        );
+        assert_eq!(lease.state(Instant::now()), State::Lost);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lease_loss_cancels_real_process_even_during_blocked_renewal() {
+        use std::{
+            ffi::OsStr,
+            path::Path,
+            sync::{atomic::AtomicBool, mpsc},
+        };
+        for blocked in [false, true] {
+            let mut lease = assigned(Instant::now());
+            lease.deadline = Instant::now() + Duration::from_millis(600);
+            let (tx, rx) = mpsc::channel();
+            let result = execution::supervise(
+                &mut lease,
+                &AtomicBool::new(false),
+                move |cancel| {
+                    let output = pm_executor::run(
+                        Path::new("/bin/sleep"),
+                        &[OsStr::new("10")],
+                        Path::new("/"),
+                        &[],
+                        pm_executor::Limits {
+                            timeout: Duration::from_secs(5),
+                            output_bytes: 1024,
+                            address_space_bytes: 256 << 20,
+                        },
+                        cancel,
+                    )
+                    .unwrap();
+                    tx.send(matches!(
+                        output.termination,
+                        pm_executor::Termination::Cancelled
+                    ))
+                    .unwrap();
+                },
+                |l| {
+                    if blocked {
+                        // The executor must stop before this transport call returns.
+                        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+                        Err(Error::Transport)
+                    } else {
+                        let now = Instant::now();
+                        l.renewed(409, &Value::Null, now, now)
+                    }
+                },
+            );
+            assert_eq!(result, Err(Error::NotReady));
+            if !blocked {
+                assert!(rx.try_recv().unwrap());
+            }
+            assert_eq!(lease.state(Instant::now()), State::Lost);
+            assert!(lease
+                .begin_completion(
+                    Instant::now(),
+                    json!({"backend":"lean","compiler_checked":true,"guard_ok":true,"ok":true})
+                )
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn operator_stop_and_failed_execution_fence_completion() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        let mut lease = assigned(Instant::now());
+        let result = execution::supervise(
+            &mut lease,
+            &stop,
+            |flag| {
+                stop.store(true, Ordering::Release);
+                let end = Instant::now() + Duration::from_secs(2);
+                while !flag.load(Ordering::Acquire) && Instant::now() < end {
+                    std::thread::park_timeout(Duration::from_millis(5));
+                }
+                flag.load(Ordering::Acquire)
+            },
+            |_| Err(Error::Transport),
+        );
+        assert_eq!(result, Err(Error::NotReady));
+        assert_eq!(lease.state(Instant::now()), State::Lost);
+        let mut lease = assigned(Instant::now());
+        let failed: Result<(), _> = execution::supervise(
+            &mut lease,
+            &AtomicBool::new(false),
+            |_| panic!("synthetic failure"),
+            |_| panic!("unexpected renewal"),
+        );
+        assert_eq!(failed, Err(Error::NotReady));
+        assert_eq!(lease.state(Instant::now()), State::Lost);
     }
 }
