@@ -139,6 +139,68 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_completion_is_not_sent_again() {
+        use crate::lease::State;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = Host::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = BufReader::new(conn);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /api/verifiers/jobs/sample/complete "));
+            let mut length = None;
+            loop {
+                line.clear();
+                assert!(request.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            request.read_exact(&mut body).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["lease_epoch"],
+                3
+            );
+            // Drop only after consuming the request, without sending a receipt.
+        });
+        let mut reg = Registration::new("fixture".into()).unwrap();
+        reg.ready = true;
+        let job = pm_domain::ClaimedVerificationJob {
+            job_id: "sample".into(),
+            worker_id: "fixture".into(),
+            kind: "L1".into(),
+            job_class: "SHORT".into(),
+            backend: "lean".into(),
+            trust_tier: "DRAFT".into(),
+            lease_epoch: 3,
+            lease_expires_at: 500.0,
+            ..Default::default()
+        };
+        let mut raw = json!({"job":job});
+        raw["job"]["lease_ttl"] = json!(30);
+        let now = Instant::now();
+        let mut lease = reg.accept_claim(&raw, now, now).unwrap().unwrap();
+        let failure = json!({"ok":false,"guard_ok":true,"backend":"lean","compiler_checked":true});
+        assert!(host.complete(&mut lease, failure.clone()).is_err());
+        server.join().unwrap();
+        assert_eq!(lease.state(Instant::now()), State::Unconfirmed);
+        assert_eq!(host.complete(&mut lease, failure), Err(Error::NotReady));
+    }
+
+    #[test]
     fn never_follow_or_replay_mutating_requests() {
         for status in [307, 503] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
