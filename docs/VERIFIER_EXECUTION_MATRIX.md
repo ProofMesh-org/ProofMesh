@@ -30,6 +30,12 @@ A separate writer process exited with code 23 while holding a lock and anonymous
 
 The supported subset excludes arbitrary namespace layouts, global simp rewrites, evaluator suffixes, large multi-file preflight and certificate exports with overlays. It cannot establish sandbox readiness or full Worker compatibility. Roll back by stopping new dispatch, draining children, preserving the pinned project and samples and restoring the previous executor.
 
+### Operator settings
+
+[`settings::Options`](../rust/crates/pm-executor/src/settings.rs) fills omitted `node` and `ops` flags. Node requests one slot without build jobs or a short-slot reservation. Ops requests builds and reserves a short slot. Neither implies admission. Explicit values win. Pass the measured host core count, cgroup `cpu.max` and per-slot hard memory limit to `slot`. It divides available cores by concurrency with a minimum of one thread and reserves 15 percent memory headroom. The reference inputs `8g`, `12G` and `512m` yielded `-M` values of 6963, 10444 and 435 respectively in both implementations. Malformed supplied quotas fail closed. The caller chooses deadlines and enforces the deployment limits. Legacy defaults are 180 seconds for L1 and 930 seconds for L2.
+
+`Toolchain::resolve` considers operator config, environment and then the pinned release. It reports invalid overrides by source without echoing values. Discovery supports the baseline's three-component releases and numeric `-rc` suffixes. A candidate path under the supplied home directory still needs the pinned workspace and compiler measurement. Custom build suffixes supported by the legacy doctor remain outside the baseline contract.
+
 ### Scoped declarations, L2 and certificate checks
 
 The [scope resolver](../rust/crates/pm-executor/src/scope.rs) handles balanced line-oriented sections and the merger's `ProofMesh.Node_<id>.goal` layout. A single matching theorem must remain visible after masking comments. Unknown or ambiguous scopes return an environment failure. Both implementations accepted the nested fixture and `noncomputable local instance`. Both allowed `local noncomputable instance` through the static check, then reported `LEAN_DIAG` from Lean 4.36.0.
@@ -65,7 +71,7 @@ export PM_GUARD_REFERENCE_PYTHON="$PM_EXECUTOR_PYTHON"
 cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-executor -- --include-ignored --test-threads=1
 ```
 
-The fixture uses `-M 512 -j 1`, 400000 heartbeats, a 64 KiB combined output budget and a 20 second deadline per request. The cold Lake run reached its deadline under an 8 GiB virtual address limit on this machine. With a 16 GiB limit it completed. This is a per-process address-space ceiling, independent of physical memory and admission tiers. The full local run passed all 29 tests with no ignored cases. CI can run the simulated tests without the optional toolchain by omitting `--include-ignored`.
+The fixture uses `-M 512 -j 1`, 400000 heartbeats, a 64 KiB combined output budget and a 20 second deadline per request. The cold Lake run reached its deadline under an 8 GiB virtual address limit on this machine. With a 16 GiB limit it completed. This is a per-process address-space ceiling, independent of physical memory and admission tiers. The local run includes the optional real compiler and legacy reference checks. CI can run the simulated tests without the optional toolchain by omitting `--include-ignored`.
 
 ## Original probe comparisons
 

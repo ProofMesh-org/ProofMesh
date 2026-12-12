@@ -23,7 +23,7 @@ fn lower_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn version(toolchain: &str) -> Option<&str> {
+pub(crate) fn version(toolchain: &str) -> Option<&str> {
     let value = toolchain.strip_prefix("leanprover/lean4:v")?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let release = if let Some((release, rc)) = value.split_once("-rc") {
