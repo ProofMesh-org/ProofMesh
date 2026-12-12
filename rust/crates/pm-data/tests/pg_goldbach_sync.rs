@@ -78,6 +78,18 @@ async fn exercise(config: PgPoolConfig) {
     assert!(
         rows[0].research_enabled && rows[0].leased_explorations == 1 && rows[1].leased_nodes == 1
     );
+    assert!(rows[2].focused && rows[5].grace_paused);
+    assert_eq!((rows[3].priority, rows[4].priority), (60, 50));
+    use std::cmp::Reverse;
+    assert!(rows
+        .iter()
+        .map(|row| (
+            Reverse(row.leased_nodes + row.leased_explorations),
+            Reverse(row.focused),
+            Reverse(row.priority),
+            &row.task_id,
+        ))
+        .is_sorted());
     assert_eq!(
         priority_tasks(&mut read, 5000., 2).await.unwrap(),
         rows[..2]
