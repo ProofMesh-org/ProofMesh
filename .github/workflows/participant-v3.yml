@@ -11,7 +11,9 @@ on:
       - 'deploy/verifier/**'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'scripts/build_worker.py'
+      - 'rust/tools/pm-tools/src/bin/build-worker.rs'
+      - 'rust/tools/pm-tools/src/worker_bundle.rs'
+      - 'rust/tools/pm-tools/src/build_worker/**'
       - 'proofmesh/**/*.py'
       - 'rust/crates/pm-service/src/verifier/**'
   push:
@@ -20,7 +22,9 @@ on:
       - 'deploy/verifier/**'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'scripts/build_worker.py'
+      - 'rust/tools/pm-tools/src/bin/build-worker.rs'
+      - 'rust/tools/pm-tools/src/worker_bundle.rs'
+      - 'rust/tools/pm-tools/src/build_worker/**'
       - 'proofmesh/**/*.py'
       - 'rust/crates/pm-service/src/verifier/**'
 permissions:
@@ -64,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
-          python scripts/build_worker.py --out "$RUNNER_TEMP/worker"
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$RUNNER_TEMP/worker"
           chmod 644 "$RUNNER_TEMP/worker/worker.pyz"
           docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
