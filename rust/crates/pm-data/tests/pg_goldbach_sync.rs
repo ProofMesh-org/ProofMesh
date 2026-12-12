@@ -357,7 +357,8 @@ async fn catalogue_changes(pool: &PgPoolHandle) {
     let db = pool.pool();
     sqlx::raw_sql("INSERT INTO task_notes(task_id,author_member,author_role,kind,authority,content,created_at) VALUES
         ('L-exp','host','host','goldbach_retired_from','authoritative','GOLDBACH_PROVED',6100),
-        ('L-leased','host','host','goldbach_created','authoritative','fixture',6100);
+        ('L-leased','host','host','goldbach_created','authoritative','fixture',6100),
+        ('L-leased','host','host','goldbach_focus_selected','authoritative','stale selection',6101);
         INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,merged_source)
         VALUES('L-legacy','Synthetic','fixture','[]','lean','GOLDBACH_PROVED','merged');").execute(db).await.unwrap();
     let scan = || Scan::start(pool, 7000.);
@@ -432,6 +433,20 @@ async fn catalogue_changes(pool: &PgPoolHandle) {
         .await
         .unwrap(),
         3
+    );
+    // A stale catalogue cannot override a concurrent scheduler, and an empty
+    // complete catalogue never implicitly retires local tasks.
+    let empty = json!({"gaps":[]});
+    let one = scan().await.unwrap().plan(pool, &empty).await.unwrap();
+    let two = scan().await.unwrap().plan(pool, &empty).await.unwrap();
+    let (a, b) = tokio::join!(
+        one.apply(pool, vec![], 7250.),
+        two.apply(pool, vec![], 7250.)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(
+        statuses().await.unwrap(),
+        ["ACTIVE", "GOLDBACH_STANDBY", "MERGED"]
     );
     let closed = json!({"gaps":[{"id":"L-exp","proved":true}]});
     let plan = scan().await.unwrap().plan(pool, &closed).await.unwrap();

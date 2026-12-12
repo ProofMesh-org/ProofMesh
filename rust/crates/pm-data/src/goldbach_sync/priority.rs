@@ -71,9 +71,9 @@ async fn reopen(db: &mut PgConnection, id: &str) -> Result<(), DataError> {
         "SELECT EXISTS(SELECT FROM task_notes n JOIN tasks t USING(task_id)
          WHERE n.task_id=$1 AND n.author_role='host' AND n.kind='goldbach_created'
          AND t.status='GOLDBACH_STANDBY' AND EXISTS(SELECT FROM task_notes r
-         WHERE r.task_id=n.task_id AND r.author_role='host' AND r.kind='goldbach_reopened')
+         WHERE r.task_id=n.task_id AND r.author_role='host' AND r.kind='goldbach_reopened'
          AND NOT EXISTS(SELECT FROM task_notes s WHERE s.task_id=n.task_id
-         AND s.author_role='host' AND s.kind='goldbach_focus_selected'))",
+         AND s.author_role='host' AND s.kind='goldbach_focus_selected' AND s.note_id>r.note_id)))",
     )
     .bind(id)
     .fetch_one(&mut *db)
