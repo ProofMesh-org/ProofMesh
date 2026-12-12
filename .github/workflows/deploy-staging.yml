@@ -48,11 +48,12 @@ jobs:
           python -m pip install pytest "psycopg>=3.2"
       - name: Run core contract and schema checks
         run: pytest -q
+      - uses: dtolnay/rust-toolchain@stable
       - name: Check Rust layer boundaries and verifier Dockerfile
         run: |
-          python scripts/check_rust_layers.py
-          python scripts/check_rust_layers.py --self-test
-          python scripts/check_verifier_image.py deploy/Dockerfile.verifier
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
 
   build:
     runs-on: ubuntu-latest
