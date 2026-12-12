@@ -106,6 +106,47 @@ pub(crate) fn failure(field: &str) -> Value {
 }
 
 #[cfg(test)]
+pub(crate) fn malformed_budgets() -> [Value; 6] {
+    let huge = serde_json::from_str(&format!("1{}", "0".repeat(1000))).unwrap();
+    [
+        json!("60"),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!(-1),
+        huge,
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn malformed_fingerprints() -> [(Value, Option<Value>, &'static str); 6] {
+    [
+        (
+            json!("bad fingerprint"),
+            Some(json!("base-1")),
+            "environment_fingerprint",
+        ),
+        (json!([]), Some(json!("base-1")), "environment_fingerprint"),
+        (json!(1), Some(json!("base-1")), "environment_fingerprint"),
+        (
+            json!({"toolchain":"lean-v1","module_builds":[]}),
+            None,
+            "baseline_id",
+        ),
+        (
+            json!({"toolchain":"lean-v1","module_builds":[]}),
+            Some(Value::Null),
+            "baseline_id",
+        ),
+        (
+            json!({"toolchain":"lean-v1","module_builds":[{}]}),
+            Some(json!("base-1")),
+            "environment_fingerprint.module_builds",
+        ),
+    ]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn fixture() -> (Registration, Value) {
@@ -215,44 +256,12 @@ mod tests {
     #[test]
     fn malformed_budget_and_fingerprint_diagnostics() {
         let (mut reg, valid) = fixture();
-        let huge: Value =
-            serde_json::from_str(&format!("1{}", "0".repeat(1000))).unwrap_or(json!(1e100));
-        for value in [
-            json!("60"),
-            json!(true),
-            json!([]),
-            json!({}),
-            json!(-1),
-            huge,
-        ] {
+        for value in malformed_budgets() {
             let mut bad = valid.clone();
             bad["job"]["remaining_seconds"] = value;
             check(&mut reg, &bad, &valid, "remaining_seconds");
         }
-        for (fp, baseline, field) in [
-            (
-                json!("bad fingerprint"),
-                Some(json!("base-1")),
-                "environment_fingerprint",
-            ),
-            (json!([]), Some(json!("base-1")), "environment_fingerprint"),
-            (json!(1), Some(json!("base-1")), "environment_fingerprint"),
-            (
-                json!({"toolchain":"lean-v1","module_builds":[]}),
-                None,
-                "baseline_id",
-            ),
-            (
-                json!({"toolchain":"lean-v1","module_builds":[]}),
-                Some(Value::Null),
-                "baseline_id",
-            ),
-            (
-                json!({"toolchain":"lean-v1","module_builds":[{}]}),
-                Some(json!("base-1")),
-                "environment_fingerprint.module_builds",
-            ),
-        ] {
+        for (fp, baseline, field) in malformed_fingerprints() {
             let mut bad = valid.clone();
             bad["job"]["environment_fingerprint"] = fp;
             if let Some(id) = baseline {

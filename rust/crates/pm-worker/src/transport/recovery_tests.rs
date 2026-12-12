@@ -265,3 +265,7 @@ fn confirmation_write_failure_preserves_the_pre_send_fence() {
     );
     assert!(listener.accept().is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[path = "draft_roundtrip.rs"]
+mod draft_roundtrip;

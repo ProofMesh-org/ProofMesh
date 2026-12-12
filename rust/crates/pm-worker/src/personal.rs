@@ -185,36 +185,49 @@ impl<'a> Personal<'a> {
         if stop.load(Ordering::Acquire) {
             return Ok(Outcome::Paused);
         }
-        let Some((mut lease, invalid)) = self.host.claim_draft(&mut self.reg)? else {
-            return Ok(Outcome::Idle);
-        };
-        match lease.state(Instant::now()) {
-            State::Confirmed => return Ok(Outcome::Duplicate),
-            State::Unconfirmed => return Err(Error::Unconfirmed),
-            State::Lost => return Err(Error::NotReady),
-            State::Running => {}
-        }
-        let report = if let Some(field) = invalid {
-            crate::lease::wire::failure(field)
-        } else {
-            let job = lease.job().clone();
-            self.host.supervise(&mut lease, stop, |flag| {
-                execute(&self.verifier, &job, flag, self.reg.shared_drafts)
-            })?
-        };
-        if stop.load(Ordering::Acquire) {
-            lease.cancel();
-            return Err(Error::NotReady);
-        }
-        if let Err(error) = self.host.complete(&mut lease, report) {
-            if !self.host.pending_completions(&self.reg.worker)?.is_empty() {
-                return Err(Error::Unconfirmed);
-            }
-            return Err(error);
-        }
-        Ok(Outcome::Confirmed)
+        let shared = self.reg.shared_drafts;
+        run_draft(&self.host, &mut self.reg, stop, |job, flag| {
+            execute(&self.verifier, job, flag, shared)
+        })
     }
 }
+
+/// One synchronous claim after registration and self-check. The slot is free
+/// when this returns. Only a validated input can reach the execution callback.
+pub(crate) fn run_draft(
+    host: &Host,
+    reg: &mut Registration,
+    stop: &AtomicBool,
+    run: impl FnOnce(&ClaimedVerificationJob, &AtomicBool) -> Value + Send,
+) -> Result<Outcome, Error> {
+    let Some((mut lease, invalid)) = host.claim_draft(reg)? else {
+        return Ok(Outcome::Idle);
+    };
+    match lease.state(Instant::now()) {
+        State::Confirmed => return Ok(Outcome::Duplicate),
+        State::Unconfirmed => return Err(Error::Unconfirmed),
+        State::Lost => return Err(Error::NotReady),
+        State::Running => {}
+    }
+    let report = if let Some(field) = invalid {
+        crate::lease::wire::failure(field)
+    } else {
+        let job = lease.job().clone();
+        host.supervise(&mut lease, stop, |flag| run(&job, flag))?
+    };
+    if stop.load(Ordering::Acquire) {
+        lease.cancel();
+        return Err(Error::NotReady);
+    }
+    if let Err(error) = host.complete(&mut lease, report) {
+        if !host.pending_completions(&reg.worker)?.is_empty() {
+            return Err(Error::Unconfirmed);
+        }
+        return Err(error);
+    }
+    Ok(Outcome::Confirmed)
+}
+
 fn inventory<'a>(v: &Verifier<'a>, shared: bool) -> LocalInventory<'a> {
     LocalInventory {
         toolchain: Some(v.baseline.lean_toolchain),
