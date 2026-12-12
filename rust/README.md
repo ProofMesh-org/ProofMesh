@@ -137,3 +137,9 @@ Run `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin image-
 ### Verify the image recipe
 
 From the repository root run `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier --json`. The ten checks use the Dockerfile text and need no Docker daemon. Exit codes are 0 for a passing recipe, 1 for failed checks and 2 for unreadable input or invalid arguments. The default path is relative to the repository root. The JSON output uses compact formatting. Human-readable output and parsed JSON match the Python reference on the current recipe and fixtures with a missing checksum command or wrong user. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools` to exercise all ten negative cases and the layer checks.
+
+### Host contract check
+
+Run `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-contract -- --base-url http://127.0.0.1:8000` with `PROOFMESH_CONTRACT_MEMBER_TOKEN` and `PROOFMESH_CONTRACT_VERIFIER_TOKEN` set to distinct fixture credentials. The synchronous library API is `pm_tools::host_contract::check_host_contract(base, member, verifier)`. Invalid URLs or missing credentials fail before network access.
+
+Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task on both public and member views. Success writes `PASS ProofMesh Host contract (6 endpoints)` to stdout and exits 0. Contract failures write `FAIL` and the failing check to stderr and exit 1. CLI usage errors exit 2. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test host_contract` to exercise the loopback fixture. Set `PM_HOST_REFERENCE_PYTHON` to a Python executable to check the same requests and expected results against the Python reference.
