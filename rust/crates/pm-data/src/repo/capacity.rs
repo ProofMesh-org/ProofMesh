@@ -2,7 +2,17 @@ use crate::DataError;
 use pm_domain::{BuildDetailRecord, LiveCapacityRaw, PoolHostRecord, WorkerDispatchRecord};
 use sqlx::{PgConnection, Row};
 
-const WORKERS: &str = "SELECT w.worker_id, w.selfcheck_interval, w.selfcheck_state,
+// Both dispatch and the live capacity view use worker alias w and $1 = now.
+macro_rules! live_leases {
+    () => {
+        "(SELECT count(*) FROM verification_jobs j WHERE j.worker_id=w.worker_id AND j.status='CLAIMED' AND j.lease_expires_at>$1)
+    + (SELECT count(*) FROM module_build_jobs b WHERE b.worker_id=w.worker_id AND b.status='CLAIMED' AND b.lease_expires_at>$1)
+    + (SELECT count(*) FROM certificate_jobs j JOIN verifier_admissions a ON a.token_hash=j.worker_admission
+       WHERE j.worker_id=w.worker_id AND j.status='CLAIMED' AND j.lease_expires_at>$1 AND a.expires_at>$1)"
+    };
+}
+
+const WORKERS: &str = concat!("SELECT w.worker_id, w.selfcheck_interval, w.selfcheck_state,
     CASE WHEN $2 THEN w.cooldown_note END AS cooldown_note,
     CASE WHEN $2 THEN w.cooldown_reason END AS cooldown_reason,
     CASE WHEN $2 THEN w.selfcheck_due_at END AS selfcheck_due_at,
@@ -15,11 +25,27 @@ const WORKERS: &str = "SELECT w.worker_id, w.selfcheck_interval, w.selfcheck_sta
      AND (c.reason IS DISTINCT FROM 'WORKER_ID_CHURN' OR NOT EXISTS (
        SELECT 1 FROM verifier_worker_owners o WHERE o.worker_id=w.worker_id
        AND (o.first_seen_at<c.churn_since OR (w.jobs_completed>0 AND w.jobs_failed_env=0))))) AS principal_until,
-    (SELECT count(*) FROM verification_jobs j WHERE j.worker_id=w.worker_id AND j.status='CLAIMED' AND j.lease_expires_at>$1)
-    + (SELECT count(*) FROM module_build_jobs b WHERE b.worker_id=w.worker_id AND b.status='CLAIMED' AND b.lease_expires_at>$1)
-    + (SELECT count(*) FROM certificate_jobs j JOIN verifier_admissions a ON a.token_hash=j.worker_admission
-       WHERE j.worker_id=w.worker_id AND j.status='CLAIMED' AND j.lease_expires_at>$1 AND a.expires_at>$1) AS leased
-    FROM verifier_workers w";
+", live_leases!(), " AS leased
+    FROM verifier_workers w");
+
+/// Call after locking the worker row. A heartbeat can lag a committed claim,
+/// while the worker may also be busy with work outside these three queues.
+pub(super) async fn has_slot(
+    db: &mut PgConnection,
+    worker_id: &str,
+    now: f64,
+) -> Result<bool, DataError> {
+    const AVAILABLE: &str = concat!(
+        "SELECT w.active_jobs < w.max_concurrency AND (",
+        live_leases!(),
+        ") < w.max_concurrency FROM verifier_workers w WHERE w.worker_id = $2"
+    );
+    Ok(sqlx::query_scalar(AVAILABLE)
+        .bind(now)
+        .bind(worker_id)
+        .fetch_one(db)
+        .await?)
+}
 
 const QUEUED: &str = "SELECT CASE WHEN requires_mathlib=1 AND kind IN ('L1','AXIOMS')
         THEN 'L1_MATHLIB' ELSE kind END AS lane, count(*),

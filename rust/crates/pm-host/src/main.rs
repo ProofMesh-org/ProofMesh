@@ -3,6 +3,8 @@
 //! This is the only crate allowed to wire `pm-data`, `pm-service`, and
 //! `pm-router` together, and the only crate allowed to depend on an HTTP client.
 
+#[cfg(unix)]
+mod archive_capacity_cli;
 mod background;
 mod checkpoint_sink;
 mod config;
@@ -45,8 +47,20 @@ async fn shutdown_signal() {
     }
 }
 
+fn main() -> Result<(), Box<dyn Error>> {
+    // Keep local inspection independent of the runtime and Host configuration.
+    #[cfg(unix)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == "--archive-capacity") {
+            return archive_capacity_cli::run(args);
+        }
+    }
+    run_async()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn run_async() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1);
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "--reconcile-upload") {

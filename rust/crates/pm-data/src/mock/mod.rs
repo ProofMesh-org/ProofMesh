@@ -339,6 +339,32 @@ impl ClusterRepository for MockRepo {
     async fn health_check(&self) -> Result<(), DataError> {
         self.read(|_| ())
     }
+
+    async fn dispatch_tasks(&self, _backend: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
+        // Inert dispatch projection for mock tests; the PostgreSQL suite
+        // covers the real queue queries.
+        Ok(Vec::new())
+    }
+
+    async fn dispatch_nodes(
+        &self,
+        _task_id: &str,
+        _now: f64,
+    ) -> Result<Vec<DispatchNodeRow>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn negative_cache_families(
+        &self,
+        _task_id: &str,
+    ) -> Result<Vec<(String, String)>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn skeleton_holes(&self, _task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
+        Ok(Vec::new())
+    }
+
     async fn maintenance(&self) -> Result<MaintenanceState, DataError> {
         self.read(|s| s.maintenance.clone())
     }

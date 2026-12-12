@@ -95,6 +95,25 @@ async fn exercise(config: PgPoolConfig) {
     seed(&pool).await;
     let repo = PgRepositories::new(pool.clone());
     common::check(&repo).await;
+    let tasks = repo.dispatch_tasks("lean").await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, "t");
+    let nodes = repo.dispatch_nodes("t", 100.).await.unwrap();
+    assert_eq!(nodes.len(), 5);
+    assert_eq!(
+        nodes
+            .iter()
+            .find(|n| n.node_id == "expired")
+            .unwrap()
+            .status,
+        "OPEN"
+    );
+    assert_eq!(
+        nodes.iter().find(|n| n.node_id == "live").unwrap().status,
+        "LEASED"
+    );
+    assert!(repo.negative_cache_families("t").await.unwrap().is_empty());
+    assert!(repo.skeleton_holes("t").await.unwrap().is_empty());
     check_note_pages(&pool, &repo).await;
     live_snapshot::consistent_across_write(&pool).await;
 

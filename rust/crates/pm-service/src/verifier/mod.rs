@@ -143,6 +143,23 @@ fn check_worker_ownership(
     Ok(())
 }
 
+fn validate_completion_report(
+    report: &pm_domain::VerifyResultReport,
+    expected_backend: &str,
+) -> Result<(), DomainError> {
+    if report.backend != expected_backend {
+        return Err(DomainError::BadRequest(
+            "result does not match requested compiler".into(),
+        ));
+    }
+    if report.ok && expected_backend != "mock" && !report.compiler_checked {
+        return Err(DomainError::BadRequest(
+            "successful Lean result is missing compiler evidence".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> VerifierService<R> {
     /// Register or refresh a verifier worker heartbeat.
     pub async fn record_heartbeat(
@@ -479,20 +496,31 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {} is not registered", input.worker_id))
             })?;
         check_worker_ownership(caller, &worker)?;
+        let job = self
+            .repo
+            .get_verification_job_context(&input.job_id)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::Conflict("stale or mismatched verification job lease".into())
+            })?;
+        // The Python verifier always reports Docker for L2, including Lean workers.
+        let expected_backend = if job.kind == "L2" {
+            "docker"
+        } else {
+            &job.backend
+        };
+        validate_completion_report(&input.report, expected_backend)?;
 
         let classified = classify_verify_result(&input.report);
-        let attempts_budget = self
-            .repo
-            .get_verification_job_attempts(&input.job_id)
-            .await
-            .map_err(DataError::into_domain)?;
-
-        let should_requeue = classified.retryable
-            && matches!(
-                classified.execution_class,
-                Some(ExecutionClass::EnvFault | ExecutionClass::Transport)
-            )
-            && attempts_budget.is_some_and(|(attempts, max_attempts)| attempts < max_attempts);
+        // Successful replica votes do not consume the execution retry budget.
+        let has_budget = job.attempts.saturating_sub(job.replica_count) < job.max_attempts;
+        // A smaller non-L2 job with confirmed OOM requires a tier transition.
+        // Do not blindly redispatch it at the same memory limit.
+        let needs_escalation = classified.confirmed_oom
+            && job.kind != "L2"
+            && job.memory_tier != MemoryTier::Tier32g.as_str();
+        let should_requeue = classified.retryable && has_budget && !needs_escalation;
 
         let terminal_status = if classified.effective_ok {
             VerificationTerminalStatus::Done

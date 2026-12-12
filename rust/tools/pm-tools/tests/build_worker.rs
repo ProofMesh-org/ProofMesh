@@ -156,6 +156,9 @@ fn gates_bad_inputs_before_replacing_previous_artifacts() {
         ("if True: from . import dashboard", "Host-only"),
         ("import json; import third_party", "non-stdlib"),
         ("from imaginary.client import send", "non-stdlib"),
+        ("import annotationlib", "non-stdlib"),
+        ("from compression import zstd", "non-stdlib"),
+        ("import asyncore", "non-stdlib"),
     ] {
         fs::write(&code, source).unwrap();
         let bad = run(root, &out, &[]);
@@ -258,5 +261,259 @@ with ZipFile(sys.argv[1]) as old, ZipFile(sys.argv[2]) as new:
             assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
             assert_eq!(a.stdout, b.stdout);
         }
+    }
+}
+
+#[track_caller]
+fn reject(root: &Path, out: &Path, args: &[&str], reason: &str) {
+    let snapshot = || ARTIFACTS.map(|name| fs::read(out.join(name)).unwrap());
+    let before = out.exists().then(snapshot);
+    let result = run(root, out, args);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+    assert!(result.stdout.is_empty(), "failed build printed a manifest");
+    assert!(
+        stderr.starts_with("build-worker: ") && stderr.contains(reason),
+        "expected {reason:?}, got {stderr}"
+    );
+    if let Some(before) = before {
+        assert_eq!(
+            snapshot(),
+            before,
+            "changed previous artifacts after {reason}"
+        );
+    } else {
+        assert!(!out.exists(), "failed build created an output directory");
+    }
+}
+
+#[test]
+fn runtime_changes_only_launch_arguments_and_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let out = root.join("out");
+    let base = success(run(root, &out, &[]));
+    assert_eq!(base, verify_digest(&out));
+    assert_eq!(base["schema"], 1);
+    assert_eq!(base["artifact"], "worker.pyz");
+    assert_eq!(base["engine_version"], "2.0");
+    assert_eq!(base["worker_version"], "0.5");
+    assert_eq!(
+        base["argv"],
+        json!([
+            "{python}",
+            "-I",
+            "{artifact}",
+            "--url",
+            "{host}",
+            "--token-file",
+            "{token_file}"
+        ])
+    );
+    assert!(base.get("runtime").is_none());
+
+    let data = root.join("runtime.json");
+    let args = ["--runtime-json", data.to_str().unwrap()];
+    let image = format!("example.invalid/worker@sha256:{}", "a".repeat(64));
+    let cases: &[(Value, &[&str])] = &[
+        (json!({}), &[]),
+        (json!({"backend":"lean"}), &[]),
+        (json!({"backend":"mock"}), &["--dev-mock"]),
+        (json!({"tier":"basic"}), &["--tier", "basic"]),
+        (
+            json!({"backend":"docker","tier":"heavy","images":{"l1":image}}),
+            &["--tier", "heavy"],
+        ),
+        (json!({"tier":null}), &[]),
+        // Python keeps non-object metadata but derives no launch flags from it.
+        (json!(["metadata"]), &[]),
+        (Value::Null, &[]),
+    ];
+    for (runtime, extra) in cases {
+        fs::write(&data, runtime.to_string()).unwrap();
+        let report = success(run(root, &out, &args));
+        let mut expected = base.clone();
+        if !runtime.is_null() {
+            expected["runtime"] = runtime.clone();
+        }
+        for flag in *extra {
+            expected["argv"].as_array_mut().unwrap().push(json!(flag));
+        }
+        assert_eq!(report, expected, "runtime: {runtime}");
+        assert_eq!(report, verify_digest(&out));
+    }
+}
+
+#[test]
+fn invalid_inputs_do_not_publish_or_replace_a_bundle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let out = root.join("out");
+    reject(root, &out, &[], "worker.py");
+    fixture(root);
+    let data = root.join("input.json");
+    let path = data.to_str().unwrap();
+    let runtime = ["--runtime-json", path];
+    let argv = ["--argv-json", path];
+    for args in [runtime, argv] {
+        reject(root, &out, &args, "input.json");
+    }
+    assert_eq!(success(run(root, &out, &[])), verify_digest(&out));
+    fs::write(&data, "[").unwrap();
+    for args in [runtime, argv] {
+        reject(root, &out, &args, "EOF");
+    }
+    // An override skips tier inference but still requires parseable runtime JSON.
+    let valid = root.join("argv.json");
+    fs::write(&valid, r#"["{python}","custom"]"#).unwrap();
+    let both = [
+        "--runtime-json",
+        path,
+        "--argv-json",
+        valid.to_str().unwrap(),
+    ];
+    reject(root, &out, &both, "EOF");
+
+    for tier in [json!("gpu"), json!(false), json!(3), json!([])] {
+        fs::write(&data, json!({"tier":tier}).to_string()).unwrap();
+        reject(root, &out, &runtime, "runtime tier must be basic or heavy");
+    }
+    for raw in [
+        "null",
+        "{}",
+        r#""command""#,
+        r#"["ok",null]"#,
+        r#"["ok",["nested"]]"#,
+    ] {
+        fs::write(&data, raw).unwrap();
+        reject(
+            root,
+            &out,
+            &argv,
+            "--argv-json must be a non-empty JSON array of strings",
+        );
+    }
+}
+
+#[test]
+fn protocol_matches_the_generated_module_including_python_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let out = root.join("out");
+    let source = root.join("proofmesh/worker_version.py");
+    for (declaration, protocol) in [
+        ("WORKER_PROTOCOL = 31", 31),
+        ("WORKER_PROTOCOL = 18446744073709551615", u64::MAX),
+        // Python defaults to 1 when the decimal pattern does not match.
+        ("", 1),
+        ("WORKER_PROTOCOL = -4", 1),
+        (r#"WORKER_PROTOCOL = "7""#, 1),
+    ] {
+        fs::write(
+            &source,
+            format!("WORKER_VERSION = \"1.2\"\n{declaration}\n"),
+        )
+        .unwrap();
+        let report = success(run(root, &out, &["--worker-version", ""]));
+        assert_eq!(report, verify_digest(&out));
+        assert_eq!(report["worker_version"], "1.2");
+        assert_eq!(
+            report["protocol"],
+            json!({"min":protocol,"max":protocol}),
+            "{declaration}"
+        );
+        let mut zip =
+            zip::ZipArchive::new(fs::File::open(out.join("worker.pyz")).unwrap()).unwrap();
+        let module = zip.by_name("proofmesh/worker_version.py").unwrap();
+        assert_eq!(std::io::read_to_string(module).unwrap(),
+            format!("\"\"\"Worker build identity.\"\"\"\n\nWORKER_VERSION = \"1.2\"\nWORKER_PROTOCOL = {protocol}\n"));
+    }
+    // An explicit decimal must fit the Rust builder's u64 even with a version override.
+    fs::write(&source, "WORKER_PROTOCOL = 18446744073709551616\n").unwrap();
+    reject(root, &out, &["--worker-version", "override"], "too large");
+}
+
+#[test]
+fn archive_contains_exactly_the_reachable_worker_modules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let pkg = root.join("proofmesh");
+    let out = root.join("out");
+    // Only the continued import reaches hardware, which closes a cycle via helper.
+    let redirect =
+        "import os, \\\r\n    proofmesh.hardware as hw\r\nfrom .goldbach_sources import tag\r\n";
+    for (name, source) in [
+        ("helper", "from .redirect import tag\n"),
+        ("redirect", redirect),
+        ("hardware", "from . import helper\n"),
+        (
+            "goldbach_sources",
+            "from . import absolute\ntag = 'fixture'\n",
+        ),
+        ("goldbach_runtime", "import unreachable_dependency\n"),
+        ("db", "raise AssertionError('host only')\n"),
+        ("server", "raise AssertionError('host only')\n"),
+    ] {
+        fs::write(pkg.join(format!("{name}.py")), source).unwrap();
+    }
+    let report = success(run(root, &out, &[]));
+    assert_eq!(report, verify_digest(&out));
+    let modules = [
+        "__init__",
+        "absolute",
+        "goldbach_sources",
+        "hardware",
+        "helper",
+        "nested",
+        "redirect",
+        "worker",
+        "worker_version",
+    ];
+    assert_eq!(report["modules"], json!(modules));
+    let mut zip = zip::ZipArchive::new(fs::File::open(out.join("worker.pyz")).unwrap()).unwrap();
+    assert_eq!(zip.len(), modules.len() + 1);
+    assert_eq!(zip.by_index(0).unwrap().name(), "__main__.py");
+    for (i, name) in modules.iter().enumerate() {
+        assert_eq!(
+            zip.by_index(i + 1).unwrap().name(),
+            format!("proofmesh/{name}.py")
+        );
+    }
+    let raw = zip.by_name("proofmesh/redirect.py").unwrap();
+    assert_eq!(std::io::read_to_string(raw).unwrap(), redirect);
+    drop(zip);
+
+    let hardware = pkg.join("hardware.py");
+    for host in [
+        "db",
+        "service",
+        "server",
+        "rpc",
+        "verifier_pool",
+        "queue_backend",
+        "submissions",
+        "exploration",
+    ] {
+        fs::write(pkg.join(format!("{host}.py")), "class Private: pass\n").unwrap();
+        fs::write(&hardware, format!("from .{host} import Private\n")).unwrap();
+        reject(root, &out, &[], &format!("Host-only modules: {host}"));
+    }
+    for (source, reason) in [
+        (
+            "import proofmesh.goldbach_runtime",
+            "non-stdlib packages: unreachable_dependency",
+        ),
+        (
+            "from . import (helper,",
+            "hardware: unclosed Python delimiter",
+        ),
+        ("tag = 'unfinished", "hardware: unterminated Python string"),
+        ("import os as", "hardware: missing import alias"),
+    ] {
+        fs::write(&hardware, source).unwrap();
+        reject(root, &out, &[], reason);
     }
 }

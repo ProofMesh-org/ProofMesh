@@ -154,36 +154,85 @@ pub fn scan(source: &str) -> Result<Imports, String> {
     Ok(imports)
 }
 
-// CPython 3.14 sys.stdlib_module_names, including platform-specific modules.
-// Pin the offline gate instead of inspecting the build machine's Python installation.
-const STDLIB: &str = "__future__ _abc _aix_support _android_support _apple_support _ast _ast_unparse _asyncio _bisect
-_blake2 _bz2 _codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw
-_collections _collections_abc _colorize _compat_pickle _contextvars _csv _ctypes _curses
-_curses_panel _datetime _dbm _decimal _elementtree _frozen_importlib _frozen_importlib_external
-_functools _gdbm _hashlib _heapq _hmac _imp _interpchannels _interpqueues _interpreters _io
-_ios_support _json _locale _lsprof _lzma _markupbase _md5 _multibytecodec _multiprocessing _opcode
-_opcode_metadata _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc
-_py_warnings _pydatetime _pydecimal _pyio _pylong _pyrepl _queue _random _remote_debugging
-_scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics
-_string _strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter
-_tokenize _tracemalloc _types _typing _uuid _warnings _weakref _weakrefset _winapi _wmi _zoneinfo
-_zstd abc annotationlib antigravity argparse array ast asyncio atexit base64 bdb binascii bisect
-builtins bz2 cProfile calendar cmath cmd code codecs codeop collections colorsys compileall
-compression concurrent configparser contextlib contextvars copy copyreg csv ctypes curses
-dataclasses datetime dbm decimal difflib dis doctest email encodings ensurepip enum errno
-faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt
-getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib importlib
-inspect io ipaddress itertools json keyword linecache locale logging lzma mailbox marshal math
-mimetypes mmap modulefinder msvcrt multiprocessing netrc nt ntpath nturl2path numbers opcode
-operator optparse os pathlib pdb pickle pickletools pkgutil platform plistlib poplib posix
-posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri
-random re readline reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex
-shutil signal site smtplib socket socketserver sqlite3 sre_compile sre_constants sre_parse ssl
-stat statistics string stringprep struct subprocess symtable sys sysconfig syslog tabnanny tarfile
-tempfile termios textwrap this threading time timeit tkinter token tokenize tomllib trace
-traceback tracemalloc tty turtle turtledemo types typing unicodedata unittest urllib uuid venv
-warnings wave weakref webbrowser winreg winsound wsgiref xml xmlrpc zipapp zipfile zipimport zlib
+// Intersection of sys.stdlib_module_names from CPython 3.11, 3.12, 3.13 and
+// 3.14, including platform-specific names. Compare across interpreters when
+// advancing this offline table, since later releases also remove modules.
+const STDLIB: &str = "__future__ _abc _aix_support _ast _asyncio _bisect _blake2 _bz2
+_codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw
+_collections _collections_abc _compat_pickle _contextvars _csv _ctypes _curses
+_curses_panel _datetime _dbm _decimal _elementtree _frozen_importlib
+_frozen_importlib_external _functools _gdbm _hashlib _heapq _imp _io _json _locale
+_lsprof _lzma _markupbase _md5 _multibytecodec _multiprocessing _opcode _operator
+_osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc _pydecimal
+_pyio _queue _random _scproxy _sha1 _sha3 _signal _sitebuiltins _socket _sqlite3
+_sre _ssl _stat _statistics _string _strptime _struct _symtable _thread
+_threading_local _tkinter _tokenize _tracemalloc _typing _uuid _warnings _weakref
+_weakrefset _winapi _zoneinfo abc antigravity argparse array ast asyncio atexit
+base64 bdb binascii bisect builtins bz2 cProfile calendar cmath cmd code codecs
+codeop collections colorsys compileall concurrent configparser contextlib
+contextvars copy copyreg csv ctypes curses dataclasses datetime dbm decimal
+difflib dis doctest email encodings ensurepip enum errno faulthandler fcntl
+filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt getpass
+gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib
+importlib inspect io ipaddress itertools json keyword linecache locale logging lzma
+mailbox marshal math mimetypes mmap modulefinder msvcrt multiprocessing netrc nt
+ntpath nturl2path numbers opcode operator optparse os pathlib pdb pickle
+pickletools pkgutil platform plistlib poplib posix posixpath pprint profile pstats
+pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline
+reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex
+shutil signal site smtplib socket socketserver sqlite3 sre_compile sre_constants
+sre_parse ssl stat statistics string stringprep struct subprocess symtable sys
+sysconfig syslog tabnanny tarfile tempfile termios textwrap this threading time
+timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle
+turtledemo types typing unicodedata unittest urllib uuid venv warnings wave weakref
+webbrowser winreg winsound wsgiref xml xmlrpc zipapp zipfile zipimport zlib
 zoneinfo";
 pub fn is_stdlib(root: &str) -> bool {
     STDLIB.split_ascii_whitespace().any(|module| module == root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_stdlib, STDLIB};
+    use std::{collections::BTreeSet, process::Command};
+
+    #[test]
+    fn stdlib_gate_rejects_both_new_and_removed_modules() {
+        assert!(is_stdlib("tomllib"));
+        assert!(is_stdlib("_statistics"));
+        assert!(is_stdlib("_tokenize"));
+        assert!(is_stdlib("_typing"));
+        assert!(!is_stdlib("asyncore"));
+        assert!(!is_stdlib("annotationlib"));
+        assert!(!is_stdlib("compression"));
+        assert!(!is_stdlib("_interpreters"));
+        assert!(!is_stdlib("_sha2"));
+    }
+
+    #[test]
+    #[ignore = "requires PROOFMESH_TEST_PYTHON or a Python 3.11+ interpreter"]
+    fn stdlib_gate_is_a_subset_of_the_test_python() {
+        let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());
+        let output = Command::new(&python)
+            .args([
+                "-I",
+                "-c",
+                "import sys; print('\\n'.join(sys.stdlib_module_names))",
+            ])
+            .output()
+            .unwrap_or_else(|error| panic!("failed to run {python:?}: {error}"));
+        assert!(
+            output.status.success(),
+            "{python:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = String::from_utf8(output.stdout).expect("Python module names are UTF-8");
+        let actual = actual.lines().collect::<BTreeSet<_>>();
+        for module in STDLIB.split_ascii_whitespace() {
+            assert!(
+                actual.contains(module),
+                "{module:?} is missing from {python:?}'s sys.stdlib_module_names"
+            );
+        }
+    }
 }

@@ -322,6 +322,16 @@ async fn postgres_verifier_worker_repository_contract() {
         Some((2, 3))
     );
 
+    let job = repo
+        .get_verification_job_context("vj_budget")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.kind, "L1");
+    assert_eq!(job.backend, "lean");
+    assert_eq!(job.memory_tier, "8g");
+    assert_eq!(job.replica_count, 0);
+
     // 6. Read-only Prometheus metrics snapshot query against real PG 16 schema.
     sqlx::query(
         "INSERT INTO proofmesh_metrics(name, labels, value)

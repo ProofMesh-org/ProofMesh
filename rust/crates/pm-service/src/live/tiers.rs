@@ -190,6 +190,12 @@ fn rank(t: &str) -> u8 {
     }
 }
 
+/// Public tier rank lookup for the dispatch projection (#416 E): mirrors the
+/// retired `model_tiers.TIER_RANKS` (S 4, A 3, B 2, C/U 1).
+pub fn tier_rank(t: &str) -> u8 {
+    rank(t)
+}
+
 fn classification<'a>(name: &str, rules: &'a [(String, String)]) -> (&'a str, &'static str) {
     if let Some((_, tier)) = rules
         .iter()
@@ -271,7 +277,7 @@ pub(super) fn summary(rules: &TierRules) -> Value {
     })
 }
 
-pub(super) fn normalize_model_id(raw: &str) -> Result<String, pm_domain::DomainError> {
+pub fn normalize_model_id(raw: &str) -> Result<String, pm_domain::DomainError> {
     let invalid = || pm_domain::DomainError::BadRequest("invalid model_id".into());
     if raw.len() > 96
         || !raw

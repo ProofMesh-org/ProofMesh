@@ -1,6 +1,7 @@
 //! Read-only catalogue projections over the task repository.
 use crate::auth::{AuthContext, ReadRoute};
-use pm_data::{DataError, TaskRepository};
+use crate::live::tiers::{classify_model, TierConfig};
+use pm_data::{ClusterRepository, DataError, TaskRepository};
 use pm_domain::{
     DomainError, MissingPrerequisite, ModuleSolvability, NodeSummaryRecord,
     SolvabilityFailureHistory, TaskCatalogueEntry, TaskFailureClassRecord, TaskListFilter,
@@ -43,7 +44,7 @@ fn base_import(name: &str) -> bool {
         || name.starts_with("New.")
 }
 
-fn extension_module(name: &str) -> bool {
+pub(crate) fn extension_module(name: &str) -> bool {
     !base_import(name)
         && name.len() <= 256
         && name.split('.').all(|part| {
@@ -359,11 +360,13 @@ pub(crate) fn summary(
 pub struct WorkbenchService<R> {
     pub(crate) evidence: Arc<dyn ImportEvidence>,
     repo: R,
+    tiers: TierConfig,
 }
 impl<R: TaskRepository> WorkbenchService<R> {
-    pub fn new(repo: R) -> Self {
+    pub fn new(repo: R, tiers: TierConfig) -> Self {
         Self {
             repo,
+            tiers,
             evidence: Arc::new(BaseImportsOnly),
         }
     }
@@ -531,6 +534,92 @@ impl<R: TaskRepository> WorkbenchService<R> {
             "notes": rows,
             "untrusted_data_delimiter": delimiter,
         }))
+    }
+}
+
+impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
+    /// Cross-task dispatch queue for `GET /api/dispatch/queue` (#416 E).
+    ///
+    /// Task gating (schedule permits, catalogue pause, required_tags subset)
+    /// happens here; candidate selection, ranking and the response envelope
+    /// live in [`crate::dispatch`].
+    pub async fn dispatch_queue(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: &crate::dispatch::DispatchQuery,
+        backend: &str,
+    ) -> Result<Value, DomainError> {
+        auth.authorize(ReadRoute::DispatchQueue)?;
+        let schedule = self
+            .repo
+            .schedule_policy(now)
+            .await
+            .map_err(DataError::into_domain)?;
+        let caller = classify_model(&query.model_id, &self.tiers.tier_overrides);
+        let caller_tier = caller["tier"].as_str().unwrap_or("U").to_string();
+        let skeleton_caller = matches!(caller_tier.as_str(), "C" | "U");
+        let tasks = self
+            .repo
+            .dispatch_tasks(backend)
+            .await
+            .map_err(DataError::into_domain)?;
+        let mut bundles = Vec::new();
+        for task in tasks {
+            if !crate::dispatch::schedule_permits(&schedule, &task.task_id) {
+                continue;
+            }
+            let (_, paused) = tags(&task.tags);
+            if paused {
+                continue;
+            }
+            if !query.required_tags.is_empty()
+                && !query
+                    .required_tags
+                    .iter()
+                    .all(|tag| task.tags.iter().any(|existing| existing == tag))
+            {
+                continue;
+            }
+            let nodes = self
+                .repo
+                .dispatch_nodes(&task.task_id, now)
+                .await
+                .map_err(DataError::into_domain)?;
+            let failures = self
+                .repo
+                .task_failure_history(&task.task_id, now)
+                .await
+                .map_err(DataError::into_domain)?;
+            let cache_families = self
+                .repo
+                .negative_cache_families(&task.task_id)
+                .await
+                .map_err(DataError::into_domain)?;
+            let holes = if skeleton_caller {
+                self.repo
+                    .skeleton_holes(&task.task_id)
+                    .await
+                    .map_err(DataError::into_domain)?
+            } else {
+                Vec::new()
+            };
+            bundles.push(crate::dispatch::DispatchTaskBundle {
+                task,
+                nodes,
+                failures,
+                cache_families,
+                holes,
+            });
+        }
+        Ok(crate::dispatch::build_dispatch_queue(
+            &bundles,
+            &caller_tier,
+            query,
+            self.evidence.as_ref(),
+            &self.tiers,
+            backend,
+        ))
     }
 }
 

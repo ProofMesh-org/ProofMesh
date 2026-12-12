@@ -31,7 +31,7 @@ pub use tasks::TaskRepository;
 pub use verifier_jobs::VerifierQueueRepository;
 pub use verifier_workers::{
     HeartbeatResult, HeartbeatTransition, SelfcheckSnapshot, SelfcheckUpdate,
-    VerifierWorkerRepository,
+    VerificationJobContext, VerifierWorkerRepository,
 };
 
 pub(crate) use nodes::{

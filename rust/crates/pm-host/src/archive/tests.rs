@@ -67,6 +67,23 @@ fn ids(dir: &Path) -> BTreeSet<u64> {
 }
 
 #[test]
+fn dropping_writer_releases_lock_even_with_a_duplicate_descriptor() {
+    let d = Temp::new();
+    let open = || Archive::open_with(&d.0, 65536, 10000, 2);
+    let writer = open().unwrap();
+    // Model the file description held by another thread's child between
+    // fork and exec without relying on the process scheduler.
+    let inherited = writer._lock.0.try_clone().unwrap();
+    assert_eq!(open().err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+    drop(writer);
+    let replacement = open().unwrap();
+    drop(inherited);
+    assert_eq!(open().err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+    drop(replacement);
+    open().unwrap();
+}
+
+#[test]
 fn retention_uses_local_commit_time_after_rollback_and_across_utc_days() {
     let d = Temp::new();
     let mut a = Archive::open_with(&d.0, 65536, 10000, 2).unwrap();

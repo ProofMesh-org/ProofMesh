@@ -4,7 +4,7 @@
 use crate::{
     mock::{MockQueueRepo, MockQueueState, MockWorkerSlot},
     DataError, HeartbeatResult, HeartbeatTransition, LeaseReclaimer, MetricsRepository,
-    SelfcheckSnapshot, VerifierQueueRepository, VerifierWorkerRepository,
+    SelfcheckSnapshot, VerificationJobContext, VerifierQueueRepository, VerifierWorkerRepository,
 };
 use async_trait::async_trait;
 use pm_domain::*;
@@ -407,14 +407,21 @@ impl VerifierWorkerRepository for MockVerifierRepo {
         })
     }
 
-    async fn get_verification_job_attempts(
+    async fn get_verification_job_context(
         &self,
         job_id: &str,
-    ) -> Result<Option<(i32, i32)>, DataError> {
+    ) -> Result<Option<VerificationJobContext>, DataError> {
         let mut found = None;
         self.queue.seed(|q| {
             if let Some(job) = q.verification_jobs.iter().find(|j| j.job_id == job_id) {
-                found = Some((job.attempts, job.max_attempts));
+                found = Some(VerificationJobContext {
+                    kind: job.kind.clone(),
+                    backend: job.backend.clone(),
+                    memory_tier: job.memory_tier.clone(),
+                    attempts: job.attempts,
+                    max_attempts: job.max_attempts,
+                    replica_count: job.replica_members.len() as i32,
+                });
             }
         });
         Ok(found)

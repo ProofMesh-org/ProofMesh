@@ -877,6 +877,193 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
     assert_eq!(events[0].event, "WORKER_AUTO_COOLDOWN");
 }
 
+async fn claimed_fixture(
+    kind: &str,
+    backend: &str,
+    tier: &str,
+) -> (
+    VerifierService<MockVerifierRepo>,
+    MockVerifierRepo,
+    WorkerCaller,
+    CompleteJobInput,
+) {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "mock", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let mut heartbeat = heartbeat_req(
+        "w",
+        "2.14.0",
+        r#"{"protocol_version":2,"kinds":["L1","L2","AXIOMS"]}"#,
+    );
+    heartbeat.backend = backend.into();
+    heartbeat.memory_tier = "32g".into();
+    heartbeat.available_memory_bytes = Some(32 * 1024 * 1024 * 1024);
+    svc.record_heartbeat(&caller, &heartbeat, 100.0)
+        .await
+        .unwrap();
+    repo.seed_queue(|queue| {
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "job".into(),
+            kind: kind.into(),
+            backend: backend.into(),
+            memory_tier: tier.into(),
+            max_attempts: 2,
+            created_at: 99.0,
+            ..Default::default()
+        });
+    });
+    let job = svc
+        .claim_verification_job(
+            &caller,
+            &ClaimJobInput {
+                worker_id: "w".into(),
+                backend: backend.into(),
+                ..Default::default()
+            },
+            100.0,
+        )
+        .await
+        .unwrap()
+        .expect("claim the synthetic job");
+    let input = CompleteJobInput {
+        job_id: job.job_id,
+        worker_id: job.worker_id,
+        lease_epoch: job.lease_epoch,
+        report: VerifyResultReport {
+            ok: true,
+            guard_ok: true,
+            backend: backend.into(),
+            ..Default::default()
+        },
+    };
+    (svc, repo, caller, input)
+}
+
+#[tokio::test]
+async fn completion_uses_the_claimed_job_even_after_a_backend_change() {
+    let (svc, _, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    let mut heartbeat = heartbeat_req("w", "2.14.0", r#"{"protocol_version":2}"#);
+    heartbeat.backend = "mock".into();
+    svc.record_heartbeat(&caller, &heartbeat, 101.0)
+        .await
+        .unwrap();
+    for backend in ["mock", "lean"] {
+        input.report.backend = backend.into();
+        assert!(matches!(
+            svc.complete_verification_job(&caller, &input, 102.0).await,
+            Err(DomainError::BadRequest(_))
+        ));
+    }
+    // Both invalid receipts leave the lease intact for a corrected report.
+    input.report.compiler_checked = true;
+    assert!(
+        svc.complete_verification_job(&caller, &input, 103.0)
+            .await
+            .unwrap()
+            .effective_ok
+    );
+}
+
+#[tokio::test]
+async fn completion_honors_l2_docker_and_mock_receipts() {
+    let (svc, _, caller, mut input) = claimed_fixture("L2", "lean", "16g").await;
+    input.report.compiler_checked = true;
+    assert!(matches!(
+        svc.complete_verification_job(&caller, &input, 101.0).await,
+        Err(DomainError::BadRequest(_))
+    ));
+    input.report.backend = "docker".into();
+    assert!(
+        svc.complete_verification_job(&caller, &input, 102.0)
+            .await
+            .unwrap()
+            .effective_ok
+    );
+    let (svc, _, caller, input) = claimed_fixture("L1", "mock", "8g").await;
+    assert!(
+        svc.complete_verification_job(&caller, &input, 101.0)
+            .await
+            .unwrap()
+            .effective_ok
+    );
+}
+
+#[tokio::test]
+async fn nested_oom_does_not_retry_below_the_maximum_tier_without_escalation() {
+    for (kind, tier, expected) in [
+        ("L1", "8g", "FAILED"),
+        ("L1", "32g", "QUEUED"),
+        ("L2", "16g", "QUEUED"),
+    ] {
+        let (svc, repo, caller, mut input) = claimed_fixture(kind, "lean", tier).await;
+        input.report.ok = false;
+        if kind == "L2" {
+            input.report.backend = "docker".into();
+        }
+        input.report.resource_limits = Some(serde_json::Map::from_iter([(
+            "compile_cgroup_oom_kill".into(),
+            serde_json::json!(1),
+        )]));
+        let outcome = svc
+            .complete_verification_job(&caller, &input, 101.0)
+            .await
+            .unwrap();
+        assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+        assert!(outcome.confirmed_oom);
+        repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, expected));
+    }
+}
+
+#[tokio::test]
+async fn non_oom_resource_limit_uses_retry_budget() {
+    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    input.report.ok = false;
+    input.report.diagnostic = "compiler exited with status 124".into();
+    let outcome = svc
+        .complete_verification_job(&caller, &input, 101.0)
+        .await
+        .unwrap();
+    assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+    assert!(!outcome.confirmed_oom);
+    let retry = svc
+        .claim_verification_job(
+            &caller,
+            &ClaimJobInput {
+                worker_id: "w".into(),
+                backend: "lean".into(),
+                ..Default::default()
+            },
+            102.0,
+        )
+        .await
+        .unwrap()
+        .expect("one attempt remains");
+    assert_eq!(retry.job_id, input.job_id);
+    assert_eq!(retry.lease_epoch, input.lease_epoch + 1);
+    input.lease_epoch = retry.lease_epoch;
+    svc.complete_verification_job(&caller, &input, 103.0)
+        .await
+        .unwrap();
+    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "FAILED"));
+}
+
+#[tokio::test]
+async fn replica_votes_do_not_spend_the_resource_retry_budget() {
+    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    repo.seed_queue(|q| {
+        let job = &mut q.verification_jobs[0];
+        job.attempts = job.max_attempts;
+        job.required_replicas = 2;
+        job.replica_members.push("another-member".into());
+    });
+    input.report.ok = false;
+    input.report.diagnostic = "time limit exceeded".into();
+    svc.complete_verification_job(&caller, &input, 101.0)
+        .await
+        .unwrap();
+    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "QUEUED"));
+}
+
 #[tokio::test]
 async fn certificate_admission_and_trusted_build_guards_work() {
     let repo = MockVerifierRepo::new();
@@ -1167,6 +1354,37 @@ fn classification_handles_oom_lean_diag_and_transport() {
     assert_eq!(oom.execution_class, Some(ExecutionClass::ResourceLimit));
     assert!(oom.confirmed_oom);
     assert!(oom.retryable);
+
+    let standalone_oom = classify_verify_result(&VerifyResultReport {
+        ok: false,
+        guard_ok: true,
+        backend: "lean".into(),
+        compiler_checked: true,
+        diagnostic: "compiler terminated: OOM".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        standalone_oom.execution_class,
+        Some(ExecutionClass::ResourceLimit)
+    );
+    assert!(!standalone_oom.confirmed_oom);
+    assert!(standalone_oom.retryable);
+
+    for text in ["exit 1370", "room", "some_oom_blowup_suffix"] {
+        let report = VerifyResultReport {
+            guard_ok: true,
+            compiler_checked: true,
+            diagnostic: text.into(),
+            ..Default::default()
+        };
+        let outcome = classify_verify_result(&report);
+        assert_eq!(
+            outcome.execution_class,
+            Some(ExecutionClass::LeanDiag),
+            "{text}"
+        );
+        assert!(!outcome.confirmed_oom);
+    }
 
     let diag = classify_verify_result(&VerifyResultReport {
         ok: false,

@@ -68,3 +68,11 @@ Host 以 `goldbach_host_priority_rotation` 单独保存上一次轮转的任务 
 撤销退役时忽略历史上重复写入的 `GOLDBACH_PROVED` 前态。没有有效历史时，有合并内容的任务恢复为 `MERGED`，普通任务恢复为 `ACTIVE`。网关创建的任务恢复到待命，等待重新选中并确认工作租约。与旧版有一处保守差异，撤销前遗留的宽限记录和旧选中记录不足以重新派发。未知详情不会解除退役，目录仍显示宽限时也不会凭开放详情解除暂停。
 
 用上文的 `pg_goldbach_sync` 命令复验，旧版对照为 `python -m pytest -q tests/test_goldbach_recovery.py -k 'full_sync_reopens_task or full_and_priority_keep or sync_tiers_keep_grace or priority_tier_pauses'`。预发切换前仍须在同一份脱敏快照的两个副本上核对完整任务集合和外部租约。
+
+## 选择性补缺
+
+`goldbach_sync::import::Plan` 接收独立选出的任务 ID、公开命题和调用者已认证的工作租约摘要。三者必须一一匹配。调用者负责核对上游身份及租约有效性，不能把未经检查的外部输入标为已认证。此接口不获取租约、不运行编译器，也不启用派发。
+
+新任务、唯一根节点、来源记录及 Host 进度版本在同一个事务内提交。任务处于 `GOLDBACH_STANDBY`，`dispatch_enabled=0`。部分导入只使旧扫描版本失效，保留全量和优先轮次时间、次数与限流字段。重复导入相同契约不更新版本，既有任务的本地进度保持不变。冻结契约、根节点或进度版本冲突会回滚整批。
+
+在隔离 PG16 运行 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_goldbach_import --test pg_goldbach_sync`。此入口尚未接入定时器或生产环境。

@@ -412,6 +412,9 @@ impl AppState {
             if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/leaderboard" {
                 return true;
             }
+            if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/dispatch/queue" {
+                return true;
+            }
             if self.routes.contains(&RouteGroup::Tasks) {
                 if is_single_segment_suffix(path, "/api/tasks/") {
                     return true;
@@ -732,7 +735,8 @@ pub fn build_router(state: AppState) -> Router {
                 RouteGroup::ClusterLive.path(),
                 read_route!(routes::live::cluster_live),
             )
-            .route("/api/leaderboard", read_route!(routes::live::leaderboard));
+            .route("/api/leaderboard", read_route!(routes::live::leaderboard))
+            .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
@@ -985,9 +989,17 @@ mod tests {
     use std::collections::BTreeSet;
     use tower::ServiceExt;
 
+    enum WorkerFeed {
+        Empty,
+        Notice(Value),
+        Error,
+        Stalled,
+    }
+
     struct StubService {
         runtime_result: Result<RuntimeInfo, DomainError>,
         live_error: Option<DomainError>,
+        worker_feed: WorkerFeed,
     }
 
     fn context(member: Option<&str>, role: &str) -> AuthContext {
@@ -1128,6 +1140,27 @@ mod tests {
             }
         }
 
+        async fn worker_broadcasts(
+            &self,
+            recipient: Option<&str>,
+            _now: f64,
+        ) -> Result<Option<Value>, DomainError> {
+            match &self.worker_feed {
+                WorkerFeed::Empty => Ok(None),
+                WorkerFeed::Notice(feed) => {
+                    assert_eq!(recipient, Some("agent-Vera-1"));
+                    Ok(Some(feed.clone()))
+                }
+                WorkerFeed::Error => {
+                    assert_eq!(recipient, Some("Vera"));
+                    Err(DomainError::ServiceUnavailable(
+                        "broadcast query failed".into(),
+                    ))
+                }
+                WorkerFeed::Stalled => std::future::pending().await,
+            }
+        }
+
         async fn list_tasks(
             &self,
             _auth: &AuthContext,
@@ -1178,6 +1211,25 @@ mod tests {
                 "untrusted_data_delimiter": "PM_UNTRUSTED_fixture",
             }))
         }
+
+        async fn dispatch_queue(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            _query: &pm_service::dispatch::DispatchQuery,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "backend": "lean",
+                "active_tasks": [],
+                "queue": [],
+                "unavailable_nodes": {},
+                "paused_count": 0,
+                "caller_tier": "B",
+                "blocked_by_min_tier": 0,
+                "blocked_by_skeleton_scope": 0,
+                "blocked_by_hard_skeleton": 0,
+            }))
+        }
     }
 
     struct StubFallback;
@@ -1212,6 +1264,7 @@ mod tests {
         let service: Arc<dyn ReadService> = Arc::new(StubService {
             runtime_result: Ok(runtime_info()),
             live_error: None,
+            worker_feed: WorkerFeed::Empty,
         });
         AppState::new(service)
     }
@@ -1426,6 +1479,7 @@ mod tests {
         let service: Arc<dyn ReadService> = Arc::new(StubService {
             runtime_result: Ok(runtime_info()),
             live_error: Some(DomainError::ServiceUnavailable("dead pool".into())),
+            worker_feed: WorkerFeed::Empty,
         });
         let app = build_router(
             AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
@@ -1709,6 +1763,7 @@ mod tests {
         assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/settings"));
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
         assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/leaderboard"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/dispatch/queue"));
 
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));
@@ -1755,6 +1810,7 @@ mod tests {
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
         assert!(!narrowed.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/dispatch/queue"));
     }
 
     struct StubMetrics;
@@ -1783,6 +1839,11 @@ mod tests {
             match credentials {
                 Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
                 Credentials::Bearer("verifier") => Ok(context(Some("Vera"), "trusted_verifier")),
+                Credentials::Bearer("instance-verifier") => Ok(AuthContext {
+                    instance_enabled: Some(true),
+                    agent_id: Some("agent-Vera-1".into()),
+                    ..context(Some("Vera"), "trusted_verifier")
+                }),
                 Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
                 _ => Err(DomainError::Unauthorized("bearer token required".into())),
             }
@@ -2143,6 +2204,70 @@ mod tests {
         let response: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(response["ok"], true);
         assert!(response["lease_expires_at"].as_f64().is_some());
+    }
+
+    #[tokio::test]
+    async fn worker_heartbeat_uses_instance_agent_broadcast_recipient_and_reports_pause() {
+        let feed = json!({
+            "notices": [],
+            "next_cursor": 0,
+            "schedule": {"generation": 3, "mode": "pause", "task_id": null},
+        });
+        let service: Arc<dyn ReadService> = Arc::new(StubService {
+            runtime_result: Ok(runtime_info()),
+            live_error: None,
+            worker_feed: WorkerFeed::Notice(feed),
+        });
+        let app = build_router(
+            AppState::new(service)
+                .with_routes([RouteGroup::Verifiers].into_iter().collect())
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+
+        let (status, _, body) = call(
+            app,
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("instance-verifier"),
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["broadcasts"]["schedule"]["mode"], "pause");
+    }
+
+    #[tokio::test]
+    async fn claim_keeps_committed_job_when_optional_broadcast_query_fails_or_stalls() {
+        for worker_feed in [WorkerFeed::Error, WorkerFeed::Stalled] {
+            let service: Arc<dyn ReadService> = Arc::new(StubService {
+                runtime_result: Ok(runtime_info()),
+                live_error: None,
+                worker_feed,
+            });
+            let app = build_router(
+                AppState::new(service)
+                    .with_routes([RouteGroup::Verifiers].into_iter().collect())
+                    .with_verifier_service(Some(Arc::new(StubVerifier))),
+            );
+
+            let (status, _, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                call(
+                    app,
+                    post_json(
+                        "/api/verifiers/jobs/claim",
+                        Some("verifier"),
+                        json!({"worker_id": "w-1", "backend": "lean", "kinds": ["L1"]}),
+                    ),
+                ),
+            )
+            .await
+            .expect("optional broadcast lookup blocked the claim reply");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json(&body)["job"]["job_id"], "vj_001");
+            assert!(json(&body).get("broadcasts").is_none());
+        }
     }
 
     #[tokio::test]
@@ -2908,6 +3033,64 @@ mod tests {
             let (status, _, _) = call(
                 app.clone(),
                 request_with_token(&format!("/api/tasks/T-1/notes?{query}"), "member"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_queue_route_requires_auth_and_validates_query() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous -> 401; instance credentials stay limited to their session.
+        let (status, _, _) = call(app.clone(), request("/api/dispatch/queue")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/dispatch/queue", "prover-instance"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Any authenticated role reads the queue (retired dispatch semantics).
+        for token in ["member", "verifier", "planner", "admin"] {
+            let (status, _, body) = call(
+                app.clone(),
+                request_with_token("/api/dispatch/queue", token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "token {token} must read the queue");
+            let payload = json(&body);
+            for key in [
+                "backend",
+                "active_tasks",
+                "queue",
+                "unavailable_nodes",
+                "paused_count",
+                "caller_tier",
+                "blocked_by_min_tier",
+                "blocked_by_skeleton_scope",
+                "blocked_by_hard_skeleton",
+            ] {
+                assert!(payload.get(key).is_some(), "{key} missing");
+            }
+        }
+
+        // Retired query bounds: unknown key, bad limit, bad ready_only,
+        // and the required_tags quirk all fail.
+        for query in [
+            "bogus=1",
+            "limit=0",
+            "limit=abc",
+            "ready_only=yes",
+            "required_tags=x",
+            "limit=1&limit=2",
+            "ready_only=false&ready%5fonly=true",
+        ] {
+            let (status, _, _) = call(
+                app.clone(),
+                request_with_token(&format!("/api/dispatch/queue?{query}"), "member"),
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");

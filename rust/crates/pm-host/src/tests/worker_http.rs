@@ -64,6 +64,7 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
         .execute(pool.pool()).await.unwrap();
     let router = build_host_router(&config).await.unwrap();
     let url = spawn(router.clone()).await;
+    let notices = pool.clone();
     tokio::task::spawn_blocking(move || {
         use pm_worker::{transport::Host,Registration,Error,lease::State};
         use std::time::{Duration,Instant};
@@ -99,6 +100,23 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
 
         let result = json!({"id":grace["selfcheck_challenge"]["id"],"checks":{"L1":check,"L1_MATHLIB":check}});
         host.heartbeat(&mut reg, payload(result)).unwrap();
+        assert!(host.claim_personal(&mut reg).unwrap().is_none());
+
+        // The Host must deliver schedule changes even with no new L1 result.
+        let publish = |action: &str| {
+            tokio::runtime::Handle::current().block_on(sqlx::query(
+                "INSERT INTO global_notices(publisher, request_key, audience, body, level, public,
+                   action, created_at, starts_at)
+                 VALUES ('fixture', $1, 'agent', 'fixture', 'info', 0, $1, 1, 1)",
+            ).bind(action).execute(notices.pool())).unwrap();
+        };
+        publish("pause");
+        let paused = host.heartbeat(&mut reg, payload(Value::Null)).unwrap();
+        assert_eq!(paused["broadcasts"]["schedule"]["mode"], "pause");
+        assert!(matches!(host.claim_personal(&mut reg), Err(Error::NotReady)));
+        publish("normal");
+        let resumed = host.heartbeat(&mut reg, payload(Value::Null)).unwrap();
+        assert_eq!(resumed["broadcasts"]["schedule"]["mode"], "normal");
         assert!(host.claim_personal(&mut reg).unwrap().is_none());
     }).await.unwrap();
     #[cfg(target_os = "linux")]

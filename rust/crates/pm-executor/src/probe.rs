@@ -1,6 +1,6 @@
 use crate::{run, Limits, Termination};
 use pm_domain::ExecutionClass;
-use std::{ffi::OsStr, path::Path, sync::atomic::AtomicBool};
+use std::{ffi::OsStr, path::Path, process::ExitStatus, sync::atomic::AtomicBool};
 
 /// A trusted local Lean probe. For untrusted submissions the Worker must first
 /// implement the existing guards, baseline checks and deployment sandbox policy.
@@ -22,6 +22,69 @@ pub enum ProbeOutcome {
     },
 }
 
+fn valid_declaration(declaration: &str) -> bool {
+    declaration.split('.').all(|part| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+fn has_source_error(diagnostic: &str) -> bool {
+    diagnostic.lines().any(|line| {
+        let Some(location) = line.strip_prefix("<stdin>:") else {
+            return false;
+        };
+        let mut fields = location.splitn(3, ':');
+        let line = fields.next().unwrap_or("");
+        let column = fields.next().unwrap_or("");
+        let message = fields.next().unwrap_or("");
+        [line, column]
+            .iter()
+            .all(|field| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit()))
+            && message.strip_prefix(" error").is_some_and(|rest| {
+                matches!(
+                    rest.as_bytes().first(),
+                    Some(b':') | Some(b'(') | Some(b' ')
+                )
+            })
+    })
+}
+
+// Match the verifier's direct process signals and the corresponding shell exit codes.
+fn resource_failure(status: &ExitStatus, diagnostic: &str) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    use std::os::unix::process::ExitStatusExt;
+    let code = status.code();
+    #[cfg(target_os = "linux")]
+    let code = code.or_else(|| status.signal().map(|signal| 128 + signal));
+    match code {
+        Some(137) => return Some("compiler process killed by sandbox OOM or SIGKILL (exit 137)"),
+        Some(124 | 143) => return Some("compiler process exceeded its sandbox time budget"),
+        Some(134) if diagnostic.lines().any(lean_memory_abort) => {
+            return Some("Lean reached its configured memory limit (-M)");
+        }
+        _ => {}
+    }
+    // Python's reported_out_of_memory matches complete words, case-insensitively.
+    let text = diagnostic.to_ascii_lowercase();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let oom = text.match_indices("out of memory").any(|(i, matched)| {
+        !text[..i].ends_with(word) && !text[i + matched.len()..].starts_with(word)
+    });
+    oom.then_some("compiler reported out of memory")
+}
+
+// A source error quoting memory_exception is not a runtime abort.
+fn lean_memory_abort(line: &str) -> bool {
+    line.strip_prefix(concat!(
+        "libc++abi: terminating due to uncaught exception of type lean::memory_exception: ",
+        "excessive memory consumption detected at '",
+    ))
+    .and_then(|s| s.strip_suffix("' (potential solution: increase memory consumption threshold)"))
+    .is_some_and(|site| !site.is_empty() && !site.contains(['\'', '\r']))
+}
+
 pub fn run_trusted_probe(
     probe: &LeanProbe<'_>,
     limits: Limits,
@@ -37,14 +100,7 @@ pub(crate) fn execute(
     expected_version: Option<&str>,
 ) -> ProbeOutcome {
     let fail = |class, diagnostic| ProbeOutcome::Failed { class, diagnostic };
-    if probe.memory_mb == 0
-        || probe.threads == 0
-        || !probe.declaration.split('.').all(|s| {
-            let mut chars = s.bytes();
-            chars.next().is_some_and(|b| b.is_ascii_alphabetic())
-                && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-    {
+    if probe.memory_mb == 0 || probe.threads == 0 || !valid_declaration(probe.declaration) {
         return fail(
             ExecutionClass::EnvFault,
             "invalid probe configuration".into(),
@@ -109,22 +165,35 @@ pub(crate) fn execute(
             "probe exceeded its diagnostic budget".into(),
         ),
         Termination::Exited(status) if !status.success() => {
-            let source_error = diagnostic
-                .lines()
-                .any(|s| s.starts_with("<stdin>:") && s.contains(": error:"));
-            let class = if status.code() == Some(1) && source_error {
+            if let Some(reason) = resource_failure(&status, &diagnostic) {
+                return fail(
+                    ExecutionClass::ResourceLimit,
+                    if diagnostic.is_empty() {
+                        reason.into()
+                    } else {
+                        diagnostic
+                    },
+                );
+            }
+            let class = if status.code() == Some(1) && has_source_error(&diagnostic) {
                 if !version_matches {
                     return wrong_compiler();
                 }
                 ExecutionClass::LeanDiag
-            } else if diagnostic.contains("out of memory")
-                || diagnostic.contains("lean::memory_exception")
-            {
-                ExecutionClass::ResourceLimit
             } else {
                 ExecutionClass::EnvFault
             };
-            fail(class, diagnostic)
+            fail(
+                class,
+                if diagnostic.is_empty() {
+                    status.code().map_or_else(
+                        || format!("compiler process terminated ({status})"),
+                        |code| format!("compiler process exited with code {code}"),
+                    )
+                } else {
+                    diagnostic
+                },
+            )
         }
         Termination::Exited(_) => {
             if !version_matches {

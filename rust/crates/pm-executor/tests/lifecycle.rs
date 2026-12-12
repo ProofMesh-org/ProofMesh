@@ -178,3 +178,60 @@ fn missing_tool_and_silent_success_cannot_approve_a_probe() {
         );
     }
 }
+
+#[test]
+fn probe_outcomes_preserve_python_execution_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let lean = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe-outcomes.sh");
+    let outcome = |declaration| {
+        run_trusted_probe(
+            &LeanProbe {
+                lean: &lean,
+                directory: dir.path(),
+                source: "theorem probe : True := by trivial",
+                declaration,
+                memory_mb: 512,
+                threads: 1,
+            },
+            limits(),
+            &AtomicBool::new(false),
+        )
+    };
+
+    use ExecutionClass::{EnvFault, LeanDiag, ResourceLimit};
+    for (declaration, expected, message) in [
+        ("category_error", LeanDiag, "categorized failure"),
+        ("wrong_location", EnvFault, "startup failure"),
+        ("memory_error", ResourceLimit, "Out of memory"),
+        ("memory_abort", ResourceLimit, "lean::memory_exception"),
+        ("mentioned_abort", LeanDiag, "lean::memory_exception"),
+        ("mentioned_memory", EnvFault, "lean::memory_exception"),
+        ("silent_failure", EnvFault, "exited with code 2"),
+        ("sigkill", ResourceLimit, "SIGKILL"),
+        ("killed", ResourceLimit, "137"),
+        ("timeout", ResourceLimit, "time budget"),
+        ("sigterm", ResourceLimit, "time budget"),
+    ] {
+        let result = outcome(declaration);
+        assert!(
+            matches!(&result, ProbeOutcome::Failed { class, diagnostic }
+                if *class == expected && diagnostic.contains(message)),
+            "{declaration}: {result:?}"
+        );
+    }
+    let unicode = outcome("goalα");
+    assert!(matches!(unicode, ProbeOutcome::Checked), "{unicode:?}");
+    for declaration in ["αgoal", "goal.α", "goal\u{301}"] {
+        let invalid = outcome(declaration);
+        assert!(
+            matches!(
+                invalid,
+                ProbeOutcome::Failed {
+                    class: ExecutionClass::EnvFault,
+                    ref diagnostic,
+                } if diagnostic == "invalid probe configuration"
+            ),
+            "{declaration:?}: {invalid:?}"
+        );
+    }
+}

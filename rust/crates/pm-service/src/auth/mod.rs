@@ -54,6 +54,8 @@ pub enum ReadRoute {
     ToolkitSearch,
     /// Cross-task leaderboard (`GET /api/leaderboard`, #416 E).
     Leaderboard,
+    /// Cross-task dispatch queue (`GET /api/dispatch/queue`, #416 E).
+    DispatchQueue,
     Metrics,
 }
 
