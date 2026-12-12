@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
+from proofmesh.capacity import WorkspaceLock
 from proofmesh.verifier import cgroup_v2_cores
 from proofmesh.worker import VerifierWorker
 
@@ -37,10 +40,8 @@ def test_worker_without_compile_lock_keeps_configured_slots():
     assert worker.verifier.max_concurrency == 4
     assert worker.verifier.slot_threads() == max(1, cgroup_v2_cores() // 4)
 
-def test_workspace_lock_serializes_builders_and_allows_readers():
-    from proofmesh.capacity import WorkspaceLock
-    import threading
 
+def test_workspace_lock_serializes_builders_and_allows_readers():
     lock = WorkspaceLock()
     entered = threading.Event()
     release = threading.Event()
@@ -68,9 +69,6 @@ def test_workspace_lock_serializes_builders_and_allows_readers():
 
 
 def test_workspace_lock_allows_parallel_readers():
-    from proofmesh.capacity import WorkspaceLock
-    import threading
-
     lock = WorkspaceLock()
     entered = threading.Barrier(2)
     finished = []
@@ -86,3 +84,53 @@ def test_workspace_lock_allows_parallel_readers():
     for thread in threads:
         thread.join(1)
     assert len(finished) == 2
+
+
+def test_nested_workspace_locks_and_upgrade_failure():
+    lock = WorkspaceLock()
+    with lock.write(), lock.write(), lock.read(), lock.read():
+        pass
+    with lock.read(), pytest.raises(RuntimeError, match="upgrade"):
+        with lock.write():
+            pass
+    with pytest.raises(ValueError):
+        with lock.write():
+            raise ValueError
+    with lock.read():
+        pass
+
+
+def test_withdrawn_writer_wakes_waiting_reader(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock = WorkspaceLock()
+    condition = lock._condition
+    writer_waiting = threading.Event()
+    reader_waiting = threading.Event()
+    wait = condition.wait
+
+    def interrupt_writer(timeout=None):
+        if not writer_waiting.is_set():
+            writer_waiting.set()
+            assert wait(5) and reader_waiting.is_set()
+            raise InterruptedError
+        reader_waiting.set()
+        condition.notify_all()
+        assert wait(5), "reader was not notified when the pending writer withdrew"
+        return True
+
+    def writer():
+        with pytest.raises(InterruptedError), lock.write():
+            pytest.fail("writer should be interrupted before entering")
+
+    def reader():
+        with lock.read():
+            return True
+
+    with ThreadPoolExecutor(max_workers=2) as executor, lock.read():
+        monkeypatch.setattr(condition, "wait", interrupt_writer)
+        writer_done = executor.submit(writer)
+        assert writer_waiting.wait(5)
+        reader_done = executor.submit(reader)
+        writer_done.result(timeout=5)
+        assert reader_done.result(timeout=5)

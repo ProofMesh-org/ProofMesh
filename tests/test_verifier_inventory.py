@@ -2,6 +2,8 @@
 
 import hashlib
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -138,3 +140,63 @@ def test_unsandboxed_discovery_preserves_module_name_only_inventory(container_wo
     inventory = verifier_inventory.local_inventory(verifier)
     assert inventory["modules"] == ["Lean", "Toy.Base", "Toy.Other"]
     assert "module_builds" not in inventory
+
+
+def test_verification_receipt_and_compiler_use_same_artifact_during_build(container_worker, monkeypatch):
+    worker = container_worker
+    verifier = worker.verifier
+    verifier.max_concurrency = 2
+    verifier.compile_lock.enabled = False  # Exercise a multi-slot host on any CI runner.
+    project = Path(verifier.project_dir)
+    artifact = project / "build/second/Toy/Other.olean"
+    original = build_ref("Toy.Other", (".olean", artifact.read_bytes()))
+    toolchain = (project / "lean-toolchain").read_text().strip()
+    baseline = {"lean_toolchain": toolchain,
+                "lake_manifest_sha256": hashlib.sha256((project / "lake-manifest.json").read_bytes()).hexdigest()}
+    pin = {"toolchain": toolchain, "baseline_id": "base", "module_builds": [original]}
+    job = dict(kind="L1", backend="lean", source="theorem goal : True := by trivial",
+               target_module=None, expected_signature="theorem goal : True", allow_sorry=False,
+               allowed_imports=[], environment_fingerprint=pin, baseline_id="base")
+    confirmed = threading.Event()
+    builder_checked_lock = threading.Event()
+    compiled = []
+    verify_job = worker._verify_job
+
+    def start_compile(job):
+        # The Worker has confirmed the pin, but Lean has not opened the artifact.
+        assert job["_environment_confirmed"] == pin
+        confirmed.set()
+        assert builder_checked_lock.wait(5)
+        return verify_job(job)
+
+    condition = verifier.workspace_lock._condition
+    wait_for = condition.wait_for
+
+    def wait_for_workspace(predicate):
+        if verifier.workspace_lock._writers_waiting:
+            builder_checked_lock.set()
+        assert wait_for(predicate, timeout=5), "workspace locks deadlocked"
+        return True
+
+    def compiler(command, *, output, **kwargs):
+        if command[:2] == ["lake", "build"]:
+            artifact.write_bytes(b"replacement")
+        else:
+            assert command[:3] == ["lake", "env", "lean"]
+            compiled.append(build_ref("Toy.Other", (".olean", artifact.read_bytes())))
+            output.write(b"'goal' does not depend on any axioms\n")
+        return 0, 0
+
+    monkeypatch.setattr(worker, "_verify_job", start_compile)
+    monkeypatch.setattr(condition, "wait_for", wait_for_workspace)
+    monkeypatch.setattr("proofmesh.verifier.run_compiler", compiler)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        checking = executor.submit(worker._verification_result, job)
+        assert confirmed.wait(5)
+        building = executor.submit(verifier.build_module, "Toy.Other", None, baseline)
+        receipt = checking.result(timeout=10)
+        published = building.result(timeout=10)
+    assert receipt["result"]["ok"] and receipt["result"]["compiler_checked"]
+    assert receipt["environment_verified"]
+    assert receipt["environment_fingerprint"]["module_builds"] == compiled == [original]
+    assert build_ref("Toy.Other", (".olean", b"replacement")) in published["module_builds"]

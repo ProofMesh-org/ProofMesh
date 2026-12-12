@@ -6,7 +6,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from threading import Condition, Lock, local, get_ident
+from threading import Condition, Lock, local
 
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 
@@ -242,55 +242,56 @@ class Capacity:
 
 
 class WorkspaceLock:
-    """Reader/writer lock protecting Lake build artifacts."""
+    """Coordinate readers and builders of one Worker's Lake tree within its process."""
 
     def __init__(self):
         self._condition = Condition(Lock())
         self._readers = 0
-        self._writer = None
-        self._writer_depth = 0
+        self._writer = False
         self._writers_waiting = 0
+        self._held = local()
 
     @contextmanager
     def read(self):
-        owner = get_ident()
+        # A nested read belongs to the current reader (or the publishing writer).
+        # Waiting for a queued writer here would deadlock the outer read.
+        if getattr(self._held, "mode", None):
+            yield
+            return
         with self._condition:
-            if self._writer == owner:
-                yield
-                return
-            self._condition.wait_for(lambda: self._writer is None and self._writers_waiting == 0)
+            self._condition.wait_for(lambda: not self._writer and not self._writers_waiting)
             self._readers += 1
+        self._held.mode = "read"
         try:
             yield
         finally:
+            self._held.mode = None
             with self._condition:
                 self._readers -= 1
-                if self._readers == 0:
+                if not self._readers:
                     self._condition.notify_all()
 
     @contextmanager
     def write(self):
-        owner = get_ident()
+        mode = getattr(self._held, "mode", None)
+        if mode == "write":
+            yield
+            return
+        if mode == "read":
+            raise RuntimeError("cannot upgrade a Lake workspace read lock")
         with self._condition:
-            if self._writer == owner:
-                self._writer_depth += 1
-                try:
-                    yield
-                finally:
-                    self._writer_depth -= 1
-                return
             self._writers_waiting += 1
             try:
-                self._condition.wait_for(lambda: self._writer is None and self._readers == 0)
+                self._condition.wait_for(lambda: not self._writer and not self._readers)
+                self._writer = True
             finally:
                 self._writers_waiting -= 1
-            self._writer = owner
-            self._writer_depth = 1
+                self._condition.notify_all()
+        self._held.mode = "write"
         try:
             yield
         finally:
+            self._held.mode = None
             with self._condition:
-                self._writer_depth -= 1
-                if self._writer_depth == 0:
-                    self._writer = None
-                    self._condition.notify_all()
+                self._writer = False
+                self._condition.notify_all()
