@@ -100,6 +100,7 @@ fn audit_every_target_and_release_workspace_on_interrupt() {
     for (case, expected) in [
         ("bad", LeanDiag),
         ("partial", EnvFault),
+        ("duplicate", EnvFault),
         ("error", EnvFault),
     ] {
         fs::write(&scenario, case).unwrap();
@@ -135,6 +136,7 @@ fn audit_every_target_and_release_workspace_on_interrupt() {
     fs::write(&scenario, "ok").unwrap();
     v.limits.timeout = Duration::from_secs(5);
     assert!(v.verify(&m, &stop).ok);
+    assert!(!v.verify_template(&m, &stop).elaborated);
     v.lean = Path::new("/missing/lean");
     let result = v.verify(&m, &stop);
     assert_eq!(result.execution_class, Some(EnvFault));
@@ -198,7 +200,7 @@ from proofmesh.verifier import Verifier
 v=Verifier('lean', lean_bin=sys.argv[1],project_dir=sys.argv[2],l1_sandbox='none',unsafe_host_l1=True)
 s,sig=sys.argv[3:]
 if sig:
- r=v.verify(s,sig,allowed_imports=("Fixture",))
+ r=v.verify(s,sig.removeprefix("draft:"),allowed_imports=("Fixture",),allow_sorry=sig.startswith("draft:"))
  print(int(r.ok),int(r.guard_ok),int(r.compiler_checked),r.execution_class or 'OK',re.sub(r'\S+/Proof\.lean:', '<stdin>:', r.lean_error_digest))
 else:
  r=v.verify_module(s,declarations=('one','two'),allowed_imports=())
@@ -243,6 +245,26 @@ else:
             result.lean_error_digest
         );
         assert_eq!(summary.trim(), old(&source, &sig));
+    }
+    for proof in ["sorry", "exact missing", "trivial"] {
+        let source = format!("theorem goal : True := by {proof}");
+        let result = v.verify_template(
+            &Module {
+                source: &source,
+                signatures: &["theorem goal : True"],
+                ..m
+            },
+            &stop,
+        );
+        let summary = format!(
+            "{} {} {} {} {}",
+            result.elaborated as u8,
+            result.guard_ok as u8,
+            result.compiler_checked as u8,
+            result.execution_class.map_or("OK", |c| c.as_str()),
+            result.lean_error_digest
+        );
+        assert_eq!(summary.trim(), old(&source, "draft:theorem goal : True"));
     }
     for (source, expected) in [
         (GOOD, "VERIFIED 1"),

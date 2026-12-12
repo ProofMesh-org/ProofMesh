@@ -104,9 +104,14 @@ pub(crate) fn execute(
         limits,
         cancelled,
         expected_version,
-        &[probe.declaration],
+        Audit::Strict(&[probe.declaration]),
         None,
     )
+}
+
+pub(crate) enum Audit<'a> {
+    Strict(&'a [&'a str]),
+    Template,
 }
 
 pub(crate) fn execute_targets(
@@ -114,14 +119,18 @@ pub(crate) fn execute_targets(
     limits: Limits,
     cancelled: &AtomicBool,
     expected_version: Option<&str>,
-    targets: &[&str],
+    audit: Audit<'_>,
     lake: Option<&Path>,
 ) -> ProbeOutcome {
+    let targets = match audit {
+        Audit::Strict(names) => names,
+        Audit::Template => &[],
+    };
     let fail = |class, diagnostic| ProbeOutcome::Failed { class, diagnostic };
     if !probe.lean.is_absolute()
         || probe.memory_mb == 0
         || probe.threads == 0
-        || targets.is_empty()
+        || (matches!(audit, Audit::Strict(_)) && targets.is_empty())
         || targets.iter().any(|name| !valid_declaration(name))
     {
         return fail(
@@ -140,6 +149,9 @@ pub(crate) fn execute_targets(
         source.push_str("#print axioms ");
         source.push_str(name);
         source.push('\n');
+    }
+    if matches!(audit, Audit::Template) {
+        source.push_str("#check \"ProofMeshBenchmarkLeanStarted\"\n");
     }
     source.push_str(version_command);
     let memory = probe.memory_mb.to_string();
@@ -236,6 +248,20 @@ pub(crate) fn execute_targets(
                     "compiler returned success with source errors".into(),
                 );
             }
+            if matches!(audit, Audit::Template) {
+                let count = diagnostic
+                    .lines()
+                    .filter(|line| *line == "\"ProofMeshBenchmarkLeanStarted\" : String")
+                    .count();
+                return if count == 1 {
+                    ProbeOutcome::Checked
+                } else {
+                    fail(
+                        ExecutionClass::EnvFault,
+                        "missing or ambiguous Lean template evidence".into(),
+                    )
+                };
+            }
             if diagnostic
                 .lines()
                 .any(|line| line.contains("declaration uses 'sorry'"))
@@ -264,6 +290,16 @@ pub(crate) fn execute_targets(
                 }) {
                     return fail(ExecutionClass::LeanDiag, diagnostic);
                 }
+            }
+            if lines.any(|line| {
+                line.starts_with('\'')
+                    && (line.contains("' depends on axioms:")
+                        || line.ends_with("' does not depend on any axioms"))
+            }) {
+                return fail(
+                    ExecutionClass::EnvFault,
+                    "ambiguous Lean axiom report".into(),
+                );
             }
             ProbeOutcome::Checked
         }

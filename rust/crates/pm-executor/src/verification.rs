@@ -84,9 +84,47 @@ fn frozen<'a>(visible: &str, signature: &'a str) -> Option<&'a str> {
     (matches == 1).then_some(name)
 }
 
+/// Deliberately separate from a strict proof verdict. Placeholders may remain.
+#[derive(Debug)]
+pub struct TemplateResult {
+    pub elaborated: bool,
+    pub compiler_checked: bool,
+    pub guard_ok: bool,
+    pub execution_class: Option<ExecutionClass>,
+    pub diagnostic: String,
+    pub lean_error_digest: String,
+}
+
+fn mask_placeholders(source: &str) -> String {
+    let mut text = source.as_bytes().to_vec();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for (pos, _) in source.match_indices("sorry") {
+        if (pos == 0 || !word(text[pos - 1])) && text.get(pos + 5).is_none_or(|b| !word(*b)) {
+            text[pos..pos + 5].fill(b' ');
+        }
+    }
+    String::from_utf8(text).expect("only ASCII bytes replaced")
+}
+
 impl Verifier<'_> {
     /// Run once and require independent axiom evidence for every frozen theorem.
     pub fn verify(&self, module: &Module<'_>, stop: &AtomicBool) -> Verdict {
+        self.check(module, stop, false)
+    }
+
+    pub fn verify_template(&self, module: &Module<'_>, stop: &AtomicBool) -> TemplateResult {
+        let r = self.check(module, stop, true);
+        TemplateResult {
+            elaborated: r.ok,
+            compiler_checked: r.compiler_checked,
+            guard_ok: r.guard_ok,
+            execution_class: r.execution_class,
+            diagnostic: r.diagnostic,
+            lean_error_digest: r.lean_error_digest,
+        }
+    }
+
+    fn check(&self, module: &Module<'_>, stop: &AtomicBool, template: bool) -> Verdict {
         use ExecutionClass::*;
         let start = Instant::now();
         let finish =
@@ -137,7 +175,11 @@ impl Verifier<'_> {
                 "global simp normalization requires the legacy executor",
             );
         }
-        let issues = strict_lean_tokens(module.source);
+        let issues = if template {
+            strict_lean_tokens(&mask_placeholders(module.source))
+        } else {
+            strict_lean_tokens(module.source)
+        };
         if !issues.is_empty() {
             return finish(false, false, Some(LeanDiag), &issues.join("\n"));
         }
@@ -239,8 +281,13 @@ impl Verifier<'_> {
             memory_mb: self.memory_mb,
             threads: self.threads,
         };
+        let audit = if template {
+            probe::Audit::Template
+        } else {
+            probe::Audit::Strict(&targets)
+        };
         let result =
-            probe::execute_targets(&request, limits, stop, Some(version), &targets, self.lake);
+            probe::execute_targets(&request, limits, stop, Some(version), audit, self.lake);
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
         }

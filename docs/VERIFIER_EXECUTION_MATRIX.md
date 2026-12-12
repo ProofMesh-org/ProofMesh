@@ -17,7 +17,8 @@ credentials or downloaded artifacts.
 | Path | Evidence required | Measured result on Linux x86-64 |
 | --- | --- | --- |
 | Strict root-level L1 | Single file up to 2 MiB, allowed header, strict tokens, bounded local options, one exact visible definition per signature, pinned compiler and one axiom report per target | Lean 4.36.0 matched Python on a valid theorem, a false goal, syntax error, unknown identifier and forbidden placeholder. The comparison covers `ok`, `guard_ok`, `compiler_checked`, execution class and the 300-character whitespace-normalized digest after replacing the temporary proof filename with `<stdin>`. |
-| Two frozen declarations | Both reports in order, allowing only `propext`, `Classical.choice` and `Quot.sound` | Python `verify_module` gave `VERIFIED` and `COMPILE_FAILED` on the same two samples. Rust agreed on success and compiler evidence. Simulated missing first report, forbidden first axiom and success with a source error all failed. |
+| L1 template | `verify_template` requires a matching frozen signature, measured compiler version and one generated execution marker. The separate `TemplateResult` reports elaboration only. | The placeholder, unknown identifier and complete template matched the Python flags, class and normalized digest. A placeholder still fails strict verification. |
+| Two frozen declarations | Both reports in order, allowing only `propext`, `Classical.choice` and `Quot.sound` | Python `verify_module` gave `VERIFIED` and `COMPILE_FAILED` on the same two samples. Rust agreed on success and compiler evidence. Simulated missing or duplicate reports, forbidden first axiom and success with a source error all failed. |
 | `build_module` | Trusted local Lake project, pinned manifest and toolchain, matching Lake Lean version, zero build exit and a nonempty regular `.olean` in the local build tree | Four simultaneous requests against a fresh fixture completed under one exclusive writer lock. `lake env` and the previous Python executor both imported the object and checked a dependent theorem. Lake manages incremental recompilation. |
 | Cancellation and budget | Shared reader lock, exclusive builder lock, end-to-end deadline, combined stdout/stderr budget, process group cleanup | Cancellation gave `TRANSPORT`, timeout gave `RESOURCE_LIMIT`, a missing tool gave `ENV_FAULT`. Each excluded the attempt from the job outcome. The synthetic compiler PID disappeared and another call succeeded. |
 
@@ -25,7 +26,7 @@ credentials or downloaded artifacts.
 
 A separate writer process exited with code 23 while holding a lock and anonymous input. The waiting reader hit its deadline, the next writer reused the original inode and only the lock remained. This fixture does not simulate a supervisor dying with a running compiler.
 
-The supported subset excludes scoped declarations, template placeholders, global simp rewrites, overlays, evaluator suffixes, L2 toolkit preflight and certificates. It cannot establish sandbox readiness or full Worker compatibility. Roll back by stopping new dispatch, draining children, preserving the pinned project and samples and restoring the previous executor.
+The supported subset excludes scoped declarations, global simp rewrites, overlays, evaluator suffixes, L2 toolkit preflight and certificates. It cannot establish sandbox readiness or full Worker compatibility. Roll back by stopping new dispatch, draining children, preserving the pinned project and samples and restoring the previous executor.
 
 ### Reproduce the strict module comparison
 
@@ -38,7 +39,7 @@ export PM_GUARD_REFERENCE_PYTHON="$PM_EXECUTOR_PYTHON"
 cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-executor -- --include-ignored --test-threads=1
 ```
 
-The fixture uses `-M 512 -j 1`, 400000 heartbeats, a 64 KiB combined output budget and a 20 second deadline per request. The cold Lake run reached its deadline under an 8 GiB virtual address limit on this machine. With a 16 GiB limit it completed. This is a per-process address-space ceiling, independent of physical memory and admission tiers. CI can run the simulated tests without the optional toolchain by omitting `--include-ignored`.
+The fixture uses `-M 512 -j 1`, 400000 heartbeats, a 64 KiB combined output budget and a 20 second deadline per request. The cold Lake run reached its deadline under an 8 GiB virtual address limit on this machine. With a 16 GiB limit it completed. This is a per-process address-space ceiling, independent of physical memory and admission tiers. The full local run passed all 24 tests with no ignored cases. CI can run the simulated tests without the optional toolchain by omitting `--include-ignored`.
 
 ## Original probe comparisons
 
