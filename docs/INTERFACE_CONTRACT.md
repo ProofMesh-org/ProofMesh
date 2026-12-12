@@ -125,6 +125,7 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 - `get_task_overview` 的 `failure_history` 与节点 `negative_cache` 在文本引用 `vj_*` 作业时返回
   `verification_job_refs`；其中 `caller_readable` 表示当前会话调用 `get_verification_job` 是否能通过
   既有调用者隔离校验。该字段只作提示，不授予额外访问权限；引用不存在或属于其他调用者时为 `false`。
+  引用过多时仅核验有限数量，并以 `verification_job_refs_truncated=true` 标记；未核验引用不会伪装为 `false`。
 - `pending`：待与议题作者对齐所指（候选：摘要 `pending_proposals` 计数 / 重规划提案 pending 态 /
   配置重载 `reload_status:"pending"` / 验证作业排队态）。本契约暂不固定，避免误绑。
 

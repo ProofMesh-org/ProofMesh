@@ -1070,6 +1070,8 @@ fn build_task_overview_payload(
                     continue;
                 }
                 let ev = spotlight_evidence_json(row.count_counterexample.as_deref(), &nonce);
+                let (job_refs, job_refs_truncated) =
+                    verification_job_refs(row, verification_job_access);
                 neg_entries.push(json!({
                     "id": row.id,
                     "node_id": row.node_id,
@@ -1079,7 +1081,8 @@ fn build_task_overview_payload(
                     "member_key": spotlight_untrusted(&row.member_key, &nonce),
                     "model_family": spotlight_untrusted(&row.model_family, &nonce),
                     "count_counterexample": ev,
-                    "verification_job_refs": verification_job_refs(row, verification_job_access),
+                    "verification_job_refs": job_refs,
+                    "verification_job_refs_truncated": job_refs_truncated,
                     // negative_cache is only ever written by report_failure, so
                     // its compiler fields are member-self-reported observations,
                     // not Host-verified compiler facts: they render under
@@ -1358,7 +1361,7 @@ fn build_task_overview_payload(
         .failure_history
         .iter()
         .map(|failure| {
-            let refs = negative_cache_by_id
+            let (refs, refs_truncated) = negative_cache_by_id
                 .get(&failure.latest_id)
                 .map(|row| verification_job_refs(row, verification_job_access))
                 .unwrap_or_default();
@@ -1368,6 +1371,7 @@ fn build_task_overview_payload(
                 "count": failure.count,
                 "latest_id": failure.latest_id,
                 "verification_job_refs": refs,
+                "verification_job_refs_truncated": refs_truncated,
             })
         })
         .collect();
@@ -1586,7 +1590,10 @@ fn authorize_verification_job(
     Ok(())
 }
 
-fn collect_verification_job_ids(text: &str, ids: &mut BTreeSet<String>) {
+const MAX_VERIFICATION_JOB_REFS_PER_ROW: usize = 32;
+const MAX_VERIFICATION_JOB_REFS_PER_TASK: usize = 128;
+
+fn collect_verification_job_ids(text: &str, ids: &mut BTreeSet<String>, limit: usize) -> bool {
     let bytes = text.as_bytes();
     let mut idx = 0;
     while idx + 3 <= bytes.len() {
@@ -1602,14 +1609,24 @@ fn collect_verification_job_ids(text: &str, ids: &mut BTreeSet<String>) {
         }
         if idx - hex_start == 32 && (idx == bytes.len() || !bytes[idx].is_ascii_hexdigit()) {
             if let Some(job_id) = text.get(start..idx) {
+                if ids.contains(job_id) {
+                    continue;
+                }
+                if ids.len() >= limit {
+                    return true;
+                }
                 ids.insert(job_id.to_string());
             }
         }
     }
+    false
 }
 
-fn negative_cache_verification_job_ids(row: &OverviewNegativeCacheRecord) -> BTreeSet<String> {
+fn negative_cache_verification_job_ids(
+    row: &OverviewNegativeCacheRecord,
+) -> (BTreeSet<String>, bool) {
     let mut ids = BTreeSet::new();
+    let mut truncated = false;
     for field in [
         &row.strategy_fingerprint,
         &row.tried_approach,
@@ -1619,25 +1636,34 @@ fn negative_cache_verification_job_ids(row: &OverviewNegativeCacheRecord) -> BTr
         &row.compiler_fact,
         &row.compiler_digest,
     ] {
-        collect_verification_job_ids(field, &mut ids);
+        if collect_verification_job_ids(field, &mut ids, MAX_VERIFICATION_JOB_REFS_PER_ROW) {
+            truncated = true;
+            break;
+        }
     }
-    ids
+    (ids, truncated)
 }
 
 fn verification_job_refs(
     row: &OverviewNegativeCacheRecord,
     access: &BTreeMap<String, bool>,
-) -> Vec<Value> {
-    negative_cache_verification_job_ids(row)
-        .into_iter()
-        .map(|job_id| {
-            let caller_readable = access.get(&job_id).copied().unwrap_or(false);
-            json!({
-                "job_id": job_id,
-                "caller_readable": caller_readable,
+) -> (Vec<Value>, bool) {
+    let (ids, mut truncated) = negative_cache_verification_job_ids(row);
+    let refs: Vec<Value> = ids
+        .iter()
+        .filter_map(|job_id| {
+            access.get(job_id).map(|caller_readable| {
+                json!({
+                    "job_id": job_id,
+                    "caller_readable": caller_readable,
+                })
             })
         })
-        .collect()
+        .collect();
+    if refs.len() != ids.len() {
+        truncated = true;
+    }
+    (refs, truncated)
 }
 
 fn annotate_checkpoint_status(payload: &mut Value) {
@@ -1874,7 +1900,16 @@ impl<R: NodeWriteRepository> McpService<R> {
     ) -> Result<BTreeMap<String, bool>, DomainError> {
         let mut job_ids = BTreeSet::new();
         for row in &bundle.negative_cache {
-            job_ids.extend(negative_cache_verification_job_ids(row));
+            let (row_ids, _) = negative_cache_verification_job_ids(row);
+            for job_id in row_ids {
+                if job_ids.contains(&job_id) {
+                    continue;
+                }
+                if job_ids.len() >= MAX_VERIFICATION_JOB_REFS_PER_TASK {
+                    break;
+                }
+                job_ids.insert(job_id);
+            }
         }
         let mut access = BTreeMap::new();
         for job_id in job_ids {
