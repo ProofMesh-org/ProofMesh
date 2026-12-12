@@ -1443,6 +1443,16 @@ mod tests {
         assert_eq!(payload["allow_planner_adopt"], true);
         assert_eq!(payload["allow_agent_approve_replan"], true);
 
+        let native = build_router(
+            state_with(&[RouteGroup::Health, RouteGroup::Mcp])
+                .with_fallback(Some(Arc::new(PolicyFallback(upstream.clone())))),
+        );
+        let (_, _, body) = call(native, request_with_token("/api/health", "named-planner")).await;
+        let payload = json(&body);
+        assert!(payload.get("allow_agent_approve_replan").is_none());
+        assert_eq!(payload["planner_configures_exploration"], true);
+        assert_eq!(payload["allow_planner_adopt"], true);
+
         upstream["planner_configures_exploration"] = json!("true");
         upstream["allow_planner_adopt"] = json!(false);
         let req = || request_with_token("/api/health", "named-planner");
@@ -1455,6 +1465,25 @@ mod tests {
         upstream["member_id"] = json!("PlanB");
         let (_, _, body) = call(router(upstream), req()).await;
         assert!(json(&body).get("allow_agent_approve_replan").is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_policy_lookup_keeps_the_native_health_deadline() {
+        struct Stalled;
+        #[async_trait::async_trait]
+        impl FallbackHandler for Stalled {
+            async fn forward(&self, _: Request<Body>) -> Response {
+                std::future::pending().await
+            }
+        }
+        let app = build_router(
+            state_with(&[RouteGroup::Health])
+                .with_timeout(Duration::from_secs(1))
+                .with_fallback(Some(Arc::new(Stalled))),
+        );
+        let (status, _, body) = call(app, request_with_token("/api/health", "named-planner")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["member_id"], "PlanA");
     }
 
     #[tokio::test]
