@@ -248,7 +248,8 @@ async fn exercise(config: PgPoolConfig) {
         assert_eq!(snapshot(&pool).await, after);
     }
 
-    check_drift(&pool, mixed).await;
+    let staged = check_gateway_cache(&pool, mixed).await;
+    check_drift(&pool, staged).await;
     let stale = checkpoint(&pool, Source::Host).await;
     let pending = plan(&["L-a", "L-z", "L-zz"]);
     let mut tx = pool.begin_read_write().await.unwrap();
@@ -269,6 +270,81 @@ async fn exercise(config: PgPoolConfig) {
     ));
     assert_eq!(snapshot(&pool).await, before);
     check_duplicate_selection(&pool).await;
+}
+
+async fn check_gateway_cache(pool: &PgPoolHandle, host: Checkpoint) -> Checkpoint {
+    use pm_data::{
+        goldbach_sync::catalogue_cache::{Resolution, Snapshot},
+        GoldbachReadRepository, PgRepositories, PlannerWriteRepository,
+    };
+    use pm_domain::gateway_catalogue::DeskSnapshot;
+    const ID: &str = "L-cache";
+    let repo = PgRepositories::new(pool.clone());
+    let desks = [DeskSnapshot {
+        problem: "goldbach",
+        manifest: &json!({"catalogue_revision": "a".repeat(40), "gaps": []}),
+        registry: &json!({"gaps": []}),
+        active: &[
+            json!({"id": ID, "proved":false,"file": "lean/Conjectures/Fixture/Cache.lean",
+                   "statement": "∀ n : Nat, n%2 = n%2", "imports": ["Mathlib"]}),
+            json!({"id": "L-unselected", "file": "lean/Conjectures/Fixture/Spare.lean",
+                   "statement": "True", "imports": []}),
+        ],
+        available: Some(2),
+    }];
+    let prior = repo.goldbach_catalogue().await.unwrap();
+    let found = Snapshot::load(pool, 14.)
+        .await
+        .unwrap()
+        .plan(&desks, &prior)
+        .unwrap();
+    let gap = found.items()[ID].registered.clone().unwrap();
+    let public = public_gap(&gap).unwrap();
+    let before = checkpoint(pool, Source::Gateway).await;
+    let selected = Plan::new(&[ID.into()], vec![(public, entry(ID).1)]).unwrap();
+    let staged = selected.apply(pool, host, 14.5).await.unwrap();
+    let current = repo.goldbach_catalogue().await.unwrap();
+    assert_eq!(current.len(), prior.len() + 1);
+    assert!(!current.contains_key("L-unselected"));
+    assert!(!current[ID].dispatch_enabled);
+    let task = repo.goldbach_task_snapshot(ID).await.unwrap().unwrap();
+    assert_eq!(task.root, current[ID].root);
+    assert_eq!(task.status, "GOLDBACH_STANDBY");
+    assert_eq!(task.module_name, "Conjectures.Fixture.Cache");
+    assert_eq!(task.frozen_statement, "∀ n : Nat, n % 2 = n % 2");
+
+    assert_eq!(
+        checkpoint(pool, Source::Gateway).await.version(),
+        before.version()
+    );
+    let gateway = found
+        .apply(vec![
+            (
+                ID.into(),
+                Resolution::Confirmed {
+                    root: task.root,
+                    gap,
+                    inactive: false,
+                    claims_only_pause: false,
+                },
+            ),
+            ("L-unselected".into(), Resolution::Excluded),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(gateway.version(), before.version() + 1);
+    assert_eq!(
+        checkpoint(pool, Source::Host).await.version(),
+        staged.version()
+    );
+    let cached = Snapshot::load(pool, 15.).await.unwrap();
+    let catalogue = &cached.document()["catalogue"];
+    assert_eq!(catalogue.as_object().unwrap().len(), 1);
+    assert_eq!(catalogue[ID]["root"], current[ID].root);
+    let replay = cached.plan(&desks, &current).unwrap();
+    assert_eq!(replay.items()[ID].first_seen_at, Some(14.));
+    assert_eq!(replay.items()["L-unselected"].first_seen_at, Some(14.));
+    staged
 }
 
 async fn check_duplicate_selection(pool: &PgPoolHandle) {
