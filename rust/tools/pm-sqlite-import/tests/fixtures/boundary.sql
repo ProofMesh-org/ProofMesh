@@ -1,0 +1,18 @@
+CREATE TABLE runtime_settings(name TEXT PRIMARY KEY,value TEXT,version INTEGER);
+INSERT INTO runtime_settings VALUES('fixture','synthetic',1);
+CREATE TABLE global_notices(id INTEGER PRIMARY KEY,publisher TEXT,request_key TEXT,audience TEXT,body TEXT,level TEXT,public INTEGER,action TEXT,created_at REAL,starts_at REAL);
+INSERT INTO global_notices VALUES(55,'fixture','notice','agent','sample','info',0,'inform',1.0,1.0);
+CREATE TABLE proposal_attempts(member_key TEXT,created_at REAL);
+INSERT INTO proposal_attempts VALUES('重复',1.25),('重复',1.25);
+CREATE TABLE verifier_workers(worker_id TEXT,member_id TEXT,backend TEXT,last_heartbeat_at REAL,hardware TEXT);
+INSERT INTO verifier_workers VALUES('active','current','lean',2,'{"cores":4}'),('anonymous',NULL,'lean',3,'null');
+CREATE TABLE verifier_inventory_parts(worker_id TEXT,batch_id TEXT,part INTEGER,total INTEGER,backend TEXT,trusted INTEGER,inventory BLOB,expires_at REAL);
+INSERT INTO verifier_inventory_parts VALUES('active','test',1,2,'lean',0,X'00FF18',50);
+CREATE TABLE tasks(task_id TEXT,module_name TEXT,frozen_statement TEXT,imports TEXT,backend TEXT);
+INSERT INTO tasks VALUES('demo','Demo','fixture','[]','lean');
+CREATE TABLE nodes(node_id TEXT,task_id TEXT,parent_node_id TEXT,statement TEXT,imports TEXT);
+INSERT INTO nodes VALUES('child','demo','root','fixture','[]'),('root','demo',NULL,'fixture','[]');
+CREATE TABLE verifier_admissions(token_hash TEXT,member_id TEXT,worker_id TEXT,tier TEXT,baseline_id TEXT,expires_at REAL);
+INSERT INTO verifier_admissions VALUES('synthetic','member','active','shared','test',1);
+CREATE TABLE verifier_worker_owners(worker_id TEXT,member_id TEXT,first_seen_at REAL);
+INSERT INTO verifier_worker_owners VALUES('active','original',1),('retired','historical',0);

@@ -48,6 +48,8 @@ Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test laye
 
 ## Schema Migrations
 
+For offline upgrades from a closed SQLite backup, see the [Rust import and recovery guide](tools/pm-sqlite-import/README.md).
+
 The ordered manifest is `proofmesh/schema/sql/manifest.json`. Its UTF-8 SQL
 resources supply both the embedded Rust bundle and the legacy Python readers.
 `base_schema` lists the helper functions, table/index fragments, broadcasts and
