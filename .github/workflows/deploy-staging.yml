@@ -53,7 +53,7 @@ jobs:
         run: |
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
-          python scripts/check_verifier_image.py deploy/Dockerfile.verifier
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
 
   build:
     runs-on: ubuntu-latest
