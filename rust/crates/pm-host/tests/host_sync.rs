@@ -114,6 +114,9 @@ async fn exercise(config: PgPoolConfig) {
         }));
         axum::serve(listener, app).await.unwrap();
     });
+    let log = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("{}.jsonl", config.schema.as_ref().unwrap()));
     let run = |apply: bool, success: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pm-host"));
         cmd.arg("--sync-goldbach")
@@ -124,6 +127,8 @@ async fn exercise(config: PgPoolConfig) {
             .env("PROOFMESH_DATABASE_URL", &config.dsn)
             .env("PROOFMESH_RUST_PG_SCHEMA", config.schema.as_ref().unwrap())
             .env_remove("PROOFMESH_DB_SCHEMA")
+            .env("PROOFMESH_CHECKPOINT_LOG", "1")
+            .env("PROOFMESH_CHECKPOINT_LOG_PATH", &log)
             .env("GOLDBACH_SITE", &site);
         if apply {
             cmd.arg("--apply");
@@ -165,6 +170,23 @@ async fn exercise(config: PgPoolConfig) {
     assert_eq!(run(true, true).await.unwrap()["state"], "idle");
     assert_eq!(snapshot().await.unwrap().1, 6);
     assert!(sqlx::query_scalar::<_,bool>("SELECT (SELECT count(*) FROM tasks)=1 AND (SELECT status FROM tasks WHERE task_id='L-demo')='GOLDBACH_PROVED' AND (SELECT count(*) FROM task_notes WHERE task_id='L-demo' AND kind='goldbach_retired_from')=1 AND (SELECT version FROM runtime_settings WHERE name='goldbach_gateway_sync_state')=7 AND (SELECT version FROM runtime_settings WHERE name='goldbach_sync_state')=8").fetch_one(db).await.unwrap());
+    let records = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(log).unwrap();
+    let events: Vec<Value> = records
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["stage"] == "gb.sync.task.committed")
+        .collect();
+    assert_eq!(
+        events.len(),
+        1,
+        "checkpoint lines: {}",
+        records.lines().count()
+    );
+    assert_eq!(events[0]["request_id"], committed["operation_id"]);
+    assert_eq!(events[0]["task_id"], "L-demo");
+    assert_eq!(events[0]["before_state"], "ACTIVE");
+    assert_eq!(events[0]["after_state"], "GOLDBACH_PROVED");
     server.abort();
     pool.close().await;
 }

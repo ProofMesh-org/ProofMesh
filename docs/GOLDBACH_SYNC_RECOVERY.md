@@ -126,3 +126,11 @@ SQL
 ### 同快照优先轮次对照
 
 在两个全新 PG16 模式创建相同的 `L-grace`、`L-solved`、`L-idle` 和对应的 OPEN 根节点。冻结目标均为 `Synthetic`、`True`，优先级依次为 60、60、1，设置相同的最近一次全量时间。用回环替身分别返回 `grace_period=true`、`proved=true`。先预览，确认数据库快照不变，再执行 Rust 应用，取输出 `at` 作为 Python `run_two_tier_tick` 的 `now`，用相同详情替身运行旧版。2026-12-12 实测两者检查的 ID 和顺序一致，任务状态依次为 `GOLDBACH_STANDBY`、`GOLDBACH_PROVED`、`ACTIVE`，节点状态、Host 笔记类型和完整同步进度文档（含版本）相同。此对照只涵盖合成优先轮次，不代表生产快照或所有选题与派发流程。
+
+### 关联任务状态事件
+
+在 `--apply` 的运行环境中启用 `PROOFMESH_CHECKPOINT_LOG=1`，将 `PROOFMESH_CHECKPOINT_LOG_PATH` 指向此定时器专用的受保护 JSONL 文件。事务成功提交后，每个实际改变状态的任务写一条 `gb.sync.task.committed` 诊断记录。`request_id` 对应本轮 JSON 的 `operation_id`，`task_id` 对应任务，`before_state` 和 `after_state` 记录变更。按数据库和模式分别保留日志。预览、版本冲突和未改变状态的查询不产生成功转换事件。此通道是提交后诊断，进程在提交与写日志之间退出时，以 PG 水位和任务笔记为准。单轮命令不取得常驻 Host 归档目录的锁。
+
+```sh
+jq -c --arg op "$SYNC_OPERATION_ID" 'select(.stage=="gb.sync.task.committed" and .request_id==$op) | {task_id,before_state,after_state}' "$PROOFMESH_CHECKPOINT_LOG_PATH"
+```

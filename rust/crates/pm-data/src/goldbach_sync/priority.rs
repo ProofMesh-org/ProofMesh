@@ -253,6 +253,7 @@ pub(super) async fn apply(
         .execute(&mut *tx)
         .await?;
     let (mut pauses, mut retirements) = (0, 0);
+    let mut transitions = Vec::new();
     for detail in &details {
         let id = &detail.task_id;
         if id.len() > 200 || !pm_domain::is_goldbach_gap_id(id) {
@@ -292,13 +293,22 @@ pub(super) async fn apply(
                 }
             }
         }
+        if tracing::event_enabled!(target: pm_domain::CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let after: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if after != status {
+                transitions.push((id, status, after));
+            }
+        }
     }
     if let Some(after) = rotation {
         sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)
             ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value,version=runtime_settings.version+1")
             .bind(ROTATION).bind(serde_json::json!({"after":after}).to_string()).execute(&mut *tx).await?;
     }
-    checkpoint
+    let committed = checkpoint
         .commit(
             tx,
             Update::Finished {
@@ -309,5 +319,24 @@ pub(super) async fn apply(
                 retirements,
             },
         )
-        .await
+        .await?;
+    // Only publish actual task transitions once the version fence has committed.
+    for (id, before, after) in transitions {
+        let mut event =
+            pm_domain::CheckpointEvent::new("sync", "goldbach_sync", "gb.sync.task.committed")
+                .request_id(operation_id(tier, committed.version()))
+                .task_id(Some(id.as_str()))
+                .transition(Some(before), Some(after));
+        event.service = "goldbach-sync".into();
+        tracing::info!(target: pm_domain::CHECKPOINT_TARGET, checkpoint_json = %event.to_json_line());
+    }
+    Ok(committed)
+}
+
+pub fn operation_id(tier: Tier, version: i64) -> String {
+    let name = match tier {
+        Tier::Full => "full",
+        Tier::Priority => "priority",
+    };
+    format!("goldbach-host-{version}-{name}")
 }

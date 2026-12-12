@@ -20,6 +20,18 @@ pub(super) async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     crate::wiring::verify_startup_schema_migrations(PgRepositories::new(pool.clone()))
         .await
         .map_err(|_| "schema verification failed")?;
+    if apply {
+        use crate::checkpoint_sink::{CheckpointLayer, CheckpointSinkConfig};
+        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+        let mut cfg = CheckpointSinkConfig::from_env();
+        // The long-running Host owns its archive directory and exclusive lock.
+        cfg.archive_dir = None;
+        if cfg.enabled {
+            let sink = CheckpointLayer::from_config(&cfg)
+                .map_err(|_| "checkpoint configuration failed")?;
+            tracing_subscriber::registry().with(sink).try_init()?;
+        }
+    }
     let result = tick(&pool, &reader, pm_router::now_seconds(), apply)
         .await
         .map_err(|_| "Goldbach tick failed; check upstream and database state")?;

@@ -152,7 +152,7 @@ async fn details(
     Ok(values)
 }
 fn report(
-    tier: &str,
+    tier: Tier,
     version: i64,
     ids: &[String],
     missing: &[String],
@@ -160,11 +160,13 @@ fn report(
     at: f64,
 ) -> Value {
     let mut report = json!({
-        "tier":tier, "state":if apply {"committed"}else{"preview"},
+        "tier":match tier {Tier::Full=>"full",Tier::Priority=>"priority"}, "state":if apply {"committed"}else{"preview"},
         "version":version,"checked":ids,"missing":missing,"at":at,
     });
     if apply {
-        report["operation_id"] = json!(format!("goldbach-host-{version}-{tier}"));
+        report["operation_id"] = json!(pm_data::goldbach_sync::priority::operation_id(
+            tier, version
+        ));
     }
     report
 }
@@ -205,7 +207,7 @@ async fn full(
     } else {
         version
     };
-    Ok(report("full", version, &ids, &missing, apply, now))
+    Ok(report(Tier::Full, version, &ids, &missing, apply, now))
 }
 async fn priority(
     pool: &PgPoolHandle,
@@ -233,7 +235,7 @@ async fn priority(
     } else {
         version
     };
-    Ok(report("priority", version, &ids, &[], apply, now))
+    Ok(report(Tier::Priority, version, &ids, &[], apply, now))
 }
 
 /// One invocation per timer fire. A failed full read must not starve due
