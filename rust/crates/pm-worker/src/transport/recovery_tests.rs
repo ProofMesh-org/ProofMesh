@@ -66,6 +66,7 @@ fn read_request(listener: &TcpListener) -> (String, Value, TcpStream) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("POST "));
     let path = line.split_whitespace().nth(1).unwrap().to_owned();
     let mut n = 0;
     loop {
@@ -91,6 +92,30 @@ fn read_request(listener: &TcpListener) -> (String, Value, TcpStream) {
 fn reply(mut conn: TcpStream, body: Value) {
     let bytes = body.to_string();
     write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",bytes.len(),bytes).unwrap();
+}
+
+#[test]
+fn truncated_success_response_does_not_replay_claim() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = Host::new(&base, SECRET, Duration::from_secs(5)).unwrap();
+    let body = json!({"worker_id": WORKER});
+    thread::scope(|s| {
+        let client = s.spawn(|| host.post(&["jobs", "claim"], &body));
+        let (path, sent, mut conn) = read_request(&listener);
+        assert_eq!(path, "/api/verifiers/jobs/claim");
+        assert_eq!(sent, body);
+        // The Host consumed the whole claim. Only the start of a 200 reply arrives.
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{")
+            .unwrap();
+        drop(conn);
+        assert_eq!(client.join().unwrap(), Err(Error::Transport));
+    });
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
