@@ -349,6 +349,7 @@ pub struct PreparedSource {
     pub attempt: u64,
     version: i32,
     policy_versions: [i64; 4],
+    pub claim_branch: Option<String>,
     jobs: i64,
     outbox: i64,
 }
@@ -383,12 +384,68 @@ impl Sender {
         }
         Ok(Self(db))
     }
+    /// A first upload requires an independently reconciled claim, with no
+    /// previous submit record for this task. The checkout is verified by Host.
+    pub async fn first_source(
+        &mut self,
+        id: &str,
+        head: &str,
+        model: &str,
+        harness: &str,
+    ) -> Result<PreparedSource, DataError> {
+        use sqlx::Acquire;
+        let mut tx = self.0.begin().await?;
+        let plan = approved_source(&mut tx, id, Some((head, model, harness))).await?;
+        plan.key()?;
+        tx.commit().await?;
+        Ok(plan)
+    }
+
+    /// Create the pending intent and advance the job together. No outbound I/O.
+    pub async fn stage(&mut self, p: &PreparedSource, now: f64) -> Result<(), DataError> {
+        use crate::goldbach_receipt::load;
+        use sqlx::Acquire;
+        let mut tx = self.0.begin().await?;
+        let fresh =
+            approved_source(&mut tx, &p.task, Some((&p.head, &p.model, &p.harness))).await?;
+        if fresh != *p {
+            return Err(invalid());
+        }
+        let (mut jobs, j) = load(&mut tx, "goldbach_gateway_jobs", true).await?;
+        let (mut doc, o) = load(&mut tx, OUTBOX, true).await?;
+        let hash = p.digest();
+        let intent = p.intent(&hash);
+        let identity = intent.identity(now)?;
+        let job = &mut jobs["jobs"][&p.task];
+        if job["updated"].as_f64().is_none_or(|at| at > now)
+            || !intent.record(&mut doc, &identity, now)?
+        {
+            return Err(invalid());
+        }
+        let fields = json!({"dispatch_claim_branch":p.claim_branch,"state":"submitting","version":p.version,"head":p.head,"model":p.model,
+            "harness":p.harness,"submit_format":"source","outbox_key":identity.idempotency_key,
+            "outbox_uuid":identity.submission_uuid,"updated":now,"failures":0,"previous_id":"",
+            "previous_version":0,"previous_format":"source","previous_kproof_sha256":null,
+            "kproof_sha256":null,"skipped_version":0,"diagnostic":""});
+        job.as_object_mut()
+            .ok_or_else(invalid)?
+            .extend(fields.as_object().ok_or_else(invalid)?.clone());
+        for (name, version, value) in [("goldbach_gateway_jobs", j, jobs), (OUTBOX, o, doc)] {
+            let result=sqlx::query("UPDATE runtime_settings SET value=$1,version=version+1 WHERE name=$2 AND version=$3")
+                .bind(value.to_string()).bind(name).bind(version).execute(&mut *tx).await?;
+            if result.rows_affected() != 1 {
+                return Err(invalid());
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     /// Double-check the exact source and all settings under locks. No CLI or
     /// checkout access occurs inside this transaction.
     pub async fn prepare(&mut self, id: &str) -> Result<PreparedSource, DataError> {
         use sqlx::Acquire;
         let mut tx = self.0.begin().await?;
-        let source = approved_source(&mut tx, id).await?;
+        let source = approved_source(&mut tx, id, None).await?;
         let now = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
             .fetch_one(&mut *tx)
             .await?;
@@ -413,7 +470,7 @@ impl Sender {
     ) -> Result<Option<i64>, DataError> {
         use sqlx::Acquire;
         let mut tx = self.0.begin().await?;
-        let fresh = approved_source(&mut tx, &prepared.task).await?;
+        let fresh = approved_source(&mut tx, &prepared.task, None).await?;
         if fresh != *prepared {
             return Err(invalid());
         }
@@ -434,6 +491,7 @@ impl Sender {
 async fn approved_source(
     db: &mut sqlx::PgConnection,
     id: &str,
+    first: Option<(&str, &str, &str)>,
 ) -> Result<PreparedSource, DataError> {
     use crate::{
         goldbach_receipt::{isolate_schema, load},
@@ -466,22 +524,74 @@ async fn approved_source(
         .ok_or_else(invalid)?;
     let job = &jobs["jobs"][id];
     let entry = &catalogue["catalogue"][id];
-    let field = |k: &str| {
-        job[k]
-            .as_str()
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 200
-                    && !s.starts_with('-')
-                    && s.bytes().all(|b| b.is_ascii_graphic())
-            })
-            .map(str::to_owned)
-            .ok_or_else(invalid)
+    let checked = |s: Option<&str>| {
+        s.filter(|s| {
+            !s.is_empty()
+                && s.len() <= 200
+                && !s.starts_with('-')
+                && s.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .map(str::to_owned)
+        .ok_or_else(invalid)
     };
+    let field = |k: &str| checked(job[k].as_str());
     let root = field("root")?;
+    let attempt = match job.get("attempt") {
+        None => 0,
+        Some(v) => v.as_u64().ok_or_else(invalid)?,
+    };
+    let (head, model, harness, claim_branch) = if let Some((head, model, harness)) = first {
+        use sha2::{Digest, Sha256};
+        let scope = format!("attempt-{attempt}:{}", account.to_ascii_lowercase());
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(json!(["claim", id, scope]).to_string())
+        );
+        let claim_key = format!("claim:{id}:{}", &hash[..32]);
+        let (doc, _) = load(db, OUTBOX, true).await?;
+        let claim = &doc["entries"][&claim_key];
+        if job["state"] != "claimed"
+            || job["version"] != 0
+            || job["claim_outbox_key"] != claim_key
+            || ["head", "outbox_key", "previous_id", "outbox_uuid"]
+                .iter()
+                .any(|k| job.get(*k).is_some_and(|v| v != ""))
+            || job["updated"].as_f64().is_none_or(|v| v < 0.)
+            || claim["action"] != "claim"
+            || claim["task_id"] != id
+            || claim["state"] != "RECONCILED"
+            || claim["idempotency_key"] != claim_key
+            || claim["attempt_scope"] != scope
+            || claim["payload"]["problem"] != "goldbach"
+            || claim["payload"]["account"] != job["account"]
+            || doc["entries"]
+                .as_object()
+                .ok_or_else(invalid)?
+                .values()
+                .any(|v| v["task_id"] == id && v["action"] == "submit")
+        {
+            return Err(invalid());
+        }
+        (
+            checked(Some(head))?,
+            checked(Some(model))?,
+            checked(Some(harness))?,
+            Some(checked(claim["remote_ref"].as_str())?),
+        )
+    } else {
+        if job["state"] != "submitting" || job["submit_format"] != "source" {
+            return Err(invalid());
+        }
+        (
+            field("head")?,
+            field("model")?,
+            field("harness")?,
+            job.get("dispatch_claim_branch")
+                .map(|v| checked(v.as_str()))
+                .transpose()?,
+        )
+    };
     if !field("account")?.eq_ignore_ascii_case(&account)
-        || job["state"] != "submitting"
-        || job["submit_format"] != "source"
         || job["submission_id"] != ""
         || entry["root"] != root
         || entry["inactive"] != false
@@ -518,15 +628,13 @@ async fn approved_source(
         task: id.into(),
         source,
         account,
-        head: field("head")?,
-        model: field("model")?,
-        harness: field("harness")?,
+        head,
+        model,
+        harness,
+        claim_branch,
         target: gap["file"].as_str().ok_or_else(invalid)?.to_owned(),
         gap,
-        attempt: match job.get("attempt") {
-            None => 0,
-            Some(n) => n.as_u64().ok_or_else(invalid)?,
-        },
+        attempt,
         version,
         policy_versions: [
             account_version,

@@ -65,13 +65,19 @@ PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml 
 
 ## Unix 单次源码发送
 
-`pm-host --dispatch-goldbach` 消费已经获准并准备好的 v1 `submitting` 作业和对应意图。它不创建任务、申请租约、生成审批、提交 Git 改动或启动轮询服务。Rust 根据 PG 中的合并文本重新分包，对照已经准备好的工作目录。任务 ID 和预期 `submit:` 键均须由操作者提供。没有已准备的记录时保持停用，不能手工构造授权记录来启动网关。
+`pm-host --dispatch-goldbach` 可以从已有的 v1 `claimed` 作业登记首次提交，也可以接管 `submitting` 作业和对应意图。它不创建任务、申请租约、生成审批、提交 Git 改动或启动轮询服务。Rust 根据 PG 中的合并文本重新分包，对照已经准备好的工作目录。操作者需要提供任务 ID，登记时指定已审核的 HEAD，发送时指定预期 `submit:` 键。没有已准备的记录时保持停用，不能手工构造授权记录来启动网关。
 
 | 组件 | 支持及限制 |
 | --- | --- |
 | Linux、PG16、`/usr/bin/git` | 显式迁移完毕的独立 schema，直连或会话级连接池。事务池无法保证会话锁。使用操作者独占的可信本地状态目录和 Git 配置，禁止其他进程并发写入。其他 Unix 平台未实测。 |
 | [独立 CLI 2.8.0](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/blob/925e91bcf2478e89c4955a18add75047c49c6603/goldbach_cli/submissions.py#L230-L405) | 仅 `goldbach`、`prove`、已有工作租约和 `source`。固定 `status --json` 与 `submit --model MODEL --harness HARNESS`。不支持 direct、替换旧提交、含块注释的冻结前导、KProof、自动选题或发分。 |
 | 外部工具 | 官方实现需要 Python ≥ 3.10、Git、已认证的 `gh` 和匹配领取账号的贡献者授权。由状态目录外的可信绝对路径启动器提供独立的认证环境。保留指定站点、代理和证书配置。子进程不继承 Host 凭据、HOME、数据库连接或 GitHub 令牌。禁止从检出目录启动脚本或在 argv 传秘密。Rust 此路径无需仓内 Python。 |
+
+### 从已领取作业登记首次提交
+
+先按下节第一步停旧发送者和备份，再用 `pm-host --dispatch-goldbach --stage "$CLI" "$STATE" "$TASK" "$HEAD"` 核对已准备的 Git 提交。HEAD 必须是完整的 40 位小写十六进制值。PG 必须已有同一账号、任务和尝试号的 `RECONCILED` 领取记录，分支匹配，作业仍为 `claimed` 且版本为零，任务没有历史提交。缺少任一条件都要先核查原始状态。
+
+预览返回 `would_stage` 和计算出的键。取得登记授权后，为这一次命令设置 `PROOFMESH_GOLDBACH_SENDER=source-v2` 并追加 `--apply`。Rust 读取贡献署名，检查工作目录和远端状态，在同一事务写入 `submitting` 作业与 `PENDING` 意图，返回 `staged` 和键。两种模式均只调用一次 `status`，不会调用 `submit`。记录中保留原始署名，必须与所选官方工具的模型、harness 支持范围匹配。发生冲突时两份记录一起回滚。重复登记会被拒绝。已经有意图时直接按下节预览，切勿清空历史重新登记。
 
 ### 切换与退出
 
@@ -94,4 +100,4 @@ PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml 
 | 仍为 `working` 或返回格式变化 | 2 | 1 | `DISPATCHING`，非零退出 |
 | 工具非零或写入标记后断连 | 1 | 1 | `DISPATCHING`，断连后只读核对再查询一次即可补记匹配编号 |
 
-超时与进程组回收由共享执行器测试覆盖，明确失败、死信和重开由上文数据层测试覆盖。未执行正式 CLI 上传、生产切换或真实账号验收。
+首次登记另有从领取记录开始的独立测试，注入 outbox 写入失败后两份文档均保持原值，再次登记成功后仅执行一次提交。超时与进程组回收由共享执行器测试覆盖，明确失败、死信和重开由上文数据层测试覆盖。未执行正式 CLI 上传、生产切换或真实账号验收。

@@ -4,12 +4,14 @@ use pm_router::now_seconds;
 use std::{error::Error, path::Path};
 
 pub(super) async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-    let (cli, state, id, key, apply) = match args.as_slice() {
+    use pm_host::gateway_dispatch::Action;
+    let stage = args.first().is_some_and(|arg| arg == "--stage");
+    let (cli, state, id, key, apply) = match &args[usize::from(stage)..] {
         [cli, state, id, key] => (cli, state, id, key, false),
         [cli, state, id, key, flag] if flag == "--apply" => (cli, state, id, key, true),
         _ => {
             return Err(
-                "usage: pm-host --dispatch-goldbach /ABS/CLI /ABS/STATE TASK KEY [--apply]".into(),
+                "usage: pm-host --dispatch-goldbach [--stage] /ABS/CLI /ABS/STATE TASK KEY_OR_HEAD [--apply]".into(),
             )
         }
     };
@@ -26,10 +28,22 @@ pub(super) async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         Path::new(cli),
         Path::new(state),
         id,
-        key,
+        if stage {
+            Action::Stage { head: key }
+        } else {
+            Action::Send { key }
+        },
         apply,
     )
     .await?;
+    if stage {
+        println!(
+            "{} {}",
+            if apply { "staged" } else { "would_stage" },
+            guard.key
+        );
+        return Ok(());
+    }
     if !apply {
         println!("would_dispatch");
         return Ok(());

@@ -65,6 +65,9 @@ fn verify(dir: &Path, p: &PreparedSource) -> Option<Value> {
         || base.len() != 40
         || !base.bytes().all(|c| c.is_ascii_hexdigit())
         || branch.is_empty()
+        || p.claim_branch
+            .as_deref()
+            .is_some_and(|expected| expected != branch)
         || l["kind"] != "prove"
         || l["problem"] != "goldbach"
         || !l["handle"].as_str()?.eq_ignore_ascii_case(&p.account)
@@ -142,9 +145,15 @@ fn verify(dir: &Path, p: &PreparedSource) -> Option<Value> {
 pub struct Dispatch {
     _lock: File,
     pub checkout: PathBuf,
+    pub key: String,
 }
 const INVALID: &str = "dispatch preconditions not met";
 const UNKNOWN: &str = "upload unconfirmed; reconcile before any retry";
+
+pub enum Action<'a> {
+    Stage { head: &'a str },
+    Send { key: &'a str },
+}
 
 /// Blocking command calls are confined to the standalone command process.
 pub async fn dispatch(
@@ -152,7 +161,7 @@ pub async fn dispatch(
     cli: &Path,
     state: &Path,
     id: &str,
-    key: &str,
+    action: Action<'_>,
     apply: bool,
 ) -> Result<Dispatch, &'static str> {
     if !pm_domain::is_goldbach_gap_id(id)
@@ -181,16 +190,44 @@ pub async fn dispatch(
     {
         return Err("gateway state unavailable");
     }
+    // Resolve attribution before taking the dedicated session, also for pools
+    // limited to one connection. Existing intents retain their frozen credits.
+    let credits = if matches!(action, Action::Stage { .. }) {
+        use pm_service::goldbach::{GoldbachGatewayService, GoldbachGatewaySurface};
+        let repo = pm_data::PgRepositories::new(pool.clone());
+        GoldbachGatewayService::new(repo.clone(), repo, false)
+            .goldbach_credits(id)
+            .await
+            .map_err(|_| INVALID)?
+    } else {
+        Value::Null
+    };
     let mut sender = Sender::acquire(pool)
         .await
         .map_err(|_| "sender unavailable")?;
-    let p = sender.prepare(id).await.map_err(|_| INVALID)?;
+    let p = match action {
+        Action::Stage { head } => {
+            sender
+                .first_source(
+                    id,
+                    head,
+                    credits["primary_model"].as_str().ok_or(INVALID)?,
+                    credits["primary_harness"].as_str().ok_or(INVALID)?,
+                )
+                .await
+        }
+        Action::Send { .. } => sender.prepare(id).await,
+    }
+    .map_err(|_| INVALID)?;
+    let key = p.key().map_err(|_| INVALID)?;
     let dir = state.join(if p.attempt == 0 {
         id.to_owned()
     } else {
         format!("{id}.{}", p.attempt)
     });
-    if p.key().map_err(|_| INVALID)? != key || dir.canonicalize().as_ref().ok() != Some(&dir) {
+    if matches!(action, Action::Send{key:expected} if expected!=key)
+        || dir.canonicalize().as_ref().ok() != Some(&dir)
+    {
         return Err(INVALID);
     }
     let site = reqwest::Url::parse(&std::env::var("GOLDBACH_SITE").map_err(|_| INVALID)?)
@@ -209,7 +246,12 @@ pub async fn dispatch(
     {
         return Err(INVALID);
     }
-    if apply {
+    if apply && matches!(action, Action::Stage { .. }) {
+        sender
+            .stage(&p, pm_router::now_seconds())
+            .await
+            .map_err(|_| INVALID)?;
+    } else if apply {
         sender
             .reserve(&p, pm_router::now_seconds())
             .await
@@ -228,6 +270,7 @@ pub async fn dispatch(
     }
     Ok(Dispatch {
         _lock: lock,
+        key,
         checkout: dir,
     })
 }

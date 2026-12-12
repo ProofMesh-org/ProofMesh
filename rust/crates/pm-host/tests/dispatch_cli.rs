@@ -299,4 +299,69 @@ async fn exercise(config: PgPoolConfig, state: std::path::PathBuf) {
             );
         }
     }
+
+    // Independent first-upload case. Start from the claim alone, with no
+    // Python gateway, pending submit record or model supplied on argv.
+    let claim_key = "claim:L-demo:89322347d7111b822d6baba7dbd22893";
+    let claimed = json!({"jobs":{"L-demo":{"state":"claimed","account":"team","root":"root","attempt":0,"version":0,"updated":1.,"submission_id":"","claim_outbox_key":claim_key}}});
+    let claim = json!({"action":"claim","task_id":"L-demo","attempt_scope":"attempt-0:team","state":"RECONCILED",
+        "remote_ref":"fixture","idempotency_key":claim_key,"payload":{"problem":"goldbach","account":"team"}});
+    let ledger = json!({"schema_version":1,"entries":{(claim_key):claim},"stats":{}});
+    sqlx::query("UPDATE nodes SET status='VERIFIED',contributor='synthetic',model_id='demo',harness='other' WHERE node_id='root'").execute(pool.pool()).await.unwrap();
+    setting(&pool, "goldbach_gateway_jobs", claimed.clone()).await;
+    fs::write(&calls, "").unwrap();
+    fs::write(&marker, lease.to_string()).unwrap();
+    fs::remove_file(meta.join("sent")).unwrap();
+    fs::write(meta.join("scenario"), "accepted").unwrap();
+    let stage = |apply: bool, expected: &str| {
+        let mut c = command();
+        c.args(["--dispatch-goldbach", "--stage", TOOL])
+            .arg(&state)
+            .args(["L-demo", &head]);
+        if apply {
+            c.env("PROOFMESH_GOLDBACH_SENDER", "source-v2")
+                .arg("--apply");
+        }
+        let output = c.output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            !expected.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected.as_bytes());
+    };
+    stage(true, ""); // Existing submission, missing claim
+    setting(&pool, "goldbach_outbox", ledger.clone()).await;
+    stage(false, &format!("would_stage {key}\n"));
+    assert_eq!(get(&pool, "goldbach_gateway_jobs").await, claimed);
+    assert_eq!(get(&pool, "goldbach_outbox").await, ledger);
+    sqlx::query("ALTER TABLE runtime_settings ADD CONSTRAINT reject_stage CHECK(name!='goldbach_outbox' OR value NOT LIKE '%PENDING%')").execute(pool.pool()).await.unwrap();
+    stage(true, "");
+    assert_eq!(get(&pool, "goldbach_gateway_jobs").await, claimed);
+    assert_eq!(get(&pool, "goldbach_outbox").await, ledger);
+    sqlx::query("ALTER TABLE runtime_settings DROP CONSTRAINT reject_stage")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    stage(true, &format!("staged {key}\n"));
+    stage(true, "");
+    assert_eq!(
+        get(&pool, "goldbach_outbox").await["entries"][&key]["state"],
+        "PENDING"
+    );
+    assert_eq!(
+        get(&pool, "goldbach_gateway_jobs").await["jobs"]["L-demo"]["outbox_uuid"],
+        identity.submission_uuid
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "status\nstatus\nstatus\n"
+    );
+    run(true, true, "recorded\n");
+    run(true, true, "");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "status\nstatus\nstatus\nstatus\nsubmit\nstatus\n"
+    );
 }
