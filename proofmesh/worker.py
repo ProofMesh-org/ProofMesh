@@ -1462,10 +1462,6 @@ def probe_host(worker, out=None):
     out = sys.stdout if out is None else out
     admission_path = ("admission?worker_id=" + quote(worker.worker_id, safe="")
                       + "&tier=" + quote(worker.tier, safe=""))
-    claim = dict(worker_id=worker.worker_id, backend=worker.verifier.backend,
-                 kinds=list(worker.kinds), classes=list(worker.classes),
-                 wait_seconds=0, only_own=True, claim_id=uuid.uuid4().hex)
-
     def describe_admission(policy):
         if not isinstance(policy, dict):
             raise ValueError("admission policy is not a JSON object")
@@ -1478,6 +1474,8 @@ def probe_host(worker, out=None):
     def describe_claim(response):
         if not isinstance(response, dict) or "job" not in response:
             raise ValueError("claim response has no job field")
+        if response.get("selfcheck_retired"):
+            raise ValueError("claim rejected: selfcheck_retired")
         job = response["job"]
         detail = {"claimed_job": job is not None}
         if job is not None:
@@ -1489,8 +1487,18 @@ def probe_host(worker, out=None):
     steps = {}
     _, steps["heartbeat"] = _probe_step(lambda: worker._heartbeat(), lambda _response: {"answered": True})
     _, steps["admission"] = _probe_step(lambda: worker._request(admission_path), describe_admission)
-    _, steps["claim"] = _probe_step(lambda: worker._post("jobs/claim", claim, timeout=PROBE_HOST_TIMEOUT),
-                                    describe_claim)
+    claim = dict(worker_id=worker.worker_id, backend=worker.verifier.backend,
+                 kinds=list(worker.kinds), classes=list(worker.classes),
+                 wait_seconds=0, only_own=True, claim_id=uuid.uuid4().hex)
+    if worker._selfcheck_generation is not None:
+        claim["instance_id"] = worker._selfcheck_instance
+    if worker._selfcheck_retired:
+        steps["heartbeat"] = {"ok": False, "error": "selfcheck_retired"}
+        steps["claim"] = {"ok": False, "error": "retired instance cannot claim"}
+    else:
+        _, steps["claim"] = _probe_step(
+            lambda: worker._post("jobs/claim", claim, timeout=PROBE_HOST_TIMEOUT), describe_claim)
+
     report = {
         "probe": "host_compatibility",
         "url": _probe_url_text(worker.url),

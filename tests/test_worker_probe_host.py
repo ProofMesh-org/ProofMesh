@@ -9,16 +9,13 @@ wire and a non-2xx answer must fail the probe.
 
 import io
 import json
-import socket
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.request import ProxyHandler
 
 import pytest
 
 from proofmesh import worker as worker_module
-from proofmesh.http_transport import build_opener
 from proofmesh.worker import VerifierWorker
 
 HEARTBEAT = "/api/verifiers/heartbeat"
@@ -76,9 +73,6 @@ def fake_host(routes):
 def make_worker(url, tmp_path, monkeypatch, **overrides):
     monkeypatch.delenv("PROOFMESH_LEAN_BIN", raising=False)
     monkeypatch.delenv("PROOFMESH_WORKER_BASELINE_POLICY", raising=False)
-    # The fake Host is loopback; bypass any proxy configured for the test machine.
-    monkeypatch.setattr(worker_module, "build_opener",
-                        lambda *handlers: build_opener(ProxyHandler({}), *handlers))
     monkeypatch.setattr(worker_module, "sample_hardware", lambda: {})
     monkeypatch.setattr(worker_module, "local_inventory", lambda verifier: {})
     monkeypatch.setattr(worker_module, "environment_identity", lambda verifier: None)
@@ -183,10 +177,14 @@ def test_probe_fails_when_the_admission_route_is_missing(tmp_path, monkeypatch):
 
 
 def test_probe_fails_when_the_host_is_unreachable(tmp_path, monkeypatch):
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    code, report, _raw = run_probe(make_worker(f"http://127.0.0.1:{port}", tmp_path, monkeypatch))
+    worker = make_worker("http://127.0.0.1:1", tmp_path, monkeypatch)
+
+    def unreachable(*args, **kwargs):
+        raise ConnectionRefusedError("fixture unavailable")
+
+    monkeypatch.setattr(worker, "_request", unreachable)
+    monkeypatch.setattr(worker, "_post", unreachable)
+    code, report, _raw = run_probe(worker)
     assert code == 1
     assert report["steps"]["heartbeat"]["ok"] is False
     assert "error" in report["steps"]["heartbeat"]
@@ -211,7 +209,7 @@ def test_probe_does_not_execute_a_claimed_job(tmp_path, monkeypatch):
 def test_probe_claims_even_when_run_once_would_return_before_claiming(tmp_path, monkeypatch):
     """Reverse self-check: the shipped bug is ``run_once`` returning early with exit 0.
 
-    With a retired self-check the slot loop returns ``False`` without sending a
+    With dispatch paused the slot loop returns ``False`` without sending a
     claim, and ``--once`` would still exit 0. The probe must send the claim itself;
     if this implementation were reverted to ``run_once`` the wire log below would
     lose the claim and this test would fail.
@@ -223,7 +221,7 @@ def test_probe_claims_even_when_run_once_would_return_before_claiming(tmp_path, 
     }
     with fake_host(routes) as (url, seen):
         worker = make_worker(url, tmp_path, monkeypatch)
-        worker._selfcheck_retired = True
+        worker._dispatch_paused = True
         assert worker.run_once() is False
         assert [entry["path"].split("?", 1)[0] for entry in seen] == []
 
@@ -264,3 +262,31 @@ def test_probe_host_rejects_conflicting_modes(argv, message, capsys):
 def test_probe_host_flag_is_accepted_by_the_parser():
     args = worker_module.worker_parser().parse_args(["--probe-host", "--url", "https://example.invalid"])
     assert args.probe_host is True
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_probe_claim_uses_heartbeat_instance(tmp_path, monkeypatch, retired):
+    routes = {
+        ("POST", HEARTBEAT): (200, {"selfcheck_generation": 1}),
+        ("GET", ADMISSION): (200, POLICY),
+        ("POST", CLAIM): (200, {"job": None, "selfcheck_retired": retired}),
+    }
+    with fake_host(routes) as (url, seen):
+        worker = make_worker(url, tmp_path, monkeypatch, selfcheck_interval=1800)
+        code, report, _ = run_probe(worker)
+    instance = json.loads(seen[0]["body"])["capabilities"]["selfcheck_instance"]
+    assert instance and json.loads(seen[2]["body"])["instance_id"] == instance
+    assert code == int(retired)
+    assert report["steps"]["claim"]["ok"] is (not retired)
+
+
+def test_retired_heartbeat_stops_probe_claim(tmp_path, monkeypatch):
+    routes = {
+        ("POST", HEARTBEAT): (200, {"selfcheck_retired": True}),
+        ("GET", ADMISSION): (200, POLICY),
+    }
+    with fake_host(routes) as (url, seen):
+        code, report, _ = run_probe(make_worker(url, tmp_path, monkeypatch, selfcheck_interval=1800))
+    assert code == 1
+    assert not report["steps"]["heartbeat"]["ok"]
+    assert all(entry["path"] != CLAIM for entry in seen)
