@@ -22,13 +22,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform
 import sys
 import time
 import urllib.error
 import urllib.request
 
-DEFAULT_IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1"
+DEFAULT_IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.0.0"
 MANIFEST_ACCEPT = ", ".join(
     [
         "application/vnd.oci.image.index.v1+json",
@@ -63,13 +64,20 @@ def parse_image(ref: str, default_registry: str = "ghcr.io"):
 
 
 def _open(url: str, headers: dict | None = None, timeout: float = 30.0):
-    return urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=timeout)
+    request = urllib.request.Request(url)
+    for name, value in (headers or {}).items():
+        # Blob downloads may redirect to a different host.
+        if name.lower() == "authorization":
+            request.add_unredirected_header(name, value)
+        else:
+            request.add_header(name, value)
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
-def fetch_token(registry: str, repo: str) -> str:
+def fetch_token(registry: str, repo: str, timeout: float) -> str:
     """Anonymous pull token. ghcr.io is the target registry; its token endpoint is public."""
     url = f"https://{registry}/token?scope=repository:{repo}:pull"
-    with _open(url) as reply:
+    with _open(url, timeout=timeout) as reply:
         return json.load(reply)["token"]
 
 
@@ -80,16 +88,15 @@ def fetch_manifest(registry: str, repo: str, ref: str, token: str, timeout: floa
         return json.load(reply), (reply.headers.get("Content-Type") or "")
 
 
-def resolve_platform(manifest: dict, content_type: str, registry: str, repo: str, token: str, timeout: float):
+def resolve_platform(manifest: dict, content_type: str, registry: str, repo: str, token: str, timeout: float, wanted: str):
     """Return the single-arch v2 manifest for linux/<arch>, dereferencing an index if needed."""
     media = manifest.get("mediaType") or content_type
     is_index = "manifest.list" in media or "image.index" in media or "manifests" in manifest
     if not is_index:
         return manifest
-    wanted = local_arch()
     for entry in manifest.get("manifests", []):
         plat = entry.get("platform", {})
-        if plat.get("architecture") == wanted and plat.get("os", "linux") == "linux":
+        if plat.get("architecture") == wanted and plat.get("os") == "linux":
             return fetch_manifest(registry, repo, entry["digest"], token, timeout)[0]
     available = ", ".join(
         f"{m.get('platform', {}).get('architecture')}/{m.get('platform', {}).get('os', 'linux')}"
@@ -103,16 +110,14 @@ def probe_throughput(registry: str, repo: str, token: str, digest: str, probe_by
     url = f"https://{registry}/v2/{repo}/blobs/{digest}"
     headers = {"Authorization": f"Bearer {token}"}
     read = 0
-    started = None
     with _open(url, headers, timeout) as reply:
+        started = time.monotonic()
         while read < probe_bytes:
             chunk = reply.read(min(65536, probe_bytes - read))
             if not chunk:
                 break
-            if started is None:
-                started = time.monotonic()
             read += len(chunk)
-    return read, (time.monotonic() - started) if started else 0.0
+        return read, time.monotonic() - started
 
 
 def human(n: float) -> str:
@@ -130,7 +135,7 @@ def main(argv=None) -> int:
         description="#483 pre-pull speed preflight for a large verifier image (anonymous, read-only)."
     )
     parser.add_argument("--image", default=DEFAULT_IMAGE, help=f"image reference (default: {DEFAULT_IMAGE})")
-    parser.add_argument("--platform", default=local_arch(), help="target architecture (default: this machine)")
+    parser.add_argument("--platform", default=local_arch(), help="target ARCH or linux/ARCH (default: this machine)")
     parser.add_argument("--probe-mb", type=float, default=4.0, help="probe download size in MiB (default: 4)")
     parser.add_argument(
         "--max-estimate-minutes", type=float, default=30.0, help="verdict threshold in minutes (default: 30)"
@@ -138,16 +143,22 @@ def main(argv=None) -> int:
     parser.add_argument("--timeout", type=float, default=60.0, help="per-request timeout in seconds (default: 60)")
     args = parser.parse_args(argv)
 
+    arch = args.platform.removeprefix("linux/")
+    if not arch or "/" in arch:
+        parser.error("expected ARCH or linux/ARCH")
+    for value in (args.timeout, args.probe_mb, args.max_estimate_minutes):
+        if not math.isfinite(value) or value <= 0:
+            parser.error("timeout, sample size and time budget must be finite and positive")
     registry, repo, tag, digest = parse_image(args.image)
     ref = digest or tag
     probe_bytes = max(1, int(args.probe_mb * 1024 * 1024))
     print(f"image    : {registry}/{repo}:{tag}" + (f"@{digest}" if digest else ""))
-    print(f"platform : {args.platform}/linux")
+    print(f"platform : linux/{arch}")
 
     try:
-        token = fetch_token(registry, repo)
+        token = fetch_token(registry, repo, args.timeout)
         manifest, content_type = fetch_manifest(registry, repo, ref, token, args.timeout)
-        manifest = resolve_platform(manifest, content_type, registry, repo, token, args.timeout)
+        manifest = resolve_platform(manifest, content_type, registry, repo, token, args.timeout, arch)
         layers = manifest.get("layers") or []
         if not layers:
             raise ValueError("manifest carries no layers")
