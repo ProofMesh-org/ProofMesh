@@ -40,4 +40,4 @@ docker compose ps        # STATUS 出现 (healthy) 即就绪
 
 ## 发布参与者 Docker Verifier（维护者侧）
 
-推一个 `verifier-image-v1-*` tag 只产出**候选**（稳定别名 `participant-v1` 不会动），等 `verify-anonymous` 通过；然后对候选 digest 跑 `--probe-host`（只跑 `--version` 不算验收），通过后再用 `workflow_dispatch` 显式提升 `participant-v1`。完整命令见[发布参与者的一键安装镜像](IMAGE_RELEASE.md#发布参与者的一键安装镜像)与[发布前冒烟](IMAGE_RELEASE.md#发布前冒烟--version-不算验收)。
+推一个 `verifier-image-v1-*` tag 只产出**候选**（稳定别名 `participant-v1` 不会动），等 `verify-anonymous` 通过；然后对候选 digest 跑 `--probe-host`（只跑 `--version` 不算验收），并按[合成任务验收](IMAGE_RELEASE.md#host-版本兼容)确认自检和实际领取后，再用 `workflow_dispatch` 显式提升 `participant-v1`。完整命令见[发布参与者的一键安装镜像](IMAGE_RELEASE.md#发布参与者的一键安装镜像)与[发布前冒烟](IMAGE_RELEASE.md#发布前冒烟--version-不算验收)。

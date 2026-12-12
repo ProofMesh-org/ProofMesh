@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "title": "Normalized ProofMesh event for persistence and export",
+  "type": "object",
+  "properties": {
+    "event_id": {
+      "$ref": "#/$defs/id"
+    },
+    "trace_id": {
+      "$ref": "#/$defs/id"
+    },
+    "task_id": {
+      "$ref": "#/$defs/id"
+    },
+    "job_id": {
+      "$ref": "#/$defs/id"
+    },
+    "worker_id": {
+      "$ref": "#/$defs/id"
+    },
+    "node_id": {
+      "$ref": "#/$defs/id"
+    },
+    "request_id": {
+      "$ref": "#/$defs/id"
+    },
+    "submission_id": {
+      "$ref": "#/$defs/id"
+    },
+    "claim_id": {
+      "$ref": "#/$defs/id"
+    },
+    "outbox_key": {
+      "$ref": "#/$defs/id"
+    },
+    "schema": {
+      "const": "pm.event.v2"
+    },
+    "service": {
+      "enum": [
+        "pm-host",
+        "pm-python-host",
+        "pm-worker",
+        "goldbach-gateway",
+        "goldbach-sync",
+        "goldbach-outbox"
+      ]
+    },
+    "stage": {
+      "enum": [
+        "host.accept",
+        "job.queued",
+        "queue.depth",
+        "worker.claim",
+        "worker.complete",
+        "job.verified",
+        "gateway.receipt",
+        "legacy.checkpoint"
+      ]
+    },
+    "stream": {
+      "enum": [
+        "diagnostic",
+        "state",
+        "metric"
+      ]
+    },
+    "source_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "stored_ms": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "detail": {
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "lease_epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "queue_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "state": {
+          "enum": [
+            "QUEUED",
+            "CLAIMED",
+            "VERIFIED",
+            "ACCEPTED",
+            "FAILED"
+          ]
+        },
+        "outcome": {
+          "enum": [
+            "ok",
+            "conflict",
+            "timeout",
+            "deadlock",
+            "fallback",
+            "dropped",
+            "error"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schema",
+    "service",
+    "stage",
+    "stream",
+    "event_id",
+    "source_ms",
+    "stored_ms",
+    "detail"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "stream": {
+            "const": "state"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id"
+        ],
+        "properties": {
+          "detail": {
+            "required": [
+              "state"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "stream": {
+            "const": "metric"
+          }
+        }
+      },
+      "then": {
+        "required": [],
+        "properties": {
+          "detail": {
+            "required": [
+              "queue_depth"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

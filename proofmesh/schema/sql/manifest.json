@@ -1,0 +1,116 @@
+{
+  "format": 1,
+  "base_schema": [
+    "base/helpers.sql",
+    "base/metadata/01-schema_migrations.sql",
+    "base/metadata/02-runtime_settings.sql",
+    "base/identity/01-host_maintenance.sql",
+    "base/identity/02-github_devices.sql",
+    "base/identity/03-github_policy.sql",
+    "base/identity/04-github_members.sql",
+    "base/identity/05-github_requests.sql",
+    "base/identity/06-github_legacy_usage.sql",
+    "base/identity/07-github_flows.sql",
+    "base/identity/08-github_sessions.sql",
+    "base/identity/09-github_audit.sql",
+    "base/identity/10-invite_codes.sql",
+    "base/identity/11-member_tokens.sql",
+    "base/tasks/01-tasks.sql",
+    "base/tasks/02-task_notes.sql",
+    "base/tasks/03-nodes.sql",
+    "base/tasks/04-node_edges.sql",
+    "base/exploration/01-exploration_settings.sql",
+    "base/exploration/02-explorations.sql",
+    "base/exploration/03-exploration_grants.sql",
+    "base/exploration/04-dispatch_events.sql",
+    "base/exploration/05-failure_aggregates.sql",
+    "base/exploration/06-exploration_decisions.sql",
+    "base/exploration/07-exploration_events.sql",
+    "base/collaboration/01-submission_receipts.sql",
+    "base/collaboration/02-submission_attempts.sql",
+    "base/collaboration/03-proposal_attempts.sql",
+    "base/collaboration/04-replan_proposals.table.sql",
+    "base/collaboration/04-replan_proposals.index.sql",
+    "base/collaboration/05-negative_cache.sql",
+    "base/collaboration/06-failure_evidence.sql",
+    "base/collaboration/07-node_summary_changes.sql",
+    "base/collaboration/08-verifications.sql",
+    "base/collaboration/09-contribution_sessions.sql",
+    "base/collaboration/10-member_presence.sql",
+    "base/collaboration/11-prover_instances.sql",
+    "base/verification/01-verifier_worker_owners.sql",
+    "base/verification/02-verifier_worker_instances.sql",
+    "base/verification/03-verifier_workers.sql",
+    "base/verification/04-verifier_legacy_handoffs.sql",
+    "base/verification/05-verifier_member_cooldowns.sql",
+    "base/verification/06-verifier_health_events.sql",
+    "base/verification/07-verifier_inventory_parts.sql",
+    "base/verification/08-verifier_admissions.sql",
+    "base/verification/09-verifier_admission_challenges.sql",
+    "base/verification/10-verification_result_cache.sql",
+    "base/verification/11-verifier_consistency.sql",
+    "base/verification/12-verifier_member_circuits.sql",
+    "base/verification/13-proofmesh_metrics.sql",
+    "base/verification/14-verifier_modules.sql",
+    "base/verification/15-certificate_jobs.sql",
+    "base/verification/16-public_verification_jobs.sql",
+    "base/verification/17-verification_jobs.sql",
+    "base/verification/18-verification_attempts.sql",
+    "base/verification/19-module_build_jobs.sql",
+    "base/verification/20-verifier_host.sql",
+    "base/broadcasts.sql",
+    "base/triggers.sql"
+  ],
+  "triggers": "base/triggers.sql",
+  "migration_table_sql": "base/metadata/01-schema_migrations.sql",
+  "migration_table_upgrade_sql": "migration-table-upgrade.sql",
+  "baseline": {
+    "version": 0,
+    "name": "base-ddl",
+    "checksum": ""
+  },
+  "migrations": [
+    {
+      "version": 1,
+      "name": "verifier-hot-partial-indexes",
+      "sql": "migrations/0001-verifier-hot-partial-indexes.sql",
+      "checksum": "6ea1edd503333d8e8599af50e66f702c3c440377dc35ebd5927cc356e2f2c9d1"
+    },
+    {
+      "version": 2,
+      "name": "verifier-admission-tiers",
+      "sql": "migrations/0002-verifier-admission-tiers.sql",
+      "checksum": "aaa7d883203e7eedccb98d3a3177defa535d5532aec86a8a3a3967aeed38467c"
+    },
+    {
+      "version": 3,
+      "name": "verifier-admission-challenges",
+      "sql": "migrations/0003-verifier-admission-challenges.sql",
+      "checksum": "d3196203fb87b9825133d7c4f0b1a434a80b2fe84400778f13df78bd418959d8"
+    },
+    {
+      "version": 4,
+      "name": "runtime-settings",
+      "sql": "migrations/0004-runtime-settings.sql",
+      "checksum": "a459d6d7cd83eaf5cc2a8d9a4ccb9ba4c7926925f94276d1bd3b129da8206cad"
+    },
+    {
+      "version": 5,
+      "name": "exploration-attribution",
+      "sql": "migrations/0005-exploration-attribution.sql",
+      "checksum": "aeaba6676f2f246a09ffd077d248e82a6f972f30dde34e975385d2bca45b8322"
+    },
+    {
+      "version": 6,
+      "name": "bootstrap-data-repair",
+      "sql": "migrations/0006-bootstrap-data-repair.sql",
+      "checksum": "859c24958220e9e8ef47e95eaf693913b72077e2220ae9064b7e8a656a810e46"
+    },
+    {
+      "version": 7,
+      "name": "verifier-hardware",
+      "sql": "migrations/0007-verifier-hardware.sql",
+      "checksum": "ca87a649fbec7a96259fe1f92a17f478fd6ffc1d2a60bbef2616cdb01191e6d5"
+    }
+  ]
+}

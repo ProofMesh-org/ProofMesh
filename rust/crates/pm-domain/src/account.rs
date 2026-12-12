@@ -62,11 +62,9 @@ pub struct SchemaMigrationBaseline {
     pub checksum: String,
 }
 
-/// Portable snapshot of the Python PostgreSQL schema and migration history.
-///
-/// Exported by `scripts/export_pg_schema_bundle.py` from `proofmesh.schema`,
-/// `proofmesh.broadcasts`, `proofmesh.pg`, `proofmesh.db` and
-/// `proofmesh.migrations`; committed at `pm-data/src/schema_bundle.json`.
+/// Portable snapshot of the PostgreSQL schema and ordered migration history.
+/// `pm-schema-bundle` reads `proofmesh/schema/sql/manifest.json` and generates
+/// `pm-data/src/schema_bundle.json`, which the Rust Host embeds at compile time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaMigrationBundle {
     pub format: u32,

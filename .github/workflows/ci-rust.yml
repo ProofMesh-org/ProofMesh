@@ -4,11 +4,13 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
-      - 'scripts/check_rust_layers.py'
-      - 'scripts/export_pg_schema_bundle.py'
       - 'scripts/check_summary_compat.py'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
+      - 'tests/test_pg_schema_migrations.py'
+      - 'scripts/migrate_sqlite_to_pg.py'
+      - 'pyproject.toml'
+      - '.gitattributes'
       - 'proofmesh/broadcasts.py'
       - 'proofmesh/db.py'
       - 'proofmesh/pg.py'
@@ -16,11 +18,13 @@ on:
   pull_request:
     paths:
       - 'rust/**'
-      - 'scripts/check_rust_layers.py'
-      - 'scripts/export_pg_schema_bundle.py'
       - 'scripts/check_summary_compat.py'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
+      - 'tests/test_pg_schema_migrations.py'
+      - 'scripts/migrate_sqlite_to_pg.py'
+      - 'pyproject.toml'
+      - '.gitattributes'
       - 'proofmesh/broadcasts.py'
       - 'proofmesh/db.py'
       - 'proofmesh/pg.py'
@@ -38,7 +42,8 @@ concurrency:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    # Noble provides the matching PostgreSQL 16 client for the restore fixture.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -58,17 +63,13 @@ jobs:
       PROOFMESH_REQUIRE_PG_TEST: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # The upgrade fixture reads the pinned v3.0.0 tree.
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Install Python PG bootstrap driver
-        run: python3 -m pip install "psycopg[binary]"
-      - name: Check committed PostgreSQL schema bundle
-        run: python3 scripts/export_pg_schema_bundle.py --check
-      - name: Enforce 3-layer crate & import boundaries
-        run: |
-          python3 scripts/check_rust_layers.py
-          python3 scripts/check_rust_layers.py --self-test
+        run: python3 -m pip install pytest "psycopg[binary]"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -77,12 +78,34 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+      - name: Rebuild and compare the PostgreSQL schema bundle twice
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle
+          rust/target/debug/pm-schema-bundle > "$RUNNER_TEMP/schema-first.json"
+          rust/target/debug/pm-schema-bundle > "$RUNNER_TEMP/schema-second.json"
+          cmp "$RUNNER_TEMP/schema-first.json" "$RUNNER_TEMP/schema-second.json"
+          cmp "$RUNNER_TEMP/schema-first.json" rust/crates/pm-data/src/schema_bundle.json
+      - name: Enforce 3-layer crate and import boundaries
+        run: |
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
       - name: Check formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
       - name: Clippy lint
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Run workspace tests (including PostgreSQL 16 contract)
         run: cargo test --manifest-path rust/Cargo.toml --workspace -- --nocapture
+      - name: Exercise the released PostgreSQL migration and restore path
+        run: |
+          if [[ ! -x /usr/lib/postgresql/16/bin/pg_restore || ! -x /usr/lib/postgresql/16/bin/pg_dump ]]; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client-16
+          fi
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          pg_dump --version | grep -E 'PostgreSQL\) 16\.'
+          pg_restore --version | grep -E 'PostgreSQL\) 16\.'
+          cargo build --manifest-path rust/Cargo.toml --locked -p pm-host
+          export PROOFMESH_MIGRATION_TEST_HOST="$PWD/rust/target/debug/pm-host"
+          python3 -m pytest -q tests/test_pg_schema_migrations.py -k release_migration
       - name: Check out the staging Python fallback for the MCP contract
         uses: actions/checkout@v4
         with:

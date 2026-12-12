@@ -535,23 +535,13 @@ impl ToolkitCatalog {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn search(
-        &self,
+    pub(super) fn validate_search(
         query: &str,
-        task_id: Option<&str>,
-        task_scope: Option<&TaskScopeRecord>,
-        sig_index: &SignatureIndex,
-        verifier_ready: Option<&dyn Fn(&str) -> bool>,
         kind: Option<&str>,
         stage: Option<&str>,
-        only_importable: bool,
         limit: i64,
         offset: i64,
-    ) -> Result<Value, DomainError> {
-        if !self.available {
-            return Ok(self.unavailable(task_id));
-        }
+    ) -> Result<(), DomainError> {
         if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
             return Err(DomainError::BadRequest(format!(
                 "query must be 1 to {MAX_QUERY_BYTES} UTF-8 bytes"
@@ -580,6 +570,27 @@ impl ToolkitCatalog {
             ));
         }
 
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(
+        &self,
+        query: &str,
+        task_id: Option<&str>,
+        task_scope: Option<&TaskScopeRecord>,
+        sig_index: &SignatureIndex,
+        verifier_ready: Option<&dyn Fn(&str) -> bool>,
+        kind: Option<&str>,
+        stage: Option<&str>,
+        only_importable: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Value, DomainError> {
+        if !self.available {
+            return Ok(self.unavailable(task_id));
+        }
+        Self::validate_search(query, kind, stage, limit, offset)?;
         let needle = collapse_lower(query);
         let tokens = tokenize_needle(&needle);
         let mut matches: Vec<(u8, String, &Map<String, Value>)> = Vec::new();

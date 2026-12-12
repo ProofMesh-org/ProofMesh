@@ -23,6 +23,9 @@ proofmesh-import-gap = "proofmesh.import_gap:main"
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]
 
+[tool.setuptools.package-data]
+"proofmesh.schema" = ["sql/*.json", "sql/*.sql", "sql/base/*.sql", "sql/base/*/*.sql", "sql/migrations/*.sql"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

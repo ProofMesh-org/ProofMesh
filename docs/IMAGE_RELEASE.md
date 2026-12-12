@@ -17,7 +17,7 @@ basic/heavy 的组合流水线已删除：它只有手动触发入口，历史�
 构建之前先跑一遍静态契约检查：
 
 ```sh
-python scripts/check_verifier_image.py
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
 ```
 
 ## 分工
@@ -363,6 +363,40 @@ docker run --rm --env-file <含 PROOFMESH_TOKEN 的环境文件> \
 
 完整参数以 `proofmesh/worker.py` 的 `worker_parser()` 或 `--help` 为准。
 
+### Host 版本兼容
+
+`participant-v1` 镜像内的 Worker 走独立 Worker 协议线（`protocol_version = 1`），自检结果按**恰好**下面 6 个字段上报：
+
+```text
+ok, execution_class, duration_ms, local_environment_id, lean_version, reported_toolchain
+```
+
+Host 侧对同一份测量做**精确字段匹配**。因此 Host 与 Worker 必须来自同一条发布线：Rust `pm-host`（3.0.0 起的发布线，含 `dev`）实现了这套协议与字段集；2.14.0 的 Python Host 仍只接受 `{ok, execution_class, duration_ms, image_id, lean_version}`，并按 `worker_version` 的 semver 判定 Lean 作业资格，会拒绝 `participant-v1`。
+
+`/api/health` 的 `version` 随构建变化。例如 `dev@66bb00f` 返回 `2.14.0`，而 `v3.0.0` 返回 `3.0.0`。请核对 `component` 为 `pm-host`，并确认 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`。仅凭健康检查无法确认验证请求由哪个上游处理。
+
+旧 Python Host 上会出现两种拒绝，按顺序出现：
+
+| 现象 | 原因 | 处理 |
+| :--- | :--- | :--- |
+| 默认启动时心跳返回 HTTP 400 `invalid verifier self-check measurement` | Host 只接受 `image_id` 五字段，Worker 上报的是 `local_environment_id` + `reported_toolchain` 六字段 | 把 Host 升级到 `pm-host` 3.0.0+，或改用与 2.14.0 同线构建的镜像 |
+| 加 `--selfcheck-interval 0` 后心跳通过，`jobs/claim` 返回 HTTP 400 `Lean L1 requires a heartbeat from a v2.10.0 or newer worker` | 2.14.0 只看 `worker_version`；独立 Worker 报告 `0.1.0`，旧 Host 也不读 `capabilities.protocol_version` | 同上。`--selfcheck-interval 0` 只是跳过自检，不解除版本门槛，不是修复手段 |
+
+升级和回滚都要 Host 与 Worker 同步：自检字段是双向精确匹配，新 Host 配旧 Worker（或反过来）会在心跳阶段失败。回滚 Host 时同时换回对应发布线的镜像，不要把 `participant-v1` 留在旧 Host 上。
+
+发布前在与目标环境同版本、同路由配置的隔离预发 Host 做以下检查。使用专用测试成员、验证设备和合成任务。任何一项未通过都应停止更新稳定别名。在候选构建完成后、手动提升前执行。
+
+1. 将 `PROOFMESH_URL` 设为预发 HTTPS 根地址，`MEMBER_TOKEN` 使用已登录测试成员的令牌。关闭 shell 跟踪。预期 HTTP 200，JSON 中 `ok` 为 `true` 且 `component` 为 `pm-host`。匿名请求返回 401。
+
+   ```sh
+   curl -fsS -H "Authorization: Bearer ${MEMBER_TOKEN:?}" "${PROOFMESH_URL:?}/api/health" \
+     | jq -e '.ok == true and .component == "pm-host"'
+   ```
+
+2. 从本次构建记录取得每个目标架构的候选 digest。沿用上面的设备令牌文件挂载和启动参数，镜像改为 `ghcr.io/proofmesh-org/proofmesh-verifier@sha256:<本次候选的64位十六进制摘要>`，为每个实例分配新的测试 `--worker-id`。保持自检开启，核对 Host 已确认该实例的自检结果。
+3. 为测试成员准备一个已知 ID 的合成 L1 草稿任务。核对 `jobs/claim` 返回该作业，Host 记录中的领取者与测试 Worker 一致。空队列或只有启动日志均不能通过验收。
+4. 待测试租约结束，清理隔离测试环境。记录 Host 提交、候选 digest、自检及测试作业 ID。更新稳定别名前逐架构比对待发布摘要与测试记录，若发生重建则重测。
+
 ### 准入与信任前提
 
 在 [ProofMesh#472](https://github.com/ProofMesh-org/ProofMesh/issues/472) / [ProofMesh#452](https://github.com/ProofMesh-org/ProofMesh/issues/452) / [ProofMesh#466](https://github.com/ProofMesh-org/ProofMesh/issues/466) 的门控下，新加入的参与者 Worker 注册并心跳之后：
@@ -404,17 +438,17 @@ manifest digest，与工件里的 per-arch digest 比较。
 | 产物 | 来源 |
 | :--- | :--- |
 | 镜像引用 | `ghcr.io/<owner>/<image_name>@sha256:<digest>`：每架构一个，另加自己合并出的索引 digest |
-| `runtime.json` / `admission-policy.json` / `summary.md` | 手动运行 `scripts/image_manifest.py` |
+| `runtime.json` / `admission-policy.json` / `summary.md` | 手动运行 `pm-tools` 的 `image-manifest` |
 
 `baseline_kind=goldbach` 表示按官方目标构建，`baseline_kind=project` 表示普通 Lake 项目；两者生成
 相同的准入策略字段，`baseline.project_revision` 记录构建使用的项目提交。至少给一组探针
 （`--probe NAME=Import[,Import]`，可以重复传入）。`runtime.json` 的 `tier` 决定
 `worker-bundle.json` 的 `argv` 里带不带 `--tier`。
 
-`scripts/image_manifest.py` 只接受小写、带 digest 的镜像引用，并强制至少一组探针：
+`pm-tools` 的 `image-manifest` 只接受小写、带 digest 的镜像引用，并强制至少一组探针：
 
 ```sh
-python3 scripts/image_manifest.py \
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin image-manifest -- \
   --out-dir dist/image \
   --lean-toolchain leanprover/lean4:v4.36.0 \
   --lake-manifest-sha256 <lake-manifest.json 的 sha256> \
@@ -476,7 +510,7 @@ python3 scripts/image_manifest.py \
 
 ```sh
 # Dockerfile 静态验收（非 root、OCI label、无 docker.sock、sha256sum -c、ARG 保留）
-python scripts/check_verifier_image.py
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
 
 # BuildKit 语法/结构 lint，不构建
 worker_bundle=$(mktemp -d)

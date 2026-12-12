@@ -5,7 +5,7 @@
 //! - If the target schema already exists, `run_db_load` refuses to run and never
 //!   modifies or drops it.
 //! - Canonical DDL/triggers are bootstrapped solely via Python `proofmesh.db.ProofMeshDB`
-//!   (single schema source of truth).
+//!   using the shared versioned SQL resources.
 
 use crate::{
     queue_channel_for_schema, ClusterRepository, DataError, PgPoolConfig, PgPoolHandle,

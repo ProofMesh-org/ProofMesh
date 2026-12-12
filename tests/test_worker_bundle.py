@@ -1,4 +1,4 @@
-"""Contract tests for worker.pyz packaging, token-file handling, Dockerfile, and Rust layer gate."""
+"""Contract tests for worker.pyz packaging, token-file handling, and Dockerfile."""
 
 from __future__ import annotations
 
@@ -444,14 +444,10 @@ def test_run_once_preserves_valid_claim_routing(monkeypatch, queue, identity, re
     assert worker._active == worker._in_flight == 0
 
 
-def test_repo_gates_rust_layers_and_verifier_image():
-    for cmd in (
-        [sys.executable, str(ROOT / "scripts" / "check_rust_layers.py")],
-        [sys.executable, str(ROOT / "scripts" / "check_rust_layers.py"), "--self-test"],
-        [sys.executable, str(ROOT / "scripts" / "check_verifier_image.py"), str(ROOT / "deploy" / "Dockerfile.verifier")],
-    ):
-        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=60)
-        assert res.returncode == 0, res.stdout + res.stderr
+def test_repo_gates_verifier_image():
+    cmd = [sys.executable, str(ROOT / "scripts" / "check_verifier_image.py"), str(ROOT / "deploy" / "Dockerfile.verifier")]
+    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stdout + res.stderr
 
 
 # BRK-6: ``--backend`` is gone from the contract.  A worker-bundle.json written

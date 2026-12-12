@@ -1,12 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "tools/pm-tools",
     "crates/pm-domain",
     "crates/pm-data",
     "crates/pm-service",
     "crates/pm-router",
     "crates/pm-host",
     "crates/pm-bench",
+    "tools/pm-schema-bundle",
 ]
 
 [workspace.package]
