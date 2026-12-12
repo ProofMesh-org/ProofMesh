@@ -1182,7 +1182,11 @@ class Verifier(VerificationChecks):
             'theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide\n'
             '#eval IO.println ("ProofMeshSelfcheckLean:" ++ Lean.versionString)\n'
         )
-        timeout = 135 if personal and "Mathlib" in imports else 20
+        timeout = 20
+        if personal:
+            # Allow cold disk reads while keeping both probes inside Compose's
+            # 300s startup window. The configured compile limit still applies.
+            timeout = 180 if "Mathlib" in imports else 60
         info = {}
         with self.workspace_reader(), self._compile_slots, lean_overlays((), image_id):
             errors, compiled, _ = self._compile(source, l2, False, "proofMeshSelfcheck", version_info=info,
