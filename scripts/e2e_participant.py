@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -168,16 +169,22 @@ def run(args, stack):
     project = "pm-" + secrets.token_hex(8)
     proxy = None
     if args.client:
-        sys.path.insert(0, str(args.client.resolve()))
-        from proofmesh_client import device_login
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / project[3:] / "member"
         root.mkdir(parents=True)
+        # Match login --publish: import the installer from a temporary archive,
+        # then move it before Compose reads its resources and stdio starts.
+        candidate = root / ".client-candidate"
+        installed = root / "client.pyz"
+        shutil.copyfile(args.client, candidate)
+        sys.path.insert(0, str(candidate))
+        from proofmesh_client import device_login
+        os.replace(candidate, installed)
         token = root / "draft_verifier.token"
         device_login.atomic_write(token, verifier + "\n")
         prover = root / "prover.token"
         device_login.atomic_write(prover, issued["prover"]["token"] + "\n")
         proxy = stack.enter_context(subprocess.Popen(
-            [sys.executable, "-I", args.client.resolve(), "mcp", "--url", origin + "/mcp", "--token-file", prover],
+            [sys.executable, "-I", installed, "mcp", "--url", origin + "/mcp", "--token-file", prover],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"))
         stack.callback(proxy.terminate)
         project += "-member"
