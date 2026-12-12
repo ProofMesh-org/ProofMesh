@@ -57,6 +57,15 @@ async fn source_only_preflight_is_read_only() {
 
 #[tokio::test]
 async fn atomic_import_and_read_only_verification() {
+    isolated(false).await;
+}
+
+#[tokio::test]
+async fn legacy_settings_respect_snapshot_precedence() {
+    isolated(true).await;
+}
+
+async fn isolated(legacy: bool) {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
             std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
@@ -82,7 +91,14 @@ async fn atomic_import_and_read_only_verification() {
     let work = tokio::task::LocalSet::new();
     let name = schema.clone();
     let test = work.spawn_local(async move {
-        exercise(&name, pool).await;
+        apply_schema_migrations(&pool, &load_schema_bundle().unwrap(), 1.)
+            .await
+            .unwrap();
+        if legacy {
+            exercise_settings(&name, pool).await;
+        } else {
+            exercise(&name, pool).await;
+        }
     });
     let result = work.run_until(test).await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -92,9 +108,6 @@ async fn atomic_import_and_read_only_verification() {
     result.unwrap();
 }
 async fn exercise(schema: &str, pool: PgPoolHandle) {
-    apply_schema_migrations(&pool, &load_schema_bundle().unwrap(), 1.)
-        .await
-        .unwrap();
     let db = pool.pool();
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("fixture.db");
@@ -211,4 +224,64 @@ async fn exercise(schema: &str, pool: PgPoolHandle) {
     .unwrap();
     assert!(!invoke(&file, schema, "--verify-only").status.success());
     assert_eq!(prior, checksum());
+}
+
+async fn exercise_settings(schema: &str, pool: PgPoolHandle) {
+    let db = pool.pool();
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tmp.path().join("external.db");
+    snapshot(&external, include_str!("fixtures/historical.sql")).await;
+    snapshot(
+        &external,
+        "INSERT INTO runtime_settings VALUES('policy','{}',4)",
+    )
+    .await;
+    let sidecar = tmp.path().join("external.db.goldbach-pool.json");
+    let invoke_external = |mode: &str| {
+        Command::new(env!("CARGO_BIN_EXE_pm-sqlite-import"))
+            .arg("--sqlite")
+            .arg(&external)
+            .args(["--schema", schema, mode, "--legacy-state-dir"])
+            .arg(tmp.path())
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&sidecar, "[]").unwrap();
+    assert!(!invoke_external("--import").status.success());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&sidecar).unwrap();
+        std::os::unix::fs::symlink(&external, &sidecar).unwrap();
+        assert!(!invoke_external("--dry-run").status.success());
+        std::fs::remove_file(&sidecar).unwrap();
+    }
+    std::fs::write(&sidecar, r#"{"ids":["fixture"]}"#).unwrap();
+    std::fs::write(tmp.path().join("proofmesh.state.goldbach-pool.json"), "{}").unwrap();
+    std::fs::write(
+        tmp.path().join("proofmesh.state.goldbach-policy.json"),
+        r#"{"mode":"disabled"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(invoke_external("--dry-run"))["legacy_keys"],
+        serde_json::json!(["policy", "pool"])
+    );
+    success(invoke_external("--import"));
+    success(invoke_external("--verify-only"));
+    let settings: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT name,value,version FROM runtime_settings
+        WHERE name IN ('policy','pool') ORDER BY name",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        settings,
+        vec![
+            ("policy".into(), "{}".into(), 4),
+            ("pool".into(), r#"{"ids":["fixture"]}"#.into(), 1)
+        ]
+    );
+    std::fs::write(&sidecar, "{}").unwrap();
+    assert!(!invoke_external("--verify-only").status.success());
 }

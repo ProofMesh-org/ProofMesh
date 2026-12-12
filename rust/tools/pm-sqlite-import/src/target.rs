@@ -308,6 +308,7 @@ pub async fn transfer(
     tables: Tables,
     mode: Mode,
     batch: usize,
+    settings: crate::settings::Settings,
 ) -> Result<Value> {
     sqlx::query("SET search_path TO pg_catalog, pg_temp")
         .execute(&mut *pg)
@@ -321,7 +322,31 @@ pub async fn transfer(
     if write {
         require_empty(pg, schema, &cat).await?;
     }
-    let plans = prepare(src, pg, schema, tables, &cat, batch).await?;
+    let mut plans = prepare(src, pg, schema, tables, &cat, batch).await?;
+    if !settings.is_empty() {
+        if !plans.contains_key("runtime_settings") {
+            sqlx::query("CREATE TEMP TABLE pm_legacy_settings(name text,value text,version bigint,__pm_order bigserial)").execute(&mut *pg).await?;
+            plans.insert(
+                "runtime_settings".into(),
+                Plan {
+                    temp: "pg_temp.pm_legacy_settings".into(),
+                    fields: "name,value,version".into(),
+                },
+            );
+        }
+        let temp = &plans["runtime_settings"].temp;
+        for (name, value) in settings {
+            let sql = format!(
+                "INSERT INTO {temp}(name,value,version) SELECT $1,$2,1
+                WHERE NOT EXISTS(SELECT FROM {temp} WHERE name=$1)"
+            );
+            sqlx::query(&sql)
+                .bind(name)
+                .bind(value)
+                .execute(&mut *pg)
+                .await?;
+        }
+    }
     let mut tx = pg.begin().await?;
     let target = |name: &str| format!("{}.{}", ident(schema), ident(name));
     if write {

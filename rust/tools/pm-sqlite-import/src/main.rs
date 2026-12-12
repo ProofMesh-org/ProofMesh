@@ -1,4 +1,5 @@
 //! Offline import from a closed SQLite snapshot into a migrated PostgreSQL schema.
+mod settings;
 mod source;
 mod target;
 use serde_json::{json, Value};
@@ -34,18 +35,26 @@ enum Mode {
 }
 struct Args {
     file: PathBuf,
+    legacy: Option<PathBuf>,
     schema: Option<String>,
     mode: Mode,
     batch: usize,
 }
-const USAGE:&str="pm-sqlite-import --sqlite SNAPSHOT [--schema NAME] [--batch-size N] (--dry-run | --import | --verify-only)";
+const USAGE: &str = concat!(
+    "pm-sqlite-import --sqlite SNAPSHOT [--schema NAME] [--batch-size N] ",
+    "[--legacy-state-dir DIR] (--dry-run | --import | --verify-only)"
+);
 impl Args {
     fn parse() -> Result<Self> {
         let mut args = env::args_os().skip(1);
         let (mut file, mut schema, mut mode, mut batch) = (None, None, None, None);
+        let mut legacy = None;
         while let Some(arg) = args.next() {
             let mut next = || args.next().ok_or(Failure(USAGE));
             match arg.to_str() {
+                Some("--legacy-state-dir") if legacy.is_none() => {
+                    legacy = Some(PathBuf::from(next()?))
+                }
                 Some("--sqlite") if file.is_none() => file = Some(PathBuf::from(next()?)),
                 Some("--schema") if schema.is_none() => {
                     schema = Some(next()?.into_string().map_err(|_| Failure(USAGE))?)
@@ -66,6 +75,7 @@ impl Args {
             }
         }
         Ok(Self {
+            legacy,
             file: file.ok_or(Failure(USAGE))?,
             schema: schema.or_else(|| env::var("PROOFMESH_DB_SCHEMA").ok()),
             mode: mode.ok_or(Failure(USAGE))?,
@@ -76,8 +86,11 @@ impl Args {
 async fn run(args: Args) -> Result<Value> {
     let mut src = source::open(&args.file).await?;
     let tables = source::inspect(&mut src).await?;
+    let settings = settings::discover(&args.file, args.legacy.as_deref())?;
     if args.mode == Mode::Dry {
-        return Ok(json!({"mode":"dry-run","source":tables}));
+        return Ok(
+            json!({"mode":"dry-run","source":tables,"legacy_keys":settings.keys().collect::<Vec<_>>()}),
+        );
     }
     let schema = args
         .schema
@@ -90,8 +103,10 @@ async fn run(args: Args) -> Result<Value> {
         .validate()
         .map_err(|_| Failure("invalid target schema"))?;
     let mut pg = PgConnection::connect(&dsn).await?;
-    let report =
-        target::transfer(&mut src, &mut pg, &schema, tables, args.mode, args.batch).await?;
+    let report = target::transfer(
+        &mut src, &mut pg, &schema, tables, args.mode, args.batch, settings,
+    )
+    .await?;
     Ok(report)
 }
 #[tokio::main]
