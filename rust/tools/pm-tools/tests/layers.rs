@@ -4,9 +4,14 @@ use std::{env, fs, path::Path, process::Command};
 fn assert_run(root: &Path, args: &[&str], status: i32, stdout: &str, stderr: &str) {
     let mut commands = vec![Command::new(env!("CARGO_BIN_EXE_check-rust-layers"))];
     if let Some(python) = env::var_os("PM_LAYER_REFERENCE_PYTHON") {
+        let reference = env::var_os("PM_REFERENCE_ROOT")
+            .expect("set PM_REFERENCE_ROOT to the historical checkout");
         let mut old = Command::new(python);
         old.arg(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/check_rust_layers.py"),
+            Path::new(&reference)
+                .canonicalize()
+                .unwrap()
+                .join("scripts/check_rust_layers.py"),
         );
         commands.push(old);
     }

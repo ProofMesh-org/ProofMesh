@@ -444,12 +444,6 @@ def test_run_once_preserves_valid_claim_routing(monkeypatch, queue, identity, re
     assert worker._active == worker._in_flight == 0
 
 
-def test_repo_gates_verifier_image():
-    cmd = [sys.executable, str(ROOT / "scripts" / "check_verifier_image.py"), str(ROOT / "deploy" / "Dockerfile.verifier")]
-    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=60)
-    assert res.returncode == 0, res.stdout + res.stderr
-
-
 # BRK-6: ``--backend`` is gone from the contract.  A worker-bundle.json written
 # before the removal must keep starting (``--dev-mock`` is the only mock switch)
 # and a verifier.json that still says ``"backend": "mock"`` must not silently keep

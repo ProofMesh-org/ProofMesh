@@ -145,10 +145,14 @@ fn synthetic_http_contract_and_reference_parity() {
     ] {
         let mut clients = vec![Command::new(env!("CARGO_BIN_EXE_check-host-contract"))];
         if let Some(python) = env::var_os("PM_HOST_REFERENCE_PYTHON") {
+            let reference = env::var_os("PM_REFERENCE_ROOT")
+                .expect("set PM_REFERENCE_ROOT to the historical checkout");
             let mut cmd = Command::new(python);
             cmd.arg(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../scripts/check_host_contract.py"),
+                Path::new(&reference)
+                    .canonicalize()
+                    .unwrap()
+                    .join("scripts/check_host_contract.py"),
             );
             clients.push(cmd);
         }

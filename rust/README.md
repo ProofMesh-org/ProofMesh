@@ -31,6 +31,18 @@ cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D war
 cargo test --manifest-path rust/Cargo.toml --workspace
 ```
 
+### Retired reference tools (#498)
+
+The following five Python scripts were retired after comparing their contracts at `c60fb7cd648aa45699d112d8d853399f3cb89a3f`. Use a separate checkout at that revision for historical comparisons. The current workspace contains native gates and fixtures. Python is still used to build the historical Worker zipapp and run a registered Python client when those matrix entries are requested.
+
+| Historical script under `scripts/` | `pm-tools` binary | Comparison on the pinned revision |
+| --- | --- | --- |
+| `check_compat_matrix.py` | `check-compat-matrix` | Default report matched, exit 0. A web artifact with a bad SHA-256 sidecar produced identical failure reports, exit 1. Missing inputs stayed skipped. |
+| `check_host_contract.py` | `check-host-contract` | Loopback success and seven deliberately broken fixture responses matched, including missing fields, redaction and status errors. |
+| `check_rust_layers.py` | `check-rust-layers` | Exact stdout, stderr and exit status for clean, missing and forbidden dependency fixtures plus self-test. |
+| `check_verifier_image.py` | `check-verifier-image` | Parsed JSON matched on the current recipe (0), missing checksum command (1) and wrong UID (1). `tests/test_worker_bundle.py::test_repo_gates_verifier_image` moved to the native CLI test `verifier_recipe_cli`. |
+| `image_manifest.py` | `image-manifest` | All three files matched the golden bytes. Mutable image, duplicate probe, short session, malformed architecture digest and short revision all exited 2. |
+
 ### Layer checker contract (#498)
 
 `check-rust-layers` reads the Cargo manifests and Rust sources directly. Run it from the checkout with the commands above. Pass `-- --rust-root PATH` to check a different workspace. Production and build dependencies, including target-specific and renamed packages, are checked. Dev dependencies, comments and source following the first `#[cfg(test)]` marker are excluded, matching the original checker.
@@ -44,7 +56,7 @@ The native CLI contract test uses a temporary workspace with a space in its name
 | Missing host, forbidden imports and dependencies | 1 | Empty | Lists the missing host, `axum` and `sqlx` imports, renamed `pm-data` and target build dependency `reqwest` in the router, and `pm-host` in the benchmark |
 | `--self-test` | 0 | `check_rust_layers.py --self-test: OK (1 positive + 7 negative boundary checks passed)` | Empty |
 
-Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers` for exact output and exit-code assertions. Set `PM_LAYER_REFERENCE_PYTHON` to a Python 3.11+ executable to run both implementations against the same fixtures. The self-test keeps the original success text for log compatibility. Invalid CLI usage exits 2, and unreadable or invalid TOML exits 1 with a diagnostic from the native parser. For a per-tool rollback, run `python3 scripts/check_rust_layers.py` and `python3 scripts/check_rust_layers.py --self-test` in place of the two native invocations.
+Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers` for exact output and exit-code assertions. Set `PM_REFERENCE_ROOT` to a checkout of `c60fb7cd648aa45699d112d8d853399f3cb89a3f` and `PM_LAYER_REFERENCE_PYTHON` to a Python 3.11+ executable to run both implementations against the same fixtures. The self-test keeps the original success text for log compatibility. Invalid CLI usage exits 2, and unreadable or invalid TOML exits 1 with a diagnostic from the native parser. For rollback use the pinned historical checkout and pass the current workspace via `--rust-root`.
 
 ## Schema Migrations
 
@@ -160,7 +172,7 @@ From the repository root run `cargo run --quiet --locked --manifest-path rust/Ca
 
 Run `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-contract -- --base-url http://127.0.0.1:8000` with `PROOFMESH_CONTRACT_MEMBER_TOKEN` and `PROOFMESH_CONTRACT_VERIFIER_TOKEN` set to distinct fixture credentials. The synchronous library API is `pm_tools::host_contract::check_host_contract(base, member, verifier)`. Invalid URLs or missing credentials fail before network access.
 
-Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task on both public and member views. Success writes `PASS ProofMesh Host contract (6 endpoints)` to stdout and exits 0. Contract failures write `FAIL` and the failing check to stderr and exit 1. CLI usage errors exit 2. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test host_contract` to exercise the loopback fixture. Set `PM_HOST_REFERENCE_PYTHON` to a Python executable to check the same requests and expected results against the Python reference.
+Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task on both public and member views. Success writes `PASS ProofMesh Host contract (6 endpoints)` to stdout and exits 0. Contract failures write `FAIL` and the failing check to stderr and exit 1. CLI usage errors exit 2. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test host_contract` to exercise the loopback fixture. Set `PM_REFERENCE_ROOT` to the pinned historical checkout above and `PM_HOST_REFERENCE_PYTHON` to a Python executable to check the same requests and expected results against the Python reference.
 
 ### Deployment parity (#499)
 
