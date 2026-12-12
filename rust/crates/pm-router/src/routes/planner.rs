@@ -533,7 +533,6 @@ pub async fn update_task_policy(
                 .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
                 .task_id(Some(task_id_for_log.as_str()))
                 .member_id(actor.member_id.as_deref())
-                .anomaly_if(needs_py_fallback, "silent_drop_exploration_fields")
                 .detail_kv("action", json!("update_task_policy"))
                 .detail_kv("route", json!("native"));
                 tracing::info!(
