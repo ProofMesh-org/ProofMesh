@@ -109,6 +109,8 @@ fn mask_placeholders(source: &str) -> String {
 #[derive(Clone, Copy)]
 enum Check<'a> {
     Strict,
+    #[cfg(target_os = "linux")]
+    Overlay(&'a crate::overlay::Prepared),
     Template,
     Axioms(&'a str),
     Environment,
@@ -182,6 +184,16 @@ impl Verifier<'_> {
     /// Run once and require independent axiom evidence for every frozen theorem.
     pub fn verify(&self, module: &Module<'_>, stop: &AtomicBool) -> Verdict {
         self.check(module, stop, Check::Strict)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn verify_with_overlays(
+        &self,
+        module: &Module<'_>,
+        overlays: &crate::overlay::Prepared,
+        stop: &AtomicBool,
+    ) -> Verdict {
+        self.check(module, stop, Check::Overlay(overlays))
     }
 
     pub fn verify_template(&self, module: &Module<'_>, stop: &AtomicBool) -> TemplateResult {
@@ -361,6 +373,14 @@ impl Verifier<'_> {
             Ok(v) => v,
             Err(e) => return finish(true, false, Some(EnvFault), e),
         };
+        let lean_path = match mode {
+            #[cfg(target_os = "linux")]
+            Check::Overlay(plan) => match plan.path_for(self) {
+                Some(path) => Some(path),
+                None => return finish(true, false, Some(EnvFault), "overlay evidence mismatch"),
+            },
+            _ => None,
+        };
         let mut limits = self.limits;
         limits.timeout = limits.timeout.saturating_sub(start.elapsed());
         if limits.timeout.is_zero() {
@@ -384,8 +404,15 @@ impl Verifier<'_> {
         } else {
             probe::Audit::Strict(&targets)
         };
-        let result =
-            probe::execute_targets(&request, limits, stop, Some(version), audit, self.lake);
+        let result = probe::execute_targets(
+            &request,
+            limits,
+            stop,
+            Some(version),
+            audit,
+            if lean_path.is_some() { None } else { self.lake },
+            lean_path,
+        );
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
         }

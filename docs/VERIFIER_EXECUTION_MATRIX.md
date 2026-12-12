@@ -28,7 +28,17 @@ credentials or downloaded artifacts.
 
 A separate writer process exited with code 23 while holding a lock and anonymous input. The waiting reader hit its deadline, the next writer reused the original inode and only the lock remained. This fixture does not simulate a supervisor dying with a running compiler.
 
-The supported subset excludes scoped declarations, global simp rewrites, overlays, evaluator suffixes, L2 toolkit preflight and certificates. It cannot establish sandbox readiness or full Worker compatibility. Roll back by stopping new dispatch, draining children, preserving the pinned project and samples and restoring the previous executor.
+The supported subset excludes scoped declarations, global simp rewrites, evaluator suffixes, L2 toolkit preflight and certificates. It cannot establish sandbox readiness or full Worker compatibility. Roll back by stopping new dispatch, draining children, preserving the pinned project and samples and restoring the previous executor.
+
+### Private overlay builds on Linux
+
+[`overlay::prepare`](../rust/crates/pm-executor/src/overlay.rs) consumes an independently authorized dependency-ordered plan, fetched registry manifests and a caller-measured inventory. The caller must supply an isolated compiler environment, the correct Mathlib revision, exact audited static builds, and a dedicated private cache owned by the Worker outside the Lake tree. The cache does not download code, grant trust, measure the inventory or check a lease. Only use trusted modules inside that isolation boundary. Do not share a cache across trust domains. Keep the base project and inventory immutable for the lifetime of the prepared handle.
+
+The adapter validates source and version SHA-256, toolchain, dependency order and static build pins. It accepts the historical source-only identity and hashes the full version into the local key. The cache uses a separate Rust layout, with keys bound to project, tool paths, manifest, revision, architecture and dependency artifacts. The public `verify_with_overlays` API accepts an opaque preparation result. It checks the artifact hashes again before starting Lean. A local digest detects corruption, but supplies no authenticity if another writer can change both data and digest.
+
+Lake 5.0.0 places project paths before inherited `LEAN_PATH`. The adapter reads that environment using the pinned Lake and `/usr/bin/printenv`, rejects conflicting module names and invokes the absolute compiler with only the explicitly constructed search path. All cooperating builders share a stable cache lock. Each module publishes a complete directory by rename. A failed batch can retain valid dependencies. The next exclusive builder removes only private `.pm-build-` directories with a 12-character generated suffix and a regular empty `.pm-staging` marker. Unmarked directories and the stable lock remain. On rollback, drain compilers and use the previous executor with its own cache.
+
+The [overlay tests](../rust/crates/pm-executor/tests/overlay.rs) use two fixed Python registry version vectors, a standalone Lake project and one dependent theorem. Two concurrent prepares produced two published directories. Wrong order, missing build evidence, an overlapping static module, a later conflicting base object, a failed compile and a damaged artifact were rejected. The optional real test uses the same environment variables as the module comparison below. Select it with `cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-executor --test overlay -- --include-ignored`.
 
 ### Reproduce the strict module comparison
 

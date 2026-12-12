@@ -9,6 +9,8 @@ pub mod capacity;
 pub mod guard;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub mod overlay;
 mod probe;
 pub use probe::{run_trusted_probe, LeanProbe, ProbeOutcome};
 
@@ -46,6 +48,18 @@ pub fn run(
     limits: Limits,
     cancelled: &AtomicBool,
 ) -> io::Result<Output> {
+    run_with_path(program, args, directory, input, limits, cancelled, None)
+}
+
+fn run_with_path(
+    program: &Path,
+    args: &[&OsStr],
+    directory: &Path,
+    input: &[u8],
+    limits: Limits,
+    cancelled: &AtomicBool,
+    lean_path: Option<&OsStr>,
+) -> io::Result<Output> {
     if !program.is_absolute()
         || !directory.is_absolute()
         || limits.timeout.is_zero()
@@ -59,11 +73,13 @@ pub fn run(
     }
     #[cfg(target_os = "linux")]
     {
-        linux::run(program, args, directory, input, limits, cancelled)
+        linux::run(
+            program, args, directory, input, limits, cancelled, lean_path,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (args, input, cancelled);
+        let _ = (args, input, cancelled, lean_path);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "bounded subprocess execution requires Linux",

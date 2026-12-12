@@ -1185,6 +1185,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "pm-domain",
+ "serde_json",
  "sha2",
  "tempfile",
 ]

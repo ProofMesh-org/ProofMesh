@@ -1,4 +1,4 @@
-use crate::{run, Limits, Termination};
+use crate::{run_with_path, Limits, Termination};
 use pm_domain::ExecutionClass;
 use std::{ffi::OsStr, path::Path, process::ExitStatus, sync::atomic::AtomicBool};
 
@@ -106,6 +106,7 @@ pub(crate) fn execute(
         expected_version,
         Audit::Strict(&[probe.declaration]),
         None,
+        None,
     )
 }
 
@@ -121,6 +122,7 @@ pub(crate) fn execute_targets(
     expected_version: Option<&str>,
     audit: Audit<'_>,
     lake: Option<&Path>,
+    lean_path: Option<&OsStr>,
 ) -> ProbeOutcome {
     let targets = match audit {
         Audit::Strict(names) => names,
@@ -171,13 +173,14 @@ pub(crate) fn execute_targets(
         command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
     }
     command.extend(args);
-    let output = match run(
+    let output = match run_with_path(
         lake.unwrap_or(probe.lean),
         &command,
         probe.directory,
         source.as_bytes(),
         limits,
         cancelled,
+        lean_path,
     ) {
         Ok(o) => o,
         Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
