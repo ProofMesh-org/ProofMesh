@@ -179,8 +179,9 @@ impl Traffic {
             None if auth.authenticated() => Principal::Host,
             None => Principal::Public,
         };
-        // Axum strips the HEAD body after the handler returns.
-        let size = if method == Method::HEAD {
+        // Axum strips HEAD bodies after the handler returns. A forwarded
+        // 304 can have an unknown size hint but never carries a body.
+        let size = if method == Method::HEAD || response.status() == StatusCode::NOT_MODIFIED {
             Some(0)
         } else {
             response.body().size_hint().exact()
@@ -240,32 +241,49 @@ impl Traffic {
             .iter()
             .map(|(id, member)| (id.clone(), member.totals.clone()))
             .collect();
-        if !output.ends_with('\n') {
+        if rows.is_empty() {
+            return;
+        }
+        if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
         }
-        for (id, totals) in rows {
-            let (kind, name) = match id {
-                Principal::Public => ("public", String::new()),
-                Principal::Host => ("host", String::new()),
-                Principal::Overflow => ("overflow", String::new()),
-                Principal::Member(id) => (
-                    "member",
-                    id.replace('\\', "\\\\")
-                        .replace('"', "\\\"")
-                        .replace('\n', "\\n"),
-                ),
-            };
-            for (route, counts) in totals {
-                for (metric, value) in [
-                    ("requests", counts.queries),
-                    ("body_bytes", counts.bytes),
-                    ("over_limit", counts.exceeded),
-                    ("rejected", counts.rejected),
-                ] {
-                    writeln!(output, "proofmesh_query_{metric}_total{{kind=\"{kind}\",member=\"{name}\",route=\"{route}\"}} {value}").unwrap();
+        let mut counter = |metric: &str, help: &str, value: fn(&Totals) -> u64| {
+            let name = format!("proofmesh_query_{metric}_total");
+            writeln!(output, "# HELP {name} {help}").unwrap();
+            writeln!(output, "# TYPE {name} counter").unwrap();
+            for (id, totals) in &rows {
+                let (kind, member) = match id {
+                    Principal::Public => ("public", String::new()),
+                    Principal::Host => ("host", String::new()),
+                    Principal::Overflow => ("overflow", String::new()),
+                    Principal::Member(id) => ("member", pm_domain::escape_prometheus_label(id)),
+                };
+                for (route, counts) in totals {
+                    writeln!(
+                        output,
+                        "{name}{{kind=\"{kind}\",member=\"{member}\",route=\"{route}\"}} {}",
+                        value(counts)
+                    )
+                    .unwrap();
                 }
             }
-        }
+        };
+        counter(
+            "requests",
+            "Queries checked against the traffic budget.",
+            |t| t.queries,
+        );
+        counter("body_bytes", "Response body bytes sent for queries.", |t| {
+            t.bytes
+        });
+        counter("over_limit", "Queries exceeding the traffic budget.", |t| {
+            t.exceeded
+        });
+        counter(
+            "rejected",
+            "Queries rejected by traffic enforcement.",
+            |t| t.rejected,
+        );
     }
 }
 
@@ -318,13 +336,16 @@ impl Ledger {
         });
         // Unknown-length responses still require positive credit to start.
         let bytes = size.unwrap_or(1);
-        let mut wait = member
-            .requests
-            .wait(now, query.cost.into())
-            .max(member.bytes.wait(now, bytes))
-            .max(self.global.wait(now, bytes));
-        if config.daily_bytes > 0 && self.used.saturating_add(bytes) > config.daily_bytes {
-            wait = wait.max((86400 - unix % 86400) as f64);
+        let mut wait = member.requests.wait(now, query.cost.into());
+        // HEAD and 304 still spend request units, even when a previous
+        // response left the byte buckets in debt or exceeded the daily cap.
+        if bytes > 0 {
+            wait = wait
+                .max(member.bytes.wait(now, bytes))
+                .max(self.global.wait(now, bytes));
+            if config.daily_bytes > 0 && self.used.saturating_add(bytes) > config.daily_bytes {
+                wait = wait.max((86400 - unix % 86400) as f64);
+            }
         }
         let totals = member.totals.entry(query.name).or_default();
         totals.queries += 1;
@@ -359,6 +380,67 @@ impl Ledger {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn metrics_group_samples_under_one_counter_type_per_family() {
+        let traffic = Arc::new(Traffic::new(TrafficConfig::default()));
+        let auth = AuthContext {
+            member_id: Some("a\"b\\c\nd".into()),
+            ..Default::default()
+        };
+        for query in [Query::TASKS, Query::QUEUE] {
+            traffic.apply(&Method::GET, &auth, query, Response::new(Body::from("abc")));
+        }
+        let mut output = String::new();
+        traffic.append_metrics(&mut output);
+        let mut lines = output.lines().filter(|line| !line.starts_with("# HELP "));
+        for (metric, value) in [
+            ("requests", 1),
+            ("body_bytes", 3),
+            ("over_limit", 0),
+            ("rejected", 0),
+        ] {
+            let name = format!("proofmesh_query_{metric}_total");
+            assert_eq!(lines.next().unwrap(), format!("# TYPE {name} counter"));
+            for route in ["dispatch_queue", "tasks"] {
+                assert_eq!(
+                    lines.next().unwrap(),
+                    format!(
+                        r#"{name}{{kind="member",member="a\"b\\c\nd",route="{route}"}} {value}"#
+                    )
+                );
+            }
+        }
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn empty_responses_spend_request_units_even_while_repaying_byte_debt() {
+        let config = TrafficConfig {
+            mode: TrafficMode::Enforce,
+            member_bytes_per_sec: 10,
+            global_bytes_per_sec: 10,
+            requests_per_sec: 4,
+            burst_seconds: 1,
+            daily_bytes: 10,
+        };
+        let traffic = Traffic::new(config);
+        let mut ledger = traffic.ledger.lock().unwrap();
+        let now = Instant::now();
+        let (id, _, admitted) =
+            ledger.charge(config, Principal::Public, Query::TASKS, None, now, 1);
+        assert!(admitted);
+        ledger.record_frame(&id, Query::TASKS, 20, admitted, now, 1);
+        let mut allowed = |bytes| {
+            let (_, _, admitted) =
+                ledger.charge(config, id.clone(), Query::TASKS, Some(bytes), now, 1);
+            admitted
+        };
+        assert!(!allowed(1));
+        assert!(allowed(0));
+        assert!(!allowed(0));
+        assert_eq!(ledger.used, 20);
+    }
 
     #[test]
     fn failed_global_check_does_not_spend_member_credit_and_daily_resets() {
@@ -447,6 +529,15 @@ mod tests {
         );
         let next = traffic.apply(&Method::POST, &AuthContext::default(), query, stream());
         assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS);
+        let mut unchanged = Response::new(Body::from_stream(Body::empty().into_data_stream()));
+        *unchanged.status_mut() = StatusCode::NOT_MODIFIED;
+        let response = traffic.apply(
+            &Method::GET,
+            &AuthContext::default(),
+            Query::TASKS,
+            unchanged,
+        );
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         let mut metrics = String::new();
         traffic.append_metrics(&mut metrics);
         assert!(metrics.lines().any(
