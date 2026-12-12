@@ -150,6 +150,13 @@ pub trait AccountAdminRepository: Send + Sync {
         member_id: &str,
         now: f64,
     ) -> Result<(), DataError>;
+    async fn create_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        token_hash: &str,
+    ) -> Result<(), DataError>;
     async fn record_github_audit(
         &self,
         actor: &str,
@@ -158,6 +165,26 @@ pub trait AccountAdminRepository: Send + Sync {
         member_id: Option<&str>,
         now: f64,
     ) -> Result<(), DataError>;
+    /// Delete the opposite verifier device of the same name
+    /// (`device_auth.activate_devices`: raw DELETE, no issuer release, no audit).
+    async fn delete_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+    ) -> Result<bool, DataError>;
+    /// Fence Prover work from a device token being replaced by re-enrollment
+    /// (`instances.release_issuer` on the previous token of `(github_id, name, role)`).
+    async fn release_github_device_replacement(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        now: f64,
+    ) -> Result<(), DataError>;
+    /// Pending binding request of a GitHub user (`github_requests.member_id`),
+    /// reported as `pending` by the account read segment.
+    async fn github_request_member(&self, github_id: i64) -> Result<Option<String>, DataError>;
 
     // Global notices (/api/admin/notices*, publish_global_notice, revoke_global_notice)
     async fn publish_global_notice(
@@ -1473,6 +1500,29 @@ impl AccountAdminRepository for PgRepositories {
         Ok(())
     }
 
+    async fn create_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        token_hash: &str,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        sqlx::query(concat!(
+            "INSERT INTO github_devices(github_id, name, role, token_hash) ",
+            "VALUES($1, $2, $3, $4) ",
+            "ON CONFLICT(github_id, name, role) DO UPDATE SET token_hash = excluded.token_hash",
+        ))
+        .bind(github_id)
+        .bind(name)
+        .bind(role)
+        .bind(token_hash)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn record_github_audit(
         &self,
         actor: &str,
@@ -1495,6 +1545,74 @@ impl AccountAdminRepository for PgRepositories {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn delete_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+    ) -> Result<bool, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let result = sqlx::query(
+            "DELETE FROM github_devices WHERE github_id = $1 AND name = $2 AND role = $3",
+        )
+        .bind(github_id)
+        .bind(name)
+        .bind(role)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn release_github_device_replacement(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let old = sqlx::query("SELECT token_hash FROM github_devices WHERE github_id = $1 AND name = $2 AND role = $3")
+            .bind(github_id)
+            .bind(name)
+            .bind(role)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(old) = old {
+            let issuer_hash: String = old.try_get("token_hash")?;
+            let agent_rows =
+                sqlx::query("SELECT agent_id FROM prover_instances WHERE issuer_hash = $1")
+                    .bind(&issuer_hash)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            for r in agent_rows {
+                let agent_id: String = r.try_get("agent_id")?;
+                release_prover_agent_tx(&mut tx, &agent_id, now).await?;
+            }
+            sqlx::query(
+                "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
+                 WHERE issuer_hash = $1",
+            )
+            .bind(&issuer_hash)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn github_request_member(&self, github_id: i64) -> Result<Option<String>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = sqlx::query("SELECT member_id FROM github_requests WHERE github_id = $1")
+            .bind(github_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|r| r.try_get("member_id"))
+            .transpose()?;
+        tx.commit().await?;
+        Ok(value)
     }
 
     async fn publish_global_notice(

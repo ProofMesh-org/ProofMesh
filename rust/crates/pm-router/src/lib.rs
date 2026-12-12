@@ -27,9 +27,9 @@ pub use fallback::{proxy, FallbackHandler};
 pub use middleware::RouterTelemetry;
 pub use routes::endpoint_directory;
 pub use service::{
-    AccountControlService, McpAuthOutcome, McpControlService, MetricsService,
-    PlannerControlService, ReadService, SettingsControlService, UnwiredAccountControlService,
-    VerifierControlService,
+    AccountControlService, DeviceFlowControlService, McpAuthOutcome, McpControlService,
+    MetricsService, PlannerControlService, ReadService, SettingsControlService,
+    UnwiredAccountControlService, UnwiredDeviceFlowService, VerifierControlService,
 };
 
 use std::collections::BTreeSet;
@@ -76,6 +76,10 @@ pub enum RouteGroup {
     ProverAgents,
     /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance,settings}`.
     AdminControl,
+    /// Phase 4 opt-in (#416 E): GitHub device flow — `/auth/github/device/*`
+    /// plus the account read segment. The web-flow routes stay with the
+    /// Python Host until their own cut.
+    GitHubDevice,
     Metrics,
     Verifiers,
     Mcp,
@@ -96,7 +100,7 @@ impl RouteGroup {
 
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, and Phase 4 Planner writes).
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -110,6 +114,7 @@ impl RouteGroup {
         Self::Invites,
         Self::ProverAgents,
         Self::AdminControl,
+        Self::GitHubDevice,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -126,6 +131,7 @@ impl RouteGroup {
             Self::Invites => "/api/invites/redeem",
             Self::ProverAgents => "/api/me/agents",
             Self::AdminControl => "/api/admin/invites",
+            Self::GitHubDevice => "/auth/github/device/start",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -146,6 +152,7 @@ impl RouteGroup {
             Self::Invites => "invites",
             Self::ProverAgents => "agents",
             Self::AdminControl => "admin-control",
+            Self::GitHubDevice => "github-device",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -165,6 +172,7 @@ impl RouteGroup {
             "invites" => Ok(Self::Invites),
             "agents" | "me-agents" => Ok(Self::ProverAgents),
             "admin-control" | "admin" => Ok(Self::AdminControl),
+            "github-device" | "auth-device" | "device" => Ok(Self::GitHubDevice),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -192,13 +200,14 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 13] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 14] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
     service: Arc<dyn ReadService>,
     account_service: Arc<dyn AccountControlService>,
+    device_flow: Arc<dyn DeviceFlowControlService>,
     trust_proxy_hops: usize,
     invite_attempts: Arc<std::sync::Mutex<routes::account::InviteAttempts>>,
     metrics: Option<Arc<dyn MetricsService>>,
@@ -227,6 +236,7 @@ impl AppState {
         Self {
             service,
             account_service: Arc::new(UnwiredAccountControlService),
+            device_flow: Arc::new(UnwiredDeviceFlowService),
             invite_attempts: Default::default(),
             trust_proxy_hops: 0,
             metrics: None,
@@ -249,6 +259,15 @@ impl AppState {
     /// Attaches the Phase 4 account/admin service boundary.
     pub fn with_account_service(mut self, account_service: Arc<dyn AccountControlService>) -> Self {
         self.account_service = account_service;
+        self
+    }
+
+    /// Attaches the Phase 4 GitHub device-flow boundary (`/auth/github/device/*`).
+    pub fn with_device_flow_service(
+        mut self,
+        device_flow: Arc<dyn DeviceFlowControlService>,
+    ) -> Self {
+        self.device_flow = device_flow;
         self
     }
 
@@ -354,6 +373,10 @@ impl AppState {
         self.account_service.as_ref()
     }
 
+    pub fn device_flow(&self) -> &dyn DeviceFlowControlService {
+        self.device_flow.as_ref()
+    }
+
     pub fn metrics(&self) -> Option<&dyn MetricsService> {
         self.metrics.as_deref()
     }
@@ -456,6 +479,18 @@ impl AppState {
         if self.routes.contains(&RouteGroup::Invites)
             && method == axum::http::Method::POST
             && path == "/api/invites/redeem"
+        {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::GitHubDevice)
+            && method == axum::http::Method::POST
+            && matches!(
+                path,
+                "/auth/github/device/start"
+                    | "/auth/github/device/poll"
+                    | "/auth/github/device/activate"
+                    | "/auth/github/account"
+            )
         {
             return true;
         }
@@ -979,6 +1014,28 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/admin/settings", any(routes::account::admin_settings));
     }
+    if routes.contains(&RouteGroup::GitHubDevice) {
+        // Device flow (#416 E): POST-only native routes; every other method
+        // (notably `GET /auth/github/account`) keeps flowing to the Python
+        // Host through the `post_route!` fallback.
+        app = app
+            .route(
+                "/auth/github/device/start",
+                post_route!(routes::auth::device_start),
+            )
+            .route(
+                "/auth/github/device/poll",
+                post_route!(routes::auth::device_poll),
+            )
+            .route(
+                "/auth/github/device/activate",
+                post_route!(routes::auth::device_activate),
+            )
+            .route(
+                "/auth/github/account",
+                post_route!(routes::auth::account_read),
+            );
+    }
 
     let middleware_state = state.clone();
     app.fallback(fallback::proxy)
@@ -997,12 +1054,14 @@ mod tests {
     use axum::response::Response;
     use http_body_util::BodyExt;
     use pm_domain::{
-        DomainError, RuntimeEndpoints, RuntimeInfo, TaskQuery, HOST_VERSION, SERVICE_NAME,
+        DeviceActivateSpec, DevicePollOutcome, DeviceStartOutcome, DomainError, GitHubAccountRead,
+        IssuedDevice, RuntimeEndpoints, RuntimeInfo, TaskQuery, HOST_VERSION, SERVICE_NAME,
     };
     use pm_service::auth::{AuthContext, Credentials, ReadRoute};
     use pm_service::live::LiveSnapshot;
     use serde_json::{json, Value};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
     use tower::ServiceExt;
 
     enum WorkerFeed {
@@ -1834,6 +1893,7 @@ mod tests {
                     | RouteGroup::Invites
                     | RouteGroup::ProverAgents
                     | RouteGroup::AdminControl
+                    | RouteGroup::GitHubDevice
             ) {
                 Request::builder()
                     .method("POST")
@@ -3941,5 +4001,322 @@ mod tests {
             .unwrap();
         let (status, _, _) = call(app, no_auth).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // -------------------------------------------------------------------------
+    // GitHub device flow (#416 E)
+    // -------------------------------------------------------------------------
+
+    fn device_post(uri: &str, payload: Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .expect("request")
+    }
+
+    fn device_post_auth(uri: &str, payload: Value, token: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(payload.to_string()))
+            .expect("request")
+    }
+
+    /// Configurable device-flow stub mirroring the Python wire shapes; the
+    /// activate method reproduces the service's setup-prefix gate so the
+    /// router-level 403 stays testable without storage.
+    struct StubDeviceFlow {
+        account_expired: bool,
+        activate_calls: Mutex<Vec<(String, usize)>>,
+        poll_codes: Mutex<Vec<String>>,
+    }
+
+    impl StubDeviceFlow {
+        fn ok() -> Self {
+            Self {
+                account_expired: false,
+                activate_calls: Mutex::new(Vec::new()),
+                poll_codes: Mutex::new(Vec::new()),
+            }
+        }
+        fn account_expired() -> Self {
+            Self {
+                account_expired: true,
+                ..Self::ok()
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceFlowControlService for StubDeviceFlow {
+        async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
+            Ok(DeviceStartOutcome {
+                device_code: "dev-code".into(),
+                user_code: "ABCD-1234".into(),
+                expires_in: 900,
+                interval: 5,
+            })
+        }
+        async fn device_poll(
+            &self,
+            device_code: &str,
+            _now: f64,
+        ) -> Result<DevicePollOutcome, DomainError> {
+            self.poll_codes
+                .lock()
+                .unwrap()
+                .push(device_code.to_string());
+            Ok(DevicePollOutcome::Approved {
+                setup_token: "pm_setup_test".into(),
+                device_token_version: 1,
+            })
+        }
+        async fn device_activate(
+            &self,
+            bearer: &str,
+            devices: Vec<DeviceActivateSpec>,
+            _now: f64,
+        ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
+            self.activate_calls
+                .lock()
+                .unwrap()
+                .push((bearer.to_string(), devices.len()));
+            if !bearer.starts_with("pm_setup_") {
+                return Err(DomainError::Forbidden("device sign-in required".into()));
+            }
+            let mut issued = BTreeMap::new();
+            for spec in &devices {
+                issued.insert(
+                    spec.role.clone(),
+                    IssuedDevice {
+                        token: format!("pm_device_{}", spec.role),
+                        member_id: "Ada".into(),
+                        role: spec.role.clone(),
+                    },
+                );
+            }
+            Ok(issued)
+        }
+        async fn github_account_read(
+            &self,
+            _bearer: &str,
+            _now: f64,
+        ) -> Result<GitHubAccountRead, DomainError> {
+            if self.account_expired {
+                return Err(DomainError::Forbidden("GitHub session expired".into()));
+            }
+            Ok(GitHubAccountRead {
+                github_id: 42,
+                login: "octo".into(),
+                member_id: Some("Ada".into()),
+                roles: vec!["prover".into()],
+                pending: None,
+                devices: vec![],
+            })
+        }
+    }
+
+    fn device_flow_state(flow: Arc<dyn DeviceFlowControlService>) -> AppState {
+        state_with(&[RouteGroup::GitHubDevice]).with_device_flow_service(flow)
+    }
+
+    #[tokio::test]
+    async fn device_flow_full_chain_matches_the_python_wire() {
+        let flow = Arc::new(StubDeviceFlow::ok());
+        let app = build_router(device_flow_state(flow.clone()));
+
+        // device/start: anonymous 200 with the four GitHub fields.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post("/auth/github/device/start", json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["device_code"], "dev-code");
+        assert_eq!(payload["user_code"], "ABCD-1234");
+        assert_eq!(payload["expires_in"], 900);
+        assert_eq!(payload["interval"], 5);
+
+        // device/poll: approved with the one-time setup bearer.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post(
+                "/auth/github/device/poll",
+                json!({"device_code": "dev-code"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["status"], "approved");
+        assert_eq!(payload["setup_token"], "pm_setup_test");
+        assert_eq!(payload["device_token_version"], 1);
+        assert_eq!(
+            *flow.poll_codes.lock().unwrap(),
+            vec!["dev-code".to_string()]
+        );
+
+        // device/activate single form: 201 answering issued[role] directly.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post_auth(
+                "/auth/github/device/activate",
+                json!({"role": "prover", "name": "laptop"}),
+                "pm_setup_test",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let payload = json(&body);
+        assert_eq!(payload["token"], "pm_device_prover");
+        assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["role"], "prover");
+
+        // device/activate batch form: 201 answering the whole issued map.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post_auth(
+                "/auth/github/device/activate",
+                json!({"devices": [{"role": "prover", "name": "laptop"}]}),
+                "pm_setup_test",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let payload = json(&body);
+        assert_eq!(payload["prover"]["token"], "pm_device_prover");
+        assert_eq!(payload["prover"]["member_id"], "Ada");
+
+        // account read segment: 200 with the session view.
+        let (status, _, body) = call(
+            app,
+            device_post_auth("/auth/github/account", json!({}), "pm_setup_test"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["github_id"], 42);
+        assert_eq!(payload["login"], "octo");
+        assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["roles"], json!(["prover"]));
+    }
+
+    #[tokio::test]
+    async fn device_routes_share_the_invite_rate_limit() {
+        let flow = Arc::new(StubDeviceFlow::ok());
+        let app = build_router(device_flow_state(flow));
+        // The gate allows 20 attempts per 60s per IP (old server.py:1039);
+        // the 21st call must answer 429 with the Python error body.
+        let mut status = StatusCode::OK;
+        let mut body = Vec::new();
+        for _ in 0..21 {
+            let (next, _, payload) = call(
+                app.clone(),
+                device_post("/auth/github/device/start", json!({})),
+            )
+            .await;
+            status = next;
+            body = payload;
+        }
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            json(&body)["error"],
+            "too many invite attempts; try again later"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_activate_without_setup_bearer_is_403() {
+        let flow = Arc::new(StubDeviceFlow::ok());
+        let app = build_router(device_flow_state(flow));
+        let (status, _, body) = call(
+            app,
+            device_post(
+                "/auth/github/device/activate",
+                json!({"role": "prover", "name": "laptop"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json(&body)["error"], "device sign-in required");
+    }
+
+    #[tokio::test]
+    async fn account_read_with_expired_session_is_403() {
+        let flow = Arc::new(StubDeviceFlow::account_expired());
+        let app = build_router(device_flow_state(flow));
+        let (status, _, body) = call(
+            app,
+            device_post_auth("/auth/github/account", json!({}), "pm_setup_expired"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json(&body)["error"], "GitHub session expired");
+    }
+
+    #[tokio::test]
+    async fn device_account_rejects_write_bodies_and_bad_poll_payloads() {
+        let flow = Arc::new(StubDeviceFlow::ok());
+        let app = build_router(device_flow_state(flow));
+
+        // The account write actions belong to the web-flow cut: a non-empty
+        // body is rejected loudly instead of silently ignored.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post_auth(
+                "/auth/github/account",
+                json!({"revoke_device": 1}),
+                "pm_setup_test",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json(&body)["error"],
+            "account write actions are not wired yet"
+        );
+
+        // poll without a string device_code fails like the Python string().
+        let (status, _, body) = call(
+            app.clone(),
+            device_post("/auth/github/device/poll", json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json(&body)["error"],
+            "invalid device_code (maximum 512 bytes)"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_flow_group_gates_serves_natively() {
+        let on = state_with(&[RouteGroup::GitHubDevice]);
+        for path in [
+            "/auth/github/device/start",
+            "/auth/github/device/poll",
+            "/auth/github/device/activate",
+            "/auth/github/account",
+        ] {
+            assert!(
+                on.serves_natively(&axum::http::Method::POST, path),
+                "{path}"
+            );
+        }
+        // GET stays with the Python Host (session status lives there).
+        assert!(!on.serves_natively(&axum::http::Method::GET, "/auth/github/account"));
+        let off = state_with(&[RouteGroup::Runtime]);
+        assert!(!off.serves_natively(&axum::http::Method::POST, "/auth/github/device/start"));
+        // Unwired service answers 503 instead of pretending to work.
+        let app = build_router(state_with(&[RouteGroup::GitHubDevice]));
+        let (status, _, body) =
+            call(app, device_post("/auth/github/device/start", json!({}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json(&body)["error"], "GitHub device flow is not wired");
     }
 }
