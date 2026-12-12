@@ -24,19 +24,20 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 
 ## Verifier
 
-- 有 Docker Compose v2 时选择 Verifier，或只安装个人验证节点
+- 有 Docker Compose v2 时选择 Verifier，或只安装验证节点
   `curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- verifier`。
   客户端用 GitHub 授权获取个人验证凭据，使用随 client.pyz 打包的
   [Compose 文件](../deploy/verifier/compose.yml)。首次启动需要下载含 Lean 和 Mathlib 的镜像。
   容器通过环境变量读取凭据。本机 Docker 管理员可以读取环境，不要分享 inspect 或 config 输出。
-  容器默认只接本人草稿。只有 Host 接受 Lean 与 Mathlib 两项自检后才报告就绪。模型派单与任务进度可在 Web 查看。
+  Host 接受 Lean 与 Mathlib 两项自检后，容器可接本人和其他成员的共享草稿。
+  开放派单课题的基础草稿源码可能在其他成员的机器上编译。
 - 无 Docker 时，Linux 机器需具备可用的 bwrap、systemd 用户资源限制、匹配的 Lean 与 Mathlib。
   在受信任的 Engine 检出运行 `python3 scripts/build_worker.py --out dist`。
   设置 `PROOFMESH_LEAN_PROJECT` 和 `PROOFMESH_WORKER_PYZ` 为项目与 dist/worker.pyz 的绝对路径，
-  然后执行 `sh install.sh verifier --direct`。Worker 在前台运行，退出终端即停止。
+  然后执行 `sh install.sh verifier --direct`。默认仅验证本人草稿。Worker 在前台运行，退出终端即停止。
   不要在普通宿主机使用容器专用的 --sandbox-external。
 - 需要单独授权时使用 `proofmesh-client login --url "$PROOFMESH_URL" --role draft_verifier --token-out ~/.config/proofmesh/verifier.token`。
-  受信任的团队验证需要单独的管理员授权、适用的准入策略及匹配的 Worker，不会因全选而启用。
+  正式验证需管理员手动授予 `trusted_verifier` 并配置可信 Worker。安装脚本的两种方式都只接草稿。
 
 ## DEV 预发测试
 

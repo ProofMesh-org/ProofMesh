@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -293,6 +294,8 @@ def run(args, stack):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"))
         stack.callback(proxy.terminate)
         project = f"pm-{root.parent.name}-{root.name}"
+        if len(project) > 63:
+            project = "pm-" + uuid.uuid5(uuid.NAMESPACE_URL, project).hex
         compose = root / "compose.yml"
     dc = ["docker", "compose", "-p", project, "-f", str(compose)]
     environment = dict(os.environ, PROOFMESH_URL=origin, PROOFMESH_TOKEN=verifier)

@@ -5,11 +5,11 @@
 
 本文说明怎样构建和发布镜像，以及怎样把发布产物交接给 Worker 与 Host 运维。
 
-## Client v3 个人验证镜像
+## Client v3 参与者验证镜像
 
 [Participant v3](../.github/workflows/participant-v3.yml) 在原生 amd64 和 arm64 上复用已发布的
 Lean 4.36 和 Mathlib 层，叠加本次构建的独立 Worker。两种架构都要通过 Rust Host、PostgreSQL、
-Docker Compose 与真实 Lean 的正反例验收。PR 只验收，不能发布。
+Docker Compose 与真实 Lean 的正反例验收。测试分别验证本人草稿和其他成员的开放课题草稿，并确认无任务关联的他人草稿和正式作业不会被领取。PR 只验收，不能发布。
 
 ### DEV 测试通道
 
