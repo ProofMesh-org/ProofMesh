@@ -16,25 +16,9 @@ its old shape, so the ordered list below is the only way to move it forward.
 Writing a migration
 -------------------
 
-Because a fresh schema already has the current base DDL, **every migration must
-be re-runnable against the current shape**. PostgreSQL makes that cheap::
-
-    Migration(1, "drop-legacy-github-requests", sql='''
-        DROP TABLE IF EXISTS github_requests;
-    '''),
-    Migration(2, "drop-legacy-github-columns", sql='''
-        ALTER TABLE IF EXISTS github_policy DROP COLUMN IF EXISTS legacy_deadline;
-        ALTER TABLE IF EXISTS github_members DROP COLUMN IF EXISTS legacy_blocked;
-    '''),
-    Migration(3, "verifier-hardware", sql='''
-        ALTER TABLE IF EXISTS verifier_workers ADD COLUMN IF NOT EXISTS hardware JSONB;
-        ALTER TABLE IF EXISTS verifier_workers ADD COLUMN IF NOT EXISTS hardware_at DOUBLE PRECISION;
-    '''),
-
-The same statements are harmless on a freshly created schema (nothing to drop,
-column already present) and are the actual change on an old one. Prefer plain DDL;
-use ``apply=`` only when the change needs Python (for example a data backfill that
-must read and rewrite rows inside the same transaction).
+Add a versioned SQL file and an ordered entry in the schema SQL manifest.
+Because a fresh schema already has the current base DDL, every migration must
+be re-runnable against the current shape.
 
 Migration SQL is *native PostgreSQL*: it is handed to the server verbatim and does
 **not** pass through the service layer's ``translate_sql``. The ``?`` placeholder
@@ -91,22 +75,20 @@ import hashlib
 import time
 from typing import Any, Callable
 
-from .schema.metadata import DDL as _METADATA_DDL, MIGRATION_TABLE, SETTINGS_SQL
+from .schema._source import MANIFEST, read_sql
+from .schema.metadata import MIGRATION_TABLE, SETTINGS_SQL
 
 #: Version recorded when the base DDL is in place. Migrations start at 1.
-BASELINE_VERSION = 0
-BASELINE_NAME = "base-ddl"
+BASELINE_VERSION = MANIFEST["baseline"]["version"]
+BASELINE_NAME = MANIFEST["baseline"]["name"]
 #: The baseline follows the current base DDL, so it has no stable fingerprint.
-BASELINE_CHECKSUM = ""
+BASELINE_CHECKSUM = MANIFEST["baseline"]["checksum"]
 
-#: Idempotent DDL for the version table itself, taken from the bootstrap schema so
-#: ``schema.SCHEMA`` stays the single description of every table this build creates.
-MIGRATION_TABLE_SQL = _METADATA_DDL[0]
+#: Idempotent DDL for the version table, shared with the base schema.
+MIGRATION_TABLE_SQL = read_sql(MANIFEST["migration_table_sql"])
 
 #: Idempotent in-place upgrade for a version table created before checksums existed.
-MIGRATION_TABLE_UPGRADE_SQL = (
-    f"ALTER TABLE IF EXISTS {MIGRATION_TABLE} "
-    "ADD COLUMN IF NOT EXISTS checksum TEXT NOT NULL DEFAULT '';")
+MIGRATION_TABLE_UPGRADE_SQL = read_sql(MANIFEST["migration_table_upgrade_sql"])
 
 #: Column added by :data:`MIGRATION_TABLE_UPGRADE_SQL`.
 CHECKSUM_COLUMN_DEFAULT = ""
@@ -150,89 +132,19 @@ class Migration:
             self.apply(conn)
 
 
+def _read_manifest_migration(entry) -> Migration:
+    migration = Migration(entry["version"], entry["name"], sql=read_sql(entry["sql"]))
+    if migration.checksum() != entry["checksum"]:
+        raise MigrationDriftError(f"SQL source checksum mismatch for migration {migration.version} ({migration.name})")
+    return migration
+
+
 #: Ordered list of migrations this build knows about.
 #:
 #: Every entry must be strictly idempotent against the current base DDL so a fresh
 #: schema stays unchanged when replaying the migration list.
-MIGRATIONS: tuple[Migration, ...] = (
-    Migration(
-        1,
-        "verifier-hot-partial-indexes",
-        sql="""
-CREATE INDEX IF NOT EXISTS vjobs_queued_claim
-    ON verification_jobs(backend,priority DESC,created_at,seq)
-    WHERE status='QUEUED';
-CREATE INDEX IF NOT EXISTS vjobs_queued_expires
-    ON verification_jobs(expires_at)
-    WHERE status='QUEUED' AND expires_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS certificate_jobs_queued_claim
-    ON certificate_jobs(baseline_id,created_at,task_id)
-    WHERE status='QUEUED';
-CREATE INDEX IF NOT EXISTS certificate_jobs_claimed_lease
-    ON certificate_jobs(lease_expires_at)
-    WHERE status='CLAIMED';
-CREATE INDEX IF NOT EXISTS module_build_jobs_queued_claim
-    ON module_build_jobs(backend,created_at,seq)
-    WHERE status='QUEUED';
-CREATE INDEX IF NOT EXISTS module_build_jobs_claimed_lease
-    ON module_build_jobs(lease_expires_at)
-    WHERE status='CLAIMED';
-""",
-    ),
-#: The admission contract reshaping: the verifier admission tiers became
-#: basic/heavy (the image digest column went away with the image whitelist),
-#: and admission moved to one-time Host-issued challenges.
-    Migration(2, "verifier-admission-tiers", sql="""
-        ALTER TABLE IF EXISTS verifier_admissions DROP CONSTRAINT IF EXISTS verifier_admissions_tier_check;
-        UPDATE verifier_admissions SET tier='basic' WHERE tier='shared';
-        UPDATE verifier_admissions SET tier='heavy' WHERE tier='advanced';
-        ALTER TABLE IF EXISTS verifier_admissions DROP COLUMN IF EXISTS image;
-        ALTER TABLE IF EXISTS verifier_admissions
-            ADD CONSTRAINT verifier_admissions_tier_check CHECK (tier IN ('basic','heavy'));
-    """),
-    Migration(3, "verifier-admission-challenges", sql="""
-        CREATE TABLE IF NOT EXISTS verifier_admission_challenges (
-            challenge_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, member_id TEXT NOT NULL,
-            worker_id TEXT NOT NULL, baseline_id TEXT NOT NULL,
-            tier TEXT NOT NULL CHECK(tier IN ('basic','heavy')), probe TEXT NOT NULL,
-            expires_at DOUBLE PRECISION NOT NULL, consumed_at DOUBLE PRECISION
-        );
-        CREATE INDEX IF NOT EXISTS verifier_admission_challenge_expiry
-            ON verifier_admission_challenges(expires_at);
-    """),
-    Migration(4, "runtime-settings", sql=SETTINGS_SQL),
-    Migration(5, "exploration-attribution", sql="""
-        ALTER TABLE exploration_events ADD COLUMN IF NOT EXISTS model_id TEXT NOT NULL DEFAULT 'unknown';
-        ALTER TABLE exploration_events ADD COLUMN IF NOT EXISTS harness TEXT NOT NULL DEFAULT 'unknown';
-        CREATE INDEX IF NOT EXISTS exploration_claim_attribution
-            ON exploration_events(work_id,epoch) WHERE kind='claimed';
-    """),
-    Migration(6, "bootstrap-data-repair", sql="""
-        INSERT INTO verifier_worker_owners(worker_id,member_id)
-            SELECT worker_id,member_id FROM verifier_workers ON CONFLICT DO NOTHING;
-        UPDATE replan_proposals SET status='SUPERSEDED'
-            WHERE status='PENDING' AND EXISTS (
-                SELECT 1 FROM nodes n WHERE n.node_id=replan_proposals.target_node_id
-                AND (n.status='PRUNED' OR n.version!=replan_proposals.target_version)
-            );
-        INSERT INTO contribution_sessions(task_id,node_id,node_version,lease_epoch,
-            agent_id,member_key,model_id,model_family,harness,harness_version,started_at,last_activity_at)
-        SELECT n.task_id,n.node_id,n.version,n.lease_epoch,n.claimed_by,
-            btrim(split_part(n.claimed_by, ':', 1)),COALESCE(n.model_id,'unknown'),
-            COALESCE(NULLIF(n.model_family,''),'unknown'),COALESCE(NULLIF(n.harness,''),'unknown'),
-            COALESCE(NULLIF(n.harness_version,''),'unknown'),
-            LEAST(EXTRACT(EPOCH FROM clock_timestamp()),n.lease_expires_at),
-            LEAST(EXTRACT(EPOCH FROM clock_timestamp()),n.lease_expires_at)
-        FROM nodes n
-        WHERE n.status='LEASED' AND n.claimed_by IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM contribution_sessions s WHERE s.node_id=n.node_id
-              AND s.lease_epoch=n.lease_epoch AND s.outcome='ACTIVE'
-        );
-    """),
-    Migration(7, "verifier-hardware", sql="""
-        ALTER TABLE IF EXISTS verifier_workers ADD COLUMN IF NOT EXISTS hardware JSONB;
-        ALTER TABLE IF EXISTS verifier_workers ADD COLUMN IF NOT EXISTS hardware_at DOUBLE PRECISION;
-    """),
+MIGRATIONS: tuple[Migration, ...] = tuple(
+    _read_manifest_migration(entry) for entry in MANIFEST["migrations"]
 )
 
 

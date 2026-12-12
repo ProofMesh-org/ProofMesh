@@ -23,7 +23,7 @@ pm-host  (composition root: config, pool wiring, DI, graceful shutdown)
 ## Verification Commands
 
 ```bash
-python3 scripts/export_pg_schema_bundle.py --check
+cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle | cmp - rust/crates/pm-data/src/schema_bundle.json
 cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
 cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
@@ -48,18 +48,34 @@ Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test laye
 
 ## Schema Migrations
 
-`pm-host` embeds a JSON snapshot of the Python PostgreSQL schema and ordered
-migrations at compile time (`crates/pm-data/src/schema_bundle.json`). The file
-is generated from `proofmesh/schema`, `proofmesh/broadcasts`,
-`proofmesh/pg.py`, `proofmesh/db.py` and `proofmesh/migrations.py`; never edit
-it by hand. After changing any of those sources, run:
+The ordered manifest is `proofmesh/schema/sql/manifest.json`. Its UTF-8 SQL
+resources supply both the embedded Rust bundle and the legacy Python readers.
+`base_schema` lists the helper functions, table/index fragments, broadcasts and
+triggers in execution order. Each published migration has a version, name, SQL
+path and SHA-256 fingerprint over `name + NUL + sql`. Preserve its bytes,
+including whitespace. Append a new migration and update the current base DDL
+when changing the schema. A fresh database receives both, so migrations must be
+idempotent on the current layout.
+
+From the repository root, regenerate the committed artifact with the standalone
+Rust exporter. It builds without Python, PostgreSQL or the generated artifact:
 
 ```bash
-python3 scripts/export_pg_schema_bundle.py
+bundle=rust/crates/pm-data/src/schema_bundle.json
+cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle > "$bundle.new" && mv "$bundle.new" "$bundle"
 ```
 
-CI runs `python3 scripts/export_pg_schema_bundle.py --check` and fails when the
-committed bundle is stale.
+CI compares two independent invocations byte-for-byte with each other and the
+committed result. `pm-host` embeds that artifact at compile time; a deployed
+binary needs only its PostgreSQL connection to migrate. Python's `ProofMeshDB`
+continues to own its transaction, pool, adapters and submission recovery. Its
+bootstrap and the SQLite importer read the same packaged SQL. Goldbach and
+broadcast business logic, including their data queries, retain their existing
+entry points. The Python migration executor still verifies recorded checksums
+and handles legacy adoption. The Rust migration executor remains in `pm-data`.
+
+The [PostgreSQL 16 compatibility matrix](../docs/pg-migration-evidence.md) records the
+release checks, cancellation, concurrent startup and schema backup restore.
 
 Normal `pm-host` startup **does not** run migrations. Apply them explicitly
 before switching a deployment to the new binary:
@@ -137,3 +153,9 @@ Run `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin image-
 ### Verify the image recipe
 
 From the repository root run `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier --json`. The ten checks use the Dockerfile text and need no Docker daemon. Exit codes are 0 for a passing recipe, 1 for failed checks and 2 for unreadable input or invalid arguments. The default path is relative to the repository root. The JSON output uses compact formatting. Human-readable output and parsed JSON match the Python reference on the current recipe and fixtures with a missing checksum command or wrong user. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools` to exercise all ten negative cases and the layer checks.
+
+### Host contract check
+
+Run `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-contract -- --base-url http://127.0.0.1:8000` with `PROOFMESH_CONTRACT_MEMBER_TOKEN` and `PROOFMESH_CONTRACT_VERIFIER_TOKEN` set to distinct fixture credentials. The synchronous library API is `pm_tools::host_contract::check_host_contract(base, member, verifier)`. Invalid URLs or missing credentials fail before network access.
+
+Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task on both public and member views. Success writes `PASS ProofMesh Host contract (6 endpoints)` to stdout and exits 0. Contract failures write `FAIL` and the failing check to stderr and exit 1. CLI usage errors exit 2. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test host_contract` to exercise the loopback fixture. Set `PM_HOST_REFERENCE_PYTHON` to a Python executable to check the same requests and expected results against the Python reference.

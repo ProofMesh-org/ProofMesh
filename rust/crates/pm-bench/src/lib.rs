@@ -4,7 +4,7 @@
 //! layer and no database driver. `read_load` drives concurrent GETs against the
 //! six phase-one read routes and reports qps / p50 / p95 / p99 per route; the
 //! parity harness (next slice) reuses the route table and response-shape checks
-//! pinned by `scripts/check_host_contract.py` (#326).
+//! pinned by the `check-host-contract` tool (#326).
 //!
 //! @author 署名：406464 — 大肥鱼 @ DeepSeek Harness
 
@@ -20,7 +20,7 @@ pub struct RouteSpec {
 }
 
 /// The six phase-one hot read routes (#312 Phase 1); contract source:
-/// `scripts/check_host_contract.py`.
+/// the `check-host-contract` tool.
 pub const READ_ROUTES: &[RouteSpec] = &[
     RouteSpec {
         path: "/api/health",

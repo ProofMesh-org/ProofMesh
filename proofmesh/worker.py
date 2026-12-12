@@ -42,7 +42,7 @@ from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, AdmissionP
                        _sandbox_timeouts, admission_probe, apply_execution_class, compile_lease, lean_overlays,
                        local_toolchain)
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
-from .verifier_inventory import local_environment_id, local_inventory, project_inventory
+from .verifier_inventory import inventory_environment_id, local_environment_id, local_inventory, project_inventory
 from .verifier_modules import (BUILD_REF, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, inventory_pages)
 from .worker_protocol import JOB_CLASSES, MEMORY_TIERS, worker_identity, worker_job_classes
 from .worker_version import WORKER_PROTOCOL, WORKER_VERSION
@@ -416,6 +416,7 @@ class VerifierWorker:
             try:
                 inventory = local_inventory(self.verifier)
                 capabilities.update(inventory)
+                capabilities["local_environment_id"] = inventory_environment_id(inventory)
                 if self.tier == "heavy":
                     # The single-container model has one local inventory.  The L2
                     # fields mirror it so the current pool matching keeps working;
@@ -428,12 +429,6 @@ class VerifierWorker:
                         capabilities["selfcheck_l2_mathlib_available"] = bool(inventory.get("mathlib_available"))
             except (OSError, subprocess.SubprocessError, ValueError):
                 LOG.warning("Could not scan the verifier project for extension modules")
-            try:
-                identity = environment_identity(self.verifier)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                identity = None
-            if identity:
-                capabilities["local_environment_id"] = identity
         if policy is not None:
             capabilities["modules_baseline_id"] = policy.baseline_id
             if self.tier == "heavy":
@@ -661,6 +656,8 @@ class VerifierWorker:
 
     def _execute(self, job):
         with ExitStack() as stack:
+            if job["backend"] == "lean":
+                stack.enter_context(self.verifier.workspace_reader())
             paths, image_id = self._job_overlays(job, stack)
             stack.enter_context(lean_overlays(paths, image_id))
             fingerprint = job.get("environment_fingerprint")
@@ -842,12 +839,13 @@ class VerifierWorker:
             if self.tier == "heavy":
                 environments["L2"] = None
         # One inventory scan per round; every probe is stamped with the same identity.
-        try:
-            identity = environment_identity(self.verifier)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            identity = None
-        checks = {path: self._check_compiler(path, environment, identity)
-                  for path, environment in environments.items()}
+        with self.verifier.workspace_reader():
+            try:
+                identity = environment_identity(self.verifier)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                identity = None
+            checks = {path: self._check_compiler(path, environment, identity)
+                      for path, environment in environments.items()}
         with self._lock:
             self._selfcheck_result = dict(id=challenge["id"] if challenge else uuid.uuid4().hex, checks=checks)
         self._heartbeat()
@@ -1177,6 +1175,7 @@ class VerifierWorker:
             if goldbach.digest(job["source"].encode("utf-8")) != job["source_sha256"]:
                 raise ValueError("certificate source digest does not match the job")
             with ExitStack() as stack:
+                stack.enter_context(self.verifier.workspace_reader())
                 paths, _ = self._job_overlays({**job, "kind": "L1"}, stack, certificate=True)
                 result = goldbach.certificate(self.verifier, job["source"], job["module"], job["statement"],
                                               job["allowed_imports"], overlays=paths)

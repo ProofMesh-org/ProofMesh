@@ -13,3 +13,10 @@ serde_json.workspace = true
 regex = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tempfile = "3"
+zip = { version = "4", default-features = false }
+wait-timeout = "0.2"
+getrandom.workspace = true
+hex.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["process"] }
+reqwest = { workspace = true, features = ["blocking", "json"] }

@@ -5,3 +5,5 @@
 ### 发布参与者 Docker Verifier
 
 按[参与者镜像发布流程](IMAGE_RELEASE.md#发布参与者的一键安装镜像)发布 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`，并确认 `verify-anonymous` 作业通过。参与者安装向导使用该标签，镜像内含 Worker、Lean 和预编译库。Host 安装端点还需提供支持 Docker 模式的 Client。
+
+`participant-v1` 只能接入 Rust `pm-host` 发布线（3.0.0 起，含 `dev`）；2.14.0 旧 Python Host 会以自检字段或 Worker 版本门槛拒绝它。发布前按[版本兼容与故障定位](IMAGE_RELEASE.md#host-版本兼容)对目标 Host 做冒烟，Host 与 Worker 必须同线升级和回滚。

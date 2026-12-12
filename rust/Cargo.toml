@@ -9,6 +9,7 @@ members = [
     "crates/pm-router",
     "crates/pm-host",
     "crates/pm-bench",
+    "tools/pm-schema-bundle",
 ]
 
 [workspace.package]

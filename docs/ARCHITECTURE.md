@@ -472,5 +472,10 @@ otherwise kits are `reference_or_request_import`. Barriers are always
 `barrier_warning`. `only_importable=true` filters to modules allowed by the task
 when a task is supplied. If a large result entry is compacted to fit the page
 budget, its task-scope and verifier annotations and `reuse_mode` are preserved.
+The standalone Rust Host reads the frozen task scope from PostgreSQL. Without an authoritative
+coverage observer it returns `verifier_ready_observed=false`, `verifier_ready=false` and
+`reference_or_request_import` for kits. A task pin whose signature index is unavailable does
+not inherit signatures from the deployment index. When a compatibility upstream is configured,
+validated scoped queries for an available catalogue are forwarded for its coverage information.
 The response policy states that Lean remains the proof authority and reference
 text cannot authorize imports.
