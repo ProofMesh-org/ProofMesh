@@ -36,6 +36,11 @@ fn compare_legacy_verifier_with_the_same_lean_toolchain() {
             "LEAN_DIAG",
         ),
         (
+            "theorem goal : True := by exact unknownToken",
+            "theorem goal : True",
+            "LEAN_DIAG",
+        ),
+        (
             "theorem goal : True := by exact (",
             "theorem goal : True",
             "LEAN_DIAG",
