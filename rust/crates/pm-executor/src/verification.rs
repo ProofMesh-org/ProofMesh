@@ -106,14 +106,86 @@ fn mask_placeholders(source: &str) -> String {
     String::from_utf8(text).expect("only ASCII bytes replaced")
 }
 
+#[derive(Clone, Copy)]
+enum Check<'a> {
+    Strict,
+    Template,
+    Axioms(&'a str),
+    Environment,
+}
+
 impl Verifier<'_> {
+    /// Compile a fixed environment probe. A successful measurement is not an admission grant.
+    pub fn check_environment(
+        &self,
+        imports: &[&str],
+        stop: &AtomicBool,
+    ) -> Result<String, ExecutionClass> {
+        if imports.is_empty() || imports.len() > 1024 {
+            return Err(ExecutionClass::EnvFault);
+        }
+        let mut source = String::new();
+        let mut allowed = BTreeSet::new();
+        for name in imports {
+            if !name.is_ascii() || !probe::valid_declaration(name) || name.len() > 1024 {
+                return Err(ExecutionClass::EnvFault);
+            }
+            source.push_str(&format!("import {name}\n"));
+            allowed.insert((*name).to_owned());
+        }
+        source.push_str("theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide");
+        let result = self.check(
+            &Module {
+                source: &source,
+                signatures: &["theorem proofMeshSelfcheck : 1 + 1 = 2"],
+                allowed_imports: &allowed,
+                target_module: None,
+            },
+            stop,
+            Check::Environment,
+        );
+        if result.ok {
+            Ok(self
+                .baseline
+                .lean_toolchain
+                .trim_start_matches("leanprover/lean4:v")
+                .into())
+        } else {
+            Err(match result.execution_class {
+                Some(ExecutionClass::ResourceLimit) => ExecutionClass::ResourceLimit,
+                Some(ExecutionClass::Transport) => ExecutionClass::Transport,
+                _ => ExecutionClass::EnvFault,
+            })
+        }
+    }
+
+    /// Independent AXIOMS lane. Require a visible local theorem, never just an imported name.
+    pub fn check_axioms(
+        &self,
+        source: &str,
+        target: &str,
+        allowed_imports: &BTreeSet<String>,
+        stop: &AtomicBool,
+    ) -> Verdict {
+        self.check(
+            &Module {
+                source,
+                signatures: &[],
+                allowed_imports,
+                target_module: Some(target),
+            },
+            stop,
+            Check::Axioms(target),
+        )
+    }
+
     /// Run once and require independent axiom evidence for every frozen theorem.
     pub fn verify(&self, module: &Module<'_>, stop: &AtomicBool) -> Verdict {
-        self.check(module, stop, false)
+        self.check(module, stop, Check::Strict)
     }
 
     pub fn verify_template(&self, module: &Module<'_>, stop: &AtomicBool) -> TemplateResult {
-        let r = self.check(module, stop, true);
+        let r = self.check(module, stop, Check::Template);
         TemplateResult {
             elaborated: r.ok,
             compiler_checked: r.compiler_checked,
@@ -124,7 +196,8 @@ impl Verifier<'_> {
         }
     }
 
-    fn check(&self, module: &Module<'_>, stop: &AtomicBool, template: bool) -> Verdict {
+    fn check(&self, module: &Module<'_>, stop: &AtomicBool, mode: Check<'_>) -> Verdict {
+        let template = matches!(mode, Check::Template);
         use ExecutionClass::*;
         let start = Instant::now();
         let finish =
@@ -146,7 +219,7 @@ impl Verifier<'_> {
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
         }
-        if module.signatures.is_empty()
+        if (module.signatures.is_empty() && !matches!(mode, Check::Axioms(_)))
             || module.signatures.len() > 128
             || module.signatures.iter().any(|s| s.len() > 16384)
         {
@@ -175,7 +248,9 @@ impl Verifier<'_> {
                 "global simp normalization requires the legacy executor",
             );
         }
-        let issues = if template {
+        let issues = if matches!(mode, Check::Environment) {
+            Vec::new()
+        } else if template {
             strict_lean_tokens(&mask_placeholders(module.source))
         } else {
             strict_lean_tokens(module.source)
@@ -213,6 +288,29 @@ impl Verifier<'_> {
         }
         let mut names = BTreeSet::new();
         let mut targets = Vec::new();
+        if let Check::Axioms(target) = mode {
+            if !probe::valid_declaration(target) {
+                return finish(false, false, Some(EnvFault), "invalid audit target");
+            }
+            if visible
+                .lines()
+                .filter(|line| {
+                    line.trim_start()
+                        .strip_prefix("theorem ")
+                        .is_some_and(|rest| rest.split_whitespace().next() == Some(target))
+                })
+                .count()
+                != 1
+            {
+                return finish(
+                    false,
+                    false,
+                    Some(LeanDiag),
+                    "expected exactly one local audit declaration",
+                );
+            }
+            targets.push(target);
+        }
         for signature in module.signatures {
             if !signature
                 .strip_prefix("theorem ")

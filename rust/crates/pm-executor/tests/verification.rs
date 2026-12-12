@@ -199,7 +199,14 @@ fn real_compilers_and_concurrent_cold_build() {
 from proofmesh.verifier import Verifier
 v=Verifier('lean', lean_bin=sys.argv[1],project_dir=sys.argv[2],l1_sandbox='none',unsafe_host_l1=True)
 s,sig=sys.argv[3:]
-if sig:
+if sig=='environment':
+ errors,compiled,version=v.check_environment(imports=('Fixture',))
+ assert not errors and compiled
+ print(version)
+elif sig=='axioms':
+ r=v.check_axioms(s,'one',allowed_imports=())
+ print(int(r.ok),int(r.guard_ok),int(r.compiler_checked),r.execution_class or 'OK')
+elif sig:
  r=v.verify(s,sig.removeprefix("draft:"),allowed_imports=("Fixture",),allow_sorry=sig.startswith("draft:"))
  print(int(r.ok),int(r.guard_ok),int(r.compiler_checked),r.execution_class or 'OK',re.sub(r'\S+/Proof\.lean:', '<stdin>:', r.lean_error_digest))
 else:
@@ -219,6 +226,36 @@ else:
         target_module: None,
     };
     assert_eq!(old(imported.source, imported.signatures[0]), "1 1 1 OK");
+    assert_eq!(
+        v.check_environment(&["Fixture"], &stop).unwrap(),
+        old("", "environment")
+    );
+    assert_eq!(
+        v.check_environment(&["Fixture\n#eval 1"], &stop),
+        Err(EnvFault)
+    );
+    assert_eq!(
+        v.check_environment(&["AbsentFixture"], &stop),
+        Err(EnvFault)
+    );
+    for source in [
+        GOOD,
+        "theorem one : True := by sorry",
+        "theorem one : False := by trivial",
+    ] {
+        let r = v.check_axioms(source, "one", &BTreeSet::new(), &stop);
+        assert_eq!(
+            format!(
+                "{} {} {} {}",
+                r.ok as u8,
+                r.guard_ok as u8,
+                r.compiler_checked as u8,
+                r.execution_class.map_or("OK", |c| c.as_str())
+            ),
+            old(source, "axioms")
+        );
+    }
+    assert!(!v.check_axioms(imported.source, "one", &imports, &stop).ok);
     for (ty, proof) in [
         ("True", "trivial"),
         ("False", "trivial"),
