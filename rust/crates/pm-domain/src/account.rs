@@ -406,6 +406,20 @@ pub struct DeviceActivateSpec {
     pub name: String,
 }
 
+/// One device row for the single-transaction activation
+/// (`AccountAdminRepository::activate_github_devices`, issue #648 review).
+/// The service derives `token_hash` (only the digest reaches storage) and
+/// `purge_sibling` — the opposite same-name verifier role to raw-delete
+/// before the upsert (`device_auth.activate_devices` mutual exclusion);
+/// non-verifier roles carry `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubDeviceActivation {
+    pub name: String,
+    pub role: String,
+    pub token_hash: String,
+    pub purge_sibling: Option<String>,
+}
+
 /// One issued device credential, the value of `issued[role]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuedDevice {
@@ -418,7 +432,10 @@ pub struct IssuedDevice {
 ///
 /// The Python `account()` also reports `work`/`verifier_history`/`verifier_mode`;
 /// those belong to the full account surface of the web-flow cut and are not part
-/// of the device-flow contract consumed by the client installer.
+/// of the device-flow contract consumed by the client installer. Verified
+/// against the ProofMesh-client tree for the #648 review: the client reads
+/// `verifier_mode` only from the live/pool endpoints, never from this reply,
+/// so the device-flow cut does not need the two fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubAccountRead {
     pub github_id: i64,

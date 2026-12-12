@@ -182,6 +182,21 @@ pub trait AccountAdminRepository: Send + Sync {
         role: &str,
         now: f64,
     ) -> Result<(), DataError>;
+    /// Single-transaction device activation (`device_auth.activate_devices`,
+    /// issue #648 review): one write transaction atomically locks and
+    /// consumes the single-use setup session, purges the opposite same-name
+    /// verifier device, fences replaced tokens (`FOR UPDATE` on the old row),
+    /// upserts the devices and writes the audit rows — all committed or all
+    /// rolled back. A failed request neither consumes the session nor leaves
+    /// half-enrolled devices behind, and a concurrent replay of the same
+    /// one-shot bearer finds the session gone.
+    async fn activate_github_devices(
+        &self,
+        session_hash: &str,
+        member_id: &str,
+        activations: &[GithubDeviceActivation],
+        now: f64,
+    ) -> Result<(), DataError>;
     /// Pending binding request of a GitHub user (`github_requests.member_id`),
     /// reported as `pending` by the account read segment.
     async fn github_request_member(&self, github_id: i64) -> Result<Option<String>, DataError>;
@@ -1596,6 +1611,106 @@ impl AccountAdminRepository for PgRepositories {
                  WHERE issuer_hash = $1",
             )
             .bind(&issuer_hash)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn activate_github_devices(
+        &self,
+        session_hash: &str,
+        member_id: &str,
+        activations: &[GithubDeviceActivation],
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        // Lock and consume the single-use setup session inside this
+        // transaction (issue #648 review: one-shot token replay). A second
+        // concurrent activate for the same bearer blocks on the row lock and
+        // then finds the session gone; an expired or unknown session fails
+        // here without touching any device row.
+        let session: Option<(i64,)> = sqlx::query_as(
+            "SELECT github_id FROM github_sessions \
+             WHERE session_hash = $1 AND expires_at > $2 FOR UPDATE",
+        )
+        .bind(session_hash)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((github_id,)) = session else {
+            // Drop-rollback: no device row was touched.
+            return Err(DataError::InvalidGitHubSession);
+        };
+        sqlx::query("DELETE FROM github_sessions WHERE session_hash = $1")
+            .bind(session_hash)
+            .execute(&mut *tx)
+            .await?;
+        for activation in activations {
+            if let Some(sibling) = &activation.purge_sibling {
+                // Python: raw DELETE of the opposite same-name verifier row —
+                // no issuer release, no audit entry.
+                sqlx::query(
+                    "DELETE FROM github_devices WHERE github_id = $1 AND name = $2 AND role = $3",
+                )
+                .bind(github_id)
+                .bind(&activation.name)
+                .bind(sibling)
+                .execute(&mut *tx)
+                .await?;
+            }
+            // Fence Prover work from the token being replaced. FOR UPDATE on
+            // the old row serializes two replacements of the same device and
+            // closes the attach_prover zombie-session race across the gap
+            // between release and upsert (issue #648 review).
+            let old: Option<(String,)> = sqlx::query_as(
+                "SELECT token_hash FROM github_devices \
+                 WHERE github_id = $1 AND name = $2 AND role = $3 FOR UPDATE",
+            )
+            .bind(github_id)
+            .bind(&activation.name)
+            .bind(&activation.role)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((issuer_hash,)) = old {
+                let agent_rows =
+                    sqlx::query("SELECT agent_id FROM prover_instances WHERE issuer_hash = $1")
+                        .bind(&issuer_hash)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                for r in agent_rows {
+                    let agent_id: String = r.try_get("agent_id")?;
+                    release_prover_agent_tx(&mut tx, &agent_id, now).await?;
+                }
+                sqlx::query(
+                    "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
+                     WHERE issuer_hash = $1",
+                )
+                .bind(&issuer_hash)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query(concat!(
+                "INSERT INTO github_devices(github_id, name, role, token_hash) ",
+                "VALUES($1, $2, $3, $4) ",
+                "ON CONFLICT(github_id, name, role) DO UPDATE SET token_hash = excluded.token_hash",
+            ))
+            .bind(github_id)
+            .bind(&activation.name)
+            .bind(&activation.role)
+            .bind(&activation.token_hash)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO github_audit(actor, action, github_id, member_id, at) \
+                 VALUES($1, $2, $3, $4, $5)",
+            )
+            .bind(member_id)
+            .bind("authorize_device")
+            .bind(github_id)
+            .bind(member_id)
+            .bind(now)
             .execute(&mut *tx)
             .await?;
         }

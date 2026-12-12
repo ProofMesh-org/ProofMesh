@@ -285,6 +285,118 @@ async fn exercise_account_admin(config: PgPoolConfig) {
         .await
         .unwrap();
 
+    // 5d. Single-transaction activation (issue #648 review): the one-use
+    // setup session is consumed inside the activation transaction, the
+    // mutually-exclusive verifier sibling is purged, devices upsert and
+    // audit rows are written together — and a replay of the consumed bearer
+    // fails without touching any device row.
+    repo.create_github_device(4242, "gpu3", "draft_verifier", "dev_tok_draft3")
+        .await
+        .unwrap();
+    repo.create_github_session("gh_sess_activate", 4242, "euler-gh", 3100.0, 4000.0)
+        .await
+        .unwrap();
+    repo.activate_github_devices(
+        "gh_sess_activate",
+        "Ada",
+        &[
+            GithubDeviceActivation {
+                name: "laptop".into(),
+                role: "prover".into(),
+                token_hash: "dev_tok_new".into(),
+                purge_sibling: None,
+            },
+            GithubDeviceActivation {
+                name: "gpu3".into(),
+                role: "trusted_verifier".into(),
+                token_hash: "dev_tok_tv".into(),
+                purge_sibling: Some("draft_verifier".into()),
+            },
+        ],
+        3200.0,
+    )
+    .await
+    .unwrap();
+    // The single-use session is gone.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM github_sessions WHERE session_hash = 'gh_sess_activate'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        0
+    );
+    // The pre-existing laptop/prover row rotated its token in place.
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT token_hash FROM github_devices \
+             WHERE github_id = 4242 AND name = 'laptop' AND role = 'prover'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        "dev_tok_new"
+    );
+    // The mutually-exclusive draft_verifier sibling was purged, the new
+    // trusted_verifier row landed.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM github_devices \
+             WHERE github_id = 4242 AND name = 'gpu3' AND role = 'draft_verifier'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT token_hash FROM github_devices \
+             WHERE github_id = 4242 AND name = 'gpu3' AND role = 'trusted_verifier'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        "dev_tok_tv"
+    );
+    // One audit row per activated device.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM github_audit \
+             WHERE action = 'authorize_device' AND member_id = 'Ada' AND github_id = 4242",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        2
+    );
+    // Replay of the consumed bearer: fails closed, writes nothing.
+    let err = repo
+        .activate_github_devices(
+            "gh_sess_activate",
+            "Ada",
+            &[GithubDeviceActivation {
+                name: "replay".into(),
+                role: "prover".into(),
+                token_hash: "dev_tok_replay".into(),
+                purge_sibling: None,
+            }],
+            3300.0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DataError::InvalidGitHubSession));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM github_devices WHERE github_id = 4242 AND name = 'replay'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        0
+    );
+
     sqlx::query(
         "INSERT INTO github_requests(github_id, login, member_id, credential_hash, requested_at, request_id, roles) \
          VALUES(4343, 'pending-gh', 'Pending', 'cred', 1000.0, 'req_1', '[]')",

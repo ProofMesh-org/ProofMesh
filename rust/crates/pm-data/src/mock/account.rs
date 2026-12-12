@@ -792,6 +792,97 @@ impl AccountAdminRepository for MockAccountRepo {
         Ok(())
     }
 
+    async fn activate_github_devices(
+        &self,
+        session_hash: &str,
+        member_id: &str,
+        activations: &[GithubDeviceActivation],
+        now: f64,
+    ) -> Result<(), DataError> {
+        // Mirrors the PG single-transaction contract: consume the single-use
+        // session first (expired or replayed bearers fail without touching
+        // device rows), then purge/release/upsert/audit per activation under
+        // one lock — the mock has no partial-commit window.
+        let mut state = self.state.write().expect("mock account lock");
+        let session = state
+            .github_sessions
+            .get(session_hash)
+            .filter(|s| s.expires_at > now)
+            .cloned()
+            .ok_or(DataError::InvalidGitHubSession)?;
+        state.github_sessions.remove(session_hash);
+        let github_id = session.github_id;
+        for activation in activations {
+            if let Some(sibling) = &activation.purge_sibling {
+                state.github_devices.retain(|_, d| {
+                    !(d.github_id == github_id && d.name == activation.name && d.role == *sibling)
+                });
+            }
+            let old_hash = state
+                .github_devices
+                .values()
+                .find(|d| {
+                    d.github_id == github_id
+                        && d.name == activation.name
+                        && d.role == activation.role
+                })
+                .map(|d| d.token_hash.clone());
+            if let Some(old_hash) = old_hash {
+                let agents: Vec<String> = state
+                    .prover_instances
+                    .values()
+                    .filter(|i| i.issuer_hash.as_deref() == Some(old_hash.as_str()))
+                    .map(|i| i.agent_id.clone())
+                    .collect();
+                for a in agents {
+                    release_agent_mem(&mut state, &a);
+                }
+                for inst in state.prover_instances.values_mut() {
+                    if inst.issuer_hash.as_deref() == Some(old_hash.as_str()) {
+                        inst.session_hash = None;
+                        inst.issuer_hash = None;
+                    }
+                }
+            }
+            let existing = state
+                .github_devices
+                .iter()
+                .find(|(_, d)| {
+                    d.github_id == github_id
+                        && d.name == activation.name
+                        && d.role == activation.role
+                })
+                .map(|(id, _)| *id);
+            if let Some(id) = existing {
+                if let Some(row) = state.github_devices.get_mut(&id) {
+                    row.token_hash = activation.token_hash.clone();
+                }
+            } else {
+                let id = state.github_devices.keys().max().map_or(1, |key| *key + 1);
+                state.github_devices.insert(
+                    id,
+                    MockGitHubDeviceRow {
+                        id,
+                        github_id,
+                        name: activation.name.clone(),
+                        role: activation.role.clone(),
+                        token_hash: activation.token_hash.clone(),
+                    },
+                );
+            }
+            let id = (state.github_audit.len() + 1) as i64;
+            state.github_audit.push(GitHubAuditEntry {
+                id,
+                actor: member_id.to_string(),
+                action: "authorize_device".into(),
+                github_id: Some(github_id),
+                member_id: Some(member_id.to_string()),
+                at: now,
+            });
+        }
+        Ok(())
+    }
+
     async fn revoke_github_device(
         &self,
         github_id: i64,

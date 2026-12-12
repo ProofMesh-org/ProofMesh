@@ -1619,8 +1619,11 @@ pub async fn build_host_runtime(
                 config.github_client_id.as_deref(),
                 config.github_client_secret.as_deref(),
             ) {
-                (Some(client_id), Some(client_secret)) => {
-                    let client = GitHubDeviceHttpClient::new(client_id, client_secret)
+                // RFC 8628 device grant needs only the client_id; the secret
+                // is intentionally not sent outbound (issue #648 review),
+                // but both credentials must be present to enable the flow.
+                (Some(client_id), Some(_client_secret)) => {
+                    let client = GitHubDeviceHttpClient::new(client_id)
                         .map_err(|_| "cannot initialize the GitHub device-flow client")?;
                     Arc::new(HostDeviceFlowService::new(GitHubDeviceFlowService::new(
                         repositories.clone(),

@@ -7,8 +7,10 @@
 //! - `POST /auth/github/device/poll`   → 200 `{status}` or `{status:"approved", setup_token, device_token_version:1}`
 //! - `POST /auth/github/device/activate` → **201**; `{"devices":[...]}` answers the
 //!   `issued` map, the single `{"role","name"}` form answers `issued[role]` directly
-//! - `POST /auth/github/account`       → 200 read segment (empty-object body only;
-//!   the write actions belong to the web-flow cut)
+//! - `POST /auth/github/account`       → 200 read segment (empty-object body);
+//!   a non-empty body is a Python `account()` write action (revoke_device /
+//!   legacy binding / invite redemption) and is forwarded to the Python Host
+//!   fallback instead of being rejected natively (issue #648 review)
 //!
 //! device/* is anonymous + IP rate-limited (same `InviteAttempts` gate as
 //! `/api/invites/redeem`, old `server.py:1039`); activate/account carry a
@@ -19,7 +21,7 @@ use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use pm_domain::DeviceActivateSpec;
+use pm_domain::{DeviceActivateSpec, DomainError, GITHUB_SETUP_TOKEN_PREFIX};
 use serde_json::{json, Value};
 
 use crate::error::ApiError;
@@ -72,6 +74,18 @@ fn created_json<T: serde::Serialize>(value: &T) -> Response {
     }
 }
 
+/// 200 JSON with the same serialization-fault mapping as [`created_json`] —
+/// no `.expect("serializable")` panics on the request path (issue #648
+/// review, non-blocking item).
+fn ok_json<T: serde::Serialize>(value: &T) -> Response {
+    match serde_json::to_value(value) {
+        Ok(payload) => json_response(&payload),
+        Err(error) => ApiError::internal("serialize_payload")
+            .with_message(error.to_string())
+            .into_response(),
+    }
+}
+
 /// `POST /auth/github/device/start` — anonymous; stateless GitHub proxy.
 pub async fn device_start(State(state): State<AppState>, request: Request) -> Response {
     if !allow_attempt(&state, &request) {
@@ -86,7 +100,7 @@ pub async fn device_start(State(state): State<AppState>, request: Request) -> Re
         return ApiError::bad_request("expected JSON object").into_response();
     }
     match state.device_flow().device_start().await {
-        Ok(outcome) => json_response(&serde_json::to_value(&outcome).expect("serializable")),
+        Ok(outcome) => ok_json(&outcome),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -113,7 +127,7 @@ pub async fn device_poll(State(state): State<AppState>, request: Request) -> Res
         .device_poll(device_code, now_seconds())
         .await
     {
-        Ok(outcome) => json_response(&serde_json::to_value(&outcome).expect("serializable")),
+        Ok(outcome) => ok_json(&outcome),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -125,6 +139,14 @@ pub async fn device_activate(State(state): State<AppState>, request: Request) ->
         return rate_limited();
     }
     let bearer = bearer_of(&request);
+    // Python raises PermissionError("device sign-in required") before parsing
+    // the device list: an unauthenticated `{}` must answer 403, not the 400
+    // shape error (issue #648 review, non-blocking item). The service keeps
+    // its own prefix check as defense in depth.
+    if !bearer.starts_with(GITHUB_SETUP_TOKEN_PREFIX) {
+        return ApiError::from(DomainError::Forbidden("device sign-in required".into()))
+            .into_response();
+    }
     let body = match read_body_json(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
@@ -184,26 +206,43 @@ pub async fn account_read(State(state): State<AppState>, request: Request) -> Re
         return rate_limited();
     }
     let bearer = bearer_of(&request);
-    let body = match read_body_json(request).await {
-        Ok(body) => body,
-        Err(error) => return error.into_response(),
+    let (parts, body) = request.into_parts();
+    let bytes = match to_bytes(body, AUTH_JSON_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => return ApiError::payload_too_large("payload_too_large").into_response(),
     };
-    if !body.is_object() {
+    // Python: an empty body reads as `{}`.
+    let body_json: Value = if bytes.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) => return ApiError::bad_request("invalid_json").into_response(),
+        }
+    };
+    if !body_json.is_object() {
         return ApiError::bad_request("expected JSON object").into_response();
     }
     // Python `account()` treats a non-empty body as a write action
     // (revoke_device / legacy binding / invite redemption). Those belong to
-    // the web-flow cut; rejecting loudly is safer than silently ignoring a
-    // mutation the caller believes succeeded.
-    if !body.as_object().is_some_and(|object| object.is_empty()) {
-        return ApiError::bad_request("account write actions are not wired yet").into_response();
+    // the web-flow cut, so forward them to the Python Host fallback instead
+    // of answering a native 400: the native rejection blocked the legacy
+    // write path in mixed deployments and the client binding wizard (issue
+    // #648 review). A pure-native deployment has no upstream and answers the
+    // honest 404 route_not_taken_over instead.
+    if !body_json
+        .as_object()
+        .is_some_and(|object| object.is_empty())
+    {
+        let forwarded = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
+        return crate::fallback::proxy(State(state), forwarded).await;
     }
     match state
         .device_flow()
         .github_account_read(&bearer, now_seconds())
         .await
     {
-        Ok(account) => json_response(&serde_json::to_value(&account).expect("serializable")),
+        Ok(account) => ok_json(&account),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
