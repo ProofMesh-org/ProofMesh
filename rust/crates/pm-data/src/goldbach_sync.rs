@@ -1,5 +1,6 @@
 //! Persist the scheduler checkpoint on the caller's business transaction.
 pub mod catalogue;
+pub mod import;
 pub mod priority;
 use crate::DataError;
 use pm_domain::goldbach_sync::{Progress, Source, Update};
@@ -43,13 +44,21 @@ impl Checkpoint {
     /// committed without the matching cursor. No network I/O while locked.
     pub async fn commit(
         self,
-        mut tx: Transaction<'_, Postgres>,
+        tx: Transaction<'_, Postgres>,
         update: Update,
     ) -> Result<Self, DataError> {
         let progress = self
             .progress
             .advance(update)
             .ok_or_else(|| DataError::Conflict("invalid or stale sync transition".into()))?;
+        self.commit_progress(tx, progress).await
+    }
+
+    async fn commit_progress(
+        self,
+        mut tx: Transaction<'_, Postgres>,
+        progress: Progress,
+    ) -> Result<Self, DataError> {
         let payload = serde_json::to_string(&progress)
             .map_err(|_| DataError::Decode("invalid sync progress".into()))?;
         let changed = if self.version == 0 {
