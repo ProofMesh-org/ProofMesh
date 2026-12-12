@@ -356,6 +356,8 @@ def test_run_once_returns_transport_for_malformed_lean_environment_fingerprint(
         claim_worker, monkeypatch, fingerprint, job_fields, diagnostic):
     worker, responses, posts = claim_worker
     worker.verifier.backend = "lean"
+    # The wire-format test needs to reach claim even on a memory-constrained CI runner.
+    monkeypatch.setattr(worker._memory_pressure, "status", lambda: {"paused": False})
     monkeypatch.setattr(worker_module, "sample_memory", lambda: None)
     monkeypatch.setattr(worker_module, "local_inventory",
                         lambda verifier: {"toolchain": "lean-v1", "module_builds": []})
