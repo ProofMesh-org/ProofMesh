@@ -73,6 +73,34 @@ pub fn read_status(
     parse_status(&bytes)
 }
 
+/// Explicit site binding prevents a standalone CLI from choosing its own
+/// default when looking up a credential-bearing checkout.
+pub fn read_status_at(
+    executable: &Path,
+    directory: &Path,
+    site: &str,
+) -> Result<Value, StatusError> {
+    let url = reqwest::Url::parse(site).map_err(|_| StatusError::InvalidInput)?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(StatusError::InvalidInput);
+    }
+    let bytes = read_command(
+        executable,
+        directory,
+        Duration::from_secs(30),
+        &["status", "--json"],
+        MAX_OUTPUT_BYTES,
+        Some(url.as_str().trim_end_matches('/')),
+    )?;
+    parse_status(&bytes)
+}
+
 /// Only invoke the trusted CLI's public, read-only Goldbach listing command.
 pub(crate) fn read_catalogue(executable: &Path, site: &str) -> Result<Value, StatusError> {
     let directory = executable.parent().ok_or(StatusError::InvalidInput)?;

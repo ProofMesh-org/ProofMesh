@@ -320,7 +320,8 @@ async fn check_status_tool(config: &PgPoolConfig, pool: &PgPoolHandle, evidence:
     fs::write(&response, evidence["status"].to_string()).unwrap();
     let invoke = |apply: bool, expected: &str, success: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pm-host"));
-        cmd.env("PROOFMESH_DATABASE_URL", &config.dsn)
+        cmd.env("GOLDBACH_SITE", "https://synthetic.invalid/desk")
+            .env("PROOFMESH_DATABASE_URL", &config.dsn)
             .env("PROOFMESH_RUST_PG_SCHEMA", config.schema.as_ref().unwrap())
             .env_remove("PROOFMESH_DB_SCHEMA")
             .arg("--reconcile-upload")

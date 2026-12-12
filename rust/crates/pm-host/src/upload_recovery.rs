@@ -105,7 +105,7 @@ pub(super) async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
 #[cfg(unix)]
 fn read_evidence(cli: &std::path::Path, checkout: &std::path::Path) -> Option<(Value, Value)> {
-    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, time::Duration};
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
     let git = checkout.join(".git");
     if !git.symlink_metadata().ok()?.is_dir() {
         return None;
@@ -132,8 +132,8 @@ fn read_evidence(cli: &std::path::Path, checkout: &std::path::Path) -> Option<(V
         )
     };
     let requested = marker()?;
-    let status =
-        pm_host::gateway_status::read_status(cli, checkout, Duration::from_secs(30)).ok()?;
+    let site = std::env::var("GOLDBACH_SITE").ok()?;
+    let status = pm_host::gateway_status::read_status_at(cli, checkout, &site).ok()?;
     if marker()? != requested {
         return None;
     }

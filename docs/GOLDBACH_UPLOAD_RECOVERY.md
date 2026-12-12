@@ -34,13 +34,13 @@ pm-host --reconcile-upload --status-cli "$STATUS_TOOL" "$CHECKOUT" < key.json
 pm-host --reconcile-upload --status-cli "$STATUS_TOOL" "$CHECKOUT" --apply < key.json
 ```
 
-工具仅收到 `status --json`，工作目录必须是可信的独立检出目录。只读调用前后都读取 `.git/goldbach-lease.json` 的 `requested`，核对 `head`、`uploaded` 和 `submission_id`。拒绝符号链接、非常规文件和超过 1 MiB 的标记。查询限时 30 秒，标准输出和错误合计最多 1 MiB。超时、格式异常、标记变化、数据库任一版本变化时停止，不提交新记录。读取工具期间没有数据库事务。已核对完的记录不会重复查询。
+使用 `--status-cli` 时必须显式设置 `GOLDBACH_SITE` 为与租约一致的可信 HTTPS 站点，不能包含用户名、密码、查询串或片段。工具继承该站点和已有代理及证书配置，不继承数据库连接或 GitHub 凭据。工具仅收到 `status --json`，工作目录必须是可信的独立检出目录。只读调用前后都读取 `.git/goldbach-lease.json` 的 `requested`，核对 `head`、`uploaded` 和 `submission_id`。拒绝符号链接、非常规文件和超过 1 MiB 的标记。查询限时 30 秒，标准输出和错误合计最多 1 MiB。超时、格式异常、标记变化、数据库任一版本变化时停止，不提交新记录。读取工具期间没有数据库事务。已核对完的记录不会重复查询。
 
 | 环境或输入 | 支持范围 | 验证情况 |
 | --- | --- | --- |
 | Rust 本地 JSON 输入 | v1 `submit` 记录、已有远程回执和配对证据 | Linux、PG16，真实命令跨进程预览与应用 |
 | Unix 可执行工具 | 独立 CLI v2 的 `status --json` 字段子集，要求 `gap`、`kind`、`handle`、`state`，确认注册还需新 `submission_id` | 合成替身。没有执行正式站点查询或正式 CLI 版本认证 |
-| 官方 Python 入口 | 需要外部解释器及其依赖。受信工具必须能在清空环境后独立运行，使用绝对解释器路径和预配置的正确站点 | Rust 不导入仓内 Python。无法确认账号或目标站点时使用经独立核实的离线证据 |
+| 官方 Python 入口 | CLI 2.8.0 需要 Python ≥ 3.10 和 Git，包声明无第三方运行时依赖。受信启动器使用绝对解释器路径并遵守指定站点 | Rust 不导入仓内 Python。无法确认账号或目标站点时使用经独立核实的离线证据 |
 | 上传、证书、发分 | 此命令均不执行 | 旧发送者的切换另行验收 |
 
 对于旧网关的 `blocked` 作业，只有恢复点为 `submitting` 且身份与版本一致时才补记上传编号。已保存 `REMOTE_ACCEPTED` 时可以直接核对。`FAILED_TERMINAL` 仍需独立的远程状态与本地上传标记。恢复过程没有可供调度器观察到的中间重发状态。拒绝或已接受状态仅说明上传获得了编号，后续业务判定单独处理。
@@ -58,3 +58,5 @@ PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml 
 `pm_domain::goldbach_sources::submission_sources` 输入已通过验证的规范合并文本，返回按编译顺序排列的相对路径和内容。根据 [CLI 2.8.0 的源码规则](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/blob/925e91bcf2478e89c4955a18add75047c49c6603/goldbach_cli/lean_guard.py#L147-L215)，源码单文件最多 128 KiB，合计最多 128 个文件、16 MiB，包含生成的 import 和入口模块。分包仅沿完整节点边界切分。旧证书模式下保持原始字节，超过 2 MiB 时拒绝分割。不支持的前导命令、非规范节点和无法识别的冻结契约会停止分包。该纯函数不写入工作目录，不授予提交权限，也不替代 Lean 验证。
 
 使用独立、只读的 Python 参考检出目录（#625 的 `ddf5b0c17ff5544c32575bf3fe839c3d95b7368f`）和装有测试依赖的解释器，配置 `PM_REFERENCE_ROOT`、`PM_REFERENCE_PYTHON` 绝对路径并选用 Lean 4.36.0。执行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-domain --test goldbach_sources -- --include-ignored`。两个合成样本分别使用简单和带 witness 的冻结契约。比较三个文件的顺序、相对路径、每个字节，再在独立目录按顺序编译。该对照验证分包结果，不触发正式 CLI 上传。
+
+额外设置 `PM_OFFICIAL_CLI_ROOT` 指向官方 CLI 2.8.0 的本地检出目录（`925e91bcf2478e89c4955a18add75047c49c6603`）可同步验证官方读取器。测试在临时 Git 仓库中生成两版合成提交，调用 `lean_guard.read_submission_sources` 离线读取差异，要求路径和字节完全相同。Linux 上两组样本共六个模块均通过。该检查不创建真实租约或联系主站。

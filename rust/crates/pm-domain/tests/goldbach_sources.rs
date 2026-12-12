@@ -164,6 +164,21 @@ assert all((root/path).read_bytes()==data for path,data in files.items())"#,
             .status()
             .unwrap();
         assert!(compare.success());
+        if let Some(cli) = env::var_os("PM_OFFICIAL_CLI_ROOT") {
+            let check=Command::new(&python).current_dir(cli).args(["-B","-c",r#"import sys,subprocess
+from pathlib import Path
+from goldbach_cli import __version__,lean_guard
+assert __version__=='2.8.0'
+root=Path(sys.argv[1])
+def git(*args):
+    return subprocess.check_output(['git','-c','user.name=Fixture','-c','user.email=fixture@example.invalid',*args],cwd=root,text=True).strip()
+git('init','-q');git('commit','--allow-empty','-qm','Base');base=git('rev-parse','HEAD')
+git('add','lean');git('commit','-qm','Bundle')
+gap={'file':sys.argv[2],'module':'Conjectures.Demo.Bundle','imports':['Init']}
+actual=lean_guard.read_submission_sources(root,base,git('rev-parse','HEAD'),gap,'prove')
+assert actual=={name:(root/name).read_bytes() for name in sys.argv[3:]}"#]).arg(&dir).arg(TARGET).args(files.iter().map(|(name,_)|name)).status().unwrap();
+            assert!(check.success());
+        }
         let root = dir.join("lean");
         for (name, _) in files {
             let file = PathBuf::from(name.strip_prefix("lean/").unwrap());
