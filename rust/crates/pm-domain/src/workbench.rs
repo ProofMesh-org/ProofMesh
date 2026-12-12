@@ -92,3 +92,72 @@ impl TaskQuery {
         Ok(result)
     }
 }
+
+/// Retired `db.NOTE_KINDS`, verbatim.
+pub const NOTE_KINDS: [&str; 5] = [
+    "mathlib_tip",
+    "proof_idea",
+    "blocker",
+    "question",
+    "planner_broadcast",
+];
+
+/// Query of `GET /api/tasks/<id>/notes`, with the retired `service.list_notes`
+/// bounds: `limit` 1..=50 (default 20), non-negative `since_id`, known `kind`,
+/// optional `node_id` scope filter.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TaskNoteQuery {
+    pub limit: i64,
+    pub since_id: Option<i64>,
+    pub kind: Option<String>,
+    pub node_id: Option<String>,
+}
+
+impl TaskNoteQuery {
+    pub fn parse<'a>(
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, DomainError> {
+        let mut result = Self {
+            limit: 20,
+            ..Self::default()
+        };
+        let mut seen = HashSet::new();
+        for (key, raw) in pairs {
+            if !seen.insert(key) {
+                return Err(DomainError::BadRequest("invalid notes query".into()));
+            }
+            match key {
+                "limit" => {
+                    result.limit = raw.parse().map_err(|_| {
+                        DomainError::BadRequest("limit must be an integer from 1 to 50".into())
+                    })?;
+                }
+                "since_id" => {
+                    let value: i64 = raw.parse().map_err(|_| {
+                        DomainError::BadRequest("since_id must be a non-negative integer".into())
+                    })?;
+                    if value < 0 {
+                        return Err(DomainError::BadRequest(
+                            "since_id must be a non-negative integer".into(),
+                        ));
+                    }
+                    result.since_id = Some(value);
+                }
+                "kind" => {
+                    if !NOTE_KINDS.contains(&raw) {
+                        return Err(DomainError::BadRequest("unknown note kind".into()));
+                    }
+                    result.kind = Some(raw.to_string());
+                }
+                "node_id" => result.node_id = Some(raw.to_string()),
+                _ => return Err(DomainError::BadRequest("invalid notes query".into())),
+            }
+        }
+        if !(1..=50).contains(&result.limit) {
+            return Err(DomainError::BadRequest(
+                "limit must be an integer from 1 to 50".into(),
+            ));
+        }
+        Ok(result)
+    }
+}

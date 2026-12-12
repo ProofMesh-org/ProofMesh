@@ -95,6 +95,7 @@ async fn exercise(config: PgPoolConfig) {
     seed(&pool).await;
     let repo = PgRepositories::new(pool.clone());
     common::check(&repo).await;
+    check_note_pages(&pool, &repo).await;
     live_snapshot::consistent_across_write(&pool).await;
 
     // Legacy reads must still complete when projection-only tables are unavailable.
@@ -756,4 +757,49 @@ async fn member_lease_prefix_is_literal(config: PgPoolConfig) {
     let plain = repo.list_active_leases("axb", 100.).await.unwrap();
     assert_eq!(plain.len(), 1);
     assert_eq!(plain[0].node_id, "lease_wildcard");
+}
+
+async fn check_note_pages(pool: &PgPoolHandle, repo: &PgRepositories) {
+    assert_eq!(
+        repo.list_task_notes("t", 2, None, None, None)
+            .await
+            .unwrap()
+            .1,
+        0
+    );
+    sqlx::query("INSERT INTO task_notes(task_id,node_id,author_member,author_role,kind,authority,content,created_at)
+        VALUES ('t',NULL,'a','prover','question','peer','first',1),
+               ('t','root','a','prover','proof_idea','peer','second',2),
+               ('t','root','a','prover','proof_idea','peer','third',3),
+               ('t','done','a','planner','planner_broadcast','authoritative','fourth',4)")
+        .execute(pool.pool()).await.unwrap();
+    let (page, latest) = repo
+        .list_task_notes("t", 2, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((&*page[0].content, &*page[1].content), ("third", "fourth"));
+    assert_eq!(latest, page[1].note_id);
+    let (page, high) = repo
+        .list_task_notes("t", 1, Some(0), Some("proof_idea"), Some("root"))
+        .await
+        .unwrap();
+    assert_eq!(page[0].content, "second");
+    assert_eq!(high, latest);
+    let (rest, _) = repo
+        .list_task_notes("t", 2, Some(page[0].note_id), None, Some("root"))
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].content, "third");
+    let (empty, high) = repo
+        .list_task_notes("t", 1, Some(latest), None, None)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(high, latest);
+    assert_eq!(
+        repo.note_node_task("root").await.unwrap().as_deref(),
+        Some("t")
+    );
+    assert_eq!(repo.note_node_task("absent").await.unwrap(), None);
 }

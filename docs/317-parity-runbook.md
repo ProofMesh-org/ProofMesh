@@ -16,7 +16,9 @@
    （带两个 token 环境变量）。FAIL 则 fixture 或 Host 本身有问题，先修再继续。
 2. **读热面基线**：`BENCH_BASE_URL=<A> cargo run --manifest-path rust/Cargo.toml -p pm-bench --bin read_load`
    （匿名一轮、带 member token 一轮）。记录 per-route qps / p50 / p95 / p99 与
-   mismatch / transport 计数，作为切流前的性能基线。
+   mismatch / transport 计数，作为切流前的性能基线。延迟从发出请求计到读完响应正文，
+   不含本地 JSON 校验。正文中途断流计入 transport，完整响应与契约不符计入 mismatch。
+   对比历史数据时，请用同一版驱动重测两端，旧版在收到响应头时就停止计时。
 3. **双跑对拍**：`BENCH_PYTHON_BASE=<A> BENCH_RUST_BASE=<B> BENCH_MEMBER_TOKEN=... \
    BENCH_VERIFIER_TOKEN=... cargo run --manifest-path rust/Cargo.toml -p pm-bench --bin parity_run`。
    六条路由 + 三条 probe（两个 400、一个 403）逐项比对：status、content-type、

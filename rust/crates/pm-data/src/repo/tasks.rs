@@ -22,6 +22,22 @@ pub trait TaskRepository: Send + Sync {
         task_id: &str,
         now: f64,
     ) -> Result<Vec<NodeSummaryRecord>, DataError>;
+
+    /// Retired `task_notes()` listing, ascending by note id: the newest
+    /// `limit` notes when `since_id` is None, otherwise the next `limit`
+    /// after it. `kind` / `node_id` filters mirror the retired dynamic WHERE.
+    async fn list_task_notes(
+        &self,
+        task_id: &str,
+        limit: i64,
+        since_id: Option<i64>,
+        kind: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<(Vec<pm_domain::TaskNote>, i64), DataError>;
+
+    /// The task a node belongs to (retired `validate_note_scope`); None when
+    /// the node id is unknown.
+    async fn note_node_task(&self, node_id: &str) -> Result<Option<String>, DataError>;
 }
 
 #[async_trait]
@@ -69,6 +85,91 @@ impl TaskRepository for PgRepositories {
             sqlx::query(NODES).bind(now).bind([task_id].as_slice()),
         )
         .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    async fn list_task_notes(
+        &self,
+        task_id: &str,
+        limit: i64,
+        since_id: Option<i64>,
+        kind: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<(Vec<pm_domain::TaskNote>, i64), DataError> {
+        // The retired query builds its WHERE dynamically; the fragments are
+        // fixed strings and every value stays a bind parameter. Both modes
+        // return ascending rows: the newest page is fetched DESC then
+        // reversed, matching the retired helper.
+        let mut sql = String::from(
+            "SELECT note_id, task_id, node_id, author_member, author_role, kind, authority, content, created_at FROM task_notes WHERE task_id=$1",
+        );
+        let mut next = 2;
+        if kind.is_some() {
+            sql.push_str(&format!(" AND kind=${next}"));
+            next += 1;
+        }
+        if node_id.is_some() {
+            sql.push_str(&format!(" AND node_id=${next}"));
+            next += 1;
+        }
+        if since_id.is_some() {
+            sql.push_str(&format!(" AND note_id>${next}"));
+            next += 1;
+        }
+        sql.push_str(&format!(
+            " ORDER BY note_id {} LIMIT ${next}",
+            if since_id.is_some() { "ASC" } else { "DESC" }
+        ));
+        let mut query = sqlx::query(&sql).bind(task_id);
+        if let Some(kind) = kind {
+            query = query.bind(kind);
+        }
+        if let Some(node_id) = node_id {
+            query = query.bind(node_id);
+        }
+        if let Some(since_id) = since_id {
+            query = query.bind(since_id);
+        }
+        let query = query.bind(limit);
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = query.fetch_all(&mut *tx).await?;
+        // Keep the task-wide high-water mark in the same repeatable-read snapshot.
+        let latest = sqlx::query_scalar::<_, i64>(
+            "SELECT coalesce(max(note_id), 0) FROM task_notes WHERE task_id=$1",
+        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut notes: Vec<pm_domain::TaskNote> = rows
+            .iter()
+            .map(|row| {
+                Ok(pm_domain::TaskNote {
+                    note_id: row.try_get("note_id")?,
+                    task_id: row.try_get("task_id")?,
+                    node_id: row.try_get("node_id")?,
+                    author_member: row.try_get("author_member")?,
+                    author_role: row.try_get("author_role")?,
+                    kind: row.try_get("kind")?,
+                    authority: row.try_get("authority")?,
+                    content: row.try_get("content")?,
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect::<Result<_, DataError>>()?;
+        if since_id.is_none() {
+            notes.reverse();
+        }
+        Ok((notes, latest))
+    }
+
+    async fn note_node_task(&self, node_id: &str) -> Result<Option<String>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = sqlx::query_scalar::<_, String>("SELECT task_id FROM nodes WHERE node_id=$1")
+            .bind(node_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(value)
     }

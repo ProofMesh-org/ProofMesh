@@ -1,4 +1,6 @@
+use super::flaps::StateFlaps;
 use super::options::{hex_id, Input, Options};
+use super::stage_stats::StageStats;
 use pm_domain::event_stream::Reader;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -63,6 +65,8 @@ pub struct Scan<'a> {
     pub seen: BTreeSet<String>,
     rows: BTreeMap<(u64, Location), Value>,
     duplicates: Vec<Value>,
+    stage_stats: Option<StageStats>,
+    flaps: Option<StateFlaps>,
 }
 impl<'a> Scan<'a> {
     pub fn new(options: &'a Options) -> Self {
@@ -73,6 +77,8 @@ impl<'a> Scan<'a> {
             seen: BTreeSet::new(),
             rows: BTreeMap::new(),
             duplicates: Vec::new(),
+            stage_stats: options.stage_stats.then(StageStats::default),
+            flaps: options.state_flaps.then(StateFlaps::default),
         }
     }
     fn accept(&mut self, loc: Location, buf: &[u8]) {
@@ -105,6 +111,15 @@ impl<'a> Scan<'a> {
                 .any(|(k, w)| v[k].as_str() != Some(w.as_str()))
         {
             return;
+        }
+        if self.stage_stats.is_some() || self.flaps.is_some() {
+            let source: Value = serde_json::from_slice(buf).expect("Reader accepted this JSON");
+            if let Some(stats) = &mut self.stage_stats {
+                stats.observe(&source, v);
+            }
+            if let Some(flaps) = &mut self.flaps {
+                flaps.observe(&source, v);
+            }
         }
         coverage.matched += 1;
         coverage.source_clock_matches += u64::from(stored.is_none());
@@ -284,7 +299,17 @@ impl<'a> Scan<'a> {
         } else {
             0
         };
-        let result = json!({"schema":"pm.archive.inspection.v1","exit_code":status,"from_ms":self.options.from,"until_ms":self.options.until,"nodes":self.nodes,"findings":self.findings,"duplicate_samples":self.duplicates,"unique_matching_ids":self.seen.len(),"matched_rows":self.nodes.values().map(|c|c.matched).sum::<u64>(),"expected_ids":expected.len(),"missing_ids":missing_count,"missing_id_sample":missing,"rows":self.rows.into_values().collect::<Vec<_>>()});
+        let mut result = json!({"schema":"pm.archive.inspection.v1","exit_code":status,"from_ms":self.options.from,"until_ms":self.options.until,"nodes":self.nodes,"findings":self.findings,"duplicate_samples":self.duplicates,"unique_matching_ids":self.seen.len(),"matched_rows":self.nodes.values().map(|c|c.matched).sum::<u64>(),"expected_ids":expected.len(),"missing_ids":missing_count,"missing_id_sample":missing,"rows":self.rows.into_values().collect::<Vec<_>>()});
+        if let Some(stats) = self.stage_stats {
+            let (stages, samples) = stats.finish();
+            result["stage_stats"] = stages;
+            result["stage_stats_input"] = samples;
+        }
+        if let Some(flaps) = self.flaps {
+            let (findings, coverage) = flaps.finish();
+            result["state_flaps"] = findings;
+            result["state_flaps_input"] = coverage;
+        }
         (status, result)
     }
 }

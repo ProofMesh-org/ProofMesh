@@ -517,6 +517,21 @@ impl TaskRepository for MockRepo {
     ) -> Result<Vec<NodeSummaryRecord>, DataError> {
         self.read(|s| s.nodes(task_id, now))
     }
+
+    async fn list_task_notes(
+        &self,
+        _task_id: &str,
+        _limit: i64,
+        _since_id: Option<i64>,
+        _kind: Option<&str>,
+        _node_id: Option<&str>,
+    ) -> Result<(Vec<pm_domain::TaskNote>, i64), DataError> {
+        Ok((Vec::new(), 0))
+    }
+
+    async fn note_node_task(&self, _node_id: &str) -> Result<Option<String>, DataError> {
+        Ok(None)
+    }
 }
 #[async_trait]
 impl AuthRepository for MockRepo {

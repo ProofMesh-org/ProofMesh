@@ -3,3 +3,16 @@
 This library currently supports trusted synthetic Lean probes on Linux. It does not verify submissions or replace the admission, guard, sandbox or certificate paths. The caller supplies absolute paths and owns the trusted working directory. The process group receives an empty environment, anonymous stdin, an address-space ceiling per process, a deadline and a shared stdout/stderr budget. Cancellation and timeout terminate the group. Builds sharing a cache must use the same persistent lock path. Other operating systems return an unsupported error.
 
 Run the lifecycle tests from the repository root with `cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor`. To compare the same four fixtures with the Python verifier, set `PM_EXECUTOR_LEAN_BIN` to the absolute directory containing Lean and Lake 4.36.0, and `PM_EXECUTOR_PYTHON` to the Python interpreter. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor --test lean_parity -- --ignored`. Only the valid declaration is accepted. The invalid proof, syntax error and placeholder are classified as Lean diagnostics.
+
+## Trusted baseline probes on Linux
+
+`run_baseline_probe` takes the existing `LeanProbe`, limits and cancellation flag and a `TrustedBaseline` supplied by the operator. It checks the canonical `leanprover/lean4:vX.Y.Z` (or `-rcN`) pin, SHA-256 of the exact manifest bytes, and the deployed revision when published. Revision precedence follows the Python verifier: `PROOFMESH_PROJECT_REVISION`, then `PROOFMESH_IMAGE_REVISION`, then `.proofmesh-revision`. A missing revision marker supplies no revision evidence and is accepted for Python compatibility. An unreadable marker fails the check.
+
+The compiler prints `Lean.versionString` during the same invocation that performs the axiom audit. A mismatch or missing measurement is an environment fault. A checked result needs a successful exit and the exact target's accepted axiom report. A placeholder or unapproved axiom fails. Supply a trusted executable and source and hold the workspace immutable for the entire call. This check covers deployment metadata and trusted probe outputs; submission guards, package-content attestation, artifact locking and Worker admission remain the caller's responsibility.
+
+The standard test suite checks missing metadata, byte-level manifest drift, revision mismatch, and incomplete compiler evidence. The following optional test compares Lean 4.36.0 with the Python baseline, self-check and guarded verifier on valid proofs, a rejected proof, a placeholder and an unapproved axiom. It also checks a synthetically incorrect compiler pin.
+
+```sh
+PM_EXECUTOR_LEAN_BIN=/absolute/path/to/lean-4.36.0/bin \
+  cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor --test baseline -- --ignored
+```

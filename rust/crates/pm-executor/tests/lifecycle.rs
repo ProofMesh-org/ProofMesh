@@ -6,7 +6,6 @@ use pm_executor::{
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -163,22 +162,19 @@ fn missing_tool_and_silent_success_cannot_approve_a_probe() {
         threads: 1,
         memory_mb: 512,
     };
-    for script in [
-        None,
-        Some("#!/bin/sh\nexit 0\n"),
-        Some("#!/bin/sh\nprintf \"'goal' depends on axioms: [sorryAx]\\n\"\n"),
+    // Writing an executable during concurrent forks can leave a child holding
+    // its writable descriptor until exec, causing ETXTBSY on another thread.
+    let forbidden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/forbidden-axiom.sh");
+    for (lean, expected) in [
+        (tool.as_path(), ExecutionClass::EnvFault),
+        (Path::new("/bin/true"), ExecutionClass::EnvFault),
+        (forbidden.as_path(), ExecutionClass::LeanDiag),
     ] {
-        if let Some(script) = script {
-            fs::write(&tool, script).unwrap();
-            fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let expected = if script.is_some_and(|s| s.contains("sorryAx")) {
-            ExecutionClass::LeanDiag
-        } else {
-            ExecutionClass::EnvFault
-        };
+        let p = LeanProbe { lean, ..p };
+        let outcome = run_trusted_probe(&p, limits(), &AtomicBool::new(false));
         assert!(
-            matches!(run_trusted_probe(&p,limits(),&AtomicBool::new(false)),ProbeOutcome::Failed{class,..} if class==expected)
+            matches!(outcome, ProbeOutcome::Failed{class,..} if class==expected),
+            "expected {expected:?}, received {outcome:?}"
         );
     }
 }

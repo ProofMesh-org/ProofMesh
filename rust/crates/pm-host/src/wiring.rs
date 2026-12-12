@@ -281,6 +281,19 @@ where
             .get_task_overview(auth, now, task_id)
             .await
     }
+
+    async fn task_notes(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        task_id: &str,
+        query: &pm_domain::TaskNoteQuery,
+    ) -> Result<Value, DomainError> {
+        self.registry
+            .workbench
+            .task_notes(auth, now, task_id, query)
+            .await
+    }
 }
 
 /// Composition adapter exposing `VerifierService` + `AuthService` + `HostTelemetry`
@@ -844,6 +857,16 @@ impl ReadService for UnwiredReadService {
         _auth: &AuthContext,
         _now: f64,
         _task_id: &str,
+    ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn task_notes(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _task_id: &str,
+        _query: &pm_domain::TaskNoteQuery,
     ) -> Result<Value, DomainError> {
         Err(unwired())
     }

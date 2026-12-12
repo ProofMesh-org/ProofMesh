@@ -410,10 +410,18 @@ impl AppState {
             if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/leaderboard" {
                 return true;
             }
-            if self.routes.contains(&RouteGroup::Tasks)
-                && is_single_segment_suffix(path, "/api/tasks/")
-            {
-                return true;
+            if self.routes.contains(&RouteGroup::Tasks) {
+                if is_single_segment_suffix(path, "/api/tasks/") {
+                    return true;
+                }
+                // Task note feed (#416 E): one action segment under the id.
+                if let Some(rest) = path.strip_prefix("/api/tasks/") {
+                    if let Some((id, "notes")) = rest.split_once('/') {
+                        if !id.is_empty() && !id.contains('/') {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         if self.routes.contains(&RouteGroup::Verifiers) && is_verifier_native_route(method, path) {
@@ -751,10 +759,15 @@ pub fn build_router(state: AppState) -> Router {
         app = app.route("/api/tasks", post_route!(routes::planner::create_task));
     }
     if has_tasks_read {
-        app = app.route(
-            "/api/tasks/{task_id}",
-            read_route_with_path!(routes::tasks::overview),
-        );
+        app = app
+            .route(
+                "/api/tasks/{task_id}",
+                read_route_with_path!(routes::tasks::overview),
+            )
+            .route(
+                "/api/tasks/{task_id}/notes",
+                read_route_with_path!(routes::tasks::notes),
+            );
     }
     if routes.contains(&RouteGroup::Metrics) {
         app = app.route(
@@ -1130,6 +1143,25 @@ mod tests {
                 "module_name": "Conjectures.Test.Demo",
                 "status": "ACTIVE",
                 "nodes": [],
+            }))
+        }
+
+        async fn task_notes(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            task_id: &str,
+            _query: &pm_domain::TaskNoteQuery,
+        ) -> Result<Value, DomainError> {
+            if task_id == "missing" {
+                return Err(DomainError::NotFound(task_id.to_string()));
+            }
+            Ok(json!({
+                "task_id": task_id,
+                "peer_policy": "UNTRUSTED_PEER_DATA: fixture policy",
+                "latest_note_id": 7,
+                "notes": [],
+                "untrusted_data_delimiter": "PM_UNTRUSTED_fixture",
             }))
         }
     }
@@ -1614,7 +1646,7 @@ mod tests {
         }
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/notices"));
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1"));
-        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/notes"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/notes"));
         assert!(full.serves_natively(&axum::http::Method::GET, "/metrics"));
         assert!(!full.serves_natively(&axum::http::Method::POST, "/metrics"));
         assert!(full.serves_natively(&axum::http::Method::POST, "/mcp"));
@@ -2810,6 +2842,60 @@ mod tests {
                 .as_str()
                 .unwrap_or_default()
                 .starts_with("### ProofMesh leaderboard"));
+        }
+    }
+
+    #[tokio::test]
+    async fn task_notes_route_gates_roles_and_validates_query() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous -> 401; verifier-only members are restricted from task reads.
+        let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/notes")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/notes", "verifier"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Authenticated participant roles read the feed envelope.
+        for token in ["member", "planner", "admin"] {
+            let (status, _, body) = call(
+                app.clone(),
+                request_with_token("/api/tasks/T-1/notes", token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "token {token} must read notes");
+            let payload = json(&body);
+            assert_eq!(payload["task_id"], "T-1");
+            assert_eq!(payload["latest_note_id"], 7);
+            assert!(payload["untrusted_data_delimiter"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("PM_UNTRUSTED_"));
+            assert!(payload["peer_policy"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("UNTRUSTED_PEER_DATA"));
+        }
+
+        // Unknown task -> 404 (mirrors the stub's task_overview behavior).
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/missing/notes", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Retired query bounds: bad limit/kind, unknown key -> 400.
+        for query in ["limit=0", "limit=51", "limit=abc", "kind=bogus", "bogus=1"] {
+            let (status, _, _) = call(
+                app.clone(),
+                request_with_token(&format!("/api/tasks/T-1/notes?{query}"), "member"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");
         }
     }
 

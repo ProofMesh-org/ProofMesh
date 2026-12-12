@@ -4,7 +4,7 @@ use crate::{DataError, PgPoolHandle};
 use pm_domain::goldbach_sync::{Detail, ExternalState, Source, Tier, Update};
 use sqlx::PgConnection;
 
-const GATEWAY_ORDER:&str="(EXISTS(SELECT FROM exploration_events e WHERE e.work_id=w.work_id AND e.kind='goldbach_issued')
+pub(super) const GATEWAY_ORDER:&str="(EXISTS(SELECT FROM exploration_events e WHERE e.work_id=w.work_id AND e.kind='goldbach_issued')
     OR (w.planner_agent='goldbach-gateway:auto' AND w.delegated_by<>'goldbach-gateway'))";
 
 async fn note(
@@ -65,6 +65,22 @@ async fn reopen(db: &mut PgConnection, id: &str) -> Result<(), DataError> {
         return Ok(());
     }
     if sqlx::query("DELETE FROM task_notes WHERE task_id=$1 AND author_role='host' AND kind='goldbach_grace_period'").bind(id).execute(&mut *db).await?.rows_affected()==0{return Ok(());}
+    // A withdrawn verdict may leave a pre-retirement grace marker. Clearing
+    // that marker alone cannot establish a working official lease.
+    let requires_admission: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM task_notes n JOIN tasks t USING(task_id)
+         WHERE n.task_id=$1 AND n.author_role='host' AND n.kind='goldbach_created'
+         AND t.status='GOLDBACH_STANDBY' AND EXISTS(SELECT FROM task_notes r
+         WHERE r.task_id=n.task_id AND r.author_role='host' AND r.kind='goldbach_reopened'
+         AND NOT EXISTS(SELECT FROM task_notes s WHERE s.task_id=n.task_id
+         AND s.author_role='host' AND s.kind='goldbach_focus_selected' AND s.note_id>r.note_id)))",
+    )
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
+    if requires_admission {
+        return Ok(());
+    }
     sqlx::query("DELETE FROM task_notes WHERE task_id=$1 AND author_role='host' AND kind='goldbach_focus_paused'").bind(id).execute(&mut *db).await?;
     sqlx::query("UPDATE tasks SET status='ACTIVE' WHERE task_id=$1 AND status='GOLDBACH_STANDBY'")
         .bind(id)
@@ -178,7 +194,15 @@ impl Batch {
         if expected != received {
             return Err(DataError::Conflict("incomplete priority scan".into()));
         }
-        apply(pool, self.checkpoint, details, now, self.rotation).await
+        apply(
+            pool,
+            self.checkpoint,
+            details,
+            now,
+            self.rotation,
+            Tier::Priority,
+        )
+        .await
     }
     /// Rate limits never consume the reserved slot or mark the batch as finished.
     pub async fn defer(self, pool: &PgPoolHandle, until: f64) -> Result<Checkpoint, DataError> {
@@ -199,17 +223,18 @@ pub async fn reconcile(
     details: Vec<Detail>,
     now: f64,
 ) -> Result<Checkpoint, DataError> {
-    apply(pool, checkpoint, details, now, None).await
+    apply(pool, checkpoint, details, now, None, Tier::Priority).await
 }
-async fn apply(
+pub(super) async fn apply(
     pool: &PgPoolHandle,
     checkpoint: Checkpoint,
     mut details: Vec<Detail>,
     now: f64,
     rotation: Option<String>,
+    tier: Tier,
 ) -> Result<Checkpoint, DataError> {
     if checkpoint.source != Source::Host
-        || details.len() > 256
+        || (tier == Tier::Priority && details.len() > 256)
         || !now.is_finite()
         || now < 0.
         || checkpoint.progress.retry_after > now
@@ -234,9 +259,13 @@ async fn apply(
             .bind(id).bind(&detail.module).bind(&detail.statement).fetch_optional(&mut *tx).await?;
         let status = status.ok_or_else(|| DataError::Conflict("frozen task changed".into()))?;
         if status == "GOLDBACH_PROVED" {
-            continue;
-        }
-        if !matches!(
+            if tier == Tier::Priority
+                || matches!(detail.state, ExternalState::Solved | ExternalState::Unknown)
+            {
+                continue;
+            }
+            super::catalogue::restore(&mut tx, id, now).await?;
+        } else if !matches!(
             status.as_str(),
             "ACTIVE" | "GOLDBACH_STANDBY" | "MERGED" | "PREFLIGHT_PASSED"
         ) {
@@ -270,10 +299,10 @@ async fn apply(
         .commit(
             tx,
             Update::Finished {
-                tier: Tier::Priority,
+                tier,
                 at: now,
                 checked: details.len() as u64,
-                grace_pauses: pauses,
+                grace_pauses: if tier == Tier::Priority { pauses } else { 0 },
                 retirements,
             },
         )

@@ -3,6 +3,8 @@ use std::{
     ffi::OsStr, io, path::Path, process::ExitStatus, sync::atomic::AtomicBool, time::Duration,
 };
 
+mod baseline;
+pub use baseline::{run_baseline_probe, TrustedBaseline};
 pub mod capacity;
 #[cfg(target_os = "linux")]
 mod linux;

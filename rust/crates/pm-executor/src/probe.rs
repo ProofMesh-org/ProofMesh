@@ -27,6 +27,15 @@ pub fn run_trusted_probe(
     limits: Limits,
     cancelled: &AtomicBool,
 ) -> ProbeOutcome {
+    execute(probe, limits, cancelled, None)
+}
+
+pub(crate) fn execute(
+    probe: &LeanProbe<'_>,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    expected_version: Option<&str>,
+) -> ProbeOutcome {
     let fail = |class, diagnostic| ProbeOutcome::Failed { class, diagnostic };
     if probe.memory_mb == 0
         || probe.threads == 0
@@ -41,7 +50,16 @@ pub fn run_trusted_probe(
             "invalid probe configuration".into(),
         );
     }
-    let source = format!("{}\n#print axioms {}\n", probe.source, probe.declaration);
+    // Bind version evidence to the same compiler invocation as the axiom report.
+    let version_command = if expected_version.is_some() {
+        "#eval IO.println (\"ProofMeshSelfcheckLean:\" ++ Lean.versionString)\n"
+    } else {
+        ""
+    };
+    let source = format!(
+        "{}\n{version_command}#print axioms {}\n",
+        probe.source, probe.declaration
+    );
     let memory = probe.memory_mb.to_string();
     let threads = probe.threads.to_string();
     let args = [
@@ -66,6 +84,20 @@ pub fn run_trusted_probe(
         Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
     };
     let diagnostic = String::from_utf8_lossy(&output.diagnostic).into_owned();
+    // A different or unmeasured compiler cannot produce a definitive Lean
+    // verdict for a pinned workspace, even if its process exits with code 1.
+    let version_matches = expected_version.is_none_or(|expected| {
+        let mut measurements = diagnostic
+            .lines()
+            .filter_map(|line| line.strip_prefix("ProofMeshSelfcheckLean:"));
+        measurements.next() == Some(expected) && measurements.next().is_none()
+    });
+    let wrong_compiler = || {
+        fail(
+            ExecutionClass::EnvFault,
+            "resolved Lean version does not match the pinned verifier baseline".into(),
+        )
+    };
     match output.termination {
         Termination::Cancelled => fail(ExecutionClass::Transport, "probe cancelled".into()),
         Termination::TimedOut => fail(
@@ -81,6 +113,9 @@ pub fn run_trusted_probe(
                 .lines()
                 .any(|s| s.starts_with("<stdin>:") && s.contains(": error:"));
             let class = if status.code() == Some(1) && source_error {
+                if !version_matches {
+                    return wrong_compiler();
+                }
                 ExecutionClass::LeanDiag
             } else if diagnostic.contains("out of memory")
                 || diagnostic.contains("lean::memory_exception")
@@ -92,7 +127,10 @@ pub fn run_trusted_probe(
             fail(class, diagnostic)
         }
         Termination::Exited(_) => {
-            let last = diagnostic.lines().last().unwrap_or("");
+            if !version_matches {
+                return wrong_compiler();
+            }
+            let last = diagnostic.trim_end().lines().last().unwrap_or("");
             let head = format!("'{}'", probe.declaration);
             if diagnostic
                 .lines()

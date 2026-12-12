@@ -100,6 +100,19 @@ pub trait ReadService: Send + Sync {
             "task overview service is not wired".into(),
         ))
     }
+
+    /// Task note feed for `GET /api/tasks/{task_id}/notes` (#416 E).
+    async fn task_notes(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _task_id: &str,
+        _query: &pm_domain::TaskNoteQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "task notes service is not wired".into(),
+        ))
+    }
 }
 
 /// Prometheus metrics exposition boundary consumed by `GET /metrics`.

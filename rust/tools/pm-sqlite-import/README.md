@@ -41,3 +41,24 @@ sha256sum "$snapshot"
 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-sqlite-import` 在可创建隔离模式的 PG16 测试库运行。测试以合成约束错误中断写入，验证先写入表回滚、原序列状态 `(37,true)` 保留，修正后下一值为 56。还覆盖两个导入进程竞争、重复行、二进制、JSON null、自引用节点、历史归属和篡改后对账失败。
 
 2026-12-12 使用 [空库](tests/fixtures/empty.sql)、[历史库](tests/fixtures/historical.sql)、[边界库](tests/fixtures/boundary.sql) 分别生成 SQLite 文件。旧 Python 和新 Rust 各导入独立的 PG16.15 模式，按表比较所有业务行，包括默认生成的节点序号，三组均一致。另在无外网的 Podman pod 内以专用 PG16 和无 Python 的只读 Debian trixie 容器运行 release 二进制，三组预检、导入和复验均成功，源文件摘要未变。这些是合成夹具，真实历史库仍需独立演练。
+
+## Python 与 Rust 的事务回归对照
+
+以 `19ec447` 为基线，在同一个 PG16 测试实例上分别运行旧 Python 套件和 Rust CLI 套件。每个场景使用独立 schema 与合成 SQLite 快照。[Python 原用例](../../../tests/test_sqlite_to_pg_migration.py) 保留；[Rust 事务用例](tests/cases/transaction.rs) 从外部运行导入器，通过真实数据库状态、退出码和报错验证行为。
+
+| Python 场景 | Rust 复现与实际结果 |
+| --- | --- |
+| 只读检查后有独立写者提交 | 用 schema advisory lock 让导入器停在初检之后，独立连接插入一行；释放锁后导入返回 1，保留该行，未写入设置，也未推进序列。另在初始目标已非空时持有同一锁，验证导入在请求写锁之前报告 `non-empty target`。 |
+| 复查期间独立写者尝试写入 | 导入器持有业务表锁，等待测试端释放序列锁。独立连接尝试插入收到 `55P03`；释放序列锁后导入返回 0，只有快照中的两行。两个并发窗口均用 `pg_blocking_pids` 确认。 |
+| 校验失败、事务回滚与重试 | 测试 schema 的写入规则在复制时插入额外行，真实摘要校验失败，返回 1。三张业务表仍空，序列仍为 `(37,true)`；移除规则后重试返回 0，下一值为 56。第二次导入拒绝非空目标，两次 `--verify-only` 的摘要与序列报告一致，设置行 `xmin` 和源文件字节未变。人为改动序列后复验返回 1，保留改动后的序列值。 |
+| Worker 归属表存在或缺失（2 组） | 比较排序后的全部 `(worker_id, member_id, first_seen_at)`，包括历史归属与匿名 Worker；两种输入都能复验，篡改匿名归属后均返回 1。 |
+| 事件捕获模式（4 组） | 按 `D/O/R/A` 分别初始化触发器，在实际导入队列表记录后读取 `pg_trigger.tgenabled`，四组均保留原模式并通过复验。 |
+
+复现时设置 `PROOFMESH_DATABASE_URL` 指向隔离 PG16 测试库，再从仓库根目录执行：
+
+```sh
+PROOFMESH_REQUIRE_PG_TEST=1 python -m pytest -q tests/test_sqlite_to_pg_migration.py
+PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-sqlite-import
+```
+
+此次 Python 为 9 passed，Rust 为 9 passed（含已有 3 项；两类归属和四种触发器模式各在单项 Rust 测试内遍历）。Python 的 checkpoint 回调次序仍由旧测试覆盖；Rust 使用 CLI 退出码、诊断及已提交数据作为判据。Rust `--dry-run` 只检查源快照，目标空表预检属于 `--import`。

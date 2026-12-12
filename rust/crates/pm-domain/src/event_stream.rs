@@ -154,8 +154,16 @@ fn normalize(raw: &Value, legacy: bool, archived_ms: Option<u64>) -> Option<Reco
         )
     };
     let stage = match raw["stage"].as_str()? {
-        stage @ ("host.accept" | "job.queued" | "worker.claim" | "worker.complete"
-        | "job.verified" | "gateway.receipt" | "queue.depth" | "legacy.checkpoint") => stage,
+        stage @ ("host.accept"
+        | "job.queued"
+        | "worker.claim"
+        | "worker.complete"
+        | "job.completed"
+        | "verification.result"
+        | "job.verified"
+        | "gateway.receipt"
+        | "queue.depth"
+        | "legacy.checkpoint") => stage,
         _ if legacy => "legacy.checkpoint",
         _ => return None,
     };
@@ -191,8 +199,10 @@ fn normalize(raw: &Value, legacy: bool, archived_ms: Option<u64>) -> Option<Reco
             detail["duration_ms"] = json!(ms.round() as u64);
         }
     }
-    if let Some(state @ ("QUEUED" | "CLAIMED" | "VERIFIED" | "ACCEPTED" | "FAILED")) =
-        raw["detail"]["state"].as_str()
+    if let Some(
+        state @ ("QUEUED" | "CLAIMED" | "VERIFIED" | "ACCEPTED" | "FAILED" | "DONE" | "EXPIRED"
+        | "REJECTED" | "INCONCLUSIVE"),
+    ) = raw["detail"]["state"].as_str()
     {
         detail["state"] = json!(state);
     }

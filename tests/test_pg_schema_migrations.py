@@ -201,8 +201,9 @@ def test_upgrade_from_migration_three_applies_all_pending_versions(pg_db):
             (6, "bootstrap-data-repair"),
             (7, "verifier-hardware"),
             (8, "event-outbox"),
+            (9, "event-results"),
         ]
-        assert migrations.applied_versions(conn) == (0, 1, 2, 3, 4, 5, 6, 7, 8)
+        assert migrations.applied_versions(conn) == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
 
         assert {"hardware", "hardware_at"} <= set(columns(conn, "verifier_workers"))
 
@@ -241,14 +242,14 @@ def test_upgrade_replay_is_idempotent_and_enforces_the_settings_version(pg_db):
     recorded_through_version_three(pg_db)
     with pg_db.transaction() as conn:
         applied = migrations.apply_pending(conn)
-        assert [migration.version for migration in applied] == [4, 5, 6, 7, 8]
+        assert [migration.version for migration in applied] == [4, 5, 6, 7, 8, 9]
         # Replay: apply_pending returns only what it applied, so the second start is a
         # no-op and every version stays recorded exactly once.
         assert migrations.apply_pending(conn) == ()
         records = [tuple(row) for row in conn.execute(
             f"SELECT version, count(*) FROM {migrations.MIGRATION_TABLE} "
             "GROUP BY version ORDER BY version")]
-        assert records == [(version, 1) for version in (0, 1, 2, 3, 4, 5, 6, 7, 8)]
+        assert records == [(version, 1) for version in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)]
         # migrations.py requires every migration to be re-runnable against the current
         # shape: replaying 4/5 by hand must not drop the table or clobber its rows.
         conn.execute(
@@ -380,19 +381,19 @@ def test_release_migration_matrix(migration_lab, scenario):
                 seed_history(conn, scenario == 'historical-data')
             if implementation == 'released-python':
                 release_db(migration_lab, schema)
-                # The released binary owns v0..7. Apply only the additive v8 delta
+                # The released binary owns v0..7. Apply only the post-release deltas
                 # to the reference before comparing the complete catalogs and rows.
                 assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone() == (7,)
-                delta = migrations.MIGRATIONS[7]
                 with conn.transaction():
-                    conn.execute(delta.sql)
-                    conn.execute('INSERT INTO schema_migrations(version,name,checksum,applied_at) VALUES (%s,%s,%s,0)',
-                                 (delta.version, delta.name, delta.checksum()))
+                    for delta in migrations.MIGRATIONS[7:]:
+                        conn.execute(delta.sql)
+                        conn.execute('INSERT INTO schema_migrations(version,name,checksum,applied_at) VALUES (%s,%s,%s,0)',
+                                     (delta.version, delta.name, delta.checksum()))
             else:
                 with host_process(migration_lab, schema, '--migrate') as process:
                     assert process.wait(timeout=45) == 0
             snapshot = schema_snapshot(conn)
-            assert len(snapshot['schema_migrations']) == 9
+            assert len(snapshot['schema_migrations']) == 10
             if scenario == 'historical-data':
                 assert conn.execute("SELECT worker_id,member_id FROM verifier_worker_owners").fetchall() == [
                     ('fixture-worker', 'fixture-member')]
@@ -426,8 +427,8 @@ def test_release_migration_cancel_and_retry(migration_lab):
         # Stop inside the last INSERT, after v6's repair and v7's ALTER TABLE.
         conn.execute("""CREATE FUNCTION pause_last_migration() RETURNS trigger LANGUAGE plpgsql AS $$
                      BEGIN PERFORM pg_advisory_xact_lock(hashtext(current_schema()),7); RETURN NEW; END $$""")
-        conn.execute("""CREATE TRIGGER pause_v8 BEFORE INSERT ON schema_migrations FOR EACH ROW
-                      WHEN (NEW.version=8) EXECUTE FUNCTION pause_last_migration()""")
+        conn.execute("""CREATE TRIGGER pause_v9 BEFORE INSERT ON schema_migrations FOR EACH ROW
+                      WHEN (NEW.version=9) EXECUTE FUNCTION pause_last_migration()""")
         before = schema_snapshot(conn, include_times=True)
         conn.execute('SELECT pg_advisory_lock(hashtext(current_schema()),7)')
         with host_process(migration_lab, schema, '--migrate') as process:
@@ -441,7 +442,7 @@ def test_release_migration_cancel_and_retry(migration_lab):
         with host_process(migration_lab, schema, '--migrate') as process:
             assert process.wait(timeout=45) == 0
         assert conn.execute('SELECT member_id FROM verifier_worker_owners').fetchall() == [('fixture-member',)]
-        assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone() == (8,)
+        assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone() == (9,)
 
 
 def test_release_migration_backup_restore(migration_lab, tmp_path):

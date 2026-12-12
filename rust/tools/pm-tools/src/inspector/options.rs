@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub const HELP: &str = "pm-archive-inspect (--node LABEL=DIR | --file LABEL=JSONL)... [--from UTC] [--until UTC]\n  [--task-id ID] [--request-id ID] [--trace-id ID] [--event-id HEX] [--expected-ids FILE]\n  [--format json|text] [--limit N]\nUTC: Unix milliseconds or YYYY-MM-DDTHH:MM:SS[.sss]Z, inclusive from / exclusive until.\nCorrelation IDs: raw ID or sha256:<archived digest>. --limit affects displayed rows only (default 100).";
+pub const HELP: &str = "pm-archive-inspect (--node LABEL=DIR | --file LABEL=JSONL)... [--from UTC] [--until UTC]\n  [--task-id ID] [--request-id ID] [--trace-id ID] [--event-id HEX] [--expected-ids FILE]\n  [--format json|text] [--limit N] [--stage-stats] [--state-flaps]\nUTC: Unix milliseconds or YYYY-MM-DDTHH:MM:SS[.sss]Z, inclusive from / exclusive until.\nCorrelation IDs: raw ID or sha256:<archived digest>. --limit affects displayed rows only (default 100).";
 
 pub struct Input {
     pub path: PathBuf,
@@ -16,6 +16,8 @@ pub struct Options {
     pub expected: Option<PathBuf>,
     pub json: bool,
     pub limit: usize,
+    pub stage_stats: bool,
+    pub state_flaps: bool,
 }
 pub fn hex_id(s: &str) -> bool {
     s.len() == 64
@@ -98,11 +100,21 @@ impl Options {
             expected: None,
             json: true,
             limit: 100,
+            stage_stats: false,
+            state_flaps: false,
         };
         let mut flags = std::collections::BTreeSet::new();
         while let Some(flag) = args.next() {
             if !matches!(flag.as_str(), "--node" | "--file") && !flags.insert(flag.clone()) {
                 return Err("duplicate option");
+            }
+            if flag == "--state-flaps" {
+                opt.state_flaps = true;
+                continue;
+            }
+            if flag == "--stage-stats" {
+                opt.stage_stats = true;
+                continue;
             }
             let v = args.next().ok_or("missing option value")?;
             match flag.as_str() {

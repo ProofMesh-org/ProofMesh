@@ -196,7 +196,7 @@ mod record_tests {
 mod workbench;
 pub use workbench::{
     MissingPrerequisite, ModuleSolvability, SolvabilityFailureHistory, TaskCatalogueEntry,
-    TaskQuery, TaskSolvability,
+    TaskNoteQuery, TaskQuery, TaskSolvability, NOTE_KINDS,
 };
 
 mod telemetry;

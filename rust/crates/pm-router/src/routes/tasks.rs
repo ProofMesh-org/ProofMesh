@@ -5,7 +5,7 @@
 
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
-use pm_domain::TaskQuery;
+use pm_domain::{TaskNoteQuery, TaskQuery};
 use pm_service::auth::ReadRoute;
 
 use crate::error::ApiError;
@@ -59,6 +59,47 @@ pub async fn overview(
         Err(error) => return ApiError::from(error).into_response(),
     };
     match state.service().task_overview(&auth, now, &task_id).await {
+        Ok(payload) => json_response(&payload),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+/// `GET /api/tasks/{task_id}/notes` — task note feed (#416 E).
+///
+/// Retired contract: the participant role gate lives in `ReadRoute::Tasks`
+/// (prover/planner/admin); query bounds are validated by `TaskNoteQuery`.
+pub async fn notes(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    request: Request,
+) -> Response {
+    let now = now_seconds();
+    let credential = credentials(request.headers());
+    let auth = match state
+        .service()
+        .authorize(credential, ReadRoute::Tasks, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let query = match TaskNoteQuery::parse(
+        pairs
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    ) {
+        Ok(query) => query,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    match state
+        .service()
+        .task_notes(&auth, now, &task_id, &query)
+        .await
+    {
         Ok(payload) => json_response(&payload),
         Err(error) => ApiError::from(error).into_response(),
     }
