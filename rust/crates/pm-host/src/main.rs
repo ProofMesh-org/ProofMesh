@@ -113,6 +113,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     mod settings_pg;
+    mod toolkit_pg;
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -385,7 +386,6 @@ mod tests {
             "get_task_overview",
             "get_allowed_import_signatures",
             "search_task_imports",
-            "search_toolkit_catalog",
         ] {
             assert_eq!(config.routing.route(tool), McpToolRoute::FallbackPython);
         }
@@ -1889,6 +1889,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn toolkit_search_rest_route_serves_native_and_hands_off_scoped_queries() {
+        use axum::http::header;
+        use pm_data::mock::nodes::MockProofTask;
+        use pm_data::MockNodeWriteRepo;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
+        use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::McpService;
+
+        struct Echo;
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for Echo {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-upstream", "python")
+                    .body(Body::from(req.uri().path().to_string()))
+                    .expect("echo")
+            }
+        }
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-ada".to_string(),
+            StaticMember {
+                member_id: "Ada".to_string(),
+                roles: vec!["prover".to_string()],
+            },
+        );
+
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        let auth_svc = Arc::new(AuthService::new(auth_repo, cfg.clone()));
+
+        let node_repo = MockNodeWriteRepo::new();
+        node_repo.seed(|st| {
+            st.tasks.insert(
+                "task-1".to_string(),
+                MockProofTask {
+                    task_id: "task-1".to_string(),
+                    allowed_imports: vec!["Mathlib".into()],
+                    ..Default::default()
+                },
+            );
+        });
+        let mut deployment = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_TOOLKIT_CATALOG",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/toolkit-catalog.json"
+                ),
+            ),
+        ]))
+        .expect("deployment configuration");
+        // The REST route authorizes through the read service, so its registry
+        // must carry the same member tokens as the MCP auth service.
+        let registry = ServiceRegistry::new(
+            pm_data::MockRepo::new(runtime_info(&unwired_config())),
+            pm_data::MockSystemRepository::new(runtime_info(&unwired_config())),
+            cfg.clone(),
+            TierConfig::default(),
+        );
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            Arc::new(registry),
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ));
+        let state = |deployment: &HostConfig| {
+            let svc = Arc::new(McpService::new(
+                node_repo.clone(),
+                load_mcp_config(deployment).unwrap(),
+            ));
+            let settings = Arc::new(pm_service::AdminSettingsService::new(
+                MockPlannerRepo::new(),
+                true,
+            ));
+            let host: Arc<dyn McpControlService> =
+                Arc::new(HostMcpService::new(auth_svc.clone(), svc, settings));
+            AppState::new(read_service.clone())
+                .with_mcp_service(Some(host))
+                .with_routes(RouteGroup::ALL.into_iter().collect())
+        };
+
+        let req = |query: &str| {
+            Request::get(format!("/api/toolkit/search?{query}"))
+                .header(header::AUTHORIZATION, "Bearer tok-ada")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let scoped = "query=sieve&task_id=task-1&only_importable=true";
+        let app = build_router(state(&deployment));
+        for query in ["query=sieve", scoped] {
+            let (status, _, body) = call(app.clone(), req(query)).await;
+            assert_eq!(status, StatusCode::OK);
+            let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let kit = &result["entries"][0];
+            assert_eq!(kit["id"], "sieve-kit");
+            assert_eq!(kit["importable_in_task"], query == scoped);
+            assert_eq!(kit["verifier_ready_observed"], false);
+            assert_eq!(kit["reuse_mode"], "reference_or_request_import");
+        }
+        assert_eq!(
+            call(app, req("query=sieve&task_id=absent")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        deployment.fallback_upstream = Some("http://127.0.0.1:1".into());
+        let app = build_router(state(&deployment).with_fallback(Some(Arc::new(Echo))));
+        let (status, headers, _) = call(app.clone(), req(scoped)).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(headers["x-upstream"], "python");
+        for bad in [
+            "task_id=bad%0Aname",
+            "task_id=%20",
+            "limit=0&task_id=task-1",
+            "offset=-1&task_id=task-1",
+            "kind=unknown&task_id=task-1",
+            "only_importable=maybe",
+            "task_id=T&task_id=U",
+        ] {
+            assert_eq!(
+                call(app.clone(), req(&format!("query=sieve&{bad}")))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+        let credential_text = format!("query=pm_{}&task_id=task-1", "x".repeat(43));
+        assert_eq!(
+            call(app, req(&credential_text)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        deployment.toolkit_catalog = None;
+        let unavailable = build_router(state(&deployment).with_fallback(Some(Arc::new(Echo))));
+        let (status, _, body) = call(unavailable, req(scoped)).await;
+        assert_eq!(status, StatusCode::OK);
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["available"], false);
+        assert_eq!(result["task_id"], "task-1");
+    }
+
+    #[tokio::test]
     async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         use axum::http::header;
         use pm_data::mock::nodes::{MockProofNode, MockProofTask};
@@ -1986,7 +2139,7 @@ mod tests {
                 },
             );
         });
-        let deployment = HostConfig::from_lookup(lookup(&[
+        let mut deployment = HostConfig::from_lookup(lookup(&[
             ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
             (
                 "PROOFMESH_IMPORT_SIGNATURE_INDEX",
@@ -2004,6 +2157,7 @@ mod tests {
             ),
         ]))
         .expect("deployment configuration");
+        deployment.fallback_upstream = Some("http://127.0.0.1:1".into());
         let mcp_svc = Arc::new(McpService::new(
             node_repo,
             load_mcp_config(&deployment).unwrap(),

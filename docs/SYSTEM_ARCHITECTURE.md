@@ -24,7 +24,7 @@ ProofMesh Host = rust/crates/pm-host（唯一装配点）
 不存在与 Python Host 并行的第二条写入路径。`pm-host` 仍保留可选的上游代理：设置
 `PROOFMESH_FALLBACK_UPSTREAM`（仅回环地址）时把未接管路由转发给该上游，未配置时返回
 404 `route_not_taken_over`；冷域与 GitHub OAuth 允许托管在本仓之外（见 `deploy/pm-host.env.example`）。
-对外 HTTP/MCP 契约不因迁移改变，验收以 `scripts/check_host_contract.py` 黑盒对拍为准（#326）。
+对外 HTTP/MCP 契约不因迁移改变，验收以 `check-host-contract` 黑盒对拍为准（#326）。
 
 ## 2. 四仓职责
 

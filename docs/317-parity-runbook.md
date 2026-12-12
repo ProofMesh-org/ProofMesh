@@ -12,7 +12,7 @@
 
 ## 步骤
 
-1. **契约 sanity**：对 Python Host 跑 `python scripts/check_host_contract.py --base-url <A>`
+1. **契约 sanity**：对 Python Host 跑 `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-contract -- --base-url <A>`
    （带两个 token 环境变量）。FAIL 则 fixture 或 Host 本身有问题，先修再继续。
 2. **读热面基线**：`BENCH_BASE_URL=<A> cargo run --manifest-path rust/Cargo.toml -p pm-bench --bin read_load`
    （匿名一轮、带 member token 一轮）。记录 per-route qps / p50 / p95 / p99 与
@@ -55,7 +55,7 @@
    配置生效、进程重载和客户端重试均计入耗时。通过代理外侧的同一预发入口，按记录的间隔发起以下四项读取，
    标记轮次；读热面独立采样，下一轮公开及鉴权读取无需等待客户端查询返回。每个请求的超时上限取剩余时间。
    - 匿名 `GET /api/cluster/live?public=1` 返回 200 且快照含 `tasks_summary`。
-   - 测试成员鉴权 `GET /api/tasks` 返回 200 且含预置任务。响应体字段见[黑盒契约](../scripts/check_host_contract.py)。
+   - 测试成员鉴权 `GET /api/tasks` 返回 200 且含预置任务。响应体字段见[黑盒契约](../rust/tools/pm-tools/src/host_contract.rs)。
    - 原客户端用原身份调用 `get_lease_status`，核对同一节点的租约仍有效，持有者及 `lease_epoch` 与切换前一致。
    - 同一客户端以原 `job_id` 调用 `get_verification_job`，核对原 `submission_id` 和终态 `result`。
      两份样本的关联字段见[标识契约](INTERFACE_CONTRACT.md)。客户端返回工具错误或结果不符均记为该项失败。
