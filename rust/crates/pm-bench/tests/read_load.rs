@@ -48,7 +48,6 @@ fn read_load_times_complete_responses_and_distinguishes_short_reads() {
         .env("BENCH_WORKERS", "1")
         .env("BENCH_OPS", "1")
         .env_remove("BENCH_MEMBER_TOKEN")
-        .env("NO_PROXY", "127.0.0.1")
         .output()
         .unwrap();
     let report = String::from_utf8(output.stdout).unwrap();
