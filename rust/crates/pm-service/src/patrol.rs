@@ -6,7 +6,6 @@
 use pm_data::{DataError, PatrolRepository};
 use pm_domain::patrol::{
     scan_patrol_candidates, PatrolCandidateRecord, PatrolReviewState, PatrolStatusChange,
-    PatrolUpsertOutcome,
 };
 use pm_domain::DomainError;
 
@@ -42,31 +41,36 @@ pub async fn run_result_patrol(
         .map_err(DataError::into_domain)?;
     let scanned = scan_patrol_candidates(&snapshot.tasks, &snapshot.nodes);
     let mut report = PatrolRunReport::default();
-    for candidate in scanned {
-        let status_class = candidate.status.as_str().to_string();
-        let record = PatrolCandidateRecord {
-            task_id: candidate.task_id,
-            node_id: candidate.node_id.unwrap_or_default(),
-            status_class: status_class.clone(),
-            statement: candidate.statement,
-            merged_source: candidate.merged_source,
-            merge_version: candidate.merge_version,
-            depends_on: candidate.depends_on,
-            first_seen_at: now,
-            last_seen_at: now,
-            seen_count: 1,
-            status_history: vec![PatrolStatusChange {
-                status: status_class,
-                at: now,
-            }],
-            review_state: PatrolReviewState::Pending,
-            review_note: String::new(),
-            reviewed_at: None,
-        };
-        let outcome: PatrolUpsertOutcome = repo
-            .upsert_patrol_candidate(&record, now)
-            .await
-            .map_err(DataError::into_domain)?;
+    let records: Vec<_> = scanned
+        .into_iter()
+        .map(|candidate| {
+            let status_class = candidate.status.as_str().to_string();
+            PatrolCandidateRecord {
+                task_id: candidate.task_id,
+                node_id: candidate.node_id.unwrap_or_default(),
+                status_class: status_class.clone(),
+                statement: candidate.statement,
+                merged_source: candidate.merged_source,
+                merge_version: candidate.merge_version,
+                depends_on: candidate.depends_on,
+                first_seen_at: now,
+                last_seen_at: now,
+                seen_count: 1,
+                status_history: vec![PatrolStatusChange {
+                    status: status_class,
+                    at: now,
+                }],
+                review_state: PatrolReviewState::Pending,
+                review_note: String::new(),
+                reviewed_at: None,
+            }
+        })
+        .collect();
+    let outcomes = repo
+        .upsert_patrol_batch(&records, now)
+        .await
+        .map_err(DataError::into_domain)?;
+    for (record, outcome) in records.into_iter().zip(outcomes) {
         report.total += 1;
         if outcome.is_new {
             report.new_candidates.push(record);

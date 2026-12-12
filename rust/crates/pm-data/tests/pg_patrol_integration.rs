@@ -182,6 +182,25 @@ async fn postgres_patrol_repository_contract() {
     assert_eq!(row.status_history.len(), 3);
     assert_eq!(row.status_history.last().unwrap().status, row.status_class);
 
+    // A failed row rolls back preceding writes in this scan.
+    let batch = [
+        candidate("a-first", "merged"),
+        candidate("z-bad", "invalid"),
+    ];
+    assert!(repo.upsert_patrol_batch(&batch, 42.).await.is_err());
+    assert!(!repo
+        .list_patrol_candidates()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.task_id == "a-first"));
+    sqlx::query("UPDATE tasks SET status='ACTIVE' WHERE task_id='L-patrol'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let active = repo.patrol_snapshot().await.unwrap();
+    assert!(active.tasks[0].merged_source.is_none());
+
     // 5. Reviewing an unknown candidate is NotFound.
     let err = repo
         .record_patrol_review("L-missing", "", PatrolReviewState::Reviewed, "", 600.0)

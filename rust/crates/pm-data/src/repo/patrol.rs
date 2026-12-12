@@ -28,6 +28,13 @@ pub trait PatrolRepository: Send + Sync {
         now: f64,
     ) -> Result<PatrolUpsertOutcome, DataError>;
 
+    /// Persist one scan atomically, returning outcomes in the input order.
+    async fn upsert_patrol_batch(
+        &self,
+        candidates: &[PatrolCandidateRecord],
+        now: f64,
+    ) -> Result<Vec<PatrolUpsertOutcome>, DataError>;
+
     /// Persisted candidates ordered by status class then ids (queue slice).
     async fn list_patrol_candidates(&self) -> Result<Vec<PatrolCandidateRecord>, DataError>;
 
@@ -43,7 +50,8 @@ pub trait PatrolRepository: Send + Sync {
 }
 
 const PATROL_TASKS: &str =
-    "SELECT task_id, frozen_statement, status, merged_source, merge_version \
+    "SELECT task_id, frozen_statement, status,
+        CASE WHEN status IN ('MERGED','PREFLIGHT_PASSED','GOLDBACH_PROVED') THEN merged_source END AS merged_source, merge_version \
      FROM tasks ORDER BY task_id";
 const PATROL_NODES: &str = "SELECT node_id, task_id, statement, status, parent_node_id, depends_on,
      COALESCE(verified_body, '') ~ '[^[:space:]]' AS has_verified_body,
@@ -106,6 +114,77 @@ impl DecodeRow for PatrolCandidateRecord {
     }
 }
 
+async fn upsert_one(
+    tx: &mut sqlx::PgConnection,
+    candidate: &PatrolCandidateRecord,
+    now: f64,
+) -> Result<PatrolUpsertOutcome, DataError> {
+    // A row lock alone cannot protect a missing key. Let PostgreSQL
+    // arbitrate the insert before reading the winner in a fresh statement.
+    let history_json = serde_json::to_string(&candidate.status_history)
+        .map_err(|e| DataError::Query(format!("patrol history encode: {e}")))?;
+    let depends_json = serde_json::to_string(&candidate.depends_on)
+        .map_err(|e| DataError::Query(format!("patrol depends encode: {e}")))?;
+    let inserted = sqlx::query(PATROL_INSERT)
+        .bind(&candidate.task_id)
+        .bind(&candidate.node_id)
+        .bind(&candidate.status_class)
+        .bind(&candidate.statement)
+        .bind(&candidate.merged_source)
+        .bind(candidate.merge_version)
+        .bind(&depends_json)
+        .bind(now)
+        .bind(now)
+        .bind(1_i32)
+        .bind(history_json)
+        .bind(PatrolReviewState::Pending.as_str())
+        .bind("")
+        .bind(Option::<f64>::None)
+        .execute(&mut *tx)
+        .await?;
+    if inserted.rows_affected() == 1 {
+        return Ok(PatrolUpsertOutcome {
+            is_new: true,
+            status_changed: false,
+            previous_status: None,
+        });
+    }
+    let row = sqlx::query(PATROL_SELECT_ONE)
+        .bind(&candidate.task_id)
+        .bind(&candidate.node_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let current = PatrolCandidateRecord::decode(&row)?;
+    let status_changed = current.status_class != candidate.status_class;
+    let previous_status = status_changed.then(|| current.status_class.clone());
+    let mut history = current.status_history;
+    if status_changed {
+        history.push(PatrolStatusChange {
+            status: candidate.status_class.clone(),
+            at: now,
+        });
+    }
+    let history_json = serde_json::to_string(&history)
+        .map_err(|e| DataError::Query(format!("patrol history encode: {e}")))?;
+    sqlx::query(PATROL_UPDATE)
+        .bind(&candidate.task_id)
+        .bind(&candidate.node_id)
+        .bind(&candidate.status_class)
+        .bind(&candidate.statement)
+        .bind(&candidate.merged_source)
+        .bind(candidate.merge_version)
+        .bind(depends_json)
+        .bind(now)
+        .bind(history_json)
+        .execute(&mut *tx)
+        .await?;
+    Ok(PatrolUpsertOutcome {
+        is_new: false,
+        status_changed,
+        previous_status,
+    })
+}
+
 #[async_trait]
 impl PatrolRepository for PgRepositories {
     async fn patrol_snapshot(&self) -> Result<PatrolSnapshotInput, DataError> {
@@ -163,72 +242,31 @@ impl PatrolRepository for PgRepositories {
         now: f64,
     ) -> Result<PatrolUpsertOutcome, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        // A row lock alone cannot protect a missing key. Let PostgreSQL
-        // arbitrate the insert before reading the winner in a fresh statement.
-        let history_json = serde_json::to_string(&candidate.status_history)
-            .map_err(|e| DataError::Query(format!("patrol history encode: {e}")))?;
-        let depends_json = serde_json::to_string(&candidate.depends_on)
-            .map_err(|e| DataError::Query(format!("patrol depends encode: {e}")))?;
-        let inserted = sqlx::query(PATROL_INSERT)
-            .bind(&candidate.task_id)
-            .bind(&candidate.node_id)
-            .bind(&candidate.status_class)
-            .bind(&candidate.statement)
-            .bind(&candidate.merged_source)
-            .bind(candidate.merge_version)
-            .bind(&depends_json)
-            .bind(now)
-            .bind(now)
-            .bind(1_i32)
-            .bind(history_json)
-            .bind(PatrolReviewState::Pending.as_str())
-            .bind("")
-            .bind(Option::<f64>::None)
-            .execute(&mut *tx)
-            .await?;
-        if inserted.rows_affected() == 1 {
-            tx.commit().await?;
-            return Ok(PatrolUpsertOutcome {
-                is_new: true,
-                status_changed: false,
-                previous_status: None,
-            });
-        }
-        let row = sqlx::query(PATROL_SELECT_ONE)
-            .bind(&candidate.task_id)
-            .bind(&candidate.node_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        let current = PatrolCandidateRecord::decode(&row)?;
-        let status_changed = current.status_class != candidate.status_class;
-        let previous_status = status_changed.then(|| current.status_class.clone());
-        let mut history = current.status_history;
-        if status_changed {
-            history.push(PatrolStatusChange {
-                status: candidate.status_class.clone(),
-                at: now,
-            });
-        }
-        let history_json = serde_json::to_string(&history)
-            .map_err(|e| DataError::Query(format!("patrol history encode: {e}")))?;
-        sqlx::query(PATROL_UPDATE)
-            .bind(&candidate.task_id)
-            .bind(&candidate.node_id)
-            .bind(&candidate.status_class)
-            .bind(&candidate.statement)
-            .bind(&candidate.merged_source)
-            .bind(candidate.merge_version)
-            .bind(depends_json)
-            .bind(now)
-            .bind(history_json)
-            .execute(&mut *tx)
-            .await?;
+        let outcome = upsert_one(&mut tx, candidate, now).await?;
         tx.commit().await?;
-        Ok(PatrolUpsertOutcome {
-            is_new: false,
-            status_changed,
-            previous_status,
-        })
+        Ok(outcome)
+    }
+
+    async fn upsert_patrol_batch(
+        &self,
+        candidates: &[PatrolCandidateRecord],
+        now: f64,
+    ) -> Result<Vec<PatrolUpsertOutcome>, DataError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Two scans may see different status classes. Lock in primary key
+        // order independent of the presentation order to avoid deadlocks.
+        let mut order: Vec<_> = candidates.iter().enumerate().collect();
+        order.sort_by_key(|(_, c)| (&c.task_id, &c.node_id));
+        let mut results = Vec::with_capacity(candidates.len());
+        let mut tx = self.pool.begin_read_write().await?;
+        for (index, c) in order {
+            results.push((index, upsert_one(&mut tx, c, now).await?));
+        }
+        tx.commit().await?;
+        results.sort_unstable_by_key(|(index, _)| *index);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
     }
 
     async fn list_patrol_candidates(&self) -> Result<Vec<PatrolCandidateRecord>, DataError> {

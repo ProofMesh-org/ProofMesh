@@ -70,6 +70,46 @@ impl Default for MockPatrolRepo {
     }
 }
 
+fn upsert_one(
+    state: &mut MockPatrolState,
+    candidate: &PatrolCandidateRecord,
+    now: f64,
+) -> Result<PatrolUpsertOutcome, DataError> {
+    let key = (candidate.task_id.clone(), candidate.node_id.clone());
+    match state.candidates.get_mut(&key) {
+        Some(current) => {
+            let status_changed = current.status_class != candidate.status_class;
+            let previous_status = status_changed.then(|| current.status_class.clone());
+            if status_changed {
+                current.status_history.push(PatrolStatusChange {
+                    status: candidate.status_class.clone(),
+                    at: now,
+                });
+            }
+            current.status_class = candidate.status_class.clone();
+            current.statement = candidate.statement.clone();
+            current.merged_source = candidate.merged_source.clone();
+            current.merge_version = candidate.merge_version;
+            current.depends_on = candidate.depends_on.clone();
+            current.last_seen_at = current.last_seen_at.max(now);
+            current.seen_count += 1;
+            Ok(PatrolUpsertOutcome {
+                is_new: false,
+                status_changed,
+                previous_status,
+            })
+        }
+        None => {
+            state.candidates.insert(key, candidate.clone());
+            Ok(PatrolUpsertOutcome {
+                is_new: true,
+                status_changed: false,
+                previous_status: None,
+            })
+        }
+    }
+}
+
 #[async_trait]
 impl PatrolRepository for MockPatrolRepo {
     async fn patrol_snapshot(&self) -> Result<PatrolSnapshotInput, DataError> {
@@ -81,40 +121,19 @@ impl PatrolRepository for MockPatrolRepo {
         candidate: &PatrolCandidateRecord,
         now: f64,
     ) -> Result<PatrolUpsertOutcome, DataError> {
+        upsert_one(&mut self.state.write().unwrap(), candidate, now)
+    }
+
+    async fn upsert_patrol_batch(
+        &self,
+        candidates: &[PatrolCandidateRecord],
+        now: f64,
+    ) -> Result<Vec<PatrolUpsertOutcome>, DataError> {
         let mut state = self.state.write().unwrap();
-        let key = (candidate.task_id.clone(), candidate.node_id.clone());
-        match state.candidates.get_mut(&key) {
-            Some(current) => {
-                let status_changed = current.status_class != candidate.status_class;
-                let previous_status = status_changed.then(|| current.status_class.clone());
-                if status_changed {
-                    current.status_history.push(PatrolStatusChange {
-                        status: candidate.status_class.clone(),
-                        at: now,
-                    });
-                }
-                current.status_class = candidate.status_class.clone();
-                current.statement = candidate.statement.clone();
-                current.merged_source = candidate.merged_source.clone();
-                current.merge_version = candidate.merge_version;
-                current.depends_on = candidate.depends_on.clone();
-                current.last_seen_at = current.last_seen_at.max(now);
-                current.seen_count += 1;
-                Ok(PatrolUpsertOutcome {
-                    is_new: false,
-                    status_changed,
-                    previous_status,
-                })
-            }
-            None => {
-                state.candidates.insert(key, candidate.clone());
-                Ok(PatrolUpsertOutcome {
-                    is_new: true,
-                    status_changed: false,
-                    previous_status: None,
-                })
-            }
-        }
+        candidates
+            .iter()
+            .map(|c| upsert_one(&mut state, c, now))
+            .collect()
     }
 
     async fn list_patrol_candidates(&self) -> Result<Vec<PatrolCandidateRecord>, DataError> {
