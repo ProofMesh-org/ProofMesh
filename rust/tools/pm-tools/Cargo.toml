@@ -10,3 +10,6 @@ publish = false
 regex-automata = "0.4"
 sha2.workspace = true
 serde_json.workspace = true
+regex = "1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+tempfile = "3"
