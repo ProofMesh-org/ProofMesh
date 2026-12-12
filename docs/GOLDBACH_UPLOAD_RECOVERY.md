@@ -18,3 +18,9 @@
 5. 中断后先重新预览并核对两份设置。发生冲突时保持发送者暂停，查明旧编号、任务版本、提交头和账号差异。不能通过删除 outbox 或清空回执恢复。回退时保留兼容的 v1 文档和 16 条历史上限，仅恢复一个经授权的旧网关实例。
 
 在隔离 PG16 运行 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_goldbach_receipt`。合成夹具覆盖双消费者、第二次写入失败后回滚、跨连接幂等、错误身份和证据不完整时两份记录均不变。
+
+## 记录明确失败
+
+`pm_data::goldbach_receipt::record_failure` 只记账，不发起请求。调用方须提供本次 `DISPATCHING` 对应的 outbox 版本。版本过期时重新读状态，不得以新版本盲目重放旧错误。对网络断连、响应格式变化和未独立确认的 5xx，使用 `Failure::Ambiguous`，不改文档、计数或重试时间。即使已达到尝试次数上限也应先核对回执。
+
+只有在已独立确认本次上传没有注册时，才可传 `ConfirmedAbsent` 及 HTTP 状态。408、429、5xx 按旧版默认值从 2 秒开始指数退避，最大 300 秒，抖动比例 25%。调用方提供均匀分布的 0 至 1 采样值和可选的绝对 Unix 秒 `retry_after`。最终时间不得早于该值。其他 4xx 及耗尽预算的明确失败转为 `FAILED_TERMINAL`。保留原 UUID、尝试次数和最近 16 条历史，只记录状态码。该库未接入发送调度，未提供自动重开死信的路径。
