@@ -105,15 +105,18 @@ pm-archive-inspect --node replay=./replay-cursor --format json
 
 ### 作业终态与验证结果（迁移 9）
 
-版本 9 追加两个独立且默认关闭的触发器。升级保留版本 8 的采集开关。先更新所有消费者、检查器和中心读取器，使其接受新增阶段和状态，再在合成环境开启下列触发器。旧消费者不能识别新增枚举，回退前先停止采集并用新版读者排空待投记录。保留新版工具用于读取这段时间的档案。
+版本 9 追加三个独立且默认关闭的触发器。升级保留版本 8 的采集开关。先更新所有消费者、检查器和中心读取器，使其接受新增阶段和状态，再在合成环境开启下列触发器。旧消费者不能识别新增枚举，回退前先停止采集并用新版读者排空待投记录。保留新版工具用于读取这段时间的档案。
 
 ```sql
 ALTER TABLE verification_jobs ENABLE TRIGGER capture_terminal_job;
 ALTER TABLE verifications ENABLE TRIGGER capture_verification_result;
+ALTER TABLE runtime_settings ENABLE TRIGGER capture_gateway_receipt;
 ```
 
 - `job.completed` 记录 DONE、FAILED 或 EXPIRED，沿用同一作业序号。租约回收清空 Worker 和 claim 时，仅在代次未变的情况下使用变更前的关联摘要。DONE 只表示作业结束。
 - `verification.result` 在 `verifications` 新增时记录一次单独的验证结果。只有参与判定、守卫通过、编译器实检并且 Lean 或 Docker 后端返回成功才记录 VERIFIED。明确失败记为 REJECTED，未计入结果、未实检或无法确认的成功记为 INCONCLUSIVE。单次成功不代表整个任务已经完成或官方已接受。
 - 验证记录按节点序列化，内部业务键为 `node:` 加节点摘要。输出只给 `node_id` 和 `task_id` 的摘要，不猜测 `job_id`。不传送错误内容、验证事实或源码。任务、作业和节点时钟之间无全局提交顺序保证。
 
-关闭时将上述两条语句的 `ENABLE` 换为 `DISABLE`。即使终态采集关闭，版本 8 的排队和领取仍遵循原开关。官方回执仍需单独接入。
+- `gateway.receipt` 仅观察本地 `goldbach_gateway_jobs` 中带提交编号的 accepted 变更。以任务、提交编号的摘要组合去重，按任务维护网关序号。只保存关联摘要，不保存原始状态文档、诊断或证明。读取器按 `goldbach-gateway` 生成事件 ID，不附带虚构的作业编号或租约代次。该事件不负责外部提交，也不认定积分到账。
+
+关闭时将上述三条语句的 `ENABLE` 换为 `DISABLE`。即使终态采集关闭，版本 8 的排队和领取仍遵循原开关。回退至版本 8 消费者前必须先排空新增事件，历史回放使用版本 9 工具。

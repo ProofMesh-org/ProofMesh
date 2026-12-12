@@ -603,4 +603,129 @@ async fn exercise_results(pool: &pm_data::PgPoolHandle) {
         .unwrap(),
         4
     );
+
+    let start: i64 = sqlx::query_scalar("SELECT max(cursor_id)+1 FROM node_event_outbox")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE runtime_settings ENABLE TRIGGER capture_gateway_receipt")
+        .execute(db)
+        .await
+        .unwrap();
+    let save =
+        "INSERT INTO runtime_settings(name,value,version) VALUES('goldbach_gateway_jobs',$1,1)
+        ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value,version=runtime_settings.version+1";
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query(save)
+        .bind(
+            json!({"jobs":{"rolled-back":{"state":"accepted","submission_id":"never"}}})
+                .to_string(),
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    for value in [
+        r#"{"jobs":[]}"#,
+        r#"{"jobs":null}"#,
+        "legacy-invalid",
+        r#"{"jobs":{" ":{"state":"accepted","submission_id":"x"},"missing":{"state":"accepted"},"blank":{"state":"accepted","submission_id":" "},"no-state":{"submission_id":"x"},"bad":{"state":"accepted","submission_id":{}}}}"#,
+    ] {
+        sqlx::query(save).bind(value).execute(db).await.unwrap();
+    }
+    for state in [
+        "checking",
+        "kernel_verified",
+        "accepted",
+        "accepted",
+        "checking",
+        "accepted",
+    ] {
+        let body = json!({"jobs":{"private-task":{"state":state,"submission_id":"private-submission","outbox_key":"private-key","diagnostic":"private-body"}}});
+        sqlx::query(save)
+            .bind(body.to_string())
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let mut replay = Replay::open(pool, ReplayRange::Cursor(start, i64::MAX))
+        .await
+        .unwrap();
+    let page = replay.next_page().await.unwrap();
+    replay.close().await.unwrap();
+    assert_eq!(page.len(), 1);
+    let row = &page[0].1;
+    assert_eq!(row.fields()["stage"], "gateway.receipt");
+    assert_eq!(row.fields()["service"], "goldbach-gateway");
+    assert_eq!(row.fields()["detail"], json!({"state":"ACCEPTED"}));
+    assert!(row.fields()["outbox_key"].is_string() && row.fields()["submission_id"].is_string());
+    assert!(row.fields().get("job_id").is_none());
+    assert!(!row.json_line().contains("private-"));
+    let next = json!({"jobs":{
+        "private-task":{"state":"accepted","submission_id":"private-second"},
+        "private-other":{"state":"accepted","submission_id":"private-submission"}
+    }});
+    sqlx::query(save)
+        .bind(next.to_string())
+        .execute(db)
+        .await
+        .unwrap();
+    let sequences: Vec<i64> = sqlx::query_scalar(
+        "SELECT job_seq FROM node_event_outbox WHERE state='ACCEPTED' ORDER BY job_seq",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(sequences, [1, 1, 2]);
+
+    // Compare every pending row (including the pagination fixture) with the
+    // durable archive. Previously acknowledged rows belong to earlier volumes.
+    use std::{
+        collections::BTreeSet,
+        sync::{Arc, Mutex},
+    };
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT min(cursor_id) FROM node_event_outbox WHERE archived_at IS NULL",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let mut replay = Replay::open(pool, ReplayRange::Cursor(pending, i64::MAX))
+        .await
+        .unwrap();
+    let mut expected = BTreeSet::new();
+    loop {
+        let page = replay.next_page().await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for (_, row) in page {
+            assert!(expected.insert(row.fields()["event_id"].as_str().unwrap().to_owned()));
+        }
+    }
+    replay.close().await.unwrap();
+    assert_eq!(expected.len(), 258 + 5 + 3);
+    let dir = Temp::new();
+    let archive = Arc::new(Mutex::new(Archive::open(&dir.0, DEFAULT_BUDGET).unwrap()));
+    while delivery::drain_batch(pool, archive.clone(), 32)
+        .await
+        .unwrap()
+        > 0
+    {}
+    drop(archive);
+    let stored = rows(&dir.0);
+    assert_eq!(stored.len(), expected.len());
+    for row in stored {
+        assert!(expected.remove(row["event_id"].as_str().unwrap()));
+    }
+    assert!(expected.is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM node_event_outbox WHERE archived_at IS NULL"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        0
+    );
 }

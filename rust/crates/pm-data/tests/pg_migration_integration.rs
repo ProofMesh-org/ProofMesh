@@ -285,11 +285,12 @@ async fn run_schema_bootstrap_contract(
     let report = apply_schema_migrations(&pool, bundle, 1235.).await.unwrap();
     assert_eq!(report.applied_versions, vec![9]);
     let trigger_modes:Vec<(String,String)>=sqlx::query_as("SELECT tgname,tgenabled::text FROM pg_trigger WHERE tgrelid IN
-        ('verification_jobs'::regclass,'verifications'::regclass) AND tgname LIKE 'capture_%' ORDER BY tgname")
+        ('verification_jobs'::regclass,'verifications'::regclass,'runtime_settings'::regclass) AND tgname LIKE 'capture_%' ORDER BY tgname")
         .fetch_all(pool.pool()).await.unwrap();
     assert_eq!(
         trigger_modes,
         vec![
+            ("capture_gateway_receipt".into(), "D".into()),
             ("capture_terminal_job".into(), "D".into()),
             ("capture_verification_event".into(), "O".into()),
             ("capture_verification_result".into(), "D".into())

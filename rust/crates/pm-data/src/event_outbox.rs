@@ -18,7 +18,14 @@ impl Delivery {
         let state: String = row.try_get("state")?;
         let business_key: String = row.try_get("job_hash")?;
         let node = business_key.strip_prefix("node:");
+        let receipt = business_key.starts_with("gateway:") && state == "ACCEPTED";
+        let service = if receipt {
+            "goldbach-gateway"
+        } else {
+            "pm-host"
+        };
         let stage = match (node.is_some(), state.as_str()) {
+            (false, "ACCEPTED") if receipt => "gateway.receipt",
             (false, "QUEUED") => "job.queued",
             (false, "CLAIMED") => "worker.claim",
             (false, "DONE" | "FAILED" | "EXPIRED") => "job.completed",
@@ -26,15 +33,17 @@ impl Delivery {
             _ => "invalid",
         };
         let raw = json!({
-            "schema": EVENT_SCHEMA, "event_id": event_id("pm-host", &key),
-            "stream": "state", "service": "pm-host",
+            "schema": EVENT_SCHEMA, "event_id": event_id(service, &key),
+            "stream": "state", "service":service,
             "stage":stage,"node_id":node,
             "task_id": row.try_get::<String,_>("task_hash")?,
-            "job_id": node.is_none().then_some(&business_key),
+            "job_id": (node.is_none() && !receipt).then_some(&business_key),
+            "submission_id":row.try_get::<Option<String>,_>("submission_hash")?,
+            "outbox_key":row.try_get::<Option<String>,_>("outbox_hash")?,
             "worker_id": row.try_get::<Option<String>,_>("worker_hash")?,
             "claim_id": row.try_get::<Option<String>,_>("claim_hash")?,
             "source_ms": row.try_get::<i64,_>("source_ms")?, "stored_ms": null,
-            "detail": {"state":state,"lease_epoch":row.try_get::<i32,_>("lease_epoch")?}
+            "detail": {"state":state,"lease_epoch":(!receipt).then_some(row.try_get::<i32,_>("lease_epoch")?)}
         });
         Ok(Self {
             cursor: row.try_get("cursor_id")?,
