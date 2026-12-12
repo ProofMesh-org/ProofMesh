@@ -1,4 +1,4 @@
-//! Strict L1 checks in an already isolated, immutable Lean workspace.
+//! Local checks in an already isolated, immutable Lean workspace.
 //! This adapter does not provision isolation, grant admission or emit L2 receipts.
 use crate::{guard, probe, LeanProbe, Limits, ProbeOutcome, TrustedBaseline};
 use pm_domain::{goldbach_gap::strict_lean_tokens, ExecutionClass};
@@ -111,6 +111,8 @@ enum Check<'a> {
     Strict,
     #[cfg(target_os = "linux")]
     Overlay(&'a crate::overlay::Prepared),
+    #[cfg(target_os = "linux")]
+    Preflight(crate::preflight::Toolkit<'a>),
     Template,
     Axioms(&'a str),
     Environment,
@@ -196,6 +198,18 @@ impl Verifier<'_> {
         self.check(module, stop, Check::Overlay(overlays))
     }
 
+    /// L2 is never inferred from a strict L1 result. The operator supplies the
+    /// heavy-tier verifier configuration and a mandatory trusted guard launcher.
+    #[cfg(target_os = "linux")]
+    pub fn preflight(
+        &self,
+        module: &Module<'_>,
+        toolkit: crate::preflight::Toolkit<'_>,
+        stop: &AtomicBool,
+    ) -> Verdict {
+        self.check(module, stop, Check::Preflight(toolkit))
+    }
+
     pub fn verify_template(&self, module: &Module<'_>, stop: &AtomicBool) -> TemplateResult {
         let r = self.check(module, stop, Check::Template);
         TemplateResult {
@@ -273,31 +287,6 @@ impl Verifier<'_> {
         let visible = guard::mask_comments(module.source)
             .expect("balanced header")
             .replace("\r\n", "\n");
-        // Only root declarations are supported. Do not let namespace aliases
-        // redirect an audit to a different declaration with the same short name.
-        if visible
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .any(|w| {
-                matches!(
-                    w,
-                    "namespace"
-                        | "section"
-                        | "mutual"
-                        | "end"
-                        | "export"
-                        | "instance"
-                        | "private"
-                        | "protected"
-                )
-            })
-        {
-            return finish(
-                false,
-                false,
-                Some(EnvFault),
-                "unsupported declaration scope in strict module",
-            );
-        }
         let mut names = BTreeSet::new();
         let mut targets = Vec::new();
         if let Check::Axioms(target) = mode {
@@ -345,6 +334,15 @@ impl Verifier<'_> {
             }
             targets.push(name);
         }
+        let Some(qualified) = crate::scope::resolve(&visible, &targets) else {
+            return finish(
+                false,
+                false,
+                Some(EnvFault),
+                "unsupported or ambiguous declaration scope",
+            );
+        };
+        let targets = qualified.iter().map(String::as_str).collect::<Vec<_>>();
         #[cfg(target_os = "linux")]
         let _reader = match crate::workspace_lock(
             self.workspace_lock,
@@ -382,6 +380,41 @@ impl Verifier<'_> {
             _ => None,
         };
         let mut limits = self.limits;
+        #[cfg(target_os = "linux")]
+        if let Check::Preflight(toolkit) = mode {
+            let Some(target) = module.target_module else {
+                return finish(false, false, Some(EnvFault), "missing L2 target");
+            };
+            if targets.as_slice() != [target] || self.lake.is_none() {
+                return finish(
+                    false,
+                    false,
+                    Some(EnvFault),
+                    "L2 target or environment mismatch",
+                );
+            }
+            limits.timeout = limits.timeout.saturating_sub(start.elapsed());
+            match toolkit.check(module, target, limits, stop) {
+                Ok(bytes) => limits.output_bytes = limits.output_bytes.saturating_sub(bytes),
+                Err(class) => {
+                    return finish(
+                        true,
+                        false,
+                        Some(class),
+                        "Toolkit preflight did not complete",
+                    )
+                }
+            }
+            limits.timeout = self.limits.timeout;
+            if limits.output_bytes == 0 {
+                return finish(
+                    true,
+                    false,
+                    Some(ResourceLimit),
+                    "preflight diagnostic budget exhausted",
+                );
+            }
+        }
         limits.timeout = limits.timeout.saturating_sub(start.elapsed());
         if limits.timeout.is_zero() {
             return finish(

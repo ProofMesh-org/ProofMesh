@@ -28,7 +28,21 @@ credentials or downloaded artifacts.
 
 A separate writer process exited with code 23 while holding a lock and anonymous input. The waiting reader hit its deadline, the next writer reused the original inode and only the lock remained. This fixture does not simulate a supervisor dying with a running compiler.
 
-The supported subset excludes scoped declarations, global simp rewrites, evaluator suffixes, L2 toolkit preflight and certificates. It cannot establish sandbox readiness or full Worker compatibility. Roll back by stopping new dispatch, draining children, preserving the pinned project and samples and restoring the previous executor.
+The supported subset excludes arbitrary namespace layouts, global simp rewrites, evaluator suffixes, large multi-file preflight and certificate exports with overlays. It cannot establish sandbox readiness or full Worker compatibility. Roll back by stopping new dispatch, draining children, preserving the pinned project and samples and restoring the previous executor.
+
+### Scoped declarations, L2 and certificate checks
+
+The [scope resolver](../rust/crates/pm-executor/src/scope.rs) handles balanced line-oriented sections and the merger's `ProofMesh.Node_<id>.goal` layout. A single matching theorem must remain visible after masking comments. Unknown or ambiguous scopes return an environment failure. Both implementations accepted the nested fixture and `noncomputable local instance`. Both allowed `local noncomputable instance` through the static check, then reported `LEAN_DIAG` from Lean 4.36.0.
+
+`Verifier::preflight` takes a heavy-tier configuration and an explicitly installed [toolkit launcher](../rust/crates/pm-executor/src/preflight.rs). It requires a single named `Conjectures.Area.Module` theorem, a matching target and a Lake environment. The launcher receives a temporary source path, repository, module, relative path and sorted community imports. A deployment using the upstream Python guard needs its own interpreter and launcher. The guard receives at most 120 seconds. Its output and elapsed time reduce the remaining compiler budget. Missing, rejected, overflowing and stalled guard fixtures all stopped before Lean. The successful launcher fixture handed a valid and an invalid sample to real Lean. Both matched the Python preflight verdict and compiler flags. No official toolkit or heavy Worker was exercised.
+
+[`certificate::export`](../rust/crates/pm-executor/src/certificate.rs) takes a separately pinned source hash and proposition. It runs strict verification, builds an isolated module and uses the pinned project's `checklemma` with explicit argv. It requires a single `MODULES` line naming the target, unique qualified dependencies, regular files with valid headers and a successful final check. It rereads the result, dependency digests and statement before returning a `CertificateArtifact`. This path limits each artifact to 8 MiB and the aggregate to 64 MiB. The deployment must enforce scratch disk, CPU, process count and memory limits. The synthetic checker and compiler are fixtures only. They do not produce real certificates. The source, leaf and dependency digests matched a separate Python reader fixture. Duplicate, malformed, changed and missing evidence, symlinks, failure and timeout returned no artifact. Each fixture workspace was removed.
+
+```sh
+cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-executor --lib --test verification --test certificate
+```
+
+Use the full comparison below for the optional real Lean examples. Keep the old execution path for unsupported inputs and until the deployment sandbox, actual toolkit and checker have been verified separately.
 
 ### Private overlay builds on Linux
 
@@ -51,7 +65,7 @@ export PM_GUARD_REFERENCE_PYTHON="$PM_EXECUTOR_PYTHON"
 cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-executor -- --include-ignored --test-threads=1
 ```
 
-The fixture uses `-M 512 -j 1`, 400000 heartbeats, a 64 KiB combined output budget and a 20 second deadline per request. The cold Lake run reached its deadline under an 8 GiB virtual address limit on this machine. With a 16 GiB limit it completed. This is a per-process address-space ceiling, independent of physical memory and admission tiers. The full local run passed all 24 tests with no ignored cases. CI can run the simulated tests without the optional toolchain by omitting `--include-ignored`.
+The fixture uses `-M 512 -j 1`, 400000 heartbeats, a 64 KiB combined output budget and a 20 second deadline per request. The cold Lake run reached its deadline under an 8 GiB virtual address limit on this machine. With a 16 GiB limit it completed. This is a per-process address-space ceiling, independent of physical memory and admission tiers. The full local run passed all 29 tests with no ignored cases. CI can run the simulated tests without the optional toolchain by omitting `--include-ignored`.
 
 ## Original probe comparisons
 

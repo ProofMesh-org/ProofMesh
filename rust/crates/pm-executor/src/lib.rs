@@ -6,12 +6,17 @@ use std::{
 mod baseline;
 pub use baseline::{run_baseline_probe, TrustedBaseline};
 pub mod capacity;
+#[cfg(target_os = "linux")]
+pub mod certificate;
 pub mod guard;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub mod overlay;
+#[cfg(target_os = "linux")]
+pub mod preflight;
 mod probe;
+mod scope;
 pub use probe::{run_trusted_probe, LeanProbe, ProbeOutcome};
 
 #[derive(Debug, Clone, Copy)]

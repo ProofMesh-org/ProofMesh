@@ -199,7 +199,10 @@ fn real_compilers_and_concurrent_cold_build() {
 from proofmesh.verifier import Verifier
 v=Verifier('lean', lean_bin=sys.argv[1],project_dir=sys.argv[2],l1_sandbox='none',unsafe_host_l1=True)
 s,sig=sys.argv[3:]
-if sig=='environment':
+if sig=='preflight':
+ r=v.preflight(s,'theorem Conjectures.Demo.Test : True',target_module='Conjectures.Demo.Test',allowed_imports=())
+ print(int(r.ok),int(r.guard_ok),int(r.compiler_checked),r.execution_class or 'OK')
+elif sig=='environment':
  errors,compiled,version=v.check_environment(imports=('Fixture',))
  assert not errors and compiled
  print(version)
@@ -256,6 +259,54 @@ else:
         );
     }
     assert!(!v.check_axioms(imported.source, "one", &imports, &stop).ok);
+    let l2 = Module {
+        source: "section\ntheorem Conjectures.Demo.Test : True := by trivial\nend",
+        signatures: &["theorem Conjectures.Demo.Test : True"],
+        allowed_imports: &BTreeSet::from([
+            "Conjectures.Demo.B".into(),
+            "Conjectures.Demo.A".into(),
+        ]),
+        target_module: Some("Conjectures.Demo.Test"),
+    };
+    let toolkit = pm_executor::preflight::Toolkit {
+        executable: Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/toolkit.sh"
+        )),
+        repository: dir,
+    };
+    fs::write(dir.join("guard-mode"), "success").unwrap();
+    let result = v.preflight(&l2, toolkit, &stop);
+    assert!(result.ok, "{result:?}");
+    assert_eq!(old(l2.source, "preflight"), "1 1 1 OK");
+    let guard_path = fs::read_to_string(dir.join("guard-called")).unwrap();
+    assert!(!Path::new(guard_path.trim()).exists());
+    let bad = Module {
+        source: "theorem Conjectures.Demo.Test : True := by exact missing",
+        ..l2
+    };
+    let result = v.preflight(&bad, toolkit, &stop);
+    assert_eq!(result.execution_class, Some(LeanDiag));
+    assert_eq!(old(bad.source, "preflight"), "0 1 1 LEAN_DIAG");
+    fs::write(dir.join("guard-mode"), "reject").unwrap();
+    let result = v.preflight(&l2, toolkit, &stop);
+    assert_eq!(result.execution_class, Some(EnvFault));
+    assert!(!result.compiler_checked && !result.diagnostic.contains("private"));
+    let invalid_order="section S\nlocal noncomputable instance : Inhabited Unit := ⟨()⟩\ntheorem goal : True := by trivial\nend S";
+    let rejected = v.verify(
+        &Module {
+            source: invalid_order,
+            signatures: &["theorem goal : True"],
+            ..m
+        },
+        &stop,
+    );
+    assert!(rejected.compiler_checked && rejected.execution_class == Some(LeanDiag));
+    assert!(old(invalid_order, "theorem goal : True").starts_with("0 1 1 LEAN_DIAG"));
+    for source in ["section S\nnoncomputable local instance : Inhabited Unit := ⟨()⟩\ntheorem goal : True := by trivial\nend S", "section\nnamespace ProofMesh.Node_demo\nsection ProofMeshHelpers\ntheorem goal : True := by trivial\nend ProofMeshHelpers\nend ProofMesh.Node_demo\nend"]{
+        let r=v.verify(&Module{source,signatures:&["theorem goal : True"],..m},&stop);
+        assert!(r.ok,"{r:?}");assert_eq!(old(source,"theorem goal : True"),"1 1 1 OK");
+    }
     for (ty, proof) in [
         ("True", "trivial"),
         ("False", "trivial"),
@@ -388,4 +439,74 @@ fn restart_after_writer_exit_preserves_lock_inode_and_drops_anonymous_input() {
     assert!(matches!(out.termination,pm_executor::Termination::Exited(s) if s.success()));
     assert_eq!(lock.metadata().unwrap().ino(), inode);
     assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
+fn toolkit_failure_never_falls_back_to_plain_l1() {
+    use pm_executor::preflight::Toolkit;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let lock = dir.join("workspace.lock");
+    fs::write(dir.join("lean-toolchain"), PIN).unwrap();
+    fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
+    let sha = format!("{:x}", Sha256::digest(b"{}"));
+    let mut v = verifier(dir, Path::new("/absent/lean"), &lock, &sha);
+    v.lake = Some(Path::new("/absent/lake"));
+    let stop = AtomicBool::new(false);
+    let target = "Conjectures.Demo.Test";
+    let m = Module {
+        source: "theorem Conjectures.Demo.Test : True := by trivial",
+        signatures: &["theorem Conjectures.Demo.Test : True"],
+        allowed_imports: &BTreeSet::from([
+            "Conjectures.Demo.B".into(),
+            "Conjectures.Demo.A".into(),
+        ]),
+        target_module: Some(target),
+    };
+    let toolkit = Toolkit {
+        executable: Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/toolkit.sh"
+        )),
+        repository: dir,
+    };
+    assert_eq!(
+        v.preflight(
+            &m,
+            Toolkit {
+                executable: Path::new("/absent/toolkit"),
+                ..toolkit
+            },
+            &stop
+        )
+        .execution_class,
+        Some(EnvFault)
+    );
+    assert!(
+        !v.preflight(
+            &Module {
+                target_module: Some("Conjectures.Demo.Other"),
+                ..m
+            },
+            toolkit,
+            &stop
+        )
+        .ok
+    );
+    assert!(!dir.join("guard-called").exists());
+    for (mode, bytes, class) in [
+        ("reject", 1024, EnvFault),
+        ("success", 4, ResourceLimit),
+        ("busy", 1024, ResourceLimit),
+    ] {
+        fs::write(dir.join("guard-mode"), mode).unwrap();
+        v.limits.timeout = Duration::from_millis(500);
+        v.limits.output_bytes = bytes;
+        let result = v.preflight(&m, toolkit, &stop);
+        assert_eq!(result.execution_class, Some(class));
+        assert!(!result.ok && !result.compiler_checked && !result.counts_toward_job_outcome());
+        let path = fs::read_to_string(dir.join("guard-called")).unwrap();
+        assert!(!Path::new(path.trim()).exists());
+        fs::remove_file(dir.join("guard-called")).unwrap();
+    }
 }

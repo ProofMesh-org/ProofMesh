@@ -179,14 +179,47 @@ fn parse<'a>(
     })
 }
 
-struct Budget<'a> {
+pub(crate) struct Budget<'a> {
     v: &'a Verifier<'a>,
     stop: &'a AtomicBool,
     start: Instant,
     left: usize,
 }
-impl Budget<'_> {
-    fn limits(&self) -> Result<Limits> {
+impl<'a> Budget<'a> {
+    pub(crate) fn new(v: &'a Verifier<'a>, stop: &'a AtomicBool) -> Self {
+        Self {
+            v,
+            stop,
+            start: Instant::now(),
+            left: v.limits.output_bytes,
+        }
+    }
+
+    pub(crate) fn search_path(&mut self, lake: &Path, version: &str) -> Result<Vec<PathBuf>> {
+        let raw = self.invoke(
+            lake,
+            &[
+                OsStr::new("env"),
+                OsStr::new("/usr/bin/printenv"),
+                OsStr::new("LEAN_PATH"),
+            ],
+            None,
+        )?;
+        let base = std::str::from_utf8(&raw)
+            .map_err(|_| EnvFault)?
+            .strip_suffix('\n')
+            .ok_or(EnvFault)?;
+        let base: Vec<_> = std::env::split_paths(base).collect();
+        if base.is_empty() || base.iter().any(|path| !path.is_absolute()) {
+            return Err(EnvFault);
+        }
+        let measured = self.invoke(self.v.lean, &[OsStr::new("--version")], None)?;
+        if !String::from_utf8_lossy(&measured).starts_with(&format!("Lean (version {version},")) {
+            return Err(EnvFault);
+        }
+        Ok(base)
+    }
+    pub(crate) fn limits(&self) -> Result<Limits> {
         if self.stop.load(Ordering::Acquire) {
             return Err(Transport);
         }
@@ -200,7 +233,7 @@ impl Budget<'_> {
             ..self.v.limits
         })
     }
-    fn lock(&self, path: &Path, write: bool) -> Result<fs::File> {
+    pub(crate) fn lock(&self, path: &Path, write: bool) -> Result<fs::File> {
         workspace_lock(path, write, self.limits()?, self.stop)
             .map_err(|_| EnvFault)?
             .map_err(|stop| match stop {
@@ -208,7 +241,12 @@ impl Budget<'_> {
                 _ => ResourceLimit,
             })
     }
-    fn invoke(&mut self, program: &Path, args: &[&OsStr], path: Option<&OsStr>) -> Result<Vec<u8>> {
+    pub(crate) fn invoke(
+        &mut self,
+        program: &Path,
+        args: &[&OsStr],
+        path: Option<&OsStr>,
+    ) -> Result<Vec<u8>> {
         let out = crate::run_with_path(
             program,
             args,
@@ -238,12 +276,7 @@ pub fn prepare(
     inventory: &Inventory<'_>,
     stop: &AtomicBool,
 ) -> Result<Prepared> {
-    let mut budget = Budget {
-        v,
-        stop,
-        start: Instant::now(),
-        left: v.limits.output_bytes,
-    };
+    let mut budget = Budget::new(v, stop);
     let runtime = runtime(v).ok_or(EnvFault)?;
     let lake = v.lake.ok_or(EnvFault)?;
     if !private(root)
@@ -291,27 +324,7 @@ pub fn prepare(
     }
     // Lake prepends its project and toolchain to inherited LEAN_PATH. Refuse
     // collisions and use the explicitly measured paths for direct compilation.
-    let raw = budget.invoke(
-        lake,
-        &[
-            OsStr::new("env"),
-            OsStr::new("/usr/bin/printenv"),
-            OsStr::new("LEAN_PATH"),
-        ],
-        None,
-    )?;
-    let base = std::str::from_utf8(&raw)
-        .map_err(|_| EnvFault)?
-        .strip_suffix('\n')
-        .ok_or(EnvFault)?;
-    let base: Vec<_> = std::env::split_paths(base).collect();
-    if base.is_empty() || base.iter().any(|path| !path.is_absolute()) {
-        return Err(EnvFault);
-    }
-    let measured = budget.invoke(v.lean, &[OsStr::new("--version")], None)?;
-    if !String::from_utf8_lossy(&measured).starts_with(&format!("Lean (version {version},")) {
-        return Err(EnvFault);
-    }
+    let base = budget.search_path(lake, version)?;
     let _writer = budget.lock(&root.join(".pm-overlay.lock"), true)?;
     // Only this cache owns the staging namespace. The exclusive lock rules
     // out any cooperating live builder before recovering an interrupted run.
