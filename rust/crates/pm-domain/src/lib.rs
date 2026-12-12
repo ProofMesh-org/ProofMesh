@@ -156,6 +156,7 @@ mod account;
 pub mod checkpoint;
 pub mod event_stream;
 pub mod goldbach_receipt;
+pub mod goldbach_retry;
 pub mod goldbach_sync;
 mod hardware;
 mod metrics;
