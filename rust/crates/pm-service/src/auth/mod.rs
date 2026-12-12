@@ -50,6 +50,8 @@ pub enum ReadRoute {
     SiteNotices,
     Notices,
     Tasks,
+    /// Member-level toolkit catalog search (`GET /api/toolkit/search`, #416 E).
+    ToolkitSearch,
     Metrics,
 }
 
@@ -139,7 +141,12 @@ impl AuthContext {
                 "instance credential is limited to its Prover session".into(),
             ));
         }
-        if self.verifier_only() && matches!(route, ReadRoute::Tasks | ReadRoute::Runtime) {
+        if self.verifier_only()
+            && matches!(
+                route,
+                ReadRoute::Tasks | ReadRoute::Runtime | ReadRoute::ToolkitSearch
+            )
+        {
             return Err(DomainError::Forbidden(
                 "verifier role restricted to worker endpoints".into(),
             ));

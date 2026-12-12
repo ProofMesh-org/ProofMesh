@@ -190,6 +190,13 @@ def _library_modules(library):
 
 
 def project_inventory(project_dir, *, verifier=None, required_modules=None):
+    if verifier is None:
+        return _project_inventory(project_dir, verifier, required_modules)
+    with verifier.workspace_lock.read():
+        return _project_inventory(project_dir, verifier, required_modules)
+
+
+def _project_inventory(project_dir, verifier, required_modules):
     project = Path(project_dir or ".").resolve()
 
     def read(name):
@@ -256,7 +263,10 @@ def local_environment_id(verifier, required_modules=None):
     Returns a ``sha256:<hex>`` value so the existing capability fields and their
     validation keep working while the identity now describes the workspace itself.
     """
-    inventory = local_inventory(verifier, required_modules)
+    return inventory_environment_id(local_inventory(verifier, required_modules))
+
+
+def inventory_environment_id(inventory):
     identity = [inventory.get("toolchain"), inventory.get("mathlib_rev"),
                 inventory.get("module_builds"), inventory.get("modules")]
     return "sha256:" + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()

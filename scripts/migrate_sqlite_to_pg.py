@@ -50,11 +50,11 @@ from proofmesh.checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from proofmesh.db import TRIGGERS
 from proofmesh.pg import (
     DEFAULT_DATABASE_ENV,
-    PG_HELPER_FUNCTIONS,
     PGConnection,
     validate_schema_name,
 )
 from proofmesh.schema import SCHEMA
+from proofmesh.schema._source import base_schema_sql
 from proofmesh.schema.verification import BACKFILL_WORKER_OWNERS
 
 #: Tables owned by ProofMesh's migration framework and never copied/truncated.
@@ -1955,7 +1955,7 @@ def _require_empty_pg_target(cur, pg_schema: PgSchemaInfo) -> None:
 
 def _bootstrap_pg_schema(pg_adapter) -> tuple[migrations.Migration, ...]:
     """Initialize PG target via ProofMesh's canonical DDL, triggers, and migrations."""
-    pg_adapter.executescript(PG_HELPER_FUNCTIONS + SCHEMA + broadcasts.SCHEMA + TRIGGERS)
+    pg_adapter.executescript(base_schema_sql())
     applied = migrations.apply_pending(pg_adapter)
     if applied:
         pg_adapter.executescript(TRIGGERS)

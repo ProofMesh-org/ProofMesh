@@ -1,6 +1,6 @@
 //! Embedded PostgreSQL schema migration engine for the Rust Host.
 //!
-//! `scripts/export_pg_schema_bundle.py` exports the Python schema and ordered
+//! `pm-schema-bundle` exports the versioned SQL schema and ordered
 //! migrations into `schema_bundle.json`; this module embeds that file with
 //! `include_str!` and applies it with the same semantics as
 //! `proofmesh.migrations.apply_pending`:
@@ -29,7 +29,7 @@ use crate::pool::{PgPoolConfig, PgPoolHandle};
 /// Format version understood by this build.
 pub const SCHEMA_BUNDLE_FORMAT: u32 = 1;
 
-/// The committed JSON bundle generated from the Python schema sources.
+/// The committed JSON bundle generated from the ordered SQL manifest.
 const SCHEMA_BUNDLE_JSON: &str = include_str!("schema_bundle.json");
 
 /// Errors surfaced by the schema migration path.
@@ -383,13 +383,44 @@ mod tests {
             ),
             (0, "base-ddl", "")
         );
+        // v3.0.0 fingerprints pin both the original migration names and SQL bytes.
+        // Later releases may append entries while preserving this prefix.
+        let released = &bundle.migrations[..7];
         assert_eq!(
-            bundle
-                .migrations
+            released
                 .iter()
-                .map(|migration| migration.version)
+                .map(|m| (m.version, m.checksum.as_str()))
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7]
+            vec![
+                (
+                    1,
+                    "6ea1edd503333d8e8599af50e66f702c3c440377dc35ebd5927cc356e2f2c9d1"
+                ),
+                (
+                    2,
+                    "aaa7d883203e7eedccb98d3a3177defa535d5532aec86a8a3a3967aeed38467c"
+                ),
+                (
+                    3,
+                    "d3196203fb87b9825133d7c4f0b1a434a80b2fe84400778f13df78bd418959d8"
+                ),
+                (
+                    4,
+                    "a459d6d7cd83eaf5cc2a8d9a4ccb9ba4c7926925f94276d1bd3b129da8206cad"
+                ),
+                (
+                    5,
+                    "aeaba6676f2f246a09ffd077d248e82a6f972f30dde34e975385d2bca45b8322"
+                ),
+                (
+                    6,
+                    "859c24958220e9e8ef47e95eaf693913b72077e2220ae9064b7e8a656a810e46"
+                ),
+                (
+                    7,
+                    "ca87a649fbec7a96259fe1f92a17f478fd6ffc1d2a60bbef2616cdb01191e6d5"
+                ),
+            ]
         );
     }
 

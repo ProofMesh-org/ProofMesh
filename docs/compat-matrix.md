@@ -1,12 +1,20 @@
 # 跨仓兼容矩阵定义（#277）
 
 本文档定义 #277 跨仓兼容矩阵的行、列与支持窗口；机器可读的版本清单在
-`docs/compat-manifest.json`，验证驱动在 `scripts/check_compat_matrix.py`。
+`docs/compat-manifest.json`，从仓库根目录运行以下 Rust 驱动。
+
+```sh
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-compat-matrix
+```
+
+未指定 Engine 地址或测试身份时，Engine 列显示 `skipped`。Web 和 Client 分别用 `COMPAT_WEB_ARTIFACT` 和 `COMPAT_CLIENT_ARTIFACT` 指向可信本地制品。指定 `COMPAT_WEB_BASE_URL` 后优先验证 HTTP 首页和清单。当前 Worker 构建和客户端 `.pyz` 版本探测仍需要 Python，可用 `PROOFMESH_TEST_PYTHON` 指定解释器。只有可信客户端制品可用于版本探测。
+
+缺少必需版本列、清单格式不受支持或任一探针失败时返回 1。未配置制品会跳过对应列。子进程失败时只报告状态，避免写出可能包含凭据的诊断正文。
 
 ## 矩阵维度
 
 - **行（Engine 形态）**：
-  - `dev`：ProofMesh@dev 的 Python Host（PG 16 无头引擎）；
+  - `dev`：ProofMesh@dev 的 Rust `pm-host`（PG 16 无头引擎）；
   - `rust-canary`：Rust `pm-host` Phase 1 灰度形态（#316 经 #357 合入已关闭）——
     该列以 pm-host 对同库 Python fixture Host 实测（#317 报告 §4 为实测记录）；
     预发灰度切流形态另由 #317 DoD 3 覆盖；

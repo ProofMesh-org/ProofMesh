@@ -239,3 +239,59 @@ class Capacity:
 
     def __exit__(self, *exc):
         self.release()
+
+
+class WorkspaceLock:
+    """Coordinate readers and builders of one Worker's Lake tree within its process."""
+
+    def __init__(self):
+        self._condition = Condition(Lock())
+        self._readers = 0
+        self._writer = False
+        self._writers_waiting = 0
+        self._held = local()
+
+    @contextmanager
+    def read(self):
+        # A nested read belongs to the current reader (or the publishing writer).
+        # Waiting for a queued writer here would deadlock the outer read.
+        if getattr(self._held, "mode", None):
+            yield
+            return
+        with self._condition:
+            self._condition.wait_for(lambda: not self._writer and not self._writers_waiting)
+            self._readers += 1
+        self._held.mode = "read"
+        try:
+            yield
+        finally:
+            self._held.mode = None
+            with self._condition:
+                self._readers -= 1
+                if not self._readers:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def write(self):
+        mode = getattr(self._held, "mode", None)
+        if mode == "write":
+            yield
+            return
+        if mode == "read":
+            raise RuntimeError("cannot upgrade a Lake workspace read lock")
+        with self._condition:
+            self._writers_waiting += 1
+            try:
+                self._condition.wait_for(lambda: not self._writer and not self._readers)
+                self._writer = True
+            finally:
+                self._writers_waiting -= 1
+                self._condition.notify_all()
+        self._held.mode = "write"
+        try:
+            yield
+        finally:
+            self._held.mode = None
+            with self._condition:
+                self._writer = False
+                self._condition.notify_all()

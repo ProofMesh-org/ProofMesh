@@ -1,0 +1,6 @@
+CREATE TABLE IF NOT EXISTS invite_codes (
+    invite_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, code_hint TEXT NOT NULL,
+    role TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]', max_uses INTEGER NOT NULL DEFAULT 1,
+    uses_count INTEGER NOT NULL DEFAULT 0, expires_at DOUBLE PRECISION, created_by TEXT,
+    created_at DOUBLE PRECISION NOT NULL, revoked_at DOUBLE PRECISION, note TEXT NOT NULL DEFAULT ''
+);

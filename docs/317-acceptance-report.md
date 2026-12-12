@@ -22,7 +22,7 @@ BENCH_RELEASE=1 python scripts/run_parity_acceptance.py
 
 Python 与 Rust 双跑时，让两端连接同一临时 schema，并共用随机生成的成员和 Verifier
 测试令牌。将两个 Host 的回环地址记为 `PYTHON_BASE_URL` 和 `RUST_BASE_URL`。
-对两端分别运行 `python scripts/check_host_contract.py --base-url <地址>`，
+对两端分别运行 `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-contract -- --base-url <地址>`，
 并通过 `PROOFMESH_CONTRACT_MEMBER_TOKEN` 和 `PROOFMESH_CONTRACT_VERIFIER_TOKEN`
 传入测试令牌。随后在仓库根目录运行对拍，将同一组令牌传给 `BENCH_MEMBER_TOKEN`
 和 `BENCH_VERIFIER_TOKEN`。
