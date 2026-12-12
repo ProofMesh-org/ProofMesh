@@ -181,6 +181,74 @@ mod tests {
         reg.accept_claim(&raw, now, now).unwrap().unwrap()
     }
     #[test]
+    fn malformed_claim_envelopes_never_create_a_lease_or_block_the_next_claim() {
+        let now = Instant::now();
+        let mut reg = Registration::new("fixture".into()).unwrap();
+        reg.ready = true;
+        let mut job = json!(assigned(now).job());
+        job["lease_ttl"] = json!(60);
+        let valid = json!({"job":job});
+        let mut reject = |bad: Value| {
+            assert!(
+                matches!(reg.accept_claim(&bad, now, now), Err(Error::InvalidReply)),
+                "{bad}"
+            );
+            assert!(reg
+                .accept_claim(&json!({"job":null}), now, now)
+                .unwrap()
+                .is_none());
+            assert!(reg.accept_claim(&valid, now, now).unwrap().is_some());
+        };
+        for bad in [
+            Value::Null,
+            json!(false),
+            json!(1),
+            json!("bad response"),
+            json!([]),
+            json!({}),
+        ] {
+            reject(bad);
+        }
+        for bad in [
+            json!(false),
+            json!(1),
+            json!("bad job"),
+            json!([]),
+            json!(["bad job"]),
+        ] {
+            reject(json!({"job":bad}));
+        }
+        for (key, values) in [
+            ("job_id", json!([null, "", 1])),
+            ("lease_epoch", json!([null, "1", true, -1])),
+            ("lease_ttl", json!([null, "60", true, 0, -1, 86401])),
+        ] {
+            let mut missing = valid.clone();
+            missing["job"].as_object_mut().unwrap().remove(key);
+            reject(missing);
+            for value in values.as_array().unwrap() {
+                let mut bad = valid.clone();
+                bad["job"][key] = value.clone();
+                reject(bad);
+            }
+        }
+        // With arbitrary_precision a very large integer survives JSON decoding.
+        let wire = valid.to_string();
+        assert!(wire.contains(r#""lease_ttl":60"#));
+        for number in ["Infinity", "NaN"] {
+            let bad = wire.replace(r#""lease_ttl":60"#, &format!(r#""lease_ttl":{number}"#));
+            assert!(serde_json::from_str::<Value>(&bad).is_err());
+        }
+        let huge = wire.replace(
+            r#""lease_ttl":60"#,
+            &format!(r#""lease_ttl":1{}"#, "0".repeat(1000)),
+        );
+        if let Ok(parsed) = serde_json::from_str::<Value>(&huge) {
+            reject(parsed);
+        }
+    }
+
+    #[test]
     fn claims_reject_wrong_identity_scope_and_late_delivery() {
         let now = Instant::now();
         let mut reg = Registration::new("fixture".into()).unwrap();
