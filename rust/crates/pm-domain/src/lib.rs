@@ -154,6 +154,7 @@ mod tests {
 
 mod account;
 pub mod checkpoint;
+pub mod event_stream;
 mod hardware;
 mod metrics;
 mod planner;
