@@ -202,8 +202,17 @@ fn finish(mut child: Child, deadline: Instant, abort: bool) -> Result<(), Status
     Ok(())
 }
 
+// proofmesh/goldbach_gateway.py:351-386 decodes stdout as UTF-8 and applies
+// str.strip() before reconcile calls json.loads() at line 1215.
+fn normalize_status_stdout(bytes: &[u8]) -> Result<&str, StatusError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| StatusError::InvalidJson)?;
+    // Python additionally treats ASCII information separators as whitespace.
+    Ok(text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\x1c'..='\x1f')))
+}
+
 fn parse_status(bytes: &[u8]) -> Result<Value, StatusError> {
-    let mut doc: Value = serde_json::from_slice(bytes).map_err(|_| StatusError::InvalidJson)?;
+    let json = normalize_status_stdout(bytes)?;
+    let mut doc: Value = serde_json::from_str(json).map_err(|_| StatusError::InvalidJson)?;
     let fields = doc.as_object_mut().ok_or(StatusError::InvalidStatus)?;
     // Check shape only. Identity, known states and receipt matching belong to
     // the domain, which also handles unconfirmed observations.
@@ -348,6 +357,34 @@ mod tests {
             assert!(!report.contains("simulated"));
             assert!(std::error::Error::source(&error).is_none());
         }
+    }
+
+    #[test]
+    fn strips_python_whitespace_only_around_status_json() {
+        let padded = format!("\u{a0}\x0b\x1c{STATUS}\x1d\x1e\x1f\u{3000}\r\n");
+        assert_eq!(normalize_status_stdout(padded.as_bytes()), Ok(STATUS));
+        assert_eq!(
+            parse_status(padded.as_bytes()),
+            Ok(serde_json::from_str::<Value>(STATUS).unwrap())
+        );
+        let padded_id = STATUS.replace("id-1", "\u{a0}id-1");
+        assert_eq!(
+            parse_status(padded_id.as_bytes()),
+            Err(StatusError::InvalidStatus)
+        );
+    }
+
+    #[test]
+    fn normalization_preserves_strict_json_boundaries() {
+        for raw in [
+            "\u{a0}\x1c".to_owned(),
+            format!("\u{feff}{STATUS}"),
+            format!("{STATUS}\x1e{STATUS}"),
+            STATUS.replacen(',', ",\u{a0}", 1),
+        ] {
+            assert_eq!(parse_status(raw.as_bytes()), Err(StatusError::InvalidJson));
+        }
+        assert_eq!(parse_status(b"\xff{}"), Err(StatusError::InvalidJson));
     }
 
     #[test]
