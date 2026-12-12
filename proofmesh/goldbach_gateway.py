@@ -1299,6 +1299,11 @@ class Gateway:
             )
         return False
 
+    @staticmethod
+    def _check_claim_format(task):
+        if task.get("submit_format") == "kproof" and os.environ.get("PROOFMESH_GOLDBACH_CLI"):
+            raise GatewayError("standalone Goldbach CLI requires source submission")
+
     def ensure_lease(self, ident, job, entry, repo, env):
         lease_file = repo / ".git/goldbach-lease.json"
         lease = read(lease_file)
@@ -1307,8 +1312,10 @@ class Gateway:
         if not lease:
             if job["state"] != "claiming":
                 raise GatewayError("bound checkout has no official lease")
-            if not self.eligible(self.policy(ident), entry, job["account"]):
+            current = self.policy(ident)
+            if not self.eligible(current, entry, job["account"]):
                 return False
+            self._check_claim_format(current)
             now = time.time()
             prior = self.outbox.get(claim_key)
             if prior is not None:
@@ -1738,6 +1745,7 @@ class Gateway:
         # Do not consume a Desk lease for a legacy merge that cannot be split.
         sources = self._submission_sources(task, entry) if task["source"] else None
         if not job or state == "expired":
+            self._check_claim_format(task)
             # Journal the new checkout before claiming. A restart must never reuse an expired lease.
             attempt = job.get("attempt", 0) + 1 if state == "expired" else 0
             if state == "expired":

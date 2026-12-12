@@ -200,6 +200,36 @@ def multi_file_host_settings(pg_db):
     return settings
 
 
+def test_standalone_cli_rejects_kproof_before_claim_and_on_policy_refresh(tmp_path, monkeypatch):
+    args = SimpleNamespace(state=tmp_path, db=_MemorySettingsDB())
+    backend = gw.PgGatewayStateBackend(args.db)
+    ident = _GAP["id"]
+    entry = {"gap": _GAP, "root": "root", "problem": "goldbach", "inactive": False}
+    backend.save_catalogue({ident: entry})
+    gateway = gw.Gateway(args)
+    task = {
+        **gw.contract(_GAP),
+        "account": "Team",
+        "mode": "before_submit",
+        "root": "root",
+        "backend": "lean",
+        "submit_format": "kproof",
+        "certificate_ready": True,
+        "source": _SOURCE,
+    }
+    monkeypatch.setenv("PROOFMESH_GOLDBACH_CLI", str(tmp_path / "goldbach_cli.py"))
+    monkeypatch.setattr(gateway, "policy", lambda _: task)
+    monkeypatch.setattr(gw, "account_env", lambda *_: pytest.fail("unexpected account lookup"))
+    monkeypatch.setattr(gw, "official", lambda *_: pytest.fail("unexpected claim"))
+    with pytest.raises(gw.GatewayError, match="requires source submission"):
+        gateway.step(ident)
+    assert ident not in backend.read_jobs()
+
+    # The Host can switch formats while the checkout is being prepared.
+    with pytest.raises(gw.GatewayError, match="requires source submission"):
+        gateway.ensure_lease(ident, {"state": "claiming", "account": "Team"}, entry, tmp_path, {})
+
+
 def test_unsplittable_legacy_merge_does_not_claim(pg_db, tmp_path, monkeypatch):
     ident = _GAP["id"]
     backend = gw.PgGatewayStateBackend(pg_db)
