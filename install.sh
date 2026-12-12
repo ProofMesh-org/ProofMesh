@@ -19,12 +19,13 @@ install_proofmesh() (
 with open(sys.argv[1],"rb") as f:
     if hashlib.file_digest(f,"sha256").hexdigest() != sys.argv[2].strip():
         sys.exit("client.pyz checksum mismatch")' "$tmp" "$digest"
-    if [ "$#" -eq 0 ] && [ ! -t 0 ]; then
-        if ! (: </dev/tty) 2>/dev/null; then
+    if [ ! -t 0 ]; then
+        if (: </dev/tty) 2>/dev/null; then
+            exec </dev/tty
+        elif [ "$#" -eq 0 ]; then
             echo 'No terminal. Specify roles, e.g. sh -s -- prover researcher' >&2
             exit 2
         fi
-        exec </dev/tty
     fi
     python3 -I -X utf8 "$tmp" login --publish --url "$origin" --install "$@"
 )
