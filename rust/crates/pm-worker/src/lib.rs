@@ -1,4 +1,6 @@
 //! Transport-independent Worker registration. The caller owns authentication and I/O.
+#[cfg(target_os = "linux")]
+mod hardware;
 pub mod lease;
 use pm_executor::capacity::{MemoryPressure, MemorySample};
 pub mod transport;
@@ -109,6 +111,8 @@ pub struct Registration {
     ready: bool,
     retired: bool,
     pressure: MemoryPressure,
+    #[cfg(target_os = "linux")]
+    hardware: hardware::Cache,
 }
 impl Registration {
     pub fn new(worker: String) -> Result<Self, Error> {
@@ -119,6 +123,8 @@ impl Registration {
             ready: false,
             retired: false,
             pressure: MemoryPressure::default(),
+            #[cfg(target_os = "linux")]
+            hardware: hardware::Cache::default(),
         })
     }
     /// Call before polling and before a heartbeat. Recovery never re-enables

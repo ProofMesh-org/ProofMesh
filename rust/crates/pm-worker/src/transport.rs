@@ -95,6 +95,10 @@ impl Host {
         let status = reg.sample_capacity(Instant::now(), local_memory);
         payload["available_memory_bytes"] = status["available_bytes"].clone();
         payload["capabilities"]["memory_pressure"] = status;
+        #[cfg(target_os = "linux")]
+        if let Some(sample) = reg.hardware.local(Instant::now()) {
+            payload["capabilities"]["hardware"] = sample.clone();
+        }
         reg.heartbeat(payload, |page| self.post(&["heartbeat"], page))
     }
     pub fn claim_personal(&self, reg: &mut Registration) -> Result<Option<Lease>, Error> {

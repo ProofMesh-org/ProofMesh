@@ -82,6 +82,18 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
         assert_eq!(lease.state(Instant::now()),State::Confirmed);
         assert!(matches!(host.renew(&mut lease),Err(Error::NotReady)));
     }).await.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let (sample, at): (Value, f64) = sqlx::query_as(
+            "SELECT hardware, hardware_at FROM verifier_workers WHERE worker_id='rust-http'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert!((sample["collected_at"].as_f64().unwrap() - at).abs() < 1e-6);
+        assert_eq!(sample["system"]["os"], "Linux");
+        assert!(sample["cpu"]["logical_cores"].as_u64().unwrap() > 0);
+    }
     let jobs: Vec<(String, String)> =
         sqlx::query_as("SELECT job_id,status FROM verification_jobs ORDER BY job_id")
             .fetch_all(pool.pool())
