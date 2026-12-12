@@ -37,17 +37,19 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 ```sh
 # 1. 初始化 PostgreSQL 16 Schema（需建 schema 和表的权限）
 export PROOFMESH_DATABASE_URL=postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
-python -m pip install -e .
-proofmesh db-init
+cargo run --locked --manifest-path rust/Cargo.toml -p pm-host -- --migrate
 
 # 2. 启动 Rust Host 控制面（需要静态令牌；裸跑默认只开 Phase 1 六组）
 : "${PROOFMESH_TOKEN:?请先设置本地 Host 令牌}"
 export PROOFMESH_RUST_ROUTES=health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner
-cargo run --manifest-path rust/Cargo.toml -p pm-host
+cargo run --locked --manifest-path rust/Cargo.toml -p pm-host
 
 # 3. 构建独立 Verifier Worker 制品
-python scripts/build_worker.py --out dist/worker
+cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out dist/worker
+python3 -I dist/worker/worker.pyz --version
 ```
+
+请在仓库根目录运行。启动 Host 后，在另一个终端执行第 3 步。Rust 打包器生成未压缩的 Python zipapp、SHA-256 校验文件和启动清单。运行 Worker 仍需要 Python 3.11 至 3.14。与 Python 打包器生成的压缩包相比，文件大小和摘要会变化。
 
 本地健康检查为 `GET http://127.0.0.1:8787/api/health`（`cargo run -p pm-host` 的默认监听；部署模板 `deploy/pm-host.env.example` 用 8788）。裸跑默认只启用 Phase 1 六组（`health,runtime,live,tiers,notices,tasks`），`/mcp` 与 `metrics`、`verifiers`、`planner` 组需要显式设置 `PROOFMESH_RUST_ROUTES`；`pm-host` 没有匿名模式，启动前需提供 `PROOFMESH_RUST_HOST_TOKEN`（或 `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE`）。建题、邀请兑换等仍依赖 fallback 上游。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
 
