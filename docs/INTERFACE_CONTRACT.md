@@ -120,6 +120,11 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 - `submission_id`：显式提交标识；仅显式提交（explicit_submission）时返回，否则从响应中省略。
 - `job_id`：`public_verification_jobs` 的异步验证作业标识；作业持有判定用
   job_id＋runner＋`runner_expires_at > now`；`wait_seconds=0` 时入队即返 job。
+- `claim_node` / `claim_next_node` 的 `checkpoint_status` 为 `saved` 或 `empty`；空 checkpoint 附
+  `checkpoint_warning`，表示没有可复用的 Lean 前缀，调用方不应假定能恢复此前证明。
+- `get_task_overview` 的 `failure_history` 与节点 `negative_cache` 在文本引用 `vj_*` 作业时返回
+  `verification_job_refs`；其中 `caller_readable` 表示当前会话调用 `get_verification_job` 是否能通过
+  既有调用者隔离校验。该字段只作提示，不授予额外访问权限；引用不存在或属于其他调用者时为 `false`。
 - `pending`：待与议题作者对齐所指（候选：摘要 `pending_proposals` 计数 / 重规划提案 pending 态 /
   配置重载 `reload_status:"pending"` / 验证作业排队态）。本契约暂不固定，避免误绑。
 

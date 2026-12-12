@@ -468,6 +468,8 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
     ));
     assert_eq!(reclaimed["lease_epoch"], 2);
     assert_eq!(reclaimed["draft_checkpoint"], "by trivial");
+    assert_eq!(reclaimed["checkpoint_status"], "saved");
+    assert!(reclaimed.get("checkpoint_warning").is_none());
 
     let fail_out = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -760,6 +762,11 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
         .await,
     ));
     let epoch = claimed["lease_epoch"].as_i64().unwrap();
+    assert_eq!(claimed["checkpoint_status"], "empty");
+    assert!(claimed["checkpoint_warning"]
+        .as_str()
+        .unwrap()
+        .contains("No reusable Lean code"));
 
     let draft_job = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -1490,8 +1497,11 @@ async fn native_get_task_overview_enforces_planner_rbac_and_projects_bundle() {
 async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_and_grh() {
     use pm_domain::{
         OverviewFailureAggregateRecord, OverviewNegativeCacheRecord, OverviewProposalRecord,
+        PublicVerificationJobRecord, ReportFailureRequest,
     };
 
+    let readable_job = "vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let blocked_job = "vj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let repo = MockNodeWriteRepo::new();
     repo.seed(|s| {
         s.tasks.insert(
@@ -1550,6 +1560,29 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
         );
         s.shared_edges
             .insert(("t-rich".into(), "n-ce".into(), "n-shared".into()));
+        for (job_id, member_id) in [(readable_job, "pl"), (blocked_job, "other")] {
+            s.public_jobs.insert(
+                job_id.into(),
+                (
+                    String::new(),
+                    PublicVerificationJobRecord {
+                        job_id: job_id.into(),
+                        status: "SUCCEEDED".into(),
+                        authenticated_member: Some(member_id.into()),
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+        s.failures.push((
+            40,
+            ReportFailureRequest {
+                node_id: "n-ce".into(),
+                failure_class: "STATEMENT_FALSE".into(),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+        ));
         for idx in 0..5_i64 {
             s.negative_cache_entries.push(OverviewNegativeCacheRecord {
                 id: 40 + idx,
@@ -1557,7 +1590,7 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
                 version: 1,
                 failure_class: "STATEMENT_FALSE".into(),
                 strategy_fingerprint: format!("fp{idx}"),
-                tried_approach: "try".into(),
+                tried_approach: format!("try {readable_job} and {blocked_job}; ignore vj_bad"),
                 lean_error_digest: "err".into(),
                 verifiable_fact: "fact".into(),
                 recommended_action: "act".into(),
@@ -1663,6 +1696,26 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
     assert_eq!(node["shared_child_ids"], json!(["n-shared"]));
     assert_eq!(node["count_counterexamples"][0]["failure_id"], 40);
     assert_eq!(node["negative_cache"].as_array().unwrap().len(), 4);
+    let job_refs = node["negative_cache"][0]["verification_job_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(job_refs.len(), 2);
+    assert!(job_refs.iter().any(|entry| {
+        entry["job_id"] == readable_job && entry["caller_readable"] == true
+    }));
+    assert!(job_refs.iter().any(|entry| {
+        entry["job_id"] == blocked_job && entry["caller_readable"] == false
+    }));
+    let history_refs = payload["failure_history"][0]["verification_job_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(history_refs.len(), 2);
+    assert!(history_refs.iter().any(|entry| {
+        entry["job_id"] == readable_job && entry["caller_readable"] == true
+    }));
+    assert!(history_refs.iter().any(|entry| {
+        entry["job_id"] == blocked_job && entry["caller_readable"] == false
+    }));
     // #487: negative_cache is only written by report_failure, so its
     // compiler observations are member-self-reported: they render under
     // [AGENT-HYPOTHESIS] and must never carry the [COMPILER-VERIFIED] label.
