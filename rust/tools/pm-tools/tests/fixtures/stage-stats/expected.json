@@ -1,0 +1,55 @@
+{
+  "db.tx.error": {
+    "anomaly_flags": {
+      "pg_deadlock_40P01": 1
+    },
+    "avg_ms": 2.67,
+    "count": 1,
+    "error_rate": 1.0,
+    "errors": 1,
+    "max_ms": 2.67,
+    "p50_ms": 2.67,
+    "p95_ms": 2.67,
+    "p99_ms": 2.67,
+    "services": [
+      "pm-host"
+    ],
+    "slow_count": 0
+  },
+  "mcp.claim.done": {
+    "anomaly_flags": {
+      "slow_stage": 2
+    },
+    "avg_ms": 7.88,
+    "count": 2,
+    "error_rate": 0.5,
+    "errors": 1,
+    "max_ms": 10.62,
+    "p50_ms": 7.88,
+    "p95_ms": 10.35,
+    "p99_ms": 10.57,
+    "services": [
+      "pm-host"
+    ],
+    "slow_count": 1
+  },
+  "worker.heartbeat.send": {
+    "anomaly_flags": {
+      "request_timeout": 2,
+      "slow_stage": 2
+    },
+    "avg_ms": 5.03,
+    "count": 5,
+    "error_rate": 0.4,
+    "errors": 2,
+    "max_ms": 16.25,
+    "p50_ms": 3.5,
+    "p95_ms": 13.87,
+    "p99_ms": 15.78,
+    "services": [
+      "pm-host",
+      "pm-worker"
+    ],
+    "slow_count": 2
+  }
+}

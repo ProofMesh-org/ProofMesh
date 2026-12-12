@@ -166,3 +166,56 @@ fn reconcile_25h_after_rotation_and_failure() {
     assert_eq!(faulty["nodes"]["node"]["gaps"], json!([[10, 10]]));
     assert_eq!(fs::metadata(active).unwrap().len(), before);
 }
+
+#[test]
+fn legacy_stage_stats_match_the_python_report_before_display_truncation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage-stats");
+    let file = input("sample", &root.join("input.jsonl"));
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/stage-stats/expected.json")).unwrap();
+    let report = cli(&["--file", &file, "--limit", "0", "--stage-stats"], 0);
+    assert_eq!(report["stage_stats"], expected);
+    assert_eq!(report["rows"], json!([]));
+    assert_eq!(report["stage_stats_input"]["v1_rows"], 8);
+    assert!(cli(&["--file", &file], 0).get("stage_stats").is_none());
+    let filtered = cli(
+        &[
+            "--file",
+            &file,
+            "--task-id",
+            "synthetic-stats",
+            "--from",
+            "105",
+            "--until",
+            "106",
+            "--stage-stats",
+        ],
+        0,
+    );
+    assert_eq!(
+        filtered["stage_stats"],
+        json!({"db.tx.error":expected["db.tx.error"]})
+    );
+}
+
+#[test]
+fn legacy_stage_stats_bound_unknown_labels_and_explain_exclusions() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mixed.jsonl");
+    let mut row: Value = serde_json::from_str(LEGACY.trim()).unwrap();
+    row["stage"] = json!("private-stage-name");
+    row["anomaly_flags"] = json!(["private-flag"]);
+    let mut invalid = row.clone();
+    invalid["elapsed_ms"] = json!("private-value");
+    fs::write(&path, format!("{row}\n{invalid}\n{TRACE}")).unwrap();
+    let report = cli(&["--file", &input("sample", &path), "--stage-stats"], 0);
+    assert_eq!(
+        report["stage_stats_input"],
+        json!({"v1_rows":1,"normalized_v2_rows_excluded":7,"invalid_latency_rows_excluded":1})
+    );
+    assert_eq!(
+        report["stage_stats"]["other"]["anomaly_flags"],
+        json!({"other":1})
+    );
+    assert!(!report.to_string().contains("private-"));
+}

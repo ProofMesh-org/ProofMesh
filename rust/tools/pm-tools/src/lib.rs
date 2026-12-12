@@ -3,4 +3,5 @@ pub mod host_contract;
 pub mod inspector {
     pub mod options;
     pub mod scan;
+    mod stage_stats;
 }

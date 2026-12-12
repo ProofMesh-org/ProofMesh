@@ -1,0 +1,8 @@
+{"schema":"pm.checkpoint.v1","ts_ms":100,"task_id":"synthetic-stats","stage":"worker.heartbeat.send","service":"pm-worker","slow":false,"anomaly_flags":[],"elapsed_ms":3.5,"outcome":"ok"}
+{"schema":"pm.checkpoint.v1","ts_ms":101,"task_id":"synthetic-stats","stage":"worker.heartbeat.send","service":"pm-host","slow":true,"anomaly_flags":["slow_stage"],"elapsed_ms":1.005,"outcome":"fallback"}
+{"schema":"pm.checkpoint.v1","ts_ms":102,"task_id":"synthetic-stats","stage":"worker.heartbeat.send","service":"pm-worker","slow":true,"anomaly_flags":["slow_stage","request_timeout"],"elapsed_ms":4.375,"outcome":"timeout"}
+{"schema":"pm.checkpoint.v1","ts_ms":103,"task_id":"synthetic-stats","stage":"worker.heartbeat.send","service":"pm-worker","slow":1,"anomaly_flags":["request_timeout"],"outcome":"error"}
+{"schema":"pm.checkpoint.v1","ts_ms":104,"task_id":"synthetic-stats","stage":"worker.heartbeat.send","service":"pm-worker","slow":false,"anomaly_flags":[],"elapsed_ms":16.25,"outcome":"ok"}
+{"schema":"pm.checkpoint.v1","ts_ms":105,"task_id":"synthetic-stats","stage":"db.tx.error","service":"pm-host","slow":false,"anomaly_flags":["pg_deadlock_40P01"],"elapsed_ms":2.675,"outcome":"deadlock"}
+{"schema":"pm.checkpoint.v1","ts_ms":106,"task_id":"synthetic-stats","stage":"mcp.claim.done","service":"pm-host","slow":true,"anomaly_flags":["slow_stage","slow_stage"],"elapsed_ms":10.625}
+{"schema":"pm.checkpoint.v1","ts_ms":107,"task_id":"synthetic-stats","stage":"mcp.claim.done","service":"pm-host","slow":false,"anomaly_flags":[],"elapsed_ms":5.125,"outcome":"ok"}

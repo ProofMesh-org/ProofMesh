@@ -54,6 +54,12 @@ fn print_text(v: &serde_json::Value) {
             node, coverage["segments"], coverage["gaps"], coverage["matched"]
         );
     }
+    if let Some(stages) = v.get("stage_stats").and_then(|s| s.as_object()) {
+        println!("stage stats input={}", v["stage_stats_input"]);
+        for (name, stats) in stages {
+            println!("stage={name} {stats}");
+        }
+    }
     for row in v["rows"].as_array().into_iter().flatten() {
         let e = &row["event"];
         println!(
