@@ -3,7 +3,7 @@ use std::{path::Path, process::Command};
 
 // Minimum passes per group. New tests can join without reducing the existing floor.
 const GROUPS: &[(&str, usize)] = &[
-    ("probe", 11),
+    ("probe", 14),
     ("event_replay_cli", 1),
     ("archive_capacity_cli", 5),
     ("archive_drill --exact synthetic_cross_node_archive_drill", 1),
@@ -23,6 +23,7 @@ const GROUPS: &[(&str, usize)] = &[
     ("pm_executor settings::tests::", 2),
     ("live_parity", 2),
     ("pg_migration_integration", 1),
+    ("pm_domain --exact account::tests::goldbach_draft_roles_preserve_the_primary_member_role", 1),
     ("pm_domain goldbach_gap::tests::", 8),
     ("pm_domain goldbach_policy::tests::", 11),
     ("pm_domain goldbach_retry::tests::", 5),

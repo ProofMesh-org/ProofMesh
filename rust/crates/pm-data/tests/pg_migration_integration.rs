@@ -159,6 +159,16 @@ async fn run_contract(
     assert_eq!(second.highest_version, 9);
     assert!(second.baseline_recorded);
 
+    // Empty-board housekeeping must really acquire leadership. A standby
+    // returning zero would not demonstrate that the migrated schema works.
+    use pm_data::{LeaseReclaimer, PgRepositories};
+    let repo = PgRepositories::new(pool.clone());
+    for now in [2001., 2002.] {
+        let report = repo.reclaim_if_leader(now).await.unwrap();
+        assert!(report.acquired_lock);
+        assert_eq!(report.total_reclaimed(), 0);
+    }
+    assert_eq!(recorded_versions(&pool).await, recorded);
     parity::replay_indexes(&pool, bundle).await;
     parity::upgrade_from_three(&pool, bundle).await;
     parity::summary_cursor(&pool, false).await;

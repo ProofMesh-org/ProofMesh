@@ -644,6 +644,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn goldbach_draft_roles_preserve_the_primary_member_role() {
+        let draft = "draft_verifier";
+        assert!(is_verifier_role(draft));
+        let (primary, roles) = validate_member_roles(&[draft.into()], Some(draft)).unwrap();
+        assert_eq!(primary, draft);
+        assert_eq!(roles, [draft]);
+        let (primary, _) = validate_member_roles(&["prover".into(), draft.into()], None).unwrap();
+        assert_eq!(primary, "prover");
+        assert!(matches!(
+            validate_member_roles(&["verifier".into(), draft.into()], None),
+            Err(DomainError::BadRequest(message)) if message == "conflicting verifier roles"
+        ));
+    }
+
+    #[test]
     fn adding_ordinary_roles_keeps_stronger_grants() {
         let requested = vec!["prover".to_string(), "draft_verifier".to_string()];
         for current in [
