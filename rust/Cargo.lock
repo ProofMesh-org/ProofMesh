@@ -1155,6 +1155,7 @@ dependencies = [
  "pm-domain",
  "pm-router",
  "pm-service",
+ "pm-worker",
  "reqwest",
  "serde_json",
  "sqlx",
@@ -1238,6 +1239,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "pm-domain",
+ "reqwest",
  "serde_json",
  "thiserror",
 ]

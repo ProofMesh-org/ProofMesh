@@ -1,0 +1,176 @@
+//! Blocking transport for a dedicated Worker thread. No automatic POST replay.
+use crate::{lease::Lease, Error, Registration};
+use reqwest::{
+    blocking::Client,
+    header::{HeaderValue, AUTHORIZATION},
+    redirect, retry, Url,
+};
+use serde_json::Value;
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
+
+const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
+
+pub struct Host {
+    client: Client,
+    base: Url,
+    authorization: HeaderValue,
+}
+
+impl Host {
+    pub fn new(url: &str, token: &str, timeout: Duration) -> Result<Self, Error> {
+        let base = Url::parse(url).map_err(|_| Error::Configuration)?;
+        let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(base.scheme() == "https" || (base.scheme() == "http" && loopback))
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || token.is_empty()
+            || token.bytes().any(|c| !c.is_ascii_graphic())
+            || timeout.is_zero()
+        {
+            return Err(Error::Configuration);
+        }
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Configuration)?;
+        authorization.set_sensitive(true);
+        let client = Client::builder()
+            .timeout(timeout)
+            .redirect(redirect::Policy::none())
+            .retry(retry::never())
+            .build()
+            .map_err(|_| Error::Configuration)?;
+        Ok(Self {
+            client,
+            base,
+            authorization,
+        })
+    }
+
+    fn post(&self, segments: &[&str], body: &Value) -> Result<Value, Error> {
+        let mut url = self.base.clone();
+        {
+            let mut path = url.path_segments_mut().map_err(|_| Error::Configuration)?;
+            path.pop_if_empty().extend(["api", "verifiers"]);
+            for segment in segments {
+                if matches!(*segment, "" | "." | "..") || segment.contains(['/', '\\']) {
+                    return Err(Error::InvalidReply);
+                }
+                path.push(segment);
+            }
+        }
+        let response = self
+            .client
+            .post(url)
+            .header(AUTHORIZATION, self.authorization.clone())
+            .json(body)
+            .send()
+            .map_err(|_| Error::Transport)?;
+        if response.status().as_u16() != 200 {
+            return Err(Error::Status(response.status().as_u16()));
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_RESPONSE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Transport)?;
+        if bytes.len() as u64 > MAX_RESPONSE {
+            return Err(Error::InvalidReply);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidReply)
+    }
+
+    pub fn heartbeat(&self, reg: &mut Registration, payload: Value) -> Result<Value, Error> {
+        reg.heartbeat(payload, |page| self.post(&["heartbeat"], page))
+    }
+    pub fn claim_personal(&self, reg: &mut Registration) -> Result<Option<Lease>, Error> {
+        let body = reg.personal_claim()?;
+        let sent = Instant::now();
+        let reply = self.post(&["jobs", "claim"], &body)?;
+        reg.accept_claim(&reply, sent, Instant::now())
+    }
+    pub fn renew(&self, lease: &mut Lease) -> Result<(), Error> {
+        let sent = Instant::now();
+        let body = lease.heartbeat(sent)?;
+        match self.post(&["jobs", &lease.job().job_id, "heartbeat"], &body) {
+            Ok(reply) => lease.renewed(200, &reply, sent, Instant::now()),
+            Err(Error::Status(code @ (403 | 404 | 409))) => {
+                lease.cancel();
+                Err(Error::Status(code))
+            }
+            Err(error) => Err(error),
+        }
+    }
+    /// After an ambiguous delivery the lease remains Unconfirmed. The caller
+    /// must reconcile with the Host before deciding on any further action.
+    pub fn complete(&self, lease: &mut Lease, result: Value) -> Result<(), Error> {
+        let body = lease.begin_completion(Instant::now(), result)?;
+        let reply = self.post(&["jobs", &lease.job().job_id, "complete"], &body)?;
+        lease.acknowledge(&reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn rejects_insecure_or_credential_bearing_urls() {
+        for url in [
+            "http://example.invalid",
+            "https://user@example.invalid",
+            "https://example.invalid/?token=fixture",
+            "https://example.invalid/#private",
+        ] {
+            assert!(matches!(
+                Host::new(url, "fixture", Duration::from_secs(1)),
+                Err(Error::Configuration)
+            ));
+        }
+    }
+
+    #[test]
+    fn never_follow_or_replay_mutating_requests() {
+        for status in [307, 503] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/prefix", listener.local_addr().unwrap());
+            let host = Host::new(&base, "fixture", Duration::from_secs(2)).unwrap();
+            let server = thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&mut conn);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /prefix/api/verifiers/heartbeat "));
+                let mut auth = false;
+                loop {
+                    line.clear();
+                    assert!(request.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    auth |= line
+                        .trim()
+                        .eq_ignore_ascii_case("authorization: Bearer fixture");
+                }
+                assert!(auth);
+                let mut body = [0; 2];
+                request.read_exact(&mut body).unwrap();
+                write!(conn,"HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\nLocation: /second\r\n\r\n").unwrap();
+            });
+            assert_eq!(
+                host.post(&["heartbeat"], &json!({})),
+                Err(Error::Status(status))
+            );
+            server.join().unwrap();
+        }
+    }
+}

@@ -11,3 +11,4 @@ serde_json.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 thiserror.workspace = true
+reqwest = { workspace = true, features = ["blocking", "json"] }

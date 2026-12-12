@@ -19,6 +19,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+pm-worker = { path = "../pm-worker" }
 http-body-util.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

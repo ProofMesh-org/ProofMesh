@@ -1,5 +1,6 @@
 //! Transport-independent Worker registration. The caller owns authentication and I/O.
 pub mod lease;
+pub mod transport;
 use pm_domain::{
     InventoryBatch, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, MAX_STAGED_INVENTORY_BYTES,
 };
@@ -11,6 +12,10 @@ const MAX_NAMES: usize = 16384;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum Error {
+    #[error("invalid Host URL, timeout or credentials")]
+    Configuration,
+    #[error("Host responded with HTTP {0}")]
+    Status(u16),
     #[error("invalid or oversized inventory")]
     InvalidInventory,
     #[error("no random instance ID available")]

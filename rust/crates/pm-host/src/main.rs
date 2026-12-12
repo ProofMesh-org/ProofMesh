@@ -114,6 +114,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 mod tests {
     mod settings_pg;
     mod toolkit_pg;
+    mod worker_http;
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
