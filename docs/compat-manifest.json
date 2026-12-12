@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "Cross-repo compatibility matrix manifest for #277. Status values: unmeasured / measured / skipped; skipped carries a reason. Filled in by scripts/check_compat_matrix.py runs or by hand after a measurement pass.",
+  "note": "Cross-repo compatibility matrix manifest for #277. Status values: unmeasured / measured / skipped; skipped carries a reason. Filled in by pm-tools check-compat-matrix runs or by hand after a measurement pass.",
   "combinations": [
     {
       "id": "dev-main-main-main",
