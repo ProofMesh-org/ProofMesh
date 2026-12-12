@@ -10,7 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const HOST: &str = env!("CARGO_BIN_EXE_pm-host");
+fn host_command() -> Command {
+    let binary = std::env::var_os("PM_NATIVE_TEST_DIR")
+        .map(|dir| Path::new(&dir).join("host-cli"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_pm-host")).to_owned());
+    Command::new(binary)
+}
+
 const BUDGET: &str = "4294967296";
 const RESERVE: u64 = 2 << 20;
 
@@ -22,8 +28,8 @@ impl Drop for Fixture {
     }
 }
 fn fixture(label: &str) -> Fixture {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    fs::create_dir_all(root).unwrap();
+    let root = std::env::temp_dir();
+    fs::create_dir_all(&root).unwrap();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -34,7 +40,7 @@ fn fixture(label: &str) -> Fixture {
 }
 
 fn capacity() -> Command {
-    let mut cmd = Command::new(HOST);
+    let mut cmd = host_command();
     // Inspection must work even when the async runtime could not start.
     cmd.env_clear()
         .env("TOKIO_WORKER_THREADS", "0")
@@ -219,7 +225,7 @@ fn capacity_flag_is_only_a_command_in_first_position() {
         ("--migrate", "usage: pm-host [--migrate|migrate]"),
         ("migrate", "usage: pm-host [--migrate|migrate]"),
     ] {
-        let output = Command::new(HOST)
+        let output = host_command()
             .env_clear()
             .env("TOKIO_WORKER_THREADS", "1")
             .args([mode, "--archive-capacity"])

@@ -2,11 +2,21 @@ use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path, process::Command};
 const TRACE: &str = include_str!("../../../../contracts/events/trace.jsonl");
 const LEGACY: &str = include_str!("../../../../contracts/events/legacy.jsonl");
+fn fixtures() -> std::path::PathBuf {
+    std::env::var_os("PM_NATIVE_TEST_DIR")
+        .map(|dir| Path::new(&dir).join("fixtures"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+}
+
+fn cli_command() -> Command {
+    let binary = std::env::var_os("PM_NATIVE_TEST_DIR")
+        .map(|dir| Path::new(&dir).join("pm-archive-inspect"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_pm-archive-inspect")).to_owned());
+    Command::new(binary)
+}
+
 fn cli(args: &[&str], status: i32) -> Value {
-    let o = Command::new(env!("CARGO_BIN_EXE_pm-archive-inspect"))
-        .args(args)
-        .output()
-        .unwrap();
+    let o = cli_command().args(args).output().unwrap();
     assert_eq!(
         o.status.code(),
         Some(status),
@@ -169,7 +179,7 @@ fn reconcile_25h_after_rotation_and_failure() {
 
 #[test]
 fn legacy_stage_stats_match_the_python_report_before_display_truncation() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage-stats");
+    let root = fixtures().join("stage-stats");
     let file = input("sample", &root.join("input.jsonl"));
     let expected: Value =
         serde_json::from_str(include_str!("fixtures/stage-stats/expected.json")).unwrap();
@@ -222,10 +232,7 @@ fn legacy_stage_stats_bound_unknown_labels_and_explain_exclusions() {
 
 #[test]
 fn state_flaps_match_redacted_python_output_before_display_truncation() {
-    let file = input(
-        "sample",
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flaps/input.jsonl"),
-    );
+    let file = input("sample", &fixtures().join("flaps/input.jsonl"));
     let expected: Value =
         serde_json::from_str(include_str!("fixtures/flaps/expected.json")).unwrap();
     let report = cli(
@@ -289,7 +296,7 @@ fn unknown_states_remain_distinct_and_labels_never_escape() {
 
 #[test]
 fn safe_waterfalls_match_the_python_projection() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/waterfalls");
+    let root = fixtures().join("waterfalls");
     let file = input("sample", &root.join("input.jsonl"));
     let expected: Value =
         serde_json::from_str(include_str!("fixtures/waterfalls/expected.json")).unwrap();
@@ -381,7 +388,7 @@ fn waterfall_bounds_do_not_hide_late_error_flags_or_early_hops() {
 
 #[test]
 fn anomalies_match_legacy_evidence_joins_and_severities() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anomalies");
+    let root = fixtures().join("anomalies");
     let file = input("fixture", &root.join("input.jsonl"));
     let expected: Value =
         serde_json::from_str(include_str!("fixtures/anomalies/expected.json")).unwrap();
@@ -399,8 +406,7 @@ fn anomalies_match_legacy_evidence_joins_and_severities() {
     assert_eq!(a["broken_hops_total"], 4);
     assert_eq!(a["broken_hops_complete"], true);
     assert!(cli(&["--file", &file], 0).get("anomalies").is_none());
-    let flap_fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flaps/input.jsonl");
+    let flap_fixture = fixtures().join("flaps/input.jsonl");
     assert_eq!(
         cli(
             &["--file", &input("flaps", &flap_fixture), "--anomalies"],

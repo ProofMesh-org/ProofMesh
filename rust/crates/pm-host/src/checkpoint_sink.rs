@@ -330,6 +330,85 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     #[test]
+    fn disabled_creates_nothing_and_enabled_persists_only_redacted_failure() {
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!(
+            "pm-checkpoint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("events.jsonl");
+        for enabled in [false, true] {
+            let cfg = CheckpointSinkConfig {
+                enabled,
+                path: Some(path.clone()),
+                slow_ms: 50.,
+                archive_dir: None,
+                archive_budget: None,
+            };
+            let sink = CheckpointLayer::from_config(&cfg).unwrap();
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(sink), || {
+                let ev = CheckpointEvent::new("worker", "verifier_queue", "worker.slot.complete")
+                    .outcome(CheckpointOutcome::Error)
+                    .elapsed_ms(123.456)
+                    .job_id(Some("vj_1234"))
+                    .worker_id(Some("w-1"))
+                    .error_code(Some(
+                        "Bearer fixture-only dsn=postgresql://u:synthetic@db/pm",
+                    ))
+                    .anomaly("complete_409_conflict")
+                    .anomaly("complete_409_conflict")
+                    .detail_kv("token", json!("raw-canary"))
+                    .detail_kv("kproof", json!("binary-canary"))
+                    .detail_kv("note", json!("session pm_web_fixture123 \u{202e} rtl"))
+                    .detail_kv("http_status", json!(409));
+                tracing::info!(target:CHECKPOINT_TARGET,checkpoint_json=%ev.to_json_line());
+            });
+            if !enabled {
+                assert!(!root.exists());
+            }
+        }
+        let line = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        let record: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["schema"], pm_domain::checkpoint::CHECKPOINT_SCHEMA);
+        assert_eq!(record["outcome"], "error");
+        assert_eq!(record["elapsed_ms"], 123.46);
+        assert_eq!(record["slow"], true);
+        assert_eq!(
+            record["anomaly_flags"],
+            json!(["complete_409_conflict", "slow_stage"])
+        );
+        for key in ["token", "kproof"] {
+            assert_eq!(record["detail"][key], "<REDACTED>");
+        }
+        assert_eq!(record["detail"]["http_status"], 409);
+        for private in [
+            "raw-canary",
+            "binary-canary",
+            "fixture-only",
+            "synthetic",
+            "fixture123",
+            "\u{202e}",
+        ] {
+            assert!(!line.contains(private));
+        }
+        assert!(record["error_code"]
+            .as_str()
+            .unwrap()
+            .contains("postgresql://u:<REDACTED>@db/pm"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn captures_span_request_id_and_tags_slow_stage() {
         let dir = std::env::temp_dir().join(format!(
             "pm-cp-sink-test-{}",

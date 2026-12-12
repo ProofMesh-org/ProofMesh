@@ -15,6 +15,13 @@ use pm_domain::event_stream::{event_id, EVENT_SCHEMA};
 use serde_json::{json, Value};
 use tokio::task::LocalSet;
 
+fn host_command() -> Command {
+    let binary = std::env::var_os("PM_NATIVE_TEST_DIR")
+        .map(|dir| Path::new(&dir).join("host-cli"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_pm-host")).to_owned());
+    Command::new(binary)
+}
+
 const BASE_MS: i64 = 1_790_000_000_000;
 
 struct TempDir(PathBuf);
@@ -99,7 +106,7 @@ async fn exercise_replay(dsn: String, schema: String, root: PathBuf) {
     };
     let before = snapshot().await.unwrap();
     let replay = |kind: &str, start: i64, end: i64, dir: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_pm-host"))
+        host_command()
             .env_clear()
             .env("PROOFMESH_DATABASE_URL", &dsn)
             .env("PROOFMESH_RUST_PG_SCHEMA", &schema)

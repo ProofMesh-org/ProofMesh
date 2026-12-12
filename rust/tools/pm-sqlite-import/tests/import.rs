@@ -14,8 +14,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+fn cli_command() -> Command {
+    let binary = std::env::var_os("PM_NATIVE_TEST_DIR")
+        .map(|dir| Path::new(&dir).join("pm-sqlite-import"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_pm-sqlite-import")).to_owned());
+    Command::new(binary)
+}
+
 fn invoke(path: &Path, schema: &str, mode: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pm-sqlite-import"))
+    cli_command()
         .args(["--sqlite"])
         .arg(path)
         .args(["--schema", schema, "--batch-size", "1", mode])
@@ -247,7 +254,7 @@ async fn exercise_settings(schema: &str, pool: PgPoolHandle) {
     .await;
     let sidecar = tmp.path().join("external.db.goldbach-pool.json");
     let invoke_external = |mode: &str| {
-        Command::new(env!("CARGO_BIN_EXE_pm-sqlite-import"))
+        cli_command()
             .arg("--sqlite")
             .arg(&external)
             .args(["--schema", schema, mode, "--legacy-state-dir"])

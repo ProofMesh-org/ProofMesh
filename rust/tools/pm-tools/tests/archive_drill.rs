@@ -105,7 +105,9 @@ enum Runner {
 }
 impl Runner {
     fn query(&self, root: &Path, extra: &[&str], expected_code: i32) -> Value {
-        let bin = Path::new(env!("CARGO_BIN_EXE_pm-archive-inspect"));
+        let bin = std::env::var_os("PM_NATIVE_TEST_DIR")
+            .map(|dir| Path::new(&dir).join("pm-archive-inspect"))
+            .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_pm-archive-inspect")).to_owned());
         let (mut cmd, mount) = match self {
             Self::Local => (Command::new(bin), root),
             Self::Container(image) => {
