@@ -135,7 +135,10 @@ fn ok_json<T: serde::Serialize>(value: &T) -> Response {
 // POST /api/invites/redeem
 // ---------------------------------------------------------------------------
 
-fn allow_attempt(state: &AppState, request: &Request) -> bool {
+/// Shared per-IP attempt limiter (20 per 60s) used by `/api/invites/redeem`
+/// and the GitHub auth routes (old `server.py:1039` puts both on the same
+/// `allow_invite_attempt` gate).
+pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()

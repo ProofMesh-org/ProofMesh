@@ -4,6 +4,7 @@
 //! or the upstream Host directly.
 
 pub mod account;
+pub mod auth;
 pub mod dispatch;
 pub mod health;
 pub mod live;
@@ -71,6 +72,10 @@ pub(crate) fn json_response(payload: &Value) -> Response {
                 .into_response()
         }
     };
+    json_bytes(body)
+}
+
+fn json_bytes(body: Vec<u8>) -> Response {
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
@@ -89,21 +94,30 @@ pub(crate) fn conditional_response(payload: &Value, etag: &str, headers: &Header
     if etag_matches_headers(headers, etag) {
         return not_modified(etag);
     }
-    let body = match serde_json::to_vec(payload) {
-        Ok(body) => body,
+    let mut response = json_response(payload);
+    if response.status().is_success() {
+        insert_validator_headers(&mut response, etag);
+    }
+    response
+}
+
+/// Compute the validator over the exact bytes that will go on the wire.
+/// Called only after authorization and view selection.
+fn validated_json_response(payload: &Value, headers: &HeaderMap) -> Response {
+    let bytes = match serde_json::to_vec(payload) {
+        Ok(bytes) => bytes,
         Err(error) => {
             return crate::error::ApiError::internal("serialize_payload")
                 .with_message(error.to_string())
                 .into_response()
         }
     };
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    insert_validator_headers(&mut response, etag);
+    let etag = crate::weak_etag(&bytes);
+    if etag_matches_headers(headers, &etag) {
+        return not_modified(&etag);
+    }
+    let mut response = json_bytes(bytes);
+    insert_validator_headers(&mut response, &etag);
     response
 }
 

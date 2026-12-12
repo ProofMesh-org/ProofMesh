@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+http-body-util.workspace = true
+futures-util.workspace = true
 pm-domain.workspace = true
 pm-service.workspace = true
 serde.workspace = true
@@ -16,5 +18,4 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-http-body-util.workspace = true
 tower.workspace = true

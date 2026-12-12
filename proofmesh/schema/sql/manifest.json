@@ -38,6 +38,7 @@
     "base/collaboration/09-contribution_sessions.sql",
     "base/collaboration/10-member_presence.sql",
     "base/collaboration/11-prover_instances.sql",
+    "base/collaboration/12-patrol_candidates.sql",
     "base/verification/01-verifier_worker_owners.sql",
     "base/verification/02-verifier_worker_instances.sql",
     "base/verification/03-verifier_workers.sql",
@@ -123,6 +124,12 @@
       "name": "event-results",
       "sql": "migrations/0009-event-results.sql",
       "checksum": "7ac95a015d08e8822a8f64921d1c2d544c067b0274c3c68774cd0c83f6c2afa3"
+    },
+    {
+      "version": 10,
+      "name": "patrol-candidates",
+      "sql": "migrations/0010-patrol-candidates.sql",
+      "checksum": "d7e4784e8fe205bc6b46ea5245bde0ca8b804c97b59b18db212b5fab278ba37d"
     }
   ]
 }

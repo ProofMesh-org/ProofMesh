@@ -153,6 +153,7 @@ mod tests {
 }
 
 mod account;
+pub mod assembly;
 pub mod checkpoint;
 pub mod event_stream;
 pub mod focus_selection;
@@ -165,6 +166,7 @@ pub mod goldbach_sources;
 pub mod goldbach_sync;
 mod hardware;
 mod metrics;
+pub mod patrol;
 mod planner;
 mod proof;
 mod queue;

@@ -269,6 +269,14 @@ pub struct EnqueueVerificationJobRequest {
     pub now: f64,
 }
 
+/// Read-only identity projection. Never includes results or proof bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationJobOwner {
+    pub job_id: String,
+    pub authenticated_member: Option<String>,
+    pub instance_session: Option<String>,
+}
+
 /// Public verification job status & receipt returned by `verify_draft`, `submit_proof`,
 /// and `get_verification_job`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

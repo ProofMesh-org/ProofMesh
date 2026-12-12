@@ -468,6 +468,8 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
     ));
     assert_eq!(reclaimed["lease_epoch"], 2);
     assert_eq!(reclaimed["draft_checkpoint"], "by trivial");
+    assert_eq!(reclaimed["checkpoint_status"], "saved");
+    assert!(reclaimed.get("checkpoint_warning").is_none());
 
     let fail_out = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -760,6 +762,11 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
         .await,
     ));
     let epoch = claimed["lease_epoch"].as_i64().unwrap();
+    assert_eq!(claimed["checkpoint_status"], "empty");
+    assert!(claimed["checkpoint_warning"]
+        .as_str()
+        .unwrap()
+        .contains("No reusable Lean code"));
 
     let draft_job = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -795,6 +802,16 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
         .await,
     );
     assert_eq!(bob_poll["error"]["code"], -32003);
+    // #644: the denial carries guidance, not just the block itself.
+    let denial_msg = bob_poll["error"]["message"].as_str().unwrap();
+    assert!(
+        denial_msg.contains("belongs to another caller"),
+        "{denial_msg}"
+    );
+    assert!(
+        denial_msg.contains("private to the submitting caller"),
+        "{denial_msg}"
+    );
 
     let ada_poll = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -1501,8 +1518,11 @@ async fn native_get_task_overview_enforces_planner_rbac_and_projects_bundle() {
 async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_and_grh() {
     use pm_domain::{
         OverviewFailureAggregateRecord, OverviewNegativeCacheRecord, OverviewProposalRecord,
+        PublicVerificationJobRecord, ReportFailureRequest,
     };
 
+    let readable_job = "vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let blocked_job = "vj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let repo = MockNodeWriteRepo::new();
     repo.seed(|s| {
         s.tasks.insert(
@@ -1561,6 +1581,29 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
         );
         s.shared_edges
             .insert(("t-rich".into(), "n-ce".into(), "n-shared".into()));
+        for (job_id, member_id) in [(readable_job, "pl"), (blocked_job, "other")] {
+            s.public_jobs.insert(
+                job_id.into(),
+                (
+                    String::new(),
+                    PublicVerificationJobRecord {
+                        job_id: job_id.into(),
+                        status: "SUCCEEDED".into(),
+                        authenticated_member: Some(member_id.into()),
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+        s.failures.push((
+            40,
+            ReportFailureRequest {
+                node_id: "n-ce".into(),
+                failure_class: "STATEMENT_FALSE".into(),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+        ));
         for idx in 0..5_i64 {
             s.negative_cache_entries.push(OverviewNegativeCacheRecord {
                 id: 40 + idx,
@@ -1568,7 +1611,7 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
                 version: 1,
                 failure_class: "STATEMENT_FALSE".into(),
                 strategy_fingerprint: format!("fp{idx}"),
-                tried_approach: "try".into(),
+                tried_approach: format!("try {readable_job} and {blocked_job}; ignore vj_bad"),
                 lean_error_digest: "err".into(),
                 verifiable_fact: "fact".into(),
                 recommended_action: "act".into(),
@@ -1674,6 +1717,26 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
     assert_eq!(node["shared_child_ids"], json!(["n-shared"]));
     assert_eq!(node["count_counterexamples"][0]["failure_id"], 40);
     assert_eq!(node["negative_cache"].as_array().unwrap().len(), 4);
+    let job_refs = node["negative_cache"][0]["verification_job_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(job_refs.len(), 2);
+    assert!(job_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == true }));
+    assert!(job_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == blocked_job && entry["caller_readable"] == false }));
+    let history_refs = payload["failure_history"][0]["verification_job_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(history_refs.len(), 2);
+    assert!(history_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == true }));
+    assert!(history_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == blocked_job && entry["caller_readable"] == false }));
     // #487: negative_cache is only written by report_failure, so its
     // compiler observations are member-self-reported: they render under
     // [AGENT-HYPOTHESIS] and must never carry the [COMPILER-VERIFIED] label.
@@ -2515,4 +2578,146 @@ async fn assemblable_fails_closed_for_entire_graph_when_dependency_cycle_exists(
         json!(["n-pruned-parent"])
     );
     assert_eq!(find("n-active")["assemblable"], true);
+}
+
+// #644: claims without reusable checkpoint code carry an additive note, and
+// save_checkpoint without code warns the saver. Both keys are additive; the
+// block on cross-caller jobs stays untouched.
+#[tokio::test]
+async fn claim_and_checkpoint_annotate_missing_reusable_code() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        // No checkpoint at all.
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal : True := by sorry".into(),
+                planner_guidance: "see vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+        // Checkpoint WITH code stays clean.
+        s.nodes.insert(
+            "n2".into(),
+            MockProofNode {
+                node_id: "n2".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal2 : True := by sorry".into(),
+                seq: 2,
+                draft_checkpoint: Some("theorem goal2 := by exact trivial".into()),
+                ..Default::default()
+            },
+        );
+        // Remaining open node for the claim_next_node annotation.
+        s.nodes.insert(
+            "n3".into(),
+            MockProofNode {
+                node_id: "n3".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal3 : True := by sorry".into(),
+                seq: 3,
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let call = |name: &str, mut args: Value| {
+        args["agent_id"] = json!("ada:1");
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        });
+        let svc = &svc;
+        let prover = &prover;
+        async move { tool_json(&unwrap_reply(svc.dispatch(prover, &request, 2_000.0).await)) }
+    };
+
+    let open = call("list_open_nodes", json!({"task_id":"t1"})).await;
+    assert_eq!(
+        open["nodes"][0]["verification_job_refs"][0]["caller_readable"],
+        false
+    );
+    // claim_node on a node without code: annotated.
+    let leased = call("claim_node", json!({"node_id": "n1"})).await;
+    assert_eq!(
+        leased["verification_job_refs"],
+        open["nodes"][0]["verification_job_refs"]
+    );
+    assert_eq!(leased["lease_epoch"], 1);
+    assert!(leased["checkpoint_warning"].as_str().is_some());
+
+    // claim_node on a node WITH code: no annotation, code untouched.
+    let clean = call("claim_node", json!({"node_id": "n2"})).await;
+    assert_eq!(
+        clean["draft_checkpoint"],
+        "theorem goal2 := by exact trivial"
+    );
+    assert!(clean.get("checkpoint_warning").is_none());
+    let blank = call(
+        "save_checkpoint",
+        json!({"node_id":"n2","code":"  ","release":true}),
+    )
+    .await;
+    assert!(blank["checkpoint_warning"]
+        .as_str()
+        .unwrap()
+        .contains("retained"));
+    let resumed = call("claim_node", json!({"node_id":"n2"})).await;
+    assert_eq!(resumed["draft_checkpoint"], clean["draft_checkpoint"]);
+    assert_eq!(resumed["checkpoint_status"], "saved");
+
+    // save_checkpoint without code warns the saver. (lease_epoch pairs with
+    // submission_id on this tool; omit both here.)
+    let warned = call("save_checkpoint", json!({"node_id": "n1", "code": ""})).await;
+    assert!(warned["checkpoint_warning"].as_str().is_some());
+
+    // save_checkpoint with code stays clean.
+    let saved = call(
+        "save_checkpoint",
+        json!({
+            "node_id": "n2",
+            "code": "theorem goal2 := by exact trivial",
+        }),
+    )
+    .await;
+    assert!(saved.get("checkpoint_warning").is_none());
+
+    // claim_next_node carries the same annotation on its lease.
+    let next = call("claim_next_node", json!({})).await;
+    assert_eq!(next["dispatched"], true);
+    assert_eq!(next["node_id"], "n3");
+    assert!(next["checkpoint_warning"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn prover_handoff_uses_one_bounded_owner_query_and_preserves_unavailable_refs() {
+    let repo = MockNodeWriteRepo::new();
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let mut rows = vec![json!({"note":"no references"})];
+    svc.annotate_handoffs(&prover, &mut rows).await;
+    let mut rows: Vec<_> = (0..129)
+        .map(|i| json!({"note":format!("vj_{i:032x}")}))
+        .collect();
+    svc.annotate_handoffs(&prover, &mut rows[..1]).await;
+    svc.annotate_handoffs(&prover, &mut rows).await;
+    repo.seed(|s| assert_eq!(s.owner_batches, vec![1, 128]));
+    assert_eq!(rows[127]["verification_job_refs_truncated"], false);
+    assert_eq!(rows[128]["verification_job_refs_truncated"], true);
+    repo.fail_next(pm_data::DataError::Unavailable("test".into()));
+    svc.annotate_handoffs(&prover, &mut rows[..1]).await;
+    assert_eq!(rows[0]["verification_job_refs_truncated"], true);
+    assert_eq!(rows[0]["verification_job_refs"], json!([]));
 }

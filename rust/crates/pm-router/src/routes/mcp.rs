@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::{stream, StreamExt};
 use pm_domain::{CheckpointEvent, CheckpointOutcome, DomainError, CHECKPOINT_TARGET, HOST_VERSION};
 use pm_service::auth::ReadRoute;
 use pm_service::mcp::{
@@ -22,6 +23,7 @@ use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs};
 use crate::routes::json_response;
 use crate::service::{McpAuthOutcome, McpControlService};
+use crate::traffic::Query;
 use crate::AppState;
 
 /// Body limits aligned with `proofmesh/server.py:1088`.
@@ -151,6 +153,74 @@ async fn add_exploration_catalog(
     }
 }
 
+/// Only inspect successful JSON replies to the two compatibility tools.
+/// Large bodies continue streaming, including the prefix already read.
+async fn annotate_compatibility_reply(
+    service: &dyn McpControlService,
+    session: &pm_service::mcp::McpSession,
+    message: &Value,
+    response: Response,
+) -> Response {
+    if !response.status().is_success()
+        || response.headers().contains_key(header::CONTENT_ENCODING)
+        || check_json_content_type(response.headers()).is_err()
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let mut remaining = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = remaining.next().await {
+        match chunk {
+            Ok(data) if bytes.len() + data.len() <= MAX_MCP_BODY_BYTES => {
+                bytes.extend_from_slice(&data)
+            }
+            next => {
+                let prefix = stream::iter([Ok(bytes.into()), next]);
+                return Response::from_parts(parts, Body::from_stream(prefix.chain(remaining)));
+            }
+        }
+    }
+    let Some(mut reply) = serde_json::from_slice::<Value>(&bytes).ok().filter(|v| {
+        v.get("id") == message.get("id")
+            && v.get("error").is_none()
+            && v["result"]["isError"] != true
+    }) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let Some(mut payload) = reply
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object)
+    else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    match message.pointer("/params/name").and_then(Value::as_str) {
+        Some("list_failure_history") => {
+            if let Some(rows) = payload["entries"].as_array_mut() {
+                service.annotate_handoffs(session, rows).await;
+            }
+        }
+        Some("save_checkpoint") if payload["saved"] == true => {
+            let args = &message["params"]["arguments"];
+            let blank = |field: &str| args[field].as_str().is_none_or(|s| s.trim().is_empty());
+            if blank("partial_code") && blank("helpers") && blank("checkpoint") && blank("code") {
+                payload["checkpoint_warning"] = json!(if blank("note") {
+                    "No new checkpoint code was supplied. Any existing code is retained."
+                } else {
+                    "This note-only checkpoint contains no reusable Lean code."
+                });
+            }
+        }
+        _ => return Response::from_parts(parts, Body::from(bytes)),
+    }
+    reply["result"]["content"][0]["text"] = Value::String(payload.to_string());
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::ETAG);
+    Response::from_parts(parts, Body::from(reply.to_string()))
+}
+
 /// `POST /mcp` (native dispatch + per-tool Python fallback) and `GET /mcp` (`405`).
 pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Response {
     if request.method() == Method::GET || request.method() == Method::HEAD {
@@ -222,7 +292,8 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    match mcp.dispatch_mcp(&session, &message, now).await {
+    let query = Query::mcp(&rpc_method, tool_name.as_deref());
+    let response = match mcp.dispatch_mcp(&session, &message, now).await {
         McpOutcome::NotificationAccepted => {
             if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
                 let ev = CheckpointEvent::new("router", "prover_mcp", "mcp.dispatch.route")
@@ -305,9 +376,36 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
                     checkpoint_json = %ev.to_json_line()
                 );
             }
-            let rebuilt = Request::from_parts(parts, Body::from(bytes));
-            crate::fallback::proxy(State(state), rebuilt).await
+            let mut rebuilt = Request::from_parts(parts, Body::from(bytes));
+            let handoff = matches!(
+                message.pointer("/params/name").and_then(Value::as_str),
+                Some("list_failure_history" | "save_checkpoint")
+            ) && message["method"] == "tools/call";
+            if handoff {
+                rebuilt.headers_mut().insert(
+                    header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("identity"),
+                );
+            }
+            let response = crate::fallback::proxy(State(state.clone()), rebuilt).await;
+            if handoff {
+                annotate_compatibility_reply(mcp, &session, &message, response).await
+            } else {
+                response
+            }
         }
+    };
+    if let Some(query) = query {
+        let upstream_status = response.status();
+        let mut response = state
+            .traffic
+            .apply(&Method::POST, &session.auth, query, response);
+        if upstream_status != response.status() {
+            attach_mcp_headers(&mut response);
+        }
+        response
+    } else {
+        response
     }
 }
 

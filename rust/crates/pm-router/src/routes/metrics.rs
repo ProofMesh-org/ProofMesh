@@ -30,7 +30,8 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     };
 
     match metrics.render_metrics(now).await {
-        Ok(body) => {
+        Ok(mut body) => {
+            state.traffic.append_metrics(&mut body);
             let mut response = Response::new(Body::from(body));
             *response.status_mut() = StatusCode::OK;
             response.headers_mut().insert(

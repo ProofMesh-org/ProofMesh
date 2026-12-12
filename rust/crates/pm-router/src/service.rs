@@ -10,8 +10,9 @@ use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
-    CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
-    GoldbachCatalogue, HeartbeatCertificateInput, InviteRecord, MaintenanceState, PlannerActor,
+    CreateInviteInput, CreateTaskInput, CreatedInvite, DeviceActivateSpec, DevicePollOutcome,
+    DeviceStartOutcome, DomainError, ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue,
+    HeartbeatCertificateInput, InviteRecord, IssuedDevice, MaintenanceState, PlannerActor,
     ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult,
     PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult,
     SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord,
@@ -273,6 +274,9 @@ pub trait McpControlService: Send + Sync {
         credentials: Credentials<'_>,
         now: f64,
     ) -> Result<McpSession, DomainError>;
+
+    /// Annotate only text already released to this session by the upstream.
+    async fn annotate_handoffs(&self, _session: &McpSession, _rows: &mut [Value]) {}
 
     async fn dispatch_mcp(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome;
 
@@ -660,4 +664,54 @@ impl AccountControlService for UnwiredAccountControlService {
     ) -> Result<MaintenanceState, DomainError> {
         Err(account_unwired())
     }
+}
+
+/// Phase 4 GitHub device-flow boundary (`/auth/github/device/*` plus the
+/// account read segment, #416 E).
+///
+/// Implemented in the composition root (`pm-host`) over
+/// `pm_service::GitHubDeviceFlowService`; `pm-router` never sees the outbound
+/// GitHub client or the storage layer.
+#[async_trait]
+pub trait DeviceFlowControlService: Send + Sync {
+    /// `POST /auth/github/device/start` — stateless GitHub device/code proxy.
+    async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
+        Err(device_flow_unwired())
+    }
+    /// `POST /auth/github/device/poll` — device-grant exchange.
+    async fn device_poll(
+        &self,
+        _device_code: &str,
+        _now: f64,
+    ) -> Result<DevicePollOutcome, DomainError> {
+        Err(device_flow_unwired())
+    }
+    /// `POST /auth/github/device/activate` — enroll devices with a setup bearer.
+    async fn device_activate(
+        &self,
+        _bearer: &str,
+        _devices: Vec<DeviceActivateSpec>,
+        _now: f64,
+    ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
+        Err(device_flow_unwired())
+    }
+    /// `POST /auth/github/account` read segment (device-flow subset).
+    async fn github_account_read(
+        &self,
+        _bearer: &str,
+        _now: f64,
+    ) -> Result<GitHubAccountRead, DomainError> {
+        Err(device_flow_unwired())
+    }
+}
+
+/// Fail-closed default used when the device flow is not wired; every method
+/// inherits the trait default (503).
+pub struct UnwiredDeviceFlowService;
+
+#[async_trait]
+impl DeviceFlowControlService for UnwiredDeviceFlowService {}
+
+fn device_flow_unwired() -> DomainError {
+    DomainError::ServiceUnavailable("GitHub device flow is not wired".into())
 }

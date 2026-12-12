@@ -538,146 +538,23 @@ fn compute_assemblable_nodes(
     bundle: &TaskOverviewBundle,
     shared_by_parent: &BTreeMap<&str, Vec<&str>>,
 ) -> BTreeSet<String> {
-    let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut status_by_id: HashMap<&str, &str> = HashMap::new();
-    let mut assembly_body_by_id: HashMap<&str, bool> = HashMap::new();
-    let mut depends_by_id: HashMap<&str, &[String]> = HashMap::new();
-    for n in &bundle.nodes {
-        if n.status == "PRUNED" {
-            continue;
-        }
-        if status_by_id
-            .insert(n.node_id.as_str(), n.status.as_str())
-            .is_some()
-        {
-            return BTreeSet::new();
-        }
-        assembly_body_by_id.insert(n.node_id.as_str(), n.has_assembly_body);
-        depends_by_id.insert(n.node_id.as_str(), n.depends_on.as_slice());
-        if let Some(parent) = n.parent_node_id.as_deref() {
-            children_by_parent
-                .entry(parent)
-                .or_default()
-                .push(n.node_id.as_str());
-        }
-    }
-    for n in &bundle.nodes {
-        if n.status == "PRUNED" {
-            continue;
-        }
-        if let Some(parent) = n.parent_node_id.as_deref() {
-            if !status_by_id.contains_key(parent) {
-                return BTreeSet::new();
-            }
-        }
-        let mut seen_deps = BTreeSet::new();
-        for dep in &n.depends_on {
-            if !status_by_id.contains_key(dep.as_str()) || !seen_deps.insert(dep.as_str()) {
-                return BTreeSet::new();
-            }
-        }
-    }
-    for (parent, shared) in shared_by_parent {
-        if !status_by_id.contains_key(*parent) {
-            continue;
-        }
-        let entry = children_by_parent.entry(*parent).or_default();
-        for &child in shared {
-            if !status_by_id.contains_key(child) {
-                return BTreeSet::new();
-            }
-            if !entry.contains(&child) {
-                entry.push(child);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn is_assemblable<'a>(
-        node_id: &'a str,
-        status_by_id: &HashMap<&'a str, &'a str>,
-        assembly_body_by_id: &HashMap<&'a str, bool>,
-        depends_by_id: &HashMap<&'a str, &'a [String]>,
-        children_by_parent: &BTreeMap<&'a str, Vec<&'a str>>,
-        memo: &mut HashMap<&'a str, bool>,
-        visiting: &mut BTreeSet<&'a str>,
-        has_cycle: &mut bool,
-    ) -> bool {
-        if let Some(&cached) = memo.get(node_id) {
-            return cached;
-        }
-        if !visiting.insert(node_id) {
-            *has_cycle = true;
-            return false;
-        }
-        let has_body = assembly_body_by_id.get(node_id).copied().unwrap_or(false);
-        let deps_ok = depends_by_id
-            .get(node_id)
-            .copied()
-            .unwrap_or(&[])
-            .iter()
-            .all(|dep| {
-                is_assemblable(
-                    dep.as_str(),
-                    status_by_id,
-                    assembly_body_by_id,
-                    depends_by_id,
-                    children_by_parent,
-                    memo,
-                    visiting,
-                    has_cycle,
-                )
-            });
-        let kids = children_by_parent.get(node_id);
-        let expected = if kids.is_some_and(|k| !k.is_empty()) {
-            "DECOMPOSED"
-        } else {
-            "VERIFIED"
-        };
-        let res = has_body
-            && deps_ok
-            && status_by_id.get(node_id).copied() == Some(expected)
-            && kids.is_none_or(|k| {
-                k.iter().all(|kid| {
-                    is_assemblable(
-                        kid,
-                        status_by_id,
-                        assembly_body_by_id,
-                        depends_by_id,
-                        children_by_parent,
-                        memo,
-                        visiting,
-                        has_cycle,
-                    )
-                })
-            });
-        visiting.remove(node_id);
-        memo.insert(node_id, res);
-        res
-    }
-
-    let mut memo = HashMap::new();
-    let mut visiting = BTreeSet::new();
-    let mut has_cycle = false;
-    let mut out = BTreeSet::new();
-    for n in &bundle.nodes {
-        if is_assemblable(
-            n.node_id.as_str(),
-            &status_by_id,
-            &assembly_body_by_id,
-            &depends_by_id,
-            &children_by_parent,
-            &mut memo,
-            &mut visiting,
-            &mut has_cycle,
-        ) {
-            out.insert(n.node_id.clone());
-        }
-    }
-    if has_cycle {
-        return BTreeSet::new();
-    }
-    out
+    let graph: Vec<_> = bundle
+        .nodes
+        .iter()
+        .filter(|n| n.status != "PRUNED")
+        .map(|n| pm_domain::assembly::AssemblyNode {
+            node_id: &n.node_id,
+            status: &n.status,
+            parent_node_id: n.parent_node_id.as_deref(),
+            depends_on: &n.depends_on,
+            shared_children: shared_by_parent
+                .get(n.node_id.as_str())
+                .cloned()
+                .unwrap_or_default(),
+            has_assembly_body: n.has_assembly_body,
+        })
+        .collect();
+    pm_domain::assembly::assemblable_set(&graph)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,6 +734,7 @@ fn build_task_overview_payload(
     bundle: &TaskOverviewBundle,
     evidence: &dyn ImportEvidence,
     sig_index: &SignatureIndex,
+    verification_job_access: &BTreeMap<String, bool>,
     now: f64,
 ) -> Value {
     let combined_evidence = McpImportEvidence {
@@ -1006,11 +884,13 @@ fn build_task_overview_payload(
     }
 
     let mut cache_by_node: BTreeMap<&str, Vec<&OverviewNegativeCacheRecord>> = BTreeMap::new();
+    let mut negative_cache_by_id: HashMap<i64, &OverviewNegativeCacheRecord> = HashMap::new();
     for entry in &bundle.negative_cache {
         cache_by_node
             .entry(entry.node_id.as_str())
             .or_default()
             .push(entry);
+        negative_cache_by_id.insert(entry.id, entry);
     }
     let mut failures_by_node: BTreeMap<&str, Vec<TaskFailureClassRecord>> = BTreeMap::new();
     for f in &bundle.failure_history {
@@ -1059,14 +939,12 @@ fn build_task_overview_payload(
                 }
             }
 
-            let mut seen_fp = BTreeSet::new();
             let mut neg_entries = Vec::new();
-            for row in raw_entries {
+            for row in visible_cache(raw_entries) {
                 let fp = clean_peer_text(&row.strategy_fingerprint);
-                if !seen_fp.insert((row.failure_class.clone(), fp.clone())) {
-                    continue;
-                }
                 let ev = spotlight_evidence_json(row.count_counterexample.as_deref(), &nonce);
+                let (job_refs, job_refs_truncated) =
+                    verification_job_refs(row, verification_job_access);
                 neg_entries.push(json!({
                     "id": row.id,
                     "node_id": row.node_id,
@@ -1076,6 +954,8 @@ fn build_task_overview_payload(
                     "member_key": spotlight_untrusted(&row.member_key, &nonce),
                     "model_family": spotlight_untrusted(&row.model_family, &nonce),
                     "count_counterexample": ev,
+                    "verification_job_refs": job_refs,
+                    "verification_job_refs_truncated": job_refs_truncated,
                     // negative_cache is only ever written by report_failure, so
                     // its compiler fields are member-self-reported observations,
                     // not Host-verified compiler facts: they render under
@@ -1090,9 +970,6 @@ fn build_task_overview_payload(
                         "compiler_digest": spotlight_untrusted(&row.compiler_digest, &nonce),
                     },
                 }));
-                if neg_entries.len() == 4 {
-                    break;
-                }
             }
 
             let leaf_check = if n.has_glue {
@@ -1350,6 +1227,25 @@ fn build_task_overview_payload(
         None => json!({"enabled": false}),
     };
 
+    let failure_history_json: Vec<Value> = bundle
+        .failure_history
+        .iter()
+        .map(|failure| {
+            let (refs, refs_truncated) = negative_cache_by_id
+                .get(&failure.latest_id)
+                .map(|row| verification_job_refs(row, verification_job_access))
+                .unwrap_or_else(|| (Vec::new(), true));
+            json!({
+                "node_id": failure.node_id,
+                "failure_class": failure.failure_class,
+                "count": failure.count,
+                "latest_id": failure.latest_id,
+                "verification_job_refs": refs,
+                "verification_job_refs_truncated": refs_truncated,
+            })
+        })
+        .collect();
+
     let mut overview = json!({
         "task_id": t.task_id,
         "module_name": t.module_name,
@@ -1375,7 +1271,7 @@ fn build_task_overview_payload(
         "failure_aggregates": aggregates_json,
         "pending_proposals": proposals_json,
         "recent_notes": notes_json,
-        "failure_history": bundle.failure_history,
+        "failure_history": failure_history_json,
         "exploration": exploration,
         "untrusted_data_delimiter": delimiter,
         "peer_policy": PEER_POLICY,
@@ -1545,23 +1441,201 @@ fn optional_str_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError
     }
 }
 
+/// #644: the cross-caller block on `get_verification_job` is intentional — job
+/// payloads carry proof bodies and the submitting identity. Shared records
+/// (failure history, negative cache, checkpoint notes) may quote job ids that
+/// are private to their author, so the denial explains the rule and points at
+/// what actually works instead of inviting probes or retries.
+const VERIFICATION_JOB_PRIVATE_DENIAL: &str = "verification job belongs to another caller; \\
+    job payloads stay private to the submitting caller by design — a job id \\
+    quoted in a shared record is not necessarily readable: rely on the record's \\
+    own summary, or ask its author to re-verify or export reusable checkpoint code";
+
+const EMPTY_CHECKPOINT_WARNING: &str =
+    "No new checkpoint code was supplied. Any existing code is retained.";
+
+fn job_readable(session: &McpSession, member: Option<&str>, instance: Option<&str>) -> bool {
+    let same = session.auth.member_id.as_deref() == member;
+    if let Some(inst) = session.instance_session.as_deref() {
+        return instance == Some(inst) && same;
+    }
+    let role = session.auth.primary_role.as_deref().unwrap_or("");
+    role == "admin" || (matches!(role, "planner" | "prover") && same)
+}
+
 fn authorize_verification_job(
     session: &McpSession,
     job: &PublicVerificationJobRecord,
 ) -> Result<(), (i64, String)> {
-    let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
-    let allowed = if let Some(ref inst) = session.instance_session {
-        job.instance_session.as_deref() == Some(inst.as_str())
-            && session.auth.member_id == job.authenticated_member
-    } else {
-        primary_role == "admin"
-            || (matches!(primary_role, "planner" | "prover")
-                && session.auth.member_id == job.authenticated_member)
-    };
+    let allowed = job_readable(
+        session,
+        job.authenticated_member.as_deref(),
+        job.instance_session.as_deref(),
+    );
     if !allowed {
-        return Err((-32003, "verification job belongs to another caller".into()));
+        return Err((-32003, VERIFICATION_JOB_PRIVATE_DENIAL.to_string()));
     }
     Ok(())
+}
+
+const MAX_VERIFICATION_JOB_REFS_PER_ROW: usize = 32;
+const MAX_VERIFICATION_JOB_REFS_PER_TASK: usize = 128;
+
+fn collect_verification_job_ids(text: &str, ids: &mut BTreeSet<String>, limit: usize) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for (start, _) in text.match_indices("vj_") {
+        let end = start + 35;
+        let Some(id) = text.get(start..end) else {
+            continue;
+        };
+        if !id[3..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || text[..start].chars().next_back().is_some_and(word)
+            || text[end..].chars().next().is_some_and(word)
+            || ids.contains(id)
+        {
+            continue;
+        }
+        if ids.len() == limit {
+            return true;
+        }
+        ids.insert(id.to_owned());
+    }
+    false
+}
+
+fn visible_cache<'a>(
+    rows: &'a [&'a OverviewNegativeCacheRecord],
+) -> impl Iterator<Item = &'a OverviewNegativeCacheRecord> {
+    let mut seen = BTreeSet::new();
+    rows.iter()
+        .copied()
+        .filter(move |row| {
+            seen.insert((
+                &row.failure_class,
+                clean_peer_text(&row.strategy_fingerprint),
+            ))
+        })
+        .take(4)
+}
+
+fn overview_job_ids(bundle: &TaskOverviewBundle) -> BTreeSet<String> {
+    let latest: BTreeSet<_> = bundle.failure_history.iter().map(|r| r.latest_id).collect();
+    let mut cache = BTreeMap::<&str, Vec<_>>::new();
+    for row in &bundle.negative_cache {
+        cache.entry(&row.node_id).or_default().push(row);
+    }
+    let displayed = bundle
+        .nodes
+        .iter()
+        .filter_map(|n| cache.get(n.node_id.as_str()))
+        .flat_map(|rows| visible_cache(rows));
+    let summaries = bundle
+        .negative_cache
+        .iter()
+        .filter(|row| latest.contains(&row.id));
+    bounded_job_ids(
+        displayed
+            .chain(summaries)
+            .flat_map(|row| negative_cache_verification_job_ids(row).0),
+    )
+}
+
+fn bounded_job_ids(ids: impl Iterator<Item = String>) -> BTreeSet<String> {
+    let mut batch = BTreeSet::new();
+    for id in ids {
+        batch.insert(id);
+        if batch.len() == MAX_VERIFICATION_JOB_REFS_PER_TASK {
+            break;
+        }
+    }
+    batch
+}
+
+fn collect_visible_ids(value: &Value, ids: &mut BTreeSet<String>) -> bool {
+    match value {
+        Value::String(text) => {
+            collect_verification_job_ids(text, ids, MAX_VERIFICATION_JOB_REFS_PER_ROW)
+        }
+        Value::Array(items) => items.iter().any(|v| collect_visible_ids(v, ids)),
+        Value::Object(fields) => fields.values().any(|v| collect_visible_ids(v, ids)),
+        _ => false,
+    }
+}
+
+fn negative_cache_verification_job_ids(
+    row: &OverviewNegativeCacheRecord,
+) -> (BTreeSet<String>, bool) {
+    let mut ids = BTreeSet::new();
+    let mut truncated = false;
+    for field in [
+        &row.strategy_fingerprint,
+        &row.tried_approach,
+        &row.lean_error_digest,
+        &row.verifiable_fact,
+        &row.recommended_action,
+        &row.compiler_fact,
+        &row.compiler_digest,
+    ] {
+        if collect_verification_job_ids(field, &mut ids, MAX_VERIFICATION_JOB_REFS_PER_ROW) {
+            truncated = true;
+            break;
+        }
+    }
+    (ids, truncated)
+}
+
+fn verification_job_refs(
+    row: &OverviewNegativeCacheRecord,
+    access: &BTreeMap<String, bool>,
+) -> (Vec<Value>, bool) {
+    project_job_refs(negative_cache_verification_job_ids(row), access)
+}
+
+fn project_job_refs(
+    (ids, mut truncated): (BTreeSet<String>, bool),
+    access: &BTreeMap<String, bool>,
+) -> (Vec<Value>, bool) {
+    let refs: Vec<Value> = ids
+        .iter()
+        .filter_map(|job_id| {
+            access.get(job_id).map(|caller_readable| {
+                json!({
+                    "job_id": job_id,
+                    "caller_readable": caller_readable,
+                })
+            })
+        })
+        .collect();
+    if refs.len() != ids.len() {
+        truncated = true;
+    }
+    (refs, truncated)
+}
+
+fn annotate_checkpoint_status(payload: &mut Value) {
+    // The compatibility Host stores note/partial_code/helpers as JSON.
+    // A nonempty serialized note is not a reusable proof prefix.
+    let raw = payload
+        .get("draft_checkpoint")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let structured = serde_json::from_str::<Value>(raw).ok();
+    let code = structured
+        .as_ref()
+        .and_then(|v| v.get("partial_code"))
+        .and_then(Value::as_str)
+        .unwrap_or(raw);
+    let empty = code.trim().is_empty();
+    if empty {
+        payload["checkpoint_status"] = json!("empty");
+        payload["checkpoint_warning"] = json!(
+            "No reusable Lean code was saved in the checkpoint; do not assume a prior prefix can be recovered."
+        );
+    } else {
+        payload["checkpoint_status"] = json!("saved");
+    }
 }
 
 fn verification_job_payload(job: &PublicVerificationJobRecord) -> Value {
@@ -1772,6 +1846,64 @@ impl<R: NodeWriteRepository> McpService<R> {
         authorize_verification_job(session, &job)
             .map_err(|(_, msg)| DomainError::Forbidden(msg))?;
         Ok(verification_job_payload(&job))
+    }
+
+    async fn job_access(
+        &self,
+        session: &McpSession,
+        ids: BTreeSet<String>,
+    ) -> BTreeMap<String, bool> {
+        if ids.is_empty() {
+            return BTreeMap::new();
+        }
+        let ids: Vec<_> = ids.into_iter().collect();
+        // A lookup failure must not turn an already committed claim into an error.
+        // Absent access entries are disclosed as truncated, never as unreadable.
+        let Ok(owners) = self.repo.verification_job_owners(&ids).await else {
+            return BTreeMap::new();
+        };
+        let mut access: BTreeMap<_, _> = ids.into_iter().map(|id| (id, false)).collect();
+        for owner in owners {
+            access.insert(
+                owner.job_id,
+                job_readable(
+                    session,
+                    owner.authenticated_member.as_deref(),
+                    owner.instance_session.as_deref(),
+                ),
+            );
+        }
+        access
+    }
+
+    async fn verification_job_access_for_overview(
+        &self,
+        session: &McpSession,
+        bundle: &TaskOverviewBundle,
+    ) -> BTreeMap<String, bool> {
+        self.job_access(session, overview_job_ids(bundle)).await
+    }
+
+    /// Scan only caller-visible text. Never expose an id obtained from a private row.
+    pub async fn annotate_handoffs(&self, session: &McpSession, rows: &mut [Value]) {
+        let refs: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let mut ids = BTreeSet::new();
+                let truncated = collect_visible_ids(row, &mut ids);
+                (ids, truncated)
+            })
+            .collect();
+        let ids = bounded_job_ids(refs.iter().flat_map(|(ids, _)| ids.iter().cloned()));
+        let access = self.job_access(session, ids).await;
+        for (row, row_refs) in rows.iter_mut().zip(refs) {
+            if !row.is_object() || row_refs.0.is_empty() {
+                continue;
+            }
+            let (refs, truncated) = project_job_refs(row_refs, &access);
+            row["verification_job_refs"] = json!(refs);
+            row["verification_job_refs_truncated"] = json!(truncated);
+        }
     }
 
     async fn execute_verification_enqueue(
@@ -2085,7 +2217,11 @@ impl<R: NodeWriteRepository> McpService<R> {
                     })
                     .await
                     .map_err(DataError::into_domain)?;
-                Ok(json!(lease))
+                let mut payload = json!(lease);
+                annotate_checkpoint_status(&mut payload);
+                self.annotate_handoffs(session, std::slice::from_mut(&mut payload))
+                    .await;
+                Ok(payload)
             }
             "claim_next_node" => {
                 let agent_id = resolve_agent_id(session, args)?;
@@ -2129,6 +2265,9 @@ impl<R: NodeWriteRepository> McpService<R> {
                 Ok(match lease {
                     Some(lease) => {
                         let mut reply = json!(lease);
+                        annotate_checkpoint_status(&mut reply);
+                        self.annotate_handoffs(session, std::slice::from_mut(&mut reply))
+                            .await;
                         reply["dispatched"] = json!(true);
                         reply
                     }
@@ -2179,7 +2318,9 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .list_open_nodes(task_id, now)
                     .await
                     .map_err(DataError::into_domain)?;
-                Ok(json!({"task_id": task_id, "nodes": items}))
+                let mut nodes: Vec<_> = items.into_iter().map(|item| json!(item)).collect();
+                self.annotate_handoffs(session, &mut nodes).await;
+                Ok(json!({"task_id": task_id, "nodes": nodes}))
             }
             "list_active_leases" => {
                 let member = session
@@ -2227,6 +2368,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("save_checkpoint", args));
+                // Computed before the request moves `checkpoint_code`.
+                let empty_saved_code = checkpoint_code.trim().is_empty();
                 let outcome = self
                     .repo
                     .save_checkpoint(&SaveCheckpointRequest {
@@ -2245,7 +2388,11 @@ impl<R: NodeWriteRepository> McpService<R> {
                     })
                     .await
                     .map_err(DataError::into_domain)?;
-                Ok(json!(outcome))
+                let mut reply = json!(outcome);
+                if empty_saved_code {
+                    reply["checkpoint_warning"] = json!(EMPTY_CHECKPOINT_WARNING);
+                }
+                Ok(reply)
             }
             "report_failure" => {
                 let node_id = required_str(args, "node_id")?;
@@ -2631,10 +2778,14 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .signature_index
                     .for_task(&bundle.task.trusted_module_versions)
                     .ok_or(NativeToolError::RequiresUpstream)?;
+                let verification_job_access = self
+                    .verification_job_access_for_overview(session, &bundle)
+                    .await;
                 Ok(build_task_overview_payload(
                     &bundle,
                     self.config.import_evidence.as_ref(),
                     index,
+                    &verification_job_access,
                     now,
                 ))
             }
@@ -2820,5 +2971,68 @@ impl From<DomainError> for NativeToolError {
 impl From<(i64, String)> for NativeToolError {
     fn from((code, msg): (i64, String)) -> Self {
         Self::Rpc(code, msg)
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    #[test]
+    fn job_id_boundaries_and_row_budget() {
+        let id = format!("vj_{}", "a".repeat(32));
+        for bad in [
+            format!("foo{id}"),
+            format!("{id}_"),
+            format!("{id}x"),
+            format!("vj_{}", "A".repeat(32)),
+            format!("_{id}"),
+        ] {
+            let mut ids = BTreeSet::new();
+            assert!(!collect_verification_job_ids(&bad, &mut ids, 32));
+            assert!(ids.is_empty());
+        }
+        let values: Vec<_> = (0..33).map(|i| format!("(vj_{i:032x})")).collect();
+        let mut ids = BTreeSet::new();
+        assert!(!collect_verification_job_ids(
+            &values[..32].join(","),
+            &mut ids,
+            32
+        ));
+        assert_eq!(ids.len(), 32);
+        assert!(collect_verification_job_ids(
+            &values.join(","),
+            &mut ids,
+            32
+        ));
+        assert_eq!(ids.len(), 32);
+    }
+
+    #[test]
+    fn hidden_history_cannot_starve_a_visible_reference() {
+        let mut b = TaskOverviewBundle::default();
+        b.nodes.push(OverviewNodeRecord {
+            node_id: "n".into(),
+            ..Default::default()
+        });
+        for id in 0..140 {
+            b.negative_cache.push(OverviewNegativeCacheRecord {
+                node_id: "n".into(),
+                id,
+                strategy_fingerprint: if id == 139 { "new" } else { "same" }.into(),
+                tried_approach: format!("vj_{id:032x}"),
+                ..Default::default()
+            });
+        }
+        let ids = overview_job_ids(&b);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&format!("vj_{:032x}", 139)));
+    }
+
+    #[test]
+    fn structured_note_does_not_count_as_proof_code() {
+        let mut lease =
+            json!({"draft_checkpoint":json!({"partial_code":" ","note":"next"}).to_string()});
+        annotate_checkpoint_status(&mut lease);
+        assert_eq!(lease["checkpoint_status"], "empty");
     }
 }

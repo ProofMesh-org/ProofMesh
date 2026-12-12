@@ -101,8 +101,8 @@ pub(super) async fn get_task_overview_bundle(
                 statement, imports, depends_on, version, replan_count, dispatch_paused,
                 pause_reason, pause_category, (glue_proof IS NOT NULL) AS has_glue,
                 CASE status
-                    WHEN 'VERIFIED' THEN length(COALESCE(verified_body, '')) > 0
-                    WHEN 'DECOMPOSED' THEN length(COALESCE(glue_proof, '')) > 0
+                    WHEN 'VERIFIED' THEN COALESCE(verified_body, '') ~ '[^[:space:]]'
+                    WHEN 'DECOMPOSED' THEN COALESCE(glue_proof, '') ~ '[^[:space:]]'
                     ELSE false
                 END AS has_assembly_body,
                 difficulty, min_tier, preferred_tier, claimed_by, lease_expires_at,

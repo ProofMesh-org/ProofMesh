@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use pm_domain::{RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME};
-use pm_router::RouteGroup;
+use pm_router::{RouteGroup, TrafficConfig, TrafficMode};
 use pm_service::auth::{StaticMember, StaticTokenConfig};
 use pm_service::live::tiers::{canonical_model_name, TierRules};
 use serde_json::Value;
@@ -58,6 +58,7 @@ pub struct HostConfig {
     pub trust_proxy_hops: usize,
     pub routes: BTreeSet<RouteGroup>,
     pub timeout: Duration,
+    pub traffic: TrafficConfig,
     /// Router deadline for forwarded requests; `None` means no router deadline.
     pub fallback_timeout: Option<Duration>,
     pub public_live_cache: Duration,
@@ -71,6 +72,12 @@ pub struct HostConfig {
     pub github_login: bool,
     pub open_registration: bool,
     pub github_enforced: bool,
+    /// GitHub App credentials for the device flow
+    /// (`PROOFMESH_GITHUB_CLIENT_ID`/`PROOFMESH_GITHUB_CLIENT_SECRET`, the
+    /// same variables the Python Host reads). `None` when neither is set;
+    /// setting only one is a configuration error (Python `App.configured`).
+    pub github_client_id: Option<String>,
+    pub github_client_secret: Option<String>,
     pub public_dashboard: bool,
     pub host_token: Option<String>,
     pub member_tokens: Vec<StaticMemberToken>,
@@ -241,6 +248,32 @@ impl HostConfig {
             }),
         };
         let github_enforced = flag(&lookup, "PROOFMESH_RUST_GITHUB_ENFORCED");
+        // Python `github_auth.App.configured`: both unset disables GitHub
+        // login; exactly one set is a startup error rather than a silent
+        // half-configuration.
+        let github_client_id = lookup("PROOFMESH_GITHUB_CLIENT_ID")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let github_client_secret = lookup("PROOFMESH_GITHUB_CLIENT_SECRET")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        match (github_client_id.is_some(), github_client_secret.is_some()) {
+            (true, true) | (false, false) => {}
+            _ => {
+                return Err(
+                    "PROOFMESH_GITHUB_CLIENT_ID and PROOFMESH_GITHUB_CLIENT_SECRET must be \
+                     configured together"
+                        .into(),
+                );
+            }
+        }
+        if routes.contains(&RouteGroup::GitHubDevice) && github_client_id.is_some() && !github_login
+        {
+            return Err(
+                "github-device with a configured GitHub App requires PROOFMESH_RUST_GITHUB_LOGIN=1"
+                    .into(),
+            );
+        }
         let fallback_timeout = match lookup("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -445,6 +478,7 @@ impl HostConfig {
             trust_proxy_hops,
             routes,
             timeout: Duration::from_secs(timeout_secs),
+            traffic: traffic_config(&lookup)?,
             fallback_timeout,
             public_live_cache: Duration::from_secs_f64(public_live_cache_secs),
             l1_sandbox,
@@ -457,6 +491,8 @@ impl HostConfig {
             github_login,
             open_registration,
             github_enforced,
+            github_client_id,
+            github_client_secret,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
                 .map(|value| value.trim().to_lowercase())
             {
@@ -493,6 +529,48 @@ impl HostConfig {
             planner_can_create_tasks,
         })
     }
+}
+
+fn traffic_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<TrafficConfig, String> {
+    let defaults = TrafficConfig::default();
+    let mode = match lookup("PROOFMESH_TRAFFIC_MODE").as_deref().map(str::trim) {
+        None | Some("observe") => TrafficMode::Observe,
+        Some("off") => TrafficMode::Off,
+        Some("enforce") => TrafficMode::Enforce,
+        _ => return Err("PROOFMESH_TRAFFIC_MODE must be off, observe or enforce".into()),
+    };
+    let positive = |key: &str, default: u32| -> Result<u32, String> {
+        let Some(raw) = lookup(key) else {
+            return Ok(default);
+        };
+        raw.trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("{key} must be a positive integer"))
+    };
+    let daily_bytes = lookup("PROOFMESH_TRAFFIC_DAILY_BYTES")
+        .map(|raw| raw.trim().parse::<u64>())
+        .transpose()
+        .map_err(|_| "PROOFMESH_TRAFFIC_DAILY_BYTES must be a non-negative integer")?
+        .unwrap_or(0);
+    Ok(TrafficConfig {
+        mode,
+        member_bytes_per_sec: positive(
+            "PROOFMESH_TRAFFIC_MEMBER_BPS",
+            defaults.member_bytes_per_sec,
+        )?,
+        global_bytes_per_sec: positive(
+            "PROOFMESH_TRAFFIC_GLOBAL_BPS",
+            defaults.global_bytes_per_sec,
+        )?,
+        requests_per_sec: positive(
+            "PROOFMESH_TRAFFIC_REQUEST_UNITS_PER_SEC",
+            defaults.requests_per_sec,
+        )?,
+        burst_seconds: positive("PROOFMESH_TRAFFIC_BURST_SECONDS", defaults.burst_seconds)?,
+        daily_bytes,
+    })
 }
 
 pub(crate) fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
@@ -949,5 +1027,52 @@ pub(crate) fn token_config(config: &HostConfig) -> StaticTokenConfig {
         public_dashboard: config.public_dashboard,
         github_login: config.github_login,
         github_enforced: config.github_enforced,
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn device_flow_requires_a_matching_login_reader() {
+        let config = |login: bool| {
+            HostConfig::from_lookup(|key| match key {
+                "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+                "PROOFMESH_RUST_ROUTES" => Some("github-device".to_owned()),
+                "PROOFMESH_GITHUB_CLIENT_ID" | "PROOFMESH_GITHUB_CLIENT_SECRET" => {
+                    Some("fixture".into())
+                }
+                "PROOFMESH_RUST_GITHUB_LOGIN" if login => Some("1".into()),
+                _ => None,
+            })
+        };
+        assert!(config(false)
+            .err()
+            .unwrap()
+            .contains("PROOFMESH_RUST_GITHUB_LOGIN"));
+        let enabled = config(true).unwrap();
+        assert!(token_config(&enabled).github_login && runtime_info(&enabled).github_login);
+    }
+
+    #[test]
+    fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
+        assert_eq!(traffic_config(&|_| None).unwrap(), TrafficConfig::default());
+        for (key, value) in [
+            ("PROOFMESH_TRAFFIC_MODE", "enabled"),
+            ("PROOFMESH_TRAFFIC_GLOBAL_BPS", "0"),
+            ("PROOFMESH_TRAFFIC_DAILY_BYTES", "-1"),
+            ("PROOFMESH_TRAFFIC_BURST_SECONDS", "0"),
+        ] {
+            assert!(traffic_config(&|name| (key == name).then(|| value.into())).is_err());
+        }
+        let config = traffic_config(&|key| match key {
+            "PROOFMESH_TRAFFIC_MODE" => Some("enforce".into()),
+            "PROOFMESH_TRAFFIC_MEMBER_BPS" => Some("512".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.mode, TrafficMode::Enforce);
+        assert_eq!(config.member_bytes_per_sec, 512);
     }
 }

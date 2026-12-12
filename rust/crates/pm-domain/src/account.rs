@@ -354,6 +354,125 @@ pub struct GitHubDeviceSummary {
     pub role: String,
 }
 
+// --- GitHub device flow (proofmesh/device_auth.py, #416 E) -------------------
+
+/// Prefix of a role-scoped device credential (`device_auth.PREFIX`).
+pub const GITHUB_DEVICE_TOKEN_PREFIX: &str = "pm_device_";
+/// Prefix of the one-time high-entropy enrollment bearer (`device_auth.SETUP`).
+pub const GITHUB_SETUP_TOKEN_PREFIX: &str = "pm_setup_";
+/// Lifetime of a setup session granted by `device/poll` (Python: `now + 900`).
+pub const GITHUB_SETUP_SESSION_TTL_SECS: f64 = 900.0;
+/// Device-token schema version reported to clients (`device_token_version`).
+pub const GITHUB_DEVICE_TOKEN_VERSION: i64 = 1;
+/// The two verifier device roles (`device_auth.VERIFIER_DEVICES`); a member may
+/// hold at most one of them and enrolling one deletes the opposite same-name row.
+pub const VERIFIER_DEVICE_ROLES: [&str; 2] = ["trusted_verifier", "draft_verifier"];
+/// Full role universe of `available_roles` (`sorted(roles & {...})`).
+pub const DEVICE_ROLE_UNIVERSE: [&str; 4] =
+    ["planner", "prover", "trusted_verifier", "draft_verifier"];
+
+/// `POST /auth/github/device/start` reply — a stateless proxy of GitHub's
+/// device/code endpoint; the Host stores nothing, GitHub holds the state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceStartOutcome {
+    pub device_code: String,
+    pub user_code: String,
+    pub expires_in: i64,
+    pub interval: i64,
+}
+
+/// `POST /auth/github/device/poll` reply — the device-flow state machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DevicePollOutcome {
+    /// GitHub still waits for the user; the client keeps polling.
+    #[serde(rename = "authorization_pending")]
+    Pending,
+    /// GitHub asks the client to poll less often.
+    #[serde(rename = "slow_down")]
+    SlowDown,
+    /// Authorized: hands out the one-time setup bearer and the token schema version.
+    #[serde(rename = "approved")]
+    Approved {
+        setup_token: String,
+        device_token_version: i64,
+    },
+}
+
+/// One device enrollment item of `POST /auth/github/device/activate`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceActivateSpec {
+    pub role: String,
+    pub name: String,
+}
+
+/// A GitHub device must still exist when its Prover slot is attached.
+/// Other issuers include web sessions and static credentials.
+#[derive(Clone, Copy)]
+pub enum ProverIssuer<'a> {
+    Device(&'a str),
+    Other(&'a str),
+}
+
+/// Device write intent. Only the digest crosses the storage boundary.
+pub struct DeviceEnrollment {
+    pub name: String,
+    pub role: String,
+    pub token_hash: String,
+}
+
+impl DeviceEnrollment {
+    pub fn opposite_verifier(&self) -> Option<&'static str> {
+        match self.role.as_str() {
+            "trusted_verifier" => Some("draft_verifier"),
+            "draft_verifier" => Some("trusted_verifier"),
+            _ => None,
+        }
+    }
+}
+
+pub fn available_roles(grants: &[String]) -> Vec<String> {
+    let mut roles: BTreeSet<String> = grants.iter().cloned().collect();
+    if roles.iter().any(|r| r == "planner" || r == "admin") {
+        roles.insert("planner".to_string());
+        roles.insert("prover".to_string());
+    }
+    if roles
+        .iter()
+        .any(|r| r == "admin" || r == "trusted_verifier" || r == "verifier")
+    {
+        roles.insert("draft_verifier".to_string());
+    }
+    if roles.contains("admin") {
+        roles.insert("trusted_verifier".to_string());
+    }
+    roles.retain(|r| DEVICE_ROLE_UNIVERSE.contains(&r.as_str()));
+    roles.into_iter().collect()
+}
+
+/// One issued device credential, the value of `issued[role]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedDevice {
+    pub token: String,
+    pub member_id: String,
+    pub role: String,
+}
+
+/// `POST /auth/github/account` read-segment reply for the device flow.
+///
+/// The Python `account()` also reports `work`/`verifier_history`/`verifier_mode`;
+/// those belong to the full account surface of the web-flow cut and are not part
+/// of the device-flow contract consumed by the client installer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubAccountRead {
+    pub github_id: i64,
+    pub login: String,
+    pub member_id: Option<String>,
+    pub roles: Vec<String>,
+    pub pending: Option<String>,
+    pub devices: Vec<GitHubDeviceSummary>,
+}
+
 /// Snapshot confirmed by an administrator. The server decides the only allowed change.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

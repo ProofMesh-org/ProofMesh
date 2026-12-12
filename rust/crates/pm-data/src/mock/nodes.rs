@@ -141,6 +141,7 @@ pub struct MockNodeWriteState {
     pub tasks: BTreeMap<String, MockProofTask>,
     pub nodes: BTreeMap<String, MockProofNode>,
     pub shared_edges: BTreeSet<(String, String, String)>,
+    pub owner_batches: Vec<usize>,
     pub public_jobs: BTreeMap<String, (String, PublicVerificationJobRecord)>,
     /// Auxiliary metadata per `job_id`: `(member_id, agent_id, request_json, seq)`.
     pub public_job_meta: BTreeMap<String, (String, String, Option<String>, u64)>,
@@ -1074,6 +1075,24 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 ),
             );
             Ok(rec)
+        })
+    }
+
+    async fn verification_job_owners(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<VerificationJobOwner>, DataError> {
+        self.with_state(|state| {
+            state.owner_batches.push(ids.len());
+            Ok(ids
+                .iter()
+                .filter_map(|id| state.public_jobs.get(id))
+                .map(|(_, job)| VerificationJobOwner {
+                    job_id: job.job_id.clone(),
+                    authenticated_member: job.authenticated_member.clone(),
+                    instance_session: job.instance_session.clone(),
+                })
+                .collect())
         })
     }
 

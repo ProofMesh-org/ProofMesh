@@ -481,7 +481,7 @@ docker inspect --format='{{index .RepoDigests 0}}' \
 镜像层 blob 经 GHCR 307 重定向到 `pkg-containers.githubusercontent.com`，部分受限网络实测单流仅 ~23 KB/s（全量拉取需数十小时），`docker pull` 会长时间全层 Waiting、零 Downloading。此时：
 
 - 为 Docker 配置可达代理，或改用可达的镜像源；
-- 先探明 blob 速度再决定是否拉取（测速脚本见 [ProofMesh#483](https://github.com/ProofMesh-org/ProofMesh/issues/483)）；
+- 先探明 blob 速度再决定是否拉取：运行仓库内的 `scripts/check_image_pull.py`（匿名、只读；取 pull token → 读 manifest 选目标架构 → 对最大层做有界测速 → 按压缩总大小估算拉取时长，给出结论与退出码：0 可行 / 1 过慢 / 2 探测失败；`--image`、`--platform`、`--probe-mb`、`--max-estimate-minutes`、`--timeout` 可调，详见 `--help`）；
 - 请维护者按目标架构核对 Summary 中的 manifest digest，提供 `docker save` 导出的 tar 包并
   单独计算该文件的 SHA-256。接收方用文件校验值核对 tar 包，再用 `docker load` 导入。
 
