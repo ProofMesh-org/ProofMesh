@@ -12,6 +12,7 @@
 //! `certificates.CertificateQueue.fetch`, `service.get_task_credits` and
 //! `overlays.module_manifest`.
 
+pub mod catalogue;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
