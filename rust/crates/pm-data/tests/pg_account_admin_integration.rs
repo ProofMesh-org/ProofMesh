@@ -324,10 +324,37 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
         roles: vec!["prover".into()],
         now: 3000.,
     };
+    for (session, at) in [("join-one", 5000.), ("absent", 3000.)] {
+        join.session_hash = session.into();
+        join.now = at;
+        let Err(error) = repo.join_github(&join, &[]).await else {
+            panic!("invalid session accepted")
+        };
+        assert!(matches!(error.into_domain(), DomainError::Unauthorized(_)));
+    }
+    join.session_hash = "join-one".into();
+    join.now = 3000.;
+    join.open_registration = false;
+    assert!(matches!(
+        repo.join_github(&join, &[]).await,
+        Err(DataError::NotFound(_))
+    ));
+    join.open_registration = true;
+    // A schema-level advisory lock with the same numeric ID must not block a join.
+    let mut lock = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(9001::bigint)")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
     assert_eq!(
-        repo.join_github(&join, &[]).await.unwrap().roles,
+        tokio::time::timeout(Duration::from_secs(5), repo.join_github(&join, &[]))
+            .await
+            .unwrap()
+            .unwrap()
+            .roles,
         ["prover"]
     );
+    lock.rollback().await.unwrap();
     join.roles = vec!["planner".into()];
     assert!(repo.join_github(&join, &[]).await.is_err());
     repo.create_invite(&InsertInviteParams {

@@ -139,6 +139,8 @@ def exercise_registration(origin, db, service):
     advanced = service.create_invite(role="planner")
     web, other = session(101), session(102)
     join(None, "guest", ["prover"], expected=401)
+    for prefix in ("pm_web_", "pm_setup_"):
+        join(prefix + secrets.token_urlsafe(32), "guest", ["prover"], expected=401)
     join(web, "basic", ["admin"], expected=403)
     join(web, "basic", ["trusted_verifier"], expected=403)
     join(web, "basic", ["planner"], expected=403)

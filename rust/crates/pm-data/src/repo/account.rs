@@ -829,13 +829,15 @@ impl AccountAdminRepository for PgRepositories {
         .bind(params.now)
         .fetch_optional(&mut *tx)
         .await?;
-        let (uid, login) =
-            session.ok_or_else(|| DataError::NotFound("GitHub session expired".into()))?;
+        let (uid, login) = session.ok_or(DataError::InvalidGitHubSession)?;
         // Two browser/device sessions can join simultaneously before a member row exists.
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(uid)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('pm_github_uid'),
+             hashtext(current_schema() || ':' || $1::bigint::text))",
+        )
+        .bind(uid)
+        .execute(&mut *tx)
+        .await?;
         let existing: Option<(String, String)> = sqlx::query_as(
             "SELECT member_id,roles FROM github_members WHERE github_id=$1 FOR UPDATE",
         )
