@@ -11,6 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn local_memory() -> pm_executor::capacity::MemorySample {
+    use std::path::Path;
+    pm_executor::capacity::sample_memory(Path::new("/proc"), Path::new("/sys/fs/cgroup"))
+}
+
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 
 pub struct Host {
@@ -83,10 +88,17 @@ impl Host {
         serde_json::from_slice(&bytes).map_err(|_| Error::InvalidReply)
     }
 
-    pub fn heartbeat(&self, reg: &mut Registration, payload: Value) -> Result<Value, Error> {
+    pub fn heartbeat(&self, reg: &mut Registration, mut payload: Value) -> Result<Value, Error> {
+        if !payload["capabilities"].is_object() {
+            return Err(Error::InvalidInventory);
+        }
+        let status = reg.sample_capacity(Instant::now(), local_memory);
+        payload["available_memory_bytes"] = status["available_bytes"].clone();
+        payload["capabilities"]["memory_pressure"] = status;
         reg.heartbeat(payload, |page| self.post(&["heartbeat"], page))
     }
     pub fn claim_personal(&self, reg: &mut Registration) -> Result<Option<Lease>, Error> {
+        reg.sample_capacity(Instant::now(), local_memory);
         let body = reg.personal_claim()?;
         let sent = Instant::now();
         let reply = self.post(&["jobs", "claim"], &body)?;

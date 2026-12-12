@@ -3,6 +3,7 @@ use std::{
     ffi::OsStr, io, path::Path, process::ExitStatus, sync::atomic::AtomicBool, time::Duration,
 };
 
+pub mod capacity;
 #[cfg(target_os = "linux")]
 mod linux;
 mod probe;

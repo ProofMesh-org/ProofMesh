@@ -1,5 +1,6 @@
 //! Transport-independent Worker registration. The caller owns authentication and I/O.
 pub mod lease;
+use pm_executor::capacity::{MemoryPressure, MemorySample};
 pub mod transport;
 use pm_domain::{
     InventoryBatch, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, MAX_STAGED_INVENTORY_BYTES,
@@ -107,6 +108,7 @@ pub struct Registration {
     generation: Option<u64>,
     ready: bool,
     retired: bool,
+    pressure: MemoryPressure,
 }
 impl Registration {
     pub fn new(worker: String) -> Result<Self, Error> {
@@ -116,8 +118,25 @@ impl Registration {
             generation: None,
             ready: false,
             retired: false,
+            pressure: MemoryPressure::default(),
         })
     }
+    /// Call before polling and before a heartbeat. Recovery never re-enables
+    /// claims until the Host has accepted a fresh heartbeat.
+    pub fn sample_capacity(
+        &mut self,
+        now: std::time::Instant,
+        read: impl FnOnce() -> MemorySample,
+    ) -> Value {
+        let sample = self.pressure.update(now, read);
+        if self.pressure.paused() {
+            self.ready = false;
+        }
+        json!({"available_bytes":sample.available_bytes,"total_bytes":sample.total_bytes,
+            "cgroup_remaining_bytes":sample.cgroup_remaining_bytes,"cgroup_oom_kill":sample.cgroup_oom_kill,
+            "paused":self.pressure.paused(),"recovery_samples":self.pressure.recovery_samples()})
+    }
+
     /// Send each page once. Retry a failed upload from page zero with a fresh ID.
     /// The caller supplies capacity, backend and any self-check results.
     pub fn heartbeat(
@@ -181,7 +200,8 @@ impl Registration {
                 return Err(Error::InvalidReply);
             }
             self.generation = generation;
-            self.ready = generation.is_some()
+            self.ready = !self.pressure.paused()
+                && generation.is_some()
                 && reply["protocol_version"] == 1
                 && reply["effective_kinds"]
                     .as_array()
@@ -215,6 +235,29 @@ mod tests {
     }
     fn healthy() -> Value {
         json!({"ok":true,"worker_id":"test","selfcheck_generation":1,"health_status":"HEALTHY","protocol_version":1,"effective_kinds":["L1"]})
+    }
+
+    #[test]
+    fn pressure_recovery_requires_new_host_confirmation() {
+        use std::time::{Duration, Instant};
+        let mut reg = Registration::new("test".into()).unwrap();
+        let now = Instant::now();
+        reg.heartbeat(input(0), |_| Ok(healthy())).unwrap();
+        assert!(reg.personal_claim().is_ok());
+        let read = |available_bytes| MemorySample {
+            available_bytes: Some(available_bytes),
+            ..Default::default()
+        };
+        assert_eq!(reg.sample_capacity(now, || read(1))["paused"], true);
+        reg.heartbeat(input(0), |_| Ok(healthy())).unwrap();
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+        for i in 1..=3 {
+            let status = reg.sample_capacity(now + Duration::from_secs(i), || read(4 << 30));
+            assert_eq!(status["paused"], i < 3);
+        }
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+        reg.heartbeat(input(0), |_| Ok(healthy())).unwrap();
+        assert!(reg.personal_claim().is_ok());
     }
 
     #[test]
