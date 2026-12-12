@@ -1,10 +1,12 @@
-# Rust Worker protocol library and loopback CLI
+# Rust Worker protocol library and standalone CLI
+
+For Linux `--personal`, native bundle selection, the isolated node image and rollback, see the [personal Worker guide](../../../docs/RUST_PERSONAL_WORKER.md).
 
 The library currently implements a single personal L1 draft lane. Use `transport::Host` on a dedicated blocking thread with an HTTPS base URL, a device credential and a nonzero timeout. Only loopback addresses may use HTTP. The client keeps the base path, rejects URL credentials, does not follow redirects and never automatically retries a POST.
 
 `Registration::heartbeat` sends protocol 1 inventory pages, stopping at the first missing acknowledgement or retired response. Before claiming, supply a passing L1 self-check. The final heartbeat must report a healthy instance and L1 support and must accept or confirm that same check ID. Later heartbeats may omit the result while the Host continues confirming it. A new failed L1 check stops claims immediately, including during the Host’s health grace period. Keep the same registration for the lifetime of the process. Do not reuse it across Hosts.
 
-A lease belongs to one job and epoch. Call `renew` before its deadline. Stop execution on lease loss. A transport error during completion leaves the lease `Unconfirmed`. Reconcile against the authoritative Host before taking further action. Enable the completion journal below for restart protection. This client does not implement shared admission, untrusted code execution, certificate queues, a daemon, or installation artifacts.
+A lease belongs to one job and epoch. Call `renew` before its deadline. Stop execution on lease loss. A transport error during completion leaves the lease `Unconfirmed`. Reconcile against the authoritative Host before taking further action. Enable the completion journal below for restart protection. This client does not implement shared admission, untrusted code execution, certificate queues or automatic installation.
 
 Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker` for protocol tests. With `PROOFMESH_REQUIRE_PG_TEST=1` and `PROOFMESH_DATABASE_URL` set to a disposable PostgreSQL 16 database, run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-host rust_worker_http_roundtrip` for an isolated loopback Host and database. The fixture supplies a synthetic self-check and a negative result, checks both job rows directly and on Linux verifies that the Host persisted the locally sampled hardware.
 
@@ -32,7 +34,7 @@ Construct `Host::new(...)?` and call `.with_completion_journal(&absolute_path)?`
 
 Only a 200 JSON reply with `ok: true`, followed by a successful durable update, confirms delivery. After a crash, `pending_completions(worker)` lists uncertain attempts and `completion_state(worker, job, epoch)` resolves a known identity. A repeated claim for that attempt recovers its state before supervision. The same report cannot be sent twice; changed reports conflict and a new epoch is independently eligible. Preserve confirmed records too: deleting or rolling back the journal removes duplicate protection. Plain `Host::new` keeps the existing process-local behavior.
 
-The current Host has no verifier-authorized readback of a specific attempt's completion digest. The public verification-job endpoint is member-facing, and `409` does not establish delivery. A crash after reservation but before the write reaches the network therefore also remains `Unconfirmed`. This journal prevents ambiguous replay; it cannot prove the Host committed an unacknowledged POST. No job payload is retained for re-execution. These guarantees cover personal verification completions; claims, certificate/build queues and a daemon startup policy are separate.
+The current Host has no verifier-authorized readback of a specific attempt's completion digest. The public verification-job endpoint is member-facing, and `409` does not establish delivery. A crash after reservation but before the write reaches the network therefore also remains `Unconfirmed`. This journal prevents ambiguous replay; it cannot prove the Host committed an unacknowledged POST. No job payload is retained for re-execution. These guarantees cover personal verification completions; the personal daemon checks for pending completions at startup and before claiming.
 
 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker recovery_tests` runs with synthetic jobs and a loopback receiver. One test terminates the Worker subprocess after the receiver reads the whole POST but before it returns an acknowledgment. Additional cases race senders and inject a failed confirmation write.
 

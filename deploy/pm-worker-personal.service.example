@@ -1,0 +1,35 @@
+[Unit]
+Description=ProofMesh personal L1 Worker inside an isolated participant VM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=proofmesh
+Group=proofmesh
+StateDirectory=pm-worker-personal
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pm-worker-personal
+Environment=PROOFMESH_WORKER_STATE=/var/lib/pm-worker-personal
+EnvironmentFile=/etc/proofmesh/worker-personal.env
+LoadCredential=device:/etc/proofmesh/worker-personal.token
+ExecStart=/opt/proofmesh/pm-worker --personal --url ${PROOFMESH_URL} --worker-id ${PROOFMESH_WORKER_ID} --token-file %d/device --backend lean --tier basic
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=8G
+MemorySwapMax=0
+TasksMax=128
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

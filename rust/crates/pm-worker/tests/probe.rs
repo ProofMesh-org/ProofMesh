@@ -11,7 +11,9 @@ fn reply(mut stream: std::net::TcpStream, status: u16, body: Value) {
     write!(stream,"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len()).unwrap();
 }
 fn read(listener: &TcpListener) -> (String, Value, std::net::TcpStream) {
-    let (stream, _) = listener.accept().unwrap();
+    read_stream(listener.accept().unwrap().0)
+}
+fn read_stream(stream: std::net::TcpStream) -> (String, Value, std::net::TcpStream) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -19,7 +21,7 @@ fn read(listener: &TcpListener) -> (String, Value, std::net::TcpStream) {
     let mut len = 0;
     loop {
         line.clear();
-        reader.read_line(&mut line).unwrap();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
         if line == "\r\n" {
             break;
         }
@@ -203,4 +205,220 @@ fn version_matches_workspace_worker_without_credentials() {
         String::from_utf8(out.stdout).unwrap().trim(),
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires PM_WORKER_BINARY, PM_EXECUTOR_LEAN_BIN; runs without Python"]
+fn personal_process_registration_to_receipt() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::{
+        env, fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let state = dir.join("state");
+    let project = dir.join("project");
+    let token = dir.join("token");
+    fs::create_dir(&project).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    fs::write(&token, "private-fixture").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let bin = PathBuf::from(env::var_os("PM_EXECUTOR_LEAN_BIN").unwrap());
+    let worker = env::var_os("PM_WORKER_BINARY").unwrap();
+    let pin = "leanprover/lean4:v4.36.0";
+    let revision = "a".repeat(40);
+    fs::write(project.join("lean-toolchain"), pin).unwrap();
+    fs::write(project.join(".proofmesh-revision"), &revision).unwrap();
+    fs::write(
+        project.join("lakefile.toml"),
+        "name = 'fixture'\nversion = '0.0.1'\n",
+    )
+    .unwrap();
+    assert!(Command::new(bin.join("lake"))
+        .arg("update")
+        .current_dir(&project)
+        .status()
+        .unwrap()
+        .success());
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(fs::read(project.join("lake-manifest.json")).unwrap())
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let command = || {
+        let mut c = Command::new(&worker);
+        c.args(["--personal", "--once"])
+            .env_clear()
+            .env("PROOFMESH_WORKER_MODE", "isolated-personal")
+            .env("PROOFMESH_URL", &url)
+            .env("PROOFMESH_WORKER_ID", "fixture")
+            .env("PROOFMESH_WORKER_STATE", &state)
+            .env("PROOFMESH_TOKEN_FILE", &token)
+            .env("PROOFMESH_LEAN_PROJECT", &project)
+            .env("PROOFMESH_LEAN_BIN", &bin)
+            .env("PROOFMESH_LEAN_TOOLCHAIN", pin)
+            .env("PROOFMESH_LAKE_MANIFEST_SHA256", &digest)
+            .env("PROOFMESH_PROJECT_REVISION", &revision);
+        c
+    };
+    for (epoch, expected) in [
+        (1, "confirmed"),
+        (1, "already_confirmed"),
+        (2, "unconfirmed"),
+    ] {
+        let mut c = command();
+        let mut child = c
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut calls = Vec::new();
+        let id = "b".repeat(32);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("worker timeout {calls:?}");
+            }
+            let (conn, _) = match listener.accept() {
+                Ok(x) => x,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (path, body, conn) = read_stream(conn);
+            calls.push(path.clone());
+            match path.as_str() {
+                "/api/verifiers/heartbeat" => {
+                    let caps = &body["capabilities"];
+                    assert_eq!(caps["only_own"], true);
+                    assert_eq!(caps["kinds"], json!(["L1"]));
+                    let mut response = json!({"ok":true,"worker_id":"fixture","protocol_version":1,"effective_kinds":["L1"],"selfcheck_generation":1});
+                    if calls.len() == 1 {
+                        response["health_status"] = json!("SELFCHECK_PENDING");
+                        response["selfcheck_challenge"] = json!({"id":id,"environments":{"L1":{"instance":caps["selfcheck_instance"],"environment_id":caps["local_environment_id"],"backend":"lean","sandbox":"none","toolchain":pin,"imports":["Lean"]}}});
+                    } else {
+                        let result = &caps["selfcheck"]["result"];
+                        assert_eq!(result["id"], id);
+                        assert_eq!(result["checks"]["L1"]["ok"], true, "{result}");
+                        assert_eq!(result["checks"]["L1"]["lean_version"], "4.36.0");
+                        response["health_status"] = json!("HEALTHY");
+                        response["selfcheck_accepted"] = json!(id);
+                    }
+                    reply(conn, 200, response);
+                }
+                "/api/verifiers/jobs/claim" => {
+                    assert_eq!(body["only_own"], true);
+                    assert_eq!(body["classes"], json!(["SHORT"]));
+                    assert_eq!(calls.len(), 3);
+                    let mut job = json!(pm_domain::ClaimedVerificationJob {
+                        worker_id: "fixture".into(),
+                        job_id: "sample".into(),
+                        kind: "L1".into(),
+                        job_class: "SHORT".into(),
+                        memory_tier: "8g".into(),
+                        trust_tier: "DRAFT".into(),
+                        backend: "lean".into(),
+                        source: "theorem goal : True := by trivial".into(),
+                        expected_signature: Some("theorem goal : True".into()),
+                        lease_epoch: epoch,
+                        lease_expires_at: 1000.,
+                        ..Default::default()
+                    });
+                    job["lease_ttl"] = json!(90);
+                    reply(conn, 200, json!({"job":job}));
+                }
+                "/api/verifiers/jobs/sample/complete" => {
+                    assert_eq!(body["lease_epoch"], epoch);
+                    assert_eq!(body["result"]["ok"], true);
+                    assert_eq!(body["result"]["compiler_checked"], true);
+                    assert_eq!(
+                        body["result"]["verifiable_fact"],
+                        "Lean compiled the frozen theorem"
+                    );
+                    if expected == "unconfirmed" {
+                        drop(conn);
+                    } else {
+                        reply(conn, 200, json!({"ok":true}));
+                    }
+                }
+                _ => panic!("unexpected worker request"),
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            expected != "unconfirmed",
+            "{calls:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            calls.len(),
+            if expected == "already_confirmed" {
+                3
+            } else {
+                4
+            }
+        );
+        if out.status.success() {
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        }
+    }
+    let restart = command().output().unwrap();
+    assert!(!restart.status.success());
+    assert!(String::from_utf8_lossy(&restart.stderr).contains("unconfirmed"));
+    assert!(listener.accept().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_bundle_matches_running_binary_and_rejects_scope_expansion() {
+    use sha2::{Digest, Sha256};
+    let path = env!("CARGO_BIN_EXE_pm-worker");
+    let out = Command::new(path)
+        .env_clear()
+        .arg("--bundle-info")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(doc["schema"], 2);
+    assert_eq!(doc["architecture"], std::env::consts::ARCH);
+    assert_eq!(doc["worker_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(doc["runtime"]["only_own"], true);
+    assert_eq!(doc["files"]["pm-worker"]["size"], bytes.len());
+    assert_eq!(
+        doc["files"]["pm-worker"]["sha256"],
+        format!("{:x}", Sha256::digest(bytes))
+    );
+    for args in [
+        ["--tier", "heavy"],
+        ["--backend", "mock"],
+        ["--once", "--once"],
+        ["--token", "secret-canary"],
+    ] {
+        let out = Command::new(path)
+            .env_clear()
+            .arg("--personal")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-canary"));
+    }
 }

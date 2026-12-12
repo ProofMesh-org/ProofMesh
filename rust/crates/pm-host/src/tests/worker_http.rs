@@ -427,3 +427,136 @@ async fn check_offline_receipt(mut config: HostConfig, fixture_config: PgPoolCon
     );
     pool.close().await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires PM_WORKER_BINARY, PM_EXECUTOR_LEAN_BIN and disposable PG16"]
+async fn standalone_personal_worker_real_lean() {
+    with_schema(standalone).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn standalone(mut config: HostConfig, fixture_config: PgPoolConfig) {
+    use std::{
+        env, fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        path::PathBuf,
+        process::Command,
+    };
+    let binary = PathBuf::from(env::var_os("PM_WORKER_BINARY").unwrap());
+    let bin = PathBuf::from(env::var_os("PM_EXECUTOR_LEAN_BIN").unwrap());
+    let pool = migrated_pool(fixture_config).await;
+    let root = env::temp_dir().join(format!(
+        "pm_node_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let project = root.join("project");
+    let state = root.join("state");
+    let token = root.join("device");
+    fs::create_dir(&project).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    fs::write(&token, "worker-fixture").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let pin = "leanprover/lean4:v4.36.0";
+    let revision = "a".repeat(40);
+    fs::write(project.join("lean-toolchain"), pin).unwrap();
+    fs::write(project.join(".proofmesh-revision"), &revision).unwrap();
+    fs::write(
+        project.join("lakefile.toml"),
+        "name = 'fixture'\nversion = '0.0.1'\n",
+    )
+    .unwrap();
+    assert!(Command::new(bin.join("lake"))
+        .current_dir(&project)
+        .arg("update")
+        .status()
+        .unwrap()
+        .success());
+    let manifest = Command::new("sha256sum")
+        .arg(project.join("lake-manifest.json"))
+        .output()
+        .unwrap();
+    assert!(manifest.status.success());
+    let digest = String::from_utf8(manifest.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    sqlx::query("INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,allow_sorry,created_at,trust_tier,preferred_member_id,priority) VALUES
+    ('ok','L1','lean','theorem goal : True := by trivial','theorem goal : True',0,1,'DRAFT','Alice',3),
+    ('bad','L1','lean','theorem goal : False := by trivial','theorem goal : False',0,1,'DRAFT','Alice',2),
+    ('template','L1','lean','theorem goal : True := by sorry','theorem goal : True',1,1,'DRAFT','Alice',1),
+    ('other','L1','lean','','',0,1,'DRAFT','Bob',20),('official','L1','lean','','',0,1,'AUTHORITATIVE','Alice',30)").execute(pool.pool()).await.unwrap();
+    config.background_tasks = false;
+    let url = spawn(build_host_router(&config).await.unwrap()).await;
+    tokio::task::spawn_blocking(move || {
+        for expected in ["confirmed", "confirmed", "confirmed", "idle"] {
+            let output = Command::new(&binary)
+                .args(["--personal", "--once"])
+                .env_clear()
+                .env("PROOFMESH_WORKER_MODE", "isolated-personal")
+                .env("PROOFMESH_URL", &url)
+                .env("PROOFMESH_WORKER_ID", "fixture-personal")
+                .env("PROOFMESH_WORKER_STATE", &state)
+                .env("PROOFMESH_TOKEN_FILE", &token)
+                .env("PROOFMESH_LEAN_PROJECT", &project)
+                .env("PROOFMESH_LEAN_BIN", &bin)
+                .env("PROOFMESH_LEAN_TOOLCHAIN", pin)
+                .env("PROOFMESH_LAKE_MANIFEST_SHA256", &digest)
+                .env("PROOFMESH_PROJECT_REVISION", &revision)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        }
+    })
+    .await
+    .unwrap();
+    let rows: Vec<(String, String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT job_id,status,attempts,result_json FROM verification_jobs ORDER BY job_id",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 5);
+    for (id, status, attempts, raw) in rows {
+        if matches!(id.as_str(), "official" | "other") {
+            assert_eq!(status, "QUEUED");
+            assert_eq!(attempts, 0);
+            continue;
+        }
+        assert_eq!(attempts, 1);
+        assert_eq!(status, if id == "bad" { "FAILED" } else { "DONE" });
+        let receipt: Value = serde_json::from_str(&raw.unwrap()).unwrap();
+        assert_eq!(receipt["compiler_checked"], true);
+        assert_eq!(receipt["guard_ok"], true);
+        assert_eq!(receipt["ok"], id != "bad");
+        if id == "template" {
+            assert!(receipt["verifiable_fact"]
+                .as_str()
+                .unwrap()
+                .contains("placeholders"));
+        }
+        if id == "bad" {
+            assert_eq!(receipt["execution_class"], "LEAN_DIAG");
+        }
+    }
+    pool.close().await;
+}

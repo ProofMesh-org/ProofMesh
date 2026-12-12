@@ -3,6 +3,8 @@
 mod hardware;
 pub mod inventory;
 pub mod lease;
+#[cfg(target_os = "linux")]
+pub mod personal;
 pub mod recovery;
 use pm_executor::capacity::{MemoryPressure, MemorySample};
 pub mod transport;
