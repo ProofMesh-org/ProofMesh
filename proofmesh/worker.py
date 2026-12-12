@@ -211,6 +211,7 @@ class VerifierWorker:
         self._selfcheck_instance = secrets.token_hex(16)
         self._selfcheck_generation = None
         self._selfcheck_retired = False
+        self._shared_drafts_confirmed = False
         self._selfcheck_due = 0
         self._selfcheck_retry = SELFCHECK_RETRY_MIN
         self._seen_env_cooldown = None
@@ -393,7 +394,12 @@ class VerifierWorker:
 
     def _heartbeat(self, *, start_selfcheck=False):
         with self._heartbeat_lock:
-            self._send_heartbeat(start_selfcheck=start_selfcheck)
+            try:
+                self._send_heartbeat(start_selfcheck=start_selfcheck)
+            except Exception:
+                with self._lock:
+                    self._shared_drafts_confirmed = False
+                raise
 
     def _hardware_for_heartbeat(self):
         now = time.monotonic()
@@ -571,6 +577,7 @@ class VerifierWorker:
                 if result is not None and (not self._selfcheck_protocol
                                            or response.get("selfcheck_accepted") == result["id"]):
                     self._selfcheck_reported = result["id"]
+            self._shared_drafts_confirmed = not paged_stalled and response.get("participant_shared_drafts") is True
             feed = response.get("broadcasts", {})
             self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
             self._lock.notify_all()
@@ -580,7 +587,7 @@ class VerifierWorker:
             marker = Path("/tmp/proofmesh-heartbeat")
             checked = self._selfcheck_result
             ready = (not self.participant or (
-                (self.only_own or response.get("participant_shared_drafts") is True)
+                (self.only_own or self._shared_drafts_confirmed)
                 and checked and self._selfcheck_reported == checked["id"]
                 and {"L1", "L1_MATHLIB"} <= checked["checks"].keys()
                 and self._selfcheck_passed() and response.get("health_status") == "HEALTHY"
@@ -993,6 +1000,11 @@ class VerifierWorker:
             if job is None:
                 if not kinds:
                     return False
+                # Older Hosts can treat a trusted participant as an authoritative
+                # worker. Readiness alone does not prevent this claim.
+                with self._lock:
+                    if self.participant and not self.only_own and not self._shared_drafts_confirmed:
+                        return False
                 if claim_id is None:
                     claim_id = uuid.uuid4().hex
                     self._claim_ids.value = claim_id
@@ -1302,6 +1314,7 @@ class VerifierWorker:
         self._selfcheck_instance = secrets.token_hex(16)
         self._selfcheck_generation = None
         self._selfcheck_retired = False
+        self._shared_drafts_confirmed = False
         self._selfcheck_result = None
         self._selfcheck_reported = None
         self._threads = [threading.Thread(target=self._loop, name=f"proofmesh-slot-{i}")

@@ -314,3 +314,31 @@ def test_extension_timeout_only_falls_back_for_personal_lean(tmp_path, monkeypat
     assert personal.only_own and not personal.participant
     with pytest.raises(TimeoutError):
         shared._heartbeat_inventory()
+
+
+def test_shared_participant_stops_claiming_after_host_rollback(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_PARTICIPANT", "1")
+    monkeypatch.delenv("PROOFMESH_CONTAINER_READINESS", raising=False)
+    worker = make_worker("https://example.org", tmp_path, monkeypatch, selfcheck_interval=60)
+    monkeypatch.setattr(worker, "_heartbeat_inventory", lambda: {})
+    monkeypatch.setattr(worker._memory_pressure, "status", lambda: {"paused": False})
+    worker._selfcheck_result = {"id": "checked", "checks": {"L1": {"ok": True}, "L1_MATHLIB": {"ok": True}}}
+    worker._selfcheck_due = float("inf")
+    heartbeat = {}
+    claims = []
+
+    def post(path, payload, **kwargs):
+        if path == "heartbeat":
+            assert payload["capabilities"]["participant_shared_drafts"] is True
+            return heartbeat
+        assert path == "jobs/claim"
+        claims.append(payload["only_own"])
+        return {"job": None}
+
+    monkeypatch.setattr(worker, "_post", post)
+    for reply, expected in [({}, []), ({"participant_shared_drafts": True}, [False]),
+                            ({}, [False]), ({"participant_shared_drafts": True}, [False, False])]:
+        heartbeat = reply
+        worker._heartbeat()
+        worker.run_once()
+        assert claims == expected
