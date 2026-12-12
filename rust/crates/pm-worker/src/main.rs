@@ -1,16 +1,19 @@
 use std::{env, process::ExitCode};
 #[cfg(target_os = "linux")]
 mod node_cli;
-const USAGE:&str="Usage: pm-worker --version\n       pm-worker --personal [--once] [--url URL] [--worker-id ID] [--token-file PATH] [--backend lean] [--tier basic] (Linux only)\n       pm-worker --bundle-info\n       pm-worker --probe-host --url URL --worker-id ID\nProbe requires a literal loopback Host and PROOFMESH_TOKEN; a returned job is left to expire.";
+const USAGE:&str="Usage: pm-worker --version\n       pm-worker (--personal | --shared-drafts) [--once] [--url URL] [--worker-id ID] [--token-file PATH] [--backend lean] [--tier basic] (Linux only)\n       pm-worker --bundle-info\n       pm-worker --probe-host --url URL --worker-id ID\nProbe requires a literal loopback Host and PROOFMESH_TOKEN; a returned job is left to expire.";
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     #[cfg(target_os = "linux")]
-    if env::args().nth(1).as_deref() == Some("--personal") {
-        args.next();
+    if matches!(
+        env::args().nth(1).as_deref(),
+        Some("--personal" | "--shared-drafts")
+    ) {
+        let shared = args.next().as_deref() == Some("--shared-drafts");
         let Some(options) = node_cli::Options::parse(args) else {
             return usage();
         };
-        return match node_cli::run(options) {
+        return match node_cli::run(options, shared) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");

@@ -1,6 +1,6 @@
 # Standalone Rust personal Worker
 
-The Linux binary runs one personal `DRAFT` / `L1` / `SHORT` slot with protocol 1 and the `lean` backend. It advertises the `basic` tier, 8g memory tier and no Mathlib, extensions, overlays or shared admission. Use only the dedicated isolated deployment model. The opt-in setting records the operator's choice and does not create a sandbox. Keep real credentials and production jobs out of fixture runs. No automatic update, shared, long, heavy, build or certificate work is enabled.
+The Linux `--personal` mode runs one personal `DRAFT` / `L1` / `SHORT` slot with protocol 1 and the `lean` backend. It advertises the `basic` tier, 8g memory tier and no Mathlib, extensions, overlays or shared admission. Use only the dedicated isolated deployment model. The opt-in setting records the operator's choice and does not create a sandbox. Keep real credentials and production jobs out of fixture runs. No automatic update, shared, long, heavy, build or certificate work is enabled.
 
 ## Select the native artifact
 
@@ -37,6 +37,20 @@ The operator supplies canonical absolute paths to the physical Lean bin director
 
 The process reports `idle`, `paused`, `confirmed` or `already_confirmed`. Confirmation means the Host acknowledged the completion, including a negative verification. Transport interruptions and retryable statuses back off up to 60 seconds in daemon mode. The journal reserves each completion before POST. An uncertain completion blocks the next claim, including after restart. Do not delete the journal. Stop the service and reconcile the stored job hash, epoch and report hash with an authorized Host operator. Do not infer delivery from an HTTP conflict or resend an unconfirmed completion. A new process cannot automatically recover an unacknowledged report body.
 
+## Opt-in participant drafts
+
+Keep the personal service, schema 2 personal launch template and image defaults unchanged. For a separate externally isolated participant, select `--shared-drafts` instead of `--personal`, set `PROOFMESH_WORKER_MODE=isolated-shared-drafts` and `PROOFMESH_SHARED_SLOT_MEMORY=16g`, and provide a dedicated Worker ID and private persistent state. Do not point the 8 GiB personal service at this mode. The host and visible cgroup limits must allow at least 16 GiB. The slot uses one compiler thread, 13,926 MiB for Lean, and a 16 GiB virtual address limit. The advertised job tier stays at 8g to limit claims to small jobs. A full Mathlib import exceeded the personal 6,963 MiB compiler budget during testing.
+
+Use an immutable, independently verified checkout of [Mathlib](https://github.com/leanprover-community/mathlib4/tree/fc4f59e577feb1a4956671bc04ac18aaaf8cd842) as the project root. The personal image does not include this project. Supply it separately with its pinned dependencies and precompiled artifacts. Keep the compiler and device credentials isolated from other workloads. Treat this mode as experimental and use synthetic drafts until the operator has validated the isolation boundary. No team admission token, trust promotion, authoritative work, overlays, builds, or extensions are enabled.
+
+| Setting | Required value |
+| --- | --- |
+| `PROOFMESH_PROJECT_REVISION` and `.proofmesh-revision` | `fc4f59e577feb1a4956671bc04ac18aaaf8cd842` |
+| `PROOFMESH_LEAN_TOOLCHAIN` | `leanprover/lean4:v4.36.0` |
+| `PROOFMESH_LAKE_MANIFEST_SHA256` | `11887e45895bc6c521059db7957e78e9fd7aec1884e8c931db4a42be6c1af9b5` |
+
+The node requires `.lake/build/lib/lean/Mathlib.olean`, checks both challenges against the instance and environment, and compiles `Lean` and `Lean` plus `Mathlib` independently. Every claim needs the Host's explicit `participant_shared_drafts` response and a matching `selfcheck_confirmed`. Either local failure stops claims even if the Host still reports HEALTHY. An older Host missing the shared flag cannot trigger a claim. The Host enforces task eligibility and owner identity. Use `--personal` with its own settings for older Hosts.
+
 ## Synthetic verification
 
 Use a disposable PG16 instance and set `PROOFMESH_DATABASE_URL` and `PROOFMESH_REQUIRE_PG_TEST=1`. Set `PM_EXECUTOR_LEAN_BIN` to the physical Lean 4.36.0 bin directory. These tests create temporary dependency-free projects. Run inside a trusted test environment with no live credentials.
@@ -46,6 +60,14 @@ cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-worker
 cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-worker --test probe personal_process_registration_to_receipt -- --ignored
 cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-host --bin pm-host standalone_personal_worker_real_lean -- --ignored
 ```
+
+For the separate shared test, use a clean checkout at the revision above. Run `lake exe cache get Mathlib` in that checkout, verify its commit and manifest against the table and record the commit in `.proofmesh-revision`. Set `PM_WORKER_MATHLIB_PROJECT` to its absolute physical path. With the same disposable database and binary, run the following from the Engine root.
+
+```sh
+cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-host --bin pm-host standalone_shared_drafts_real_mathlib -- --ignored
+```
+
+The test expects a failed proof and a successful Mathlib proof from another member, followed by idle. Both private and authoritative jobs must have zero attempts.
 
 For the [node image](../deploy/Dockerfile.worker-rust) use a new empty context outside the checkout. The context contains only `pm-worker`, `toolchain/bin/lean`, `toolchain/bin/lake`, `toolchain/lib/lean/` from the trusted installation and, for the fixture target, the `probe` executable reported by Cargo. The last stage contains no test binary. Keep all project data, secrets and node state outside the image.
 

@@ -123,6 +123,7 @@ pub struct Registration {
     instance: String,
     generation: Option<u64>,
     passed_l1: Option<String>,
+    shared_drafts: bool,
     ready: bool,
     retired: bool,
     pressure: MemoryPressure,
@@ -136,6 +137,7 @@ impl Registration {
             instance: nonce()?,
             generation: None,
             passed_l1: None,
+            shared_drafts: false,
             ready: false,
             retired: false,
             pressure: MemoryPressure::default(),
@@ -176,7 +178,13 @@ impl Registration {
         payload["worker_id"] = json!(self.worker);
         payload["worker_version"] = json!(env!("CARGO_PKG_VERSION"));
         let caps = payload["capabilities"].as_object_mut().unwrap();
-        caps.insert("only_own".into(), json!(true));
+        // Only the isolated participant constructor can opt into a different scope.
+        caps.insert("only_own".into(), json!(!self.shared_drafts));
+        if self.shared_drafts {
+            caps.insert("participant_shared_drafts".into(), json!(true));
+        } else {
+            caps.remove("participant_shared_drafts");
+        }
         caps.insert("kinds".into(), json!(["L1"]));
         caps.insert("classes".into(), json!(["SHORT"]));
         caps.insert("protocol_version".into(), json!(1));
@@ -194,7 +202,11 @@ impl Registration {
         if !result.is_null() {
             self.passed_l1 = result["id"]
                 .as_str()
-                .filter(|id| !id.is_empty() && result["checks"]["L1"]["ok"] == true)
+                .filter(|id| {
+                    !id.is_empty()
+                        && result["checks"]["L1"]["ok"] == true
+                        && (!self.shared_drafts || result["checks"]["L1_MATHLIB"]["ok"] == true)
+                })
                 .map(str::to_owned);
         }
         let id = nonce()?;
@@ -231,11 +243,16 @@ impl Registration {
                 return Err(Error::InvalidReply);
             }
             self.generation = generation;
-            self.ready = !self.pressure.paused()
-                && generation.is_some()
-                && self.passed_l1.as_deref().is_some_and(|id| {
+            let confirmed = self.passed_l1.as_deref().is_some_and(|id| {
+                if self.shared_drafts {
+                    reply["participant_shared_drafts"] == true && reply["selfcheck_confirmed"] == id
+                } else {
                     reply["selfcheck_accepted"] == id || reply["selfcheck_confirmed"] == id
-                })
+                }
+            });
+            self.ready = confirmed
+                && !self.pressure.paused()
+                && generation.is_some()
                 && reply["protocol_version"] == 1
                 && reply["effective_kinds"]
                     .as_array()
@@ -246,9 +263,14 @@ impl Registration {
         }
         Err(Error::InvalidInventory)
     }
-    /// Registration alone does not grant a shared admission session. This
-    /// initial API only constructs member-scoped, non-waiting draft claims.
+    /// The public API only constructs member-scoped claims.
     pub fn personal_claim(&self) -> Result<Value, Error> {
+        if self.shared_drafts {
+            return Err(Error::NotReady);
+        }
+        self.draft_claim()
+    }
+    fn draft_claim(&self) -> Result<Value, Error> {
         if self.retired {
             return Err(Error::Retired);
         }
@@ -256,7 +278,7 @@ impl Registration {
             return Err(Error::NotReady);
         }
         Ok(
-            json!({"worker_id":self.worker,"instance_id":self.instance,"claim_id":nonce()?,"backend":"lean","only_own":true,"wait_seconds":0,"kinds":["L1"],"classes":["SHORT"]}),
+            json!({"worker_id":self.worker,"instance_id":self.instance,"claim_id":nonce()?,"backend":"lean","only_own":!self.shared_drafts,"wait_seconds":0,"kinds":["L1"],"classes":["SHORT"]}),
         )
     }
 }
@@ -274,6 +296,63 @@ mod tests {
     fn healthy() -> Value {
         json!({"ok":true,"worker_id":"test","selfcheck_generation":1,"selfcheck_confirmed":CHECK,
             "health_status":"HEALTHY","protocol_version":1,"effective_kinds":["L1"]})
+    }
+
+    #[test]
+    fn personal_registration_ignores_scope_injection() {
+        let mut reg = Registration::new("test".into()).unwrap();
+        let mut body = input(0);
+        body["capabilities"]["participant_shared_drafts"] = json!(true);
+        body["capabilities"]["only_own"] = json!(false);
+        reg.heartbeat(body, |page| {
+            assert_eq!(page["capabilities"]["only_own"], true);
+            assert!(page["capabilities"]
+                .get("participant_shared_drafts")
+                .is_none());
+            Ok(healthy())
+        })
+        .unwrap();
+        assert_eq!(reg.personal_claim().unwrap()["only_own"], true);
+    }
+
+    #[test]
+    fn shared_claim_requires_both_measurements_and_current_host_confirmation() {
+        let mut reg = Registration::new("test".into()).unwrap();
+        reg.shared_drafts = true;
+        let mut body = input(0);
+        let mut ack = healthy();
+        ack["participant_shared_drafts"] = json!(true);
+        reg.heartbeat(body.clone(), |_| Ok(ack.clone())).unwrap();
+        assert_eq!(reg.draft_claim(), Err(Error::NotReady));
+        body["capabilities"]["selfcheck"]["result"]["checks"]["L1_MATHLIB"] = json!({"ok":true});
+        for (key, value) in [
+            ("participant_shared_drafts", Value::Null),
+            ("selfcheck_confirmed", json!("b".repeat(32))),
+            ("broadcasts", json!({"schedule":{"mode":"pause"}})),
+        ] {
+            let mut revoked = ack.clone();
+            revoked[key] = value;
+            reg.heartbeat(body.clone(), |_| Ok(revoked.clone()))
+                .unwrap();
+            assert_eq!(reg.draft_claim(), Err(Error::NotReady));
+        }
+        reg.heartbeat(body.clone(), |page| {
+            assert_eq!(page["capabilities"]["only_own"], false);
+            assert_eq!(page["capabilities"]["participant_shared_drafts"], true);
+            Ok(ack.clone())
+        })
+        .unwrap();
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+        let claim = reg.draft_claim().unwrap();
+        assert_eq!(claim["only_own"], false);
+        assert_eq!(claim["kinds"], json!(["L1"]));
+        assert!(claim.get("admission_token").is_none());
+        for path in ["L1", "L1_MATHLIB"] {
+            let mut failed = body.clone();
+            failed["capabilities"]["selfcheck"]["result"]["checks"][path]["ok"] = json!(false);
+            reg.heartbeat(failed, |_| Ok(ack.clone())).unwrap();
+            assert_eq!(reg.draft_claim(), Err(Error::NotReady));
+        }
     }
 
     #[test]

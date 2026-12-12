@@ -1,4 +1,4 @@
-//! One personal L1 slot. The operator owns the isolated compiler environment.
+//! One personal or explicitly opted-in shared draft L1 slot. The operator owns the isolated compiler environment.
 use crate::{
     inventory::{Heartbeat, LocalInventory},
     lease::State,
@@ -16,6 +16,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+const MATHLIB: &str = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842";
+const MANIFEST: &str = "11887e45895bc6c521059db7957e78e9fd7aec1884e8c931db4a42be6c1af9b5";
 
 pub struct Personal<'a> {
     host: Host,
@@ -54,17 +57,56 @@ impl<'a> Personal<'a> {
             checked: None,
         })
     }
+    /// Only the pinned Mathlib checkout in an externally isolated participant is supported.
+    pub fn shared_drafts(
+        host: Host,
+        worker: String,
+        verifier: Verifier<'a>,
+    ) -> Result<Self, Error> {
+        use sha2::{Digest, Sha256};
+        let project = verifier.directory;
+        if crate::transport::local_memory()
+            .total_bytes
+            .is_none_or(|n| n < 16 << 30)
+            || verifier.baseline.lean_toolchain != "leanprover/lean4:v4.36.0"
+            || verifier.baseline.project_revision != MATHLIB
+            || verifier.baseline.lake_manifest_sha256 != MANIFEST
+            || !project.join(".lake/build/lib/lean/Mathlib.olean").is_file()
+            || std::fs::read_to_string(project.join(".proofmesh-revision"))
+                .map_err(|_| Error::Configuration)?
+                .trim()
+                != MATHLIB
+            || std::fs::read_to_string(project.join("lean-toolchain"))
+                .map_err(|_| Error::Configuration)?
+                .trim()
+                != verifier.baseline.lean_toolchain
+            || format!(
+                "{:x}",
+                Sha256::digest(
+                    std::fs::read(project.join("lake-manifest.json"))
+                        .map_err(|_| Error::Configuration)?
+                )
+            ) != MANIFEST
+        {
+            return Err(Error::Configuration);
+        }
+        let mut node = Self::new(host, worker, verifier)?;
+        node.reg.shared_drafts = true;
+        Ok(node)
+    }
     fn heartbeat(&mut self, result: Option<&Value>) -> Result<Value, Error> {
         let mut hb = Heartbeat::for_registration(&self.reg, "none");
-        hb.inventory = Some(inventory(&self.verifier));
+        hb.inventory = Some(inventory(&self.verifier, self.reg.shared_drafts));
         let check = hb.selfcheck.as_mut().ok_or(Error::Configuration)?;
         check.start = self.checked.is_none() && result.is_none();
         check.result = result;
         let mut payload = hb.payload()?;
-        // No overlay or shared lanes are available to this process.
+        // No overlays in either draft mode.
         payload["capabilities"]["overlay_profiles"] = json!({});
         let reply = self.host.heartbeat(&mut self.reg, payload)?;
-        if reply["protocol_version"] != 1 {
+        if reply["protocol_version"] != 1
+            || (self.reg.shared_drafts && reply["participant_shared_drafts"] != true)
+        {
             return Err(Error::InvalidReply);
         }
         Ok(reply)
@@ -92,8 +134,8 @@ impl<'a> Personal<'a> {
             let plan = challenge["environments"]
                 .as_object()
                 .ok_or(Error::InvalidReply)?;
-            let env = &challenge["environments"]["L1"];
-            let identity = inventory(&self.verifier).environment_id()?;
+
+            let identity = inventory(&self.verifier, self.reg.shared_drafts).environment_id()?;
             let toolchain = self.verifier.baseline.lean_toolchain;
             let id = challenge["id"]
                 .as_str()
@@ -103,23 +145,39 @@ impl<'a> Personal<'a> {
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 })
                 .ok_or(Error::InvalidReply)?;
-            if plan.len() != 1
-                || env["backend"] != "lean"
-                || env["instance"] != self.reg.instance
-                || env["sandbox"] != "none"
-                || env["toolchain"] != toolchain
-                || env["environment_id"] != identity
-                || env["imports"] != json!(["Lean"])
-                || !env["baseline"].is_null()
-                || !env["mathlib_rev"].is_null()
-            {
+            let paths: &[(&str, &[&str])] = if self.reg.shared_drafts {
+                &[("L1", &["Lean"]), ("L1_MATHLIB", &["Lean", "Mathlib"])]
+            } else {
+                &[("L1", &["Lean"])]
+            };
+            if plan.len() != paths.len() {
                 return Err(Error::InvalidReply);
             }
+            for &(path, imports) in paths {
+                let env = plan.get(path).ok_or(Error::InvalidReply)?;
+                if env["backend"] != "lean"
+                    || env["instance"] != self.reg.instance
+                    || env["sandbox"] != "none"
+                    || env["toolchain"] != toolchain
+                    || env["environment_id"] != identity
+                    || env["imports"] != json!(imports)
+                    || !env["baseline"].is_null()
+                    || env["mathlib_rev"] != json!(self.reg.shared_drafts.then_some(MATHLIB))
+                {
+                    return Err(Error::InvalidReply);
+                }
+            }
             let started = Instant::now();
-            let measured = self.verifier.check_environment(&["Lean"], stop);
-            let result = json!({"id":id,"checks":{"L1":{"ok":measured.is_ok(),"execution_class":measured.as_ref().err().map(|e|e.as_str()),"duration_ms":started.elapsed().as_millis() as u64,"local_environment_id":identity,"lean_version":measured.as_ref().ok(),"reported_toolchain":toolchain}}});
+            let mut result = json!({"id":id,"checks":{}});
+            let mut passed = true;
+            for &(path, imports) in paths {
+                let before = Instant::now();
+                let measured = self.verifier.check_environment(imports, stop);
+                passed &= measured.is_ok();
+                result["checks"][path] = json!({"ok":measured.is_ok(),"execution_class":measured.as_ref().err().map(|e|e.as_str()),"duration_ms":before.elapsed().as_millis() as u64,"local_environment_id":identity,"lean_version":measured.as_ref().ok(),"reported_toolchain":toolchain});
+            }
             self.heartbeat(Some(&result))?;
-            if measured.is_err() || !self.reg.ready {
+            if !passed || !self.reg.ready {
                 return Err(Error::NotReady);
             }
             self.checked = Some(started);
@@ -127,7 +185,7 @@ impl<'a> Personal<'a> {
         if stop.load(Ordering::Acquire) {
             return Ok(Outcome::Paused);
         }
-        let Some(mut lease) = self.host.claim_personal(&mut self.reg)? else {
+        let Some(mut lease) = self.host.claim_draft(&mut self.reg)? else {
             return Ok(Outcome::Idle);
         };
         match lease.state(Instant::now()) {
@@ -137,9 +195,9 @@ impl<'a> Personal<'a> {
             State::Running => {}
         }
         let job = lease.job().clone();
-        let report = self
-            .host
-            .supervise(&mut lease, stop, |flag| execute(&self.verifier, &job, flag))?;
+        let report = self.host.supervise(&mut lease, stop, |flag| {
+            execute(&self.verifier, &job, flag, self.reg.shared_drafts)
+        })?;
         if stop.load(Ordering::Acquire) {
             lease.cancel();
             return Err(Error::NotReady);
@@ -153,17 +211,22 @@ impl<'a> Personal<'a> {
         Ok(Outcome::Confirmed)
     }
 }
-fn inventory<'a>(v: &Verifier<'a>) -> LocalInventory<'a> {
+fn inventory<'a>(v: &Verifier<'a>, shared: bool) -> LocalInventory<'a> {
     LocalInventory {
         toolchain: Some(v.baseline.lean_toolchain),
-        mathlib_available: Some(false),
+        mathlib_available: Some(shared),
+        mathlib_rev: shared.then_some(MATHLIB),
         modules: Some(&[]),
         module_builds: Some(&[]),
-        ..Default::default()
     }
 }
-fn execute(v: &Verifier<'_>, job: &ClaimedVerificationJob, stop: &AtomicBool) -> Value {
-    let unsupported = || json!({"ok":false,"backend":"lean","guard_ok":false,"compiler_checked":false,"execution_class":"ENV_FAULT","diagnostic":"verifier dependency missing: unsupported personal job","duration_ms":0});
+fn execute(
+    v: &Verifier<'_>,
+    job: &ClaimedVerificationJob,
+    stop: &AtomicBool,
+    shared: bool,
+) -> Value {
+    let unsupported = || json!({"ok":false,"backend":"lean","guard_ok":false,"compiler_checked":false,"execution_class":"ENV_FAULT","diagnostic":"verifier dependency missing: unsupported draft job","duration_ms":0});
     let Some(sig) = job.expected_signature.as_deref() else {
         return unsupported();
     };
@@ -174,14 +237,17 @@ fn execute(v: &Verifier<'_>, job: &ClaimedVerificationJob, stop: &AtomicBool) ->
         || !job.required_modules.is_empty()
         || !job.required_imports.is_empty()
         || job.audit_target.is_some()
-        || !job.allowed_imports.is_empty()
+        || job
+            .allowed_imports
+            .iter()
+            .any(|name| !shared || !matches!(name.as_str(), "Lean" | "Mathlib"))
     {
         return unsupported();
     }
     let module = Module {
         source: &job.source,
         signatures: &[sig],
-        allowed_imports: &BTreeSet::new(),
+        allowed_imports: &job.allowed_imports.iter().cloned().collect::<BTreeSet<_>>(),
         target_module: job.target_module.as_deref(),
     };
     let start = Instant::now();

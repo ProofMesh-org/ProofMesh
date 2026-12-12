@@ -703,3 +703,140 @@ async fn standalone(mut config: HostConfig, fixture_config: PgPoolConfig) {
     }
     pool.close().await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires PM_WORKER_BINARY, PM_EXECUTOR_LEAN_BIN and pinned PM_WORKER_MATHLIB_PROJECT"]
+async fn standalone_shared_drafts_real_mathlib() {
+    with_schema(shared_node).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn shared_node(mut config: HostConfig, fixture_config: PgPoolConfig) {
+    use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
+    let pool = migrated_pool(fixture_config).await;
+    let db = pool.pool();
+    sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,dispatch_enabled) VALUES('demo','Demo','fixture','[]','lean','ACTIVE',1)").execute(db).await.unwrap();
+    sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status) VALUES('demo_root','demo','fixture','[]','VERIFIED')").execute(db).await.unwrap();
+    sqlx::query(r#"INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,allowed_imports,requires_mathlib,created_at,trust_tier,preferred_member_id,submission_member_id,submission_operation,task_id,node_id,priority) VALUES
+    ('shared','L1','lean','import Mathlib
+theorem goal : Nat.Prime 2 := Nat.prime_two','theorem goal : Nat.Prime 2','["Mathlib"]',1,1,'DRAFT','Bob','Bob','verify_draft','demo','demo_root',1),
+    ('invalid','L1','lean','theorem bad : False := by trivial','theorem bad : False','[]',0,1,'DRAFT','Bob','Bob','verify_draft','demo','demo_root',2),
+    ('formal','L1','lean','','','[]',0,1,'AUTHORITATIVE','Alice',NULL,NULL,NULL,NULL,100),
+    ('private','L1','lean','','','[]',0,1,'DRAFT','Bob',NULL,NULL,NULL,NULL,100)"#).execute(db).await.unwrap();
+    config.background_tasks = false;
+    let url = spawn(build_host_router(&config).await.unwrap()).await;
+    tokio::task::spawn_blocking(move || {
+        let state = env::temp_dir().join(format!(
+            "pm_shared_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let token = state.join("device");
+        fs::write(&token, "worker-fixture").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut command = Command::new(env::var_os("PM_WORKER_BINARY").unwrap());
+        command
+            .args(["--shared-drafts", "--once"])
+            .env_clear()
+            .env("PROOFMESH_WORKER_MODE", "isolated-shared-drafts")
+            .env("PROOFMESH_SHARED_SLOT_MEMORY", "16g")
+            .env("PROOFMESH_URL", url)
+            .env("PROOFMESH_WORKER_ID", "fixture-shared")
+            .env("PROOFMESH_WORKER_STATE", &state)
+            .env("PROOFMESH_TOKEN_FILE", token)
+            .env(
+                "PROOFMESH_LEAN_PROJECT",
+                env::var_os("PM_WORKER_MATHLIB_PROJECT").unwrap(),
+            )
+            .env(
+                "PROOFMESH_LEAN_BIN",
+                env::var_os("PM_EXECUTOR_LEAN_BIN").unwrap(),
+            )
+            .env("PROOFMESH_LEAN_TOOLCHAIN", "leanprover/lean4:v4.36.0")
+            .env(
+                "PROOFMESH_LAKE_MANIFEST_SHA256",
+                "11887e45895bc6c521059db7957e78e9fd7aec1884e8c931db4a42be6c1af9b5",
+            )
+            .env(
+                "PROOFMESH_PROJECT_REVISION",
+                "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+            );
+        for (key, invalid, valid) in [
+            (
+                "PROOFMESH_WORKER_MODE",
+                "isolated-personal",
+                "isolated-shared-drafts",
+            ),
+            ("PROOFMESH_SHARED_SLOT_MEMORY", "8g", "16g"),
+            (
+                "PROOFMESH_LEAN_TOOLCHAIN",
+                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
+            ),
+        ] {
+            let out = command.env(key, invalid).output().unwrap();
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("configuration")
+                    || String::from_utf8_lossy(&out.stderr).contains("credentials")
+            );
+            command.env(key, valid);
+        }
+        for expected in ["confirmed", "confirmed", "idle"] {
+            let out = command.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        }
+        fs::remove_dir_all(state).unwrap();
+    })
+    .await
+    .unwrap();
+    let checks: Value = sqlx::query_scalar(
+        "SELECT selfcheck_state::jsonb FROM verifier_workers
+         WHERE worker_id='fixture-shared' AND trusted=0 AND member_id='Alice'
+         AND capabilities::jsonb->>'participant_shared_drafts'='true'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    for name in ["L1", "L1_MATHLIB"] {
+        assert_eq!(checks[name]["ok"], true, "{checks}");
+    }
+    let rows: Vec<(String, String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT job_id,status,attempts,result_json FROM verification_jobs ORDER BY job_id",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 4);
+    for (id, status, attempts, raw) in rows {
+        if matches!(id.as_str(), "shared" | "invalid") {
+            assert_eq!(
+                status,
+                if id == "shared" { "DONE" } else { "FAILED" },
+                "{raw:?}"
+            );
+            assert_eq!(attempts, 1);
+            let result: Value = serde_json::from_str(&raw.unwrap()).unwrap();
+            assert_eq!(result["compiler_checked"], true);
+            assert_eq!(result["guard_ok"], true);
+            if id == "invalid" {
+                assert_eq!(result["execution_class"], "LEAN_DIAG");
+            }
+        } else {
+            assert_eq!(status, "QUEUED");
+            assert_eq!(attempts, 0);
+        }
+    }
+    pool.close().await;
+}

@@ -1,12 +1,12 @@
 # Rust Worker protocol library and standalone CLI
 
-For Linux `--personal`, native bundle selection, the isolated node image and rollback, see the [personal Worker guide](../../../docs/RUST_PERSONAL_WORKER.md).
+For Linux `--personal`, opt-in `--shared-drafts`, native bundle selection, the isolated node image and rollback, see the [personal Worker guide](../../../docs/RUST_PERSONAL_WORKER.md).
 
-The library currently implements a single personal L1 draft lane. Use `transport::Host` on a dedicated blocking thread with an HTTPS base URL, a device credential and a nonzero timeout. Only loopback addresses may use HTTP. The client keeps the base path, rejects URL credentials, does not follow redirects and never automatically retries a POST.
+The default registration is personal. `Personal::shared_drafts` requires the pinned Mathlib checkout, explicit Host acknowledgement and confirmed L1 and L1_MATHLIB checks. Both modes use one basic L1/SHORT draft slot. Use `transport::Host` on a dedicated blocking thread with an HTTPS base URL, a device credential and a nonzero timeout. Only loopback addresses may use HTTP. The client keeps the base path, rejects URL credentials, does not follow redirects and never automatically retries a POST.
 
 `Registration::heartbeat` sends protocol 1 inventory pages, stopping at the first missing acknowledgement or retired response. Before claiming, supply a passing L1 self-check. The final heartbeat must report a healthy instance and L1 support and must accept or confirm that same check ID. Later heartbeats may omit the result while the Host continues confirming it. A new failed L1 check stops claims immediately, including during the Host’s health grace period. Keep the same registration for the lifetime of the process. Do not reuse it across Hosts.
 
-A lease belongs to one job and epoch. Call `renew` before its deadline. Stop execution on lease loss. A transport error during completion leaves the lease `Unconfirmed`. Reconcile against the authoritative Host before taking further action. Enable the completion journal below for restart protection. This client does not implement shared admission, untrusted code execution, certificate queues or automatic installation.
+A lease belongs to one job and epoch. Call `renew` before its deadline. Stop execution on lease loss. A transport error during completion leaves the lease `Unconfirmed`. Reconcile against the authoritative Host before taking further action. Enable the completion journal below for restart protection. This client does not implement team admission tokens, compiler isolation, certificate queues or automatic installation.
 
 Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker` for protocol tests. With `PROOFMESH_REQUIRE_PG_TEST=1` and `PROOFMESH_DATABASE_URL` set to a disposable PostgreSQL 16 database, run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-host rust_worker_http_roundtrip` for an isolated loopback Host and database. The fixture supplies a synthetic self-check and a negative result, checks both job rows directly and on Linux verifies that the Host persisted the locally sampled hardware.
 

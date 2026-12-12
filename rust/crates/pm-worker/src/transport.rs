@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn local_memory() -> pm_executor::capacity::MemorySample {
+pub(crate) fn local_memory() -> pm_executor::capacity::MemorySample {
     use std::path::Path;
     pm_executor::capacity::sample_memory(Path::new("/proc"), Path::new("/sys/fs/cgroup"))
 }
@@ -144,8 +144,14 @@ impl Host {
         reg.heartbeat(payload, |page| self.post(&["heartbeat"], page))
     }
     pub fn claim_personal(&self, reg: &mut Registration) -> Result<Option<Lease>, Error> {
+        if reg.shared_drafts {
+            return Err(Error::NotReady);
+        }
+        self.claim_draft(reg)
+    }
+    pub(crate) fn claim_draft(&self, reg: &mut Registration) -> Result<Option<Lease>, Error> {
         reg.sample_capacity(Instant::now(), local_memory);
-        let body = reg.personal_claim()?;
+        let body = reg.draft_claim()?;
         let sent = Instant::now();
         let reply = self.post(&["jobs", "claim"], &body)?;
         let mut lease = reg.accept_claim(&reply, sent, Instant::now())?;

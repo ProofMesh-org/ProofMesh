@@ -98,8 +98,14 @@ pub fn bundle() -> std::io::Result<serde_json::Value> {
         serde_json::json!({"schema":2,"worker_version":env!("CARGO_PKG_VERSION"),"protocol":{"min":1,"max":1},"artifact":"pm-worker","platform":env::consts::OS,"architecture":env::consts::ARCH,"runtime":{"backend":"lean","tier":"basic","only_own":true,"kinds":["L1"],"classes":["SHORT"]},"argv":["{artifact}","--personal","--url","{host}","--token-file","{token_file}","--backend","lean","--tier","basic"],"files":{"pm-worker":{"sha256":format!("{:x}",digest.finalize()),"size":size}}}),
     )
 }
-pub fn run(options: Options) -> Result<(), Error> {
-    if required("PROOFMESH_WORKER_MODE")? != "isolated-personal" {
+pub fn run(options: Options, shared: bool) -> Result<(), Error> {
+    if required("PROOFMESH_WORKER_MODE")?
+        != if shared {
+            "isolated-shared-drafts"
+        } else {
+            "isolated-personal"
+        }
+    {
         return Err(Error::Configuration);
     }
     // SAFETY: the handlers only set a static lock-free atomic flag. Install
@@ -148,9 +154,17 @@ pub fn run(options: Options) -> Result<(), Error> {
     {
         return Err(Error::Configuration);
     }
+    let budget = if shared {
+        if required("PROOFMESH_SHARED_SLOT_MEMORY")? != "16g" {
+            return Err(Error::Configuration);
+        }
+        "16g"
+    } else {
+        "8g"
+    };
     let (memory_mb, threads) = pm_executor::settings::Options::default()
         .with_preset("node")
-        .and_then(|options| options.slot("8g", 1, None))
+        .and_then(|options| options.slot(budget, 1, None))
         .ok_or(Error::Configuration)?;
     let lake = bin.join("lake");
     let verifier = Verifier {
@@ -181,7 +195,12 @@ pub fn run(options: Options) -> Result<(), Error> {
         Duration::from_secs(20),
     )?
     .with_completion_journal(&state.join("completions.sqlite"))?;
-    let mut node = Personal::new(
+    let create = if shared {
+        Personal::shared_drafts
+    } else {
+        Personal::new
+    };
+    let mut node = create(
         host,
         options
             .worker
