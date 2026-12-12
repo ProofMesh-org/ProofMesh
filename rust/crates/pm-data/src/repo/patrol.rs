@@ -203,7 +203,7 @@ impl PatrolRepository for PgRepositories {
                     .bind(depends_json)
                     .bind(now)
                     .bind(now)
-                    .bind(1_i64)
+                    .bind(1_i32)
                     .bind(history_json)
                     .bind(PatrolReviewState::Pending.as_str())
                     .bind("")

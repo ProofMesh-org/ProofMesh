@@ -96,7 +96,7 @@ pub struct PatrolCandidateRecord {
     pub depends_on: Vec<String>,
     pub first_seen_at: f64,
     pub last_seen_at: f64,
-    pub seen_count: i64,
+    pub seen_count: i32,
     pub status_history: Vec<PatrolStatusChange>,
     pub review_state: PatrolReviewState,
     pub review_note: String,
