@@ -2796,6 +2796,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl McpControlService for StubMcp {
+        async fn annotate_handoffs(
+            &self,
+            session: &pm_service::mcp::McpSession,
+            rows: &mut [Value],
+        ) {
+            assert_eq!(session.auth.member_id.as_deref(), Some("Ada"));
+            for row in rows {
+                row["verification_job_refs"] = json!([{"caller_readable":false}]);
+            }
+        }
+
         async fn authenticate_mcp(
             &self,
             credentials: Credentials<'_>,
@@ -2864,11 +2875,13 @@ mod tests {
                 return pm_service::mcp::McpOutcome::NotificationAccepted;
             }
             if message.get("method").and_then(Value::as_str) == Some("tools/call")
-                && message.pointer("/params/name").and_then(Value::as_str)
-                    == Some("list_exploration")
+                && matches!(
+                    message.pointer("/params/name").and_then(Value::as_str),
+                    Some("list_exploration" | "list_failure_history" | "save_checkpoint")
+                )
             {
                 return pm_service::mcp::McpOutcome::FallbackPython {
-                    tool_name: "list_exploration".to_string(),
+                    tool_name: message["params"]["name"].as_str().unwrap().to_string(),
                 };
             }
             pm_service::mcp::McpOutcome::Reply(json!({
@@ -3491,6 +3504,60 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mcp_compatibility_handoff_annotations_preserve_payloads() {
+        struct History;
+        #[async_trait::async_trait]
+        impl FallbackHandler for History {
+            async fn forward(&self, request: Request<Body>) -> Response {
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let req: Value = serde_json::from_slice(&bytes).unwrap();
+                let inner = if req["params"]["name"] == "list_failure_history" {
+                    json!({"entries":[{"id":3,"note":"vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]})
+                } else {
+                    json!({"saved":true})
+                };
+                Response::builder().header(header::CONTENT_TYPE,"application/json")
+                .body(Body::from(json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":inner.to_string()}]}}).to_string())).unwrap()
+            }
+        }
+        let app = build_router(
+            state_with(&RouteGroup::ALL)
+                .with_mcp_service(Some(Arc::new(StubMcp {
+                    scoped_forward: false,
+                })))
+                .with_fallback(Some(Arc::new(History))),
+        );
+        for (name, args) in [
+            ("list_failure_history", json!({})),
+            ("save_checkpoint", json!({"note":"tip"})),
+            ("save_checkpoint", json!({"partial_code":"example"})),
+        ] {
+            let (status,_,body)=call(app.clone(),post_json("/mcp",Some("member"),
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))).await;
+            assert_eq!(status, StatusCode::OK);
+            let result: Value = serde_json::from_str(
+                json(&body)["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            if name == "list_failure_history" {
+                assert_eq!(result["entries"][0]["id"], 3);
+                assert_eq!(
+                    result["entries"][0]["verification_job_refs"][0]["caller_readable"],
+                    false
+                );
+            } else {
+                assert_eq!(result["saved"], true);
+                assert_eq!(
+                    result["checkpoint_warning"].is_string(),
+                    args.get("note").is_some()
+                );
+            }
+        }
     }
 
     #[tokio::test]

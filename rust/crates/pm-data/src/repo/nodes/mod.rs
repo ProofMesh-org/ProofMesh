@@ -105,6 +105,12 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
 
     /// Fetch a public verification job by `job_id` for `get_verification_job`,
     /// synchronizing any settled terminal worker verdict onto parked receipts.
+    /// One read-only batch. Do not reconcile pending worker jobs on this path.
+    async fn verification_job_owners(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<VerificationJobOwner>, DataError>;
+
     async fn get_verification_job(
         &self,
         job_id: &str,
@@ -229,6 +235,33 @@ impl NodeWriteRepository for PgRepositories {
         req: &EnqueueVerificationJobRequest,
     ) -> Result<PublicVerificationJobRecord, DataError> {
         verification::enqueue_verification_job(self, req).await
+    }
+
+    async fn verification_job_owners(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<VerificationJobOwner>, DataError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = sqlx::query(
+            "SELECT job_id, authenticated_member, instance_session
+        FROM public_verification_jobs WHERE job_id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(VerificationJobOwner {
+                    job_id: row.try_get("job_id")?,
+                    authenticated_member: row.try_get("authenticated_member")?,
+                    instance_session: row.try_get("instance_session")?,
+                })
+            })
+            .collect()
     }
 
     async fn get_verification_job(

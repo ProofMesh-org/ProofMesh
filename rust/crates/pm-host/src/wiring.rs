@@ -604,6 +604,10 @@ where
         self.build_session(ctx, bearer).await
     }
 
+    async fn annotate_handoffs(&self, session: &McpSession, rows: &mut [Value]) {
+        self.mcp.annotate_handoffs(session, rows).await;
+    }
+
     async fn dispatch_mcp(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome {
         self.mcp.dispatch(session, message, now).await
     }

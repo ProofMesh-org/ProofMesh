@@ -2602,6 +2602,7 @@ async fn claim_and_checkpoint_annotate_missing_reusable_code() {
                 node_id: "n1".into(),
                 task_id: "t1".into(),
                 statement: "theorem goal : True := by sorry".into(),
+                planner_guidance: "see vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 seq: 1,
                 ..Default::default()
             },
@@ -2643,8 +2644,17 @@ async fn claim_and_checkpoint_annotate_missing_reusable_code() {
         async move { tool_json(&unwrap_reply(svc.dispatch(prover, &request, 2_000.0).await)) }
     };
 
+    let open = call("list_open_nodes", json!({"task_id":"t1"})).await;
+    assert_eq!(
+        open["nodes"][0]["verification_job_refs"][0]["caller_readable"],
+        false
+    );
     // claim_node on a node without code: annotated.
     let leased = call("claim_node", json!({"node_id": "n1"})).await;
+    assert_eq!(
+        leased["verification_job_refs"],
+        open["nodes"][0]["verification_job_refs"]
+    );
     assert_eq!(leased["lease_epoch"], 1);
     assert!(leased["checkpoint_warning"].as_str().is_some());
 
@@ -2655,6 +2665,18 @@ async fn claim_and_checkpoint_annotate_missing_reusable_code() {
         "theorem goal2 := by exact trivial"
     );
     assert!(clean.get("checkpoint_warning").is_none());
+    let blank = call(
+        "save_checkpoint",
+        json!({"node_id":"n2","code":"  ","release":true}),
+    )
+    .await;
+    assert!(blank["checkpoint_warning"]
+        .as_str()
+        .unwrap()
+        .contains("retained"));
+    let resumed = call("claim_node", json!({"node_id":"n2"})).await;
+    assert_eq!(resumed["draft_checkpoint"], clean["draft_checkpoint"]);
+    assert_eq!(resumed["checkpoint_status"], "saved");
 
     // save_checkpoint without code warns the saver. (lease_epoch pairs with
     // submission_id on this tool; omit both here.)
@@ -2677,4 +2699,25 @@ async fn claim_and_checkpoint_annotate_missing_reusable_code() {
     assert_eq!(next["dispatched"], true);
     assert_eq!(next["node_id"], "n3");
     assert!(next["checkpoint_warning"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn prover_handoff_uses_one_bounded_owner_query_and_preserves_unavailable_refs() {
+    let repo = MockNodeWriteRepo::new();
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let mut rows = vec![json!({"note":"no references"})];
+    svc.annotate_handoffs(&prover, &mut rows).await;
+    let mut rows: Vec<_> = (0..129)
+        .map(|i| json!({"note":format!("vj_{i:032x}")}))
+        .collect();
+    svc.annotate_handoffs(&prover, &mut rows[..1]).await;
+    svc.annotate_handoffs(&prover, &mut rows).await;
+    repo.seed(|s| assert_eq!(s.owner_batches, vec![1, 128]));
+    assert_eq!(rows[127]["verification_job_refs_truncated"], false);
+    assert_eq!(rows[128]["verification_job_refs_truncated"], true);
+    repo.fail_next(pm_data::DataError::Unavailable("test".into()));
+    svc.annotate_handoffs(&prover, &mut rows[..1]).await;
+    assert_eq!(rows[0]["verification_job_refs_truncated"], true);
+    assert_eq!(rows[0]["verification_job_refs"], json!([]));
 }

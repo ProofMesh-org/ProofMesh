@@ -275,6 +275,9 @@ pub trait McpControlService: Send + Sync {
         now: f64,
     ) -> Result<McpSession, DomainError>;
 
+    /// Annotate only text already released to this session by the upstream.
+    async fn annotate_handoffs(&self, _session: &McpSession, _rows: &mut [Value]) {}
+
     async fn dispatch_mcp(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome;
 
     async fn enqueue_verification_job(

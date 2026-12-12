@@ -939,13 +939,9 @@ fn build_task_overview_payload(
                 }
             }
 
-            let mut seen_fp = BTreeSet::new();
             let mut neg_entries = Vec::new();
-            for row in raw_entries {
+            for row in visible_cache(raw_entries) {
                 let fp = clean_peer_text(&row.strategy_fingerprint);
-                if !seen_fp.insert((row.failure_class.clone(), fp.clone())) {
-                    continue;
-                }
                 let ev = spotlight_evidence_json(row.count_counterexample.as_deref(), &nonce);
                 let (job_refs, job_refs_truncated) =
                     verification_job_refs(row, verification_job_access);
@@ -974,9 +970,6 @@ fn build_task_overview_payload(
                         "compiler_digest": spotlight_untrusted(&row.compiler_digest, &nonce),
                     },
                 }));
-                if neg_entries.len() == 4 {
-                    break;
-                }
             }
 
             let leaf_check = if n.has_glue {
@@ -1241,7 +1234,7 @@ fn build_task_overview_payload(
             let (refs, refs_truncated) = negative_cache_by_id
                 .get(&failure.latest_id)
                 .map(|row| verification_job_refs(row, verification_job_access))
-                .unwrap_or_default();
+                .unwrap_or_else(|| (Vec::new(), true));
             json!({
                 "node_id": failure.node_id,
                 "failure_class": failure.failure_class,
@@ -1458,21 +1451,27 @@ const VERIFICATION_JOB_PRIVATE_DENIAL: &str = "verification job belongs to anoth
     quoted in a shared record is not necessarily readable: rely on the record's \\
     own summary, or ask its author to re-verify or export reusable checkpoint code";
 
-const EMPTY_CHECKPOINT_WARNING: &str = "No new checkpoint code was supplied. Any existing code is retained.";
+const EMPTY_CHECKPOINT_WARNING: &str =
+    "No new checkpoint code was supplied. Any existing code is retained.";
+
+fn job_readable(session: &McpSession, member: Option<&str>, instance: Option<&str>) -> bool {
+    let same = session.auth.member_id.as_deref() == member;
+    if let Some(inst) = session.instance_session.as_deref() {
+        return instance == Some(inst) && same;
+    }
+    let role = session.auth.primary_role.as_deref().unwrap_or("");
+    role == "admin" || (matches!(role, "planner" | "prover") && same)
+}
 
 fn authorize_verification_job(
     session: &McpSession,
     job: &PublicVerificationJobRecord,
 ) -> Result<(), (i64, String)> {
-    let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
-    let allowed = if let Some(ref inst) = session.instance_session {
-        job.instance_session.as_deref() == Some(inst.as_str())
-            && session.auth.member_id == job.authenticated_member
-    } else {
-        primary_role == "admin"
-            || (matches!(primary_role, "planner" | "prover")
-                && session.auth.member_id == job.authenticated_member)
-    };
+    let allowed = job_readable(
+        session,
+        job.authenticated_member.as_deref(),
+        job.instance_session.as_deref(),
+    );
     if !allowed {
         return Err((-32003, VERIFICATION_JOB_PRIVATE_DENIAL.to_string()));
     }
@@ -1483,32 +1482,86 @@ const MAX_VERIFICATION_JOB_REFS_PER_ROW: usize = 32;
 const MAX_VERIFICATION_JOB_REFS_PER_TASK: usize = 128;
 
 fn collect_verification_job_ids(text: &str, ids: &mut BTreeSet<String>, limit: usize) -> bool {
-    let bytes = text.as_bytes();
-    let mut idx = 0;
-    while idx + 3 <= bytes.len() {
-        if &bytes[idx..idx + 3] != b"vj_" {
-            idx += 1;
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for (start, _) in text.match_indices("vj_") {
+        let end = start + 35;
+        let Some(id) = text.get(start..end) else {
+            continue;
+        };
+        if !id[3..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || text[..start].chars().next_back().is_some_and(word)
+            || text[end..].chars().next().is_some_and(word)
+            || ids.contains(id)
+        {
             continue;
         }
-        let start = idx;
-        idx += 3;
-        let hex_start = idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_hexdigit() {
-            idx += 1;
+        if ids.len() == limit {
+            return true;
         }
-        if idx - hex_start == 32 && (idx == bytes.len() || !bytes[idx].is_ascii_hexdigit()) {
-            if let Some(job_id) = text.get(start..idx) {
-                if ids.contains(job_id) {
-                    continue;
-                }
-                if ids.len() >= limit {
-                    return true;
-                }
-                ids.insert(job_id.to_string());
-            }
-        }
+        ids.insert(id.to_owned());
     }
     false
+}
+
+fn visible_cache<'a>(
+    rows: &'a [&'a OverviewNegativeCacheRecord],
+) -> impl Iterator<Item = &'a OverviewNegativeCacheRecord> {
+    let mut seen = BTreeSet::new();
+    rows.iter()
+        .copied()
+        .filter(move |row| {
+            seen.insert((
+                &row.failure_class,
+                clean_peer_text(&row.strategy_fingerprint),
+            ))
+        })
+        .take(4)
+}
+
+fn overview_job_ids(bundle: &TaskOverviewBundle) -> BTreeSet<String> {
+    let latest: BTreeSet<_> = bundle.failure_history.iter().map(|r| r.latest_id).collect();
+    let mut cache = BTreeMap::<&str, Vec<_>>::new();
+    for row in &bundle.negative_cache {
+        cache.entry(&row.node_id).or_default().push(row);
+    }
+    let displayed = bundle
+        .nodes
+        .iter()
+        .filter_map(|n| cache.get(n.node_id.as_str()))
+        .flat_map(|rows| visible_cache(rows));
+    let summaries = bundle
+        .negative_cache
+        .iter()
+        .filter(|row| latest.contains(&row.id));
+    bounded_job_ids(
+        displayed
+            .chain(summaries)
+            .flat_map(|row| negative_cache_verification_job_ids(row).0),
+    )
+}
+
+fn bounded_job_ids(ids: impl Iterator<Item = String>) -> BTreeSet<String> {
+    let mut batch = BTreeSet::new();
+    for id in ids {
+        batch.insert(id);
+        if batch.len() == MAX_VERIFICATION_JOB_REFS_PER_TASK {
+            break;
+        }
+    }
+    batch
+}
+
+fn collect_visible_ids(value: &Value, ids: &mut BTreeSet<String>) -> bool {
+    match value {
+        Value::String(text) => {
+            collect_verification_job_ids(text, ids, MAX_VERIFICATION_JOB_REFS_PER_ROW)
+        }
+        Value::Array(items) => items.iter().any(|v| collect_visible_ids(v, ids)),
+        Value::Object(fields) => fields.values().any(|v| collect_visible_ids(v, ids)),
+        _ => false,
+    }
 }
 
 fn negative_cache_verification_job_ids(
@@ -1537,7 +1590,13 @@ fn verification_job_refs(
     row: &OverviewNegativeCacheRecord,
     access: &BTreeMap<String, bool>,
 ) -> (Vec<Value>, bool) {
-    let (ids, mut truncated) = negative_cache_verification_job_ids(row);
+    project_job_refs(negative_cache_verification_job_ids(row), access)
+}
+
+fn project_job_refs(
+    (ids, mut truncated): (BTreeSet<String>, bool),
+    access: &BTreeMap<String, bool>,
+) -> (Vec<Value>, bool) {
     let refs: Vec<Value> = ids
         .iter()
         .filter_map(|job_id| {
@@ -1556,11 +1615,19 @@ fn verification_job_refs(
 }
 
 fn annotate_checkpoint_status(payload: &mut Value) {
-    let empty = payload
+    // The compatibility Host stores note/partial_code/helpers as JSON.
+    // A nonempty serialized note is not a reusable proof prefix.
+    let raw = payload
         .get("draft_checkpoint")
-        .or_else(|| payload.get("partial_code"))
         .and_then(Value::as_str)
-        .is_none_or(|code| code.trim().is_empty());
+        .unwrap_or("");
+    let structured = serde_json::from_str::<Value>(raw).ok();
+    let code = structured
+        .as_ref()
+        .and_then(|v| v.get("partial_code"))
+        .and_then(Value::as_str)
+        .unwrap_or(raw);
+    let empty = code.trim().is_empty();
     if empty {
         payload["checkpoint_status"] = json!("empty");
         payload["checkpoint_warning"] = json!(
@@ -1781,39 +1848,62 @@ impl<R: NodeWriteRepository> McpService<R> {
         Ok(verification_job_payload(&job))
     }
 
+    async fn job_access(
+        &self,
+        session: &McpSession,
+        ids: BTreeSet<String>,
+    ) -> BTreeMap<String, bool> {
+        if ids.is_empty() {
+            return BTreeMap::new();
+        }
+        let ids: Vec<_> = ids.into_iter().collect();
+        // A lookup failure must not turn an already committed claim into an error.
+        // Absent access entries are disclosed as truncated, never as unreadable.
+        let Ok(owners) = self.repo.verification_job_owners(&ids).await else {
+            return BTreeMap::new();
+        };
+        let mut access: BTreeMap<_, _> = ids.into_iter().map(|id| (id, false)).collect();
+        for owner in owners {
+            access.insert(
+                owner.job_id,
+                job_readable(
+                    session,
+                    owner.authenticated_member.as_deref(),
+                    owner.instance_session.as_deref(),
+                ),
+            );
+        }
+        access
+    }
+
     async fn verification_job_access_for_overview(
         &self,
         session: &McpSession,
         bundle: &TaskOverviewBundle,
-        now: f64,
-    ) -> Result<BTreeMap<String, bool>, DomainError> {
-        let mut job_ids = BTreeSet::new();
-        for row in &bundle.negative_cache {
-            let (row_ids, _) = negative_cache_verification_job_ids(row);
-            for job_id in row_ids {
-                if job_ids.contains(&job_id) {
-                    continue;
-                }
-                if job_ids.len() >= MAX_VERIFICATION_JOB_REFS_PER_TASK {
-                    break;
-                }
-                job_ids.insert(job_id);
+    ) -> BTreeMap<String, bool> {
+        self.job_access(session, overview_job_ids(bundle)).await
+    }
+
+    /// Scan only caller-visible text. Never expose an id obtained from a private row.
+    pub async fn annotate_handoffs(&self, session: &McpSession, rows: &mut [Value]) {
+        let refs: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let mut ids = BTreeSet::new();
+                let truncated = collect_visible_ids(row, &mut ids);
+                (ids, truncated)
+            })
+            .collect();
+        let ids = bounded_job_ids(refs.iter().flat_map(|(ids, _)| ids.iter().cloned()));
+        let access = self.job_access(session, ids).await;
+        for (row, row_refs) in rows.iter_mut().zip(refs) {
+            if !row.is_object() || row_refs.0.is_empty() {
+                continue;
             }
+            let (refs, truncated) = project_job_refs(row_refs, &access);
+            row["verification_job_refs"] = json!(refs);
+            row["verification_job_refs_truncated"] = json!(truncated);
         }
-        let mut access = BTreeMap::new();
-        for job_id in job_ids {
-            let caller_readable = match self
-                .repo
-                .get_verification_job(&job_id, now)
-                .await
-                .map_err(DataError::into_domain)?
-            {
-                Some(job) => authorize_verification_job(session, &job).is_ok(),
-                None => false,
-            };
-            access.insert(job_id, caller_readable);
-        }
-        Ok(access)
     }
 
     async fn execute_verification_enqueue(
@@ -2129,6 +2219,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .map_err(DataError::into_domain)?;
                 let mut payload = json!(lease);
                 annotate_checkpoint_status(&mut payload);
+                self.annotate_handoffs(session, std::slice::from_mut(&mut payload))
+                    .await;
                 Ok(payload)
             }
             "claim_next_node" => {
@@ -2174,6 +2266,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                     Some(lease) => {
                         let mut reply = json!(lease);
                         annotate_checkpoint_status(&mut reply);
+                        self.annotate_handoffs(session, std::slice::from_mut(&mut reply))
+                            .await;
                         reply["dispatched"] = json!(true);
                         reply
                     }
@@ -2224,7 +2318,9 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .list_open_nodes(task_id, now)
                     .await
                     .map_err(DataError::into_domain)?;
-                Ok(json!({"task_id": task_id, "nodes": items}))
+                let mut nodes: Vec<_> = items.into_iter().map(|item| json!(item)).collect();
+                self.annotate_handoffs(session, &mut nodes).await;
+                Ok(json!({"task_id": task_id, "nodes": nodes}))
             }
             "list_active_leases" => {
                 let member = session
@@ -2683,8 +2779,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .for_task(&bundle.task.trusted_module_versions)
                     .ok_or(NativeToolError::RequiresUpstream)?;
                 let verification_job_access = self
-                    .verification_job_access_for_overview(session, &bundle, now)
-                    .await?;
+                    .verification_job_access_for_overview(session, &bundle)
+                    .await;
                 Ok(build_task_overview_payload(
                     &bundle,
                     self.config.import_evidence.as_ref(),
@@ -2875,5 +2971,68 @@ impl From<DomainError> for NativeToolError {
 impl From<(i64, String)> for NativeToolError {
     fn from((code, msg): (i64, String)) -> Self {
         Self::Rpc(code, msg)
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    #[test]
+    fn job_id_boundaries_and_row_budget() {
+        let id = format!("vj_{}", "a".repeat(32));
+        for bad in [
+            format!("foo{id}"),
+            format!("{id}_"),
+            format!("{id}x"),
+            format!("vj_{}", "A".repeat(32)),
+            format!("_{id}"),
+        ] {
+            let mut ids = BTreeSet::new();
+            assert!(!collect_verification_job_ids(&bad, &mut ids, 32));
+            assert!(ids.is_empty());
+        }
+        let values: Vec<_> = (0..33).map(|i| format!("(vj_{i:032x})")).collect();
+        let mut ids = BTreeSet::new();
+        assert!(!collect_verification_job_ids(
+            &values[..32].join(","),
+            &mut ids,
+            32
+        ));
+        assert_eq!(ids.len(), 32);
+        assert!(collect_verification_job_ids(
+            &values.join(","),
+            &mut ids,
+            32
+        ));
+        assert_eq!(ids.len(), 32);
+    }
+
+    #[test]
+    fn hidden_history_cannot_starve_a_visible_reference() {
+        let mut b = TaskOverviewBundle::default();
+        b.nodes.push(OverviewNodeRecord {
+            node_id: "n".into(),
+            ..Default::default()
+        });
+        for id in 0..140 {
+            b.negative_cache.push(OverviewNegativeCacheRecord {
+                node_id: "n".into(),
+                id,
+                strategy_fingerprint: if id == 139 { "new" } else { "same" }.into(),
+                tried_approach: format!("vj_{id:032x}"),
+                ..Default::default()
+            });
+        }
+        let ids = overview_job_ids(&b);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&format!("vj_{:032x}", 139)));
+    }
+
+    #[test]
+    fn structured_note_does_not_count_as_proof_code() {
+        let mut lease =
+            json!({"draft_checkpoint":json!({"partial_code":" ","note":"next"}).to_string()});
+        annotate_checkpoint_status(&mut lease);
+        assert_eq!(lease["checkpoint_status"], "empty");
     }
 }

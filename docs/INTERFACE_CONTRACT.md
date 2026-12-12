@@ -128,10 +128,14 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
   job_id＋runner＋`runner_expires_at > now`；`wait_seconds=0` 时入队即返 job。
 - `claim_node` / `claim_next_node` 的 `checkpoint_status` 为 `saved` 或 `empty`；空 checkpoint 附
   `checkpoint_warning`，表示没有可复用的 Lean 前缀，调用方不应假定能恢复此前证明。
-- `get_task_overview` 的 `failure_history` 与节点 `negative_cache` 在文本引用 `vj_*` 作业时返回
+- 原生 `save_checkpoint` 的空白输入会保留已有代码。兼容服务收到仅含备注的结构化保存时，提示新检查点没有可复用的代码。
+- `list_open_nodes`、`claim_node`、`claim_next_node` 与兼容服务 `list_failure_history` 的交接记录，
+  以及 `get_task_overview` 的 `failure_history` 与节点 `negative_cache`，在文本引用 `vj_*` 作业时返回
   `verification_job_refs`；其中 `caller_readable` 表示当前会话调用 `get_verification_job` 是否能通过
   既有调用者隔离校验。该字段只作提示，不授予额外访问权限；引用不存在或属于其他调用者时为 `false`。
-  引用过多时仅核验有限数量，并以 `verification_job_refs_truncated=true` 标记；未核验引用不会伪装为 `false`。
+  每条记录最多核验 32 个不同引用，每次响应最多 128 个。超过配额、明细未加载或查询不可用时，
+  以 `verification_job_refs_truncated=true` 标记。未核验的引用不会标为 `false`。
+  兼容服务仅为不超过 4 MiB 的未压缩 JSON 成功回包补充提示，超出范围的回包原样转发。
 - `pending`：待与议题作者对齐所指（候选：摘要 `pending_proposals` 计数 / 重规划提案 pending 态 /
   配置重载 `reload_status:"pending"` / 验证作业排队态）。本契约暂不固定，避免误绑。
 
