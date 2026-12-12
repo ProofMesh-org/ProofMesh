@@ -1,5 +1,6 @@
 //! Persist the scheduler checkpoint on the caller's business transaction.
 pub mod catalogue;
+pub mod catalogue_cache;
 pub mod import;
 pub mod priority;
 use crate::DataError;
