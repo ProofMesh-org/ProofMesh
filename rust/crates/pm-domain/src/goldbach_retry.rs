@@ -290,7 +290,45 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_policy_rejections_are_counted_only_once() {
+        for status in [400, 403, 404, 409, 422] {
+            let (key, mut doc) = dead_letter(1, status);
+            let entry = &doc["entries"][&key];
+            assert_eq!(entry["state"], "FAILED_TERMINAL");
+            assert_eq!(entry["error_class"], "terminal");
+            assert_eq!(entry["attempts"], 1);
+            assert_eq!(entry["next_retry_at"], 0.0);
+            assert_eq!(doc["stats"]["dead_lettered"], 1);
+            assert_eq!(doc["stats"]["retried"], 0);
+            let saved = doc.clone();
+            let failure = Failure::ConfirmedAbsent {
+                status,
+                retry_after: None,
+            };
+            assert_eq!(
+                record_failure(&mut doc, &key, 999., failure, Backoff::default(), 0.5),
+                None
+            );
+            assert_eq!(doc, saved);
+        }
+    }
+
+    #[test]
     fn bounded_jitter_and_exhaustion_match_legacy_cases() {
+        let jitter = Backoff {
+            max_seconds: 10.,
+            ..Backoff::default()
+        };
+        for (attempt, low, high) in [
+            (1, 1.5, 2.5),
+            (2, 3., 5.),
+            (3, 6., 10.),
+            (4, 7.5, 10.),
+            (10, 7.5, 10.),
+        ] {
+            assert_eq!(jitter.delay(attempt, 0.), Some(low));
+            assert_eq!(jitter.delay(attempt, 1.), Some(high));
+        }
         let policy = Backoff {
             base_seconds: 4.,
             max_seconds: 16.,

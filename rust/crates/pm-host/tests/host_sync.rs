@@ -1,4 +1,7 @@
 #![cfg(unix)]
+#[path = "support/goldbach.rs"]
+mod goldbach;
+
 use async_trait::async_trait;
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use pm_host::host_sync::{tick, Reader};
@@ -9,6 +12,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Barrier;
+
+fn host_command() -> Command {
+    Command::new(goldbach::staged_path(
+        "host-cli",
+        env!("CARGO_BIN_EXE_pm-host"),
+    ))
+}
 
 struct Race(Barrier);
 #[async_trait]
@@ -96,13 +106,14 @@ async fn exercise(config: PgPoolConfig) {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let site = format!("http://{}", listener.local_addr().unwrap());
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
     let server = tokio::spawn(async move {
         use axum::{routing::get, Json, Router};
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-        let counter = Arc::new(AtomicUsize::new(0));
         let app=Router::new().route("/api/task", get(move |uri:axum::http::Uri| async move {
             assert_eq!(uri.to_string(),"/api/task?lemma=L-demo");
             use axum::response::IntoResponse;
@@ -114,16 +125,12 @@ async fn exercise(config: PgPoolConfig) {
         }));
         axum::serve(listener, app).await.unwrap();
     });
-    let log = std::env::current_exe()
-        .unwrap()
-        .with_file_name(format!("{}.jsonl", config.schema.as_ref().unwrap()));
+    let log = std::env::temp_dir().join(format!("{}.jsonl", config.schema.as_ref().unwrap()));
+    std::fs::File::create_new(&log).unwrap();
     let run = |apply: bool, success: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pm-host"));
+        let mut cmd = host_command();
         cmd.arg("--sync-goldbach")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/catalogue-read.sh"
-            ))
+            .arg(goldbach::fixture("catalogue-read.sh"))
             .env("PROOFMESH_DATABASE_URL", &config.dsn)
             .env("PROOFMESH_RUST_PG_SCHEMA", config.schema.as_ref().unwrap())
             .env_remove("PROOFMESH_DB_SCHEMA")
@@ -133,9 +140,16 @@ async fn exercise(config: PgPoolConfig) {
         if apply {
             cmd.arg("--apply");
         }
+        let calls = requests.clone();
         tokio::task::spawn_blocking(move || {
             let result = cmd.output().unwrap();
-            assert_eq!(result.status.success(), success, "unexpected sync exit");
+            assert_eq!(
+                result.status.success(),
+                success,
+                "unexpected sync exit {:?}, apply={apply}, loopback requests={}",
+                result.status.code(),
+                calls.load(Ordering::SeqCst)
+            );
             assert!(!String::from_utf8_lossy(&result.stderr).contains("private-marker"));
             if success {
                 serde_json::from_slice::<Value>(&result.stdout).unwrap()
@@ -187,6 +201,7 @@ async fn exercise(config: PgPoolConfig) {
     assert_eq!(events[0]["task_id"], "L-demo");
     assert_eq!(events[0]["before_state"], "ACTIVE");
     assert_eq!(events[0]["after_state"], "GOLDBACH_PROVED");
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
     server.abort();
     pool.close().await;
 }

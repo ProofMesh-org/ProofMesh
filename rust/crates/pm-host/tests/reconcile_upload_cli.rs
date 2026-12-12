@@ -1,4 +1,7 @@
 //! Exercise the real upload recovery entrypoint with synthetic evidence on stdin.
+#[path = "support/goldbach.rs"]
+mod goldbach;
+
 use std::{
     env,
     io::Write,
@@ -9,6 +12,13 @@ use std::{
 use pm_data::{apply_schema_migrations, load_schema_bundle, PgPoolConfig, PgPoolHandle};
 use serde_json::{json, Value};
 use tokio::task::LocalSet;
+
+fn host_command() -> Command {
+    Command::new(goldbach::staged_path(
+        "host-cli",
+        env!("CARGO_BIN_EXE_pm-host"),
+    ))
+}
 
 const KEY: &str = "submit:L-demo:5bd862ab97cb0133363a7c0568b26606";
 const UUID: &str = "07a90a3e-3e70-5bd5-b07f-8d821156c153";
@@ -24,7 +34,7 @@ fn run_cli(
     stdout: &str,
     error: Option<&str>,
 ) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pm-host"));
+    let mut command = host_command();
     command.env_clear().arg("--reconcile-upload");
     if apply {
         command.arg("--apply");
@@ -308,9 +318,7 @@ async fn check_status_tool(config: &PgPoolConfig, pool: &PgPoolHandle, evidence:
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    let root = env::current_exe()
-        .unwrap()
-        .with_file_name(config.schema.as_ref().unwrap());
+    let root = env::temp_dir().join(config.schema.as_ref().unwrap());
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     let _scratch = Scratch(root.clone());
     fs::create_dir(root.join(".git")).unwrap();
@@ -319,17 +327,14 @@ async fn check_status_tool(config: &PgPoolConfig, pool: &PgPoolHandle, evidence:
     let response = root.join("response");
     fs::write(&response, evidence["status"].to_string()).unwrap();
     let invoke = |apply: bool, expected: &str, success: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pm-host"));
+        let mut cmd = host_command();
         cmd.env("GOLDBACH_SITE", "https://synthetic.invalid/desk")
             .env("PROOFMESH_DATABASE_URL", &config.dsn)
             .env("PROOFMESH_RUST_PG_SCHEMA", config.schema.as_ref().unwrap())
             .env_remove("PROOFMESH_DB_SCHEMA")
             .arg("--reconcile-upload")
             .arg("--status-cli")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/receipt-status.sh"
-            ))
+            .arg(goldbach::fixture("receipt-status.sh"))
             .arg(&root);
         if apply {
             cmd.arg("--apply");

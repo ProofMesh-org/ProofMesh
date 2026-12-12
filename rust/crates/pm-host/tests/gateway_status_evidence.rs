@@ -1,14 +1,17 @@
 //! Local CLI to Goldbach receipt recovery, with synthetic evidence only.
 #![cfg(unix)]
 
+#[path = "support/goldbach.rs"]
+mod goldbach;
+
 use pm_domain::goldbach_receipt::{reconcile_observation, submit_key, Observation, Recovery};
 use pm_domain::goldbach_retry::{record_failure, Backoff, Decision, Failure};
 use pm_domain::goldbach_sync::ExternalState;
 use pm_host::gateway_status::{read_status, StatusError};
 use serde_json::{json, Value};
 use std::{
-    fs::{self, DirBuilder, Permissions},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    fs::{self, DirBuilder},
+    os::unix::fs::DirBuilderExt,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -26,31 +29,16 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::current_exe()
-            .unwrap()
-            .with_file_name(format!("status-evidence-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "status-evidence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let fixture = Self(root);
-        // Finish writing and close the sole executable before any parallel spawn.
-        let exe = fixture.0.join("simulated-cli");
-        fs::write(
-            &exe,
-            r#"#!/bin/sh
-set -eu
-test "$#" = 2
-test "$1" = status
-test "$2" = --json
-IFS= read -r reply < response
-printf '%s\n' "$reply"
-case "$PWD" in
-    */timeout) exec /bin/sleep 5 ;;
-    */refused) exit 9 ;;
-esac
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(exe, Permissions::from_mode(0o500)).unwrap();
-        fixture
+        Self(root)
     }
 
     fn check(
@@ -71,7 +59,11 @@ esac
         let artifact = "a".repeat(64);
         let key = submit_key(GAP, &artifact).unwrap();
         let observe = |outbox: &mut Value, jobs: &mut Value, now| -> Result<_, StatusError> {
-            let status = read_status(&self.0.join("simulated-cli"), &directory, timeout)?;
+            let status = read_status(
+                &goldbach::fixture("status-evidence.sh"),
+                &directory,
+                timeout,
+            )?;
             assert!(status.get("diagnostic").is_none());
             assert!(status.get("requested").is_none());
             // Upload evidence alone cannot establish a catalogue verdict.
