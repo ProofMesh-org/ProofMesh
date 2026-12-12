@@ -14,6 +14,9 @@ use pm_data::{
 };
 use sqlx::Row;
 
+#[path = "common/migration_parity.rs"]
+mod parity;
+
 fn dsn_or_skip() -> Option<String> {
     match env::var("PROOFMESH_DATABASE_URL") {
         Ok(dsn) => Some(dsn),
@@ -155,6 +158,11 @@ async fn run_contract(
     assert!(second.adopted_versions.is_empty());
     assert_eq!(second.highest_version, 9);
     assert!(second.baseline_recorded);
+
+    parity::replay_indexes(&pool, bundle).await;
+    parity::upgrade_from_three(&pool, bundle).await;
+    parity::summary_cursor(&pool, false).await;
+    parity::summary_cursor(&pool, true).await;
 
     // A row recorded by an older build without checksums is adopted in place.
     sqlx::query("UPDATE schema_migrations SET checksum='' WHERE version=2")

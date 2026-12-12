@@ -56,6 +56,7 @@ fn validate(text: &str) -> Result<(), String> {
             let signature = format!("fn {name}(");
             if !sources[file].lines().any(|l| {
                 l.trim_start()
+                    .trim_start_matches("pub ")
                     .trim_start_matches("async ")
                     .starts_with(&signature)
             }) {

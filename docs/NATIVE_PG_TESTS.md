@@ -10,9 +10,9 @@ From the repository root, use a temporary PG16 server with schema creation right
 
 | Coverage | IDs | Review rule |
 | --- | ---: | --- |
-| `mapped` | 52 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
-| `partial` | 210 | A related test exists. Keep the original for differences described in `qualification`. |
-| `legacy` | 111 | Keep the original behavior under test pending a replacement or an approved retirement. |
+| `mapped` | 57 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
+| `partial` | 207 | A related test exists. Keep the original for differences described in `qualification`. |
+| `legacy` | 109 | Keep the original behavior under test pending a replacement or an approved retirement. |
 
 `rust_target` lists comma-separated `path#function` references or `-` for an outstanding gap. The inventory check validates all references, uniqueness, the sorted ID digest and the classification of removed IDs. It runs with the source checkout. A missing case, stale secondary target, path traversal, duplicate ID or unmapped removal must fail validation. Counts describe review coverage only. Record actual passes, failures and ignored tests from the individual runs.
 
@@ -49,6 +49,7 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test legacy_in
 | Missing or conflicting upload evidence | [gateway_status_evidence](../rust/crates/pm-host/tests/gateway_status_evidence.rs) checks a simulated local CLI. [reconcile_upload_cli](../rust/crates/pm-host/tests/reconcile_upload_cli.rs) verifies preview, apply and repeat under PG16. Ambiguous observations must preserve the prior state. No official CLI or actual upload runs. |
 | Policy rejections and capped delay | The submit state machine requires confirmed absence. HTTP 400, 403, 404, 409 and 422 produce one terminal count, zero retries and no changes on repeat. Keep the legacy claim tests and dispatch count checks. |
 | `test_import_gap.py` and offline selection | [pg_goldbach_import](../rust/crates/pm-data/tests/pg_goldbach_import.rs) checks exact lease matching, public fields, atomic import and repeated application. Keep the URL forwarding and decomposed skeleton tests because this database suite does not exercise those CLI branches. |
+| `test_pg_schema_migrations.py` summary cursor, partial indexes and upgrade from version 3 | [PG16 parity cases](../rust/crates/pm-data/tests/common/migration_parity.rs) run inside `postgres_schema_migrations_contract`. Both writer orders must show blocking and two cursor increases. Replay migration 1 after removing six indexes. Verify the version 4–9 SQL without current base DDL in a rolled-back transaction, then run the migrator twice. A settings version of zero must fail with SQLSTATE 23514. Keep the cross-release matrix, Python bundle and reclaim checks. |
 | Python bootstrap in the five other repository suites | [Shared setup](../rust/crates/pm-data/tests/common/bootstrap.rs) applies the embedded migrations. `pg_integration` checks reads, read-only sessions and schema errors. Account and planner tests cover membership and writes. Node CAS and queue tests cover contention, idempotent replay, trust and capacity limits. The benchmark creates a new `pm_bench_` schema exclusively and rejects an existing one. |
 | Host startup and disconnect | `prover_disconnect_returns_committed_stop_while_notices_are_locked` deletes migration 6 in a disposable schema, requires Host startup to fail, reapplies the bundle and checks that locked notices do not undo a committed disconnect. |
 | `tests/test_sqlite_to_pg_migration.py` rollback, precheck race and locked recheck | [Transaction cases](../rust/tools/pm-sqlite-import/tests/cases/transaction.rs) invoke the real importer. Verify failure leaves the data and prior sequence untouched. A writer between checks survives. A writer after the locked check is blocked. |
