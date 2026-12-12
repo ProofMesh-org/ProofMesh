@@ -4,6 +4,7 @@ members = [
     "tools/pm-tools",
     "crates/pm-domain",
     "crates/pm-worker",
+    "crates/pm-executor",
     "crates/pm-data",
     "crates/pm-service",
     "crates/pm-router",

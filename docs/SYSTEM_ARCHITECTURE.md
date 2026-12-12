@@ -94,7 +94,11 @@ pm-bench：独立黑盒压测/对拍 crate，只走 HTTP，不依赖任何内部
 | `ci.yml` | Python 3.11/3.13（另跑 Windows 3.12）+ PostgreSQL 16 服务：`pytest -q`、`scripts/build_worker.py` 打包、`check-verifier-image`、`check-rust-layers`（含 `--self-test`）、`python -m proofmesh.cli --version` | pytest、打包、Verifier 镜像契约或分层检查失败 |
 | `ci-rust.yml` | `check-rust-layers`（含 `--self-test`）、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（含 PG 16 契约）、按 workspace `rust-version` 用 `cargo +<msrv> check --locked` 校验 MSRV（#368） | 分层越界、格式、lint、PG 契约或 MSRV 任一失败 |
 | `deploy-staging.yml` | `dev` push / PR / 手动：先在 PostgreSQL 16 上跑 `pytest` 与分层、镜像检查，再构建静态 `pm-host`（musl）与 `worker.pyz` 发布包；仅非 PR 的 `dev` push 用 SSH 部署预发，最后对 `/api/runtime`、`/api/cluster/live` 做外部健康检查 | 契约、分层、构建或部署后健康检查失败 |
-| `images.yml` | 手动触发：构建 `basic`/`heavy` 镜像并推送 GHCR 不可变 digest | 仅显式触发，不随 push 发布 |
+| `participant-image.yml` | 推 `verifier-image-v1-*` tag 时用原生 amd64/arm64 runner 构建参与者镜像（`--target participant`），仅发布 `verifier-image-v1-*` 候选。人工触发提升并核验实测索引摘要后才更新 `participant-v1`；`verify-anonymous` 匿名读镜像索引，`linux` 架构集合必须恰好是 `amd64` + `arm64` | 双架构缺失、索引平台不符或包不可匿名访问 |
+
+`basic`/`heavy` 两档没有 CI 流水线：构建、推送与 digest 记录都是人工动作，命令见
+[Verifier 镜像发布](IMAGE_RELEASE.md#两档镜像basic-与-heavy手动构建)。`participant-image.yml`
+是当前唯一在跑的镜像流水线。
 
 结论：能改 schema 的只有 Python 迁移；能改分层规则的只有 `check-rust-layers`；
 跨仓契约的最终裁判是黑盒对拍与上述四个工作流，而不是某一侧的实现细节。

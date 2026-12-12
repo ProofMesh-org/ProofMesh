@@ -1,0 +1,138 @@
+//! Local subprocess execution for trusted compiler invocations. No network or Host policy.
+use std::{
+    ffi::OsStr, io, path::Path, process::ExitStatus, sync::atomic::AtomicBool, time::Duration,
+};
+
+#[cfg(target_os = "linux")]
+mod linux;
+mod probe;
+pub use probe::{run_trusted_probe, LeanProbe, ProbeOutcome};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub timeout: Duration,
+    /// Maximum bytes retained from stdout and stderr combined. Overflow stops the job.
+    pub output_bytes: usize,
+    /// Per-process virtual address-space hard ceiling, inherited by children.
+    pub address_space_bytes: u64,
+}
+
+#[derive(Debug)]
+pub enum Termination {
+    Exited(ExitStatus),
+    TimedOut,
+    Cancelled,
+    OutputLimit,
+}
+#[derive(Debug)]
+pub struct Output {
+    pub termination: Termination,
+    pub diagnostic: Vec<u8>,
+    pub elapsed: Duration,
+}
+
+/// Run an absolute executable directly, with an empty inherited environment.
+/// `directory` is the caller's existing work directory. Source input is anonymous.
+/// The caller is responsible for filesystem/network isolation and artifact admission.
+pub fn run(
+    program: &Path,
+    args: &[&OsStr],
+    directory: &Path,
+    input: &[u8],
+    limits: Limits,
+    cancelled: &AtomicBool,
+) -> io::Result<Output> {
+    if !program.is_absolute()
+        || !directory.is_absolute()
+        || limits.timeout.is_zero()
+        || limits.output_bytes == 0
+        || limits.address_space_bytes == 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "absolute paths and positive limits required",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(program, args, directory, input, limits, cancelled)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (args, input, cancelled);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "bounded subprocess execution requires Linux",
+        ))
+    }
+}
+
+/// Serialize builders that mutate the same cache. Every writer must use the
+/// same stable lock file in a trusted directory (never unlink a live lock).
+/// Lock acquisition consumes the same end-to-end deadline as the command.
+#[cfg(target_os = "linux")]
+pub fn run_cache_build(
+    lock_file: &Path,
+    program: &Path,
+    args: &[&OsStr],
+    directory: &Path,
+    input: &[u8],
+    mut limits: Limits,
+    cancelled: &AtomicBool,
+) -> io::Result<Output> {
+    use std::{
+        fs::OpenOptions,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        sync::atomic::Ordering,
+        thread,
+        time::Instant,
+    };
+    if !lock_file.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "absolute cache lock path required",
+        ));
+    }
+    let start = Instant::now();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_file)?;
+    loop {
+        let wait = limits.timeout.saturating_sub(start.elapsed());
+        let stop = if cancelled.load(Ordering::Acquire) {
+            Some(Termination::Cancelled)
+        } else if wait.is_zero() {
+            Some(Termination::TimedOut)
+        } else {
+            None
+        };
+        if let Some(termination) = stop {
+            return Ok(Output {
+                termination,
+                diagnostic: vec![],
+                elapsed: start.elapsed(),
+            });
+        }
+        // SAFETY: lock owns this descriptor until run() has reaped the process group.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            limits.timeout = wait;
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(5).min(wait));
+    }
+    let mut output = run(program, args, directory, input, limits, cancelled)?;
+    output.elapsed = start.elapsed();
+    Ok(output)
+}

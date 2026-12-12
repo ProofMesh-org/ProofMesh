@@ -1,0 +1,184 @@
+#![cfg(target_os = "linux")]
+use pm_domain::ExecutionClass;
+use pm_executor::{
+    run, run_cache_build, run_trusted_probe, LeanProbe, Limits, ProbeOutcome, Termination,
+};
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+fn limits() -> Limits {
+    Limits {
+        timeout: Duration::from_secs(5),
+        output_bytes: 4096,
+        address_space_bytes: 8 << 30,
+    }
+}
+fn shell(script: &str) -> [&OsStr; 2] {
+    [OsStr::new("-c"), OsStr::new(script)]
+}
+fn wait_until(mut predicate: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !predicate() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+fn alive(pid: &str) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|s| !s.split_once(") ").unwrap().1.starts_with('Z'))
+}
+
+#[test]
+fn limits_and_environment_are_inherited_by_children() {
+    let d = tempfile::tempdir().unwrap();
+    let c = AtomicBool::new(false);
+    let o = run(
+        Path::new("/bin/sh"),
+        &shell("/bin/cat; test -z \"$HOME\" && ulimit -v"),
+        d.path(),
+        b"fixture\n",
+        limits(),
+        &c,
+    )
+    .unwrap();
+    assert!(matches!(o.termination,Termination::Exited(status) if status.success()));
+    assert_eq!(
+        String::from_utf8(o.diagnostic).unwrap(),
+        format!("fixture\n{}\n", limits().address_space_bytes / 1024)
+    );
+    let o = run(
+        Path::new("/bin/sh"),
+        &shell("while :; do printf abcdef >&2; done"),
+        d.path(),
+        b"",
+        Limits {
+            output_bytes: 37,
+            ..limits()
+        },
+        &c,
+    )
+    .unwrap();
+    assert!(matches!(o.termination, Termination::OutputLimit));
+    assert_eq!(o.diagnostic.len(), 37);
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn termination_reaps_leader_and_stops_inherited_pipe_children() {
+    for mode in ["timeout", "cancel", "exit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let script = if mode == "exit" {
+            "echo $$ > leader; /bin/sleep 30 & echo $! > descendant"
+        } else {
+            "echo $$ > leader; /bin/sleep 30 & echo $! > descendant; wait"
+        };
+        let output = thread::scope(|s| {
+            let run = s.spawn(|| {
+                run(
+                    Path::new("/bin/sh"),
+                    &shell(script),
+                    dir.path(),
+                    b"",
+                    Limits {
+                        timeout: if mode == "timeout" {
+                            Duration::from_millis(400)
+                        } else {
+                            Duration::from_secs(10)
+                        },
+                        ..limits()
+                    },
+                    &cancel,
+                )
+                .unwrap()
+            });
+            if mode == "cancel" {
+                wait_until(|| dir.path().join("descendant").exists());
+                cancel.store(true, Ordering::Release);
+            }
+            run.join().unwrap()
+        });
+        match mode {
+            "timeout" => assert!(matches!(output.termination, Termination::TimedOut)),
+            "cancel" => assert!(matches!(output.termination, Termination::Cancelled)),
+            _ => assert!(matches!(output.termination,Termination::Exited(s) if s.success())),
+        };
+        let leader = fs::read_to_string(dir.path().join("leader")).unwrap();
+        let child = fs::read_to_string(dir.path().join("descendant")).unwrap();
+        assert!(!Path::new(&format!("/proc/{}", leader.trim())).exists());
+        wait_until(|| !alive(child.trim()));
+        let next = run(
+            Path::new("/bin/true"),
+            &[],
+            dir.path(),
+            b"",
+            limits(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(matches!(next.termination,Termination::Exited(s) if s.success()));
+    }
+}
+
+#[test]
+fn concurrent_first_builds_publish_once_in_shared_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("cache.lock");
+    let start = Barrier::new(4);
+    thread::scope(|s| {
+        let jobs:Vec<_>=(0..4).map(|_|s.spawn(|| {
+        start.wait();run_cache_build(&lock,Path::new("/bin/sh"), &shell("if [ ! -f cached ]; then echo build >> attempts; /bin/sleep .05; echo built > cached; fi; /bin/cat cached"), dir.path(), b"", limits(), &AtomicBool::new(false)).unwrap()
+    })).collect();
+        for job in jobs {
+            let o = job.join().unwrap();
+            assert_eq!(o.diagnostic, b"built\n");
+            assert!(matches!(o.termination,Termination::Exited(s) if s.success()));
+        }
+    });
+    assert_eq!(
+        fs::read_to_string(dir.path().join("attempts")).unwrap(),
+        "build\n"
+    );
+}
+
+#[test]
+fn missing_tool_and_silent_success_cannot_approve_a_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("lean");
+    let p = LeanProbe {
+        lean: &tool,
+        directory: dir.path(),
+        source: "theorem goal : True := by trivial",
+        declaration: "goal",
+        threads: 1,
+        memory_mb: 512,
+    };
+    for script in [
+        None,
+        Some("#!/bin/sh\nexit 0\n"),
+        Some("#!/bin/sh\nprintf \"'goal' depends on axioms: [sorryAx]\\n\"\n"),
+    ] {
+        if let Some(script) = script {
+            fs::write(&tool, script).unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let expected = if script.is_some_and(|s| s.contains("sorryAx")) {
+            ExecutionClass::LeanDiag
+        } else {
+            ExecutionClass::EnvFault
+        };
+        assert!(
+            matches!(run_trusted_probe(&p,limits(),&AtomicBool::new(false)),ProbeOutcome::Failed{class,..} if class==expected)
+        );
+    }
+}

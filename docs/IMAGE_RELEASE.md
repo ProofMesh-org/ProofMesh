@@ -5,38 +5,295 @@
 
 本文说明怎样构建和发布镜像，以及怎样把发布产物交接给 Worker 与 Host 运维。
 
+## 现在只有一条镜像流水线
+
+| 镜像 | 谁构建 | 触发方式 |
+| :--- | :--- | :--- |
+| `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`（参与者一键安装镜像） | [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) | 推 `verifier-image-v1-*` tag 构建候选；`participant-v1` 只在 `workflow_dispatch` 显式提升时移动 |
+| `basic` / `heavy` 两档验证镜像 | 人工 `docker buildx build` | 手动，**不再有 CI 流水线** |
+
+basic/heavy 的组合流水线已删除：它只有手动触发入口，历史运行次数为 0，从未真正产出过这两档
+镜像。`deploy/Dockerfile.verifier` 的 `basic` 与 `heavy` stage 保留，按下面的命令手动构建。手动
+构建之前先跑一遍静态契约检查：
+
+```sh
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
+```
+
 ## 分工
 
 | 角色 | 负责 |
 | :--- | :--- |
-| 镜像负责人（人或 CI） | 构建 `basic` / `heavy` 两档镜像，推送 GHCR，给出 manifest list 与每架构 digest，产出 baseline 三元组、`runtime.json` 与准入策略 |
+| 镜像负责人 | 手动构建 `basic` / `heavy` 两档镜像，自行推送 GHCR 并记录每架构 digest，产出 baseline 三元组、`runtime.json` 与准入策略 |
 | Worker 发布方 | 用 `python scripts/build_worker.py --runtime-json <runtime.json>` 生成 `worker.pyz` 和 `worker-bundle.json`，在清单的 `runtime` 中保存交接元数据 |
 | Host 运维 | 用 [Rust Host 的 systemd 单元](../deploy/pm-host.service.example)和[环境变量模板](../deploy/pm-host.env.example)部署 `pm-host` |
 
-两档镜像来自同一份 `deploy/Dockerfile.verifier`：
+## 两档镜像：basic 与 heavy（手动构建）
+
+两档镜像来自同一份 `deploy/Dockerfile.verifier`。构建上下文是 Lean 项目目录（含
+`lean-toolchain`、`lake-manifest.json` 与 lakefile），不是本仓库：
 
 - `basic`：Lean 工具链 + L1/公理审计所需的项目构建；
 - `heavy`：在 `basic` 之上用 `--build-context prewarmed=DIR` 覆盖 `/project/.lake/build/lib/lean/`，用于 L2、证书导出和预热模块。
 
+`basic` 与 `heavy` 两条 stage 都需要 Worker 制品作为命名构建上下文，所以先打包再构建：
+
+```sh
+worker_bundle=$(mktemp -d)
+python3 scripts/build_worker.py --out "$worker_bundle"
+
+docker buildx build \
+  --target basic \
+  --load \
+  -f deploy/Dockerfile.verifier \
+  --build-context worker_bundle="$worker_bundle" \
+  -t verifier:basic \
+  /path/to/goldbach-proofs/lean
+```
+
+（下一条命令要从本地镜像表里 `docker create verifier:basic`，所以这里带 `--load`；用默认 docker
+builder 时结果本来就进本地镜像表，用 docker-container 驱动时必须显式 `--load`。）
+
+不传 `--build-arg GOLDBACH_COMMIT` 时 `basic` 对整项目执行 `lake build`；要按官方目标构建，同时传
+`GOLDBACH_COMMIT`（40 位提交）、`GOLDBACH_MANIFEST_SHA256` 与空格分隔的 `COMMUNITY_TARGETS`。
+`heavy` 需要先取出 `basic` 阶段产出的预热树，再把它当作 `prewarmed` 上下文：
+
+```sh
+container=$(docker create verifier:basic)
+mkdir -p prewarmed
+docker cp "$container:/project/.lake/build/lib/lean/." prewarmed/
+docker rm -f "$container"
+test -n "$(ls -A prewarmed)"
+
+docker buildx build \
+  --target heavy \
+  --load \
+  -f deploy/Dockerfile.verifier \
+  --build-context worker_bundle="$worker_bundle" \
+  --build-context prewarmed=prewarmed \
+  -t verifier:heavy \
+  /path/to/goldbach-proofs/lean
+```
+
+手动构建要自己承担原来 CI 负责的事：
+
+- **预热树按架构各取一份**，不能把 amd64 的产物塞进 arm64 镜像（DAEMON-9）。
+- 多架构可以 `--platform linux/amd64,linux/arm64` 加 `--push`（跨架构走 QEMU，明显更慢），也可以
+  每架构在本机原生构建一次。`docker buildx build` 默认只留构建缓存，想在本机留下镜像要加
+  `--load`（仅限单架构，多架构必须 `--push`）。
+- **tag 自己定、digest 自己记**：不再有 `build_key` 命名、`heavy-merge` 清单合并和
+  `verifier-image-handoff` 工件。推送后用 `docker buildx imagetools inspect <ref>` 取每架构
+  digest，写进交接材料。
+- 两档的发布前提：确认目标 Host 支持该档位与准入 schema 之后再对外发布。参与者镜像的 Host
+  前提见[参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性)。
+
 ## 发布参与者的一键安装镜像
 
-在包含发布工作流的 Engine 提交上创建唯一的镜像版本标签，然后推送该标签：
+参与者镜像由 [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml)
+发布，分两步：
+
+1. **推版本 tag = 构建候选**。工作流只发布不可变的版本 tag（`verifier-image-v1-YYYYMMDD.N`），
+   并把候选的索引 digest 写进该次运行的 Summary。**它不会动稳定别名 `participant-v1`**。
+2. **显式提升 = 让 `participant-v1` 指向某个已验收的版本 tag**。只有在本节后面的冒烟通过之后，
+   才用 `workflow_dispatch` 做提升。
+
+这样"验的是哪一版镜像"不会含糊：稳定别名永远是上一次验收通过的版本，候选在冒烟前不可能被装上。
+
+### 启用顺序
+
+维护者先通过正常发布流程将带 `workflow_dispatch` 的工作流交付至默认分支 `main`，在 Actions 确认手动提升入口可用，随后才能为候选打标签。仅合入 `dev` 时不得启动候选式发布。构建前会比对默认分支与候选提交的工作流文件，内容不一致时停止。提升必须填写实际测试过的索引 `expected_digest`，格式为 `sha256:` 后跟 64 个小写十六进制字符。
+
+### 第一步：构建候选（推版本 tag）
+
+在包含该工作流的 Engine 提交上创建一个新版本标签（每次发布唯一一个），然后推送：
 
 ```sh
 git tag verifier-image-v1-YYYYMMDD.N
 git push origin verifier-image-v1-YYYYMMDD.N
 ```
 
-工作流固定同一个 Goldbach 提交，用原生 amd64 和 arm64 runner 构建 Lean + Mathlib L1 参与者镜像，断网编译 `Nat.prime_two` 后再设置 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`。发布后，`verify-anonymous` 作业在独立 runner 上匿名读取该标签的 manifest，验收 `linux/amd64` 和 `linux/arm64`。
+工作流先用 `baseline` 作业解析公开 Goldbach 仓 `main` 的 HEAD 提交，把同一个提交固定给两个架构；
+再用原生 amd64（`ubuntu-24.04`）和 arm64（`ubuntu-24.04-arm`）runner 各构建一次
+`deploy/Dockerfile.verifier` 的 `--target participant`，构建上下文是该项目检出的 `lean/` 目录，外加
+`scripts/build_worker.py` 打的 `worker_bundle`；`participant` stage 断网编译 `Nat.prime_two` 后按
+digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引，**只打本次的
+`verifier-image-v1-YYYYMMDD.N` 一个 tag**，并把索引 digest 记进运行 Summary（附提升命令）。
+`verify-anonymous` 作业接着在无凭据 runner（`permissions: {}`）上匿名读取**该版本 tag** 的索引，
+要求 `linux` 平台集合恰好是 `amd64` + `arm64`。
+
+### 第二步：对候选 digest 冒烟，通过后提升
+
+记下 Summary 里的索引 digest，按[发布前冒烟](#发布前冒烟--version-不算验收)对该 digest 跑
+`--probe-host`（`docker run` 里写 digest，别写 tag，免得命中本地缓存）。冒烟通过后再提升：
+
+```sh
+gh workflow run participant-image.yml --ref dev \
+  -f promote_version_tag=verifier-image-v1-YYYYMMDD.N \
+  -f expected_digest=sha256:<候选索引 digest>
+```
+
+`promote` 作业会核对版本 tag 的索引 digest 与 `expected_digest`（不一致即失败），再
+`docker buildx imagetools create -t ...:participant-v1 ...@<digest>`，最后回读 `participant-v1`
+确认指向同一个 digest。提升后 `verify-anonymous` 作业再匿名读一次 `participant-v1`，确认
+`amd64` + `arm64` 双架构仍然公开可拉。
+
+没有 GHCR 凭据或要手工操作时，等价的命令是：
+
+```sh
+docker buildx imagetools create -t ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 \
+  ghcr.io/proofmesh-org/proofmesh-verifier@sha256:<候选索引 digest>
+```
 
 GHCR 首次创建包时默认为 Private。如果匿名验收报 `unauthorized` 或 `denied`，由具备包管理权限的维护者到 [proofmesh-verifier 包设置](https://github.com/orgs/ProofMesh-org/packages/container/proofmesh-verifier/settings) 核实可见性，按组织发布流程将包设为 Public，然后在该次 Actions 运行中单独重跑 `verify-anonymous` 作业。作业通过后，再从没有 GHCR 登录信息的机器验证当前平台的安装：
 
 ```sh
-docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
-docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version
+digest=sha256:<候选索引 digest>
+docker pull ghcr.io/proofmesh-org/proofmesh-verifier@$digest
+docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier@$digest --version
+docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version   # 提升后核对别名
 ```
 
-参与者镜像内提供 Worker、Lean 和预编译项目。参与者从团队 Host 的安装入口登录并启动一个 verifier 容器。
+参与者镜像内提供 Worker、Lean 与预编译 Mathlib。部署方式是 `proofmesh-client` 仓的
+`deploy/verifier/compose.yml`：`worker enroll` 签发设备令牌，填好 `.env` 后
+`docker compose up -d`，三步见 [成员接入](MEMBER_ONBOARDING.md)。镜像本身的 Host 前提见下一节。
+
+## 参与者镜像的 Host 兼容性
+
+`participant-v1` 是 dev 线的产物：镜像里烘进的是独立发布的 `worker.pyz`（`--version` 报 `0.1.0`，
+心跳带 `protocol_version: 1`）。它只适配支持 `protocol_version` 的 Host，也就是 dev / `pm-host`
+线。接不上 2.14.0 生产 Host，复现与根因见
+[ProofMesh#481](https://github.com/ProofMesh-org/ProofMesh/issues/481)。
+
+| Host 版本线 | participant-v1 能否接入 | 判据 |
+| :--- | :--- | :--- |
+| dev / `pm-host`（Rust Host） | 可以 | 心跳带 `protocol_version` 即按协议放行，`effective_worker_kinds` 不会把 L1 剥掉，`update_available` 也为 `false` |
+| 2.14.0 生产 Host（Python Host） | 不可以 | 自检字段与 worker 版本门槛都是旧 schema，心跳或认领直接 400 |
+
+接入与发布前按下面两项自检，缺一项就等于 Host 不兼容：
+
+- [ ] Host 的 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`（缺了心跳会被转发给 2.14.0 fallback，症状与版本不兼容相同）。`verifiers` 在 Rust Host 上是可选组：变量未设置时只接管 Phase 1 只读路由；按 [pm-host 环境变量模板](../deploy/pm-host.env.example)部署时已包含它。
+- [ ] Host 版本线支持 `protocol_version`（dev / `pm-host` 可以；2.14.0 生产 Host 不行，报错见下）。
+
+**第 2 步（准入策略）404 要分两种原因**：可能是 Rust Host 尚未接管 `/api/verifiers/admission`
+（这条路由仍回落到 Python Host），而不是版本线错配。区分方法：
+
+- 看探针 JSON 的 `steps.admission.http_status` 与 `body`：404 且 body 含 `route_not_taken_over`
+  （Rust Host 没有可用 fallback 时就是这条，见 `pm-router/src/fallback.rs:20-25`），或直接是空 404，
+  说明这条路由没人应答；真错配时 `heartbeat` 或 `claim` 会给出 400 与 schema / 版本门槛的错误文本。
+- 看该 Host 是否设置了 `PROOFMESH_FALLBACK_UPSTREAM`：设了才会把未接管的 `/api/verifiers/admission`
+  转给 Python Host；**纯 Rust 部署要么等这条路由被接管，要么配上 fallback，`--admission` 模式才可用。**
+
+`/api/verifiers/admission` 的接管状态和 `/api/verifiers/heartbeat`、`/api/verifiers/jobs/claim` 不同：
+后两者在 `verifiers` 路由组启用后就是原生实现，admission 目前仍走回退。所以「`heartbeat`/`claim`
+绿、只有 `admission` 404」是纯 Rust 部署的典型形态，不是镜像的问题。
+
+### 判断对面是哪条线：看 `component`，不看 `version`
+
+`/api/health` 的 `version` 随构建变化。例如 `dev@66bb00f` 返回 `2.14.0`，`v3.0.0` 返回 `3.0.0`
+（`rust/crates/pm-domain/src/lib.rs:9` 的 `HOST_VERSION` 注释就写着「aligned with proofmesh/__init__.py」）。
+要看 `component`：
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" "$PROOFMESH_URL/api/health" \
+  | jq '{version, component, backend, verifier_mode}'
+```
+
+| 响应特征 | 是哪条线 | 依据 |
+| :--- | :--- | :--- |
+| `component: "pm-host"`（值固定），没有 `backend` / `verifier_mode` | Rust Host，即 dev / `pm-host` 线 | `rust/crates/pm-domain/src/lib.rs:36-58`（`HealthStatus` 字段与 `skeleton()`），契约测试 `lib.rs:127` |
+| 没有 `component`，而有 `backend: "lean"`、`verifier_mode: "remote"` | Python 2.14.0 生产 Host | v2.14.0 的 `proofmesh/server.py:786-795` |
+
+Rust Host 的 `/api/health` 要凭据（匿名 401，因为载荷里带成员角色），用成员或管理员令牌查。
+
+2.14.0 上的两条具体报错：
+
+- `invalid verifier self-check measurement`：2.14.0 的 `validate_selfcheck` 要求每条自检
+  measurement 恰好是 `{ok, execution_class, duration_ms, image_id, lean_version}`，而镜像内 Worker
+  发的是 `{ok, execution_class, duration_ms, local_environment_id, lean_version,
+  reported_toolchain}`。默认参数（自检开启）下心跳即 400。
+- `Lean L1 requires a heartbeat from a v2.10.0 or newer worker`：2.14.0 按 `worker_version` 的
+  semver 卡 L1 门槛，而 standalone worker 报 `0.1.0`；心跳里带了 `protocol_version: 1` 它也不认。
+  用 `--selfcheck-interval 0` 关掉自检后心跳能注册成功，但认领 Lean L1 仍是 400。
+
+生产升级路径：把 Host 升级到 dev / `pm-host` 线（或等生产切到支持 `protocol_version` 的版本）之后
+再放参与者接入。在那之前，参与者照着本文档操作会卡在心跳或认领，而 `--version` 一切正常——这正是
+#481 里「镜像能跑但接不上」的情形。
+
+### 发布前冒烟：`--version` 不算验收
+
+`docker run --rm <image> --version` 只证明镜像能起来、Worker 制品没坏，不证明它能接到目标 Host。
+发布参与者镜像前，必须对**候选 digest**跑一次 `--probe-host`，失败即阻断提升：
+
+```sh
+IMAGE=ghcr.io/proofmesh-org/proofmesh-verifier@sha256:<候选索引 digest>
+
+docker run --rm \
+  -v "$TOKEN_FILE":/run/secrets/worker-token:ro \
+  "$IMAGE" \
+  --url "$PROOFMESH_URL" \
+  --token-file /run/secrets/worker-token \
+  --worker-id "smoke-$(date +%s)" \
+  --tier basic \
+  --sandbox-external \
+  --probe-host
+```
+
+`--probe-host` 是 `worker.py` 里专门的一次性验证入口，不走 `--once`：它**自己**发三次请求——一次
+心跳、一次准入策略读取、一次认领（`wait_seconds=0`，不等待、也不执行作业），每一步都必须收到 2xx，
+然后把三步结果打成 JSON 写到 stdout；任一步没拿到 2xx（含 400/404/连接失败）就以非零退出。`--once`
+做不到这件事：`run_once()` 在编译槽不可用、内存压力暂停、自检未被接受时会**在发认领之前**返回
+`False`，而 CLI 丢弃这个返回值照常退出 0。
+
+收到自检代际时，探针使用同一实例 ID 认领。心跳判定实例退役会停止认领，认领响应标记退役也会使探针失败。成功仅证明协议交互，实际作业执行仍需独立验证。
+
+成功时 JSON 形如：
+
+```json
+{
+  "probe": "host_compatibility",
+  "url": "https://proofmesh.example.com",
+  "worker_id": "smoke-1733900000",
+  "tier": "basic",
+  "backend": "lean",
+  "worker_version": "0.1.0",
+  "protocol_version": 1,
+  "steps": {
+    "admission": {"ok": true, "baseline_id": "…", "session_seconds": 3600, "probe_groups": ["project"], "challenge": true},
+    "claim": {"ok": true, "claimed_job": false},
+    "heartbeat": {"ok": true, "answered": true}
+  },
+  "ok": true
+}
+```
+
+失败时该步骤带 `http_status` 与 Host 的原始错误体，例如 2.14.0 上的认领：
+
+```json
+"claim": {"ok": false, "http_status": 400,
+          "body": "{\"error\": \"Lean L1 requires a heartbeat from a v2.10.0 or newer worker\"}"}
+```
+
+判据与副作用：
+
+- 退出码 0 **且** `"ok": true`、`steps` 里三步都是 `ok`，才算通过；只看退出码不够。
+- **覆盖面有限，别当成全量兼容性证明**：探针只覆盖心跳 / 准入 / 认领三步，**不跑自检**。它证明的
+  是「这个 Host 会应答这三类请求、版本门槛放行」，不覆盖自检 schema：`invalid verifier
+  self-check measurement` 这类错配（镜像发 `local_environment_id`/`reported_toolchain`，旧 Host 要
+  `image_id`）只有在目标 Host 上**真实运行、默认开启自检并完成第一轮自检上报**之后才会暴露。
+  所以发布验收是两件事：探针全绿 **+** 在目标 Host 上跑一个真 Worker 观察首轮自检被接受（或确认该
+  Host 不校验自检 schema）。
+- `--probe-host` 与 `--admission`、`--once` 互斥：它自己做准入策略读取和一次性认领。
+- 认领固定 `only_own=true`、`wait_seconds=0`，探针不会执行任何作业；但如果 Host 仍返回一个作业，
+  JSON 里 `claimed_job` 为 `true` 并带 `warning`，租约由 Host 到期回收。所以在预发 Host 上跑，或用
+  可丢弃的 `worker-id`。
+- `docker run` 必须用**候选 digest**（`@sha256:…`）；写 tag 会命中本地缓存，验的可能还是上一版。
+- 需要 Host 侧旁证时，用**成员或管理员**令牌读 `$PROOFMESH_URL/api/cluster/live` 的
+  `leaderboards.verifiers[]`。注意 verifier-only 令牌拿到的是脱敏视图（没有 `worker_id`），纯 Rust
+  部署也没接管 GET `/api/verifiers`（`proofmesh-client` 的 compose healthcheck 走这条）。
+
+发布门禁顺序固定为：构建候选 → 记录候选 digest → **对该 digest 跑 `--probe-host`** → **在目标 Host
+上真跑一个 Worker，确认首轮自检被接受** → 通过后才提升 `participant-v1`。任一步失败都是阻断项：不能只跑
+`--version` 放行，也不要把已知的 Host 错配写进发布说明后继续发。
 
 ## 参与者接入
 
@@ -44,10 +301,14 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 
 ### 前提
 
-- **版本兼容**：`participant-v1` 只能接入 Rust `pm-host` 发布线（3.0.0 起，含 `dev`），不能接入 2.14.0 的旧 Python Host；判据、拒绝症状与升级/回滚步骤见 [Host 版本兼容](#host-版本兼容)（背景见 [ProofMesh#481](https://github.com/ProofMesh-org/ProofMesh/issues/481)）。
-- **令牌与 URL**：参与者经团队对外域名下的加入页与安装入口登录，获取 verifier 设备令牌并记下团队 Host 的 URL。安装向导与设备登录客户端由 [proofmesh-client](https://github.com/ProofMesh-org/proofmesh-client) 维护，成员侧说明见 [MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)。
+- **Host 版本**：`participant-v1` 只接得上支持 `protocol_version` 的 Host（dev / `pm-host` 线）。2.14.0 生产 Host 会在心跳或认领阶段报 400，详见[参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性)。接入前先向团队 Host 管理员确认版本线。
+- **令牌与 URL**：设备令牌用 `proofmesh-client worker enroll` 生成，团队 Host 的 URL 一并向管理员确认。三步部署（enroll → 填 `.env` → `docker compose up -d`）见 [MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)。
 
-### 一键运行
+### 手动 docker run
+
+推荐的部署方式是 `proofmesh-client` 的 `deploy/verifier/compose.yml`（见
+[MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)）。不带 compose 时下面的 `docker run` 与它等价，适合
+快速验证；compose 与 `docker run` 都不能省 `--sandbox-external`。
 
 令牌文件必须先只读挂载进容器：Worker 在容器内解析 `--token-file`，不挂载会因容器内无此文件直接退出。
 
@@ -60,8 +321,13 @@ docker run --rm \
   --token-file /run/secrets/worker-token \
   --worker-id <worker 标识> \
   --tier basic \
+  --sandbox-external \
   --admission
 ```
+
+`--sandbox-external` 是硬要求：镜像里没有 bwrap，容器本身就是沙箱，Worker 只有在显式声明「外层
+已经隔离」之后才允许直接跑 Lean；漏了它会在建立心跳之前就报
+`unsandboxed L1 requires --sandbox-external` 退出。
 
 镜像以非特权用户 `verifier`（UID 1000）运行，Worker 对令牌文件有硬校验：不允许 group/world 可读（须 `chmod 600`），且属主必须是 UID 1000。宿主机文件属主不是 UID 1000 时（如 Linux 其他用户或 macOS 默认 UID 501），挂载后仍会被 Worker 拒绝启动——先 `sudo chown 1000:1000 "$TOKEN_FILE"`；不便改属主时改用环境变量注入：
 
@@ -71,6 +337,7 @@ docker run --rm --env-file <含 PROOFMESH_TOKEN 的环境文件> \
   --url https://<团队 Host> \
   --worker-id <worker 标识> \
   --tier basic \
+  --sandbox-external \
   --admission
 ```
 
@@ -85,7 +352,9 @@ docker run --rm --env-file <含 PROOFMESH_TOKEN 的环境文件> \
 | `--worker-id` | 本 Worker 的标识 |
 | `--instance-file` | 单个已准入 Worker 实例的持久本地身份文件；仅在开启 `--admission` 且未传 `--worker-id` 时生效。`docker run --rm` 下须挂载到宿主机持久路径，否则容器每次重启都会丢失身份并生成新的 Worker 标识 |
 | `--tier` | 镜像档位；participant-v1 仅预编译 Mathlib，对应 `basic`（用于 L1 校验），`heavy` 仅在全量镜像有意义 |
+| `--sandbox-external` | 声明外层部署（容器）已经隔离进程。镜像内没有 bwrap，**必填**；漏了会以 `unsandboxed L1 requires --sandbox-external` 退出 |
 | `--admission` | 认领团队草稿/证书前先证明就地环境；新参与者需要 |
+| `--probe-host` | 一次性 Host 兼容性验证：发一次心跳、读一次准入策略、发一次认领（`wait_seconds=0`，不等待、不执行作业），三步结果以 JSON 打到 stdout；任一步非 2xx 即非零退出。与 `--admission`、`--once` 互斥 |
 | `--only-own` | 只认领属于本人的节点 |
 | `--max-concurrency` | 最大并发作业数 |
 | `--classes` | 接受的作业类别（`SHORT`、`LONG`） |
@@ -115,7 +384,7 @@ Host 侧对同一份测量做**精确字段匹配**。因此 Host 与 Worker 必
 
 升级和回滚都要 Host 与 Worker 同步：自检字段是双向精确匹配，新 Host 配旧 Worker（或反过来）会在心跳阶段失败。回滚 Host 时同时换回对应发布线的镜像，不要把 `participant-v1` 留在旧 Host 上。
 
-发布前在与目标环境同版本、同路由配置的隔离预发 Host 做以下检查。使用专用测试成员、验证设备和合成任务。任何一项未通过都应停止更新稳定别名。当前自动发布流程没有人工暂停点，须在触发发布前完成独立候选测试，或在发布流水线中将更新别名放到测试通过之后。
+发布前在与目标环境同版本、同路由配置的隔离预发 Host 做以下检查。使用专用测试成员、验证设备和合成任务。任何一项未通过都应停止更新稳定别名。在候选构建完成后、手动提升前执行。
 
 1. 将 `PROOFMESH_URL` 设为预发 HTTPS 根地址，`MEMBER_TOKEN` 使用已登录测试成员的令牌。关闭 shell 跟踪。预期 HTTP 200，JSON 中 `ok` 为 `true` 且 `component` 为 `pm-host`。匿名请求返回 401。
 
@@ -146,7 +415,12 @@ docker inspect --format='{{index .RepoDigests 0}}' \
   ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
 ```
 
-比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引 digest。核对参照：各架构 digest 记录在 participant-image 工作流每次运行的 `digest-amd64` / `digest-arm64` 工件里；多架构索引 digest 目前没有独立发布记录，可用 `docker buildx imagetools inspect ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1` 现场查看——从平台列表中取出对应平台的 manifest digest，与工件里的 per-arch digest 比较。
+比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引
+digest。核对参照：各架构 digest 记录在 participant-image 工作流每次运行的 `digest-amd64` /
+`digest-arm64` 工件里；多架构索引 digest 现在由 `publish` 作业写进该次运行的 Summary（与提升命令
+一起），提升时也用同一值做 `expected_digest` 守卫。要现场复核可跑
+`docker buildx imagetools inspect <ref> --format '{{json .Manifest}}'`，从平台列表中取出对应平台的
+manifest digest，与工件里的 per-arch digest 比较。
 
 ### 受限网络下的大镜像限速
 
@@ -156,46 +430,53 @@ docker inspect --format='{{index .RepoDigests 0}}' \
 - 先探明 blob 速度再决定是否拉取（测速脚本见 [ProofMesh#483](https://github.com/ProofMesh-org/ProofMesh/issues/483)）；
 - 请维护者提供 `docker save` tarball 与对应 digest，离线 `docker load` 导入。
 
-## 触发
+## 产出与交接材料
 
-GitHub [要求默认分支包含此工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)才能手动触发。`--ref dev` 选择本仓的工作流版本。
-将示例中的 `project_ref` 和社区目标换成要构建的值。
+手动构建没有稳定的 tag 命名，命名与记录都由构建者负责。要交给 Worker 发布方与 Host 运维的
+最小集合：
+
+| 产物 | 来源 |
+| :--- | :--- |
+| 镜像引用 | `ghcr.io/<owner>/<image_name>@sha256:<digest>`：每架构一个，另加自己合并出的索引 digest |
+| `runtime.json` / `admission-policy.json` / `summary.md` | 手动运行 `pm-tools` 的 `image-manifest` |
+
+`baseline_kind=goldbach` 表示按官方目标构建，`baseline_kind=project` 表示普通 Lake 项目；两者生成
+相同的准入策略字段，`baseline.project_revision` 记录构建使用的项目提交。至少给一组探针
+（`--probe NAME=Import[,Import]`，可以重复传入）。`runtime.json` 的 `tier` 决定
+`worker-bundle.json` 的 `argv` 里带不带 `--tier`。
+
+`pm-tools` 的 `image-manifest` 只接受小写、带 digest 的镜像引用，并强制至少一组探针：
 
 ```sh
-gh workflow run images.yml --ref dev \
-  -f project_repo=CGandGameEngineLearner/goldbach-proofs \
-  -f 'project_ref=<分支|tag|commit>' \
-  -f context_subdir=lean \
-  -f baseline_kind=goldbach \
-  -f probes=project=Mathlib \
-  -f community_targets="Conjectures.Demo.Something" \
-  -f session_seconds=3600 \
-  -f publish=true
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin image-manifest -- \
+  --out-dir dist/image \
+  --lean-toolchain leanprover/lean4:v4.36.0 \
+  --lake-manifest-sha256 <lake-manifest.json 的 sha256> \
+  --dockerfile-sha256 "$(sha256sum deploy/Dockerfile.verifier | cut -d' ' -f1)" \
+  --project-revision <Lean 项目的 40 位提交> \
+  --baseline-kind goldbach \
+  --runtime-tier basic \
+  --session-seconds 3600 \
+  --l1 ghcr.io/<owner>/<image_name>@sha256:<digest> \
+  --probe project=Mathlib \
+  --digest amd64=sha256:<amd64 digest> \
+  --digest arm64=sha256:<arm64 digest>
 ```
 
-- `baseline_kind=goldbach` 构建官方目标，`baseline_kind=project` 构建普通 Lake 项目。两种模式生成相同的准入策略字段，`baseline.project_revision` 记录构建使用的项目提交。用 `-f probes=name=Import[,Import]` 至少给一组探针，多组用分号分隔。
-- `publish=false` 只构建不推送，`heavy-merge` 与 `manifest` 作业会跳过——dry run 用来验证 arm64/QEMU 与上下文，不产出可引用的 digest。
-- 工作流**没有** push / 定时触发：一次完整运行要为两个架构各下载一次 Lean 发行包并编译项目，发布必须是显式动作。
+约定（原来由流水线强制，现在由构建者自己守）：
 
-## 产出
-
-| 产物 | 位置 |
-| :--- | :--- |
-| basic 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-basic-<build_key>`（amd64 + arm64 的 manifest list） |
-| heavy 清单 | `ghcr.io/<owner>/<image_name>:lean4-<版本>-heavy-<build_key>`，由 `-heavy-amd64-<build_key>` 与 `-heavy-arm64-<build_key>` 合并而成 |
-| 交接文件 | artifact `verifier-image-handoff`：`runtime.json`、`admission-policy.json`、`summary.md` |
-| 摘要 | Actions Summary 里的 manifest list digest、每架构 digest、`dockerfile_sha256` 与 `build_key` |
-
-约定：
-
-- 部署时用 `name@sha256:<digest>` 固定镜像。交接生成器 `scripts/image_manifest.py` 要求镜像引用使用小写路径和摘要，工作流会先将 `github.repository_owner` 转成小写。
-- **tag 带 `build_key`**：`build_key = sha256(project_revision + dockerfile_sha256 + context_subdir + community_targets + baseline_kind + runtime_tier + prewarmed_modules)[:8]`。凡是会改变镜像内容的输入都进 tag，**包括本次运行所用的 `deploy/Dockerfile.verifier` 指纹**：两个 ProofMesh ref 可以在外部项目同一 commit 上并行发布，各自带着不同的构建定义，build_key 不同即 tag 不同，不会互相覆盖。
-- `manifest` 作业只用 `needs.*.outputs.digest` 组装不可变引用，从不使用 tag。
-- **heavy 的合并与读取都按 digest**：每个架构的 `docker/build-push-action` 输出 `digest`，作业把它写进 `digest-<arch>.txt` 并上传 artifact `heavy-digest-<arch>`；`heavy-merge` 下载后用 `sha256:[0-9a-f]{64}` 校验格式，再 `imagetools create -t <merged_tag> <image>@<amd64> <image>@<arm64>`，合并出的清单 digest 从 `--metadata-file` 读取而不是回读 tag，per-arch 也按 `<image>@<merged_digest>` 读取。任一 digest 缺失或格式非法即失败。
-- `basic` / `heavy` 作业 checkout 的是 `context` 采样到的 `project_revision`，不是可变的 `project_ref`，避免作业间 `main` 前移导致镜像与 baseline 错位。
-- **构建上下文里没有凭据**：三个 project checkout 都设了 `persist-credentials: false`，`basic` / `heavy` 在 `docker build` 之前还会删掉 `project/.git`。否则 `context_subdir=.` 时 `COPY . .` 会把带 `packages: write` 的 token 与 git 历史一起烘进镜像。
-- heavy 的每架构 tag 是构建中间物，稳定引用请用合并后的清单。两个架构的预热产物各自构建，不跨架构复用（DAEMON-9）。
-- **只发布 Dockerfile 钉住的 Lean 版本**：`context` 作业会比对项目 `lean-toolchain` 与 `deploy/Dockerfile.verifier` 的 `ARG LEAN_VERSION`，不一致立即失败并提示要先改 ARG 与双架构摘要。不做静默降级。
+- 部署时用 `name@sha256:<digest>` 固定镜像；镜像路径必须小写。
+- **凡是会改变镜像内容的输入都自己记录**：Lean 项目提交、`deploy/Dockerfile.verifier` 指纹、构建
+  上下文子目录、`COMMUNITY_TARGETS`、`baseline_kind`、`runtime_tier`、预热模块列表。两个 ProofMesh
+  ref 可以在外部项目同一提交上并行发布、各带不同的 Dockerfile，哪个 digest 对应哪份构建定义只有
+  你的记录能说清。
+- **构建上下文里不要放凭据**：checkout 外部项目时用 `persist-credentials: false`（或手工 clone 后
+  删掉 `project/.git`）。否则 `COPY . .` 会把带 `packages: write` 的 token 与 git 历史一起烘进镜像。
+- heavy 的每架构 tag 只是中间物，对外引用一律用合并后的清单 digest；两个架构的预热产物各自构建，
+  不跨架构复用（DAEMON-9）。
+- **只发布 Dockerfile 钉住的 Lean 版本**：`deploy/Dockerfile.verifier` 的 `basic` 与 `participant`
+  stage 都有 `test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}"` 断言，不一致时构建
+  直接失败。不做静默降级：先改 `ARG LEAN_VERSION` 与两个架构的 SHA256。
 
 ## 镜像和 Worker 制品交接
 
@@ -205,7 +486,11 @@ gh workflow run images.yml --ref dev \
    python scripts/build_worker.py --out dist/worker --runtime-json dist/image/runtime.json
    ```
 
-   `worker-bundle.json` 的 `argv` 会自动带上 `--tier <basic|heavy>`（Lean 是默认后端，argv 里不再出现后端参数）；镜像 digest 留在 `runtime.images` 元数据里，**不再进 argv**（Worker 本身就运行在该镜像内）。旧 `--l1-image`/`--l2-image` 仅在兼容窗口内接受并打 deprecation 警告。
+   `dist/image/runtime.json` 就是[产出与交接材料](#产出与交接材料)里手动生成的交接文件；不传
+   `--runtime-json` 时 `argv` 里不会带 `--tier`。`worker-bundle.json` 的 `argv` 会自动带上
+   `--tier <basic|heavy>`（Lean 是默认后端，argv 里不再出现后端参数）；镜像 digest 留在
+   `runtime.images` 元数据里，**不再进 argv**（Worker 本身就运行在该镜像内）。旧
+   `--l1-image`/`--l2-image` 仅在兼容窗口内接受并打 deprecation 警告。
 
 2. Worker 本地准入策略。生成的 `admission-policy.json` 包含 `baseline`、`probes`
    和 `session_seconds`。需要构建缺失模块的 Worker 可以用
@@ -217,8 +502,9 @@ gh workflow run images.yml --ref dev \
    `pm-host`。systemd 部署可参考[环境变量模板](../deploy/pm-host.env.example)，其中
    `PROOFMESH_RUST_L1_SANDBOX=remote` 选择远程验证，Worker 使用上一步的本地策略。
 
-4. 预热模块随镜像发布。heavy 档的额外产物由
-   `-f prewarmed_modules=MODULE@sha256,...` 填进构建上下文。留空时 heavy 档仍可发布。
+4. 预热模块随镜像发布。heavy 档的额外产物就是 `basic` 阶段产出的那棵树（按架构各取一份）。原
+   工作流的 `prewarmed_modules` 输入只参与 tag 命名，现在没有流水线，只需在自己的发布记录里写清
+   镜像包含哪些预热模块。
 
 ## 本地能验证什么
 
@@ -237,27 +523,32 @@ pytest -q tests/test_worker_bundle.py
 
 ## 只能在 CI / 真机上验证的部分
 
-- **arm64 真实编译**：QEMU 下的 `lake exe cache get` 与 `lake build` 是否能在 180 分钟超时内完成（首次通常最慢）。
+- **arm64 真实编译**：参与者镜像走原生 `ubuntu-24.04-arm` runner；手动构建 basic/heavy 时若用
+  `--platform linux/arm64` 单机跨架构构建会落到 QEMU，`lake exe cache get` 与 `lake build` 能否在
+  超时内完成要实测（首次通常最慢）。
 - **GHCR 推送与可见性**：`packages: write`、包是否公开、匿名 `docker pull` 是否可用。
 - **真实 Lean 项目上下文**：`lake-manifest.json`、`GRH` / `checklemma` / `COMMUNITY_TARGETS` 里的目标是否真实存在。
-- **heavy 预热树**：日志里的 `du -sh prewarmed` 必须非空；为空说明 `basic` 阶段没有产出 `.lake/build/lib/lean/`。
+- **heavy 预热树**：`du -sh prewarmed` 必须非空；为空说明 `basic` 阶段没有产出 `.lake/build/lib/lean/`。
+- **participant-v1 能不能接到目标 Host**：只能对真实 Host 做心跳 + 认领来证明，见
+  [参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性)。
 
 ## 常见失败
 
 | 现象 | 原因 |
 | :--- | :--- |
-| `the project pins leanprover/lean4:vX, but deploy/Dockerfile.verifier builds vY` | 项目工具链与镜像钉住的版本不一致；先改 `ARG LEAN_VERSION` 与两个摘要，再重跑 |
-| `RUN test "$(cat lean-toolchain)"` 失败 | 构建上下文里的工具链与 `LEAN_VERSION` 不一致（旧版流水线才会走到这里） |
+| `RUN test "$(cat lean-toolchain)"` 失败 | 构建上下文里的 `lean-toolchain` 与 `deploy/Dockerfile.verifier` 的 `ARG LEAN_VERSION` 不一致；先改 ARG 与两个架构的 SHA256（流水线级的版本比对已随组合流水线一起删除，现在只剩这条 Dockerfile 断言） |
+| `unsandboxed L1 requires --sandbox-external` | 容器内起 Worker 时漏了 `--sandbox-external`（镜像里没有 bwrap，外层容器才是沙箱） |
 | `sha256sum -c` 失败 | `GOLDBACH_MANIFEST_SHA256` 与上下文里的 `lake-manifest.json` 不符 |
-| `the basic stage did not produce .lake/build/lib/lean` | 项目没有可构建目标，或 `lake build` 被跳过 |
+| `COPY --from=prewarmed` 阶段报错或产物为空 | 预热树没准备好：`basic` 阶段没有产出 `.lake/build/lib/lean/`，或 `prewarmed` 目录空 |
 | arm64 构建超时 / exec format error | 未启用 QEMU，或缓存下载链路受限 |
 | GHCR 403 / 404 | token 缺 `packages: write`，或镜像路径含大写 |
 | Worker 策略计算出的 `baseline_id` 与 `runtime.json` 不一致 | 核对 `baseline`、`probes`，以及两个文件是否来自同一次发布 |
 | heavy 镜像发布了但 Worker 只拿到 basic 授权 | Worker 上报的是 `--tier basic`，或没有通过 heavy 档的策略探针 / L2 预检 / 整题证书探针；策略里已没有按镜像或按 Worker 的白名单 |
+| 心跳或认领 400（`invalid verifier self-check measurement` / `v2.10.0 or newer worker`） | Host 与镜像版本线错配，见[参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性) |
 
 ## 与工具链单一真相源的关系
 
-Lean 版本与资产摘要仍由 `deploy/Dockerfile.verifier` 的 `LEAN_VERSION` / `LEAN_SHA256` / `LEAN_ARM64_SHA256` 三个 `ARG` 决定；REF-1 会把它们的取值钉到 `proofmesh/toolchain.py` 上，因此升级 Lean 版本时必须同时改三处（单一真相源 + Dockerfile + 工作流的版本 tag 会自动跟随 `lean-toolchain`）。
+Lean 版本与资产摘要仍由 `deploy/Dockerfile.verifier` 的 `LEAN_VERSION` / `LEAN_SHA256` / `LEAN_ARM64_SHA256` 三个 `ARG` 决定；REF-1 会把它们的取值钉到 `proofmesh/toolchain.py` 上，因此升级 Lean 版本时必须同时改这三个 `ARG`，并让构建上下文的 `lean-toolchain` 与之一致——`basic` / `participant` stage 的断言会拒绝不一致的构建。CI 里跑这条断言的只剩参与者流水线，basic/heavy 要自己在构建机上跑通。
 
 
 ## A1/A2 的当前契约（容器即沙箱）
@@ -275,10 +566,11 @@ Host（控制面）
 - Worker 的主要启动参数：
 
   ```text
-  --url / --token-file / --tier basic|heavy
+  --url / --token-file / --tier basic|heavy / --sandbox-external
   ```
 
-- `--admission` 是布尔开关，`--tier` 接受 `basic` 或 `heavy`。
+- `--admission` 是布尔开关，`--tier` 接受 `basic` 或 `heavy`；容器内运行时 `--sandbox-external`
+  必填，否则 Worker 以 `unsandboxed L1 requires --sandbox-external` 拒绝启动。
 - 兼容期内，Worker 仍接受旧的 `--l1-image`、`--l2-image`，策略读取器仍接受
   `images`、`image_profiles`、`worker_bindings` 等旧字段。这些值会被忽略并打印弃用提示。
 - 生成的 `worker-bundle.json` 使用 `schema: 1`，`runtime` 保存交接的元数据。

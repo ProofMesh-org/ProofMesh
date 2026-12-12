@@ -1,0 +1,123 @@
+{
+  "private": {
+    "leaderboards": {
+      "models": [
+        {
+          "model_id": "research-model",
+          "research_self_reported_tokens": 13
+        }
+      ],
+      "verifiers": [
+        {
+          "cached_overlays": [
+            "private-overlay"
+          ]
+        },
+        {
+          "cooldown_note": "private cooldown note",
+          "health_status": "COOLDOWN",
+          "last_selfcheck": {
+            "checks": {
+              "L1": {
+                "ok": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "online": {
+      "role_counts": {
+        "researcher": 2
+      },
+      "verifiers": {
+        "build_details": [
+          {
+            "diagnostic": "private build log"
+          }
+        ],
+        "capacity": {
+          "CERTIFICATE": {
+            "free_slots": 2
+          }
+        },
+        "queue_wait_ms": {
+          "p95": 2000.0
+        },
+        "worker_attempt_ms": {
+          "p50": 3000.0
+        }
+      }
+    },
+    "outcomes": {
+      "assisted_handoffs": 1
+    },
+    "recent_activity": {
+      "recent_completions": [
+        {
+          "member_key": "bob"
+        }
+      ],
+      "recent_notes": [
+        {
+          "content": "private task note"
+        }
+      ]
+    },
+    "tasks_summary": [
+      {
+        "solvability": {
+          "ready": true,
+          "tags": [
+            "solvable"
+          ]
+        },
+        "solvability_tags": [
+          "solvable"
+        ],
+        "status": "MERGED",
+        "task_id": "parity"
+      },
+      {
+        "solvability": {
+          "blockers": [
+            "signature index unavailable: Custom.Unindexed"
+          ],
+          "failure_history": {
+            "by_class": {
+              "MISSING_HYPOTHESIS": 1
+            }
+          },
+          "missing_signature_indexes": [
+            "Custom.Unindexed"
+          ]
+        },
+        "task_id": "unindexed"
+      }
+    ],
+    "tokens": {
+      "self_reported_exploration": 13,
+      "self_reported_total": 1180591620717411303494
+    }
+  },
+  "public": {
+    "recent_activity": {
+      "recent_notes": []
+    },
+    "tasks_summary": [
+      {
+        "solvability": {
+          "ready": true,
+          "tags": [
+            "solvable"
+          ]
+        },
+        "solvability_tags": [
+          "solvable"
+        ],
+        "status": "MERGED",
+        "task_id": "parity"
+      }
+    ]
+  }
+}
