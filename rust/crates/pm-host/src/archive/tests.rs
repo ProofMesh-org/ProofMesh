@@ -228,6 +228,55 @@ fn budget_keeps_critical_records_replayable_and_accounts_for_gaps() {
 }
 
 #[test]
+fn offline_archive_disk_budget_recovery() {
+    let d = Temp::new();
+    let start = 2 * DAY;
+    let newest = start + 1;
+    let later = start + HOUR;
+    let expires = newest + DAY + GRACE;
+
+    // Even marker IDs and equal-width timestamps keep normalized rows the same size.
+    let row = Reader::default()
+        .read(marker(2, false).as_bytes(), Some(start))
+        .unwrap();
+    let bytes = (row.with_stored_ms(start).json_line().len() + 1) as u64;
+    let open = || Archive::open_with(&d.0, SLOT as u64 + 3 * bytes, 2 * bytes, 1).unwrap();
+    let append = |a: &mut Archive, id, now| a.append_at(marker(id, false).as_bytes(), now).unwrap();
+    let mut a = open();
+    for (id, now) in [(2, start), (4, newest), (6, later)] {
+        assert_eq!(append(&mut a, id, now), Receipt::Stored);
+    }
+    assert_eq!(append(&mut a, 8, later + 1), Receipt::Dropped);
+    assert_eq!(a.drops, Some((later + 1, later + 1, 1)));
+
+    // At expires - 1 the oldest row is eligible but its segment is still protected.
+    for now in [newest + DAY, expires - 1] {
+        a.maintain_at(now).unwrap();
+        assert_eq!(ids(&d.0), BTreeSet::from([2, 4, 6]));
+        assert!(a.warned);
+    }
+    assert_eq!(append(&mut a, 10, expires - 1), Receipt::Dropped);
+    assert_eq!(a.drops, Some((later + 1, expires - 1, 2)));
+
+    a.maintain_at(expires).unwrap();
+    assert_eq!(ids(&d.0), BTreeSet::from([6]));
+    assert_eq!(a.sealed_bytes, bytes);
+    assert_eq!(a.drops, None);
+    assert!(!a.warned);
+
+    // Refill reclaimed space without increasing the budget or restarting the writer.
+    assert_eq!(append(&mut a, 12, expires), Receipt::Stored);
+    assert_eq!(append(&mut a, 14, expires + 1), Receipt::Stored);
+    assert_eq!(append(&mut a, 16, expires + 2), Receipt::Dropped);
+    assert_eq!(a.drops, Some((expires + 2, expires + 2, 1)));
+    drop(a);
+
+    let _reopened = open();
+    assert_eq!(ids(&d.0), BTreeSet::from([6, 12, 14]));
+    assert_eq!(rows(&d.0).len(), 3);
+}
+
+#[test]
 fn simulated_25_hours_retain_every_minute_in_the_last_day() {
     let d = Temp::new();
     let mut a = Archive::open_with(&d.0, 2 << 20, 40000, 2).unwrap();
