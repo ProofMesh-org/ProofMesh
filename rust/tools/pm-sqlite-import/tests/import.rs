@@ -1,3 +1,6 @@
+#[path = "cases/transaction.rs"]
+mod transaction;
+
 use pm_data::{
     apply_schema_migrations, ensure_migration_schema, load_schema_bundle, PgPoolConfig,
     PgPoolHandle,
@@ -57,20 +60,21 @@ async fn source_only_preflight_is_read_only() {
 
 #[tokio::test]
 async fn atomic_import_and_read_only_verification() {
-    isolated(false).await;
+    isolated(exercise).await;
 }
 
 #[tokio::test]
 async fn legacy_settings_respect_snapshot_precedence() {
-    isolated(true).await;
+    isolated(exercise_settings).await;
 }
 
-async fn isolated(legacy: bool) {
+async fn isolated(case: impl AsyncFnOnce(&str, PgPoolHandle) + 'static) {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
             std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
             Ok("1")
         );
+        eprintln!("Skipping PostgreSQL importer scenario (PROOFMESH_DATABASE_URL unset)");
         return;
     };
     let schema = format!(
@@ -84,6 +88,15 @@ async fn isolated(legacy: bool) {
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
+    let version: String = sqlx::query_scalar("SHOW server_version_num")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        version.parse::<u32>().unwrap() / 10000,
+        16,
+        "PG16 integration fixture required"
+    );
     ensure_migration_schema(&admin, &schema).await.unwrap();
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
@@ -94,11 +107,7 @@ async fn isolated(legacy: bool) {
         apply_schema_migrations(&pool, &load_schema_bundle().unwrap(), 1.)
             .await
             .unwrap();
-        if legacy {
-            exercise_settings(&name, pool).await;
-        } else {
-            exercise(&name, pool).await;
-        }
+        case(&name, pool).await;
     });
     let result = work.run_until(test).await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
