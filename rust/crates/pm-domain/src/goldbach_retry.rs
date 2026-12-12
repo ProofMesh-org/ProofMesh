@@ -136,7 +136,7 @@ pub fn record_failure(
     entry["updated_at"] = json!(now);
     entry["next_retry_at"] = json!(deadline.unwrap_or(0.));
     let history = entry["history"].as_array_mut()?;
-    history.push(json!({"state":state,"at":now,"reason":reason}));
+    history.push(json!({"state":state,"at":now,"reason":reason,"confirmed_absent":true}));
     history.drain(..history.len().saturating_sub(16));
     doc["stats"][counter] = json!(count);
     Some(deadline.map_or(Decision::DeadLetter, Decision::DeferUntil))
@@ -174,16 +174,22 @@ pub fn reopen_for_manual_retry(doc: &mut Value, key: &str, now: f64) -> Option<b
     {
         return None;
     }
-    let history = entry["history"].as_array_mut()?;
-    let terminal = history.last()?;
+    // Legacy terminal reasons alone do not rule out an in-flight receipt.
+    let terminal = entry["history"].as_array()?.last()?;
     if terminal["state"] != "FAILED_TERMINAL"
-        || !matches!(
-            terminal["reason"].as_str()?,
-            "terminal_rejection" | "retry_budget_exhausted"
-        )
+        || terminal["confirmed_absent"] != true
+        || terminal["at"].as_f64()? != entry["updated_at"].as_f64()?
     {
         return None;
     }
+    match terminal["reason"].as_str()? {
+        "terminal_rejection" if entry["error_class"] == "terminal" => {}
+        "retry_budget_exhausted"
+            if entry["error_class"] == "retryable"
+                && entry["attempts"].as_u64()? >= entry["max_attempts"].as_u64()? => {}
+        _ => return None,
+    }
+    let history = entry["history"].as_array_mut()?;
     history.push(json!({"state":"FAILED_RETRYABLE","at":now,"reason":"manual_retry"}));
     history.drain(..history.len().saturating_sub(16));
     entry["state"] = json!("FAILED_RETRYABLE");
@@ -259,6 +265,12 @@ mod tests {
             ("submission_uuid", json!("wrong")),
             ("remote_ref", json!("receipt")),
             ("max_attempts", json!(0)),
+            ("attempts", json!(1)),
+            ("updated_at", json!(99.)),
+            (
+                "history",
+                json!([{"state":"FAILED_TERMINAL","reason":"retry_budget_exhausted","at":100.}]),
+            ),
             ("history", Value::Null),
             ("history", json!([{"state":"DISPATCHING"}])),
         ] {

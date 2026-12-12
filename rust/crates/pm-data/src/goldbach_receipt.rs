@@ -116,7 +116,7 @@ pub async fn record_failure(
     sample: f64,
 ) -> Result<pm_domain::goldbach_retry::Decision, DataError> {
     use pm_domain::goldbach_retry::{self, Decision};
-    update_outbox(pool, expected_version, |doc| {
+    update_outbox(pool, expected_version, None, |doc| {
         let outcome = goldbach_retry::record_failure(doc, key, now, failure, policy, sample)?;
         let changed = outcome != Decision::AwaitEvidence;
         Some((outcome, changed))
@@ -133,7 +133,7 @@ pub async fn reopen_for_manual_retry(
     expected_version: i64,
     now: f64,
 ) -> Result<bool, DataError> {
-    update_outbox(pool, expected_version, |doc| {
+    update_outbox(pool, expected_version, Some((key, now)), |doc| {
         let changed = pm_domain::goldbach_retry::reopen_for_manual_retry(doc, key, now)?;
         Some((changed, changed))
     })
@@ -143,10 +143,17 @@ pub async fn reopen_for_manual_retry(
 async fn update_outbox<T>(
     pool: &PgPoolHandle,
     expected_version: i64,
+    reopening: Option<(&str, f64)>,
     change: impl FnOnce(&mut Value) -> Option<(T, bool)>,
 ) -> Result<T, DataError> {
     let mut tx = pool.begin_read_write().await?;
     isolate_schema(&mut tx).await?;
+    // Always take the jobs lock before the outbox lock, as in reconcile().
+    let jobs = if reopening.is_some() {
+        Some(load(&mut tx, JOBS, true).await?)
+    } else {
+        None
+    };
     let raw: String = sqlx::query_scalar(
         "SELECT value FROM runtime_settings WHERE name=$1 AND version=$2 FOR UPDATE",
     )
@@ -157,6 +164,28 @@ async fn update_outbox<T>(
     .ok_or_else(invalid)?;
     let mut doc: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
     let (outcome, changed) = change(&mut doc).ok_or_else(invalid)?;
+    if let (true, Some((key, now)), Some(jobs)) = (changed, reopening, jobs) {
+        let entry = &doc["entries"][key];
+        let job = &jobs["jobs"][entry["task_id"].as_str().ok_or_else(invalid)?];
+        let payload = &entry["payload"];
+        if !(job["state"] == "submitting"
+            || (job["state"] == "blocked" && job["resume_state"] == "submitting"))
+            || job["submission_id"] != ""
+            || job["outbox_key"] != key
+            || job["outbox_uuid"] != entry["submission_uuid"]
+            || job["updated"]
+                .as_f64()
+                .is_none_or(|at| !(0.0..=now).contains(&at))
+            || job["head"].as_str().is_none_or(|s| s.trim().is_empty())
+            || job["version"].as_u64().is_none()
+            || !matches!(job["submit_format"].as_str(), Some("source" | "kproof"))
+            || ["head", "version", "submit_format"]
+                .iter()
+                .any(|field| job[*field] != payload[*field])
+        {
+            return Err(invalid());
+        }
+    }
     if changed
         && sqlx::query(
             "UPDATE runtime_settings SET value=$1,version=version+1 WHERE name=$2 AND version=$3",

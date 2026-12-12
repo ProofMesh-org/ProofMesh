@@ -275,6 +275,22 @@ async fn exercise(config: PgPoolConfig) {
     }
 
     use pm_data::goldbach_receipt::reopen_for_manual_retry;
+    for (field, value) in [
+        ("submission_id", json!("already-recorded")),
+        ("head", json!("other")),
+        ("outbox_uuid", json!("different")),
+        ("updated", json!(105.)),
+    ] {
+        let mut conflict = jobs.clone();
+        conflict["jobs"]["L-demo"][field] = value;
+        save("goldbach_gateway_jobs", &conflict).await.unwrap();
+        let before = snapshot().await.unwrap();
+        assert!(reopen_for_manual_retry(&pool, KEY, before[1].1, 101.)
+            .await
+            .is_err());
+        assert_eq!(snapshot().await.unwrap(), before);
+    }
+    save("goldbach_gateway_jobs", &jobs).await.unwrap();
     let dead = snapshot().await.unwrap();
     let version = dead[1].1;
     let (one, two) = tokio::join!(
