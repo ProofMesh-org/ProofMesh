@@ -29,9 +29,8 @@ fn assert_failure(outcome: ProbeOutcome, expected: ExecutionClass, message: &str
     assert_eq!(diagnostic, message);
 }
 
-fn failure_matrix(dir: &Path, run: impl Fn(&LeanProbe<'_>, Limits, &AtomicBool) -> ProbeOutcome) {
-    use ExecutionClass::{EnvFault, ResourceLimit, Transport};
-    let probe = LeanProbe {
+fn fixture_probe(dir: &Path) -> LeanProbe<'_> {
+    LeanProbe {
         lean: Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/probe-failures.sh"
@@ -41,7 +40,12 @@ fn failure_matrix(dir: &Path, run: impl Fn(&LeanProbe<'_>, Limits, &AtomicBool) 
         declaration: "goal",
         memory_mb: 512,
         threads: 1,
-    };
+    }
+}
+
+fn failure_matrix(dir: &Path, run: impl Fn(&LeanProbe<'_>, Limits, &AtomicBool) -> ProbeOutcome) {
+    use ExecutionClass::{EnvFault, ResourceLimit, Transport};
+    let probe = fixture_probe(dir);
     let not_cancelled = AtomicBool::new(false);
 
     // A missing executable and a directory used as an executable both fail at spawn.
@@ -121,6 +125,57 @@ fn failure_matrix(dir: &Path, run: impl Fn(&LeanProbe<'_>, Limits, &AtomicBool) 
 fn trusted_probe_failure_classes() {
     let dir = tempfile::tempdir().unwrap();
     failure_matrix(dir.path(), run_trusted_probe);
+}
+
+#[test]
+fn concurrent_probe_cancellation_is_isolated_and_reusable() {
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let flags = [AtomicBool::new(false), AtomicBool::new(false)];
+    for dir in &dirs {
+        fs::write(dir.path().join("busy"), b"").unwrap();
+    }
+
+    thread::scope(|scope| {
+        let [first, second] = [0usize, 1].map(|i| {
+            let dir = dirs[i].path();
+            let cancel = &flags[i];
+            scope.spawn(move || {
+                let probe = fixture_probe(dir);
+                let run = || {
+                    let outcome = run_trusted_probe(&probe, LIMITS, cancel);
+                    // Inspect only this dedicated thread's children, including zombies.
+                    let children = fs::read_to_string("/proc/thread-self/children").unwrap();
+                    assert!(children.trim().is_empty(), "unreaped children: {children}");
+                    outcome
+                };
+                assert_failure(run(), ExecutionClass::Transport, "probe cancelled");
+                assert!(cancel.load(Ordering::Acquire), "unexpected cancellation");
+
+                fs::remove_file(dir.join("busy")).unwrap();
+                cancel.store(false, Ordering::Release);
+                let reused = run();
+                assert!(matches!(reused, ProbeOutcome::Checked), "{reused:?}");
+            })
+        });
+
+        let ready = || dirs.iter().all(|d| d.path().join("started").is_file());
+        let deadline = Instant::now() + LIMITS.timeout / 2;
+        while !ready() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let both_started = ready();
+
+        // Let the first probe complete its retry while the second is still busy.
+        flags[0].store(true, Ordering::Release);
+        let first_result = first.join();
+        let sibling_running = !second.is_finished();
+        flags[1].store(true, Ordering::Release);
+        let second_result = second.join();
+        first_result.unwrap();
+        second_result.unwrap();
+        assert!(both_started, "probes did not overlap");
+        assert!(sibling_running, "second probe stopped before cancellation");
+    });
 }
 
 #[test]
