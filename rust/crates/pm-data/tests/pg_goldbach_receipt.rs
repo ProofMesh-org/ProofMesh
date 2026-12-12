@@ -84,6 +84,13 @@ async fn exercise(config: PgPoolConfig) {
     outbox["entries"][KEY]["remote_ref"] = json!("new");
     save("goldbach_outbox", &outbox).await.unwrap();
     let old = snapshot().await.unwrap();
+    assert_eq!(
+        pm_data::goldbach_receipt::preview(&pool, KEY, 3., None)
+            .await
+            .unwrap(),
+        Recovery::Recorded
+    );
+    assert_eq!(old, snapshot().await.unwrap());
     sqlx::query("ALTER TABLE runtime_settings ADD CONSTRAINT stop_recovery CHECK (name<>'goldbach_outbox' OR value NOT LIKE '%RECONCILED%')").execute(db).await.unwrap();
     assert!(recover_local(&pool, KEY, 3.).await.is_err());
     assert_eq!(old, snapshot().await.unwrap());
