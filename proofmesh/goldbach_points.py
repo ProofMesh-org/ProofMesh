@@ -186,6 +186,23 @@ def update_user(conn, uid, *, report=None, batch=None, award=0):
     save_setting(conn, key, version, record)
 
 
+def distribution_awards(reply, members, previous):
+    """Only a complete posted receipt or explicit revocation changes the local balance."""
+    if not isinstance(reply, dict):
+        raise ValueError("invalid distribution receipt")
+    state = reply.get("state")
+    awards = reply.get("awards")
+    if state == "pending" and "awards" not in reply:
+        return previous
+    if state == "no_credit" and awards == {}:
+        return {}
+    expected = {str(uid) for uid, _, _ in members}
+    if (state != "posted" or not isinstance(awards, dict) or set(awards) != expected
+            or any(type(value) is not int or value < 0 for value in awards.values())):
+        raise ValueError("invalid distribution receipt")
+    return awards
+
+
 def distribute(db, client, key, data, version, now):
     if "nodes" in data:
         proc = subprocess.run(
@@ -199,6 +216,8 @@ def distribute(db, client, key, data, version, now):
         data["request"].update(total=sum(weights.values()), members=[])
         data["unbound"] = dict(weights)
     request = data["request"]
+    previous = data.get("paid", {})
+    current = previous
     if not request["total"]:
         data["state"] = "no_weight"
     else:
@@ -220,6 +239,7 @@ def distribute(db, client, key, data, version, now):
             save_setting(conn, key, version, data)
             version += 1
         result = client.post("distributions", request)
+        current = distribution_awards(result, request["members"], previous)
         data["state"] = result["state"]
         # Poll unsettled pools only. Check late bindings hourly and past credits daily.
         interval = 3600 if data["unbound"] else 86400
@@ -227,8 +247,6 @@ def distribute(db, client, key, data, version, now):
         data.pop("failures", None)
         data["receipt"] = result
     with db.transaction() as conn:
-        current = data.get("receipt", {}).get("awards", {})
-        previous = data.get("paid", {})
         for uid in current.keys() | previous.keys():
             delta = current.get(uid, 0) - previous.get(uid, 0)
             if delta:
