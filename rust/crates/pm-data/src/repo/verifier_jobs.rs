@@ -23,6 +23,20 @@ fn replica_voter_id(member_id: Option<&str>, worker_id: &str) -> String {
         .unwrap_or_else(|| format!("worker:{worker_id}"))
 }
 
+async fn lock_claim_slot(
+    db: &mut PgConnection,
+    worker_id: &str,
+    instance: Option<&str>,
+    now: f64,
+) -> Result<bool, DataError> {
+    if !lock_claim_instance(db, worker_id, instance).await? {
+        return Ok(false);
+    }
+    // A separate statement sees the leases committed by a concurrent claimant
+    // while we waited for the worker row lock.
+    capacity::has_slot(db, worker_id, now).await
+}
+
 #[async_trait]
 pub trait VerifierQueueRepository: Send + Sync {
     async fn claim_verification_job(
@@ -76,7 +90,7 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+        if !lock_claim_slot(&mut tx, &req.worker_id, req.instance_id.as_deref(), req.now).await? {
             return Ok(None);
         }
         let expires_at = req.now + req.lease_ttl_seconds;
@@ -367,7 +381,7 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimCertificateJobRequest,
     ) -> Result<Option<ClaimedCertificateJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+        if !lock_claim_slot(&mut tx, &req.worker_id, req.instance_id.as_deref(), req.now).await? {
             return Ok(None);
         }
         let expires_at = req.now + req.lease_ttl_seconds;
@@ -523,7 +537,7 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimModuleBuildJobRequest,
     ) -> Result<Option<ClaimedModuleBuildJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+        if !lock_claim_slot(&mut tx, &req.worker_id, req.instance_id.as_deref(), req.now).await? {
             return Ok(None);
         }
         let expires_at = req.now + req.lease_ttl_seconds;

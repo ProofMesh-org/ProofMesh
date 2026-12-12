@@ -392,3 +392,119 @@ async fn mock_quorum_waits_for_distinct_replica_votes() {
     });
     assert_eq!(repo.active_jobs("q-worker-2"), Some(0));
 }
+
+#[tokio::test]
+async fn mock_queue_shares_one_worker_slot_across_all_job_kinds() {
+    let repo = MockQueueRepo::new();
+    repo.seed(|s| {
+        s.workers.insert(
+            "shared-worker".into(),
+            MockWorkerSlot {
+                max_concurrency: 1,
+                active_jobs: 0,
+                last_heartbeat_at: 100.0,
+            },
+        );
+        s.verification_jobs.push(MockVerificationJob {
+            job_id: "capacity-verification".into(),
+            created_at: 100.0,
+            ..Default::default()
+        });
+        s.certificate_jobs.push(MockCertificateJob {
+            task_id: "capacity-certificate".into(),
+            baseline_id: "base-cap".into(),
+            created_at: 100.0,
+            ..Default::default()
+        });
+        s.module_build_jobs.push(MockModuleBuildJob {
+            build_key: "capacity-build".into(),
+            module: "Lib.Capacity".into(),
+            baseline_id: Some("base-cap".into()),
+            created_at: 100.0,
+            ..Default::default()
+        });
+    });
+
+    let verification = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            worker_id: "shared-worker".into(),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("empty worker slot should admit a verification job");
+    let certificate_request = ClaimCertificateJobRequest {
+        worker_id: "shared-worker".into(),
+        worker_member_id: "ada".into(),
+        worker_admission: "adm".into(),
+        baseline_id: "base-cap".into(),
+        lease_ttl_seconds: 60.0,
+        now: 202.0,
+        ..Default::default()
+    };
+    let build_request = ClaimModuleBuildJobRequest {
+        worker_id: "shared-worker".into(),
+        backend: "lean".into(),
+        baseline_id: Some("base-cap".into()),
+        lease_ttl_seconds: 60.0,
+        now: 204.0,
+        ..Default::default()
+    };
+    assert!(repo
+        .claim_certificate_job(&certificate_request)
+        .await
+        .unwrap()
+        .is_none());
+    repo.seed(|q| q.workers.get_mut("shared-worker").unwrap().active_jobs = 0);
+    assert!(repo
+        .claim_module_build_job(&build_request)
+        .await
+        .unwrap()
+        .is_none());
+
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: verification.job_id,
+        worker_id: verification.worker_id,
+        lease_epoch: verification.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Done,
+        result_json: Some("{\"ok\":true}".into()),
+        completion_digest: None,
+        execution_class: None,
+        retryable: None,
+        counts_toward_job_outcome: None,
+        now: 201.0,
+    })
+    .await
+    .unwrap();
+    let certificate = repo
+        .claim_certificate_job(&certificate_request)
+        .await
+        .unwrap()
+        .expect("released slot should admit the certificate job");
+    repo.seed(|q| q.workers.get_mut("shared-worker").unwrap().active_jobs = 0);
+    assert!(repo
+        .claim_module_build_job(&build_request)
+        .await
+        .unwrap()
+        .is_none());
+    repo.complete_certificate_job(&CompleteCertificateJobRequest {
+        task_id: certificate.task_id,
+        worker_id: certificate.worker_id,
+        lease_epoch: certificate.lease_epoch,
+        merge_version: certificate.merge_version,
+        admission_token_hash: "adm".into(),
+        outcome: CertificateJobOutcome::Failed(Some("synthetic".into())),
+        now: 203.0,
+    })
+    .await
+    .unwrap();
+    assert!(repo
+        .claim_module_build_job(&build_request)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(repo.active_jobs("shared-worker"), Some(1));
+}
