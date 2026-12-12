@@ -104,7 +104,7 @@ ok, execution_class, duration_ms, local_environment_id, lean_version, reported_t
 
 Host 侧对同一份测量做**精确字段匹配**。因此 Host 与 Worker 必须来自同一条发布线：Rust `pm-host`（3.0.0 起的发布线，含 `dev`）实现了这套协议与字段集；2.14.0 的 Python Host 仍只接受 `{ok, execution_class, duration_ms, image_id, lean_version}`，并按 `worker_version` 的 semver 判定 Lean 作业资格，会拒绝 `participant-v1`。
 
-不要用 `/api/health` 的 `version` 判断发布线——Rust Host 为兼容仍上报 `2.14.0`。看 `component`：值为 `pm-host` 表示 Rust Host；不是 `pm-host` 时按旧 Python Host 处理。拿不准就问 Host 管理员实际部署的是哪条线。
+`/api/health` 的 `version` 随构建变化。例如 `dev@66bb00f` 返回 `2.14.0`，而 `v3.0.0` 返回 `3.0.0`。请核对 `component` 为 `pm-host`，并确认 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`。仅凭健康检查无法确认验证请求由哪个上游处理。
 
 旧 Python Host 上会出现两种拒绝，按顺序出现：
 
@@ -115,12 +115,18 @@ Host 侧对同一份测量做**精确字段匹配**。因此 Host 与 Worker 必
 
 升级和回滚都要 Host 与 Worker 同步：自检字段是双向精确匹配，新 Host 配旧 Worker（或反过来）会在心跳阶段失败。回滚 Host 时同时换回对应发布线的镜像，不要把 `participant-v1` 留在旧 Host 上。
 
-发布 `participant-v1` 前，建议对目标 Host 做一次最小冒烟，失败即阻止发布：
+发布前在与目标环境同版本、同路由配置的隔离预发 Host 做以下检查。使用专用测试成员、验证设备和合成任务。任何一项未通过都应停止更新稳定别名。当前自动发布流程没有人工暂停点，须在触发发布前完成独立候选测试，或在发布流水线中将更新别名放到测试通过之后。
 
-1. `curl -fsS https://<团队 Host>/api/health`，确认 `component` 为 `pm-host`；
-2. 用测试 `--worker-id` 启动一个 `participant-v1` 容器，确认心跳不再返回上面的 400；
-3. 观察 Worker 日志里的 `jobs/claim` 请求，确认没有 `v2.10.0 or newer worker` 的 400；
-4. 清理测试 Worker 记录。
+1. 将 `PROOFMESH_URL` 设为预发 HTTPS 根地址，`MEMBER_TOKEN` 使用已登录测试成员的令牌。关闭 shell 跟踪。预期 HTTP 200，JSON 中 `ok` 为 `true` 且 `component` 为 `pm-host`。匿名请求返回 401。
+
+   ```sh
+   curl -fsS -H "Authorization: Bearer ${MEMBER_TOKEN:?}" "${PROOFMESH_URL:?}/api/health" \
+     | jq -e '.ok == true and .component == "pm-host"'
+   ```
+
+2. 从本次构建记录取得每个目标架构的候选 digest。沿用上面的设备令牌文件挂载和启动参数，镜像改为 `ghcr.io/proofmesh-org/proofmesh-verifier@sha256:<本次候选的64位十六进制摘要>`，为每个实例分配新的测试 `--worker-id`。保持自检开启，核对 Host 已确认该实例的自检结果。
+3. 为测试成员准备一个已知 ID 的合成 L1 草稿任务。核对 `jobs/claim` 返回该作业，Host 记录中的领取者与测试 Worker 一致。空队列或只有启动日志均不能通过验收。
+4. 待测试租约结束，清理隔离测试环境。记录 Host 提交、候选 digest、自检及测试作业 ID。更新稳定别名前逐架构比对待发布摘要与测试记录，若发生重建则重测。
 
 ### 准入与信任前提
 
