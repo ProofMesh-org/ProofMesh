@@ -154,10 +154,12 @@ mod tests {
         let t = Toolchain::resolve(Some("other/lean:v4.36.0"), Some("4.38.0-rc1"));
         assert_eq!(t.source, Source::Environment);
         assert_eq!(t.ignored, Some(Source::Config));
+        let home = std::env::current_dir().unwrap().join("test-home");
         assert_eq!(
-            t.bin(Path::new("/test")).unwrap(),
-            Path::new("/test/.elan/toolchains/leanprover--lean4---v4.38.0-rc1/bin")
+            t.bin(&home).unwrap(),
+            home.join(".elan/toolchains/leanprover--lean4---v4.38.0-rc1/bin")
         );
+        assert!(t.bin(Path::new("relative-home")).is_none());
         for s in [
             "4.36.0",
             "v4.36.0",
