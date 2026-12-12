@@ -1,13 +1,13 @@
 # Goldbach 同步进度与恢复（#496）
 
-当前提供 Rust 库和隔离测试，定时任务仍由原调度器执行。保留相同的 `runtime_settings` v1 文档和乐观锁版本。已支持已有任务的目录复核，生产切换前仍需完成补缺与完整对照演练。
+当前提供 Rust 库、Unix 单轮命令和隔离测试，定时任务仍由原调度器执行。保留相同的 `runtime_settings` v1 文档和乐观锁版本。已支持已有任务的目录复核，生产切换前仍需完成补缺与完整对照演练。
 
 | 持久键 | 用途 |
 | --- | --- |
 | `goldbach_host_sync_state` | Host 全量和优先轮次的水位、计数及限流截止时间 |
 | `goldbach_gateway_sync_state` | Gateway 独立水位、计数及限流。Host 限流不会阻止它运行 |
 | `goldbach_sync_state` | 历史共享记录，保留原值，两个新读者均不使用 |
-| `goldbach_gateway_catalogue` | 现有 Gateway 的题目、首次发现时间和公开详情。当前 Rust 读取器不覆盖此文档 |
+| `goldbach_gateway_catalogue` | 现有 Gateway 的题目、首次发现时间和公开详情。Gateway 复核完成后与独立进度同事务更新 |
 | `goldbach_outbox` | 外部提交记录。调度和分页代码不执行提交或重试 |
 
 `last_full_sync_at`、`last_priority_sync_at` 和 `retry_after` 是 Unix 秒。`full_sync_runs` 与 `priority_sync_runs` 分别累计完成轮次，`priority_checks` 只累计优先检查。`grace_period_pauses`、`fast_retirements` 和 `rate_limit_deferrals` 累计暂停、退役和限流。未知文档版本拒绝写入。两层都到期时先全量，默认对照间隔为 300 和 15 秒。截止时间前拒绝完成，重复限流取更晚时间。与旧实现相比，拒绝水位倒退；限流中的半次扫描不标记完成。
@@ -90,3 +90,39 @@ PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml 
 ```
 
 测试使用本地替身。这里没有启用生产网络适配器或定时任务。
+
+## Unix Host 单轮命令
+
+从仓库根目录构建 `cargo build --locked --manifest-path rust/Cargo.toml -p pm-host`。以下命令只适用于已迁移的独立 PG16 模式。通过受控环境设置 `PROOFMESH_DATABASE_URL`、`PROOFMESH_RUST_PG_SCHEMA` 和可信 CLI 可执行文件的绝对路径 `GOLDBACH_CLI`。命令要求显式模式，不回落到 public。CLI 必须能在自己的目录中以 `catalogue-status --problem goldbach` 输出 JSON，使用与详情请求一致的 `GOLDBACH_SITE`，默认 `https://www.goldbach.tech`。目录输出和错误合计限制 16 MiB、120 秒，单条详情限制 1 MiB、30 秒，不跟随重定向。HTTP 仅用于数字回环测试。
+
+```sh
+rust/target/debug/pm-host --sync-goldbach "$GOLDBACH_CLI"
+# 只在独立演练库或已获准的单写者窗口执行下一行
+rust/target/debug/pm-host --sync-goldbach "$GOLDBACH_CLI" --apply
+```
+
+预览读取到期轮次和上游数据，输出候选 ID 与缺失 ID，不写数据库。应用时重新读取，锁定并复核冻结契约，旧预览不构成写入授权。每次启动最多提交一个轮次。可由单个外部定时器每 15 秒调用一次，禁止与旧写入者同时运行。先全量后优先，优先每次最多 32 项。全量读取暂时不可用时允许已到期的优先检查独立提交，输出 `full_read_failed` 并以非零退出，不能将其算作全量成功。详情 HTTP 429 按 Retry-After 秒数或日期退避，无法解析时默认 60 秒。限流期间不请求上游。与旧实现不同，部分详情失败不推进对应轮次。此命令仅复核已有任务。`missing` 仅供后续经过认证的选择性补缺使用，命令不认领、不派发、不提交。
+
+在切换前后使用同一受控 psql 服务配置和目标模式，保存下面的查询结果与单轮 JSON 日志。用已提交的 `operation_id` 中的版本号核对 Host 水位，再按 `checked` 中任务 ID 和轮次时间核对状态、历史记录。无状态变化的检查可能没有新增笔记。
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -v schema="$PROOFMESH_RUST_PG_SCHEMA" <<'SQL'
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL search_path TO :"schema";
+SELECT name, version, value::jsonb FROM runtime_settings
+WHERE name IN ('goldbach_host_sync_state','goldbach_host_priority_rotation','goldbach_gateway_sync_state') ORDER BY name;
+SELECT t.task_id,t.status,t.dispatch_enabled,n.kind,n.created_at
+FROM tasks t LEFT JOIN task_notes n ON n.task_id=t.task_id AND n.author_role='host'
+AND n.kind IN ('goldbach_created','goldbach_retired_from','goldbach_grace_period','goldbach_reopened')
+WHERE t.task_id LIKE 'L-%' ORDER BY t.task_id,n.created_at;
+COMMIT;
+SQL
+```
+
+若有差异，暂停新定时器并等待当前进程退出，按上面的 SQL 复核后，在原有环境中只恢复旧的单实例入口 `python -m proofmesh.goldbach_sync --config "$SYNC_CONFIG" --mode two-tier --interval 300 --priority-interval 15`。不要恢复旧水位覆盖已提交的业务状态。调度器回退不撤销已经完成的任务变更。
+
+隔离复验用 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --test host_sync --test gateway_scan`。合成 CLI 与回环响应覆盖并发全量、优先回退、预览、429、进程重启、冻结命题冲突、退役和空闲轮次。实际部署、正式站点和生产定时器未在此测试中使用。
+
+### 同快照优先轮次对照
+
+在两个全新 PG16 模式创建相同的 `L-grace`、`L-solved`、`L-idle` 和对应的 OPEN 根节点。冻结目标均为 `Synthetic`、`True`，优先级依次为 60、60、1，设置相同的最近一次全量时间。用回环替身分别返回 `grace_period=true`、`proved=true`。先预览，确认数据库快照不变，再执行 Rust 应用，取输出 `at` 作为 Python `run_two_tier_tick` 的 `now`，用相同详情替身运行旧版。2026-12-12 实测两者检查的 ID 和顺序一致，任务状态依次为 `GOLDBACH_STANDBY`、`GOLDBACH_PROVED`、`ACTIVE`，节点状态、Host 笔记类型和完整同步进度文档（含版本）相同。此对照只涵盖合成优先轮次，不代表生产快照或所有选题与派发流程。

@@ -10,6 +10,8 @@ mod checkpoint_sink;
 mod config;
 mod fallback;
 mod migrate_cli;
+#[cfg(unix)]
+mod sync_cli;
 mod upload_recovery;
 mod wiring;
 
@@ -63,6 +65,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 async fn run_async() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1);
     let mut args = args.peekable();
+    #[cfg(unix)]
+    if args.peek().is_some_and(|arg| arg == "--sync-goldbach") {
+        args.next();
+        return sync_cli::run(args.collect()).await;
+    }
     if args.peek().is_some_and(|arg| arg == "--reconcile-upload") {
         args.next();
         return upload_recovery::run(args.collect()).await;

@@ -69,12 +69,18 @@ impl PgPoolConfig {
         }
         Ok(())
     }
-    fn options(&self) -> Result<(PgPoolOptions, PgConnectOptions), DataError> {
+    fn options(&self, isolated: bool) -> Result<(PgPoolOptions, PgConnectOptions), DataError> {
         self.validate()?;
-        let schema = self
-            .schema
-            .as_ref()
-            .map(|s| (s.clone(), format!("\"{s}\", public")));
+        let schema = self.schema.as_ref().map(|s| {
+            (
+                s.clone(),
+                if isolated {
+                    format!("\"{s}\"")
+                } else {
+                    format!("\"{s}\", public")
+                },
+            )
+        });
         let timeout = self
             .statement_timeout
             .map(|d| d.as_nanos().div_ceil(1_000_000).to_string());
@@ -154,7 +160,7 @@ pub struct PgPoolHandle(PgPool);
 impl PgPoolHandle {
     pub async fn connect(config: &PgPoolConfig) -> Result<Self, DataError> {
         let started = Instant::now();
-        let (pool, opts) = config.options()?;
+        let (pool, opts) = config.options(false)?;
         let res = pool.connect_with(opts).await;
         emit_pool_init_checkpoint(
             config,
@@ -164,9 +170,17 @@ impl PgPoolHandle {
         );
         Ok(Self(res?))
     }
+    /// An explicit tenant schema with no fallback to public for scheduled writes.
+    pub async fn connect_isolated(config: &PgPoolConfig) -> Result<Self, DataError> {
+        if config.schema.is_none() {
+            return Err(DataError::Query("explicit schema required".into()));
+        }
+        let (pool, opts) = config.options(true)?;
+        Ok(Self(pool.connect_with(opts).await?))
+    }
     pub fn connect_lazy(config: &PgPoolConfig) -> Result<Self, DataError> {
         let started = Instant::now();
-        let (pool, opts) = config.options()?;
+        let (pool, opts) = config.options(false)?;
         let handle = Self(pool.connect_lazy_with(opts));
         emit_pool_init_checkpoint(
             config,

@@ -61,6 +61,17 @@ impl Scan {
         }
         Ok(Self(checkpoint))
     }
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.0
+    }
+    pub async fn defer(self, pool: &PgPoolHandle, until: f64) -> Result<Checkpoint, DataError> {
+        self.0
+            .commit(
+                pool.begin_read_write().await?,
+                Update::RateLimited { until },
+            )
+            .await
+    }
     pub async fn plan(self, pool: &PgPoolHandle, catalogue: &Value) -> Result<Plan, DataError> {
         let mut entries = BTreeMap::new();
         for row in catalogue["gaps"].as_array().ok_or_else(invalid)? {

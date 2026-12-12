@@ -131,6 +131,9 @@ pub struct Batch {
     rotation: Option<String>,
 }
 impl Batch {
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.checkpoint
+    }
     pub fn ids(&self) -> &[String] {
         &self.ids
     }

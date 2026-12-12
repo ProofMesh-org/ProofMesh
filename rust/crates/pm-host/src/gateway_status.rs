@@ -62,6 +62,39 @@ pub fn read_status(
     directory: &Path,
     timeout: Duration,
 ) -> Result<Value, StatusError> {
+    let bytes = read_command(
+        executable,
+        directory,
+        timeout,
+        &["status", "--json"],
+        MAX_OUTPUT_BYTES,
+        None,
+    )?;
+    parse_status(&bytes)
+}
+
+/// Only invoke the trusted CLI's public, read-only Goldbach listing command.
+pub(crate) fn read_catalogue(executable: &Path, site: &str) -> Result<Value, StatusError> {
+    let directory = executable.parent().ok_or(StatusError::InvalidInput)?;
+    let bytes = read_command(
+        executable,
+        directory,
+        Duration::from_secs(120),
+        &["catalogue-status", "--problem", "goldbach"],
+        16 * 1024 * 1024,
+        Some(site),
+    )?;
+    serde_json::from_slice(&bytes).map_err(|_| StatusError::InvalidJson)
+}
+
+fn read_command(
+    executable: &Path,
+    directory: &Path,
+    timeout: Duration,
+    args: &[&str],
+    budget: usize,
+    site: Option<&str>,
+) -> Result<Vec<u8>, StatusError> {
     if !executable.is_absolute()
         || !directory.is_absolute()
         || timeout.is_zero()
@@ -73,10 +106,30 @@ pub fn read_status(
     let (stdout, out) = pipe()?;
     let (stderr, err) = pipe()?;
     time_left(deadline)?;
-    let child = Command::new(executable)
-        .args(["status", "--json"])
+    let mut command = Command::new(executable);
+    command.env_clear();
+    if let Some(site) = site {
+        command.env("GOLDBACH_SITE", site);
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    let child = command
+        .args(args)
         .current_dir(directory)
-        .env_clear()
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -84,15 +137,15 @@ pub fn read_status(
         .spawn()
         .map_err(|_| StatusError::Spawn)?;
 
-    let output = capture([stdout, stderr], deadline);
+    // Release the parent copies of the pipe writers before waiting for EOF.
+    drop(command);
+    let output = capture([stdout, stderr], deadline, budget);
     // Always stop helpers and reap the leader, including on overflow or I/O failure.
     let exit = finish(child, deadline, output.is_err());
     let bytes = output?;
     time_left(deadline)?;
     exit?;
-    let result = parse_status(&bytes);
-    time_left(deadline)?;
-    result
+    Ok(bytes)
 }
 
 fn time_left(deadline: Instant) -> Result<Duration, StatusError> {
@@ -111,14 +164,17 @@ fn pipe() -> Result<(PipeReader, PipeWriter), StatusError> {
     Ok((reader, writer))
 }
 
-fn capture(mut streams: [PipeReader; 2], deadline: Instant) -> Result<Vec<u8>, StatusError> {
+fn capture(
+    mut streams: [PipeReader; 2],
+    deadline: Instant,
+    mut remaining: usize,
+) -> Result<Vec<u8>, StatusError> {
     let mut fds = streams.each_ref().map(|stream| libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     });
     let mut bytes = Vec::new();
-    let mut remaining = MAX_OUTPUT_BYTES;
     let mut chunk = [0; 8192];
     while fds.iter().any(|fd| fd.fd >= 0) {
         let left = time_left(deadline)?;
@@ -241,8 +297,8 @@ fn parse_status(bytes: &[u8]) -> Result<Value, StatusError> {
 mod tests {
     use super::*;
     use std::{
-        fs::{self, DirBuilder, Permissions},
-        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        fs::{self, DirBuilder},
+        os::unix::fs::{symlink, DirBuilderExt},
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
@@ -265,8 +321,15 @@ mod tests {
             ));
             DirBuilder::new().mode(0o700).create(&directory).unwrap();
             let executable = directory.join("simulated cli;literal");
-            fs::write(&executable, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-            fs::set_permissions(&executable, Permissions::from_mode(0o700)).unwrap();
+            fs::write(directory.join("scenario.sh"), format!("{script}\n")).unwrap();
+            symlink(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/status-runner.sh"
+                ),
+                &executable,
+            )
+            .unwrap();
             Self {
                 executable,
                 directory,
