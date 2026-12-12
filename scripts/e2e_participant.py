@@ -1,0 +1,208 @@
+"""Run the participant image against real pm-host, PostgreSQL 16 and Lean.
+
+Linux Docker bridge only. Start an isolated database, seed an authenticated
+account and an open public example, then exercise the normal device, MCP and
+queue routes. The legacy server provides device activation and job runners.
+"""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True).strip()
+
+
+def database(stack):
+    container = docker("run", "--rm", "-d", "-p", "127.0.0.1::5432",
+                       "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:16-alpine")
+    stack.callback(docker, "stop", "-t", "2", container)
+    for _ in range(60):
+        if subprocess.run(["docker", "exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
+                          stdout=subprocess.DEVNULL).returncode == 0:
+            return "postgresql://postgres@" + docker("port", container, "5432/tcp") + "/postgres"
+        time.sleep(1)
+    raise RuntimeError("PostgreSQL did not start")
+
+
+def request(url, path, token=None, body=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = json.dumps(body).encode() if body is not None else None
+    with urlopen(Request(url + path, data=data, headers=headers), timeout=40) as response:
+        return json.load(response)
+
+
+def exercise(url, token, db, proxy):
+    def rpc(method, **params):
+        message = dict(jsonrpc="2.0", id=1, method=method, params=params)
+        if proxy is None:
+            return request(url, "/mcp", token, message)["result"]
+        print(json.dumps(message), file=proxy.stdin, flush=True)
+        for line in proxy.stdout:
+            reply = json.loads(line)
+            if reply.get("id") == 1:
+                return reply["result"]
+        raise RuntimeError("Client proxy closed")
+
+    def call(tool, **arguments):
+        result = rpc("tools/call", name=tool, arguments=arguments)
+        assert not result.get("isError"), (tool, result["content"][0]["text"][:200])
+        return json.loads(result["content"][0]["text"])
+
+    with db.transaction(write=False) as conn:
+        worker = conn.execute("SELECT * FROM verifier_workers WHERE member_id='member'").fetchone()
+        assert worker["trusted"] == 0 and worker["backend"] == "lean"
+        checks = json.loads(worker["selfcheck_state"])
+        assert all(checks[k]["ok"] for k in ("L1", "L1_MATHLIB"))
+    print("Host accepted L1 and L1_MATHLIB", flush=True)
+    rpc("initialize")
+    tools = {tool["name"] for tool in rpc("tools/list")["tools"]}
+    assert {"claim_next_node", "verify_draft", "get_verification_job", "save_checkpoint"} <= tools
+    print("MCP initialized via", "client.pyz stdio" if proxy else "HTTP", flush=True)
+    claim = call("claim_next_node", agent_id="member", model_id="gpt-6.2-sol",
+                 harness="codex", task_ids=["even_sum_bound"])
+    assert claim.get("node_id") == "demo_root", claim.get("reason")
+    common = dict(node_id="demo_root", agent_id="member", lease_epoch=claim["lease_epoch"])
+    for proof, expected in [("by exact Nat.le_refl 99", False), ("by decide", True)]:
+        sid = secrets.token_hex(12)
+        receipt = call("verify_draft", **common, proof_body=proof, submission_id=sid)
+        print("Submitted", receipt["status"], flush=True)
+        for _ in range(240):
+            if receipt.get("status") in ("DONE", "FAILED"):
+                break
+            time.sleep(1)
+            receipt = call("get_verification_job", job_id=receipt["job_id"])
+        with db.transaction(write=False) as conn:
+            job = conn.execute("SELECT * FROM verification_jobs WHERE submission_id=?", (sid,)).fetchone()
+            if not job:
+                raise AssertionError(("No verifier job", receipt["status"], (receipt.get("result") or {}).get("errors")))
+            print("Worker receipt", job["status"], job["execution_class"], flush=True)
+            assert job["worker_id"] == worker["worker_id"]
+            assert job["backend"] == "lean" and job["trust_tier"] == "DRAFT"
+            assert job["worker_member_id"] == "member" and job["requires_mathlib"]
+            result = json.loads(job["result_json"])
+            assert result["compiler_checked"] and result["ok"] is expected
+            if not expected:
+                assert job["execution_class"] == "LEAN_DIAG"
+            public = receipt["result"]
+            print("verify_draft", receipt["status"], public.get("execution_class"), flush=True)
+            assert public["ok"] is expected and public["compiler_checked"]
+            assert receipt["status"] == job["status"]
+            assert public.get("execution_class") == job["execution_class"]
+    call("save_checkpoint", **common, release=True, note="Integration test", submission_id=secrets.token_hex(12))
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM nodes WHERE node_id='demo_root'").fetchone()[0] == "OPEN"
+    print("Lease released", flush=True)
+
+
+def run(args, stack):
+    sys.path.insert(0, str(args.fallback.resolve()))
+    from proofmesh import server
+    from proofmesh.invites import digest
+
+    gateway = docker("network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}")
+    with socket.socket() as sock:
+        sock.bind((gateway, 0))
+        bind = f"{gateway}:{sock.getsockname()[1]}"
+    origin = "http://" + bind
+    dsn = database(stack)
+    schema = "pm_e2e_" + secrets.token_hex(6)
+    opts = server.host_parser().parse_args(["--db", dsn, "--db-schema", schema, "--verifier-backend",
+                                           "lean", "--verifier-mode", "remote", "--no-public-dashboard"])
+    db = server.ProofMeshDB(dsn, opts.lease_ttl, schema=schema)
+    service = server.build_service(opts, db, server.host_parser(), {})
+    setup = "pm_setup_" + secrets.token_urlsafe(32)
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(?,?,?,?,?)",
+                     (456, "local", "member", json.dumps(["prover", "verifier"]), time.time()))
+        conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)", (digest(setup), 456, "local", time.time()+900))
+        conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,allowed_imports)
+            VALUES ('even_sum_bound','Conjectures.Demo.EvenSumBound','2 + 2 ≤ 8','["Mathlib.Data.Nat.Prime.Basic"]','lean','["Mathlib.Data.Nat.Prime.Basic"]')""")
+        conn.execute("""INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('even_sum_bound','demo_root','OPEN','2 + 2 ≤ 8','["Mathlib.Data.Nat.Prime.Basic"]')""")
+
+    # Supply ephemeral App settings to enable session validation. No OAuth request is sent.
+    os.environ.update(PROOFMESH_GITHUB_CLIENT_ID=secrets.token_hex(10),
+                      PROOFMESH_GITHUB_CLIENT_SECRET=secrets.token_hex(24))
+    server.ProofMeshHTTPServer.max_reconcile_interval = 2
+    srv = stack.enter_context(server.ProofMeshHTTPServer(
+        ("127.0.0.1", 0), service, secrets.token_urlsafe(32), {}, False, 2, origin="https://localhost"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    stack.callback(srv.shutdown)
+    env = dict(os.environ, PROOFMESH_DATABASE_URL=dsn, PROOFMESH_RUST_BIND=bind,
+               PROOFMESH_RUST_ALLOW_PUBLIC_BIND="1", PROOFMESH_RUST_PG_SCHEMA=schema,
+               PROOFMESH_RUST_HOST_TOKEN=secrets.token_urlsafe(32), PROOFMESH_RUST_GITHUB_LOGIN="1",
+               PROOFMESH_RUST_GITHUB_ENFORCED="1", PROOFMESH_RUST_ROUTES="health,runtime,tasks,mcp,verifiers",
+               PROOFMESH_RUST_BACKEND="lean", PROOFMESH_RUST_L1_SANDBOX="remote",
+               PROOFMESH_FALLBACK_UPSTREAM=f"http://127.0.0.1:{srv.server_port}", RUST_LOG="error")
+    subprocess.run([args.host, "--migrate"], check=True, env=env)
+    host = stack.enter_context(subprocess.Popen([args.host], env=env))
+    stack.callback(host.terminate)
+    for _ in range(80):
+        if host.poll() is not None:
+            raise RuntimeError("pm-host exited")
+        try:
+            request(origin, "/api/runtime")
+            break
+        except OSError:
+            time.sleep(.25)
+    devices = [{"role": role, "name": "test"} for role in ("prover", "draft_verifier")]
+    issued = request(origin, "/auth/github/device/activate", setup, dict(devices=devices))
+    verifier = issued["draft_verifier"]["token"]
+    compose = ROOT / "deploy/verifier/compose.yml"
+    project = "pm-" + secrets.token_hex(8)
+    proxy = None
+    if args.client:
+        sys.path.insert(0, str(args.client.resolve()))
+        from proofmesh_client import device_login
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / project[3:] / "member"
+        root.mkdir(parents=True)
+        token = root / "draft_verifier.token"
+        device_login.atomic_write(token, verifier + "\n")
+        prover = root / "prover.token"
+        device_login.atomic_write(prover, issued["prover"]["token"] + "\n")
+        proxy = stack.enter_context(subprocess.Popen(
+            [sys.executable, "-I", args.client.resolve(), "mcp", "--url", origin + "/mcp", "--token-file", prover],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"))
+        stack.callback(proxy.terminate)
+        project += "-member"
+        compose = root / "compose.yml"
+    dc = ["docker", "compose", "-p", project, "-f", str(compose)]
+    environment = dict(os.environ, PROOFMESH_URL=origin, PROOFMESH_TOKEN=verifier)
+    stack.callback(subprocess.run, dc + ["down", "-t", "2"], env=environment)
+    try:
+        if args.client:
+            device_login.deploy(origin, token, False)
+        else:
+            subprocess.run(dc + ["up", "-d", "--wait", "--wait-timeout", "360"], env=environment, check=True)
+        exercise(origin, issued["prover"]["token"], db, proxy)
+    except Exception:
+        with db.transaction(write=False) as conn:
+            for row in conn.execute("SELECT selfcheck_result FROM verifier_workers"):
+                checks = json.loads(row["selfcheck_result"] or "{}")
+                print({k: (v.get("ok"), v.get("execution_class")) for k, v in checks.items()})
+        raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", type=Path, required=True)
+    parser.add_argument("--fallback", type=Path, required=True)
+    parser.add_argument("--client", type=Path)
+    with ExitStack() as resources:
+        run(parser.parse_args(), resources)

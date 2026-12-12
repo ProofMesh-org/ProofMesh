@@ -175,6 +175,11 @@ class VerifierWorker:
                                  toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
                                  allow_unsafe_host_env=False, compile_lock_path=compile_lock_path)
+        # The personal image supports Lean and Mathlib only. Do not advertise
+        # unrelated extension modules from the entire Lean toolchain.
+        self.participant = os.environ.get("PROOFMESH_PARTICIPANT") == "1"
+        if self.participant and not (only_own and sandbox_external and tier == "basic" and not admission):
+            raise ValueError("participant image requires --sandbox-external --only-own and basic tier")
         self._memory_pressure = MemoryPressure()
         limit = self.verifier.l1_memory_limit.lower()
         limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
@@ -402,6 +407,15 @@ class VerifierWorker:
                     LOG.warning("Could not sample worker hardware")
             return self._hardware_sample
 
+    def _heartbeat_inventory(self):
+        if not self.participant:
+            return local_inventory(self.verifier)
+        # Use Lake metadata and the installed Mathlib library. Host still
+        # challenges both compilers and validates the reported environment.
+        metadata = local_inventory(self.verifier, required_modules=())
+        library = Path(self.verifier.project_dir) / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+        return dict(metadata, mathlib_available=library.is_file())
+
     def _send_heartbeat(self, *, start_selfcheck=False):
         hb_started = time.monotonic()
         capabilities = {"kinds": self.kinds, "image_tier": self.tier, "only_own": self.only_own,
@@ -427,7 +441,7 @@ class VerifierWorker:
             capabilities["mock_static_imports"] = True
         else:
             try:
-                inventory = local_inventory(self.verifier)
+                inventory = self._heartbeat_inventory()
                 capabilities.update(inventory)
                 capabilities["local_environment_id"] = inventory_environment_id(inventory)
                 if self.tier == "heavy":
@@ -551,7 +565,15 @@ class VerifierWorker:
         # complete heartbeat. Direct installations need no readiness file.
         if os.environ.get("PROOFMESH_CONTAINER_READINESS") == "1":
             marker = Path("/tmp/proofmesh-heartbeat")
-            if self._selfcheck_retired or paged_stalled:
+            checked = self._selfcheck_result
+            ready = (not self.participant or (
+                checked and self._selfcheck_reported == checked["id"]
+                and {"L1", "L1_MATHLIB"} <= checked["checks"].keys()
+                and self._selfcheck_passed() and response.get("health_status") == "HEALTHY"
+                and (response.get("selfcheck_accepted") == checked["id"]
+                     or response.get("selfcheck_confirmed") == checked["id"])
+                and not self._dispatch_paused and not memory_pressure["paused"]))
+            if self._selfcheck_retired or paged_stalled or not ready:
                 marker.unlink(missing_ok=True)
             else:
                 marker.touch()
@@ -854,7 +876,8 @@ class VerifierWorker:
         # One inventory scan per round; every probe is stamped with the same identity.
         with self.verifier.workspace_reader():
             try:
-                identity = environment_identity(self.verifier)
+                identity = (inventory_environment_id(self._heartbeat_inventory()) if self.participant
+                            else environment_identity(self.verifier))
             except (OSError, ValueError, subprocess.SubprocessError):
                 identity = None
             checks = {path: self._check_compiler(path, environment, identity)

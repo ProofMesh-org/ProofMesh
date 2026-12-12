@@ -1,0 +1,93 @@
+name: Participant v3
+on:
+  pull_request:
+    paths:
+      - 'deploy/verifier/**'
+      - '.github/workflows/participant-v3.yml'
+      - 'scripts/e2e_participant.py'
+      - 'proofmesh/worker.py'
+      - 'proofmesh/verifier*.py'
+  push:
+    branches: [dev]
+    paths:
+      - 'deploy/verifier/**'
+      - '.github/workflows/participant-v3.yml'
+      - 'scripts/e2e_participant.py'
+permissions:
+  contents: read
+concurrency:
+  group: participant-v3-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
+          path: fallback
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python -m pip install 'psycopg[binary]>=3.2'
+      - run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
+      - name: Exercise real Lean, Mathlib, PostgreSQL and Rust Host
+        run: |
+          set -euo pipefail
+          image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
+          python scripts/build_worker.py --out "$RUNNER_TEMP/worker"
+          chmod 644 "$RUNNER_TEMP/worker/worker.pyz"
+          docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
+          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && runner.arch == 'X64'
+        with:
+          name: tested-worker
+          path: ${{ runner.temp }}/worker/worker.pyz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-worker
+          path: worker
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only the new participant channel
+        run: |
+          set -euo pipefail
+          image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
+          [[ "$image" =~ ^ghcr\.io/proofmesh-org/proofmesh-verifier:participant-v3\.[0-9]+\.[0-9]+$ ]]
+          if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+            echo "Existing tag left unchanged. Bump the image version for a new release."
+            exit 1
+          fi
+          docker buildx build --platform linux/amd64,linux/arm64 --network=none \
+            -f deploy/verifier/Dockerfile -t "$image" --push worker
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$image" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'

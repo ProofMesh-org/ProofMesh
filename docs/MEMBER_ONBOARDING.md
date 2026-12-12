@@ -9,10 +9,10 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 
 - 有 Docker Compose v2 时选择 Verifier，或只安装个人验证节点
   `curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- verifier`。
-  客户端用 GitHub 授权获取个人验证凭据，并调用本仓的
+  客户端用 GitHub 授权获取个人验证凭据，使用随 client.pyz 打包的
   [Compose 文件](../deploy/verifier/compose.yml)。首次启动需要下载含 Lean 和 Mathlib 的镜像。
   容器通过环境变量读取凭据。本机 Docker 管理员可以读取环境，不要分享 inspect 或 config 输出。
-  容器默认只接本人草稿。启动成功表示 Host 收到心跳，自检通过和可派单还需在 Web 节点列表核对。
+  容器默认只接本人草稿。只有 Host 接受 Lean 与 Mathlib 两项自检后才报告就绪。模型派单与任务进度可在 Web 查看。
 - 无 Docker 时，Linux 机器需具备可用的 bwrap、systemd 用户资源限制、匹配的 Lean 与 Mathlib。
   在受信任的 Engine 检出运行 `python3 scripts/build_worker.py --out dist`。
   设置 `PROOFMESH_LEAN_PROJECT` 和 `PROOFMESH_WORKER_PYZ` 为项目与 dist/worker.pyz 的绝对路径，
@@ -27,8 +27,12 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 验证心跳和任务领取均由支持 protocol_version 的 Host 处理。未接管的登录及 admission 路由需有效上游。
 旧版 2.14.0 的自检与参与者镜像不兼容，参见[镜像兼容说明](IMAGE_RELEASE.md#参与者镜像的-host-兼容性)。
 
-Client v3 的五份制品之外，单独将 deploy/verifier/compose.yml 发布至同域的
-`/verifier/compose.yml`。Caddy 示例读取 PROOFMESH_VERIFIER_DIR 指向的只读静态目录。
-该文件能控制本机 Docker，须按安装脚本级别保护其发布权限。不要将凭据放入该目录。
-先在隔离环境验证目标镜像支持 PROOFMESH_CONTAINER_READINESS，检查心跳标记、Mathlib 自检、
-玩具草稿领取及回写。按[镜像发布流程](IMAGE_RELEASE.md)晋升已验证镜像。
+客户端内置 Compose 配置，不依赖单独的静态文件路由。个人镜像由 [v3 流水线](../.github/workflows/participant-v3.yml)
+构建并验收。先合入 Engine 的 dev 分支，确认新镜像双架构均可匿名读取，再合入 Client 主分支。
+Rust Host 必须包含本次草稿回执修复。旧版向普通回执写入空 artifact_sha256，Python 任务处理器会将编译结果误判为环境故障。
+Client 发布流水线从公开地址下载并逐一比对制品。通过后再合入 Web 的 dev 分支，主站邀请页会使用独立渠道。
+主站成员无需自行构建、配置镜像地址或手填令牌。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.sh | sh
+```

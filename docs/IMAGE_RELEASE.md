@@ -5,7 +5,15 @@
 
 本文说明怎样构建和发布镜像，以及怎样把发布产物交接给 Worker 与 Host 运维。
 
-## 现在只有一条镜像流水线
+## Client v3 个人验证镜像
+
+[Participant v3](../.github/workflows/participant-v3.yml) 在原生 amd64 和 arm64 上复用已发布的
+Lean 4.36 和 Mathlib 层，叠加本次构建的独立 Worker。两种架构都要通过 Rust Host、PostgreSQL、
+Docker Compose 与真实 Lean 的正反例验收。合入 dev 后自动发布 Compose 所声明的新版本镜像，
+验证匿名拉取，不移动 participant-v1。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
+客户端用自带的 Compose 和 GitHub 设备授权启动，Host 无须额外提供 Compose 文件。
+
+## 既有镜像流水线
 
 | 镜像 | 谁构建 | 触发方式 |
 | :--- | :--- | :--- |
@@ -169,9 +177,7 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier@$digest --version
 docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version   # 提升后核对别名
 ```
 
-参与者镜像内提供 Worker、Lean 与预编译 Mathlib。部署方式是本仓的
-`deploy/verifier/compose.yml`：Client v3 统一脚本授权并运行
-`docker compose up -d --wait`，见 [成员接入](MEMBER_ONBOARDING.md)。镜像本身的 Host 前提见下一节。
+参与者镜像内提供 Worker、Lean 与预编译 Mathlib。v3 复用该镜像的工具链层，替换独立 Worker，见 [成员接入](MEMBER_ONBOARDING.md)。镜像本身的 Host 前提见下一节。
 
 ## 参与者镜像的 Host 兼容性
 

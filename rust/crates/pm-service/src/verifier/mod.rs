@@ -503,27 +503,29 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         };
 
         let result_json = input.report.result_json.clone().or_else(|| {
-            Some(
-                json!({
-                    "ok": classified.effective_ok,
-                    "guard_ok": input.report.guard_ok,
-                    "backend": input.report.backend,
-                    "compiler_checked": input.report.compiler_checked,
-                    "duration_ms": input.report.duration_ms,
-                    "peak_rss_mb": input.report.peak_rss_mb,
-                    "errors": input.report.errors,
-                    "diagnostic": input.report.diagnostic,
-                    "lean_error_digest": input.report.lean_error_digest,
-                    "verifiable_fact": input.report.verifiable_fact,
-                    "artifact_sha256": input.report.artifact_sha256,
-                    "resource_limits": input.report.resource_limits,
-                    "execution_class": classified.execution_class.map(ExecutionClass::as_str),
-                    "retryable": classified.retryable,
-                    "counts_toward_job_outcome": classified.counts_toward_job_outcome,
-                    "suggested_action": classified.suggested_action,
-                })
-                .to_string(),
-            )
+            let mut receipt = json!({
+                "ok": classified.effective_ok,
+                "guard_ok": input.report.guard_ok,
+                "backend": input.report.backend,
+                "compiler_checked": input.report.compiler_checked,
+                "duration_ms": input.report.duration_ms,
+                "peak_rss_mb": input.report.peak_rss_mb,
+                "errors": input.report.errors,
+                "diagnostic": input.report.diagnostic,
+                "lean_error_digest": input.report.lean_error_digest,
+                "verifiable_fact": input.report.verifiable_fact,
+                "resource_limits": input.report.resource_limits,
+                "execution_class": classified.execution_class.map(ExecutionClass::as_str),
+                "retryable": classified.retryable,
+                "counts_toward_job_outcome": classified.counts_toward_job_outcome,
+                "suggested_action": classified.suggested_action,
+            });
+            // The fallback job runner deserializes ordinary drafts as VerifyResult.
+            // An extra artifact field, even null, invalidates that receipt.
+            if let Some(sha) = &input.report.artifact_sha256 {
+                receipt["artifact_sha256"] = json!(sha);
+            }
+            Some(receipt.to_string())
         });
 
         self.repo

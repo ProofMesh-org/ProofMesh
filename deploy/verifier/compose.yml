@@ -1,8 +1,10 @@
-# Served as /verifier/compose.yml alongside the trusted Client installer.
+# Participant image with precompiled Lean and Mathlib, amd64 + arm64.
 services:
   verifier:
-    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
+    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.0.0
+    init: true
     restart: unless-stopped
+    tmpfs: [/tmp:mode=1777]
     environment:
       PROOFMESH_URL: ${PROOFMESH_URL:?missing Host URL}
       PROOFMESH_TOKEN: ${PROOFMESH_TOKEN:?missing verifier credential}
@@ -12,7 +14,7 @@ services:
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
     healthcheck:
-      # No extra endpoint or token reader. The Worker touches this after a complete heartbeat.
+      # No extra endpoint or token reader. The Worker touches this after Host accepts both Lean and Mathlib checks.
       test: ['CMD', 'python3', '-c', "import os,time,sys; sys.exit(time.time()-os.stat('/tmp/proofmesh-heartbeat').st_mtime > 120)"]
       interval: 10s
       timeout: 5s

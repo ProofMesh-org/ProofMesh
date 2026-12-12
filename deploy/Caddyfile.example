@@ -49,11 +49,6 @@
         handle /auth/github/account {
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
-        handle /verifier/compose.yml {
-            root * {$PROOFMESH_VERIFIER_DIR:/srv/proofmesh/verifier}
-            rewrite * /compose.yml
-            file_server
-        }
         # Installer and release files follow the Engine, including its fallback.
         @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256 /client-bundle.json
         handle @client {

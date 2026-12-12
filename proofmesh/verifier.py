@@ -1171,14 +1171,22 @@ class Verifier(VerificationChecks):
         """Compile one self-check probe here and report the resolved Lean version."""
         if not imports or any(not re.fullmatch(DECLARATION_NAME, item) for item in imports):
             raise ValueError("invalid verifier probe imports")
-        source = "".join(f"import {item}\n" for item in imports) + (
+        # Module-mode imports avoid loading Mathlib's private declarations on
+        # small participant machines. Do not rewrite members' actual submissions.
+        personal = os.environ.get("PROOFMESH_PARTICIPANT") == "1"
+        source = "module\n" if personal else ""
+        source += "".join(f"import {item}\n" for item in imports)
+        if personal:
+            source += "public "
+        source += (
             'theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide\n'
             '#eval IO.println ("ProofMeshSelfcheckLean:" ++ Lean.versionString)\n'
         )
+        timeout = 135 if personal and "Mathlib" in imports else 20
         info = {}
         with self.workspace_reader(), self._compile_slots, lean_overlays((), image_id):
             errors, compiled, _ = self._compile(source, l2, False, "proofMeshSelfcheck", version_info=info,
-                                                deadline=time.monotonic() + 20)
+                                                deadline=time.monotonic() + timeout)
         return errors, compiled, info.get("lean_version")
 
     def _compile(self, source, l2, allow_sorry, audit_target=None, *,
