@@ -5,6 +5,7 @@ use crate::{goldbach_sync::ExternalState, is_goldbach_gap_id, GoldbachCatalogue}
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
+pub mod pages;
 
 /// One desk's catalogue-status manifest, registry at that revision and confirmed
 /// active rows. Supply the entire listing, never an individual pagination page.
