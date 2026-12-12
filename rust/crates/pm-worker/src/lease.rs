@@ -85,6 +85,13 @@ impl Lease {
         }
         self.state
     }
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub(crate) fn restore_completion(&mut self, state: State) {
+        debug_assert!(matches!(state, State::Unconfirmed | State::Confirmed));
+        self.state = state;
+    }
     pub fn cancel(&mut self) {
         if self.state == State::Running {
             self.state = State::Lost;

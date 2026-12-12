@@ -1,5 +1,9 @@
 //! Blocking transport for a dedicated Worker thread. No automatic POST replay.
-use crate::{lease::Lease, Error, Registration};
+use crate::{
+    lease::{Lease, State},
+    recovery::{CompletionJournal, PendingCompletion, Reservation},
+    Error, Registration,
+};
 use reqwest::{
     blocking::Client,
     header::{HeaderValue, AUTHORIZATION},
@@ -21,6 +25,7 @@ const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 pub struct Host {
     client: Client,
     base: Url,
+    journal: Option<CompletionJournal>,
     authorization: HeaderValue,
 }
 
@@ -51,8 +56,33 @@ impl Host {
         Ok(Self {
             client,
             base,
+            journal: None,
             authorization,
         })
+    }
+
+    /// Enable crash-safe completion fences before claiming work. Reopen the
+    /// same trusted, persistent file on every restart, including after upgrades.
+    pub fn with_completion_journal(mut self, file: &std::path::Path) -> Result<Self, Error> {
+        self.journal = Some(CompletionJournal::open(file)?);
+        Ok(self)
+    }
+    pub fn pending_completions(&self, worker: &str) -> Result<Vec<PendingCompletion>, Error> {
+        self.journal
+            .as_ref()
+            .ok_or(Error::Journal)?
+            .pending(self.base.as_str(), worker)
+    }
+    pub fn completion_state(
+        &self,
+        worker: &str,
+        job: &str,
+        epoch: i32,
+    ) -> Result<Option<State>, Error> {
+        self.journal
+            .as_ref()
+            .ok_or(Error::Journal)?
+            .lookup(self.base.as_str(), worker, job, epoch)
     }
 
     fn post(&self, segments: &[&str], body: &Value) -> Result<Value, Error> {
@@ -106,9 +136,28 @@ impl Host {
         let body = reg.personal_claim()?;
         let sent = Instant::now();
         let reply = self.post(&["jobs", "claim"], &body)?;
-        reg.accept_claim(&reply, sent, Instant::now())
+        let mut lease = reg.accept_claim(&reply, sent, Instant::now())?;
+        if let Some(lease) = &mut lease {
+            self.restore_completion(lease)?;
+        }
+        Ok(lease)
+    }
+    pub(crate) fn restore_completion(&self, lease: &mut Lease) -> Result<(), Error> {
+        if let Some(journal) = &self.journal {
+            let job = lease.job();
+            if let Some(state) = journal.lookup(
+                self.base.as_str(),
+                &job.worker_id,
+                &job.job_id,
+                job.lease_epoch,
+            )? {
+                lease.restore_completion(state);
+            }
+        }
+        Ok(())
     }
     pub fn renew(&self, lease: &mut Lease) -> Result<(), Error> {
+        self.restore_completion(lease)?;
         let sent = Instant::now();
         let body = lease.heartbeat(sent)?;
         match self.post(&["jobs", &lease.job().job_id, "heartbeat"], &body) {
@@ -124,7 +173,36 @@ impl Host {
     /// must reconcile with the Host before deciding on any further action.
     pub fn complete(&self, lease: &mut Lease, result: Value) -> Result<(), Error> {
         let body = lease.begin_completion(Instant::now(), result)?;
+        let job = lease.job();
+        let journal_ticket = if let Some(journal) = &self.journal {
+            match journal.reserve(
+                self.base.as_str(),
+                &job.worker_id,
+                &job.job_id,
+                job.lease_epoch,
+                &body["result"],
+            )? {
+                Reservation::New(ticket) => Some((journal, ticket)),
+                Reservation::Confirmed => {
+                    lease.restore_completion(State::Confirmed);
+                    return Ok(());
+                }
+                Reservation::Unconfirmed => return Err(Error::Unconfirmed),
+            }
+        } else {
+            None
+        };
+        // SQLite contention may have consumed the remaining lease interval.
+        if Instant::now() >= lease.deadline() {
+            return Err(Error::NotReady);
+        }
         let reply = self.post(&["jobs", &lease.job().job_id, "complete"], &body)?;
+        if reply["ok"] != true {
+            return Err(Error::InvalidReply);
+        }
+        if let Some((journal, ticket)) = journal_ticket {
+            journal.confirm(ticket)?;
+        }
         lease.acknowledge(&reply)
     }
 }
@@ -252,3 +330,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

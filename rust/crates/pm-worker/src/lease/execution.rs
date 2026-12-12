@@ -20,6 +20,7 @@ impl Host {
         stop: &AtomicBool,
         execute: impl FnOnce(&AtomicBool) -> T + Send,
     ) -> Result<T, Error> {
+        self.restore_completion(lease)?;
         supervise(lease, stop, execute, |l| self.renew(l))
     }
 }

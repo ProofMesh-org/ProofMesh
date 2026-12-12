@@ -2,6 +2,7 @@
 #[cfg(target_os = "linux")]
 mod hardware;
 pub mod lease;
+pub mod recovery;
 use pm_executor::capacity::{MemoryPressure, MemorySample};
 pub mod transport;
 use pm_domain::{
@@ -31,6 +32,12 @@ pub enum Error {
     InvalidReply,
     #[error("retired worker instance")]
     Retired,
+    #[error("completion journal unavailable or invalid")]
+    Journal,
+    #[error("completion delivery is unconfirmed; do not replay")]
+    Unconfirmed,
+    #[error("a different completion was already reserved for this attempt")]
+    CompletionConflict,
     #[error("worker is not ready for claims")]
     NotReady,
 }
