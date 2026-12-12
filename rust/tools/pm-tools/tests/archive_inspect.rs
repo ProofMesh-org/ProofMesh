@@ -1,0 +1,168 @@
+use serde_json::{json, Value};
+use std::{fs, io::Write, path::Path, process::Command};
+const TRACE: &str = include_str!("../../../../contracts/events/trace.jsonl");
+const LEGACY: &str = include_str!("../../../../contracts/events/legacy.jsonl");
+fn cli(args: &[&str], status: i32) -> Value {
+    let o = Command::new(env!("CARGO_BIN_EXE_pm-archive-inspect"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(status),
+        "{} {}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    if status == 64 {
+        Value::Null
+    } else {
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+}
+fn input(node: &str, dir: &Path) -> String {
+    format!("{node}={}", dir.display())
+}
+#[test]
+fn legacy_cross_service_and_unreadable_are_distinct() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("input");
+    fs::write(&file, format!("{LEGACY}{TRACE}")).unwrap();
+    let f = input("node", &file);
+    let report = cli(
+        &[
+            "--file",
+            &f,
+            "--task-id",
+            "task-1",
+            "--from",
+            "2026-01-01T00:00:00Z",
+            "--until",
+            "2027-01-01T00:00:00Z",
+        ],
+        0,
+    );
+    assert_eq!(report["matched_rows"], 7);
+    assert_eq!(report["nodes"]["node"]["source_clock_matches"], 1);
+    let rows = report["rows"].as_array().unwrap();
+    let stages: Vec<_> = rows
+        .iter()
+        .map(|r| r["event"]["stage"].as_str().unwrap())
+        .collect();
+    for state in [
+        "legacy.checkpoint",
+        "worker.claim",
+        "worker.complete",
+        "job.verified",
+        "gateway.receipt",
+    ] {
+        assert!(stages.contains(&state));
+    }
+    let first = &rows[0]["event"];
+    let trace = format!("sha256:{}", first["trace_id"].as_str().unwrap());
+    assert_eq!(
+        cli(
+            &[
+                "--file",
+                &f,
+                "--trace-id",
+                &trace,
+                "--request-id",
+                "not-found"
+            ],
+            1
+        )["matched_rows"],
+        0
+    );
+    assert_eq!(
+        cli(
+            &["--node", &input("absent", &tmp.path().join("no-volume"))],
+            4
+        )["findings"]["io_errors"],
+        1
+    );
+    cli(&["--file", &f, "--from", "2025-02-29T00:00:00Z"], 64);
+}
+#[test]
+fn reconcile_25h_after_rotation_and_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let start = 1_800_000_000_000u64;
+    let mut expected = String::new();
+    let template: Value = serde_json::from_str(TRACE.lines().next().unwrap()).unwrap();
+    for n in 0..1500u64 {
+        let t = start + n * 60000;
+        let mut row = template.clone();
+        let id = format!("{n:064x}");
+        row["event_id"] = json!(id);
+        row["stored_ms"] = json!(t);
+        if n >= 60 {
+            expected.push_str(&id);
+            expected.push('\n');
+        }
+        let seq = n / 60 + 1;
+        let first = start + (seq - 1) * 3_600_000;
+        let path = dir.join(if seq == 25 {
+            format!("segment-{seq:020}.open")
+        } else {
+            format!("segment-{seq:020}-{first}-{}.jsonl", first + 59 * 60000)
+        });
+        writeln!(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap(),
+            "{row}"
+        )
+        .unwrap();
+    }
+    let list = dir.join("expected");
+    fs::write(&list, expected).unwrap();
+    let label = input("node", dir);
+    let lower = (start + 3600000).to_string();
+    let end = (start + 25 * 3600000).to_string();
+    let args = [
+        "--node",
+        &label,
+        "--from",
+        &lower,
+        "--until",
+        &end,
+        "--expected-ids",
+        list.to_str().unwrap(),
+        "--limit",
+        "0",
+    ];
+    let pristine = cli(&args, 0);
+    assert_eq!(pristine["unique_matching_ids"], 1440);
+    let first = start + 9 * 3600000;
+    fs::remove_file(dir.join(format!(
+        "segment-00000000000000000010-{first}-{}.jsonl",
+        first + 59 * 60000
+    )))
+    .unwrap();
+    let mut replay = template;
+    replay["event_id"] = json!(format!("{:064x}", 1499));
+    replay["stored_ms"] = json!(start + 1499 * 60000);
+    let text = replay.to_string();
+    let mut slots = vec![0; 2048 * 2];
+    slots[0] = 1;
+    slots[1..=text.len()].copy_from_slice(text.as_bytes());
+    slots[1 + text.len()] = b'\n';
+    fs::write(dir.join("state.reserve"), slots).unwrap();
+    let active = dir.join("segment-00000000000000000025.open");
+    let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    file.write_all(b"broken\n{\"schema\":\"other\"}\npartial")
+        .unwrap();
+    let before = fs::metadata(&active).unwrap().len();
+    let faulty = cli(&args, 3);
+    assert_eq!(faulty["unique_matching_ids"], 1380);
+    assert_eq!(faulty["missing_ids"], 60);
+    assert_eq!(faulty["findings"]["duplicates"], 1);
+    assert_eq!(faulty["findings"]["bad_rows"], 1);
+    assert_eq!(faulty["findings"]["unsupported"], 1);
+    assert_eq!(faulty["findings"]["torn_tails"], 1);
+    assert_eq!(faulty["nodes"]["node"]["gaps"], json!([[10, 10]]));
+    assert_eq!(fs::metadata(active).unwrap().len(), before);
+}

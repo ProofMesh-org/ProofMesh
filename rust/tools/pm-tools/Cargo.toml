@@ -13,3 +13,5 @@ serde_json.workspace = true
 regex = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tempfile = "3"
+pm-domain.workspace = true
+serde.workspace = true
