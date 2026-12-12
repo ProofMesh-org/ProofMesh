@@ -1248,7 +1248,14 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
 
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` + `PgQueueNotifier`).
-pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, String> {
+pub async fn build_host_runtime(
+    config: &HostConfig,
+    #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
+) -> Result<HostRuntime, String> {
+    #[cfg(unix)]
+    if event_archive.is_some() && (!config.background_tasks || config.database_url.is_none()) {
+        return Err("event consumer requires PostgreSQL and background tasks".into());
+    }
     // Validate the upstream before opening a pool so a typo cannot cost a
     // database connection attempt first.
     let fallback: Option<Arc<dyn FallbackHandler>> = match &config.fallback_upstream {
@@ -1324,6 +1331,25 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                     host_telemetry.clone(),
                     shutdown_rx.clone(),
                 );
+                #[cfg(unix)]
+                let consumer = event_archive.map(|sink| {
+                    let db = pool.clone();
+                    let mut stop = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                            }
+                            if pm_host::archive::delivery::drain_batch(&db, sink.clone(), 32)
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!("event outbox batch failed");
+                            }
+                        }
+                    })
+                });
                 let reclaimer_handle = spawn_reclaimer_loop(
                     repositories.clone(),
                     config.reclaim_interval,
@@ -1331,10 +1357,10 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                     host_telemetry.clone(),
                     shutdown_rx,
                 );
-                (
-                    Some(wakeup_tx),
-                    BackgroundTasks::new(shutdown_tx, vec![notifier_handle, reclaimer_handle]),
-                )
+                let handles = vec![notifier_handle, reclaimer_handle];
+                #[cfg(unix)]
+                let handles = handles.into_iter().chain(consumer).collect();
+                (Some(wakeup_tx), BackgroundTasks::new(shutdown_tx, handles))
             } else {
                 (None, BackgroundTasks::empty())
             };
@@ -1454,7 +1480,11 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
 
 #[cfg(test)]
 pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
-    build_host_runtime(config)
-        .await
-        .map(|runtime| runtime.router)
+    build_host_runtime(
+        config,
+        #[cfg(unix)]
+        None,
+    )
+    .await
+    .map(|runtime| runtime.router)
 }

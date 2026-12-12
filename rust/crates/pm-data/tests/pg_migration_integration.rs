@@ -93,15 +93,15 @@ async fn run_contract(
     let fresh = apply_schema_migrations(&pool, bundle, 1234.5)
         .await
         .expect("fresh apply");
-    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(fresh.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(fresh.adopted_versions.is_empty());
-    assert_eq!(fresh.highest_version, 7);
+    assert_eq!(fresh.highest_version, 8);
     assert!(!fresh.baseline_recorded);
 
     let recorded = recorded_versions(&pool).await;
     assert_eq!(
         recorded.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![0, 1, 2, 3, 4, 5, 6, 7]
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 8]
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
@@ -153,7 +153,7 @@ async fn run_contract(
         .expect("second apply");
     assert!(second.applied_versions.is_empty());
     assert!(second.adopted_versions.is_empty());
-    assert_eq!(second.highest_version, 7);
+    assert_eq!(second.highest_version, 8);
     assert!(second.baseline_recorded);
 
     // A row recorded by an older build without checksums is adopted in place.
@@ -166,7 +166,7 @@ async fn run_contract(
         .expect("adopt apply");
     assert!(adopted.applied_versions.is_empty());
     assert_eq!(adopted.adopted_versions, vec![2]);
-    assert_eq!(adopted.highest_version, 7);
+    assert_eq!(adopted.highest_version, 8);
 
     // Drift: editing an applied migration must fail with version and both
     // checksums, and must roll the attempt back untouched.
@@ -216,17 +216,17 @@ async fn run_contract(
     let second = second.expect("second concurrent apply");
     assert_eq!(
         first.applied_versions.len() + second.applied_versions.len(),
-        7,
+        8,
         "exactly one racer must apply every migration"
     );
     assert!(
         first.applied_versions.is_empty() || second.applied_versions.is_empty(),
         "one racer must observe the other's committed rows"
     );
-    assert_eq!(first.highest_version, 7);
-    assert_eq!(second.highest_version, 7);
+    assert_eq!(first.highest_version, 8);
+    assert_eq!(second.highest_version, 8);
     let race_rows = recorded_versions(&first_pool).await;
-    assert_eq!(race_rows.len(), 8, "baseline plus seven migrations");
+    assert_eq!(race_rows.len(), 9, "baseline plus eight migrations");
     first_pool.close().await;
     second_pool.close().await;
     admin.close().await;
@@ -267,7 +267,7 @@ async fn run_schema_bootstrap_contract(
     let report = apply_schema_migrations(&pool, bundle, 1234.5)
         .await
         .expect("apply migrations after explicit bootstrap");
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     pool.close().await;
 }
 
@@ -362,7 +362,7 @@ async fn run_legacy_repair_contract(
     sqlx::query("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('repair_worker','worker-owner','lean',1.0)")
         .execute(pool.pool()).await.unwrap();
     let applied = apply_schema_migrations(&pool, bundle, 2.0).await.unwrap();
-    assert_eq!(applied.applied_versions, vec![6, 7]);
+    assert_eq!(applied.applied_versions, vec![6, 7, 8]);
     let owner: Option<String> = sqlx::query_scalar(
         "SELECT member_id FROM verifier_worker_owners WHERE worker_id='repair_worker'",
     )

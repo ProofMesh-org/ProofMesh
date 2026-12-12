@@ -1,0 +1,83 @@
+//! Leased delivery of local state events. Never consumes external submission jobs.
+use crate::{DataError, PgPoolHandle};
+use pm_domain::event_stream::{event_id, Reader, Record, EVENT_SCHEMA};
+use serde_json::json;
+use sqlx::Row;
+
+#[derive(Debug)]
+pub struct Delivery {
+    pub cursor: i64,
+    pub job_seq: i64,
+    generation: i64,
+    pub record: Option<Record>,
+}
+
+impl Delivery {
+    fn decode(row: sqlx::postgres::PgRow) -> Result<Self, DataError> {
+        let key: String = row.try_get("producer")?;
+        let state: String = row.try_get("state")?;
+        let raw = json!({
+            "schema": EVENT_SCHEMA, "event_id": event_id("pm-host", &key),
+            "stream": "state", "service": "pm-host",
+            "stage": if state == "QUEUED" {"job.queued"} else {"worker.claim"},
+            "task_id": row.try_get::<String,_>("task_hash")?,
+            "job_id": row.try_get::<String,_>("job_hash")?,
+            "worker_id": row.try_get::<Option<String>,_>("worker_hash")?,
+            "claim_id": row.try_get::<Option<String>,_>("claim_hash")?,
+            "source_ms": row.try_get::<i64,_>("source_ms")?, "stored_ms": null,
+            "detail": {"state":state,"lease_epoch":row.try_get::<i32,_>("lease_epoch")?}
+        });
+        Ok(Self {
+            cursor: row.try_get("cursor_id")?,
+            job_seq: row.try_get("job_seq")?,
+            generation: row.try_get("generation")?,
+            record: Reader::default().read(raw.to_string().as_bytes(), None),
+        })
+    }
+
+    /// Only the oldest outstanding row per job can run. Expiry fences late writers.
+    pub async fn claim(pool: &PgPoolHandle, limit: u16) -> Result<Vec<Self>, DataError> {
+        sqlx::query("WITH candidates AS (
+          SELECT e.cursor_id FROM node_event_outbox e
+          WHERE e.archived_at IS NULL AND e.isolated_reason IS NULL AND e.available_at <= statement_timestamp()
+          AND NOT EXISTS (SELECT 1 FROM node_event_outbox p WHERE p.job_hash=e.job_hash
+              AND p.job_seq<e.job_seq AND p.archived_at IS NULL)
+          ORDER BY e.available_at,e.cursor_id LIMIT $1 FOR UPDATE OF e SKIP LOCKED
+        ) UPDATE node_event_outbox o SET generation=generation+1, available_at=clock_timestamp()+interval '60 seconds'
+          FROM candidates c WHERE o.cursor_id=c.cursor_id RETURNING o.*,o.producer_key::text AS producer")
+          .bind(i64::from(limit.min(64))).fetch_all(pool.pool()).await?.into_iter().map(Self::decode).collect()
+    }
+
+    /// Call only after the archive has synced a segment or emergency slot.
+    pub async fn acknowledge(self, pool: &PgPoolHandle) -> Result<bool, DataError> {
+        self.finish(pool, None).await
+    }
+
+    pub async fn retry(self, pool: &PgPoolHandle) -> Result<bool, DataError> {
+        let reason = if self.record.is_some() {
+            "archive_io"
+        } else {
+            "invalid_event"
+        };
+        self.finish(pool, Some(reason)).await
+    }
+
+    async fn finish(self, pool: &PgPoolHandle, reason: Option<&str>) -> Result<bool, DataError> {
+        let changed = sqlx::query(
+            "UPDATE node_event_outbox SET
+          archived_at=CASE WHEN $3::text IS NULL THEN clock_timestamp() END,
+          failures=failures+CASE WHEN $3 IS NULL THEN 0 ELSE 1 END,
+          isolated_reason=CASE WHEN $3='invalid_event' OR failures>=7 THEN $3 END,
+          generation=generation+1,
+          available_at=clock_timestamp()+interval '1 second' * (1 << least(failures,6))
+          WHERE cursor_id=$1 AND generation=$2 AND archived_at IS NULL AND isolated_reason IS NULL
+          AND available_at>clock_timestamp()",
+        )
+        .bind(self.cursor)
+        .bind(self.generation)
+        .bind(reason)
+        .execute(pool.pool())
+        .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+}

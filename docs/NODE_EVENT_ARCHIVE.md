@@ -51,3 +51,40 @@ python3 scripts/check_archive_container.py --image docker.io/library/debian:trix
 ```
 
 The first command checks a real SIGKILL and tail recovery, interprocess exclusion, byte and UTC-hour rotation, backward clocks, the 23:59:59 / 24:00:00 / grace boundaries, explicit loss intervals and bounded state reserve replay. The controlled clock test writes 1,501 individual minute markers and compares all 1,440 IDs in the final rolling day. The container smoke test uses an already installed compatible image and two `--network=none` containers sharing a temporary bind-mounted directory. It kills the first after two durable records and a 14-byte torn tail, recreates the writer, and verifies IDs 1, 2 and 3 after one new append. A real 25-hour staging soak remains a separate acceptance gate.
+
+## 验证作业事件投递（#501，首批）
+
+迁移 8 创建独立的 `node_event_outbox`。历史迁移 0–7 保持原校验值。初始触发器禁用，消费者默认关闭。只在合成环境开启本阶段验收，尚无自动清理已确认行的策略，需监测 PG 占用。启用后，事件插入失败会回滚同一笔业务写入。归档 I/O 在提交之后独立运行，不占用业务事务。没有中心服务依赖，也不读取或发送 Goldbach 提交。
+
+| 写入点 | 记录时机 | 含义 |
+| --- | --- | --- |
+| `verification_jobs` 行触发器 | 插入或转入 QUEUED | `pm-host` 记录 `job.queued`，包括重新排队 |
+| 同一触发器 | 转入 CLAIMED 或领取代次改变 | `pm-host` 记录 `worker.claim`，时间为数据库观察到领取的时间，无法证明 Worker 已收到响应 |
+
+只采集有非空 `task_id` 的作业。续租和重复写相同状态、代次不产生新事件。DONE 不能证明验证成功，验证结果、完成和网关回执尚未接入。业务键为作业 ID 的 SHA-256。作业行锁串行化同一作业的变更，`job_seq` 递增，保留历史行。不同作业之间的 `cursor_id` 仅表示分配顺序，可能留空或晚提交，不能当作提交水位。投递按待确认状态查找，按作业阻止越序。每行保存随机 UUID `producer_key`，事件 ID 遵循 [F1](../contracts/events/README.md)，重试沿用该键。任务、作业、Worker 和领取标识在 PG 中只保存摘要。
+
+### 合成环境演练
+
+1. 使用已迁移的 PG 16 模式。Unix Host 配置私有 `PROOFMESH_ARCHIVE_DIR`、`PROOFMESH_RUST_BACKGROUND_TASKS=1` 和 `PROOFMESH_EVENT_CONSUMER=1`，与检查点共享节点的单写者。每个实例每批最多 32 行，两批之间至少 1 秒。多实例竞争时每个事件只需在获租节点持久化一次。
+2. 在目标模式执行 `ALTER TABLE verification_jobs ENABLE TRIGGER capture_verification_event`。只捕获之后的变更。每次领取持有 60 秒租约，使用代次防止旧消费者确认。仅在普通段或应急槽同步完成后确认。写档后确认前中断会产生相同 ID 的重复记录，按 `event_id` 去重。
+3. 用以下只读查询核对积压、游标及隔离。`available_at` 同时表示租约到期或下次重试时间。未确认数包括隔离和在途行。
+
+```sql
+SELECT min(cursor_id), max(cursor_id), count(*) FILTER (WHERE archived_at IS NULL) AS pending,
+       count(*) FILTER (WHERE isolated_reason IS NOT NULL) AS isolated,
+       pg_total_relation_size('node_event_outbox') AS bytes
+FROM node_event_outbox;
+SELECT cursor_id, job_seq, failures, isolated_reason, available_at
+FROM node_event_outbox WHERE archived_at IS NULL ORDER BY cursor_id LIMIT 50;
+```
+
+档案写失败按 1、2、4、8、16、32、64 秒退避，第 8 次失败隔离为 `archive_io`。格式错误立即隔离为 `invalid_event`。同一作业后续事件保持等待。修复空间或卷故障后，用已核对的游标作为绑定参数执行以下语句。格式错误需先核对契约，禁止直接标记已投递。
+
+```sql
+UPDATE node_event_outbox SET isolated_reason=NULL, failures=0, available_at=clock_timestamp()
+WHERE cursor_id=$1 AND isolated_reason='archive_io' AND archived_at IS NULL;
+```
+
+暂停消费者时设置 `PROOFMESH_EVENT_CONSUMER=0` 并重启。需要停止新增时另执行 `ALTER TABLE verification_jobs DISABLE TRIGGER capture_verification_event`，记录停采窗口。回退保留表和档案。恢复消费者会继续处理未确认行。只读导出回放另行交付。
+
+在已配置测试数据库的 Unix 环境运行 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --lib pg_event_outbox_recovery`。使用隔离模式和合成数据，覆盖回滚、双消费者、租约过期、写档后丢失确认、预算耗尽与扩容排空。测试直接推进租约时间并重开档案，未执行生产故障注入。

@@ -143,7 +143,7 @@ pub struct CheckpointLayer {
     slow_ms: f64,
     writer: Option<Mutex<SinkWriter>>,
     #[cfg(unix)]
-    archive: Option<Arc<Mutex<pm_host::archive::Archive>>>,
+    pub(crate) archive: Option<Arc<Mutex<pm_host::archive::Archive>>>,
 }
 
 impl CheckpointLayer {

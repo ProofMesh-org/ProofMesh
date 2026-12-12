@@ -111,6 +111,12 @@
       "name": "verifier-hardware",
       "sql": "migrations/0007-verifier-hardware.sql",
       "checksum": "ca87a649fbec7a96259fe1f92a17f478fd6ffc1d2a60bbef2616cdb01191e6d5"
+    },
+    {
+      "version": 8,
+      "name": "event-outbox",
+      "sql": "migrations/0008-event-outbox.sql",
+      "checksum": "bf1c26f485b4bfa1a8678858105453a813d65edd292a5ca3562c94202fa0f307"
     }
   ]
 }

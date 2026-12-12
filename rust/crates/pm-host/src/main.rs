@@ -68,6 +68,17 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
     #[cfg(unix)]
     checkpoint_layer.start_maintenance();
+    #[cfg(unix)]
+    let event_archive = match std::env::var("PROOFMESH_EVENT_CONSUMER").as_deref() {
+        Ok("1") => Some(
+            checkpoint_layer
+                .archive
+                .clone()
+                .ok_or("event consumer requires PROOFMESH_ARCHIVE_DIR")?,
+        ),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => return Err("PROOFMESH_EVENT_CONSUMER must be 0 or 1".into()),
+    };
     let checkpoint_filter = CheckpointLayer::layer_filter(
         checkpoint_cfg.enabled || checkpoint_cfg.archive_dir.is_some(),
     );
@@ -77,7 +88,12 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         .init();
 
     let config = HostConfig::from_env().map_err(|error| format!("configuration error: {error}"))?;
-    let runtime = build_host_runtime(&config).await?;
+    let runtime = build_host_runtime(
+        &config,
+        #[cfg(unix)]
+        event_archive,
+    )
+    .await?;
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(
         addr = %config.bind,
