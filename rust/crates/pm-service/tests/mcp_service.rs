@@ -2579,3 +2579,102 @@ async fn assemblable_fails_closed_for_entire_graph_when_dependency_cycle_exists(
     );
     assert_eq!(find("n-active")["assemblable"], true);
 }
+
+// #644: claims without reusable checkpoint code carry an additive note, and
+// save_checkpoint without code warns the saver. Both keys are additive; the
+// block on cross-caller jobs stays untouched.
+#[tokio::test]
+async fn claim_and_checkpoint_annotate_missing_reusable_code() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        // No checkpoint at all.
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal : True := by sorry".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+        // Checkpoint WITH code stays clean.
+        s.nodes.insert(
+            "n2".into(),
+            MockProofNode {
+                node_id: "n2".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal2 : True := by sorry".into(),
+                seq: 2,
+                draft_checkpoint: Some("theorem goal2 := by exact trivial".into()),
+                ..Default::default()
+            },
+        );
+        // Remaining open node for the claim_next_node annotation.
+        s.nodes.insert(
+            "n3".into(),
+            MockProofNode {
+                node_id: "n3".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal3 : True := by sorry".into(),
+                seq: 3,
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let call = |name: &str, mut args: Value| {
+        args["agent_id"] = json!("ada:1");
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        });
+        let svc = &svc;
+        let prover = &prover;
+        async move { tool_json(&unwrap_reply(svc.dispatch(prover, &request, 2_000.0).await)) }
+    };
+
+    // claim_node on a node without code: annotated.
+    let leased = call("claim_node", json!({"node_id": "n1"})).await;
+    assert_eq!(leased["lease_epoch"], 1);
+    assert!(leased["checkpoint_warning"].as_str().is_some());
+
+    // claim_node on a node WITH code: no annotation, code untouched.
+    let clean = call("claim_node", json!({"node_id": "n2"})).await;
+    assert_eq!(
+        clean["draft_checkpoint"],
+        "theorem goal2 := by exact trivial"
+    );
+    assert!(clean.get("checkpoint_warning").is_none());
+
+    // save_checkpoint without code warns the saver. (lease_epoch pairs with
+    // submission_id on this tool; omit both here.)
+    let warned = call("save_checkpoint", json!({"node_id": "n1", "code": ""})).await;
+    assert!(warned["checkpoint_warning"].as_str().is_some());
+
+    // save_checkpoint with code stays clean.
+    let saved = call(
+        "save_checkpoint",
+        json!({
+            "node_id": "n2",
+            "code": "theorem goal2 := by exact trivial",
+        }),
+    )
+    .await;
+    assert!(saved.get("checkpoint_warning").is_none());
+
+    // claim_next_node carries the same annotation on its lease.
+    let next = call("claim_next_node", json!({})).await;
+    assert_eq!(next["dispatched"], true);
+    assert_eq!(next["node_id"], "n3");
+    assert!(next["checkpoint_warning"].as_str().is_some());
+}

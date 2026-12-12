@@ -1458,6 +1458,8 @@ const VERIFICATION_JOB_PRIVATE_DENIAL: &str = "verification job belongs to anoth
     quoted in a shared record is not necessarily readable: rely on the record's \\
     own summary, or ask its author to re-verify or export reusable checkpoint code";
 
+const EMPTY_CHECKPOINT_WARNING: &str = "No new checkpoint code was supplied. Any existing code is retained.";
+
 fn authorize_verification_job(
     session: &McpSession,
     job: &PublicVerificationJobRecord,
@@ -2270,6 +2272,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("save_checkpoint", args));
+                // Computed before the request moves `checkpoint_code`.
+                let empty_saved_code = checkpoint_code.trim().is_empty();
                 let outcome = self
                     .repo
                     .save_checkpoint(&SaveCheckpointRequest {
@@ -2288,7 +2292,11 @@ impl<R: NodeWriteRepository> McpService<R> {
                     })
                     .await
                     .map_err(DataError::into_domain)?;
-                Ok(json!(outcome))
+                let mut reply = json!(outcome);
+                if empty_saved_code {
+                    reply["checkpoint_warning"] = json!(EMPTY_CHECKPOINT_WARNING);
+                }
+                Ok(reply)
             }
             "report_failure" => {
                 let node_id = required_str(args, "node_id")?;
