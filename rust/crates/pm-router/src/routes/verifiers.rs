@@ -49,7 +49,7 @@ async fn authenticate_verifier<'a>(
     state: &'a AppState,
     headers: &HeaderMap,
     now: f64,
-) -> Result<(&'a dyn VerifierControlService, WorkerCaller), ApiError> {
+) -> Result<(&'a dyn VerifierControlService, WorkerCaller, Option<String>), ApiError> {
     let service = require_verifier_service(state)?;
     let auth = service
         .authenticate(credentials(headers), now)
@@ -59,7 +59,12 @@ async fn authenticate_verifier<'a>(
     if !caller.has_verifier_access() {
         return Err(ApiError::forbidden("verifier role required"));
     }
-    Ok((service, caller))
+    let broadcast_recipient = if auth.instance_enabled.is_some() {
+        auth.agent_id
+    } else {
+        auth.member_id
+    };
+    Ok((service, caller, broadcast_recipient))
 }
 
 async fn authenticate_admin<'a>(
@@ -303,6 +308,45 @@ fn parse_verify_result(value: &Value) -> Result<VerifyResultReport, ApiError> {
     })
 }
 
+async fn attach_worker_broadcasts(
+    state: &AppState,
+    recipient: Option<&str>,
+    payload: &mut Value,
+    now: f64,
+) {
+    // The heartbeat or claim is already committed. Bound the optional
+    // notification read just as the Host bounds the feed after a Prover stop.
+    let feed = state.service().worker_broadcasts(recipient, now);
+    let feed = match tokio::time::timeout(Duration::from_millis(100), feed).await {
+        Ok(Ok(Some(feed))) => feed,
+        Ok(Ok(None)) => return,
+        Err(_) => {
+            tracing::warn!("worker broadcast time budget elapsed");
+            return;
+        }
+        Ok(Err(error)) => {
+            let error = ApiError::from(error);
+            tracing::warn!(
+                error_code = error.code(),
+                status = %error.status(),
+                "worker broadcasts unavailable after committed reply"
+            );
+            return;
+        }
+    };
+    let has_notices = feed["notices"]
+        .as_array()
+        .is_some_and(|notices| !notices.is_empty());
+    let has_schedule = feed["schedule"]["generation"]
+        .as_i64()
+        .is_some_and(|generation| generation != 0);
+    if has_notices || has_schedule {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("broadcasts".to_string(), feed);
+        }
+    }
+}
+
 fn job_wire_json(job: &ClaimedVerificationJob, now: f64) -> Value {
     json!({
         "job_id": job.job_id,
@@ -397,7 +441,8 @@ pub async fn heartbeat(State(state): State<AppState>, request: Request) -> Respo
 
 async fn heartbeat_inner(state: AppState, request: Request) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, broadcast_recipient) =
+        authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let capabilities_json = match map.get("capabilities") {
         None | Some(Value::Null) => "{}".to_string(),
@@ -420,8 +465,9 @@ async fn heartbeat_inner(state: AppState, request: Request) -> Result<Response, 
         capabilities_json,
     };
     let resp = service.record_heartbeat(&caller, &input, now).await?;
-    let payload = serde_json::to_value(resp)
+    let mut payload = serde_json::to_value(resp)
         .map_err(|err| ApiError::internal("serialize_payload").with_message(err.to_string()))?;
+    attach_worker_broadcasts(&state, broadcast_recipient.as_deref(), &mut payload, now).await;
     Ok(json_response(&payload))
 }
 
@@ -432,7 +478,8 @@ pub async fn claim_job(State(state): State<AppState>, request: Request) -> Respo
 
 async fn claim_job_inner(state: AppState, request: Request) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, broadcast_recipient) =
+        authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let job_classes = match optional_string_list(&map, "classes")? {
         Some(classes) => classes,
@@ -470,31 +517,33 @@ async fn claim_job_inner(state: AppState, request: Request) -> Result<Response, 
         .then(|| service.subscribe_queue_events())
         .flatten();
 
-    loop {
+    let mut payload = loop {
         let attempt_now = now_seconds();
         match service
             .claim_verification_job(&caller, &input, attempt_now)
             .await
         {
-            Ok(Some(job)) => {
-                return Ok(json_response(&json!({
-                    "job": job_wire_json(&job, attempt_now)
-                })))
-            }
+            Ok(Some(job)) => break json!({"job": job_wire_json(&job, attempt_now)}),
             Ok(None) => {}
             Err(DomainError::SelfcheckRetired) => {
-                return Ok(json_response(&json!({
-                    "job": Value::Null, "selfcheck_retired": true
-                })))
+                break json!({"job": Value::Null, "selfcheck_retired": true})
             }
             Err(err) => return Err(err.into()),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Ok(json_response(&json!({ "job": Value::Null })));
+            break json!({ "job": Value::Null });
         }
         wait_for_queue_wakeup(&mut wakeup, remaining).await;
-    }
+    };
+    attach_worker_broadcasts(
+        &state,
+        broadcast_recipient.as_deref(),
+        &mut payload,
+        now_seconds(),
+    )
+    .await;
+    Ok(json_response(&payload))
 }
 
 /// `POST /api/verifiers/jobs/{job_id}/heartbeat`
@@ -512,7 +561,7 @@ async fn heartbeat_job_inner(
     request: Request,
 ) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, _) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let worker_id = required_string(&map, "worker_id")?;
     let lease_epoch = required_i32(&map, "lease_epoch")?;
@@ -547,7 +596,7 @@ async fn complete_job_inner(
     request: Request,
 ) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, _) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let result_value = map
         .get("result")
@@ -583,7 +632,7 @@ pub async fn claim_build(State(state): State<AppState>, request: Request) -> Res
 
 async fn claim_build_inner(state: AppState, request: Request) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, _) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let wait_seconds = parse_wait_seconds(&map)?;
     let input = ClaimBuildInput {
@@ -642,7 +691,7 @@ async fn heartbeat_build_inner(
     request: Request,
 ) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, _) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let worker_id = required_string(&map, "worker_id")?;
     let lease_epoch = required_i32(&map, "lease_epoch")?;
@@ -677,7 +726,7 @@ async fn complete_build_inner(
     request: Request,
 ) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, _) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let ok = map
         .get("ok")
@@ -706,7 +755,7 @@ pub async fn claim_certificate(State(state): State<AppState>, request: Request) 
 
 async fn claim_certificate_inner(state: AppState, request: Request) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, _) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     if map.contains_key("paused") {
         return Err(ApiError::bad_request("invalid certificate arguments"));
@@ -749,7 +798,7 @@ async fn heartbeat_certificate_inner(
     request: Request,
 ) -> Result<Response, ApiError> {
     let now = now_seconds();
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now).await?;
+    let (service, caller, _) = authenticate_verifier(&state, request.headers(), now).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let input = HeartbeatCertificateInput {
         task_id,
@@ -781,7 +830,8 @@ async fn complete_certificate_inner(
     task_id: String,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let (service, caller) = authenticate_verifier(&state, request.headers(), now_seconds()).await?;
+    let (service, caller, _) =
+        authenticate_verifier(&state, request.headers(), now_seconds()).await?;
     let map = read_json_object(request, MAX_WORKER_BODY_BYTES, true).await?;
     let req = CompleteCertificateJobRequest {
         task_id,

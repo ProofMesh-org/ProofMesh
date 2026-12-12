@@ -971,9 +971,17 @@ mod tests {
     use std::collections::BTreeSet;
     use tower::ServiceExt;
 
+    enum WorkerFeed {
+        Empty,
+        Notice(Value),
+        Error,
+        Stalled,
+    }
+
     struct StubService {
         runtime_result: Result<RuntimeInfo, DomainError>,
         live_error: Option<DomainError>,
+        worker_feed: WorkerFeed,
     }
 
     fn context(member: Option<&str>, role: &str) -> AuthContext {
@@ -1114,6 +1122,27 @@ mod tests {
             }
         }
 
+        async fn worker_broadcasts(
+            &self,
+            recipient: Option<&str>,
+            _now: f64,
+        ) -> Result<Option<Value>, DomainError> {
+            match &self.worker_feed {
+                WorkerFeed::Empty => Ok(None),
+                WorkerFeed::Notice(feed) => {
+                    assert_eq!(recipient, Some("agent-Vera-1"));
+                    Ok(Some(feed.clone()))
+                }
+                WorkerFeed::Error => {
+                    assert_eq!(recipient, Some("Vera"));
+                    Err(DomainError::ServiceUnavailable(
+                        "broadcast query failed".into(),
+                    ))
+                }
+                WorkerFeed::Stalled => std::future::pending().await,
+            }
+        }
+
         async fn list_tasks(
             &self,
             _auth: &AuthContext,
@@ -1198,6 +1227,7 @@ mod tests {
         let service: Arc<dyn ReadService> = Arc::new(StubService {
             runtime_result: Ok(runtime_info()),
             live_error: None,
+            worker_feed: WorkerFeed::Empty,
         });
         AppState::new(service)
     }
@@ -1411,6 +1441,7 @@ mod tests {
         let service: Arc<dyn ReadService> = Arc::new(StubService {
             runtime_result: Ok(runtime_info()),
             live_error: Some(DomainError::ServiceUnavailable("dead pool".into())),
+            worker_feed: WorkerFeed::Empty,
         });
         let app = build_router(
             AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
@@ -1768,6 +1799,11 @@ mod tests {
             match credentials {
                 Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
                 Credentials::Bearer("verifier") => Ok(context(Some("Vera"), "trusted_verifier")),
+                Credentials::Bearer("instance-verifier") => Ok(AuthContext {
+                    instance_enabled: Some(true),
+                    agent_id: Some("agent-Vera-1".into()),
+                    ..context(Some("Vera"), "trusted_verifier")
+                }),
                 Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
                 _ => Err(DomainError::Unauthorized("bearer token required".into())),
             }
@@ -2128,6 +2164,70 @@ mod tests {
         let response: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(response["ok"], true);
         assert!(response["lease_expires_at"].as_f64().is_some());
+    }
+
+    #[tokio::test]
+    async fn worker_heartbeat_uses_instance_agent_broadcast_recipient_and_reports_pause() {
+        let feed = json!({
+            "notices": [],
+            "next_cursor": 0,
+            "schedule": {"generation": 3, "mode": "pause", "task_id": null},
+        });
+        let service: Arc<dyn ReadService> = Arc::new(StubService {
+            runtime_result: Ok(runtime_info()),
+            live_error: None,
+            worker_feed: WorkerFeed::Notice(feed),
+        });
+        let app = build_router(
+            AppState::new(service)
+                .with_routes([RouteGroup::Verifiers].into_iter().collect())
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+
+        let (status, _, body) = call(
+            app,
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("instance-verifier"),
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["broadcasts"]["schedule"]["mode"], "pause");
+    }
+
+    #[tokio::test]
+    async fn claim_keeps_committed_job_when_optional_broadcast_query_fails_or_stalls() {
+        for worker_feed in [WorkerFeed::Error, WorkerFeed::Stalled] {
+            let service: Arc<dyn ReadService> = Arc::new(StubService {
+                runtime_result: Ok(runtime_info()),
+                live_error: None,
+                worker_feed,
+            });
+            let app = build_router(
+                AppState::new(service)
+                    .with_routes([RouteGroup::Verifiers].into_iter().collect())
+                    .with_verifier_service(Some(Arc::new(StubVerifier))),
+            );
+
+            let (status, _, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                call(
+                    app,
+                    post_json(
+                        "/api/verifiers/jobs/claim",
+                        Some("verifier"),
+                        json!({"worker_id": "w-1", "backend": "lean", "kinds": ["L1"]}),
+                    ),
+                ),
+            )
+            .await
+            .expect("optional broadcast lookup blocked the claim reply");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json(&body)["job"]["job_id"], "vj_001");
+            assert!(json(&body).get("broadcasts").is_none());
+        }
     }
 
     #[tokio::test]

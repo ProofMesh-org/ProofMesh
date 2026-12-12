@@ -81,6 +81,15 @@ pub trait ReadService: Send + Sync {
         ))
     }
 
+    /// Current agent broadcast feed attached to Worker claim and heartbeat replies.
+    async fn worker_broadcasts(
+        &self,
+        _recipient: Option<&str>,
+        _now: f64,
+    ) -> Result<Option<Value>, DomainError> {
+        Ok(None)
+    }
+
     /// Task catalogue for `GET /api/tasks`.
     async fn list_tasks(
         &self,

@@ -261,6 +261,19 @@ where
             .await
     }
 
+    async fn worker_broadcasts(
+        &self,
+        recipient: Option<&str>,
+        now: f64,
+    ) -> Result<Option<Value>, DomainError> {
+        Ok(Some(
+            self.registry
+                .live
+                .prover_broadcasts(recipient.unwrap_or_default(), now)
+                .await?,
+        ))
+    }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,
