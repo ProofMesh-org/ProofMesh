@@ -152,9 +152,10 @@ pub fn run(options: Options) -> Result<(), Error> {
         .with_preset("node")
         .and_then(|options| options.slot("8g", 1, None))
         .ok_or(Error::Configuration)?;
+    let lake = bin.join("lake");
     let verifier = Verifier {
         lean: &bin.join("lean"),
-        lake: Some(&bin.join("lake")),
+        lake: Some(&lake),
         directory: &project,
         workspace_lock: &state.join("workspace.lock"),
         baseline: TrustedBaseline {
