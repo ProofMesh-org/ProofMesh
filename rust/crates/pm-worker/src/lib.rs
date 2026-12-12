@@ -312,6 +312,28 @@ mod tests {
     }
 
     #[test]
+    fn undelivered_l1_failure_revokes_previous_confirmation() {
+        let mut reg = Registration::new("test".into()).unwrap();
+        reg.heartbeat(input(0), |_| Ok(healthy())).unwrap();
+        assert!(reg.personal_claim().is_ok());
+
+        let mut failed = input(0);
+        failed["capabilities"]["selfcheck"]["result"] =
+            json!({"id": "b".repeat(32), "checks": {"L1": {"ok": false}}});
+        assert_eq!(
+            reg.heartbeat(failed, |_| Err(Error::Transport)),
+            Err(Error::Transport)
+        );
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+
+        // The Host still confirms the last success because it missed the failure.
+        let mut idle = input(0);
+        idle["capabilities"]["selfcheck"]["result"] = Value::Null;
+        reg.heartbeat(idle, |_| Ok(healthy())).unwrap();
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
+    }
+
+    #[test]
     fn pressure_recovery_requires_new_host_confirmation() {
         use std::time::{Duration, Instant};
         let mut reg = Registration::new("test".into()).unwrap();
