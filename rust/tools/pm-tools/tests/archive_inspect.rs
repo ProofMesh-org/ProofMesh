@@ -378,3 +378,62 @@ fn waterfall_bounds_do_not_hide_late_error_flags_or_early_hops() {
     assert_eq!(report["waterfalls_input"]["normalized_v2_rows_excluded"], 7);
     assert!(!report.to_string().contains("private-"));
 }
+
+#[test]
+fn anomalies_match_legacy_evidence_joins_and_severities() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anomalies");
+    let file = input("fixture", &root.join("input.jsonl"));
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/anomalies/expected.json")).unwrap();
+    let report = cli(&["--file", &file, "--anomalies", "--limit", "0"], 0);
+    let a = &report["anomalies"];
+    for key in [
+        "has_critical",
+        "findings",
+        "anomaly_counts",
+        "pg_codes",
+        "broken_hops",
+    ] {
+        assert_eq!(a[key], expected[key], "{key}");
+    }
+    assert_eq!(a["broken_hops_total"], 4);
+    assert_eq!(a["broken_hops_complete"], true);
+    assert!(cli(&["--file", &file], 0).get("anomalies").is_none());
+    let flap_fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flaps/input.jsonl");
+    assert_eq!(
+        cli(
+            &["--file", &input("flaps", &flap_fixture), "--anomalies"],
+            0
+        )["anomalies"]["has_critical"],
+        true
+    );
+}
+#[test]
+fn incomplete_joins_are_unknown_and_private_flags_are_not_echoed() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("events");
+    let file = input("synthetic", &path);
+    let mut row: Value = serde_json::from_str(LEGACY.trim()).unwrap();
+    row["stage"] = json!("mcp.enqueue.done");
+    row["job_id"] = json!("private-job");
+    row["after_state"] = json!("QUEUED");
+    row["pg_code"] = json!("private-code");
+    row["anomaly_flags"] = json!(["private-flag", "slow_stage"]);
+    row["outcome"] = json!("error");
+    row["detail"] = json!({"replayed":true});
+    fs::write(&path, format!("{row}\n{TRACE}")).unwrap();
+    let small = cli(&["--file", &file, "--anomalies", "--limit", "0"], 0);
+    assert_eq!(small["anomalies"]["has_critical"], false);
+    assert_eq!(small["anomalies"]["normalized_v2_rows_excluded"], 7);
+    assert!(!small.to_string().contains("private-"));
+    row["detail"] = json!({});
+    let line = format!("{row}\n");
+    fs::write(&path, line.repeat(8193)).unwrap();
+    let capped = cli(&["--file", &file, "--anomalies", "--limit", "0"], 0);
+    let a = &capped["anomalies"];
+    assert_eq!(a["broken_hops_complete"], false);
+    assert!(a["has_critical"].is_null());
+    assert!(a["broken_hops_total"].is_null());
+    assert_eq!(a["untracked_evidence_rows"], 1);
+}

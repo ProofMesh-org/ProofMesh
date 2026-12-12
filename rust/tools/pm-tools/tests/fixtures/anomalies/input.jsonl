@@ -1,0 +1,13 @@
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":6,"stage":"vjob.complete.host","outcome":"ok","job_id":"finished"}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":1,"stage":"mcp.enqueue.done","outcome":"ok","job_id":"orphan","node_id":"n","lease_epoch":2,"after_state":"QUEUED","anomaly_flags":["enqueue_no_worker_bridge","slow_stage"],"pg_code":"40P01"}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":1,"stage":"mcp.enqueue.done","outcome":"ok","job_id":"covered-by-node","node_id":"n","lease_epoch":3,"after_state":"QUEUED"}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":2,"stage":"vjob.claim.host","outcome":"ok","job_id":"unexecuted","node_id":"n","lease_epoch":3,"worker_id":"w","detail":{"queue":"verification"}}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":3,"stage":"worker.slot.complete","outcome":"ok","job_id":"unacked","worker_id":"w","detail":{"queue":"verification"},"anomaly_flags":["stale_exec_class_on_done"]}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":4,"stage":"worker.slot.complete","outcome":"ok","job_id":"finished","detail":{"queue":"verification"}}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":5,"stage":"gb.outbox.transition","outcome":"ok","outbox_key":"settled","after_state":"RECONCILED"}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":3,"stage":"gb.outbox.dispatch","outcome":"ok","outbox_key":"settled","after_state":"DISPATCHING"}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":8,"stage":"gb.outbox.transition","outcome":"ok","outbox_key":"stuck","task_id":"t","after_state":"REMOTE_ACCEPTED"}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":9,"stage":"mcp.enqueue.done","outcome":"ok","job_id":"replayed","after_state":"QUEUED","detail":{"replayed":true}}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":10,"stage":"vjob.claim.host","outcome":"ok","job_id":"seen","detail":{"queue":"verification"}}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":12,"stage":"worker.slot.claim","outcome":"ok","job_id":"seen"}
+{"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":20,"stage":"db.tx.error","outcome":"ok","anomaly_flags":["pg_deadlock_40P01","pg_deadlock_40P01"],"pg_code":"40P01"}

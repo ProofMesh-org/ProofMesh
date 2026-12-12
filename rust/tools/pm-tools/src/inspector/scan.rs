@@ -1,3 +1,4 @@
+use super::anomalies::Anomalies;
 use super::flaps::StateFlaps;
 use super::options::{hex_id, Input, Options};
 use super::stage_stats::StageStats;
@@ -69,6 +70,7 @@ pub struct Scan<'a> {
     stage_stats: Option<StageStats>,
     flaps: Option<StateFlaps>,
     waterfalls: Option<Waterfalls>,
+    anomalies: Option<Anomalies>,
 }
 impl<'a> Scan<'a> {
     pub fn new(options: &'a Options) -> Self {
@@ -80,6 +82,7 @@ impl<'a> Scan<'a> {
             rows: BTreeMap::new(),
             duplicates: Vec::new(),
             stage_stats: options.stage_stats.then(StageStats::default),
+            anomalies: options.anomalies.then(Anomalies::default),
             flaps: options.state_flaps.then(StateFlaps::default),
             waterfalls: options
                 .waterfall_by
@@ -118,8 +121,15 @@ impl<'a> Scan<'a> {
         {
             return;
         }
-        if self.stage_stats.is_some() || self.flaps.is_some() || self.waterfalls.is_some() {
+        if self.stage_stats.is_some()
+            || self.flaps.is_some()
+            || self.waterfalls.is_some()
+            || self.anomalies.is_some()
+        {
             let source: Value = serde_json::from_slice(buf).expect("Reader accepted this JSON");
+            if let Some(anomalies) = &mut self.anomalies {
+                anomalies.observe(&source, v);
+            }
             if let Some(waterfalls) = &mut self.waterfalls {
                 waterfalls.observe(&source, v);
             }
@@ -318,6 +328,10 @@ impl<'a> Scan<'a> {
             let (findings, coverage) = flaps.finish();
             result["state_flaps"] = findings;
             result["state_flaps_input"] = coverage;
+        }
+        if let Some(anomalies) = self.anomalies {
+            let report = anomalies.finish(!matches!(status, 3 | 4));
+            result["anomalies"] = report;
         }
         if let Some(waterfalls) = self.waterfalls {
             let (groups, input) = waterfalls.finish(self.options.only_anomalies);

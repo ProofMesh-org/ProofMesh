@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub const HELP: &str = "pm-archive-inspect (--node LABEL=DIR | --file LABEL=JSONL)... [--from UTC] [--until UTC]\n  [--task-id ID] [--request-id ID] [--trace-id ID] [--job-id ID] [--node-id ID] [--submission-id ID] [--outbox-key ID] [--event-id HEX] [--expected-ids FILE]\n  [--format json|text] [--limit N] [--stage-stats] [--state-flaps] [--waterfall-by request_id|job_id|node_id|task_id|submission_id|outbox_key] [--only-anomalies]\nUTC: Unix milliseconds or YYYY-MM-DDTHH:MM:SS[.sss]Z, inclusive from / exclusive until.\nCorrelation IDs: raw ID or sha256:<archived digest>. --limit affects displayed rows only (default 100).";
+pub const HELP: &str = "pm-archive-inspect (--node LABEL=DIR | --file LABEL=JSONL)... [--from UTC] [--until UTC]\n  [--task-id ID] [--request-id ID] [--trace-id ID] [--job-id ID] [--node-id ID] [--submission-id ID] [--outbox-key ID] [--event-id HEX] [--expected-ids FILE]\n  [--format json|text] [--limit N] [--stage-stats] [--state-flaps] [--anomalies] [--waterfall-by request_id|job_id|node_id|task_id|submission_id|outbox_key] [--only-anomalies]\nUTC: Unix milliseconds or YYYY-MM-DDTHH:MM:SS[.sss]Z, inclusive from / exclusive until.\nCorrelation IDs: raw ID or sha256:<archived digest>. --limit affects displayed rows only (default 100).";
 
 pub struct Input {
     pub path: PathBuf,
@@ -18,6 +18,7 @@ pub struct Options {
     pub limit: usize,
     pub stage_stats: bool,
     pub state_flaps: bool,
+    pub anomalies: bool,
     pub waterfall_by: Option<String>,
     pub only_anomalies: bool,
 }
@@ -104,6 +105,7 @@ impl Options {
             limit: 100,
             stage_stats: false,
             state_flaps: false,
+            anomalies: false,
             waterfall_by: None,
             only_anomalies: false,
         };
@@ -111,6 +113,10 @@ impl Options {
         while let Some(flag) = args.next() {
             if !matches!(flag.as_str(), "--node" | "--file") && !flags.insert(flag.clone()) {
                 return Err("duplicate option");
+            }
+            if flag == "--anomalies" {
+                opt.anomalies = true;
+                continue;
             }
             if flag == "--only-anomalies" {
                 opt.only_anomalies = true;

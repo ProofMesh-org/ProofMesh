@@ -57,8 +57,16 @@ pub(super) struct StateFlaps {
     legacy_rows: u64,
     normalized_rows: u64,
     transitions: u64,
+    limit: Option<u64>,
+    pub(super) omitted: u64,
 }
 impl StateFlaps {
+    pub(super) fn bounded(limit: u64) -> Self {
+        Self {
+            limit: Some(limit),
+            ..Self::default()
+        }
+    }
     pub(super) fn observe(&mut self, raw: &Value, normalized: &Value) {
         if raw["schema"] != CHECKPOINT_SCHEMA {
             self.normalized_rows += 1;
@@ -80,6 +88,10 @@ impl StateFlaps {
         let Some(id) = normalized[id_field].as_str() else {
             return;
         };
+        if self.limit.is_some_and(|limit| self.transitions >= limit) {
+            self.omitted += 1;
+            return;
+        }
         self.transitions += 1;
         self.histories
             .entry((kind, id.to_owned()))

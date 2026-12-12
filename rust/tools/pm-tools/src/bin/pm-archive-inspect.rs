@@ -66,6 +66,9 @@ fn print_text(v: &serde_json::Value) {
             println!("state flap={finding}");
         }
     }
+    if let Some(anomalies) = v.get("anomalies") {
+        println!("anomalies={anomalies}");
+    }
     if let Some(groups) = v.get("waterfalls").and_then(serde_json::Value::as_array) {
         println!("waterfall input={}", v["waterfalls_input"]);
         for group in groups {

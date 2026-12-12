@@ -1,0 +1,80 @@
+{
+  "anomaly_counts": {
+    "enqueue_no_worker_bridge": 1,
+    "pg_deadlock_40P01": 2,
+    "slow_stage": 1,
+    "stale_exec_class_on_done": 1
+  },
+  "broken_hops": [
+    {
+      "entity_id": "88f6811ab5d8fc6d3177f9b7609ae0fcebfda187e5046b62d38bb539e88b74d7",
+      "from_stage": "mcp.enqueue.done",
+      "kind": "enqueue_without_worker_claim",
+      "missing_stage": "vjob.claim.host",
+      "node_id": "1b16b1df538ba12dc3f97edbb85caa7050d46c148134290feba80f8236c83db9",
+      "role": "prover",
+      "severity": "P0",
+      "ts_ms": 1
+    },
+    {
+      "entity_id": "0a67f2d3f6cc157f340261de0ff29332a3f1c04d982c17ca8a451ce569b57c05",
+      "from_stage": "vjob.claim.host",
+      "kind": "claim_without_worker_execution",
+      "missing_stage": "worker.slot.complete|vjob.complete.host",
+      "role": "verifier",
+      "severity": "P1",
+      "ts_ms": 2,
+      "worker_id": "50e721e49c013f00c62cf59f2163542a9d8df02464efeb615d31051b0fddc326"
+    },
+    {
+      "entity_id": "8338ea57c4dcdbaa44e4566e1b23e51511d992f3d151f59d1904d3369fa134ce",
+      "from_stage": "worker.slot.complete",
+      "kind": "worker_complete_without_host_ack",
+      "missing_stage": "vjob.complete.host",
+      "role": "verifier",
+      "severity": "P1",
+      "ts_ms": 3,
+      "worker_id": "50e721e49c013f00c62cf59f2163542a9d8df02464efeb615d31051b0fddc326"
+    },
+    {
+      "entity_id": "9c05ce79d0bfe037953b11f168069e5af4ea2605b8534a188f64dee6c0b643fe",
+      "from_stage": "gb.outbox.transition",
+      "kind": "outbox_unsettled_inflight",
+      "missing_stage": "gb.outbox.transition(RECONCILED|FAILED_TERMINAL)",
+      "role": "goldbach",
+      "severity": "P1",
+      "task_id": "e3b98a4da31a127d4bde6e43033f66ba274cab0eb7eb1c70ec41402bf6273dd8",
+      "ts_ms": 8
+    }
+  ],
+  "findings": [
+    {
+      "check_id": "CP-SRE-DEADLOCK",
+      "count": 2,
+      "flag": "pg_deadlock_40P01",
+      "role": "sre-pg",
+      "severity": "P0",
+      "title": "PostgreSQL deadlock detected (SQLSTATE 40P01)"
+    },
+    {
+      "check_id": "CP-PRV-BRIDGE",
+      "count": 1,
+      "flag": "enqueue_no_worker_bridge",
+      "role": "prover",
+      "severity": "P0",
+      "title": "Rust public_verification_jobs enqueued without worker verification_jobs bridge"
+    },
+    {
+      "check_id": "CP-PRV-STALE-CLASS",
+      "count": 1,
+      "flag": "stale_exec_class_on_done",
+      "role": "prover",
+      "severity": "P1",
+      "title": "Worker DONE verdict left stale ENV_FAULT/TRANSPORT execution_class in public receipt"
+    }
+  ],
+  "has_critical": true,
+  "pg_codes": {
+    "40P01": 2
+  }
+}
