@@ -5,9 +5,10 @@ runtime=${CONTAINER_RUNTIME:-docker}
 : "${PG_CONTAINER_ID:?set PG_CONTAINER_ID to a disposable PostgreSQL 16 container}"
 : "${PROOFMESH_DATABASE_URL:?set the disposable database URL for the shared network namespace}"
 export PROOFMESH_DATABASE_URL
-stage=$(mktemp -d)
-trap 'rm -rf -- "$stage"' EXIT
-chmod 755 "$stage"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+stage=$work/suite
+mkdir -m755 "$stage"
 
 # Use Cargo's artifact paths, including when the target directory is customized.
 cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
@@ -24,11 +25,11 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
            elif .reason == "compiler-artifact" and .executable and .target.name == "pm-host" and (.profile.test | not) then
              ["host-cli", .executable] | @tsv
            elif .reason == "compiler-artifact" and .executable and
-             (.profile.test or .target.name == "pm-worker" or .target.name == "pm-sqlite-import" or .target.name == "pm-archive-inspect") then
+             (.profile.test or .target.name == "check-native-suite" or .target.name == "pm-worker" or .target.name == "pm-sqlite-import" or .target.name == "pm-archive-inspect") then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            host_sync|gateway_scan|gateway_status_evidence|reconcile_upload_cli|probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
+            check-native-suite|host_sync|gateway_scan|gateway_status_evidence|reconcile_upload_cli|probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
@@ -61,54 +62,23 @@ grep -Eq '^test result: ok[.] 1 passed; 0 failed; 0 ignored' <<<"$report"
         for interpreter in python python3; do
             if command -v "$interpreter"; then exit 1; fi
         done
-        check() {
-            local binary=$1
-            shift
-            echo "Running $binary $*"
-            "/suite/$binary" --test-threads=1 "$@" | tee /tmp/report
-            grep -Eq "test result: ok[.] [1-9][0-9]* passed" /tmp/report
-        }
-        check probe
-        check event_replay_cli
-        check archive_capacity_cli
-        check archive_drill --exact synthetic_cross_node_archive_drill
-        check pm-host checkpoint_sink::tests::
-        check archive_inspect
-        check import
-        check guard
-        check verification frozen_statement_guard_preserves_local_simp_boundaries
-        check verification --exact strict_and_template_guards_match_legacy_proof_inputs
-        check mcp_service input_validation_parity_tokens_paired_submission_fragments_and_modules
-        check lifecycle probe_outcomes_preserve_python_execution_contract
-        check capacity
-        check lifecycle successful_launcher_stops_redirected_child
-        check pm_executor workspace_tests::
-        check pm_worker hardware::tests::
-        check pm_worker inventory::tests::
-        check pm_executor settings::tests::
-        check live_parity
-        check pg_migration_integration
-        check pm_domain goldbach_gap::tests::
-        check pm_domain goldbach_policy::tests::
-        check pm_domain goldbach_retry::tests::
-        check pm_domain goldbach_sync::tests::
-        check pg_goldbach_import
-        check pg_goldbach_intent
-        check pg_goldbach_receipt
-        check pg_goldbach_sync
-        check gateway_scan
-        check gateway_status_evidence
-        check reconcile_upload_cli
-        check host_sync
-        check pg_integration
-        check pg_account_admin_integration
-        check pg_planner_settings_integration
-        check pg_nodes_cas_integration
-        check pg_queue_integration
-        check pm-host prover_disconnect_returns_committed_stop_while_notices_are_locked
-        check pg_selfcheck
-        check pg_verifier_workers_integration
-        check pm_worker lease::
-        check pm-host tests::worker_http::rust_worker_
-        check pm_worker transport::recovery_tests::
-    '
+        timeout --kill-after=10s 15m /suite/check-native-suite
+    ' | tee "$work/shared.log"
+
+# Only copy the validated numeric summary into GitHub, never raw test output.
+summary=$(tail -n 1 "$work/shared.log")
+[[ $summary =~ ^Native\ shared\ suite:\ ([0-9]+)\ groups,\ ([0-9]+)\ passed,\ ([01])\ ignored$ ]]
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    {
+        echo '### Native tests without Python'
+        echo
+        echo '| Test environment | Groups | Passed | Ignored |'
+        echo '| --- | ---: | ---: | ---: |'
+        echo '| Isolated 512 MiB cgroup | 1 | 1 | 0 |'
+        echo "| Shared PG16 and loopback | ${BASH_REMATCH[1]} | ${BASH_REMATCH[2]} | ${BASH_REMATCH[3]} |"
+        if [[ ${BASH_REMATCH[3]} == 1 ]]; then
+            echo
+            echo 'The personal Worker process test requires a separate real Lean toolchain.'
+        fi
+    } >> "$GITHUB_STEP_SUMMARY"
+fi

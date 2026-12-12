@@ -20,7 +20,28 @@ fn reply(mut stream: std::net::TcpStream, status: u16, body: Value) {
     write!(stream,"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len()).unwrap();
 }
 fn read(listener: &TcpListener) -> (String, Value, std::net::TcpStream) {
-    read_stream(listener.accept().unwrap().0)
+    use std::time::{Duration, Instant};
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                return read_stream(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for Worker probe"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("probe listener failed: {e}"),
+        }
+    }
 }
 fn read_stream(stream: std::net::TcpStream) -> (String, Value, std::net::TcpStream) {
     read_request(stream, None)
