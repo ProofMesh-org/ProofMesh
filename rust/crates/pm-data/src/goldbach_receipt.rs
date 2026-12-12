@@ -9,13 +9,16 @@ const OUTBOX: &str = "goldbach_outbox";
 fn invalid() -> DataError {
     DataError::Conflict("invalid or mismatched gateway receipt".into())
 }
-async fn load(db: &mut PgConnection, name: &str) -> Result<Value, DataError> {
-    let raw: String =
-        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1 FOR UPDATE")
-            .bind(name)
-            .fetch_optional(db)
-            .await?
-            .ok_or_else(invalid)?;
+async fn load(db: &mut PgConnection, name: &str, apply: bool) -> Result<Value, DataError> {
+    let raw: String = sqlx::query_scalar(if apply {
+        "SELECT value FROM runtime_settings WHERE name=$1 FOR UPDATE"
+    } else {
+        "SELECT value FROM runtime_settings WHERE name=$1"
+    })
+    .bind(name)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(invalid)?;
     serde_json::from_str(&raw).map_err(|_| invalid())
 }
 /// Call only with the legacy gateway stopped. Lock in lexical order, then
@@ -36,16 +39,46 @@ pub async fn reconcile(
     now: f64,
     observed: Option<Observation<'_>>,
 ) -> Result<Recovery, DataError> {
-    let mut tx = pool.begin_read_write().await?;
-    let mut jobs = load(&mut tx, JOBS).await?;
-    let mut outbox = load(&mut tx, OUTBOX).await?;
+    evaluate(pool, key, now, observed, true).await
+}
+
+/// Simulate the identical checks on an immutable snapshot, with no row locks.
+pub async fn preview(
+    pool: &PgPoolHandle,
+    key: &str,
+    now: f64,
+    observed: Option<Observation<'_>>,
+) -> Result<Recovery, DataError> {
+    evaluate(pool, key, now, observed, false).await
+}
+
+async fn evaluate(
+    pool: &PgPoolHandle,
+    key: &str,
+    now: f64,
+    observed: Option<Observation<'_>>,
+    apply: bool,
+) -> Result<Recovery, DataError> {
+    let mut tx = if apply {
+        pool.begin_read_write().await?
+    } else {
+        pool.begin_read_only().await?
+    };
+    // A configured but unmigrated schema must not fall through to public.
+    sqlx::query(
+        "SELECT pg_catalog.set_config('search_path',pg_catalog.quote_ident(current_schema()),true)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let mut jobs = load(&mut tx, JOBS, apply).await?;
+    let mut outbox = load(&mut tx, OUTBOX, apply).await?;
     let before = jobs.clone();
     let result = match observed {
         None => recover(&mut outbox, &mut jobs, key, now),
         Some(o) => reconcile_observation(&mut outbox, &mut jobs, key, now, o),
     }
     .ok_or_else(invalid)?;
-    if result == Recovery::Recorded {
+    if apply && result == Recovery::Recorded {
         for (name, doc) in [(JOBS, &jobs), (OUTBOX, &outbox)] {
             if name == JOBS && *doc == before {
                 continue;

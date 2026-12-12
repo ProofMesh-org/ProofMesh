@@ -8,6 +8,7 @@ mod checkpoint_sink;
 mod config;
 mod fallback;
 mod migrate_cli;
+mod upload_recovery;
 mod wiring;
 
 use std::error::Error;
@@ -47,8 +48,11 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1);
-    #[cfg(unix)]
     let mut args = args.peekable();
+    if args.peek().is_some_and(|arg| arg == "--reconcile-upload") {
+        args.next();
+        return upload_recovery::run(args.collect()).await;
+    }
     #[cfg(unix)]
     if args.peek().is_some_and(|arg| arg == "--replay-events") {
         args.next();
