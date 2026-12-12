@@ -165,6 +165,7 @@ pub mod goldbach_sources;
 pub mod goldbach_sync;
 mod hardware;
 mod metrics;
+pub mod patrol;
 mod planner;
 mod proof;
 mod queue;
