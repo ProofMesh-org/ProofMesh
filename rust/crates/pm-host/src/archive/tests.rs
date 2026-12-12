@@ -227,6 +227,7 @@ async fn pg_event_outbox_recovery() {
                     .unwrap();
                 exercise_event_delivery(&pool).await;
                 exercise_replay(&pool).await;
+                exercise_results(&pool).await;
                 pool.close().await;
             })
             .await
@@ -519,4 +520,87 @@ fn offline_container_recovery() {
     let reopened = Container(work.0.join("reopen.cid"));
     assert!(run(true, &reopened).status().unwrap().success());
     assert_eq!(ids(&volume), BTreeSet::from([1, 2, 3]));
+}
+
+async fn exercise_results(pool: &pm_data::PgPoolHandle) {
+    use pm_data::event_outbox::{Replay, ReplayRange};
+    let db = pool.pool();
+    let start: i64 = sqlx::query_scalar("SELECT max(cursor_id)+1 FROM node_event_outbox")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM pg_trigger WHERE tgname IN ('capture_terminal_job','capture_verification_result') AND tgrelid IN ('verification_jobs'::regclass,'verifications'::regclass) AND tgenabled='D'").fetch_one(db).await.unwrap(),2);
+    sqlx::raw_sql("ALTER TABLE verification_jobs ENABLE TRIGGER capture_terminal_job;
+        ALTER TABLE verifications ENABLE TRIGGER capture_verification_result;
+        INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES('private-task','Demo','fixture','[]','lean');
+        INSERT INTO nodes(node_id,task_id,statement,imports) VALUES('private-node','private-task','fixture','[]');").execute(db).await.unwrap();
+    let finish="UPDATE verification_jobs SET status='DONE',source='',result_json='private-result' WHERE job_id='private-job'";
+    let verify="INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,lean_error_digest,verifiable_fact,compiler_checked,counts_toward_job_outcome)
+        VALUES('private-node',1,'L1','lean',$1,1,1,'private-error','private-fact',$2,$3)";
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query(finish).execute(&mut *tx).await.unwrap();
+    sqlx::query(verify)
+        .bind(1)
+        .bind(1)
+        .bind(1)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    for _ in 0..2 {
+        sqlx::query(finish).execute(db).await.unwrap();
+    }
+    for (ok, checked, counts) in [(1, 0, 1), (0, 1, 0), (0, 1, 1), (1, 1, 1)] {
+        sqlx::query(verify)
+            .bind(ok)
+            .bind(checked)
+            .bind(counts)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let mut replay = Replay::open(pool, ReplayRange::Cursor(start, i64::MAX))
+        .await
+        .unwrap();
+    let page = replay.next_page().await.unwrap();
+    replay.close().await.unwrap();
+    assert_eq!(page.len(), 5);
+    let states = [
+        "DONE",
+        "INCONCLUSIVE",
+        "INCONCLUSIVE",
+        "REJECTED",
+        "VERIFIED",
+    ];
+    for ((_, row), state) in page.iter().zip(states) {
+        let data = row.fields();
+        assert_eq!(data["detail"]["state"], state);
+        assert!(!row.json_line().contains("private-"));
+        assert_eq!(
+            data["stage"],
+            if state == "DONE" {
+                "job.completed"
+            } else {
+                "verification.result"
+            }
+        );
+        assert_eq!(data.get("node_id").is_some(), state != "DONE");
+        assert_eq!(data.get("job_id").is_some(), state == "DONE");
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT job_seq FROM node_event_outbox WHERE state='DONE'")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT job_seq FROM node_event_outbox WHERE state='VERIFIED'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        4
+    );
 }

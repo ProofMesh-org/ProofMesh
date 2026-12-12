@@ -16,12 +16,21 @@ impl Delivery {
     fn decode(row: sqlx::postgres::PgRow) -> Result<Self, DataError> {
         let key: String = row.try_get("producer")?;
         let state: String = row.try_get("state")?;
+        let business_key: String = row.try_get("job_hash")?;
+        let node = business_key.strip_prefix("node:");
+        let stage = match (node.is_some(), state.as_str()) {
+            (false, "QUEUED") => "job.queued",
+            (false, "CLAIMED") => "worker.claim",
+            (false, "DONE" | "FAILED" | "EXPIRED") => "job.completed",
+            (true, "VERIFIED" | "REJECTED" | "INCONCLUSIVE") => "verification.result",
+            _ => "invalid",
+        };
         let raw = json!({
             "schema": EVENT_SCHEMA, "event_id": event_id("pm-host", &key),
             "stream": "state", "service": "pm-host",
-            "stage": if state == "QUEUED" {"job.queued"} else {"worker.claim"},
+            "stage":stage,"node_id":node,
             "task_id": row.try_get::<String,_>("task_hash")?,
-            "job_id": row.try_get::<String,_>("job_hash")?,
+            "job_id": node.is_none().then_some(&business_key),
             "worker_id": row.try_get::<Option<String>,_>("worker_hash")?,
             "claim_id": row.try_get::<Option<String>,_>("claim_hash")?,
             "source_ms": row.try_get::<i64,_>("source_ms")?, "stored_ms": null,

@@ -61,7 +61,7 @@ The first command checks a real SIGKILL and tail recovery, interprocess exclusio
 | `verification_jobs` 行触发器 | 插入或转入 QUEUED | `pm-host` 记录 `job.queued`，包括重新排队 |
 | 同一触发器 | 转入 CLAIMED 或领取代次改变 | `pm-host` 记录 `worker.claim`，时间为数据库观察到领取的时间，无法证明 Worker 已收到响应 |
 
-只采集有非空 `task_id` 的作业。续租和重复写相同状态、代次不产生新事件。DONE 不能证明验证成功，验证结果、完成和网关回执尚未接入。业务键为作业 ID 的 SHA-256。作业行锁串行化同一作业的变更，`job_seq` 递增，保留历史行。不同作业之间的 `cursor_id` 仅表示分配顺序，可能留空或晚提交，不能当作提交水位。投递按待确认状态查找，按作业阻止越序。每行保存随机 UUID `producer_key`，事件 ID 遵循 [F1](../contracts/events/README.md)，重试沿用该键。任务、作业、Worker 和领取标识在 PG 中只保存摘要。
+只采集有非空 `task_id` 的作业。续租和重复写相同状态、代次不产生新事件。完成和验证记录由版本 9 单独控制，见下节。业务键为作业 ID 的 SHA-256。作业行锁串行化同一作业的变更，`job_seq` 递增，保留历史行。不同作业之间的 `cursor_id` 仅表示分配顺序，可能留空或晚提交，不能当作提交水位。投递按待确认状态查找，按作业阻止越序。每行保存随机 UUID `producer_key`，事件 ID 遵循 [F1](../contracts/events/README.md)，重试沿用该键。任务、作业、Worker 和领取标识在 PG 中只保存摘要。
 
 ### 合成环境演练
 
@@ -102,3 +102,18 @@ pm-archive-inspect --node replay=./replay-cursor --format json
 每次命令开启一个 `REPEATABLE READ READ ONLY` 快照，按游标升序每页读取 256 行，包括待投、隔离和已确认记录。快照建立后提交的行要在下一次回放中查看。并发事务可能较晚提交较小的游标，跨次对账要覆盖重叠区间并按 `event_id` 去重。大量数据分窗导出可减少长事务和磁盘压力。
 
 输出目录必须不存在。工具创建权限 0700 的目录和权限 0600 的临时文件，完整读取并同步后用硬链接发布一个供检查器读取的 JSONL 段。目标文件系统须支持硬链接。未完成的临时文件不作为成功结果，失败后检查空间、格式及权限，使用新目录重试。每条记录沿用原事件 ID，`stored_ms` 保留 null，检查器使用 `source_ms`。该输出只能证明业务事件在数据库快照中可见。核实某个节点的持久化情况仍需检查其原始卷。
+
+### 作业终态与验证结果（迁移 9）
+
+版本 9 追加两个独立且默认关闭的触发器。升级保留版本 8 的采集开关。先更新所有消费者、检查器和中心读取器，使其接受新增阶段和状态，再在合成环境开启下列触发器。旧消费者不能识别新增枚举，回退前先停止采集并用新版读者排空待投记录。保留新版工具用于读取这段时间的档案。
+
+```sql
+ALTER TABLE verification_jobs ENABLE TRIGGER capture_terminal_job;
+ALTER TABLE verifications ENABLE TRIGGER capture_verification_result;
+```
+
+- `job.completed` 记录 DONE、FAILED 或 EXPIRED，沿用同一作业序号。租约回收清空 Worker 和 claim 时，仅在代次未变的情况下使用变更前的关联摘要。DONE 只表示作业结束。
+- `verification.result` 在 `verifications` 新增时记录一次单独的验证结果。只有参与判定、守卫通过、编译器实检并且 Lean 或 Docker 后端返回成功才记录 VERIFIED。明确失败记为 REJECTED，未计入结果、未实检或无法确认的成功记为 INCONCLUSIVE。单次成功不代表整个任务已经完成或官方已接受。
+- 验证记录按节点序列化，内部业务键为 `node:` 加节点摘要。输出只给 `node_id` 和 `task_id` 的摘要，不猜测 `job_id`。不传送错误内容、验证事实或源码。任务、作业和节点时钟之间无全局提交顺序保证。
+
+关闭时将上述两条语句的 `ENABLE` 换为 `DISABLE`。即使终态采集关闭，版本 8 的排队和领取仍遵循原开关。官方回执仍需单独接入。

@@ -117,6 +117,12 @@
       "name": "event-outbox",
       "sql": "migrations/0008-event-outbox.sql",
       "checksum": "bf1c26f485b4bfa1a8678858105453a813d65edd292a5ca3562c94202fa0f307"
+    },
+    {
+      "version": 9,
+      "name": "event-results",
+      "sql": "migrations/0009-event-results.sql",
+      "checksum": "3bcad4cbf00d3f84c09a6a5011e60c9104825652ad0b34b08db1c9c55f461509"
     }
   ]
 }

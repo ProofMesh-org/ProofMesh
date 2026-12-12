@@ -50,3 +50,7 @@ for row in rows:
     validator.validate(json.loads(row))
 PY
 ```
+
+## 兼容扩展（迁移 9）
+
+`pm.event.v2` 新增两个可选生产阶段。`job.completed` 使用 DONE、FAILED、EXPIRED，并按作业关联。`verification.result` 使用 VERIFIED、REJECTED、INCONCLUSIVE，并按节点关联。原七行夹具与 ID 算法未变。旧读者只接受原枚举，需先升级读者再开启新触发器。具体判定与回退步骤见[节点档案说明](../../docs/NODE_EVENT_ARCHIVE.md)。

@@ -59,6 +59,8 @@
         "queue.depth",
         "worker.claim",
         "worker.complete",
+        "job.completed",
+        "verification.result",
         "job.verified",
         "gateway.receipt",
         "legacy.checkpoint"
@@ -117,6 +119,10 @@
             "CLAIMED",
             "VERIFIED",
             "ACCEPTED",
+            "DONE",
+            "EXPIRED",
+            "REJECTED",
+            "INCONCLUSIVE",
             "FAILED"
           ]
         },
