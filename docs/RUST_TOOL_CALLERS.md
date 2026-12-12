@@ -1,5 +1,13 @@
 # Python callers during the Rust tool transition (#498 / #499)
 
+## Active tool entry points
+
+Linux and Windows CI, staging packaging and the participant-v1 image build now use `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out DIR`. The compatibility matrix invokes the same implementation in a bounded subprocess with contract credentials removed. A registered Client zipapp still needs Python for its version probe. The participant-v1 smoke job builds `release-smoke` before exposing the verifier credential and passes the environment variable name to the executable. It checks the same pinned digest before promotion. No image tag or promotion policy changes.
+
+The separately gated participant-v3 workflow still uses the reference packager and Python end-to-end harness. Historical rollback drills retain their checkout-specific commands. The Rust packager writes a stored ZIP with a new digest and size. Deploy the generated sidecar and manifest together with the new archive. For rollback, restore the corresponding workflow step and all three assets from the same previous revision. Avoid mixing artifacts from different builders.
+
+## Historical caller inventory
+
 At `4b2c6b693905`, **five Python tools remain in `scripts/`**. Four workflows make eight direct calls to three Engine tools. The two offline tools still have Python test callers and documented operator uses. Staging uses Python to check the packaged Worker's version and Rust to migrate the database.
 
 This map covers tracked files in the Engine checkout. Links point to call sites, tests or instructions at the inspected revision. Workflow definitions show what a job would run. They do not establish which releases or services are live. [The #493 inventory](493-python-inventory.md) describes an earlier tree.

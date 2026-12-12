@@ -9,3 +9,4 @@ pub mod inspector {
     mod stage_stats;
     mod waterfalls;
 }
+pub mod worker_bundle;

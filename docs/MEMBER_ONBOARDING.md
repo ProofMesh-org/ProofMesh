@@ -32,7 +32,7 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
   Host 接受 Lean 与 Mathlib 两项自检后，容器可接本人和其他成员的共享草稿。
   开放派单课题的基础草稿源码可能在其他成员的机器上编译。
 - 无 Docker 时，Linux 机器需具备可用的 bwrap、systemd 用户资源限制、匹配的 Lean 与 Mathlib。
-  在受信任的 Engine 检出运行 `python3 scripts/build_worker.py --out dist`。
+  在受信任的 Engine 检出运行 `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out dist`。
   设置 `PROOFMESH_LEAN_PROJECT` 和 `PROOFMESH_WORKER_PYZ` 为项目与 dist/worker.pyz 的绝对路径，
   然后执行 `sh install.sh verifier --direct`。默认仅验证本人草稿。Worker 在前台运行，退出终端即停止。
   基础模式扫描扩展库失败时，本次进程只申报 Lean 和 Mathlib，仍需通过 Host 自检。需要扩展时请修复项目并重启 Worker。

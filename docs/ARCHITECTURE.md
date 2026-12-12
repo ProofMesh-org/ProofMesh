@@ -281,7 +281,7 @@ and `Sort _` continue through Lean's type checks.
 
 ```sh
 worker_bundle=$(mktemp -d)
-python3 scripts/build_worker.py --out "$worker_bundle"
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
 docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"
 ```
 

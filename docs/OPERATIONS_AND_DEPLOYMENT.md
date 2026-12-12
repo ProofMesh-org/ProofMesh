@@ -266,7 +266,7 @@ Worker 验证 SHA-256 后将源码在目标 Docker 镜像或有资源限制的 `
 ```sh
 revision=$(git -C "$LAKE_PROJECT" rev-parse HEAD)
 worker_bundle=$(mktemp -d)
-python3 scripts/build_worker.py --out "$worker_bundle"
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
 docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-arg "PROJECT_REVISION=$revision" \
   -t "$PRIVATE_IMAGE_TAG" "$LAKE_PROJECT"
 docker push "$PRIVATE_IMAGE_TAG"
@@ -312,7 +312,7 @@ v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后
    cp .dockerignore "$context/.dockerignore"
    lock_sha=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
    worker_bundle=$(mktemp -d)
-   python3 scripts/build_worker.py --out "$worker_bundle"
+   cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
    docker buildx build --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --platform linux/amd64,linux/arm64 \
      --build-arg "GOLDBACH_COMMIT=$commit" \
      --build-arg "GOLDBACH_MANIFEST_SHA256=$lock_sha" \

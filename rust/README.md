@@ -33,7 +33,7 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 
 ### Retired reference tools (#498)
 
-The following five Python scripts were retired after comparing their contracts at `c60fb7cd648aa45699d112d8d853399f3cb89a3f`. Use a separate checkout at that revision for historical comparisons. The current workspace contains native gates and fixtures. Python is still used to build the historical Worker zipapp and run a registered Python client when those matrix entries are requested.
+The following five Python scripts were retired after comparing their contracts at `c60fb7cd648aa45699d112d8d853399f3cb89a3f`. Use a separate checkout at that revision for historical comparisons. The current workspace contains native gates and fixtures. The matrix builds the Worker zipapp using the Rust builder in a bounded subprocess. Executing a registered Python client still needs Python. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test compat_matrix` to check the native build, a forbidden Worker dependency and a missing `worker_ref`.
 
 | Historical script under `scripts/` | `pm-tools` binary | Comparison on the pinned revision |
 | --- | --- | --- |

@@ -5,7 +5,7 @@ name: Publish participant verifier
 # does NOT move the stable `participant-v1` alias: an image reaches the alias only
 # through an explicit workflow_dispatch promotion, which first runs the `smoke`
 # job — one heartbeat, one admission read and one claim against the target Host
-# via scripts/release_smoke.py. See docs/IMAGE_RELEASE.md.
+# via the Rust release-smoke driver. See docs/IMAGE_RELEASE.md.
 on:
   push:
     tags: ['verifier-image-v1-*']
@@ -95,7 +95,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Prepare the standalone Worker
         run: |
-          python3 scripts/build_worker.py --out "$RUNNER_TEMP/worker"
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$RUNNER_TEMP/worker"
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -219,6 +219,9 @@ jobs:
           test "$digest" = "$EXPECTED_DIGEST" || {
             echo "::error::Candidate digest changed before smoke"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the smoke driver before loading verifier credentials
+        run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-tools --bin release-smoke
       - name: Run the host-compatibility smoke against the target Host
         env:
           SMOKE_HOST_URL: ${{ secrets.SMOKE_HOST_URL }}
@@ -228,7 +231,7 @@ jobs:
           set -euo pipefail
           : "${SMOKE_HOST_URL:?missing repository secret SMOKE_HOST_URL (target Host base URL)}"
           : "${SMOKE_TOKEN:?missing repository secret SMOKE_VERIFIER_TOKEN (dedicated verifier member token)}"
-          PROOFMESH_TOKEN="$SMOKE_TOKEN" python3 scripts/release_smoke.py \
+          rust/target/debug/release-smoke --token-env SMOKE_TOKEN \
             --image "$IMAGE" \
             --digest "$DIGEST" \
             --url "$SMOKE_HOST_URL"

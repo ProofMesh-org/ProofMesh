@@ -60,7 +60,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin che
 | 角色 | 负责 |
 | :--- | :--- |
 | 镜像负责人 | 手动构建 `basic` / `heavy` 两档镜像，自行推送 GHCR 并记录每架构 digest，产出 baseline 三元组、`runtime.json` 与准入策略 |
-| Worker 发布方 | 用 `python scripts/build_worker.py --runtime-json <runtime.json>` 生成 `worker.pyz` 和 `worker-bundle.json`，在清单的 `runtime` 中保存交接元数据 |
+| Worker 发布方 | 用 `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --runtime-json <runtime.json>` 生成 `worker.pyz` 和 `worker-bundle.json`，在清单的 `runtime` 中保存交接元数据 |
 | Host 运维 | 用 [Rust Host 的 systemd 单元](../deploy/pm-host.service.example)和[环境变量模板](../deploy/pm-host.env.example)部署 `pm-host` |
 
 ## 两档镜像：basic 与 heavy（手动构建）
@@ -75,7 +75,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin che
 
 ```sh
 worker_bundle=$(mktemp -d)
-python3 scripts/build_worker.py --out "$worker_bundle"
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
 
 docker buildx build \
   --target basic \
@@ -150,7 +150,7 @@ git push origin verifier-image-v1-YYYYMMDD.N
 工作流先用 `baseline` 作业解析公开 Goldbach 仓 `main` 的 HEAD 提交，把同一个提交固定给两个架构；
 再用原生 amd64（`ubuntu-24.04`）和 arm64（`ubuntu-24.04-arm`）runner 各构建一次
 `deploy/Dockerfile.verifier` 的 `--target participant`，构建上下文是该项目检出的 `lean/` 目录，外加
-`scripts/build_worker.py` 打的 `worker_bundle`；`participant` stage 断网编译 `Nat.prime_two` 后按
+`pm-tools build-worker` 打的 `worker_bundle`；`participant` stage 断网编译 `Nat.prime_two` 后按
 digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引，**只打本次的
 `verifier-image-v1-YYYYMMDD.N` 一个 tag**。候选与提升两次运行的 Summary 都列出索引 digest，
 以及从该索引读取的 `linux/amd64` 和 `linux/arm64` 镜像 manifest digest。发布说明可直接复制这三行。
@@ -168,7 +168,7 @@ gh workflow run participant-image.yml --ref main \
   -f expected_digest=sha256:<候选索引 digest>
 ```
 
-该次运行要求从默认分支启动。`smoke` 作业在传入探针凭据之前，先核对版本标签格式和实际索引摘要与 `expected_digest` 一致。随后用 `scripts/release_smoke.py` 检查经认证的 HTTPS 健康响应（`component=pm-host` 且版本非空），再
+该次运行要求从默认分支启动。`smoke` 作业在传入探针凭据之前，先核对版本标签格式和实际索引摘要与 `expected_digest` 一致。随后用 `release-smoke` 检查经认证的 HTTPS 健康响应（`component=pm-host` 且版本非空），再
 对这个 **digest** 跑一次 Worker 自带的 `--probe-host`——一次心跳、一次准入读取、一次认领，
 三步全 2xx 才算过（digest 固定，写 tag 会命中本地缓存）。`smoke` 失败或缺少仓库 secret 时
 `promote` 不会运行，提升被阻断。`promote` 自己也会核对版本 tag 的索引 digest 与
@@ -186,12 +186,14 @@ gh workflow run participant-image.yml --ref main \
 探针的准入步要求目标 Host 能应答 `/api/verifiers/admission`：Rust Host 未接管该路由时回退
 Python fallback，纯 Rust 部署没配 fallback 会 404——判读见[发布前冒烟](#发布前冒烟--version-不算验收)。
 
-提升前想在本地或预发 Host 上先跑一遍，直接用脚本：
+提升前想在本地或预发 Host 上先跑一遍，运行以下命令。
 
 ```sh
-PROOFMESH_TOKEN=<verifier 令牌> python3 scripts/release_smoke.py \
+cargo build --locked --manifest-path rust/Cargo.toml -p pm-tools --bin release-smoke
+# 通过专用凭据环境变量 SMOKE_TOKEN 运行，避免将令牌放入参数。
+rust/target/debug/release-smoke --token-env SMOKE_TOKEN \
   --image ghcr.io/proofmesh-org/proofmesh-verifier \
-  --digest sha256:<候选索引 digest> \
+  --digest "$EXPECTED_DIGEST" \
   --url "$PROOFMESH_URL"
 ```
 
@@ -270,7 +272,7 @@ Rust Host 的 `/api/health` 要凭据（匿名 401，因为载荷里带成员角
 
 ### 发布前冒烟：`--version` 不算验收
 
-> 本节流程已由 participant-image.yml 的 `smoke` 作业机械化：`scripts/release_smoke.py` 封装
+> 本节流程已由 participant-image.yml 的 `smoke` 作业机械化：`release-smoke` 封装
 > `--probe-host`，提升前自动执行、失败阻断（见[第二步：提升](#第二步提升冒烟作业自动执行失败阻断)）。
 > 下面的手工步骤仍适用于本地预检与不带 CI 的环境。
 
@@ -536,7 +538,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin ima
 1. 构建 Worker 制品。
 
    ```sh
-   python scripts/build_worker.py --out dist/worker --runtime-json dist/image/runtime.json
+   cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out dist/worker --runtime-json dist/image/runtime.json
    ```
 
    `dist/image/runtime.json` 就是[产出与交接材料](#产出与交接材料)里手动生成的交接文件；不传
@@ -567,7 +569,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin che
 
 # BuildKit 语法/结构 lint，不构建
 worker_bundle=$(mktemp -d)
-python3 scripts/build_worker.py --out "$worker_bundle"
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
 docker buildx build --call=check --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-context prewarmed=/tmp/empty .
 
 # Worker 打包、档位校验与镜像摘要元数据

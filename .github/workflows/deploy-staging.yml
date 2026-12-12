@@ -95,7 +95,7 @@ jobs:
           mkdir -p "$stage/bin" "$stage/worker"
           install -m 0755 rust/target/x86_64-unknown-linux-musl/release/pm-host "$stage/bin/pm-host"
           (cd "$stage" && sha256sum bin/pm-host > bin/pm-host.sha256)
-          python scripts/build_worker.py --out "$stage/worker"
+          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$stage/worker"
           cp -a proofmesh "$stage/proofmesh"
           find "$stage/proofmesh" -name '__pycache__' -type d -exec rm -rf {} +
           tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .

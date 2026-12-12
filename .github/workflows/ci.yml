@@ -48,8 +48,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install pytest "psycopg[binary]" "pyyaml>=6.0"
       - run: pytest -q
-      - run: python scripts/build_worker.py --out "$RUNNER_TEMP/worker-ci"
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$RUNNER_TEMP/worker-ci"
       - name: Verify deployment templates and Caddy routes
         run: |
           set -euo pipefail
@@ -101,5 +101,5 @@ jobs:
       - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --rust-root rust
       - run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers --test deployment
       - run: pytest -q
-      - run: python scripts/build_worker.py --out "$env:RUNNER_TEMP\worker-ci"
+      - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$env:RUNNER_TEMP\worker-ci"
       - run: python -m proofmesh.cli --version

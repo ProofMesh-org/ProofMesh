@@ -49,10 +49,13 @@ fn engine(row: &Value) -> Probe {
     }
 }
 fn python() -> Command {
-    let mut cmd = Command::new(
+    let cmd = Command::new(
         setting("PROOFMESH_TEST_PYTHON")
             .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
     );
+    restricted(cmd)
+}
+fn restricted(mut cmd: Command) -> Command {
     cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
@@ -159,9 +162,13 @@ fn worker(row: &Value) -> Probe {
     let Ok(dir) = tempfile::tempdir() else {
         return Probe::Failed("worker temporary directory unavailable".into());
     };
+    // Reuse this executable so a standalone matrix still has the Rust builder.
+    let Ok(exe) = env::current_exe() else {
+        return Probe::Failed("worker build executable unavailable".into());
+    };
     let outcome = run_bounded(
-        python()
-            .arg("scripts/build_worker.py")
+        restricted(Command::new(exe))
+            .arg("--build-worker")
             .arg("--out")
             .arg(dir.path()),
         "worker build",
@@ -223,6 +230,9 @@ fn report(manifest: &Value) -> Result<(String, bool), String> {
     Ok((report, failed))
 }
 fn main() -> ExitCode {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--build-worker")) {
+        return pm_tools::worker_bundle::run_with(env::args().skip(2));
+    }
     let input = fs::read("docs/compat-manifest.json")
         .map_err(|e| e.to_string())
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
