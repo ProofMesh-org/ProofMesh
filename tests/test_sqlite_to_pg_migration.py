@@ -164,3 +164,19 @@ def test_worker_owner_backfill(pg_db, sqlite_source, has_owner_table):
     code, report = migration.run_migration(**options, verify_only=True)
     assert code == 1, report
     assert not report["verification"]["tables"]["verifier_worker_owners"]["ok"]
+
+
+@pytest.mark.parametrize("mode", ["DISABLE", "ENABLE", "ENABLE REPLICA", "ENABLE ALWAYS"])
+def test_migration_preserves_event_capture_mode(pg_db, sqlite_source, mode):
+    def capture_mode():
+        with pg_db.transaction(write=False) as conn:
+            return conn.execute("SELECT tgenabled FROM pg_trigger WHERE tgrelid='verification_jobs'::regclass "
+                                "AND tgname='capture_verification_event'").fetchone()[0]
+
+    assert capture_mode() == 'D'
+    with pg_db.transaction() as conn:
+        conn.execute(f"ALTER TABLE verification_jobs {mode} TRIGGER capture_verification_event")
+    expected = capture_mode()
+    code, report = migration.run_migration(sqlite_path=sqlite_source, database_url=pg_db.dsn, schema=pg_db.schema)
+    assert code == 0, report
+    assert capture_mode() == expected

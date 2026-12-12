@@ -2382,10 +2382,21 @@ def run_migration(
                 data_tables = sorted(
                     t for t in pg_schema.tables if t not in BOOKKEEPING_TABLES
                 )
-                for tname in data_tables:
-                    cur.execute(
-                        f"ALTER TABLE {quote_ident(tname)} DISABLE TRIGGER USER"
-                    )
+                # Snapshot modes under the table locks. ENABLE TRIGGER USER would
+                # opt disabled installations into event capture and also turn
+                # replica-only triggers into ordinary triggers.
+                if data_tables:
+                    table_list = ", ".join(quote_ident(name) for name in data_tables)
+                    cur.execute(f"LOCK TABLE {table_list} IN SHARE ROW EXCLUSIVE MODE")
+                cur.execute("""SELECT c.relname, t.tgname, t.tgenabled
+                    FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+                    WHERE c.relnamespace=current_schema()::regnamespace
+                      AND NOT t.tgisinternal AND t.tgenabled <> 'D'
+                    ORDER BY c.relname, t.tgname""")
+                triggers = [(quote_ident(table), quote_ident(name), mode)
+                            for table, name, mode in cur.fetchall() if table in data_tables]
+                for table, name, _ in triggers:
+                    cur.execute(f"ALTER TABLE {table} DISABLE TRIGGER {name}")
 
                 if truncate and data_tables:
                     trunc_list = ", ".join(quote_ident(t) for t in data_tables)
@@ -2414,10 +2425,9 @@ def run_migration(
                         "duration_seconds": round(time.monotonic() - t_start, 6),
                     }
 
-                for tname in data_tables:
-                    cur.execute(
-                        f"ALTER TABLE {quote_ident(tname)} ENABLE TRIGGER USER"
-                    )
+                for table, name, mode in triggers:
+                    enable = {"O": "ENABLE", "R": "ENABLE REPLICA", "A": "ENABLE ALWAYS"}[mode]
+                    cur.execute(f"ALTER TABLE {table} {enable} TRIGGER {name}")
 
                 cur.execute(BACKFILL_WORKER_OWNERS)
                 sequences_reset = reset_pg_sequences(cur, pg_schema)
