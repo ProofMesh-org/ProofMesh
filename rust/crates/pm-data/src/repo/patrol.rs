@@ -176,9 +176,9 @@ impl PatrolRepository for PgRepositories {
     ) -> Result<PatrolUpsertOutcome, DataError> {
         // One candidate is the batch case with a single element: same
         // transaction, same concurrency contract.
-        let mut outcomes =
-            self.upsert_patrol_candidates(std::slice::from_ref(candidate), now)
-                .await?;
+        let mut outcomes = self
+            .upsert_patrol_candidates(std::slice::from_ref(candidate), now)
+            .await?;
         Ok(outcomes.swap_remove(0))
     }
 
