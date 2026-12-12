@@ -215,6 +215,13 @@ impl MockNodeWriteRepo {
             .nodes
             .values()
             .any(|n| n.parent_node_id.as_deref() == Some(node_id) && n.status != "PRUNED")
+            || state.shared_edges.iter().any(|(task, parent, child)| {
+                parent == node_id
+                    && state
+                        .nodes
+                        .get(child)
+                        .is_some_and(|n| &n.task_id == task && n.status != "PRUNED")
+            })
     }
 
     fn deps_satisfied(state: &MockNodeWriteState, deps: &[String]) -> bool {

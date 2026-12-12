@@ -953,6 +953,12 @@ const HAS_ACTIVE_CHILD: &str = "
 SELECT EXISTS(
     SELECT 1 FROM nodes
     WHERE parent_node_id = $1 AND status <> 'PRUNED'
+    UNION ALL
+    SELECT 1
+    FROM node_edges edge
+    JOIN nodes child
+      ON child.task_id = edge.task_id AND child.node_id = edge.child_id
+    WHERE edge.parent_id = $1 AND child.status <> 'PRUNED'
 )";
 
 const COUNT_UNSATISFIED_DEPS: &str = "
@@ -987,6 +993,13 @@ WITH candidate AS (
       AND NOT EXISTS (
           SELECT 1 FROM nodes c
           WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM node_edges edge
+          JOIN nodes c
+            ON c.task_id = edge.task_id AND c.node_id = edge.child_id
+          WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
       )
       AND NOT EXISTS (
           SELECT 1
@@ -1042,6 +1055,13 @@ WHERE n.task_id = $1
   AND NOT EXISTS (
       SELECT 1 FROM nodes c
       WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM node_edges edge
+      JOIN nodes c
+        ON c.task_id = edge.task_id AND c.node_id = edge.child_id
+      WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
   )
 ORDER BY n.seq ASC";
 

@@ -1913,3 +1913,120 @@ async fn postgres_report_failure_negative_cache_cap() {
         .expect("drop test schema");
     admin.close().await;
 }
+
+async fn check_shared_leaf_claims(repo: &impl NodeWriteRepository) {
+    let now = 1_700_000_000.0;
+    let open = repo.list_open_nodes("shared", now).await.unwrap();
+    let ids: Vec<_> = open.iter().map(|node| node.node_id.as_str()).collect();
+    assert_eq!(ids, ["child", "pruned-parent"]);
+    let manual = ClaimNodeRequest {
+        node_id: "parent".into(),
+        agent_id: "ada:manual".into(),
+        member_key: "ada".into(),
+        lease_ttl_seconds: 60.0,
+        initial_activity_ttl_seconds: 30.0,
+        now,
+        ..Default::default()
+    };
+    assert!(matches!(
+        repo.claim_node(&manual).await,
+        Err(DataError::Conflict(_))
+    ));
+    let automatic = ClaimNextNodeRequest {
+        task_ids: Some(vec!["shared".into()]),
+        agent_id: "ada:auto".into(),
+        member_key: "ada".into(),
+        lease_ttl_seconds: 60.0,
+        initial_activity_ttl_seconds: 30.0,
+        now,
+        ..Default::default()
+    };
+    let leaf = repo.claim_next_node(&automatic).await.unwrap().unwrap();
+    assert_eq!(leaf.node_id, "child");
+    repo.claim_node(&ClaimNodeRequest {
+        node_id: "pruned-parent".into(),
+        ..manual
+    })
+    .await
+    .unwrap();
+    // A leased child is still active.
+    assert!(repo.claim_next_node(&automatic).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn mock_claims_follow_shared_edges() {
+    use pm_data::{
+        mock::{MockProofNode, MockProofTask},
+        MockNodeWriteRepo,
+    };
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "shared".into(),
+            MockProofTask {
+                task_id: "shared".into(),
+                ..Default::default()
+            },
+        );
+        for (index, id) in ["parent", "child", "pruned-parent", "pruned"]
+            .into_iter()
+            .enumerate()
+        {
+            s.nodes.insert(
+                id.into(),
+                MockProofNode {
+                    node_id: id.into(),
+                    task_id: "shared".into(),
+                    seq: index as i64,
+                    status: if id == "pruned" { "PRUNED" } else { "OPEN" }.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        s.shared_edges
+            .insert(("shared".into(), "parent".into(), "child".into()));
+        s.shared_edges
+            .insert(("shared".into(), "pruned-parent".into(), "pruned".into()));
+    });
+    check_shared_leaf_claims(&repo).await;
+}
+
+#[tokio::test]
+async fn postgres_claims_follow_shared_edges() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("pm_shared_{}_{nanos}", std::process::id());
+    bootstrap_schema(&dsn, &schema);
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+    let result = tokio::spawn(async move {
+        sqlx::raw_sql(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+               VALUES ('shared','Demo.Shared','True','[]','lean');
+             INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES
+               ('shared','parent','OPEN','True','[]'), ('shared','child','OPEN','True','[]'),
+               ('shared','pruned-parent','OPEN','True','[]'), ('shared','pruned','PRUNED','True','[]');
+             INSERT INTO node_edges(task_id,parent_id,child_id)
+               VALUES ('shared','parent','child'), ('shared','pruned-parent','pruned')",
+        ).execute(pool.pool()).await.unwrap();
+        check_shared_leaf_claims(&repo).await;
+        pool.close().await;
+    }).await;
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
