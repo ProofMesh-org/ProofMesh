@@ -39,3 +39,16 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-service --lib goldbach
 PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_goldbach_sync
 python -m pytest -q tests/test_goldbach_recovery.py tests/test_goldbach_pg_state.py -k 'priority_selection or two_tier_tick or independent_after_reopen'
 ```
+
+## 优先任务状态变更
+
+`Detail::parse` 要求返回的任务 ID 与请求相同。模块名可从 `lean/` 下的文件名派生，冻结命题按旧工具调整紧凑取模表达式的空格并统一换行。布尔字段不接受字符串。`priority::reconcile` 仅处理 Host 来源的有限批次。调用者须先完整取得详情，失败时丢弃该批，限流信息单独持久化。按任务 ID 排序加锁后复核模块名、命题和本地状态。冻结目标不一致、重复 ID、状态版本冲突和 SQL 错误均回滚整个批次，包括更新过的任务与同步计数。
+
+| 观察到的状态 | 本地动作 |
+| --- | --- |
+| 已证、已解决、关闭或反驳 | 只退役一次，记录前态，释放节点租约，结束活跃贡献和探索，停止待处理的重拆与证书工作 |
+| 宽限、答案审核或关闭领取 | 暂停派发与网关探索，保留已有证明节点租约、普通 Planner 探索和已合并内容 |
+| 明确开放 | 策略允许且存在宽限记录时恢复网关探索和待命任务。已退役任务需由全量对账确认撤销 |
+| 状态不明 | 保留原状态 |
+
+在隔离 PG16 上，`pg_goldbach_sync` 同时覆盖两类探索、冻结目标漂移、政策关闭期间拒绝重开、重复退役及停止事件数量。旧版对照使用 `python -m pytest -q tests/test_goldbach_recovery.py -k 'priority_tier_pauses or full_and_priority'`。测试没有申请或提交真实任务。当前入口供库调用，定时器未切换。

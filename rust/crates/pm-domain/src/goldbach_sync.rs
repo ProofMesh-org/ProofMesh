@@ -182,3 +182,93 @@ mod tests {
         assert!(Progress::read(&json!({"schema_version":2})).is_none());
     }
 }
+
+/// Only a confirmed verdict permits retirement. An ambiguous status must
+/// never reopen a task or clear its existing pause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExternalState {
+    Solved,
+    Grace,
+    Review,
+    ClosedClaims,
+    Open,
+    Unknown,
+}
+pub struct Detail {
+    pub task_id: String,
+    pub module: String,
+    pub statement: String,
+    pub state: ExternalState,
+}
+impl Detail {
+    pub fn parse(expected: &str, raw: &Value) -> Option<Self> {
+        if expected.len() > 200
+            || !crate::is_goldbach_gap_id(expected)
+            || raw["id"].as_str() != Some(expected)
+        {
+            return None;
+        }
+        let module = match raw["module"].as_str().filter(|s| !s.is_empty()) {
+            Some(value) => value.to_owned(),
+            None => {
+                let file = raw["file"].as_str()?;
+                let file = file.strip_prefix("lean/").unwrap_or(file);
+                file.strip_suffix(".lean").unwrap_or(file).replace('/', ".")
+            }
+        };
+        let mut statement = String::new();
+        let mut chars = raw["statement"].as_str()?.chars().peekable();
+        while let Some(c) = chars.next() {
+            statement.push(c);
+            if (c.is_ascii_alphanumeric() || c == '_') && chars.next_if_eq(&'%').is_some() {
+                statement.push_str(" % ");
+                while chars.next_if(|v| matches!(v, ' ' | '\t')).is_some() {}
+            }
+        }
+        let statement = statement.trim().replace("\r\n", "\n");
+        if module.is_empty() || statement.is_empty() {
+            return None;
+        }
+        let status = match &raw["status"] {
+            Value::Null => String::new(),
+            v => v.as_str()?.trim().to_ascii_lowercase(),
+        };
+        for key in [
+            "proved",
+            "resolved",
+            "refutation",
+            "grace_period",
+            "answer_review",
+            "claims_closed",
+        ] {
+            if !raw[key].is_null() && !raw[key].is_boolean() {
+                return None;
+            }
+        }
+        let state = if raw["proved"] == true
+            || raw["resolved"] == true
+            || raw["refutation"] == true
+            || matches!(
+                status.as_str(),
+                "proved" | "resolved" | "closed" | "refuted"
+            ) {
+            ExternalState::Solved
+        } else if raw["grace_period"] == true || status == "grace_period" {
+            ExternalState::Grace
+        } else if raw["answer_review"] == true || status == "answer_review" {
+            ExternalState::Review
+        } else if raw["claims_closed"] == true {
+            ExternalState::ClosedClaims
+        } else if status == "open" || (status.is_empty() && raw["proved"] == false) {
+            ExternalState::Open
+        } else {
+            ExternalState::Unknown
+        };
+        Some(Self {
+            task_id: expected.into(),
+            module,
+            statement,
+            state,
+        })
+    }
+}

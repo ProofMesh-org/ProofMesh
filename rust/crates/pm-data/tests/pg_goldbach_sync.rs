@@ -55,7 +55,7 @@ async fn exercise(config: PgPoolConfig) {
           SELECT task_id,task_id,'fixture','[]',CASE WHEN task_id='L-leased' THEN 'LEASED' ELSE 'OPEN' END,8600 FROM tasks;
         INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES('L-exp',1,8,32);
         INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,operations,minutes,token_budget,status,expires_at,created_at)
-          VALUES('L-exp','L-exp',1,'identify','operator','fixture','[]',30,8000,'LEASED',8600,1);
+          VALUES('L-exp','L-exp',1,'identify','operator','goldbach-gateway:auto','[]',30,8000,'LEASED',8600,1);
         INSERT INTO task_notes(task_id,author_member,author_role,kind,authority,content,created_at) VALUES
           ('L-focus','fixture','host','goldbach_focus_selected','fixture','synthetic',1),
           ('L-grace','fixture','host','goldbach_grace_period','fixture','synthetic',1);
@@ -133,4 +133,178 @@ async fn exercise(config: PgPoolConfig) {
         8
     );
     tx.commit().await.unwrap();
+
+    transitions(&pool, host).await;
+}
+
+async fn transitions(pool: &PgPoolHandle, host: Checkpoint) {
+    use pm_data::goldbach_sync::priority::reconcile;
+    use pm_domain::goldbach_sync::Detail;
+    use serde_json::json;
+    let db = pool.pool();
+    let status = |id: &str, state: &str| {
+        Detail::parse(
+            id,
+            &json!({"id":id,"file":"lean/Synthetic.lean","statement":"fixture","status":state}),
+        )
+        .unwrap()
+    };
+    assert!(Detail::parse(
+        "L-exp",
+        &json!({"id":"L-other","module":"Synthetic","statement":"fixture","proved":true})
+    )
+    .is_none());
+    assert!(Detail::parse(
+        "L-exp",
+        &json!({"id":"L-exp","module":"Synthetic","statement":"fixture","proved":"false"})
+    )
+    .is_none());
+    sqlx::raw_sql("INSERT INTO runtime_settings(name,value,version) VALUES('policy','{\"enabled\":false}',1);
+        INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,status,created_at)
+        VALUES('L-exp',1,'synthetic','fixture','{}','QUEUED',1);
+        INSERT INTO exploration_grants(credential,work_id,epoch,operator,parent_credential,handoff_until)
+        SELECT 'synthetic',work_id,epoch,'fixture','parent',9000 FROM explorations WHERE task_id='L-exp';
+        INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,operations,minutes,token_budget,status,expires_at,created_at)
+        VALUES('L-exp','L-exp',1,'identify','operator','human','[]',30,8000,'LEASED',8600,1);").execute(db).await.unwrap();
+    let mut changed = status("L-leased", "proved");
+    changed.statement = "changed".into();
+    assert!(matches!(
+        reconcile(pool, host, vec![status("L-exp", "proved"), changed], 5100.).await,
+        Err(DataError::Conflict(_))
+    ));
+    let mut tx = pool.begin_read_only().await.unwrap();
+    let host = Checkpoint::load(&mut tx, Source::Host).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(host.version(), 3);
+    let read = |query: &'static str| sqlx::query_scalar::<_, String>(query).fetch_one(db);
+    assert_eq!(
+        read("SELECT status FROM explorations WHERE task_id='L-exp' AND planner_agent='goldbach-gateway:auto'")
+            .await
+            .unwrap(),
+        "LEASED"
+    );
+    let host = reconcile(
+        pool,
+        host,
+        vec![
+            status("L-exp", "grace_period"),
+            status("L-leased", "answer_review"),
+        ],
+        5200.,
+    )
+    .await
+    .unwrap();
+    assert_eq!(host.progress().grace_period_pauses, 2);
+    assert_eq!(
+        read("SELECT status FROM explorations WHERE task_id='L-exp' AND planner_agent='goldbach-gateway:auto'")
+            .await
+            .unwrap(),
+        "FOCUS_PAUSED"
+    );
+    assert_eq!(
+        read("SELECT status FROM explorations WHERE task_id='L-exp' AND planner_agent='human'")
+            .await
+            .unwrap(),
+        "LEASED"
+    );
+    assert_eq!(
+        read("SELECT status FROM nodes WHERE task_id='L-leased'")
+            .await
+            .unwrap(),
+        "LEASED"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, f64>("SELECT handoff_until FROM exploration_grants")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        5500.
+    );
+    let host = reconcile(
+        pool,
+        host,
+        vec![status("L-exp", "open"), status("L-leased", "answer_review")],
+        5220.,
+    )
+    .await
+    .unwrap();
+    assert_eq!(host.progress().grace_period_pauses, 2);
+    assert_eq!(
+        read("SELECT status FROM tasks WHERE task_id='L-exp'")
+            .await
+            .unwrap(),
+        "GOLDBACH_STANDBY"
+    );
+    sqlx::query("UPDATE runtime_settings SET value='{}',version=version+1 WHERE name='policy'")
+        .execute(db)
+        .await
+        .unwrap();
+    let host = reconcile(
+        pool,
+        host,
+        vec![status("L-exp", "open"), status("L-leased", "unknown")],
+        5240.,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read("SELECT status FROM explorations WHERE task_id='L-exp' AND planner_agent='goldbach-gateway:auto'")
+            .await
+            .unwrap(),
+        "OPEN"
+    );
+    assert_eq!(
+        read("SELECT status FROM tasks WHERE task_id='L-leased'")
+            .await
+            .unwrap(),
+        "GOLDBACH_STANDBY"
+    );
+    let mut host = host;
+    for at in [5260., 5280.] {
+        host = reconcile(
+            pool,
+            host,
+            vec![status("L-exp", "proved"), status("L-leased", "resolved")],
+            at,
+        )
+        .await
+        .unwrap();
+        assert_eq!(host.progress().fast_retirements, 2);
+    }
+    assert_eq!(
+        read("SELECT status FROM nodes WHERE task_id='L-leased'")
+            .await
+            .unwrap(),
+        "OPEN"
+    );
+    assert_eq!(
+        read("SELECT status FROM explorations WHERE task_id='L-exp' AND planner_agent='goldbach-gateway:auto'")
+            .await
+            .unwrap(),
+        "GOLDBACH_PROVED"
+    );
+    assert_eq!(
+        read("SELECT status FROM certificate_jobs WHERE task_id='L-exp'")
+            .await
+            .unwrap(),
+        "FAILED"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM exploration_events WHERE kind='stopped'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM task_notes WHERE kind='goldbach_retired_from'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        2
+    );
 }
