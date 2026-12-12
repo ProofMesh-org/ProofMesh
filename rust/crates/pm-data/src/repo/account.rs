@@ -455,8 +455,22 @@ impl AccountAdminRepository for PgRepositories {
                 solved_last_hour.insert(agent_id, cnt);
             }
         }
+        let goldbach_points = if activity {
+            let receipt: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM runtime_settings r JOIN github_members g
+                 ON r.name = 'goldbach_points:user:' || g.github_id::text
+                 WHERE g.member_id = $1",
+            )
+            .bind(member_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            receipt.and_then(|value| serde_json::from_str(&value).ok())
+        } else {
+            None
+        };
         tx.commit().await?;
         Ok(ProverSnapshotRaw {
+            goldbach_points,
             instances,
             active_leases,
             solved_last_hour,

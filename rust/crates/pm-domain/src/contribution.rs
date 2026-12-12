@@ -9,6 +9,7 @@ pub struct ContributionInputs {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ContributionNode {
     pub node_id: String,
     pub parent_node_id: Option<String>,

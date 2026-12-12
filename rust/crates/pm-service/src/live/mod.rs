@@ -1,6 +1,7 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
 mod capacity;
 mod contribution;
+pub use contribution::settlement_weights;
 mod snapshot;
 pub mod tiers;
 use crate::{

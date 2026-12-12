@@ -12,11 +12,24 @@ use std::collections::{BTreeMap, BTreeSet};
 const SCORING_FORMULA: &str = concat!(
     "[VERIFIED] impact_score = difficulty-weighted leaves (2/6/14) + productive ancestor shares ",
     "(20% of leaf points, halved per extra level, quartered for same member, zero for same-template splits); ",
-    "effort_score = round(min(active_minutes / 15, 6) [SERVER-MEASURED] + ",
-    "min(self_reported_tokens / 100000, 4) [SELF-REPORTED from proof sessions and exploration events], 2); ",
-    "total_score = round(impact_score + effort_score, 2); ",
+    "total_score = impact_score; time and self-reported tokens are statistics only; ",
     "share_pct = round(total_score / sum_all_total_scores * 100, 1) (0 if no points)"
 );
+
+/// Same unrounded contribution weights for gateway snapshots and the live board.
+pub fn settlement_weights(
+    nodes: &[pm_domain::ContributionNode],
+) -> Result<BTreeMap<&str, u64>, DomainError> {
+    let by_id = nodes
+        .iter()
+        .map(|node| (node.node_id.as_str(), node))
+        .collect();
+    Ok(proof_impact(nodes, &by_id)?
+        .into_iter()
+        .filter(|(_, score)| *score > 0.)
+        .map(|(member, score)| (member, ((score * 1_000_000.).round() as u64).max(1)))
+        .collect())
+}
 
 pub(super) struct Report {
     pub outcomes: Value,
@@ -239,18 +252,14 @@ pub(super) fn aggregate(
         let seconds = round(counts.active_seconds, 1);
         let minutes = round(seconds / 60., 2);
         let impact = round(impact.get(name).copied().unwrap_or_default(), 2);
-        let effort = round(
-            (minutes / 15.).min(6.) + (counts.tokens as f64 / 100_000.).min(4.),
-            2,
-        );
-        let score = round(impact + effort, 2);
+        let score = impact;
         total += score;
         let mut row = counts.breakdown();
         let metrics = json!({"member":name,"models":known_names(person.models),"harnesses":known_names(person.harnesses),
             "verified_lines":person.lines,"assisted_handoffs":person.handoffs.len(),"useful_replan_triggers":person.triggers.len(),
             "active_seconds":seconds,"active_minutes":minutes,"verify_calls":person.verify_calls,"compile_seconds":round(person.compile_ms as f64 / 1000.,2),
             "self_reported_input_tokens":person.input_tokens,"self_reported_output_tokens":person.output_tokens,"impact_score":impact,
-            "effort_score":effort,"total_score":score,"online": online.contains(name)});
+            "effort_score":0.0,"total_score":score,"online": online.contains(name)});
         row.as_object_mut()
             .unwrap()
             .extend(metrics.as_object().unwrap().clone());
@@ -424,8 +433,8 @@ mod tests {
         );
         let person = &r.leaderboards["members"][1];
         assert_eq!(person["member"], "Bo");
-        assert_eq!(person["effort_score"], 10.);
-        assert_eq!(person["share_pct"], 41.7);
+        assert_eq!(person["effort_score"], 0.);
+        assert_eq!(person["share_pct"], 0.);
         assert_eq!(person["models"], json!(["Model"]));
         assert_eq!(person["harnesses"], json!(["codex"]));
         assert_eq!(person["research_events"], 1);

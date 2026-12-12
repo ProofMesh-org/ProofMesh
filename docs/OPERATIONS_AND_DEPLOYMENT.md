@@ -610,3 +610,12 @@ python scripts/migrate_sqlite_to_pg.py --sqlite /var/lib/proofmesh/team.sqlite3 
 - **默认防覆盖保护**：若目标 PostgreSQL 非空（`schema_migrations` 除外），脚本默认拒绝执行；仅在确认可清空重导时显式追加 `--truncate`。
 - **旧快照兼容**：缺少新版 PostgreSQL 表（如 `runtime_settings`、`verifier_admission_challenges`）或带默认值的新列（如 `seq`、`exploration_events.model_id`）时自动按列交集补齐默认值，并在报告中记录多余列与旧版 `verifier_admissions.tier` 映射。
 - **凭据脱敏**：日志与 `--json-report` 输出均自动将 DSN 中的密码脱敏为 `***`。
+
+### Goldbach 积分同步（默认关闭）
+
+先在 goldbach-web 配置受信的集体 GitHub UID 与独立服务密钥，确认两端时钟同步。引擎复用 PostgreSQL runtime_settings，网关与积分进程必须连接同一个 Host 库和 schema。
+
+1. 使用 `cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-service --bin pm-contribution` 构建计分工具。将生成的二进制安装到积分服务示例指定的路径。使用与网关相同的 Python 包版本。
+2. 仅在积分服务的私有环境文件中配置 `GOLDBACH_PROOFMESH_SECRET` 与 `PROOFMESH_POINTS_URL`（HTTPS 站点根地址，默认 www.goldbach.tech）。不要给提交 checkout、成员或 Worker 传递密钥。按 deploy/proofmesh-goldbach-points.service.example 运行单个同步进程。
+3. 在提交网关专用环境中启用 `PROOFMESH_POINTS_ENABLED=1`。仅对启用后首次确认的官方通过记录建账。核对主站总榜、小时榜与个人回执。原题切换重计，同题子节点切换继续，个人报备优先。没有新鲜实例心跳或无有效原题节点的连接不代报。
+4. 查询 runtime_settings 中 goldbach_points:batch: 前缀的记录时只读取 state、next 和 failures。排查 no_weight、连续失败或长期 pending。原始快照仅供计分进程处理，禁止将库内容复制到日志或 PR。提交成功后的补绑每小时复核一次，已完成批次每日对账。单独暂停积分服务可停止全部跨站写入，网关继续排队。关闭网关开关会停止为新通过任务建账。

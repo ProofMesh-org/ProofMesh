@@ -181,6 +181,7 @@ impl AccountAdminRepository for MockAccountRepo {
             }
         }
         Ok(ProverSnapshotRaw {
+            goldbach_points: None,
             instances,
             active_leases,
             solved_last_hour,

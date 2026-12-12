@@ -1,0 +1,20 @@
+[Unit]
+Description=ProofMesh Goldbach heartbeat and contribution settlement
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=proofmesh-gateway
+EnvironmentFile=/etc/proofmesh/server.env
+EnvironmentFile=/etc/proofmesh/goldbach-points.env
+Environment=PROOFMESH_POINTS_ENABLED=1
+Environment=PROOFMESH_POINTS_SCORER=/opt/proofmesh/bin/pm-contribution
+ExecStart=/opt/proofmesh/venv/bin/python -m proofmesh.goldbach_points
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

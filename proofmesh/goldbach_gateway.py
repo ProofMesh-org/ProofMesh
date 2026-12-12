@@ -1098,12 +1098,22 @@ class Gateway:
                     self.outbox.mark_reconciled(key, remote_ref=entry["remote_ref"], reason="manual_retry_receipt")
         self.record(ident, state=resume, failures=0, diagnostic="", **updates)
 
-    def record(self, ident, **fields):
+    def record(self, ident, *, accepted_status=None, **fields):
         current_state = self.jobs.get(ident, {}).get("state")
         if "state" in fields:
             validate_gateway_transition(current_state, fields["state"])
         updated = {**self.jobs.get(ident, {}), **fields, "updated": time.time()}
-        self.backend.save_jobs({**self.jobs, ident: updated})
+        jobs = {**self.jobs, ident: updated}
+        if accepted_status is not None and os.environ.get("PROOFMESH_POINTS_ENABLED") == "1":
+            from .goldbach_points import freeze
+
+            if not self.backend.is_pg or ident not in self.catalogue:
+                raise GatewayError("points require a PostgreSQL gateway and registered task")
+            with self.backend.db.transaction() as conn:
+                freeze(conn, self.catalogue[ident]["problem"], ident, accepted_status, updated["updated"])
+                self.backend.save_jobs(jobs)
+        else:
+            self.backend.save_jobs(jobs)
         self.jobs.setdefault(ident, {}).update(updated)
         if fields.get("state") in CLOSED_LEASE:
             self.clean_checkout(self.checkout_path(ident))
@@ -1256,6 +1266,7 @@ class Gateway:
         self.record(
             ident,
             state=remote,
+            accepted_status=status if remote == "accepted" else None,
             diagnostic=diagnostic[:512],
             submission_id=sub_id,
             published_sha=status.get("published_sha") or "",
