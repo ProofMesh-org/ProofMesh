@@ -6,6 +6,9 @@ case "$input" in
   *"#print axioms wrong_location"*) printf '%s\n' '<stdin>:launcher: error: startup failure'; exit 1 ;;
   *"#print axioms memory_error"*) printf '%s\n' '<stdin>:1:2: error: source failure' 'Out of memory'; exit 1 ;;
   *"#print axioms memory_abort"*) printf '%s\n' "$abort"; exit 134 ;;
+  *"#print axioms signal_abort"*) ulimit -c 0; printf '%s\n' "$abort"; kill -ABRT $$ ;;
+  *"#print axioms quoted_abort"*) printf '%s\n' "<stdin>:1:2: error: $abort"; exit 134 ;;
+  *"#print axioms successful_abort_text"*) printf '%s\n' "$abort" "'successful_abort_text' does not depend on any axioms" ;;
   *"#print axioms mentioned_abort"*) printf '%s\n' "<stdin>:1:2: error: $abort"; exit 1 ;;
   *"#print axioms mentioned_memory"*) printf '%s\n' 'note: Lean mentioned lean::memory_exception'; exit 134 ;;
   *"#print axioms silent_failure"*) exit 2 ;;

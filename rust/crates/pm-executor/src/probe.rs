@@ -51,6 +51,8 @@ fn has_source_error(diagnostic: &str) -> bool {
     })
 }
 
+const MEMORY_LIMIT: &str = "Lean reached its configured memory limit (-M)";
+
 // Match the verifier's direct process signals and the corresponding shell exit codes.
 fn resource_failure(status: &ExitStatus, diagnostic: &str) -> Option<&'static str> {
     #[cfg(target_os = "linux")]
@@ -62,7 +64,7 @@ fn resource_failure(status: &ExitStatus, diagnostic: &str) -> Option<&'static st
         Some(137) => return Some("compiler process killed by sandbox OOM or SIGKILL (exit 137)"),
         Some(124 | 143) => return Some("compiler process exceeded its sandbox time budget"),
         Some(134) if diagnostic.lines().any(lean_memory_abort) => {
-            return Some("Lean reached its configured memory limit (-M)");
+            return Some(MEMORY_LIMIT);
         }
         _ => {}
     }
@@ -216,6 +218,14 @@ pub(crate) fn execute_targets(
                     ExecutionClass::ResourceLimit,
                     if diagnostic.is_empty() {
                         reason.into()
+                    } else if reason == MEMORY_LIMIT {
+                        let mut message = format!("{reason}\n{diagnostic}");
+                        let mut end = limits.output_bytes.min(message.len());
+                        while !message.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        message.truncate(end);
+                        message
                     } else {
                         diagnostic
                     },

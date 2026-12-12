@@ -182,7 +182,11 @@ fn missing_tool_and_silent_success_cannot_approve_a_probe() {
 #[test]
 fn probe_outcomes_preserve_python_execution_contract() {
     let dir = tempfile::tempdir().unwrap();
-    let lean = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe-outcomes.sh");
+    let lean = std::env::var_os("PM_NATIVE_TEST_DIR")
+        .map(|dir| Path::new(&dir).join("fixtures/probe-outcomes.sh"))
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe-outcomes.sh")
+        });
     let outcome = |declaration| {
         run_trusted_probe(
             &LeanProbe {
@@ -204,6 +208,8 @@ fn probe_outcomes_preserve_python_execution_contract() {
         ("wrong_location", EnvFault, "startup failure"),
         ("memory_error", ResourceLimit, "Out of memory"),
         ("memory_abort", ResourceLimit, "lean::memory_exception"),
+        ("signal_abort", ResourceLimit, "lean::memory_exception"),
+        ("quoted_abort", EnvFault, "lean::memory_exception"),
         ("mentioned_abort", LeanDiag, "lean::memory_exception"),
         ("mentioned_memory", EnvFault, "lean::memory_exception"),
         ("silent_failure", EnvFault, "exited with code 2"),
@@ -213,12 +219,22 @@ fn probe_outcomes_preserve_python_execution_contract() {
         ("sigterm", ResourceLimit, "time budget"),
     ] {
         let result = outcome(declaration);
+        if matches!(declaration, "memory_abort" | "signal_abort") {
+            assert!(
+                matches!(&result,ProbeOutcome::Failed{diagnostic,..} if diagnostic.contains("memory limit (-M)") && diagnostic.contains("excessive memory consumption detected")),
+                "{result:?}"
+            );
+        }
         assert!(
             matches!(&result, ProbeOutcome::Failed { class, diagnostic }
                 if *class == expected && diagnostic.contains(message)),
             "{declaration}: {result:?}"
         );
     }
+    assert!(matches!(
+        outcome("successful_abort_text"),
+        ProbeOutcome::Checked
+    ));
     let unicode = outcome("goalα");
     assert!(matches!(unicode, ProbeOutcome::Checked), "{unicode:?}");
     for declaration in ["αgoal", "goal.α", "goal\u{301}"] {

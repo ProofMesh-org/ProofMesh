@@ -510,3 +510,50 @@ fn toolkit_failure_never_falls_back_to_plain_l1() {
         fs::remove_file(dir.join("guard-called")).unwrap();
     }
 }
+
+#[test]
+fn frozen_statement_guard_preserves_local_simp_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let lock = path.join("workspace.lock");
+    let sha = format!("{:x}", Sha256::digest(b"{}"));
+    let v = verifier(path, Path::new("/missing-compiler"), &lock, &sha);
+    let stop = AtomicBool::new(false);
+    let verify = |source: &str, sig: &str| {
+        v.verify(
+            &Module {
+                source,
+                signatures: &[sig],
+                allowed_imports: &BTreeSet::new(),
+                target_module: None,
+            },
+            &stop,
+        )
+    };
+    let sig = "theorem goal : 1 = 2";
+    let result = verify(
+        "variable (h : False)\ntheorem goal : 1 = 2 := False.elim h\n",
+        sig,
+    );
+    assert!(!result.ok && !result.guard_ok && !result.compiler_checked);
+    assert_eq!(
+        result.diagnostic,
+        "line 1: \"variable\" is not allowed in a proof file (code or comment)"
+    );
+    for declaration in ["axiom evil : False", "partial def loop : Nat := loop"] {
+        let source = format!(
+            "def benign := 1@[local simp]{declaration}\ntheorem goal : True := by trivial\n"
+        );
+        let rejected = verify(&source, "theorem goal : True");
+        assert!(!rejected.guard_ok && !rejected.compiler_checked);
+        assert!(rejected.diagnostic.contains("not allowed"), "{rejected:?}");
+    }
+    for source in [
+        "@[local simp] theorem goal : True := by trivial\n",
+        "def variable_count : Nat := 1\ntheorem goal : True := by trivial\n",
+    ] {
+        let valid = verify(source, "theorem goal : True");
+        assert!(valid.guard_ok, "{valid:?}");
+        assert!(!valid.compiler_checked && !valid.ok);
+    }
+}
