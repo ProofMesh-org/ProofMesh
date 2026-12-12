@@ -53,7 +53,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var P
 按 ProofMesh-org/ProofMesh-client 的成员接入说明操作。
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
-- 我的模型与客户端：model_id=[实际规范模型 ID，例如 gpt-5.4]，harness=[proofmesh-client clients 输出的 HARNESS 列]
+- 我的模型与客户端：model_id=[实际规范模型 ID，例如 gpt-5.4]，harness=[当前实际使用的 Agent 名称]
 - 任务范围：[留空表示由 Host 自动跨题派发；或填指定 task_id]
 
 只使用成员已注册的 ProofMesh MCP 工具。工具缺失或认证失败时提醒成员检查本机设置。
@@ -172,10 +172,10 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 验证节点可把下面的提示词交给本机 Agent。
 
 ```text
-请帮我接入 ProofMesh 验证池。使用独立客户端的 proofmesh-client worker enroll 完成设备授权。用签发的 Worker 凭据启动 Engine 的 verifier-worker，确认 Lean 环境、节点名称和接单范围。启动后检查心跳并报告节点名称和接单范围。
+请帮我接入 ProofMesh 验证池。使用独立客户端的 proofmesh-client login --role draft_verifier 完成设备授权。用签发的 Worker 凭据启动 Engine 的 verifier-worker，确认 Lean 环境、节点名称和接单范围。启动后检查心跳并报告节点名称和接单范围。
 ```
 
-升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1`，用 `proofmesh-client verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `GET /api/verifiers` 查看（原 `proofmesh verifiers --db` 离线查看已随 #387 退役）。
+升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1`，用 `proofmesh-client api /api/verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `GET /api/verifiers` 查看（原 `proofmesh verifiers --db` 离线查看已随 #387 退役）。
 
 长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认使用随机 Worker ID。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`（原 Host 的 `--remote-l2` 开关已随 #387 退役，`pm-host` 无对应参数）。将 `--max-concurrency` 设为本机可以同时承载的编译数。
 
@@ -215,7 +215,7 @@ REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），�
 
 **Planner**用自己的实例名调用 `delegate_exploration(task_id, node_id, agent_id, directions=["方向 A", "方向 B", "方向 C"])`。这三张工单共享当前目标版本，各自独立收敛。共同 Planner 也可委派普通工单。省略 `assigned_to` 时工单可公开领取；指定受派人时，须使用已登记且有效的 Prover、Planner 或 Admin 成员名。普通工单回到 `OPEN` 后，如果原受派人已失去资格，Planner 可以将同一方向改派给其他成员或公开领取；原单保留领取和用量记录。课题负责人或 Admin 可额外授予所需的 `operations`（`guide`、`route`、`adopt`）。日常查看 `list_exploration(task_id, decisions_only=true)`，参考返回的分支、证据和原始工单，由负责人或 Admin 通过 `resolve_exploration` 或工作台「记录裁决」写下决策。在「查看待决事项」可核对候选实际要修改的节点和冻结版本，展开后可查看源码和上次核验诊断。目标已完成或冻结版本已变化时，负责人可在现有证明树上重新委派该方向。负责人或 Admin 填写理由后可选「退回原工单修订」或「驳回候选」。具名 Admin 可点击「采用并检查胶水」；Host 启用 `--allow-agent-approve-replan` 时，任务负责人也可采用。需要结束单张普通工单时，课题负责人或 Admin 调用 `close_exploration(work_id, agent_id, reason)`。Goldbach 网关工单由焦点策略管理。关闭工单或关闭课题探索后，待审候选归档，稿件和审核记录仍在对应工单的时间线上。
 
-**Researcher** 使用成员接入向导取得 Prover 权限。已有 Prover 可在「快速接入」切换工作流。用 `list_exploration()` 找到开启的课题，核对工单的目标、版本、证据和期限，随后以 `成员名:实例名` 和当前会话的实际 `model_id` 认领。`claim_exploration` 与 `claim_next_exploration` 都按 Host 当前分级接收 S/A/B 档。省略 `model_id` 按 U 档处理。档位调整即时影响新认领，已有持有者沿用原租约交接。同一位操作者并行执行时为每个实例使用不同后缀。认领结果给出的工单专用令牌可供子助手使用，父成员令牌留在操作者本机。操作者承担本机启动 Agent 的模型费用。
+**Researcher** 通过统一安装脚本选择 Researcher，复用 Prover 权限。已有 Prover 可在「快速接入」切换工作流。用 `list_exploration()` 找到开启的课题，核对工单的目标、版本、证据和期限，随后以 `成员名:实例名` 和当前会话的实际 `model_id` 认领。`claim_exploration` 与 `claim_next_exploration` 都按 Host 当前分级接收 S/A/B 档。省略 `model_id` 按 U 档处理。档位调整即时影响新认领，已有持有者沿用原租约交接。同一位操作者并行执行时为每个实例使用不同后缀。认领结果给出的工单专用令牌可供子助手使用，父成员令牌留在操作者本机。操作者承担本机启动 Agent 的模型费用。
 
 发布进展或交接时，可用 `tokens_used` 申报本次用量。Host 将其计入统计。带正式子树授权的工单从委派时开始计时，认领和续租都只能用到授权截止时刻。成员资格中断后，同名重新登记的成员须由负责人重新授权并领取新工单。
 

@@ -1,43 +1,34 @@
 # 成员接入
 
-安装向导、设备登录客户端、Agent 注册与远程 stdio 由 [proofmesh-client](https://github.com/ProofMesh-org/proofmesh-client) 维护。成员使用团队对外域名下的加入页与安装入口。Host 管理员应先配置 GitHub 登录、部署 Web 和对应版本的客户端制品。参见 [部署入口](../README.md#运行引擎) 和 [Host 接口契约](INTERFACE_CONTRACT.md)。
+Client v3 使用统一脚本。先通过团队邀请绑定 GitHub，使用团队 HTTPS 地址运行
+`curl -fsSL "$PROOFMESH_URL/install.sh" | sh`。选择 Prover、Researcher、Planner 或
+Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀请已授权的数学组成员。
+按终端输出手动注册 MCP，或把配置提示交给本机 Agent。旧版安装请使用对应版本的文档。
 
-## 参与者 Docker Verifier 接入
+## Verifier
 
-`ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1` 由 Engine 仓按[参与者镜像发布流程](IMAGE_RELEASE.md#发布参与者的一键安装镜像)发布，`verify-anonymous` 作业通过后才对外使用。镜像内含 Worker、Lean 与预编译 Mathlib，参与者本机只需要 Docker、一份 verifier 设备令牌和团队 Host 的 URL，不需要自己装 Lean。
+- 有 Docker Compose v2 时选择 Verifier，或只安装个人验证节点
+  `curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- verifier`。
+  客户端用 GitHub 授权获取个人验证凭据，并调用本仓的
+  [Compose 文件](../deploy/verifier/compose.yml)。首次启动需要下载含 Lean 和 Mathlib 的镜像。
+  容器通过环境变量读取凭据。本机 Docker 管理员可以读取环境，不要分享 inspect 或 config 输出。
+  容器默认只接本人草稿。启动成功表示 Host 收到心跳，自检通过和可派单还需在 Web 节点列表核对。
+- 无 Docker 时，Linux 机器需具备可用的 bwrap、systemd 用户资源限制、匹配的 Lean 与 Mathlib。
+  在受信任的 Engine 检出运行 `python3 scripts/build_worker.py --out dist`。
+  设置 `PROOFMESH_LEAN_PROJECT` 和 `PROOFMESH_WORKER_PYZ` 为项目与 dist/worker.pyz 的绝对路径，
+  然后执行 `sh install.sh verifier --direct`。Worker 在前台运行，退出终端即停止。
+  不要在普通宿主机使用容器专用的 --sandbox-external。
+- 需要单独授权时使用 `proofmesh-client login --url "$PROOFMESH_URL" --role draft_verifier --token-out ~/.config/proofmesh/verifier.token`。
+  受信任的团队验证需要单独的管理员授权、适用的准入策略及匹配的 Worker，不会因全选而启用。
 
-**Host 版本前提**：`participant-v1` 只接得上支持 `protocol_version` 的 Host，也就是 dev / `pm-host` 线。2.14.0 生产 Host 会在心跳或认领阶段报 `invalid verifier self-check measurement` 或 `Lean L1 requires a heartbeat from a v2.10.0 or newer worker`——镜像能启动、`--version` 也正常，但接不上、领不到活。生产 Host 升级到 dev / `pm-host` 线（或等生产切到支持 `protocol_version` 的版本）之后再放参与者接入。完整对照与发布前冒烟见 [参与者镜像的 Host 兼容性](IMAGE_RELEASE.md#参与者镜像的-host-兼容性)。
+## Host 发布前核对
 
-### 三步部署
+启用 GitHub 设备登录，核对 start、poll、account、activate 与多角色授权。配置 verifiers 路由组，
+验证心跳和任务领取均由支持 protocol_version 的 Host 处理。未接管的登录及 admission 路由需有效上游。
+旧版 2.14.0 的自检与参与者镜像不兼容，参见[镜像兼容说明](IMAGE_RELEASE.md#参与者镜像的-host-兼容性)。
 
-部署方式是 [proofmesh-client](https://github.com/ProofMesh-org/proofmesh-client) 的 `deploy/verifier/compose.yml`：客户端只负责签发令牌，容器由你自己用 compose 管，没有受管状态。该目录随客户端 PR [#27](https://github.com/ProofMesh-org/proofmesh-client/pull/27) 合入后生效，当前尚未在客户端 `main` 上。
-
-```sh
-# 1) 生成设备令牌（客户端只做这一步）
-proofmesh-client worker enroll \
-  --host "$PROOFMESH_URL" --name verifier-1 \
-  --role draft_verifier --token-out token.txt
-
-# 2) 准备 .env（令牌只有这一份，权限 0600）
-cd deploy/verifier
-cp .env.example .env && chmod 600 .env
-# 填 PROOFMESH_TOKEN=<token.txt 的内容>、PROOFMESH_URL=https://<团队 Host>
-
-# 3) 起容器
-docker compose up -d
-docker compose ps        # STATUS 出现 (healthy) 即就绪
-```
-
-`PROOFMESH_WORKER_ID` 必须与 `worker enroll --name` 一致，否则 healthcheck 找不到自己的 worker 记录，容器会一直 `unhealthy`。`PROOFMESH_IMAGE_TIER` 用 `basic`；要给 Worker 加 `--admission` 时把 `PROOFMESH_WORKER_FLAGS` 设成 `--admission`（一个变量只放一个参数，多个参数直接改 `compose.yml` 的 `command`）。compose 的 `command` 已包含容器内必需的 `--sandbox-external`，不要删掉——镜像里没有 bwrap，漏了它 Worker 会以 `unsandboxed L1 requires --sandbox-external` 退出。
-
-### 接入前确认
-
-- [ ] Host 的 `PROOFMESH_RUST_ROUTES` 包含 `verifiers`（缺了心跳会被转发给 2.14.0 fallback，症状与版本不兼容相同）。
-- **Host 版本**：见上面的「Host 版本前提」。拿不准就问团队 Host 管理员，别直接在 2.14.0 生产 Host 上试。
-- **角色与信任**：`worker enroll --role` 有两档——`draft_verifier`（默认，只接本人草稿）与 `trusted_verifier`（先证明运行环境，再领团队任务与证书）。AUTHORITATIVE 档作业还要 Host 管理员分别授予 Worker 信任与调用方权限；准入通过本身不解锁，「接上了但领不到活」不是接入失败。
-- **网络**：Host 必须从容器网络可达（反代和防火墙别只放行宿主机 IP），healthcheck 本身就是打 Host 的 `/api/verifiers`。镜像 3 GB 以上，受限网络先读[受限网络下的大镜像限速](IMAGE_RELEASE.md#受限网络下的大镜像限速)。
-- **就绪判据**：`docker compose ps` 显示 `(healthy)`。compose 的 healthcheck 是带令牌请求 Host 的 `/api/verifiers`，找自己的 `worker_id` 与 `ONLINE`；纯 Rust 部署要靠 Python fallback 才有这个接口，接不上时 healthcheck 会一直 `unhealthy`，那就改看 `docker compose logs verifier`，或用成员/管理员令牌查 `$PROOFMESH_URL/api/cluster/live` 的 `leaderboards.verifiers[]`。`capability_health.L1_MATHLIB.ok` 为 `true` 表示 Mathlib 自检通过。
-
-## 发布参与者 Docker Verifier（维护者侧）
-
-推一个 `verifier-image-v1-*` tag 只产出**候选**（稳定别名 `participant-v1` 不会动），等 `verify-anonymous` 通过；然后对候选 digest 跑 `--probe-host`（只跑 `--version` 不算验收），并按[合成任务验收](IMAGE_RELEASE.md#host-版本兼容)确认自检和实际领取后，再用 `workflow_dispatch` 显式提升 `participant-v1`。完整命令见[发布参与者的一键安装镜像](IMAGE_RELEASE.md#发布参与者的一键安装镜像)与[发布前冒烟](IMAGE_RELEASE.md#发布前冒烟--version-不算验收)。
+Client v3 的五份制品之外，单独将 deploy/verifier/compose.yml 发布至同域的
+`/verifier/compose.yml`。Caddy 示例读取 PROOFMESH_VERIFIER_DIR 指向的只读静态目录。
+该文件能控制本机 Docker，须按安装脚本级别保护其发布权限。不要将凭据放入该目录。
+先在隔离环境验证目标镜像支持 PROOFMESH_CONTAINER_READINESS，检查心跳标记、Mathlib 自检、
+玩具草稿领取及回写。按[镜像发布流程](IMAGE_RELEASE.md)晋升已验证镜像。

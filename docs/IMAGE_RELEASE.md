@@ -169,9 +169,9 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier@$digest --version
 docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version   # 提升后核对别名
 ```
 
-参与者镜像内提供 Worker、Lean 与预编译 Mathlib。部署方式是 `proofmesh-client` 仓的
-`deploy/verifier/compose.yml`：`worker enroll` 签发设备令牌，填好 `.env` 后
-`docker compose up -d`，三步见 [成员接入](MEMBER_ONBOARDING.md)。镜像本身的 Host 前提见下一节。
+参与者镜像内提供 Worker、Lean 与预编译 Mathlib。部署方式是本仓的
+`deploy/verifier/compose.yml`：Client v3 统一脚本授权并运行
+`docker compose up -d --wait`，见 [成员接入](MEMBER_ONBOARDING.md)。镜像本身的 Host 前提见下一节。
 
 ## 参与者镜像的 Host 兼容性
 
@@ -322,11 +322,11 @@ docker run --rm \
 ### 前提
 
 - **Host 版本**：`participant-v1` 只接得上支持 `protocol_version` 的 Host（dev / `pm-host` 线）。2.14.0 生产 Host 会在心跳或认领阶段报 400，详见[参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性)。接入前先向团队 Host 管理员确认版本线。
-- **令牌与 URL**：设备令牌用 `proofmesh-client worker enroll` 生成，团队 Host 的 URL 一并向管理员确认。三步部署（enroll → 填 `.env` → `docker compose up -d`）见 [MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)。
+- **令牌与 URL**：设备令牌用 `proofmesh-client login --role draft_verifier` 生成，团队 Host 的 URL 一并向管理员确认。统一脚本部署方式见 [MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)。
 
 ### 手动 docker run
 
-推荐的部署方式是 `proofmesh-client` 的 `deploy/verifier/compose.yml`（见
+推荐的部署方式是本仓的 `deploy/verifier/compose.yml`（见
 [MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)）。不带 compose 时下面的 `docker run` 与它等价，适合
 快速验证；compose 与 `docker run` 都不能省 `--sandbox-external`。
 

@@ -1614,7 +1614,7 @@ def main(argv=None):
         deprecation_warning("worker:image-flags",
                             "--l1-image/--l2-image were removed from the Worker contract and are inert metadata")
     if args.auto_update and (running_zipapp() or Path(sys.argv[0]).suffix.lower() == ".pyz"):
-        parser.error("worker.pyz cannot self-update; use proofmesh-client worker update")
+        parser.error("worker.pyz cannot self-update; replace the Worker from the Engine release and restart it")
     try:
         config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
         if config.get("backend") == "mock":
