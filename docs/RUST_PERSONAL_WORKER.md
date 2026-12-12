@@ -41,7 +41,16 @@ The process reports `idle`, `paused`, `confirmed` or `already_confirmed`. Confir
 
 Keep the personal service, schema 2 personal launch template and image defaults unchanged. For a separate externally isolated participant, select `--shared-drafts` instead of `--personal`, set `PROOFMESH_WORKER_MODE=isolated-shared-drafts` and `PROOFMESH_SHARED_SLOT_MEMORY=16g`, and provide a dedicated Worker ID and private persistent state. Do not point the 8 GiB personal service at this mode. The host and visible cgroup limits must allow at least 16 GiB. The slot uses one compiler thread, 13,926 MiB for Lean, and a 16 GiB virtual address limit. The advertised job tier stays at 8g to limit claims to small jobs. A full Mathlib import exceeded the personal 6,963 MiB compiler budget during testing.
 
-Use an immutable, independently verified checkout of [Mathlib](https://github.com/leanprover-community/mathlib4/tree/fc4f59e577feb1a4956671bc04ac18aaaf8cd842) as the project root. The personal image does not include this project. Supply it separately with its pinned dependencies and precompiled artifacts. Keep the compiler and device credentials isolated from other workloads. Treat this mode as experimental and use synthetic drafts until the operator has validated the isolation boundary. No team admission token, trust promotion, authoritative work, overlays, builds, or extensions are enabled.
+Use an immutable, independently verified checkout of [Mathlib](https://github.com/leanprover-community/mathlib4/tree/fc4f59e577feb1a4956671bc04ac18aaaf8cd842) as the project root. The personal image does not include this project. Supply it separately with its pinned dependencies and precompiled artifacts. Lake runs Git to verify the pinned dependency checkouts even offline. The personal image lacks Git. For shared drafts, include a trusted, ABI-compatible Git executable at `/usr/bin/git` and retain the Git metadata of the eight clean dependencies. Use a dedicated build directory free of credentials, remotes with embedded tokens and user configuration. Prepare the dependency checkouts as the runtime UID and keep the final filesystem read-only. Verify the resulting image without networking before starting a Worker.
+
+```sh
+cd /project
+env -i /usr/bin/git --version
+printf 'import Lean\nimport Mathlib\n#check Nat.prime_two\n' | \
+  env -i /opt/lean/bin/lake env /opt/lean/bin/lean -j1 -M13926 --stdin
+```
+
+Keep the compiler and device credentials isolated from other workloads. Treat this mode as experimental and use synthetic drafts until the operator has validated the isolation boundary. No team admission token, trust promotion, authoritative work, overlays, builds, or extensions are enabled.
 
 | Setting | Required value |
 | --- | --- |
