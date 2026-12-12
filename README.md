@@ -29,6 +29,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`PROOFMESH_RUST_METACOGNITION=1`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
 | [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
 | [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界与 Phase 1–4、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |
+| [在线统计口径 RFC](docs/ONLINE_METRICS_RFC.md) | 成员、Prover 实例、Verifier Worker 与节点租约的计数规则和待确认的验收场景 |
 | [黑板与验证契约](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
 
