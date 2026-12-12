@@ -152,6 +152,24 @@ mod tests {
         assert_eq!(next.job().source, "private-canary");
     }
     #[test]
+    fn valid_extension_lists_are_accepted_together_with_each_profile() {
+        for profile in [None, Some(Value::Null), Some(json!("profile-1"))] {
+            for modules in [json!([]), json!(["Mathlib"])] {
+                let (_, mut reply) = fixture();
+                let job = reply["job"].as_object_mut().unwrap();
+                job.remove("overlay_profile");
+                if let Some(value) = &profile {
+                    job.insert("overlay_profile".into(), value.clone());
+                }
+                for name in ["overlay_modules", "required_imports", "required_modules"] {
+                    job.insert(name.into(), modules.clone());
+                }
+                assert_eq!(invalid_input(&reply["job"]), None, "{profile:?} {modules}");
+            }
+        }
+    }
+
+    #[test]
     fn malformed_lists_report_fields_and_do_not_poison_following_jobs() {
         let (mut reg, valid) = fixture();
         for profile in [None, Some(Value::Null), Some(json!("profile-1"))] {

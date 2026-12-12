@@ -998,6 +998,17 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
         false
     )
     .is_err());
+    for fragment in [
+        "local instance : Inhabited Unit := ⟨()⟩",
+        "section S\nlocal noncomputable instance : Inhabited Unit := ⟨()⟩\nend S",
+        "/- ok -/\ntheorem goal : True := by trivial",
+    ] {
+        assert!(
+            check_scoped_fragment(fragment, "helpers", false).is_ok(),
+            "{fragment}"
+        );
+    }
+    assert!(check_scoped_fragment("-/ orphan terminator", "helpers", false).is_err());
     assert!(visible_lean_source("a -/ b").is_err());
     assert!(visible_lean_source("/- ok -/ b").is_ok());
     assert!(visible_lean_source("-- -/ inside a line comment\nb").is_ok());

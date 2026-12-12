@@ -4,14 +4,38 @@ The [Rust workflow](../.github/workflows/ci-rust.yml) builds on the existing Lin
 
 From the repository root, use a temporary PG16 server with schema creation rights, Docker and jq. Set `PG_CONTAINER_ID` to that server's container ID and `PROOFMESH_DATABASE_URL` to its **in-container loopback** URL on port 5432. Use only disposable test credentials. Run `bash scripts/run_native_pg_tests.sh`. Podman users can set `CONTAINER_RUNTIME=podman`. Discard the service after testing, including after a failure. The script prints each test and its result. Missing binaries, a filter matching zero tests, missing database configuration or test failures return nonzero. The live comparison checks the server major version. No alternate restricted-role DSN is passed in this gate.
 
+## Historical pytest inventory
+
+[The baseline](499-baseline.tsv) freezes 373 parameterized pytest IDs at `d31e57f7f6a152b214443d9fa52fcfd06a7b9e2d`. For `continuity`, compare against `81a3a583e0c1e8b8480b63a799b8aebac0b0d6f5`. That collection retained 361 IDs and removed 12. Its 76 new IDs are outside this baseline. Shared `conftest.py` fixtures and the standalone Live parity driver do not have their own IDs.
+
+| Coverage | IDs | Review rule |
+| --- | ---: | --- |
+| `mapped` | 53 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
+| `partial` | 204 | A related test exists. Keep the original for differences described in `qualification`. |
+| `legacy` | 116 | Keep the original behavior under test pending a replacement or an approved retirement. |
+
+`rust_target` lists comma-separated `path#function` references or `-` for an outstanding gap. The inventory check validates all references, uniqueness, the sorted ID digest and the classification of removed IDs. It runs with the source checkout. A missing case, stale secondary target, path traversal, duplicate ID or unmapped removal must fail validation. Counts describe review coverage only. Record actual passes, failures and ignored tests from the individual runs.
+
+To reproduce the ID digest, use a disposable checkout with the historical pytest dependencies installed. Run from the repository root with an empty temporary directory in `reference`.
+
+```bash
+set -euo pipefail
+git archive d31e57f7f6a152b214443d9fa52fcfd06a7b9e2d tests proofmesh scripts pyproject.toml | tar -xC "${reference:?}"
+(cd "$reference" && python -m pytest -q --collect-only tests | grep '^tests/' | LC_ALL=C sort | sha256sum)
+# 6f02798cd54f35e6c179be5256f665fc30c50353fb3639ae5ba7d00def48c7b0
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test legacy_inventory
+```
+
 ## Assertion mapping for this group
 
 | Earlier fixture or behavior | Native target and expected result |
 | --- | --- |
+| Worker valid extension lists | The wire validator accepts all three lists together, empty or containing Mathlib, with absent, null or named profile. Invalid JSON numbers cannot produce a lease or a TRANSPORT receipt. |
+| Goldbach gap, policy, retry and sync | Four `pm_domain` unit groups use in-memory values. They cover public projection, policy version conflicts, bounded retries, ambiguous receipts and rate limits without an official CLI or outbound requests. |
 | `pm-service/tests/live_parity.py` | [live_parity](../rust/crates/pm-service/tests/live_parity.rs) checks frozen public and private projections with and without attribution columns. Changing status to OPEN or inserting a public member key must fail comparison. See [fixture provenance](../rust/crates/pm-service/tests/fixtures/live_parity_provenance.md). |
 | `tests/test_capacity.py` recovery, parent and host bounds | [capacity](../rust/crates/pm-executor/tests/capacity.rs) uses injected procfs and cgroup trees. Pause at 1 GiB, resume after three samples at 5 GiB. Parent remaining 4 GiB and host available 3 GiB bound the 8 GiB group. |
 | Same file, missing and malformed inactive file counters, clamp and hybrid hierarchy | `missing_or_invalid_stats_use_raw_usage` covers both inputs at 1 GiB. `clamps_reclaimed_cache` caps at 8 GiB. `hybrid_prefers_explicit_v1_memory` expects two OOM kills and 1 GiB free. |
-| `tests/test_hardware.py` CPU blocks, refresh interval, mounted cgroup | [hardware tests](../rust/crates/pm-worker/src/hardware.rs) check socket/core pairs, first model and clock, sample reuse through 59.999 s and refresh at 60 s, malformed throttle lines, parent traversal and disk statistics. The separate 512 MiB limit test requires its own cgroup and stays ignored here. |
+| `tests/test_hardware.py` CPU blocks, refresh interval, mounted cgroup | [hardware tests](../rust/crates/pm-worker/src/hardware.rs) check socket/core pairs, first model and clock, sample reuse through 59.999 s and refresh at 60 s, malformed throttle lines, parent traversal and disk statistics. The shared run ignores the 512 MiB test. A separate read-only container with no network or database credentials executes it by exact name and requires one pass. Count that result separately from the shared run. |
 | `tests/test_http_transport_replay.py` lost POST response | [recovery tests](../rust/crates/pm-worker/src/transport/recovery_tests.rs) truncate a 200 after the whole claim, kill a child after a completion POST, reopen the journal and reject replay. These cover the Worker POST path. Keep Python coverage for the bodyless POST, PATCH, GET, HEAD and both PUT body variants. |
 | Python schema setup for Worker health and inventory | [pg_selfcheck](../rust/crates/pm-service/tests/pg_selfcheck.rs) preserves six cases including role changes, handoff, stale hardware, pagination and personal claims. [Worker repository](../rust/crates/pm-data/tests/pg_verifier_workers_integration.rs) checks ownership, cooldown and retry after inventory rollback. Both apply the embedded bundle to fresh schemas. |
 | `tests/test_worker_bundle.py` four `test_run_once_discards_*` groups | [Lease parser](../rust/crates/pm-worker/src/lease.rs) rejects six invalid envelopes, five non-object jobs, three missing fields and fifteen invalid lease values. Non-finite JSON tokens fail at decode. An oversized integer preserved by the JSON parser must fail the TTL check. For typed invalid replies the next idle and valid claims remain usable. This parser test does not inspect Python loop counters or transport call counts. |

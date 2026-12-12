@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
+      - 'docs/499-baseline.tsv'
       - 'scripts/run_native_pg_tests.sh'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
@@ -18,6 +19,7 @@ on:
   pull_request:
     paths:
       - 'rust/**'
+      - 'docs/499-baseline.tsv'
       - 'scripts/run_native_pg_tests.sh'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'

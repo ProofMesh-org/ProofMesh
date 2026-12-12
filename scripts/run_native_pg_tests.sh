@@ -12,7 +12,7 @@ chmod 755 "$stage"
 # Use Cargo's artifact paths, including when the target directory is customized.
 cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
     -p pm-tools -p pm-sqlite-import --test import --test archive_inspect --test archive_drill \
-    -p pm-data -p pm-service -p pm-host -p pm-worker -p pm-executor \
+    -p pm-domain -p pm-data -p pm-service -p pm-host -p pm-worker -p pm-executor \
     --test probe --test event_replay_cli --test archive_capacity_cli \
     --test guard --test verification --test mcp_service --test capacity --test lifecycle --test live_parity --test pg_selfcheck --test pg_verifier_workers_integration \
     --test pg_goldbach_import --test pg_goldbach_intent --test pg_goldbach_receipt --test pg_goldbach_sync \
@@ -27,7 +27,7 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|live_parity|pm_worker|pm-host)
+            probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
@@ -37,6 +37,18 @@ for group in anomalies flaps stage-stats waterfalls; do
 done
 chmod 755 "$stage/fixtures" "$stage/fixtures"/*
 install -m755 rust/crates/pm-executor/tests/fixtures/probe-outcomes.sh "$stage/fixtures/"
+
+# The shared PG container has no fixed memory ceiling. Exercise this one
+# ignored case separately, without the database URL or a network interface.
+echo 'Running pm_worker in a 512 MiB cgroup'
+report=$("$runtime" run --rm --network=none --memory=512m --read-only --user 65534:65534 \
+    --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=64 \
+    -v "$stage:/suite:ro,Z" docker.io/library/debian:trixie /bin/bash -euo pipefail -c '
+        if command -v python || command -v python3; then exit 1; fi
+        /suite/pm_worker --ignored --exact hardware::tests::reports_container_limit_separately_from_host_memory
+    ')
+printf '%s\n' "$report"
+grep -Eq '^test result: ok[.] 1 passed; 0 failed; 0 ignored' <<<"$report"
 
 "$runtime" run --rm --network="container:$PG_CONTAINER_ID" --read-only \
     --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --user 65534:65534 \
@@ -72,6 +84,10 @@ install -m755 rust/crates/pm-executor/tests/fixtures/probe-outcomes.sh "$stage/f
         check pm_executor settings::tests::
         check live_parity
         check pg_migration_integration
+        check pm_domain goldbach_gap::tests::
+        check pm_domain goldbach_policy::tests::
+        check pm_domain goldbach_retry::tests::
+        check pm_domain goldbach_sync::tests::
         check pg_goldbach_import
         check pg_goldbach_intent
         check pg_goldbach_receipt
