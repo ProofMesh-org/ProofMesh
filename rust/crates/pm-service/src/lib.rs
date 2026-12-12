@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod goldbach;
 pub mod live;
 pub mod mcp;
+pub mod patrol;
 pub mod planner;
 pub mod verifier;
 pub mod workbench;
@@ -23,6 +24,7 @@ pub use account::{
 pub use auth::AuthService;
 pub use live::LiveService;
 pub use mcp::McpService;
+pub use patrol::{run_result_patrol, PatrolRunReport, PatrolStatusUpgrade};
 pub use planner::{AdminSettingsService, PlannerWriteService, RuntimeSettingsService};
 pub use verifier::VerifierService;
 pub use workbench::WorkbenchService;

@@ -7,6 +7,7 @@ mod contribution;
 mod goldbach;
 mod metrics;
 mod nodes;
+mod patrol;
 mod planner;
 mod rows;
 mod tasks;
@@ -23,6 +24,7 @@ pub use goldbach::{
 };
 pub use metrics::MetricsRepository;
 pub use nodes::{McpReadRepository, NodeWriteRepository};
+pub use patrol::PatrolRepository;
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 use rows::DecodeRow;
