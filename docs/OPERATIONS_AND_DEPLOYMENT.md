@@ -602,26 +602,23 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 从旧版 Goldbach JSON 状态切换前，先停止新认领和新上传，让旧网关完成对账并排空在途提交，再停止旧 Host 和网关写入。迁移脚本的 `--legacy-state-dir` 只导入 `*.goldbach-pool.json` / `*.goldbach-policy.json`；支持此前以 SQLite 文件名或 `proofmesh.state` 为前缀的文件，写入 `runtime_settings` 的 `pool` / `policy`。旧的 `jobs.json`、`catalogue.json`、`public-details/`、`sync-retry-at.json` 没有导入路径，新版网关也不会读取它们；必须确认没有在途提交后再切换，避免丢失提交回执和幂等记录。该选项配合下面的 `--sqlite` 一次性迁移命令使用，不是向已运行的 PostgreSQL 库追加导入状态。
 
-旧版 SQLite 黑板文件（如 `team.sqlite3`）迁移至 PostgreSQL 16 时，应先停止旧 Host 写入，再使用仓库内置的一次性迁移与全表校验脚本 `scripts/migrate_sqlite_to_pg.py` 完成导入与核验。脚本以严格只读方式打开 SQLite（`file:...?mode=ro`）并执行 `PRAGMA integrity_check`，通过 `proofmesh/migrations.py` 初始化目标库结构与 `schema_migrations` 校验和（同时满足 Python Host 与 Rust `pm-host` 启动检查）。数据导入在持锁的写事务中重检目标是否非空，按外键拓扑顺序（含自引用表父行优先）迁移数据并重置全部 `SERIAL`/`IDENTITY` 序列；在同一事务内逐表比对行数与规范化 SHA-256 校验和，并核对序列及迁移记录，全部通过后才提交。校验失败则回滚数据导入和序列变更，可修正原因后重跑。
+旧版 SQLite 黑板迁移至 PostgreSQL 16 时，先停写并用 SQLite 备份接口生成独立快照，核对文件摘要。将快照只读挂载，保留原库和日志。按[导入与恢复手册](../rust/tools/pm-sqlite-import/README.md)备份 PostgreSQL，准备专用空模式，通过私有环境传入 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_DB_SCHEMA`。Host 和导入器必须使用相同模式。示例假设旧策略目录也已冻结，无外置策略时在三步中都省去 `--legacy-state-dir`。
 
 ```sh
-# 1. 预检（不写入 PostgreSQL）：检查 SQLite 完整性、表/列差异与行数
-python scripts/migrate_sqlite_to_pg.py --sqlite /var/lib/proofmesh/team.sqlite3 --database-url "$PROOFMESH_DATABASE_URL" --dry-run
-
-# 2. 执行一次性原子迁移与全表校验（可选导入旧版 Goldbach JSON sidecar 并输出脱敏报告）
-python scripts/migrate_sqlite_to_pg.py \
-  --sqlite /var/lib/proofmesh/team.sqlite3 \
-  --database-url "$PROOFMESH_DATABASE_URL" \
-  --legacy-state-dir /var/lib/proofmesh \
-  --json-report /var/lib/proofmesh/migration-report.json
-
-# 3. 独立只读复核（不修改 PostgreSQL）：复核行数、SHA-256、序列水位与 schema_migrations
-python scripts/migrate_sqlite_to_pg.py --sqlite /var/lib/proofmesh/team.sqlite3 --database-url "$PROOFMESH_DATABASE_URL" --verify-only
+set -eu
+cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-host -p pm-sqlite-import
+bin=rust/target/release
+snapshot=/mnt/backup/team.sqlite3
+settings=/mnt/backup
+sha256sum "$snapshot"
+"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --dry-run
+"$bin/pm-host" --migrate
+"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --import
+"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --verify-only
+sha256sum "$snapshot"
 ```
 
-- **默认防覆盖保护**：若目标 PostgreSQL 非空（`schema_migrations` 除外），脚本默认拒绝执行；仅在确认可清空重导时显式追加 `--truncate`。
-- **旧快照兼容**：缺少新版 PostgreSQL 表（如 `runtime_settings`、`verifier_admission_challenges`）或带默认值的新列（如 `seq`、`exploration_events.model_id`）时自动按列交集补齐默认值，并在报告中记录多余列与旧版 `verifier_admissions.tier` 映射。
-- **凭据脱敏**：日志与 `--json-report` 输出均自动将 DSN 中的密码脱敏为 `***`。
+预检只读源快照。建表迁移单独提交，导入事务会在获取写锁后重新确认目标为空。核对标准输出的 JSON 报告、源文件摘要、行数、序列和业务抽样后再切换。若提交响应丢失，先运行 `--verify-only`，不要直接重复写入。Rust 导入器拒绝非空目标和未知源列，不提供 `--truncate`。旧版 `scripts/migrate_sqlite_to_pg.py` 仅保留为历史兼容入口。两版摘要算法不同，跨版本对照应核对实际业务行和下一序列值。
 
 ### Goldbach 积分同步（默认关闭）
 
