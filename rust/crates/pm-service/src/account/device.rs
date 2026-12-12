@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use pm_data::{AccountAdminRepository, AuthRepository, DataError};
 use pm_domain::{
-    validate_member_roles, DeviceActivateSpec, DevicePollOutcome, DeviceStartOutcome, DomainError,
-    GitHubAccountRead, IssuedDevice, DEVICE_ROLE_UNIVERSE, GITHUB_DEVICE_TOKEN_PREFIX,
+    validate_member_roles, DeviceActivateSpec, DeviceEnrollment, DevicePollOutcome,
+    DeviceStartOutcome, DomainError, GitHubAccountRead, IssuedDevice, GITHUB_DEVICE_TOKEN_PREFIX,
     GITHUB_DEVICE_TOKEN_VERSION, GITHUB_SETUP_SESSION_TTL_SECS, GITHUB_SETUP_TOKEN_PREFIX,
     VERIFIER_DEVICE_ROLES,
 };
@@ -56,7 +56,7 @@ fn push_py_escaped(out: &mut String, text: &str) {
             _c if cp < 0x20 => out.push_str(&format!("\\u{cp:04x}")),
             // Python's ensure_ascii keeps exactly \x20-\x7e raw (0x7f DEL is escaped).
             c if cp < 0x7f => out.push(c),
-            _c if cp < 0xffff => out.push_str(&format!("\\u{cp:04x}")),
+            _c if cp < 0x10000 => out.push_str(&format!("\\u{cp:04x}")),
             _c => {
                 let v = cp - 0x10000;
                 let high = 0xd800 + (v >> 10);
@@ -105,23 +105,17 @@ pub fn enrollment_token(setup: &str, role: &str, name: &str) -> String {
 /// Roles a member with `grants` may install as devices (`device_auth.available_roles`),
 /// sorted. Mirrors the Python set algebra exactly, including the
 /// `trusted_verifier`-only-via-admin quirk.
-pub fn available_roles(grants: &[String]) -> Vec<String> {
-    let mut roles: BTreeSet<String> = grants.iter().cloned().collect();
-    if roles.iter().any(|r| r == "planner" || r == "admin") {
-        roles.insert("planner".to_string());
-        roles.insert("prover".to_string());
-    }
-    if roles
-        .iter()
-        .any(|r| r == "admin" || r == "trusted_verifier" || r == "verifier")
-    {
-        roles.insert("draft_verifier".to_string());
-    }
-    if roles.contains("admin") {
-        roles.insert("trusted_verifier".to_string());
-    }
-    roles.retain(|r| DEVICE_ROLE_UNIVERSE.contains(&r.as_str()));
-    roles.into_iter().collect()
+pub use pm_domain::available_roles;
+
+fn printable_name(value: &str) -> bool {
+    // Python str.isprintable() excludes Other and Separator except ASCII space.
+    static NONPRINTABLE: std::sync::OnceLock<regex_automata::meta::Regex> =
+        std::sync::OnceLock::new();
+    !NONPRINTABLE
+        .get_or_init(|| {
+            regex_automata::meta::Regex::new(r"[\p{C}\p{Z}&&[^ ]]").expect("valid category pattern")
+        })
+        .is_match(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -207,22 +201,18 @@ pub trait GitHubDeviceApi: Send + Sync {
 pub struct GitHubDeviceHttpClient {
     http: reqwest::Client,
     client_id: String,
-    client_secret: String,
 }
 
 impl GitHubDeviceHttpClient {
-    pub fn new(
-        client_id: impl Into<String>,
-        client_secret: impl Into<String>,
-    ) -> Result<Self, GitHubApiError> {
+    pub fn new(client_id: impl Into<String>) -> Result<Self, GitHubApiError> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| GitHubApiError::Unavailable)?;
         Ok(Self {
             http,
             client_id: client_id.into(),
-            client_secret: client_secret.into(),
         })
     }
 
@@ -236,14 +226,28 @@ impl GitHubDeviceHttpClient {
             .send()
             .await
             .map_err(|_| GitHubApiError::Unavailable)?;
-        if !response.status().is_success() {
+        Self::read_json(response).await
+    }
+
+    async fn read_json(mut response: reqwest::Response) -> Result<Value, GitHubApiError> {
+        const LIMIT: usize = 64 * 1024;
+        if !response.status().is_success()
+            || response.content_length().is_some_and(|n| n > LIMIT as u64)
+        {
             return Err(GitHubApiError::Unavailable);
         }
-        let text = response
-            .text()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|_| GitHubApiError::Unavailable)?;
-        serde_json::from_str(&text).map_err(|_| GitHubApiError::Unavailable)
+            .map_err(|_| GitHubApiError::Unavailable)?
+        {
+            if chunk.len() > LIMIT - bytes.len() {
+                return Err(GitHubApiError::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| GitHubApiError::Unavailable)
     }
 }
 
@@ -293,7 +297,6 @@ impl GitHubDeviceApi for GitHubDeviceHttpClient {
                 "https://github.com/login/oauth/access_token",
                 &[
                     ("client_id", self.client_id.as_str()),
-                    ("client_secret", self.client_secret.as_str()),
                     ("device_code", device_code),
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ],
@@ -326,14 +329,7 @@ impl GitHubDeviceApi for GitHubDeviceHttpClient {
             .send()
             .await
             .map_err(|_| GitHubApiError::Unavailable)?;
-        if !response.status().is_success() {
-            return Err(GitHubApiError::Unavailable);
-        }
-        let text = response
-            .text()
-            .await
-            .map_err(|_| GitHubApiError::Unavailable)?;
-        let value: Value = serde_json::from_str(&text).map_err(|_| GitHubApiError::Unavailable)?;
+        let value = Self::read_json(response).await?;
         // Python: type(uid) is int and 0 < uid < 2**63 and login is a non-empty str.
         // i64 covers (0, 2^63); as_i64 rejects floats and out-of-range values.
         let id = value.get("id").and_then(Value::as_i64).filter(|id| *id > 0);
@@ -354,15 +350,6 @@ impl GitHubDeviceApi for GitHubDeviceHttpClient {
 // ---------------------------------------------------------------------------
 // Device-flow orchestration service
 // ---------------------------------------------------------------------------
-
-/// GitHub App credentials for the device flow (Python reads
-/// `PROOFMESH_GITHUB_CLIENT_ID`/`PROOFMESH_GITHUB_CLIENT_SECRET`; the origin is
-/// only needed by the web-flow cut).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitHubDeviceAppConfig {
-    pub client_id: String,
-    pub client_secret: String,
-}
 
 #[derive(Clone)]
 pub struct GitHubDeviceFlowService<R> {
@@ -458,12 +445,8 @@ where
     /// `POST /auth/github/device/activate` — enroll 1..3 role-scoped devices
     /// with a one-time `pm_setup_` bearer; returns `issued[role]` per device.
     ///
-    /// All validation runs before any write, so a rejected request never
-    /// leaves partial device rows behind. (Python rolled the whole operation
-    /// back in one transaction; the Rust repo layer commits per method, so
-    /// validation-first keeps the same guarantee for every client-visible
-    /// failure — only a storage fault mid-write can diverge, and then the
-    /// setup session survives so the client can retry.)
+    /// Session consumption, grant recheck, device replacement and audit
+    /// commit together. Plaintext credentials stay in this service.
     pub async fn activate_devices(
         &self,
         bearer: &str,
@@ -509,10 +492,7 @@ where
                     "invalid device name (maximum 128 bytes)".into(),
                 ));
             }
-            // Python: str.isprintable() rejects control characters; the Rust
-            // approximation (char::is_control) covers the Cc class, which is
-            // what user input realistically trips on.
-            let printable = spec.name.chars().all(|c| !c.is_control());
+            let printable = printable_name(&spec.name);
             let granted = identity
                 .as_ref()
                 .is_some_and(|(_, roles)| available_roles(roles).contains(&spec.role));
@@ -533,49 +513,20 @@ where
             seen.insert(spec.role.clone());
         }
 
-        // Write pass. The validation gate above guarantees a member identity
-        // (and therefore a session row) for every surviving request.
-        let (member_id, _roles) = identity.expect("identity validated before the write pass");
-        let github_id = session
+        let (member_id, _) = identity.expect("validated member");
+        let member = session
             .as_ref()
-            .expect("session exists when identity was derived")
-            .github_id;
-        let mut issued: BTreeMap<String, IssuedDevice> = BTreeMap::new();
+            .and_then(|s| s.member.as_ref())
+            .expect("validated session");
+        let mut issued = BTreeMap::new();
+        let mut enrollments = Vec::with_capacity(devices.len());
         for spec in devices {
-            if VERIFIER_DEVICE_ROLES.contains(&spec.role.as_str()) {
-                // Python deletes the opposite same-name verifier row (raw
-                // DELETE: no issuer release, no audit entry).
-                let other = if spec.role == "trusted_verifier" {
-                    "draft_verifier"
-                } else {
-                    "trusted_verifier"
-                };
-                self.repo
-                    .delete_github_device(github_id, &spec.name, other)
-                    .await
-                    .map_err(DataError::into_domain)?;
-            }
-            // Fence work from a token being replaced (instances.release_issuer).
-            self.repo
-                .release_github_device_replacement(github_id, &spec.name, &spec.role, now)
-                .await
-                .map_err(DataError::into_domain)?;
-            // Deterministic derivation; only the digest reaches storage.
             let token = enrollment_token(bearer, &spec.role, &spec.name);
-            self.repo
-                .create_github_device(github_id, &spec.name, &spec.role, &sha256_hex(&token))
-                .await
-                .map_err(DataError::into_domain)?;
-            self.repo
-                .record_github_audit(
-                    &member_id,
-                    "authorize_device",
-                    Some(github_id),
-                    Some(&member_id),
-                    now,
-                )
-                .await
-                .map_err(DataError::into_domain)?;
+            enrollments.push(DeviceEnrollment {
+                role: spec.role.clone(),
+                name: spec.name.clone(),
+                token_hash: sha256_hex(&token),
+            });
             issued.insert(
                 spec.role.clone(),
                 IssuedDevice {
@@ -585,11 +536,15 @@ where
                 },
             );
         }
-        // Single-use setup bearer: gone after a successful activate.
         self.repo
-            .delete_github_session(&session_hash)
+            .activate_github_devices(&session_hash, member, &enrollments, now)
             .await
-            .map_err(DataError::into_domain)?;
+            .map_err(|error| match error {
+                DataError::InvalidGitHubSession => DomainError::Forbidden(
+                    "team membership does not grant the selected role".into(),
+                ),
+                other => other.into_domain(),
+            })?;
         Ok(issued)
     }
 
@@ -740,6 +695,62 @@ mod tests {
             py_dumps_string_list(&["proofmesh-device-v1", "prover", ""]),
             "[\"proofmesh-device-v1\", \"prover\", \"\"]"
         );
+    }
+
+    #[test]
+    fn device_unicode_matches_python_boundaries() {
+        assert_eq!(
+            py_dumps_string_list(&["\u{ffff}\u{10000}"]),
+            r#"["\uffff\ud800\udc00"]"#
+        );
+        assert!(printable_name("设备 📦"));
+        for name in [
+            "x\u{7f}",
+            "x\u{ffff}",
+            "x\u{200b}",
+            "x\u{a0}",
+            "x\n",
+            "x\u{e000}",
+        ] {
+            assert!(!printable_name(name));
+        }
+    }
+
+    #[test]
+    fn client_rejects_redirects_and_oversized_responses() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = GitHubDeviceHttpClient::new("test").unwrap();
+        for redirect in [true, false] {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", server.local_addr().unwrap());
+            let target = url.clone();
+            let worker = std::thread::spawn(move || {
+                let (mut conn, _) = server.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut buf = [0; 4096];
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                if redirect {
+                    write!(conn,"HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    drop(conn);
+                    server.set_nonblocking(true).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    assert!(server.accept().is_err());
+                } else {
+                    // Valid JSON without a declared length, beyond the streaming limit.
+                    let body = serde_json::to_string(&"X".repeat(65536)).unwrap();
+                    write!(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").unwrap();
+                }
+            });
+            let result = runtime.block_on(client.post_form(&url, &[("client_id", "test")]));
+            worker.join().unwrap();
+            assert_eq!(result, Err(GitHubApiError::Unavailable));
+        }
     }
 
     #[test]

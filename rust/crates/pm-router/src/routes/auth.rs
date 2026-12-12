@@ -7,15 +7,15 @@
 //! - `POST /auth/github/device/poll`   → 200 `{status}` or `{status:"approved", setup_token, device_token_version:1}`
 //! - `POST /auth/github/device/activate` → **201**; `{"devices":[...]}` answers the
 //!   `issued` map, the single `{"role","name"}` form answers `issued[role]` directly
-//! - `POST /auth/github/account`       → 200 read segment (empty-object body only;
-//!   the write actions belong to the web-flow cut)
+//! - `POST /auth/github/account`       → 200 for the empty-object read;
+//!   writes use the compatibility Host or native invitation redemption.
 //!
 //! device/* is anonymous + IP rate-limited (same `InviteAttempts` gate as
 //! `/api/invites/redeem`, old `server.py:1039`); activate/account carry a
 //! bearer. No secret (setup token, device token, GitHub credentials) is ever
 //! logged by these handlers.
 
-use axum::body::to_bytes;
+use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 use crate::error::ApiError;
 use crate::extract::now_seconds;
 use crate::routes::account::allow_attempt;
-use crate::routes::json_response;
 use crate::AppState;
 
 /// Device payloads are small (≤3 device specs); the limit only fences off
@@ -56,16 +55,20 @@ async fn read_body_json(request: Request) -> Result<Value, ApiError> {
     let bytes = to_bytes(request.into_body(), AUTH_JSON_LIMIT)
         .await
         .map_err(|_| ApiError::payload_too_large("payload_too_large"))?;
+    decode_body(&bytes)
+}
+
+fn decode_body(bytes: &[u8]) -> Result<Value, ApiError> {
     if bytes.is_empty() {
         // Python: an empty body reads as `{}`.
         return Ok(json!({}));
     }
-    serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("invalid_json"))
+    serde_json::from_slice(bytes).map_err(|_| ApiError::bad_request("invalid_json"))
 }
 
-fn created_json<T: serde::Serialize>(value: &T) -> Response {
+fn reply<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
     match serde_json::to_value(value) {
-        Ok(payload) => (StatusCode::CREATED, axum::Json(payload)).into_response(),
+        Ok(payload) => (status, axum::Json(payload)).into_response(),
         Err(error) => ApiError::internal("serialize_payload")
             .with_message(error.to_string())
             .into_response(),
@@ -86,7 +89,7 @@ pub async fn device_start(State(state): State<AppState>, request: Request) -> Re
         return ApiError::bad_request("expected JSON object").into_response();
     }
     match state.device_flow().device_start().await {
-        Ok(outcome) => json_response(&serde_json::to_value(&outcome).expect("serializable")),
+        Ok(outcome) => reply(StatusCode::OK, &outcome),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -113,7 +116,7 @@ pub async fn device_poll(State(state): State<AppState>, request: Request) -> Res
         .device_poll(device_code, now_seconds())
         .await
     {
-        Ok(outcome) => json_response(&serde_json::to_value(&outcome).expect("serializable")),
+        Ok(outcome) => reply(StatusCode::OK, &outcome),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -125,6 +128,9 @@ pub async fn device_activate(State(state): State<AppState>, request: Request) ->
         return rate_limited();
     }
     let bearer = bearer_of(&request);
+    if !bearer.starts_with(pm_domain::GITHUB_SETUP_TOKEN_PREFIX) {
+        return ApiError::new(StatusCode::FORBIDDEN, "device sign-in required").into_response();
+    }
     let body = match read_body_json(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
@@ -167,10 +173,10 @@ pub async fn device_activate(State(state): State<AppState>, request: Request) ->
     {
         Ok(issued) => match single_role {
             // Batch form answers the whole `issued` map.
-            None => created_json(&issued),
+            None => reply(StatusCode::CREATED, &issued),
             // Single form answers `issued[role]` directly.
             Some(role) => match issued.get(&role) {
-                Some(entry) => created_json(entry),
+                Some(entry) => reply(StatusCode::CREATED, entry),
                 None => ApiError::internal("issued_missing").into_response(),
             },
         },
@@ -178,32 +184,63 @@ pub async fn device_activate(State(state): State<AppState>, request: Request) ->
     }
 }
 
-/// `POST /auth/github/account` — read segment (device-flow cut).
+/// Empty object reads the account. Retain the original body and credentials
+/// for client writes that the compatibility Host handles during rollout.
 pub async fn account_read(State(state): State<AppState>, request: Request) -> Response {
     if !allow_attempt(&state, &request) {
         return rate_limited();
     }
     let bearer = bearer_of(&request);
-    let body = match read_body_json(request).await {
-        Ok(body) => body,
+    let (parts, stream) = request.into_parts();
+    let bytes = match to_bytes(stream, AUTH_JSON_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => return ApiError::payload_too_large("payload_too_large").into_response(),
+    };
+    let body = match decode_body(&bytes) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => return ApiError::bad_request("expected JSON object").into_response(),
         Err(error) => return error.into_response(),
     };
-    if !body.is_object() {
-        return ApiError::bad_request("expected JSON object").into_response();
-    }
-    // Python `account()` treats a non-empty body as a write action
-    // (revoke_device / legacy binding / invite redemption). Those belong to
-    // the web-flow cut; rejecting loudly is safer than silently ignoring a
-    // mutation the caller believes succeeded.
-    if !body.as_object().is_some_and(|object| object.is_empty()) {
-        return ApiError::bad_request("account write actions are not wired yet").into_response();
+    if !body.is_empty() {
+        if let Some(upstream) = state.fallback() {
+            return upstream
+                .forward(Request::from_parts(parts, Body::from(bytes)))
+                .await;
+        }
+        if body.contains_key("token") || body.contains_key("revoke_device") {
+            return ApiError::service_unavailable(
+                "this account action requires the compatibility Host",
+            )
+            .into_response();
+        }
+        let Ok(input) = serde_json::from_value::<pm_domain::GitHubJoinInput>(Value::Object(body))
+        else {
+            return ApiError::bad_request("expected named token or invitation").into_response();
+        };
+        let now = now_seconds();
+        match state.device_flow().github_account_read(&bearer, now).await {
+            Err(e) => return ApiError::from(e).into_response(),
+            Ok(account) if account.member_id.is_some() => {
+                return ApiError::bad_request("GitHub account already bound").into_response()
+            }
+            Ok(_) => {}
+        }
+        // The client selected invitation redemption, even on a deployment
+        // that also offers open registration.
+        if let Err(e) = state
+            .account_service()
+            .join_github(&bearer, input, false, now)
+            .await
+        {
+            return ApiError::from(e).into_response();
+        }
     }
     match state
         .device_flow()
         .github_account_read(&bearer, now_seconds())
         .await
     {
-        Ok(account) => json_response(&serde_json::to_value(&account).expect("serializable")),
+        Ok(account) => reply(StatusCode::OK, &account),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

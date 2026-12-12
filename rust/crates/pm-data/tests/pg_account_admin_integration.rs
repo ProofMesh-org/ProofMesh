@@ -60,7 +60,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     let attached_agent = repo
         .prover_attach(
             "Ada",
-            "issuer_1",
+            ProverIssuer::Other("issuer_1"),
             1,
             "Ada:prover-1-0001",
             "sess_hash_1",
@@ -74,7 +74,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     let double_err = repo
         .prover_attach(
             "Ada",
-            "issuer_2",
+            ProverIssuer::Other("issuer_2"),
             1,
             "Ada:prover-1-0001",
             "sess_hash_2",
@@ -341,6 +341,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
         notice.id
     );
 
+    check_activation_atomicity(&pool, &repo).await;
     check_join_accounting(&pool, &repo).await;
     pool.close().await;
 }
@@ -388,6 +389,107 @@ async fn postgres_phase4_account_admin_contract() {
         .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+async fn check_activation_atomicity(pool: &PgPoolHandle, repo: &PgRepositories) {
+    let db = pool.pool();
+    let member = GitHubMemberRecord {
+        github_id: 7171,
+        member_id: "Activation".into(),
+        roles: vec!["planner".into()],
+        ..Default::default()
+    };
+    sqlx::query(
+        r#"INSERT INTO github_members(github_id, login, member_id, roles, joined_at)
+        VALUES (7171,'test','Activation','["planner"]',0)"#,
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    repo.create_github_session("activate_once", 7171, "test", 100., 5000.)
+        .await
+        .unwrap();
+    repo.create_github_device(7171, "box", "prover", "old_digest")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
+        VALUES('Activation',1,'Activation:prover-1-0001',1,'active_session','old_digest',1.)").execute(db).await.unwrap();
+    let mut devices = [
+        DeviceEnrollment {
+            name: "box".into(),
+            role: "prover".into(),
+            token_hash: "replacement".into(),
+        },
+        DeviceEnrollment {
+            name: "box".into(),
+            role: "planner".into(),
+            token_hash: "replacement".into(),
+        },
+    ];
+    // Force a constraint failure on device two, after the issuer was fenced.
+    assert!(repo
+        .activate_github_devices("activate_once", &member, &devices, 200.)
+        .await
+        .is_err());
+    let before: (String, String, i64) = sqlx::query_as(
+        "SELECT token_hash,session_hash,
+        (SELECT count(*) FROM github_audit WHERE github_id=7171)
+        FROM github_devices JOIN prover_instances ON issuer_hash=token_hash WHERE github_id=7171",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(before, ("old_digest".into(), "active_session".into(), 0));
+    devices[1].token_hash = "another_digest".into();
+    let mut stale = member.clone();
+    stale.roles = vec!["admin".into()];
+    assert!(matches!(
+        repo.activate_github_devices("activate_once", &stale, &devices, 201.)
+            .await,
+        Err(DataError::InvalidGitHubSession)
+    ));
+    let (l, r) = tokio::join!(
+        repo.activate_github_devices("activate_once", &member, &devices, 204.),
+        repo.activate_github_devices("activate_once", &member, &devices, 204.)
+    );
+    assert!(matches!(
+        (l, r),
+        (Ok(()), Err(DataError::InvalidGitHubSession))
+            | (Err(DataError::InvalidGitHubSession), Ok(()))
+    ));
+    let after: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+       (SELECT count(*) FROM github_sessions WHERE github_id=7171),
+       (SELECT count(*) FROM github_devices WHERE github_id=7171),
+       (SELECT count(*) FROM github_audit WHERE github_id=7171 AND action='authorize_device'),
+       (SELECT count(*) FROM prover_instances WHERE issuer_hash='old_digest')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(after, (0, 2, 2, 0));
+    assert!(matches!(
+        repo.prover_attach(
+            "Activation",
+            ProverIssuer::Device("old_digest"),
+            1,
+            "Activation:prover-1-0001",
+            "stale_session",
+            209.
+        )
+        .await,
+        Err(DataError::InvalidGitHubSession)
+    ));
+    repo.prover_attach(
+        "Activation",
+        ProverIssuer::Device("replacement"),
+        1,
+        "Activation:prover-1-0001",
+        "fresh_session",
+        210.,
+    )
+    .await
+    .unwrap();
 }
 
 async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {

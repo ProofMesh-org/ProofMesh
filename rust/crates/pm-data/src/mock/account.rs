@@ -144,6 +144,68 @@ impl SchemaMigrationRepository for MockAccountRepo {
     }
 }
 
+fn create_github_device_mem(
+    state: &mut MockAccountState,
+    github_id: i64,
+    name: &str,
+    role: &str,
+    token_hash: &str,
+) {
+    let existing = state
+        .github_devices
+        .iter()
+        .find(|(_, d)| d.github_id == github_id && d.name == name && d.role == role)
+        .map(|(id, _)| *id);
+    if let Some(id) = existing {
+        if let Some(row) = state.github_devices.get_mut(&id) {
+            row.token_hash = token_hash.to_string();
+        }
+    } else {
+        let id = state.github_devices.keys().max().map_or(1, |key| *key + 1);
+        state.github_devices.insert(
+            id,
+            MockGitHubDeviceRow {
+                id,
+                github_id,
+                name: name.to_string(),
+                role: role.to_string(),
+                token_hash: token_hash.to_string(),
+            },
+        );
+    }
+}
+
+fn release_github_device_replacement_mem(
+    state: &mut MockAccountState,
+    github_id: i64,
+    name: &str,
+    role: &str,
+) {
+    let Some(old) = state
+        .github_devices
+        .values()
+        .find(|d| d.github_id == github_id && d.name == name && d.role == role)
+        .map(|d| d.token_hash.clone())
+    else {
+        return;
+    };
+    let agents: Vec<String> = state
+        .prover_instances
+        .values()
+        .filter(|i| i.issuer_hash.as_deref() == Some(old.as_str()))
+        .map(|i| i.agent_id.clone())
+        .collect();
+    for agent in agents {
+        release_agent_mem(state, &agent);
+    }
+    for instance in state.prover_instances.values_mut() {
+        if instance.issuer_hash.as_deref() == Some(old.as_str()) {
+            instance.session_hash = None;
+            instance.issuer_hash = None;
+        }
+    }
+}
+
 #[async_trait]
 impl AccountAdminRepository for MockAccountRepo {
     async fn join_github(
@@ -276,13 +338,29 @@ impl AccountAdminRepository for MockAccountRepo {
     async fn prover_attach(
         &self,
         member_id: &str,
-        issuer_hash: &str,
+        issuer: ProverIssuer<'_>,
         slot: i32,
         default_agent_id: &str,
         new_session_hash: &str,
         now: f64,
     ) -> Result<String, DataError> {
         let mut state = self.state.write().expect("mock account lock");
+        let issuer_hash = match issuer {
+            ProverIssuer::Other(hash) => hash,
+            ProverIssuer::Device(hash) => {
+                if !state.github_devices.values().any(|d| {
+                    d.token_hash == hash
+                        && matches!(d.role.as_str(), "prover" | "planner")
+                        && state
+                            .github_members
+                            .get(&d.github_id)
+                            .is_some_and(|m| m.member_id == member_id)
+                }) {
+                    return Err(DataError::InvalidGitHubSession);
+                }
+                hash
+            }
+        };
         let rows = ensure_slots_mem(&mut state, member_id, default_agent_id);
         let row = rows
             .into_iter()
@@ -737,6 +815,58 @@ impl AccountAdminRepository for MockAccountRepo {
         Ok(())
     }
 
+    async fn activate_github_devices(
+        &self,
+        session_hash: &str,
+        member: &GitHubMemberRecord,
+        devices: &[DeviceEnrollment],
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let uid = member.github_id;
+        let grants = available_roles(&member.roles);
+        if !state
+            .github_sessions
+            .get(session_hash)
+            .is_some_and(|s| s.github_id == uid && s.expires_at > now)
+            || !state
+                .github_members
+                .get(&uid)
+                .is_some_and(|m| m.member_id == member.member_id && m.roles == member.roles)
+            || devices.is_empty()
+            || devices.iter().any(|d| !grants.contains(&d.role))
+        {
+            return Err(DataError::InvalidGitHubSession);
+        }
+        state.github_sessions.remove(session_hash);
+        for device in devices {
+            if let Some(other) = device.opposite_verifier() {
+                release_github_device_replacement_mem(&mut state, uid, &device.name, other);
+                state.github_devices.retain(|_, d| {
+                    !(d.github_id == uid && d.name == device.name && d.role == other)
+                });
+            }
+            release_github_device_replacement_mem(&mut state, uid, &device.name, &device.role);
+            create_github_device_mem(
+                &mut state,
+                uid,
+                &device.name,
+                &device.role,
+                &device.token_hash,
+            );
+            let id = state.github_audit.len() as i64 + 1;
+            state.github_audit.push(GitHubAuditEntry {
+                id,
+                actor: member.member_id.clone(),
+                action: "authorize_device".into(),
+                github_id: Some(uid),
+                member_id: Some(member.member_id.clone()),
+                at: now,
+            });
+        }
+        Ok(())
+    }
+
     async fn delete_github_session(&self, session_hash: &str) -> Result<bool, DataError> {
         let mut state = self.state.write().expect("mock account lock");
         Ok(state.github_sessions.remove(session_hash).is_some())
@@ -767,28 +897,7 @@ impl AccountAdminRepository for MockAccountRepo {
         token_hash: &str,
     ) -> Result<(), DataError> {
         let mut state = self.state.write().expect("mock account lock");
-        let existing = state
-            .github_devices
-            .iter()
-            .find(|(_, d)| d.github_id == github_id && d.name == name && d.role == role)
-            .map(|(id, _)| *id);
-        if let Some(id) = existing {
-            if let Some(row) = state.github_devices.get_mut(&id) {
-                row.token_hash = token_hash.to_string();
-            }
-        } else {
-            let id = state.github_devices.keys().max().map_or(1, |key| *key + 1);
-            state.github_devices.insert(
-                id,
-                MockGitHubDeviceRow {
-                    id,
-                    github_id,
-                    name: name.to_string(),
-                    role: role.to_string(),
-                    token_hash: token_hash.to_string(),
-                },
-            );
-        }
+        create_github_device_mem(&mut state, github_id, name, role, token_hash);
         Ok(())
     }
 
@@ -885,29 +994,7 @@ impl AccountAdminRepository for MockAccountRepo {
         _now: f64,
     ) -> Result<(), DataError> {
         let mut state = self.state.write().expect("mock account lock");
-        let Some(old) = state
-            .github_devices
-            .values()
-            .find(|d| d.github_id == github_id && d.name == name && d.role == role)
-            .map(|d| d.token_hash.clone())
-        else {
-            return Ok(());
-        };
-        let agents: Vec<String> = state
-            .prover_instances
-            .values()
-            .filter(|i| i.issuer_hash.as_deref() == Some(old.as_str()))
-            .map(|i| i.agent_id.clone())
-            .collect();
-        for agent in agents {
-            release_agent_mem(&mut state, &agent);
-        }
-        for instance in state.prover_instances.values_mut() {
-            if instance.issuer_hash.as_deref() == Some(old.as_str()) {
-                instance.session_hash = None;
-                instance.issuer_hash = None;
-            }
-        }
+        release_github_device_replacement_mem(&mut state, github_id, name, role);
         Ok(())
     }
 

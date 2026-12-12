@@ -406,6 +406,50 @@ pub struct DeviceActivateSpec {
     pub name: String,
 }
 
+/// A GitHub device must still exist when its Prover slot is attached.
+/// Other issuers include web sessions and static credentials.
+#[derive(Clone, Copy)]
+pub enum ProverIssuer<'a> {
+    Device(&'a str),
+    Other(&'a str),
+}
+
+/// Device write intent. Only the digest crosses the storage boundary.
+pub struct DeviceEnrollment {
+    pub name: String,
+    pub role: String,
+    pub token_hash: String,
+}
+
+impl DeviceEnrollment {
+    pub fn opposite_verifier(&self) -> Option<&'static str> {
+        match self.role.as_str() {
+            "trusted_verifier" => Some("draft_verifier"),
+            "draft_verifier" => Some("trusted_verifier"),
+            _ => None,
+        }
+    }
+}
+
+pub fn available_roles(grants: &[String]) -> Vec<String> {
+    let mut roles: BTreeSet<String> = grants.iter().cloned().collect();
+    if roles.iter().any(|r| r == "planner" || r == "admin") {
+        roles.insert("planner".to_string());
+        roles.insert("prover".to_string());
+    }
+    if roles
+        .iter()
+        .any(|r| r == "admin" || r == "trusted_verifier" || r == "verifier")
+    {
+        roles.insert("draft_verifier".to_string());
+    }
+    if roles.contains("admin") {
+        roles.insert("trusted_verifier".to_string());
+    }
+    roles.retain(|r| DEVICE_ROLE_UNIVERSE.contains(&r.as_str()));
+    roles.into_iter().collect()
+}
+
 /// One issued device credential, the value of `issued[role]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuedDevice {

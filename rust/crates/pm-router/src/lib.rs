@@ -4327,12 +4327,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_account_rejects_write_bodies_and_bad_poll_payloads() {
+    async fn device_account_forwards_registration_and_legacy_binding() {
+        let app = build_router(
+            device_flow_state(Arc::new(StubDeviceFlow::ok()))
+                .with_fallback(Some(Arc::new(EchoFallback))),
+        );
+        for input in [
+            json!({"member_id":"Ada","code":"sample","roles":["prover"]}),
+            json!({"token":"test-only"}),
+        ] {
+            let (status, _, body) = call(
+                app.clone(),
+                device_post_auth("/auth/github/account", input.clone(), "pm_setup_test"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::IM_A_TEAPOT);
+            let echo = json(&body);
+            assert_eq!(echo["auth"], "Bearer pm_setup_test");
+            assert_eq!(
+                serde_json::from_str::<Value>(echo["body"].as_str().unwrap()).unwrap(),
+                input
+            );
+        }
+        let (status, _, body) = call(
+            app,
+            device_post_auth("/auth/github/account", json!({}), "pm_setup_test"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["member_id"], "Ada");
+    }
+
+    #[tokio::test]
+    async fn device_account_rejects_unavailable_actions_and_bad_poll_payloads() {
         let flow = Arc::new(StubDeviceFlow::ok());
         let app = build_router(device_flow_state(flow));
 
-        // The account write actions belong to the web-flow cut: a non-empty
-        // body is rejected loudly instead of silently ignored.
+        // A standalone Host cannot approve legacy bindings or revoke web devices.
         let (status, _, body) = call(
             app.clone(),
             device_post_auth(
@@ -4342,11 +4373,11 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            json(&body)["error"],
-            "account write actions are not wired yet"
-        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(json(&body)["error"]
+            .as_str()
+            .unwrap()
+            .contains("compatibility Host"));
 
         // poll without a string device_code fails like the Python string().
         let (status, _, body) = call(

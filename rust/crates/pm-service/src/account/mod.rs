@@ -359,7 +359,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
     pub async fn attach(
         &self,
         member_id: &str,
-        issuer_hash: &str,
+        issuer: ProverIssuer<'_>,
         slot: i32,
         now: f64,
     ) -> Result<ProverAttachResult, DomainError> {
@@ -369,14 +369,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         let default_agent = self.make_agent_id(member_id, 1)?;
         let agent_id = self
             .repo
-            .prover_attach(
-                member_id,
-                issuer_hash,
-                slot,
-                &default_agent,
-                &session_hash,
-                now,
-            )
+            .prover_attach(member_id, issuer, slot, &default_agent, &session_hash, now)
             .await
             .map_err(DataError::into_domain)?;
         Ok(ProverAttachResult { agent_id, token })
@@ -1083,12 +1076,15 @@ mod tests {
         assert_eq!(snap2.agents.len(), 2);
 
         // Attach slot 1
-        let attached = svc.attach("Ada", "issuer_hash_1", 1, 102.0).await.unwrap();
+        let attached = svc
+            .attach("Ada", ProverIssuer::Other("issuer_hash_1"), 1, 102.0)
+            .await
+            .unwrap();
         assert!(attached.token.starts_with(PROVER_SESSION_PREFIX));
 
         // Double attach while online -> Conflict
         let conflict = svc
-            .attach("Ada", "issuer_hash_2", 1, 110.0)
+            .attach("Ada", ProverIssuer::Other("issuer_hash_2"), 1, 110.0)
             .await
             .unwrap_err();
         assert!(matches!(conflict, DomainError::Conflict(_)));

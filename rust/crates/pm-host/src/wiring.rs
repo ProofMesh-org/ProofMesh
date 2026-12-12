@@ -1125,7 +1125,12 @@ where
             ));
         }
         let issuer_hash = sha256_hex(issuer_token);
-        self.provers.attach(member, &issuer_hash, slot, now).await
+        let issuer = if issuer_token.starts_with(pm_domain::GITHUB_DEVICE_TOKEN_PREFIX) {
+            pm_domain::ProverIssuer::Device(&issuer_hash)
+        } else {
+            pm_domain::ProverIssuer::Other(&issuer_hash)
+        };
+        self.provers.attach(member, issuer, slot, now).await
     }
 
     async fn prover_revoke(
@@ -1623,8 +1628,8 @@ pub async fn build_host_runtime(
                 config.github_client_id.as_deref(),
                 config.github_client_secret.as_deref(),
             ) {
-                (Some(client_id), Some(client_secret)) => {
-                    let client = GitHubDeviceHttpClient::new(client_id, client_secret)
+                (Some(client_id), Some(_)) if config.github_login => {
+                    let client = GitHubDeviceHttpClient::new(client_id)
                         .map_err(|_| "cannot initialize the GitHub device-flow client")?;
                     Arc::new(HostDeviceFlowService::new(GitHubDeviceFlowService::new(
                         repositories.clone(),

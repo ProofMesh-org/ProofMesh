@@ -267,6 +267,13 @@ impl HostConfig {
                 );
             }
         }
+        if routes.contains(&RouteGroup::GitHubDevice) && github_client_id.is_some() && !github_login
+        {
+            return Err(
+                "github-device with a configured GitHub App requires PROOFMESH_RUST_GITHUB_LOGIN=1"
+                    .into(),
+            );
+        }
         let fallback_timeout = match lookup("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -1024,8 +1031,29 @@ pub(crate) fn token_config(config: &HostConfig) -> StaticTokenConfig {
 }
 
 #[cfg(test)]
-mod traffic_tests {
+mod config_tests {
     use super::*;
+
+    #[test]
+    fn device_flow_requires_a_matching_login_reader() {
+        let config = |login: bool| {
+            HostConfig::from_lookup(|key| match key {
+                "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+                "PROOFMESH_RUST_ROUTES" => Some("github-device".to_owned()),
+                "PROOFMESH_GITHUB_CLIENT_ID" | "PROOFMESH_GITHUB_CLIENT_SECRET" => {
+                    Some("fixture".into())
+                }
+                "PROOFMESH_RUST_GITHUB_LOGIN" if login => Some("1".into()),
+                _ => None,
+            })
+        };
+        assert!(config(false)
+            .err()
+            .unwrap()
+            .contains("PROOFMESH_RUST_GITHUB_LOGIN"));
+        let enabled = config(true).unwrap();
+        assert!(token_config(&enabled).github_login && runtime_info(&enabled).github_login);
+    }
 
     #[test]
     fn traffic_defaults_to_observe_and_rejects_invalid_settings() {

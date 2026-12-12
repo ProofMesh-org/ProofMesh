@@ -297,21 +297,7 @@ impl<R: AuthRepository> AuthService<R> {
         else {
             return Ok(None);
         };
-        let permitted = match d.role.as_str() {
-            "prover" => roles
-                .iter()
-                .any(|r| matches!(r.as_str(), "planner" | "prover" | "admin")),
-            "planner" => roles
-                .iter()
-                .any(|r| matches!(r.as_str(), "planner" | "admin")),
-            "draft_verifier" => roles
-                .iter()
-                .any(|r| r == "admin" || VERIFIER_ROLES.contains(&r.as_str())),
-            "trusted_verifier" => roles
-                .iter()
-                .any(|r| matches!(r.as_str(), "trusted_verifier" | "admin")),
-            _ => false,
-        };
+        let permitted = pm_domain::available_roles(&roles).contains(&d.role);
         permitted
             .then(|| identity(Some(member_id), &[d.role]))
             .transpose()
