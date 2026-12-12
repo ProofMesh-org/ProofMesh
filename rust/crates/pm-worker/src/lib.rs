@@ -1,6 +1,7 @@
 //! Transport-independent Worker registration. The caller owns authentication and I/O.
 #[cfg(target_os = "linux")]
 mod hardware;
+pub mod inventory;
 pub mod lease;
 pub mod recovery;
 use pm_executor::capacity::{MemoryPressure, MemorySample};
