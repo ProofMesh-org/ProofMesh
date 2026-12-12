@@ -4,8 +4,7 @@
 //! - Target schema MUST begin with `pm_bench_` and be a valid PostgreSQL identifier.
 //! - If the target schema already exists, `run_db_load` refuses to run and never
 //!   modifies or drops it.
-//! - Canonical DDL/triggers are bootstrapped solely via Python `proofmesh.db.ProofMeshDB`
-//!   using the shared versioned SQL resources.
+//! - Install the embedded canonical migrations only after exclusive schema creation.
 
 use crate::{
     queue_channel_for_schema, ClusterRepository, DataError, PgPoolConfig, PgPoolHandle,
@@ -17,7 +16,6 @@ use pm_domain::{
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 
@@ -73,6 +71,7 @@ pub struct DbLoadConfig {
     pub max_connections: u32,
     pub workloads: Vec<DbLoadWorkload>,
     pub keep_schema: bool,
+    /// Retained for source compatibility. Embedded migrations need no checkout.
     pub repo_root: Option<PathBuf>,
 }
 
@@ -137,44 +136,6 @@ pub fn compute_percentiles(samples_ms: &mut [f64]) -> (f64, f64, f64, f64) {
         pick(99.0),
         *samples_ms.last().unwrap_or(&0.0),
     )
-}
-
-fn default_repo_root() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("proofmesh").is_dir() {
-            return cwd;
-        }
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
-
-fn bootstrap_canonical_schema(
-    dsn: &str,
-    schema: &str,
-    repo_root: Option<&PathBuf>,
-) -> Result<(), DataError> {
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let root = repo_root.cloned().unwrap_or_else(default_repo_root);
-    let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());
-    let output = Command::new(python)
-        .current_dir(root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PROOFMESH_DATABASE_URL", dsn)
-        .arg("-c")
-        .arg(BOOTSTRAP)
-        .arg(schema)
-        .output()
-        .map_err(|e| DataError::Unavailable(format!("launch Python schema bootstrapper: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = format!("canonical schema bootstrap failed: {stderr}");
-        return Err(DataError::Query(msg));
-    }
-    Ok(())
 }
 
 async fn seed_benchmark_data(
@@ -395,8 +356,6 @@ async fn execute_owned_schema(
     config: &DbLoadConfig,
     schema: &str,
 ) -> Result<DbLoadReport, DataError> {
-    bootstrap_canonical_schema(&config.dsn, schema, config.repo_root.as_ref())?;
-
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: config.max_connections.max(2),
         acquire_timeout: Duration::from_secs(10),
@@ -405,6 +364,10 @@ async fn execute_owned_schema(
     })
     .await?;
 
+    let bundle = crate::load_schema_bundle().map_err(|e| DataError::Query(e.to_string()))?;
+    crate::apply_schema_migrations(&pool, &bundle, 1_700_000_000.)
+        .await
+        .map_err(|e| DataError::Query(e.to_string()))?;
     let needs_jobs = config
         .workloads
         .iter()

@@ -6,6 +6,8 @@
 //! - Rust `db-load` namespace protection (existing `pm_bench_*` untouched) + real benchmark run
 
 use pm_data::bench::run_db_load;
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 use pm_data::{
     queue_channel_for_schema, DataError, DbLoadConfig, DbLoadWorkload, LeaseReclaimer,
     PgPoolConfig, PgPoolHandle, PgQueueNotifier, PgRepositories, VerifierQueueRepository,
@@ -14,29 +16,8 @@ use pm_domain::*;
 use sqlx::Row;
 use std::collections::HashSet;
 use std::env;
-use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
-
-fn bootstrap_schema(dsn: &str, schema: &str) {
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let status =
-        Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PROOFMESH_DATABASE_URL", dsn)
-            .arg("-c")
-            .arg(BOOTSTRAP)
-            .arg(schema)
-            .status()
-            .expect("launch Python schema bootstrapper");
-    assert!(status.success(), "canonical schema bootstrap failed");
-}
 
 // Hold the worker's job write open at the lease boundary. The reclaimer sees the
 // old committed expiry, while the worker began before the lease expired.
@@ -1467,15 +1448,18 @@ async fn postgres_phase2_queue_and_bench_contract() {
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
-    let result = tokio::spawn(async move {
-        bootstrap_schema(&dsn_for_task, &schema_for_task);
-        exercise_pg_phase2(&dsn_for_task, &schema_for_task).await;
-        exercise_db_load(&dsn_for_task).await;
-        eprintln!(
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task))
+                .await;
+            exercise_pg_phase2(&dsn_for_task, &schema_for_task).await;
+            exercise_db_load(&dsn_for_task).await;
+            eprintln!(
             "Verified PostgreSQL 16 Phase 2 queue, NOTIFY, reclaim, and db-load ({schema_for_task})"
         );
-    })
-    .await;
+        }))
+        .await;
 
     sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .execute(admin.pool())
@@ -1510,12 +1494,15 @@ async fn postgres_claim_respects_trust_tier() {
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
-    let result = tokio::spawn(async move {
-        bootstrap_schema(&dsn_for_task, &schema_for_task);
-        exercise_trust_tier_claim(&dsn_for_task, &schema_for_task).await;
-        eprintln!("Verified trust-tier claim gating ({schema_for_task})");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task))
+                .await;
+            exercise_trust_tier_claim(&dsn_for_task, &schema_for_task).await;
+            eprintln!("Verified trust-tier claim gating ({schema_for_task})");
+        }))
+        .await;
 
     sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .execute(admin.pool())
@@ -1550,8 +1537,9 @@ async fn postgres_claim_respects_worker_capacity_under_contention() {
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
-    let result = tokio::spawn(async move {
-        bootstrap_schema(&dsn_for_task, &schema_for_task);
+    let local = tokio::task::LocalSet::new();
+    let result = local.run_until(local.spawn_local(async move {
+        bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task)).await;
         let pool = PgPoolHandle::connect(&PgPoolConfig {
             max_connections: 4,
             acquire_timeout: Duration::from_secs(10),
@@ -1614,8 +1602,7 @@ async fn postgres_claim_respects_worker_capacity_under_contention() {
         req.now = 260.0;
         assert!(repo.claim_verification_job(&req).await.unwrap().is_some());
         pool.close().await;
-    })
-    .await;
+    })).await;
 
     sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .execute(admin.pool())

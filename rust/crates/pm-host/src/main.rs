@@ -1200,8 +1200,6 @@ mod tests {
     #[tokio::test]
     async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
         use std::env;
-        use std::path::Path;
-        use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
@@ -1223,21 +1221,12 @@ mod tests {
         let admin = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn))
             .await
             .expect("connect to the test database");
+        pm_data::ensure_migration_schema(&admin, &schema)
+            .await
+            .unwrap();
         let test_schema = schema.clone();
         let local = tokio::task::LocalSet::new();
         let result = local.run_until(local.spawn_local(async move {
-            let status = Command::new(
-                env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()),
-            )
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .arg("-c")
-            .arg("import os, sys; from proofmesh.db import ProofMeshDB; ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()")
-            .arg(&test_schema)
-            .status()
-            .expect("launch the canonical Python schema bootstrap");
-            assert!(status.success());
-
             let config = HostConfig::from_lookup(lookup(&[
                 ("PROOFMESH_DATABASE_URL", &dsn),
                 ("PROOFMESH_RUST_PG_SCHEMA", &test_schema),
@@ -1246,6 +1235,7 @@ mod tests {
             ]))
             .expect("test host configuration");
             let fixture = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn).with_schema(&test_schema)).await.unwrap();
+            pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
             sqlx::query("DELETE FROM schema_migrations WHERE version=6").execute(fixture.pool()).await.unwrap();
             let err = build_host_router(&config).await.expect_err("missing required version 6");
             assert!(err.contains("missing required versions [6]"), "{err}");

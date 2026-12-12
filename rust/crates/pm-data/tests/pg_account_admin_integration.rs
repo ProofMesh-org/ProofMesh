@@ -1,6 +1,8 @@
 //! Phase 4 PostgreSQL 16 integration tests for `SchemaMigrationRepository` and
-//! `AccountAdminRepository` against the canonical Python-bootstrapped schema.
+//! `AccountAdminRepository` against the canonical Rust-bootstrapped schema.
 
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 use pm_data::{
     AccountAdminRepository, ClusterRepository, DataError, PgPoolConfig, PgPoolHandle,
     PgRepositories, SchemaMigrationRepository,
@@ -8,8 +10,6 @@ use pm_data::{
 use pm_domain::*;
 use std::{
     env,
-    path::Path,
-    process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,7 +17,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let repo = PgRepositories::new(pool.clone());
 
-    // 1. Schema migrations table was populated by Python ProofMeshDB bootstrap
+    // 1. Schema migrations table was populated by the embedded migration bundle
     let migrations = repo.list_recorded_migrations().await.unwrap();
     assert!(
         migrations
@@ -284,27 +284,15 @@ async fn postgres_phase4_account_admin_contract() {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
     };
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let result = tokio::spawn(async move {
-        let status =
-            Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .arg("-c")
-                .arg(BOOTSTRAP)
-                .arg(config.schema.as_ref().unwrap())
-                .status()
-                .expect("launch Python schema bootstrapper");
-        assert!(status.success(), "canonical schema bootstrap failed");
-        let schema_name = config.schema.clone().unwrap();
-        exercise_account_admin(config).await;
-        eprintln!("Verified Phase 4 PostgreSQL 16 contract against schema {schema_name}");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let schema_name = config.schema.clone().unwrap();
+            exercise_account_admin(config).await;
+            eprintln!("Verified Phase 4 PostgreSQL 16 contract against schema {schema_name}");
+        }))
+        .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(admin.pool())
         .await

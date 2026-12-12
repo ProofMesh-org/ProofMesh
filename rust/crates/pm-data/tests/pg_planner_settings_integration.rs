@@ -1,6 +1,8 @@
 //! Phase 4 Slice 2 PostgreSQL 16 integration tests for `RuntimeSettingsRepository` (#336)
-//! and `PlannerWriteRepository` against the canonical Python-bootstrapped schema.
+//! and `PlannerWriteRepository` against the canonical Rust-bootstrapped schema.
 
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 use pm_data::{
     DataError, GoldbachEvidenceRepository, GoldbachReadRepository, PgPoolConfig, PgPoolHandle,
     PgRepositories, PlannerWriteRepository, RuntimeSettingsRepository,
@@ -9,8 +11,6 @@ use pm_domain::*;
 use sqlx::Row;
 use std::{
     env,
-    path::Path,
-    process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -505,27 +505,15 @@ async fn postgres_phase4_planner_and_runtime_settings_contract() {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
     };
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let result = tokio::spawn(async move {
-        let status =
-            Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .arg("-c")
-                .arg(BOOTSTRAP)
-                .arg(config.schema.as_ref().unwrap())
-                .status()
-                .expect("launch Python schema bootstrapper");
-        assert!(status.success(), "canonical schema bootstrap failed");
-        let schema_name = config.schema.clone().unwrap();
-        exercise_planner_and_settings(config).await;
-        eprintln!("Verified Phase 4 Slice 2 PG 16 contract against schema {schema_name}");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let schema_name = config.schema.clone().unwrap();
+            exercise_planner_and_settings(config).await;
+            eprintln!("Verified Phase 4 Slice 2 PG 16 contract against schema {schema_name}");
+        }))
+        .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(admin.pool())
         .await

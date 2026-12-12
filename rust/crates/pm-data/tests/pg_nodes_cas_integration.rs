@@ -9,22 +9,16 @@
 //! 5. Trigger-faithful lease release (`clear_participant_budget` clears budget columns).
 //! 6. Randomized concurrent parent/child/sibling `lock_nodes_ascending` -> ZERO deadlocks (`40P01`).
 
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 use pm_data::{
     queue_channel_for_schema, DataError, McpReadRepository, NodeWriteRepository, PgPoolConfig,
     PgPoolHandle, PgRepositories, TaskRepository,
 };
 use pm_domain::*;
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
-
-const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -37,25 +31,6 @@ fn test_dsn() -> Option<String> {
     }
 }
 
-fn bootstrap_schema(dsn: &str, schema: &str) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());
-    let output = Command::new(python)
-        .current_dir(root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PROOFMESH_DATABASE_URL", dsn)
-        .arg("-c")
-        .arg(BOOTSTRAP)
-        .arg(schema)
-        .output()
-        .expect("launch python canonical schema bootstrap");
-    assert!(
-        output.status.success(),
-        "bootstrap failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[tokio::test]
 async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     let Some(dsn) = test_dsn() else {
@@ -66,7 +41,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         .unwrap_or_default()
         .as_nanos();
     let schema = format!("pm_n3_{}_{}", std::process::id(), nanos % 1_000_000_000);
-    bootstrap_schema(&dsn, &schema);
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 20,
@@ -1743,7 +1718,7 @@ async fn postgres_report_failure_negative_cache_cap() {
         .unwrap_or_default()
         .as_nanos();
     let schema = format!("pm_n4_{}_{}", std::process::id(), nanos % 1_000_000_000);
-    bootstrap_schema(&dsn, &schema);
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 4,
@@ -2001,7 +1976,7 @@ async fn postgres_claims_follow_shared_edges() {
         .unwrap()
         .as_nanos();
     let schema = format!("pm_shared_{}_{nanos}", std::process::id());
-    bootstrap_schema(&dsn, &schema);
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();

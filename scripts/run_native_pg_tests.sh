@@ -14,13 +14,15 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
     -p pm-data -p pm-service -p pm-host -p pm-worker -p pm-executor \
     --test capacity --test lifecycle --test live_parity --test pg_selfcheck --test pg_verifier_workers_integration \
     --test pg_goldbach_import --test pg_goldbach_intent --test pg_goldbach_receipt --test pg_goldbach_sync \
+    --test pg_integration --test pg_account_admin_integration --test pg_planner_settings_integration \
+    --test pg_nodes_cas_integration --test pg_queue_integration \
     --test pg_migration_integration --lib --bin pm-host |
     jq -r 'if .reason == "compiler-message" then .message.rendered | stderr | empty
            elif .reason == "compiler-artifact" and .profile.test and .executable then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            pg_goldbach_*|capacity|lifecycle|pm_executor|live_parity|pg_selfcheck|pg_verifier_workers_integration|pg_migration_integration|pm_worker|pm-host)
+            pg_*|capacity|lifecycle|pm_executor|live_parity|pm_worker|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
@@ -52,6 +54,12 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
         check pg_goldbach_intent
         check pg_goldbach_receipt
         check pg_goldbach_sync
+        check pg_integration
+        check pg_account_admin_integration
+        check pg_planner_settings_integration
+        check pg_nodes_cas_integration
+        check pg_queue_integration
+        check pm-host prover_disconnect_returns_committed_stop_while_notices_are_locked
         check pg_selfcheck
         check pg_verifier_workers_integration
         check pm_worker lease::
