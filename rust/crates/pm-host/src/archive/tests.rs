@@ -67,6 +67,84 @@ fn ids(dir: &Path) -> BTreeSet<u64> {
 }
 
 #[test]
+fn exact_segment_and_volume_limits_survive_restart() {
+    let d = Temp::new();
+    let input = [1, 2, 3].map(|id| marker(id, false));
+    let [first, second, third] = input.each_ref().map(|raw| {
+        let row = Reader::default().read(raw.as_bytes(), Some(10)).unwrap();
+        format!("{}\n", row.with_stored_ms(10).json_line())
+    });
+    let sealed = first + &second;
+    let limit = sealed.len() as u64;
+    let budget = SLOT as u64 + limit + third.len() as u64;
+    let open = || Archive::open_with(&d.0, budget, limit, 1).unwrap();
+
+    let mut a = open();
+    for raw in &input[..2] {
+        assert_eq!(a.append_at(raw.as_bytes(), 10).unwrap(), Receipt::Stored);
+    }
+    assert_eq!(
+        fs::read_to_string(d.0.join(segment_name(1))).unwrap(),
+        sealed
+    );
+    drop(a);
+
+    let mut a = open();
+    assert_eq!(
+        a.append_at(input[2].as_bytes(), 10).unwrap(),
+        Receipt::Stored
+    );
+    assert_eq!(a.sealed_bytes, limit);
+    drop(a);
+
+    let mut a = open();
+    // A rejected append at the hour boundary must not rotate the active file.
+    assert_eq!(
+        a.append_at(marker(4, false).as_bytes(), HOUR).unwrap(),
+        Receipt::Dropped
+    );
+    assert_eq!(a.sealed.len(), 1);
+    assert_eq!(fs::read_to_string(&a.sealed[0].path).unwrap(), sealed);
+    assert_eq!(
+        fs::read_to_string(d.0.join(segment_name(2))).unwrap(),
+        third
+    );
+}
+
+#[test]
+fn restart_between_seal_and_successor_preserves_hour_boundary() {
+    let d = Temp::new();
+    let open = || Archive::open_with(&d.0, 65536, 10000, 1).unwrap();
+    let last = HOUR - 1;
+    let mut a = open();
+    a.append_at(marker(1, false).as_bytes(), last).unwrap();
+    drop(a);
+
+    // Model interruption after rename but before creation of the next active file.
+    let sealed = d.0.join(format!("segment-{:020}-{last}-{last}.jsonl", 1));
+    fs::rename(d.0.join(segment_name(1)), &sealed).unwrap();
+    let original = fs::read(&sealed).unwrap();
+    let mut a = open();
+    assert_eq!((a.active.seq, a.active.bytes), (2, 0));
+    a.append_at(marker(2, false).as_bytes(), 0).unwrap();
+    drop(a);
+
+    let mut a = open();
+    a.maintain_at(last).unwrap();
+    assert_eq!(a.active.seq, 2);
+    a.maintain_at(HOUR).unwrap();
+    a.maintain_at(HOUR).unwrap();
+    assert_eq!((a.sealed.len(), a.active.seq), (2, 3));
+    a.append_at(marker(3, false).as_bytes(), HOUR).unwrap();
+    assert_eq!(fs::read(&sealed).unwrap(), original);
+    let records = rows(&d.0);
+    assert_eq!(records.len(), 3);
+    assert_eq!(ids(&d.0), BTreeSet::from([1, 2, 3]));
+    assert_eq!(records[1]["stored_ms"], last);
+    assert_eq!(records[2]["stored_ms"], HOUR);
+}
+
+#[test]
 fn dropping_writer_releases_lock_even_with_a_duplicate_descriptor() {
     let d = Temp::new();
     let open = || Archive::open_with(&d.0, 65536, 10000, 2);
