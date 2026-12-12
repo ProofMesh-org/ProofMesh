@@ -117,7 +117,9 @@ git push origin verifier-image-v1-YYYYMMDD.N
 `deploy/Dockerfile.verifier` 的 `--target participant`，构建上下文是该项目检出的 `lean/` 目录，外加
 `scripts/build_worker.py` 打的 `worker_bundle`；`participant` stage 断网编译 `Nat.prime_two` 后按
 digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引，**只打本次的
-`verifier-image-v1-YYYYMMDD.N` 一个 tag**，并把索引 digest 记进运行 Summary（附提升命令）。
+`verifier-image-v1-YYYYMMDD.N` 一个 tag**。候选与提升两次运行的 Summary 都列出索引 digest，
+以及从该索引读取的 `linux/amd64` 和 `linux/arm64` 镜像 manifest digest。发布说明可直接复制这三行。
+提升命令中的 `expected_digest` 始终取候选的 **index digest**。
 `verify-anonymous` 作业接着在无凭据 runner（`permissions: {}`）上匿名读取**该版本 tag** 的索引，
 要求 `linux` 平台集合恰好是 `amd64` + `arm64`。
 
@@ -433,12 +435,11 @@ docker inspect --format='{{index .RepoDigests 0}}' \
   ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
 ```
 
-比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引
-digest。核对参照：各架构 digest 记录在 participant-image 工作流每次运行的 `digest-amd64` /
-`digest-arm64` 工件里；多架构索引 digest 现在由 `publish` 作业写进该次运行的 Summary（与提升命令
-一起），提升时也用同一值做 `expected_digest` 守卫。要现场复核可跑
-`docker buildx imagetools inspect <ref> --format '{{json .Manifest}}'`，从平台列表中取出对应平台的
-manifest digest，与工件里的 per-arch digest 比较。
+按 tag 拉取多架构镜像时，将 `RepoDigests` 中该镜像的索引 digest 与提升运行 Summary 的
+`index digest` 比较。要复核单个架构，运行
+`docker buildx imagetools inspect ghcr.io/proofmesh-org/proofmesh-verifier@<索引 digest>`，
+按平台名核对 Summary 中的 manifest digest。原生构建工件 `digest-amd64` 和 `digest-arm64`
+可能指向包含构建证明的索引，因此请以最终索引里的平台清单为准。
 
 ### 受限网络下的大镜像限速
 
@@ -446,7 +447,8 @@ manifest digest，与工件里的 per-arch digest 比较。
 
 - 为 Docker 配置可达代理，或改用可达的镜像源；
 - 先探明 blob 速度再决定是否拉取（测速脚本见 [ProofMesh#483](https://github.com/ProofMesh-org/ProofMesh/issues/483)）；
-- 请维护者提供 `docker save` tarball 与对应 digest，离线 `docker load` 导入。
+- 请维护者按目标架构核对 Summary 中的 manifest digest，提供 `docker save` 导出的 tar 包并
+  单独计算该文件的 SHA-256。接收方用文件校验值核对 tar 包，再用 `docker load` 导入。
 
 ## 产出与交接材料
 

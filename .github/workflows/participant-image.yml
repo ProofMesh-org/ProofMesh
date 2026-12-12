@@ -23,6 +23,21 @@ permissions:
 
 env:
   IMAGE: ghcr.io/proofmesh-org/proofmesh-verifier
+  # A native build digest may itself describe an index with attestations.
+  # Report runnable manifests from the final, pinned index instead.
+  PLATFORM_DIGEST_ROWS: |
+    def platform_row($arch):
+      [.manifests[]
+       | select(.platform.os == "linux" and .platform.architecture == $arch)
+       | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")
+       | select(.mediaType == "application/vnd.oci.image.manifest.v1+json"
+                or .mediaType == "application/vnd.docker.distribution.manifest.v2+json")]
+      | if length != 1 then error("Expected one linux/\($arch) image manifest")
+        elif (.[0].digest // "" | test("^sha256:[0-9a-f]{64}\\z") | not) then
+          error("Invalid linux/\($arch) manifest digest")
+        else "| linux/\($arch) manifest | `\(.[0].digest)` |"
+        end;
+    platform_row("amd64"), platform_row("arm64")
 
 concurrency:
   group: participant-verifier-release
@@ -139,6 +154,8 @@ jobs:
           digest=$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" \
             --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          platform_rows=$(docker buildx imagetools inspect "$IMAGE@$digest" --raw \
+            | jq -er "$PLATFORM_DIGEST_ROWS")
           {
             echo "### Participant image candidate"
             echo ""
@@ -146,6 +163,7 @@ jobs:
             echo "| :--- | :--- |"
             echo "| version tag | \`$GITHUB_REF_NAME\` |"
             echo "| index digest | \`$digest\` |"
+            echo "$platform_rows"
             echo ""
             echo "The stable alias \`participant-v1\` was **not** moved. The promotion dispatch"
             echo "runs the \`smoke\` job first (host-compatibility probe against the target Host;"
@@ -255,6 +273,8 @@ jobs:
           if [ "$EXPECTED_DIGEST" != "$version_digest" ]; then
             echo "::error::$VERSION_TAG is $version_digest but promotion expected $EXPECTED_DIGEST"; exit 1
           fi
+          platform_rows=$(docker buildx imagetools inspect "$IMAGE@$EXPECTED_DIGEST" --raw \
+            | jq -er "$PLATFORM_DIGEST_ROWS")
           docker buildx imagetools create -t "$IMAGE:participant-v1" "$IMAGE@$EXPECTED_DIGEST"
           promoted=$(docker buildx imagetools inspect "$IMAGE:participant-v1" \
             --format '{{json .Manifest}}' | jq -r .digest)
@@ -266,6 +286,7 @@ jobs:
             echo "| :--- | :--- |"
             echo "| promoted from | \`$VERSION_TAG\` |"
             echo "| index digest | \`$promoted\` |"
+            echo "$platform_rows"
           } >> "$GITHUB_STEP_SUMMARY"
 
   verify-anonymous:
