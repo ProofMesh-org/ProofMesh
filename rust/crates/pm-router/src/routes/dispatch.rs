@@ -57,9 +57,12 @@ pub async fn queue(State(state): State<AppState>, request: Request) -> Response 
         Err(error) => return ApiError::from(error).into_response(),
     };
     match state.service().dispatch_queue(&auth, now, &query).await {
-        Ok(payload) => state
-            .traffic
-            .apply(&auth, Query::QUEUE, json_response(&payload)),
+        Ok(payload) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::QUEUE,
+            json_response(&payload),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

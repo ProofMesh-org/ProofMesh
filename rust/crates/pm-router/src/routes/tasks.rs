@@ -39,6 +39,7 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     };
     match state.service().list_tasks(&auth, now, query).await {
         Ok(tasks) => state.traffic.apply(
+            request.method(),
             &auth,
             Query::TASKS,
             super::validated_json_response(&serde_json::json!(tasks), request.headers()),
@@ -65,6 +66,7 @@ pub async fn overview(
     };
     match state.service().task_overview(&auth, now, &task_id).await {
         Ok(payload) => state.traffic.apply(
+            request.method(),
             &auth,
             Query::TASK,
             super::validated_json_response(&payload, request.headers()),

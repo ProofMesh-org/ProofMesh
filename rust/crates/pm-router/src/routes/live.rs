@@ -61,6 +61,7 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
         .await
     {
         Ok(snapshot) => state.traffic.apply(
+            request.method(),
             &auth,
             Query::LIVE,
             snapshot_response(&snapshot, request.headers()),
@@ -168,9 +169,12 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         .leaderboard(now, state.online_window_seconds())
         .await
     {
-        Ok(payload) => state
-            .traffic
-            .apply(&auth, Query::BOARD, json_response(&payload)),
+        Ok(payload) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::BOARD,
+            json_response(&payload),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

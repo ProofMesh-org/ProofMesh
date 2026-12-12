@@ -313,7 +313,9 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
     };
     if let Some(query) = query {
         let upstream_status = response.status();
-        let mut response = state.traffic.apply(&session.auth, query, response);
+        let mut response = state
+            .traffic
+            .apply(&Method::POST, &session.auth, query, response);
         if upstream_status != response.status() {
             attach_mcp_headers(&mut response);
         }

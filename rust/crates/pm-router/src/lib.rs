@@ -1549,6 +1549,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn head_leaves_the_full_daily_body_budget_for_get() {
+        let get = || request_with_token("/api/tasks", "member");
+        let state = state_with(&[RouteGroup::Tasks]);
+        let (status, _, body) = call(build_router(state.clone()), get()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        let app = build_router(state.with_traffic(TrafficConfig {
+            mode: TrafficMode::Enforce,
+            daily_bytes: body.len() as u64,
+            ..Default::default()
+        }));
+        let mut head = get();
+        *head.method_mut() = axum::http::Method::HEAD;
+        let (status, _, empty) = call(app.clone(), head).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(empty.is_empty());
+        assert_eq!(call(app.clone(), get()).await.0, StatusCode::OK);
+        assert_eq!(call(app, get()).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn query_budget_is_shared_by_member_and_slot_but_never_by_writes() {
         for mode in [TrafficMode::Observe, TrafficMode::Enforce, TrafficMode::Off] {
             let app = build_router(

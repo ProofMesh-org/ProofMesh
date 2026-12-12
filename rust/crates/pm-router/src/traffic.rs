@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::body::{Body, HttpBody};
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use pm_service::auth::AuthContext;
@@ -96,10 +96,14 @@ impl Bucket {
         }
     }
 
-    fn wait(&mut self, now: Instant, cost: u64) -> f64 {
+    fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.rate).min(self.capacity);
         self.updated = now;
+    }
+
+    fn wait(&mut self, now: Instant, cost: u64) -> f64 {
+        self.refill(now);
         // Allow one large response from a full bucket, then repay its entire
         // cost before admitting more. A large task must never be locked out.
         ((cost as f64).min(self.capacity) - self.tokens).max(0.0) / self.rate
@@ -159,6 +163,7 @@ impl Traffic {
 
     pub fn apply(
         self: &Arc<Self>,
+        method: &Method,
         auth: &AuthContext,
         query: Query,
         response: Response,
@@ -174,7 +179,12 @@ impl Traffic {
             None if auth.authenticated() => Principal::Host,
             None => Principal::Public,
         };
-        let size = response.body().size_hint().exact();
+        // Axum strips the HEAD body after the handler returns.
+        let size = if method == Method::HEAD {
+            Some(0)
+        } else {
+            response.body().size_hint().exact()
+        };
         let (principal, wait, admitted) = self.ledger.lock().unwrap().charge(
             self.config,
             principal,
@@ -202,7 +212,14 @@ impl Traffic {
                 Body::new(body.map_frame(move |frame| {
                     if let Some(data) = frame.data_ref() {
                         let mut ledger = traffic.ledger.lock().unwrap();
-                        ledger.record_bytes(&principal, query, data.len() as u64, admitted);
+                        ledger.record_frame(
+                            &principal,
+                            query,
+                            data.len() as u64,
+                            admitted,
+                            Instant::now(),
+                            crate::now_seconds() as u64,
+                        );
                     }
                     frame
                 }))
@@ -253,6 +270,29 @@ impl Traffic {
 }
 
 impl Ledger {
+    fn advance_day(&mut self, unix: u64) {
+        if unix / 86400 > self.day {
+            self.day = unix / 86400;
+            self.used = 0;
+        }
+    }
+
+    fn record_frame(
+        &mut self,
+        id: &Principal,
+        query: Query,
+        bytes: u64,
+        admitted: bool,
+        now: Instant,
+        unix: u64,
+    ) {
+        // A stream can sit idle or span midnight after its admission.
+        self.advance_day(unix);
+        self.members.get_mut(id).unwrap().bytes.refill(now);
+        self.global.refill(now);
+        self.record_bytes(id, query, bytes, admitted);
+    }
+
     fn charge(
         &mut self,
         config: TrafficConfig,
@@ -262,6 +302,7 @@ impl Ledger {
         now: Instant,
         unix: u64,
     ) -> (Principal, u64, bool) {
+        self.advance_day(unix);
         // Bound both in-memory state and Prometheus cardinality. Existing
         // identities keep their balances even when the table is full.
         if self.members.len() >= 4096
@@ -275,10 +316,6 @@ impl Ledger {
             requests: Bucket::new(now, config.requests_per_sec, config.burst_seconds),
             totals: BTreeMap::new(),
         });
-        if unix / 86400 > self.day {
-            self.day = unix / 86400;
-            self.used = 0;
-        }
         // Unknown-length responses still require positive credit to start.
         let bytes = size.unwrap_or(1);
         let mut wait = member
@@ -356,6 +393,34 @@ mod tests {
     }
 
     #[test]
+    fn delayed_frame_spends_credit_on_arrival_after_midnight() {
+        let config = TrafficConfig {
+            mode: TrafficMode::Enforce,
+            member_bytes_per_sec: 10,
+            global_bytes_per_sec: 10,
+            requests_per_sec: 100,
+            burst_seconds: 1,
+            daily_bytes: 10,
+        };
+        let traffic = Traffic::new(config);
+        let mut ledger = traffic.ledger.lock().unwrap();
+        let start = Instant::now();
+        let (id, _, admitted) =
+            ledger.charge(config, Principal::Public, Query::TASK, None, start, 86399);
+        assert!(admitted);
+        let midnight = start + Duration::from_secs(1);
+        ledger.record_frame(&id, Query::TASK, 10, admitted, midnight, 86400);
+        assert_eq!(ledger.day, 1);
+        assert_eq!(ledger.used, 10);
+        let (_, wait, allowed) =
+            ledger.charge(config, id.clone(), Query::TASK, Some(1), midnight, 86400);
+        assert!(!allowed);
+        assert_eq!(wait, 86400);
+        assert_eq!(ledger.members[&id].bytes.tokens, 0.0);
+        assert_eq!(ledger.global.tokens, 0.0);
+    }
+
+    #[test]
     fn large_response_debt_is_repaid_and_refill_is_capped() {
         let mut bucket = Bucket::new(Instant::now(), 10, 2);
         let start = Instant::now();
@@ -375,12 +440,12 @@ mod tests {
         }));
         let query = Query::mcp("tools/call", Some("get_task_summary")).unwrap();
         let stream = || Response::new(Body::from_stream(Body::from("payload").into_data_stream()));
-        let response = traffic.apply(&AuthContext::default(), query, stream());
+        let response = traffic.apply(&Method::POST, &AuthContext::default(), query, stream());
         assert_eq!(
             response.into_body().collect().await.unwrap().to_bytes(),
             "payload"
         );
-        let next = traffic.apply(&AuthContext::default(), query, stream());
+        let next = traffic.apply(&Method::POST, &AuthContext::default(), query, stream());
         assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS);
         let mut metrics = String::new();
         traffic.append_metrics(&mut metrics);
@@ -401,6 +466,7 @@ mod tests {
                 let traffic = Arc::clone(&traffic);
                 std::thread::spawn(move || {
                     let response = traffic.apply(
+                        &Method::GET,
                         &AuthContext::default(),
                         Query::TASKS,
                         Response::new(Body::from("ab")),
