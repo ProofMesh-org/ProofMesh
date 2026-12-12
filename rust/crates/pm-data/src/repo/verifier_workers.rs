@@ -291,6 +291,7 @@ impl VerifierWorkerRepository for PgRepositories {
             .bind(req.available_memory_bytes)
             .bind(&req.hardware)
             .bind(req.hardware_at)
+            .bind(change.register_instance.is_some())
             .execute(&mut *tx)
             .await?;
         if updated.rows_affected() == 0 {
@@ -800,8 +801,14 @@ ON CONFLICT(worker_id) DO UPDATE SET
     worker_version = EXCLUDED.worker_version,
     memory_tier = EXCLUDED.memory_tier,
     available_memory_bytes = EXCLUDED.available_memory_bytes,
-    hardware = COALESCE(EXCLUDED.hardware, verifier_workers.hardware),
-    hardware_at = COALESCE(EXCLUDED.hardware_at, verifier_workers.hardware_at),
+    -- A newly accepted instance may have a different clock. Otherwise preserve
+    -- the newest complete pair, even when the heartbeat itself is newer.
+    hardware = CASE WHEN EXCLUDED.hardware IS NOT NULL AND EXCLUDED.hardware_at IS NOT NULL
+        AND ($14 OR verifier_workers.hardware_at IS NULL OR EXCLUDED.hardware_at > verifier_workers.hardware_at)
+        THEN EXCLUDED.hardware ELSE verifier_workers.hardware END,
+    hardware_at = CASE WHEN EXCLUDED.hardware IS NOT NULL AND EXCLUDED.hardware_at IS NOT NULL
+        AND ($14 OR verifier_workers.hardware_at IS NULL OR EXCLUDED.hardware_at > verifier_workers.hardware_at)
+        THEN EXCLUDED.hardware_at ELSE verifier_workers.hardware_at END,
     last_heartbeat_at = EXCLUDED.last_heartbeat_at
 WHERE verifier_workers.member_id IS NOT DISTINCT FROM EXCLUDED.member_id";
 

@@ -149,6 +149,25 @@ fn sample(proc: &Path, root: &Path, disk: &Path, now: f64) -> Option<Value> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires an isolated Linux cgroup v2 with a 512 MiB memory limit"]
+    fn reports_container_limit_separately_from_host_memory() {
+        let sample = Cache::default().local(Instant::now()).unwrap().clone();
+        let host_kib: u64 = field(&text(Path::new("/proc/meminfo")), "MemTotal")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(sample["memory"]["total_bytes"], host_kib * 1024);
+        assert_eq!(sample["container"]["memory_max_bytes"], 512 * 1024 * 1024);
+        assert_ne!(
+            sample["memory"]["total_bytes"],
+            sample["container"]["memory_max_bytes"]
+        );
+    }
+
+    #[test]
     fn physical_cores_are_socket_core_pairs() {
         let mut info = String::new();
         for i in 0..4 {

@@ -642,6 +642,9 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         "private-slot",
         "private schedule",
         "capability data",
+        "EPYC",
+        "\"hardware\"",
+        "\"hardware_at\"",
         "member_key",
         "claimed_by",
     ] {
@@ -692,6 +695,17 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         .unwrap();
     assert!(unowned_worker.get("hardware").is_none());
     assert!(unowned_worker.get("hardware_at").is_none());
+    let named_all = svc
+        .cluster_live(&member("prover", "all"), 100., false, Some(80.), 10.)
+        .await
+        .unwrap();
+    for worker in named_all.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap()
+    {
+        assert!(worker.get("hardware").is_none());
+        assert!(worker.get("hardware_at").is_none());
+    }
     let admin = svc
         .cluster_live(&member("admin", "ops"), 100., false, Some(80.), 10.)
         .await

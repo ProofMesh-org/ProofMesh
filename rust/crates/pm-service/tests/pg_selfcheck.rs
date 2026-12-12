@@ -64,20 +64,26 @@ async fn postgres_worker_selfcheck_accepts_only_the_current_probe_and_unlocks_it
     let replacement = "b".repeat(32);
     let environment = format!("sha256:{}", "c".repeat(64));
     let toolchain = "leanprover/lean4:v4.36.0";
-    let request = |id: &str, result: Value, start: bool| WorkerHeartbeatInput {
-        worker_id: "selfcheck-worker".into(),
-        backend: "lean".into(),
-        worker_version: "2.14.0".into(),
-        max_concurrency: 2,
-        memory_tier: "8g".into(),
-        capabilities_json: json!({
-            "protocol_version": 2, "kinds": ["L1", "L2"], "selfcheck_instance": id,
-            "selfcheck_start": start, "selfcheck": {"interval_seconds": 1800, "result": result},
-            "local_environment_id": environment, "toolchain": toolchain,
-            "selfcheck_l2_toolchain": toolchain, "mathlib_available": true,
-        })
-        .to_string(),
-        ..Default::default()
+    let request = |id: &str, result: Value, start: bool| {
+        let sampled = if id == replacement { now - 60. } else { now };
+        WorkerHeartbeatInput {
+            worker_id: "selfcheck-worker".into(),
+            backend: "lean".into(),
+            worker_version: "2.14.0".into(),
+            max_concurrency: 2,
+            memory_tier: "8g".into(),
+            capabilities_json: json!({
+                "protocol_version": 2, "kinds": ["L1", "L2"], "selfcheck_instance": id,
+                "hardware": {"collected_at": sampled,
+                    "cpu":{"model":"fixture","arch":"x86_64","logical_cores":2},"memory":{"total_bytes":1024},
+                    "disk":{"total_bytes":1024,"free_bytes":512},"system":{"kernel":"6.8","os":"Linux"}},
+                "selfcheck_start": start, "selfcheck": {"interval_seconds": 1800, "result": result},
+                "local_environment_id": environment, "toolchain": toolchain,
+                "selfcheck_l2_toolchain": toolchain, "mathlib_available": true,
+            })
+            .to_string(),
+            ..Default::default()
+        }
     };
     let claim = ClaimJobInput {
         worker_id: "selfcheck-worker".into(),
@@ -236,6 +242,12 @@ async fn postgres_worker_selfcheck_accepts_only_the_current_probe_and_unlocks_it
         .unwrap();
     assert_eq!(retired.selfcheck["selfcheck_retired"], true);
     assert_eq!(retired.selfcheck["selfcheck_generation"], 2);
+    let stored = repo
+        .get_worker("selfcheck-worker", confirmed_at + 3.)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.hardware_at, Some(now - 60.));
 }
 
 #[tokio::test]
@@ -485,7 +497,7 @@ async fn postgres_claim_uses_current_role_after_trusted_heartbeat() {
 }
 
 #[tokio::test]
-async fn postgres_heartbeat_keeps_last_hardware_when_new_sample_contains_nul() {
+async fn postgres_heartbeat_keeps_current_hardware_on_invalid_and_delayed_samples() {
     let Some(repo) = fixture("hardware", "SELECT 1").await else {
         return;
     };
@@ -516,6 +528,23 @@ async fn postgres_heartbeat_keeps_last_hardware_when_new_sample_contains_nul() {
     assert_eq!(stored.last_heartbeat_at, now + 1.0);
     assert_eq!(stored.hardware_at, Some(now - 2.0));
     assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
+    for (offset, sampled, model, expected) in [
+        (2., now - 10., "stale", "EPYC"),
+        (3., now - 2., "duplicate", "EPYC"),
+        (4., now + 4., "new", "new"),
+    ] {
+        svc.record_heartbeat(&caller, &heartbeat(model, sampled), now + offset)
+            .await
+            .unwrap();
+        let stored = repo
+            .get_worker("inventory", now + offset)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.last_heartbeat_at, now + offset);
+        assert_eq!(stored.hardware_at, Some(sampled.max(now - 2.)));
+        assert_eq!(stored.hardware.unwrap()["cpu"]["model"], expected);
+    }
 }
 
 #[test]

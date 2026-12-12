@@ -289,6 +289,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 Self::hydrate_member_cooldown(state, &mut out);
                 return Ok((out, change.response, false));
             }
+            let registering = change.register_instance.is_some();
             if let Some((instance, generation)) = change.register_instance {
                 instances.insert(instance.clone(), generation);
                 saved.current_instance = Some((instance, generation));
@@ -318,7 +319,10 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             entry.memory_tier = req.memory_tier.clone();
             entry.available_memory_bytes = req.available_memory_bytes;
             entry.capabilities_json = capabilities_json;
-            if req.hardware.is_some() {
+            if req.hardware.is_some()
+                && req.hardware_at.is_some()
+                && (registering || req.hardware_at > entry.hardware_at)
+            {
                 entry.hardware = req.hardware.clone();
                 entry.hardware_at = req.hardware_at;
             }

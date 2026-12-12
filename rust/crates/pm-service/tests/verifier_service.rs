@@ -475,6 +475,19 @@ async fn heartbeat_sanitizes_hardware_and_preserves_last_sample() {
     assert!(hardware.get("unknown").is_none());
     assert_eq!(stored.hardware_at, Some(4_900.0));
 
+    let mut delayed = valid.clone();
+    delayed.capabilities_json = valid
+        .capabilities_json
+        .replace("4900.0", "4800.0")
+        .replace("EPYC", "old");
+    svc.record_heartbeat(&alice, &delayed, now + 0.5)
+        .await
+        .unwrap();
+    let stored = repo.get_worker("w-hw", now + 0.5).await.unwrap().unwrap();
+    assert_eq!(stored.last_heartbeat_at, now + 0.5);
+    assert_eq!(stored.hardware_at, Some(4900.0));
+    assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
+
     // A later heartbeat without hardware keeps the last good sample.
     let no_hw = heartbeat_req("w-hw", "2.14.0", r#"{"protocol_version":2}"#);
     svc.record_heartbeat(&alice, &no_hw, now + 1.0)

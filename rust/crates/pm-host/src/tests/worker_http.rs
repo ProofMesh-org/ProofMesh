@@ -29,7 +29,9 @@ async fn rust_worker_http_roundtrip() {
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
-        ("PROOFMESH_RUST_ROUTES", "verifiers"),
+        ("PROOFMESH_RUST_ROUTES", "verifiers,live"),
+        ("PROOFMESH_RUST_PUBLIC_DASHBOARD", "1"),
+        ("PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS", "60"),
         (
             "PROOFMESH_RUST_MEMBER_TOKENS",
             "Alice:worker-fixture:draft_verifier",
@@ -60,7 +62,8 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
     sqlx::query("INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority) VALUES
         ('mine','L1','lean','',1,'DRAFT','Alice',1),('other','L1','lean','',1,'DRAFT','Bob',10)")
         .execute(pool.pool()).await.unwrap();
-    let url = spawn(build_host_router(&config).await.unwrap()).await;
+    let router = build_host_router(&config).await.unwrap();
+    let url = spawn(router.clone()).await;
     tokio::task::spawn_blocking(move || {
         use pm_worker::{transport::Host,Registration,Error,lease::State};
         use std::time::{Duration,Instant};
@@ -93,6 +96,30 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
         assert!((sample["collected_at"].as_f64().unwrap() - at).abs() < 1e-6);
         assert_eq!(sample["system"]["os"], "Linux");
         assert!(sample["cpu"]["logical_cores"].as_u64().unwrap() > 0);
+    }
+    // A changed version would appear on a fresh read. The second public request
+    // must use the same sanitized snapshot even after a database update.
+    let mut original = None;
+    for _ in 0..2 {
+        let (status, _, bytes) =
+            super::call(router.clone(), super::request("/api/cluster/live?public=1")).await;
+        assert_eq!(status, 200);
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        let workers = payload["leaderboards"]["verifiers"].as_array().unwrap();
+        assert_eq!(workers.len(), 1);
+        assert!(workers[0].get("hardware").is_none());
+        assert!(workers[0].get("hardware_at").is_none());
+        if let Some(first) = original.as_ref() {
+            assert_eq!(first, &payload);
+        } else {
+            original = Some(payload);
+            sqlx::query(
+                "UPDATE verifier_workers SET worker_version='0.0.1' WHERE worker_id='rust-http'",
+            )
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        }
     }
     let jobs: Vec<(String, String)> =
         sqlx::query_as("SELECT job_id,status FROM verification_jobs ORDER BY job_id")
