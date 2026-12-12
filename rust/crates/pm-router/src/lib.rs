@@ -4134,12 +4134,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_account_rejects_write_bodies_and_bad_poll_payloads() {
+    async fn device_account_forwards_write_bodies_and_bad_poll_payloads() {
         let flow = Arc::new(StubDeviceFlow::ok());
         let app = build_router(device_flow_state(flow));
 
         // The account write actions belong to the web-flow cut: a non-empty
-        // body is rejected loudly instead of silently ignored.
+        // body is forwarded to the Python Host fallback instead of being
+        // rejected natively (issue #648 review). A pure-native deployment
+        // has no upstream and answers the honest 404.
         let (status, _, body) = call(
             app.clone(),
             device_post_auth(
@@ -4149,18 +4151,35 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            json(&body)["error"],
-            "account write actions are not wired yet"
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json(&body)["error"], "route_not_taken_over");
 
-        // poll without a string device_code fails like the Python string().
-        let (status, _, body) = call(
-            app.clone(),
-            device_post("/auth/github/device/poll", json!({})),
+        // With the Python Host upstream wired, the same write body reaches
+        // it with its original path intact.
+        let wired = build_router(
+            device_flow_state(Arc::new(StubDeviceFlow::ok()))
+                .with_fallback(Some(Arc::new(StubFallback))),
+        );
+        let (status, headers, body) = call(
+            wired,
+            device_post_auth(
+                "/auth/github/account",
+                json!({"revoke_device": 1}),
+                "pm_setup_test",
+            ),
         )
         .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers
+                .get("x-upstream")
+                .and_then(|value| value.to_str().ok()),
+            Some("python")
+        );
+        assert_eq!(String::from_utf8_lossy(&body), "/auth/github/account");
+
+        // poll without a string device_code fails like the Python string().
+        let (status, _, body) = call(app, device_post("/auth/github/device/poll", json!({}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             json(&body)["error"],
