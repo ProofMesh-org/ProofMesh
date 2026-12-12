@@ -16,3 +16,9 @@ The standard test suite checks missing metadata, byte-level manifest drift, revi
 PM_EXECUTOR_LEAN_BIN=/absolute/path/to/lean-4.36.0/bin \
   cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor --test baseline -- --ignored
 ```
+
+## Single-file source and import preflight
+
+`guard::check_import_header` inspects UTF-8 text without launching Lean or reading a workspace. It reports single-file size and character errors, ordered imports (including duplicates), and import-policy diagnostics. Use `Some(&allowlist)` and the expected target module to enable allowlist and self-import checks. As in the Python guard, `None` disables those checks. The distinct community-import limit applies either way.
+
+An empty error list covers only this phase. Forbidden tokens, scoped options, theorem and signature checks, fragment hygiene, and multi-file final submission policy still belong to the full guard. The preflight is independent of compiler execution and admission. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor --test guard` for synthetic cases. Set `PM_GUARD_REFERENCE_PYTHON=python3` to compare the same inputs with `proofmesh.guard.check_lean_source` in single-file mode. The comparison checks the import sequence and ordered error strings; it never executes the text as Lean.
