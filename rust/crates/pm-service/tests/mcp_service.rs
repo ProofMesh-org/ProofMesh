@@ -1700,22 +1700,22 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
         .as_array()
         .unwrap();
     assert_eq!(job_refs.len(), 2);
-    assert!(job_refs.iter().any(|entry| {
-        entry["job_id"] == readable_job && entry["caller_readable"] == true
-    }));
-    assert!(job_refs.iter().any(|entry| {
-        entry["job_id"] == blocked_job && entry["caller_readable"] == false
-    }));
+    assert!(job_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == true }));
+    assert!(job_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == blocked_job && entry["caller_readable"] == false }));
     let history_refs = payload["failure_history"][0]["verification_job_refs"]
         .as_array()
         .unwrap();
     assert_eq!(history_refs.len(), 2);
-    assert!(history_refs.iter().any(|entry| {
-        entry["job_id"] == readable_job && entry["caller_readable"] == true
-    }));
-    assert!(history_refs.iter().any(|entry| {
-        entry["job_id"] == blocked_job && entry["caller_readable"] == false
-    }));
+    assert!(history_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == true }));
+    assert!(history_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == blocked_job && entry["caller_readable"] == false }));
     // #487: negative_cache is only written by report_failure, so its
     // compiler observations are member-self-reported: they render under
     // [AGENT-HYPOTHESIS] and must never carry the [COMPILER-VERIFIED] label.
