@@ -21,3 +21,4 @@ tracing.workspace = true
 [dev-dependencies]
 sqlx.workspace = true
 tokio.workspace = true
+pm-worker = { path = "../pm-worker" }

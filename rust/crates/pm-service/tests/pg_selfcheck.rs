@@ -517,3 +517,69 @@ async fn postgres_heartbeat_keeps_last_hardware_when_new_sample_contains_nul() {
     assert_eq!(stored.hardware_at, Some(now - 2.0));
     assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
 }
+
+#[test]
+fn rust_worker_pages_negotiate_a_personal_claim_with_postgres() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some(repo) = rt.block_on(fixture("rust_registration", "INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority,job_class)
+        VALUES ('mine','L1','lean','',1,'DRAFT','alice',1,'SHORT'),
+               ('other','L1','lean','',1,'DRAFT','bob',5,'SHORT')")) else { return; };
+    let caller = WorkerCaller {
+        member_id: Some("alice".into()),
+        roles: vec!["draft_verifier".into()],
+        ..Default::default()
+    };
+    let svc = VerifierService::new(repo, "lean", HealthPolicyConfig::default());
+    let mut reg = pm_worker::Registration::new("rust-personal".into()).unwrap();
+    let env = format!("sha256:{}", "a".repeat(64));
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let payload = |result: Value| {
+        json!({"backend":"lean","capabilities":{
+        "selfcheck":{"interval_seconds":1800,"result":result},"local_environment_id":env,
+        "toolchain":toolchain,"mathlib_available":true,
+        "modules":(0..16385).map(|i|format!("Test.M{i}")).collect::<Vec<_>>()}})
+    };
+    let mut count = 0;
+    let mut post = |page: &Value| {
+        count += 1;
+        let input = WorkerHeartbeatInput {
+            worker_id: page["worker_id"].as_str().unwrap().into(),
+            worker_version: page["worker_version"].as_str().unwrap().into(),
+            backend: "lean".into(),
+            memory_tier: "8g".into(),
+            max_concurrency: 2,
+            capabilities_json: page["capabilities"].to_string(),
+            ..Default::default()
+        };
+        let reply = rt
+            .block_on(svc.record_heartbeat(&caller, &input, 1700000000.0 + f64::from(count)))
+            .unwrap();
+        Ok(serde_json::to_value(reply).unwrap())
+    };
+    let initial = reg.heartbeat(payload(Value::Null), &mut post).unwrap();
+    assert!(reg.personal_claim().is_err());
+    let check = json!({"ok":true,"execution_class":null,"duration_ms":1,"local_environment_id":env,"lean_version":"4.36.0","reported_toolchain":toolchain});
+    let result =
+        json!({"id":initial["selfcheck_challenge"]["id"],"checks":{"L1":check,"L1_MATHLIB":check}});
+    reg.heartbeat(payload(result), &mut post).unwrap();
+    assert_eq!(count, 4);
+    let body = reg.personal_claim().unwrap();
+    let input = ClaimJobInput {
+        worker_id: body["worker_id"].as_str().unwrap().into(),
+        backend: body["backend"].as_str().unwrap().into(),
+        only_own: body["only_own"].as_bool().unwrap(),
+        instance_id: serde_json::from_value(body["instance_id"].clone()).unwrap(),
+        claim_id: serde_json::from_value(body["claim_id"].clone()).unwrap(),
+        kinds: serde_json::from_value(body["kinds"].clone()).unwrap(),
+        job_classes: serde_json::from_value(body["classes"].clone()).unwrap(),
+        ..Default::default()
+    };
+    let job = rt
+        .block_on(svc.claim_verification_job(&caller, &input, 1700000005.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.job_id, "mine");
+}

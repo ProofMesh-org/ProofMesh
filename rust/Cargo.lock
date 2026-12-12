@@ -1200,6 +1200,7 @@ dependencies = [
  "hex",
  "pm-data",
  "pm-domain",
+ "pm-worker",
  "regex-automata",
  "serde",
  "serde_json",
