@@ -582,4 +582,46 @@ fn rust_worker_pages_negotiate_a_personal_claim_with_postgres() {
         .unwrap()
         .unwrap();
     assert_eq!(job.job_id, "mine");
+    let now = std::time::Instant::now();
+    let mut wire = json!({"job":job});
+    wire["job"]["lease_ttl"] = json!(job.lease_expires_at - 1700000005.0);
+    let mut lease = reg.accept_claim(&wire, now, now).unwrap().unwrap();
+    let renewal = lease.heartbeat(now).unwrap();
+    let expiry = rt
+        .block_on(svc.heartbeat_verification_job(
+            &caller,
+            &lease.job().job_id,
+            renewal["worker_id"].as_str().unwrap(),
+            serde_json::from_value(renewal["lease_epoch"].clone()).unwrap(),
+            None,
+            1700000006.0,
+        ))
+        .unwrap();
+    lease
+        .renewed(200, &json!({"ok":true,"lease_expires_at":expiry}), now, now)
+        .unwrap();
+    let report = pm_domain::VerifyResultReport {
+        backend: "lean".into(),
+        guard_ok: true,
+        compiler_checked: true,
+        ok: false,
+        execution_class: Some("LEAN_DIAG".into()),
+        ..Default::default()
+    };
+    let body = lease
+        .begin_completion(now, serde_json::to_value(&report).unwrap())
+        .unwrap();
+    let completion = pm_domain::CompleteJobInput {
+        worker_id: body["worker_id"].as_str().unwrap().into(),
+        job_id: lease.job().job_id.clone(),
+        lease_epoch: serde_json::from_value(body["lease_epoch"].clone()).unwrap(),
+        report,
+    };
+    let classified = rt
+        .block_on(svc.complete_verification_job(&caller, &completion, 1700000007.0))
+        .unwrap();
+    assert!(!classified.effective_ok);
+    lease.acknowledge(&json!({"ok":true})).unwrap();
+    assert_eq!(lease.state(now), pm_worker::lease::State::Confirmed);
+    assert!(lease.heartbeat(now).is_err());
 }

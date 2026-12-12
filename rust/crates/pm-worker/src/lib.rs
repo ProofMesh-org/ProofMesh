@@ -1,4 +1,5 @@
 //! Transport-independent Worker registration. The caller owns authentication and I/O.
+pub mod lease;
 use pm_domain::{
     InventoryBatch, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, MAX_STAGED_INVENTORY_BYTES,
 };
