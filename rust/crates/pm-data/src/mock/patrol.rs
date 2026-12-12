@@ -98,7 +98,7 @@ impl PatrolRepository for MockPatrolRepo {
                 current.merged_source = candidate.merged_source.clone();
                 current.merge_version = candidate.merge_version;
                 current.depends_on = candidate.depends_on.clone();
-                current.last_seen_at = now;
+                current.last_seen_at = current.last_seen_at.max(now);
                 current.seen_count += 1;
                 Ok(PatrolUpsertOutcome {
                     is_new: false,

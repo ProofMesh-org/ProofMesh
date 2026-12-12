@@ -22,6 +22,7 @@ fn node(id: &str, task_id: &str, status: &str, deps: &[&str], body: bool) -> Pat
         status: status.into(),
         depends_on: deps.iter().map(|d| d.to_string()).collect(),
         has_verified_body: body,
+        ..Default::default()
     }
 }
 

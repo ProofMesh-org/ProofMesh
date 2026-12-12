@@ -158,6 +158,30 @@ async fn postgres_patrol_repository_contract() {
     assert_eq!(list[0].review_note, "scope ok");
     assert_eq!(list[0].reviewed_at, Some(400.0));
 
+    let a = candidate("race", "preflight_passed");
+    let (first, second) = tokio::join!(
+        repo.upsert_patrol_candidate(&a, 10.),
+        repo.upsert_patrol_candidate(&a, 10.)
+    );
+    assert_ne!(first.unwrap().is_new, second.unwrap().is_new);
+    let b = candidate("race", "merged");
+    let c = candidate("race", "goldbach_proved");
+    let (l, r) = tokio::join!(
+        repo.upsert_patrol_candidate(&b, 20.),
+        repo.upsert_patrol_candidate(&c, 20.)
+    );
+    assert!(l.unwrap().status_changed && r.unwrap().status_changed);
+    let row = repo
+        .list_patrol_candidates()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.task_id == "race")
+        .unwrap();
+    assert_eq!(row.seen_count, 4);
+    assert_eq!(row.status_history.len(), 3);
+    assert_eq!(row.status_history.last().unwrap().status, row.status_class);
+
     // 5. Reviewing an unknown candidate is NotFound.
     let err = repo
         .record_patrol_review("L-missing", "", PatrolReviewState::Reviewed, "", 600.0)

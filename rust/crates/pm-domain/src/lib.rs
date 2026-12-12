@@ -153,6 +153,7 @@ mod tests {
 }
 
 mod account;
+pub mod assembly;
 pub mod checkpoint;
 pub mod event_stream;
 pub mod focus_selection;

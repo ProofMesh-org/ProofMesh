@@ -538,146 +538,23 @@ fn compute_assemblable_nodes(
     bundle: &TaskOverviewBundle,
     shared_by_parent: &BTreeMap<&str, Vec<&str>>,
 ) -> BTreeSet<String> {
-    let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut status_by_id: HashMap<&str, &str> = HashMap::new();
-    let mut assembly_body_by_id: HashMap<&str, bool> = HashMap::new();
-    let mut depends_by_id: HashMap<&str, &[String]> = HashMap::new();
-    for n in &bundle.nodes {
-        if n.status == "PRUNED" {
-            continue;
-        }
-        if status_by_id
-            .insert(n.node_id.as_str(), n.status.as_str())
-            .is_some()
-        {
-            return BTreeSet::new();
-        }
-        assembly_body_by_id.insert(n.node_id.as_str(), n.has_assembly_body);
-        depends_by_id.insert(n.node_id.as_str(), n.depends_on.as_slice());
-        if let Some(parent) = n.parent_node_id.as_deref() {
-            children_by_parent
-                .entry(parent)
-                .or_default()
-                .push(n.node_id.as_str());
-        }
-    }
-    for n in &bundle.nodes {
-        if n.status == "PRUNED" {
-            continue;
-        }
-        if let Some(parent) = n.parent_node_id.as_deref() {
-            if !status_by_id.contains_key(parent) {
-                return BTreeSet::new();
-            }
-        }
-        let mut seen_deps = BTreeSet::new();
-        for dep in &n.depends_on {
-            if !status_by_id.contains_key(dep.as_str()) || !seen_deps.insert(dep.as_str()) {
-                return BTreeSet::new();
-            }
-        }
-    }
-    for (parent, shared) in shared_by_parent {
-        if !status_by_id.contains_key(*parent) {
-            continue;
-        }
-        let entry = children_by_parent.entry(*parent).or_default();
-        for &child in shared {
-            if !status_by_id.contains_key(child) {
-                return BTreeSet::new();
-            }
-            if !entry.contains(&child) {
-                entry.push(child);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn is_assemblable<'a>(
-        node_id: &'a str,
-        status_by_id: &HashMap<&'a str, &'a str>,
-        assembly_body_by_id: &HashMap<&'a str, bool>,
-        depends_by_id: &HashMap<&'a str, &'a [String]>,
-        children_by_parent: &BTreeMap<&'a str, Vec<&'a str>>,
-        memo: &mut HashMap<&'a str, bool>,
-        visiting: &mut BTreeSet<&'a str>,
-        has_cycle: &mut bool,
-    ) -> bool {
-        if let Some(&cached) = memo.get(node_id) {
-            return cached;
-        }
-        if !visiting.insert(node_id) {
-            *has_cycle = true;
-            return false;
-        }
-        let has_body = assembly_body_by_id.get(node_id).copied().unwrap_or(false);
-        let deps_ok = depends_by_id
-            .get(node_id)
-            .copied()
-            .unwrap_or(&[])
-            .iter()
-            .all(|dep| {
-                is_assemblable(
-                    dep.as_str(),
-                    status_by_id,
-                    assembly_body_by_id,
-                    depends_by_id,
-                    children_by_parent,
-                    memo,
-                    visiting,
-                    has_cycle,
-                )
-            });
-        let kids = children_by_parent.get(node_id);
-        let expected = if kids.is_some_and(|k| !k.is_empty()) {
-            "DECOMPOSED"
-        } else {
-            "VERIFIED"
-        };
-        let res = has_body
-            && deps_ok
-            && status_by_id.get(node_id).copied() == Some(expected)
-            && kids.is_none_or(|k| {
-                k.iter().all(|kid| {
-                    is_assemblable(
-                        kid,
-                        status_by_id,
-                        assembly_body_by_id,
-                        depends_by_id,
-                        children_by_parent,
-                        memo,
-                        visiting,
-                        has_cycle,
-                    )
-                })
-            });
-        visiting.remove(node_id);
-        memo.insert(node_id, res);
-        res
-    }
-
-    let mut memo = HashMap::new();
-    let mut visiting = BTreeSet::new();
-    let mut has_cycle = false;
-    let mut out = BTreeSet::new();
-    for n in &bundle.nodes {
-        if is_assemblable(
-            n.node_id.as_str(),
-            &status_by_id,
-            &assembly_body_by_id,
-            &depends_by_id,
-            &children_by_parent,
-            &mut memo,
-            &mut visiting,
-            &mut has_cycle,
-        ) {
-            out.insert(n.node_id.clone());
-        }
-    }
-    if has_cycle {
-        return BTreeSet::new();
-    }
-    out
+    let graph: Vec<_> = bundle
+        .nodes
+        .iter()
+        .filter(|n| n.status != "PRUNED")
+        .map(|n| pm_domain::assembly::AssemblyNode {
+            node_id: &n.node_id,
+            status: &n.status,
+            parent_node_id: n.parent_node_id.as_deref(),
+            depends_on: &n.depends_on,
+            shared_children: shared_by_parent
+                .get(n.node_id.as_str())
+                .cloned()
+                .unwrap_or_default(),
+            has_assembly_body: n.has_assembly_body,
+        })
+        .collect();
+    pm_domain::assembly::assemblable_set(&graph)
 }
 
 #[allow(clippy::too_many_arguments)]

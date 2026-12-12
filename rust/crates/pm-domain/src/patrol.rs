@@ -140,6 +140,9 @@ pub struct PatrolNodeRow {
     pub depends_on: Vec<String>,
     /// Whether the node carries a verified proof body.
     pub has_verified_body: bool,
+    pub has_glue_proof: bool,
+    pub parent_node_id: Option<String>,
+    pub shared_children: Vec<String>,
 }
 
 /// One patrol candidate (issue #642 item 2). `node_id` is `None` for
@@ -181,9 +184,44 @@ pub fn scan_patrol_candidates(
         .iter()
         .map(|t| (t.task_id.as_str(), t.status.as_str()))
         .collect();
-    let node_status: BTreeMap<&str, &str> = nodes
+    // References across task boundaries cannot satisfy a dependency.
+    let pruned: BTreeSet<_> = nodes
         .iter()
-        .map(|n| (n.node_id.as_str(), n.status.as_str()))
+        .filter(|n| n.status == "PRUNED")
+        .map(|n| (&n.task_id, &n.node_id))
+        .collect();
+    let mut graphs: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for n in nodes {
+        if n.status != "PRUNED"
+            && task_status
+                .get(n.task_id.as_str())
+                .is_some_and(|s| !completed.contains(s))
+        {
+            graphs
+                .entry(&n.task_id)
+                .or_default()
+                .push(crate::assembly::AssemblyNode {
+                    node_id: &n.node_id,
+                    status: &n.status,
+                    parent_node_id: n.parent_node_id.as_deref(),
+                    depends_on: &n.depends_on,
+                    shared_children: n
+                        .shared_children
+                        .iter()
+                        .filter(|child| !pruned.contains(&(&n.task_id, *child)))
+                        .map(String::as_str)
+                        .collect(),
+                    has_assembly_body: if n.status == "DECOMPOSED" {
+                        n.has_glue_proof
+                    } else {
+                        n.has_verified_body
+                    },
+                });
+        }
+    }
+    let assembled: BTreeMap<_, _> = graphs
+        .into_iter()
+        .map(|(task, graph)| (task, crate::assembly::assemblable_set(&graph)))
         .collect();
 
     let mut out = Vec::new();
@@ -203,28 +241,11 @@ pub fn scan_patrol_candidates(
         });
     }
     for node in nodes {
-        // Only unfinished tasks contribute subtree candidates; a missing
-        // task row is a dangling reference and stays conservative (no
-        // candidate). Nodes of completed tasks are already covered by the
-        // task-level candidate above.
-        let Some(&owner_status) = task_status.get(node.task_id.as_str()) else {
-            continue;
-        };
-        if completed.contains(owner_status) {
-            continue;
-        }
-        if node.status != "VERIFIED" || !node.has_verified_body {
-            continue;
-        }
-        // Dependency closure follows the workbench readiness semantics:
-        // every direct dependency must be VERIFIED or DECOMPOSED, and a
-        // dangling dependency never counts as closed.
-        let closed = node.depends_on.iter().all(|dep| {
-            node_status
-                .get(dep.as_str())
-                .is_some_and(|s| matches!(*s, "VERIFIED" | "DECOMPOSED"))
-        });
-        if !closed {
+        if node.status != "VERIFIED"
+            || !assembled
+                .get(node.task_id.as_str())
+                .is_some_and(|graph| graph.contains(&node.node_id))
+        {
             continue;
         }
         out.push(PatrolCandidate {
@@ -270,6 +291,7 @@ mod tests {
             status: status.into(),
             depends_on: deps.iter().map(|d| d.to_string()).collect(),
             has_verified_body: body,
+            ..Default::default()
         }
     }
 
@@ -337,14 +359,40 @@ mod tests {
     }
 
     #[test]
-    fn decomposed_dependency_counts_as_closed() {
-        let tasks = vec![task("L-a", "ACTIVE")];
-        let nodes = vec![
-            node("n-dep", "L-a", "DECOMPOSED", &[], true),
-            node("n-leaf", "L-a", "VERIFIED", &["n-dep"], true),
+    fn decomposed_dependency_requires_glue_and_all_live_children() {
+        let tasks = vec![task("a", "ACTIVE")];
+        let mut nodes = vec![
+            node("x", "a", "VERIFIED", &["y"], true),
+            node("y", "a", "DECOMPOSED", &[], false),
+            node("z", "a", "OPEN", &[], false),
         ];
-        let out = scan_patrol_candidates(&tasks, &nodes);
-        assert!(out.iter().any(|c| c.node_id.as_deref() == Some("n-leaf")));
+        nodes[2].parent_node_id = Some("y".into());
+        nodes[1].has_glue_proof = true;
+        assert!(scan_patrol_candidates(&tasks, &nodes).is_empty());
+        nodes[2].status = "VERIFIED".into();
+        nodes[2].has_verified_body = true;
+        assert_eq!(scan_patrol_candidates(&tasks, &nodes).len(), 2);
+        nodes[1].has_glue_proof = false;
+        assert_eq!(scan_patrol_candidates(&tasks, &nodes).len(), 1);
+        nodes[1].has_glue_proof = true;
+        nodes[1].shared_children.push("w".into());
+        nodes.push(node("w", "a", "OPEN", &[], false));
+        assert_eq!(scan_patrol_candidates(&tasks, &nodes).len(), 1);
+    }
+
+    #[test]
+    fn transitive_dependencies_and_cycles_stay_task_local() {
+        let tasks = vec![task("a", "ACTIVE"), task("b", "ACTIVE")];
+        let mut nodes = vec![
+            node("x", "a", "VERIFIED", &["y"], true),
+            node("y", "a", "VERIFIED", &["z"], true),
+            node("z", "b", "VERIFIED", &[], true),
+        ];
+        assert_eq!(scan_patrol_candidates(&tasks, &nodes).len(), 1);
+        nodes.push(node("z", "a", "OPEN", &[], false));
+        assert_eq!(scan_patrol_candidates(&tasks, &nodes).len(), 1);
+        nodes[3] = node("z", "a", "VERIFIED", &["x"], true);
+        assert_eq!(scan_patrol_candidates(&tasks, &nodes).len(), 1);
     }
 
     #[test]

@@ -240,83 +240,19 @@ pub fn schedule_permits(schedule: &pm_domain::SchedulePolicyRecord, task_id: &st
         || (schedule.mode == "focus" && schedule.task_id.as_deref() == Some(task_id))
 }
 
-/// The retired `assemblable_nodes` predicate over the queue's node rows: a
-/// node is assemblable when it carries an assembly body, every dependency is
-/// assemblable, its status matches its child shape (children → DECOMPOSED,
-/// no children → VERIFIED), and every child is assemblable. Any dangling
-/// reference, duplicate id or dependency, or cycle collapses the whole set
-/// to empty. Process all edges, including shared children, even when a
-/// prerequisite is blocked. An iterative topological pass also bounds stack use.
 fn assemblable_set(nodes: &[DispatchNodeRow]) -> BTreeSet<String> {
-    let ids: HashMap<_, _> = nodes
+    let graph: Vec<_> = nodes
         .iter()
-        .enumerate()
-        .map(|(i, n)| (n.node_id.as_str(), i))
+        .map(|n| pm_domain::assembly::AssemblyNode {
+            node_id: &n.node_id,
+            status: &n.status,
+            parent_node_id: n.parent_node_id.as_deref(),
+            depends_on: &n.depends_on,
+            shared_children: n.shared_children.iter().map(String::as_str).collect(),
+            has_assembly_body: n.has_assembly_body,
+        })
         .collect();
-    if ids.len() != nodes.len() {
-        return BTreeSet::new();
-    }
-    let mut parents = vec![Vec::new(); nodes.len()];
-    let mut pending = vec![0usize; nodes.len()];
-    let mut has_children = vec![false; nodes.len()];
-    let mut ready: Vec<_> = nodes.iter().map(|n| n.has_assembly_body).collect();
-    for (i, node) in nodes.iter().enumerate() {
-        let mut deps = BTreeSet::new();
-        for dep in &node.depends_on {
-            let Some(&index) = ids.get(dep.as_str()) else {
-                return BTreeSet::new();
-            };
-            if !deps.insert(index) {
-                return BTreeSet::new();
-            }
-            parents[index].push(i);
-            pending[i] += 1;
-        }
-        if let Some(parent) = node.parent_node_id.as_deref() {
-            let Some(&index) = ids.get(parent) else {
-                return BTreeSet::new();
-            };
-            parents[i].push(index);
-            pending[index] += 1;
-            has_children[index] = true;
-        }
-        for child in &node.shared_children {
-            let Some(&index) = ids.get(child.as_str()) else {
-                return BTreeSet::new();
-            };
-            if nodes[index].parent_node_id.as_deref() != Some(node.node_id.as_str()) {
-                parents[index].push(i);
-                pending[i] += 1;
-            }
-            has_children[i] = true;
-        }
-    }
-    let mut stack: Vec<_> = (0..nodes.len()).filter(|&i| pending[i] == 0).collect();
-    let mut processed = 0;
-    let mut result = BTreeSet::new();
-    while let Some(i) = stack.pop() {
-        processed += 1;
-        let expected = if has_children[i] {
-            "DECOMPOSED"
-        } else {
-            "VERIFIED"
-        };
-        ready[i] &= nodes[i].status == expected;
-        if ready[i] {
-            result.insert(nodes[i].node_id.clone());
-        }
-        for &parent in &parents[i] {
-            ready[parent] = ready[parent] && ready[i];
-            pending[parent] -= 1;
-            if pending[parent] == 0 {
-                stack.push(parent);
-            }
-        }
-    }
-    if processed != nodes.len() {
-        return BTreeSet::new();
-    }
-    result
+    pm_domain::assembly::assemblable_set(&graph)
 }
 
 /// Per-node solvability for the queue entries: the ready-relevant subset of

@@ -45,13 +45,14 @@ pub trait PatrolRepository: Send + Sync {
 const PATROL_TASKS: &str =
     "SELECT task_id, frozen_statement, status, merged_source, merge_version \
      FROM tasks ORDER BY task_id";
-const PATROL_NODES: &str = "SELECT node_id, task_id, statement, status, depends_on, \
-     (verified_body IS NOT NULL AND btrim(verified_body) <> '') AS has_verified_body \
+const PATROL_NODES: &str = "SELECT node_id, task_id, statement, status, parent_node_id, depends_on,
+     COALESCE(verified_body, '') ~ '[^[:space:]]' AS has_verified_body,
+     COALESCE(glue_proof, '') ~ '[^[:space:]]' AS has_glue_proof
      FROM nodes ORDER BY seq";
 const PATROL_SELECT_ONE: &str = "SELECT task_id, node_id, status_class, statement, merged_source, \
      merge_version, depends_on, first_seen_at, last_seen_at, seen_count, status_history, \
      review_state, review_note, reviewed_at \
-     FROM patrol_candidates WHERE task_id = $1 AND node_id = $2";
+     FROM patrol_candidates WHERE task_id = $1 AND node_id = $2 FOR UPDATE";
 const PATROL_SELECT_ALL: &str = "SELECT task_id, node_id, status_class, statement, merged_source, \
      merge_version, depends_on, first_seen_at, last_seen_at, seen_count, status_history, \
      review_state, review_note, reviewed_at \
@@ -59,9 +60,9 @@ const PATROL_SELECT_ALL: &str = "SELECT task_id, node_id, status_class, statemen
 const PATROL_INSERT: &str = "INSERT INTO patrol_candidates \
      (task_id, node_id, status_class, statement, merged_source, merge_version, depends_on, \
       first_seen_at, last_seen_at, seen_count, status_history, review_state, review_note, reviewed_at) \
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)";
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (task_id,node_id) DO NOTHING";
 const PATROL_UPDATE: &str = "UPDATE patrol_candidates SET status_class = $3, statement = $4, \
-     merged_source = $5, merge_version = $6, depends_on = $7, last_seen_at = $8, \
+     merged_source = $5, merge_version = $6, depends_on = $7, last_seen_at = GREATEST(last_seen_at, $8), \
      seen_count = seen_count + 1, status_history = $9 \
      WHERE task_id = $1 AND node_id = $2";
 const PATROL_REVIEW: &str = "UPDATE patrol_candidates SET review_state = $3, review_note = $4, \
@@ -122,14 +123,29 @@ impl PatrolRepository for PgRepositories {
                 })
             })
             .collect::<Result<Vec<_>, DataError>>()?;
+        let mut shared = std::collections::HashMap::<(String, String), Vec<String>>::new();
+        for edge in sqlx::query("SELECT task_id, parent_id, child_id FROM node_edges ORDER BY seq")
+            .fetch_all(&mut *tx)
+            .await?
+        {
+            shared
+                .entry((edge.try_get("task_id")?, edge.try_get("parent_id")?))
+                .or_default()
+                .push(edge.try_get("child_id")?);
+        }
         let node_rows = sqlx::query(PATROL_NODES).fetch_all(&mut *tx).await?;
         let nodes = node_rows
             .iter()
             .map(|row| -> Result<PatrolNodeRow, DataError> {
                 let depends_on: String = row.try_get("depends_on")?;
+                let key = (row.try_get("task_id")?, row.try_get("node_id")?);
+                let shared_children = shared.remove(&key).unwrap_or_default();
                 Ok(PatrolNodeRow {
-                    task_id: row.try_get("task_id")?,
-                    node_id: row.try_get("node_id")?,
+                    task_id: key.0,
+                    node_id: key.1,
+                    shared_children,
+                    parent_node_id: row.try_get("parent_node_id")?,
+                    has_glue_proof: row.try_get("has_glue_proof")?,
                     statement: row.try_get("statement")?,
                     status: row.try_get("status")?,
                     depends_on: parse_depends_on(&depends_on)?,
@@ -147,78 +163,72 @@ impl PatrolRepository for PgRepositories {
         now: f64,
     ) -> Result<PatrolUpsertOutcome, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let existing: Option<PatrolCandidateRecord> = optional(
-            &mut tx,
-            sqlx::query(PATROL_SELECT_ONE)
-                .bind(&candidate.task_id)
-                .bind(&candidate.node_id),
-        )
-        .await?;
-        let outcome = match existing {
-            Some(current) => {
-                let status_changed = current.status_class != candidate.status_class;
-                let previous_status = status_changed.then(|| current.status_class.clone());
-                let mut history = current.status_history;
-                if status_changed {
-                    history.push(PatrolStatusChange {
-                        status: candidate.status_class.clone(),
-                        at: now,
-                    });
-                }
-                let history_json = serde_json::to_string(&history)
-                    .map_err(|e| DataError::Query(format!("patrol history encode: {e}")))?;
-                let depends_json = serde_json::to_string(&candidate.depends_on)
-                    .map_err(|e| DataError::Query(format!("patrol depends encode: {e}")))?;
-                sqlx::query(PATROL_UPDATE)
-                    .bind(&candidate.task_id)
-                    .bind(&candidate.node_id)
-                    .bind(&candidate.status_class)
-                    .bind(&candidate.statement)
-                    .bind(&candidate.merged_source)
-                    .bind(candidate.merge_version)
-                    .bind(depends_json)
-                    .bind(now)
-                    .bind(history_json)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                PatrolUpsertOutcome {
-                    is_new: false,
-                    status_changed,
-                    previous_status,
-                }
-            }
-            None => {
-                let history_json = serde_json::to_string(&candidate.status_history)
-                    .map_err(|e| DataError::Query(format!("patrol history encode: {e}")))?;
-                let depends_json = serde_json::to_string(&candidate.depends_on)
-                    .map_err(|e| DataError::Query(format!("patrol depends encode: {e}")))?;
-                sqlx::query(PATROL_INSERT)
-                    .bind(&candidate.task_id)
-                    .bind(&candidate.node_id)
-                    .bind(&candidate.status_class)
-                    .bind(&candidate.statement)
-                    .bind(&candidate.merged_source)
-                    .bind(candidate.merge_version)
-                    .bind(depends_json)
-                    .bind(now)
-                    .bind(now)
-                    .bind(1_i32)
-                    .bind(history_json)
-                    .bind(PatrolReviewState::Pending.as_str())
-                    .bind("")
-                    .bind(Option::<f64>::None)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                PatrolUpsertOutcome {
-                    is_new: true,
-                    status_changed: false,
-                    previous_status: None,
-                }
-            }
-        };
-        Ok(outcome)
+        // A row lock alone cannot protect a missing key. Let PostgreSQL
+        // arbitrate the insert before reading the winner in a fresh statement.
+        let history_json = serde_json::to_string(&candidate.status_history)
+            .map_err(|e| DataError::Query(format!("patrol history encode: {e}")))?;
+        let depends_json = serde_json::to_string(&candidate.depends_on)
+            .map_err(|e| DataError::Query(format!("patrol depends encode: {e}")))?;
+        let inserted = sqlx::query(PATROL_INSERT)
+            .bind(&candidate.task_id)
+            .bind(&candidate.node_id)
+            .bind(&candidate.status_class)
+            .bind(&candidate.statement)
+            .bind(&candidate.merged_source)
+            .bind(candidate.merge_version)
+            .bind(&depends_json)
+            .bind(now)
+            .bind(now)
+            .bind(1_i32)
+            .bind(history_json)
+            .bind(PatrolReviewState::Pending.as_str())
+            .bind("")
+            .bind(Option::<f64>::None)
+            .execute(&mut *tx)
+            .await?;
+        if inserted.rows_affected() == 1 {
+            tx.commit().await?;
+            return Ok(PatrolUpsertOutcome {
+                is_new: true,
+                status_changed: false,
+                previous_status: None,
+            });
+        }
+        let row = sqlx::query(PATROL_SELECT_ONE)
+            .bind(&candidate.task_id)
+            .bind(&candidate.node_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let current = PatrolCandidateRecord::decode(&row)?;
+        let status_changed = current.status_class != candidate.status_class;
+        let previous_status = status_changed.then(|| current.status_class.clone());
+        let mut history = current.status_history;
+        if status_changed {
+            history.push(PatrolStatusChange {
+                status: candidate.status_class.clone(),
+                at: now,
+            });
+        }
+        let history_json = serde_json::to_string(&history)
+            .map_err(|e| DataError::Query(format!("patrol history encode: {e}")))?;
+        sqlx::query(PATROL_UPDATE)
+            .bind(&candidate.task_id)
+            .bind(&candidate.node_id)
+            .bind(&candidate.status_class)
+            .bind(&candidate.statement)
+            .bind(&candidate.merged_source)
+            .bind(candidate.merge_version)
+            .bind(depends_json)
+            .bind(now)
+            .bind(history_json)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(PatrolUpsertOutcome {
+            is_new: false,
+            status_changed,
+            previous_status,
+        })
     }
 
     async fn list_patrol_candidates(&self) -> Result<Vec<PatrolCandidateRecord>, DataError> {
