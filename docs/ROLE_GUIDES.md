@@ -179,9 +179,17 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认使用随机 Worker ID。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`（原 Host 的 `--remote-l2` 开关已随 #387 退役，`pm-host` 无对应参数）。将 `--max-concurrency` 设为本机可以同时承载的编译数。
 
+### v3 参与者验证范围
+
+安装时选择 Verifier 后，按回车用 Docker，选 2 复用本机已有环境。两种方式均使用 `draft_verifier`，不自动获得正式验证权限。
+
+- 本机环境使用 `--only-own`，仅领取本人草稿。只注册 Verifier 的成员无法自行提交草稿。
+- 官方 Docker 镜像通过 Host 的 Lean 和 Mathlib 自检后，优先领取本人草稿，还能处理同站开放派单课题的基础草稿。其他成员提交的 `verify_draft` 源码可能在你的机器上编译。自检过期、内存不足或节点冷却时暂停派单。
+- 正式验证需管理员手动授予 `trusted_verifier` 并使用可信 Worker 接入。参与者 Compose 始终只接草稿。
+
 ### 兼任 Verifier 的成员
 
-房主可直接编写静态名册（`PROOFMESH_TOKENS` 或 `PROOFMESH_TOKENS_FILE`）为同一枚令牌登记多个角色：Alice 的令牌取 `role="planner"` 并带 `roles=["planner","trusted_verifier"]` 等组合，Bob 取 `prover`，gpu1 取 `verifier`（`proofmesh init-tokens` 已随 #387 退役）。Prover 或 Admin 也可同样兼任 Verifier。`role` 写 `trusted_verifier` 生成可信身份，写 `draft_verifier` 生成仅本人草稿身份。静态 verifier 兼容 trusted_verifier，可处理全池作业。draft_verifier 只可处理本人草稿。Host 仅为草稿按发起成员设置亲和性，正式提交直接进入可信共享池。节点离线或已满时直接进入共享池，节点无响应时按 Host 的亲和宽限超时回退（`--affinity-grace` 已随 #387 退役，`pm-host` 无对应参数）。可信 Worker 沿用本机的 `only_own` 配置，未配置时默认共享。可用 `--only-own` 限定为本人草稿，或用 `--no-only-own` 显式开启共享。
+房主可直接编写静态名册（`PROOFMESH_TOKENS` 或 `PROOFMESH_TOKENS_FILE`）为同一枚令牌登记多个角色：Alice 的令牌取 `role="planner"` 并带 `roles=["planner","trusted_verifier"]` 等组合，Bob 取 `prover`，gpu1 取 `verifier`（`proofmesh init-tokens` 已随 #387 退役）。Prover 或 Admin 也可同样兼任 Verifier。`role` 写 `trusted_verifier` 生成可信身份，写 `draft_verifier` 生成草稿验证身份。静态 verifier 兼容 trusted_verifier，可处理全池作业。draft_verifier 默认处理本人草稿，参与者 Docker 可按上面的规则处理共享草稿。Host 仅为草稿按发起成员设置亲和性，正式提交直接进入可信共享池。节点离线或已满时直接进入共享池，节点无响应时按 Host 的亲和宽限超时回退（`--affinity-grace` 已随 #387 退役，`pm-host` 无对应参数）。可信 Worker 沿用本机的 `only_own` 配置，未配置时默认共享。可用 `--only-own` 限定为本人草稿，或用 `--no-only-own` 显式开启共享。
 
 ### 复用已有环境
 

@@ -191,6 +191,12 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             ));
         }
 
+        if caps.participant_shared_drafts && (input.backend != "lean" || caller.member_id.is_none())
+        {
+            return Err(DomainError::Forbidden(
+                "shared drafts require a member Lean worker".into(),
+            ));
+        }
         let effective_kinds = effective_worker_kinds(
             &input.backend,
             &version,
@@ -265,6 +271,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 checkpoint_json = %ev.to_json_line()
             );
         }
+        if caps.participant_shared_drafts {
+            selfcheck.insert("participant_shared_drafts".into(), json!(true));
+        }
         let inventory_batch = selfcheck
             .remove("inventory_batch")
             .and_then(|id| id.as_str().map(str::to_owned));
@@ -324,9 +333,22 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         let caps = validate_capabilities(&worker.capabilities_json)?;
         let only_own = input.only_own || caps.only_own;
-        if only_own && (caller.member_id.is_none() || caller.member_id != worker.member_id) {
+        let participant_shared_drafts = caps.participant_shared_drafts;
+        if (only_own || participant_shared_drafts)
+            && (caller.member_id.is_none() || caller.member_id != worker.member_id)
+        {
             return Err(DomainError::Forbidden(
-                "personal drafts require the worker owner".into(),
+                "participant drafts require the worker owner".into(),
+            ));
+        }
+        if participant_shared_drafts
+            && (worker.backend != "lean"
+                || worker.selfcheck_interval.is_none()
+                || input.instance_id.is_none()
+                || input.admission_token_hash.is_some())
+        {
+            return Err(DomainError::Forbidden(
+                "shared drafts require participant self-checks".into(),
             ));
         }
         if let Some(ref token_hash) = input.admission_token_hash {
@@ -346,6 +368,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 ));
             }
         } else if worker.backend == "lean"
+            && !participant_shared_drafts
             && !(only_own && worker.selfcheck_interval.is_some() && input.instance_id.is_some())
             && !caller.trusted_verifier
             && !caller.is_admin()
@@ -357,6 +380,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
         if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
+            || (participant_shared_drafts
+                && !is_worker_dispatch_healthy(
+                    &worker,
+                    "L1_MATHLIB",
+                    now,
+                    self.policy.worker_stale_seconds,
+                ))
             || worker.active_jobs >= worker.max_concurrency
         {
             return Ok(None);
@@ -388,7 +418,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let worker_trusted = worker.trusted;
         let req = ClaimVerificationJobRequest {
             only_own,
+            participant_shared_drafts,
             drafts_only: only_own
+                || participant_shared_drafts
                 || !(worker.trusted && (caller.trusted_verifier || caller.is_admin())),
             caller_trusted: caller.trusted_verifier || caller.is_admin(),
             instance_id: input.instance_id.clone(),

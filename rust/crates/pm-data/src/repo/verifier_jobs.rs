@@ -108,6 +108,7 @@ impl VerifierQueueRepository for PgRepositories {
             .bind(req.only_own)
             .bind(req.drafts_only)
             .bind(req.caller_trusted)
+            .bind(req.participant_shared_drafts)
             .fetch_optional(&mut *tx)
             .await?;
 
@@ -664,6 +665,22 @@ WITH candidate AS (
       AND (affinity_until IS NULL OR affinity_until <= $5 OR preferred_member_id = $6)
       AND (NOT $11 OR (trust_tier = 'DRAFT' AND preferred_member_id = $6))
       AND (NOT $12 OR trust_tier = 'DRAFT')
+      AND (NOT $14 OR (
+          job.trust_tier = 'DRAFT' AND job.backend = 'lean' AND job.kind IN ('L1', 'AXIOMS')
+          AND job.required_profile = 'basic' AND job.required_imports::jsonb = '[]'::jsonb
+          AND job.required_modules::jsonb = '[]'::jsonb
+          AND job.blocked_on::jsonb = '[]'::jsonb AND job.overlay_modules::jsonb = '[]'::jsonb
+          AND job.overlay_profile IS NULL AND job.sample_of_job_id IS NULL
+          AND job.baseline_id IS NULL AND job.environment_pin IS NULL
+          AND (job.preferred_member_id = $6 OR (
+              job.submission_operation = 'verify_draft' AND job.preferred_member_id = job.submission_member_id
+              AND EXISTS (
+                  SELECT 1 FROM tasks t JOIN nodes n ON n.task_id = t.task_id
+                  WHERE t.task_id = job.task_id AND n.node_id = job.node_id
+                    AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
+              )
+          ))
+      ))
       AND (required_replicas <= 1 OR NOT (replica_members::jsonb ? COALESCE(NULLIF($6, ''), 'worker:' || $7)))
       AND EXISTS (
           SELECT 1 FROM verifier_workers AS worker
@@ -672,6 +689,15 @@ WITH candidate AS (
               WHEN job.requires_mathlib <> 0 AND job.backend = 'lean' THEN '$.L1_MATHLIB'
               ELSE '$.L1' END AS path) probe
           WHERE worker.worker_id = $7
+            AND (NOT $14 OR (
+                worker.member_id = $6 AND worker.selfcheck_interval IS NOT NULL
+                AND pm_json_bool_int(worker.capabilities, '$.participant_shared_drafts') = 1
+                AND pm_json_bool_int(worker.capabilities, '$.only_own') = 0
+                AND pm_json_bool_int(worker.selfcheck_state, '$.L1.ok') = 1
+                AND pm_json_num(worker.selfcheck_state, '$.L1.due_at') > $5
+                AND pm_json_bool_int(worker.selfcheck_state, '$.L1_MATHLIB.ok') = 1
+                AND pm_json_num(worker.selfcheck_state, '$.L1_MATHLIB.due_at') > $5
+            ))
             AND (job.trust_tier = 'DRAFT' OR ($13 AND worker.trusted = 1))
             AND (worker.selfcheck_interval IS NULL OR (
                 pm_json_bool_int(worker.selfcheck_state, probe.path || '.ok') = 1
@@ -681,7 +707,7 @@ WITH candidate AS (
                                WHERE value = 'Mathlib'))
             ))
       )
-    ORDER BY priority DESC, created_at ASC, seq ASC
+    ORDER BY CASE WHEN $14 AND preferred_member_id = $6 THEN 0 ELSE 1 END, priority DESC, created_at ASC, seq ASC
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )

@@ -342,7 +342,7 @@ Host 启用远程 L2 后（原 `--remote-l2` 开关未随 `pm-host` 保留），
 
 令牌身份可在 `role` 之外声明 `roles` 数组，例如 `["planner","draft_verifier"]`。MCP 和任务管理按主角色授权，Worker 接口另行检查 Verifier 或 Admin 权限。健康接口同时返回主角色和完整角色列表。
 
-仅 DRAFT 草稿入队时把请求成员写入 `verification_jobs.preferred_member_id`。具名请求使用鉴权身份，匿名兼容模式的证明操作取 `agent_id` 的成员部分。若该成员有心跳有效且检查种类、后端和空槽均匹配的节点，入队时把 `affinity_until` 设为当前时间加上 `--affinity-grace`（默认 3 秒；原 `--affinity-grace` 与 `PROOFMESH_AFFINITY_GRACE` 未随 `pm-host` 保留）。AUTHORITATIVE 作业的成员亲和与截止时间均为空，仅静态 trusted_verifier、兼容 verifier、Admin 或房主可领取和回写。动态旧 verifier 与 draft_verifier 在认领、续租、完成时均限本人草稿。长轮询在宽限期到点时醒来。仅本人节点始终按成员过滤。认领、完成、过期与回收更新活动槽位，Worker 心跳同步本机负载。
+仅 DRAFT 草稿入队时把请求成员写入 `verification_jobs.preferred_member_id`。具名请求使用鉴权身份，匿名兼容模式的证明操作取 `agent_id` 的成员部分。若该成员有心跳有效且检查种类、后端和空槽均匹配的节点，入队时把 `affinity_until` 设为当前时间加上 `--affinity-grace`（默认 3 秒；原 `--affinity-grace` 与 `PROOFMESH_AFFINITY_GRACE` 未随 `pm-host` 保留）。AUTHORITATIVE 作业的成员亲和与截止时间均为空，仅静态 trusted_verifier、兼容 verifier、Admin 或房主可领取和回写。自有环境默认仅接本人草稿。官方 Docker 的 participant_shared_drafts 标记只允许通过双自检的同一实例领取基础草稿。跨成员派单还要求 verify_draft 归属明确，节点属于仍在派单的 ACTIVE 课题，作业无额外基线、环境固定、扩展模块或抽检要求。长轮询在宽限期到点时醒来。仅本人节点始终按成员过滤。认领、完成、过期与回收更新活动槽位，Worker 心跳同步本机负载。
 
 本地模式 Host 与 Worker 通过同一配置和目录发现逻辑选择 Lean、Goldbach 工程、Mathlib 缓存与 toolkit。发现只探测固定的工程标志、工具链文件和缓存路径。配置示例见[独立验证节点](ROLE_GUIDES.md#独立验证节点)。
 

@@ -10,7 +10,7 @@ services:
       PROOFMESH_TOKEN: ${PROOFMESH_TOKEN:?missing verifier credential}
       PROOFMESH_CONTAINER_READINESS: '1'
       HOME: /tmp
-    command: [--sandbox-external, --only-own]
+    command: [--sandbox-external, --no-only-own]
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
     healthcheck:

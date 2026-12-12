@@ -119,7 +119,8 @@ pub(super) fn project<R, S: SystemRepository>(
             "jobs_failed_env":w.jobs_failed_env, "jobs_failed_resource":w.jobs_failed_resource, "jobs_failed_transport":w.jobs_failed_transport,
             "avg_compile_ms":average, "total_compile_seconds":w.total_compile_ms as f64 / 1000.0,
             "update_available":caps["protocol_version"].is_null() && older_version(&w.worker_version,&runtime.version),
-            "only_own":!w.trusted || caps["only_own"].as_bool().unwrap_or(false),
+            "participant_shared_drafts":caps["participant_shared_drafts"] == true,
+            "only_own":(!w.trusted && caps["participant_shared_drafts"] != true) || caps["only_own"] == true,
         });
         let owner = w.member_id.is_some() && w.member_id == viewer_member;
         if !public && (admin || owner) {

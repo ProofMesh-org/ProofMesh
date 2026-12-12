@@ -1675,6 +1675,88 @@ async fn exercise_trust_tier_claim(dsn: &str, schema: &str) {
         tx.commit().await.unwrap();
     }
 
+    let mut participant = ClaimVerificationJobRequest {
+        worker_id: "w-draft".into(),
+        worker_member_id: Some("bob".into()),
+        backend: "lean".into(),
+        only_own: true,
+        drafts_only: true,
+        lease_ttl_seconds: 60.0,
+        now: 200.0,
+        ..Default::default()
+    };
+    sqlx::query(
+        "UPDATE verification_jobs SET preferred_member_id='ada', submission_member_id='ada',
+                 submission_operation='verify_draft' WHERE job_id='vj-draft'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    participant.only_own = false;
+    participant.participant_shared_drafts = true;
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query(
+        "UPDATE verifier_workers SET selfcheck_interval=60, capabilities=$1, selfcheck_state=$2
+                 WHERE worker_id='w-draft'",
+    )
+    .bind(serde_json::json!({"participant_shared_drafts":true,"only_own":false}).to_string())
+    .bind(
+        serde_json::json!({"L1":{"ok":true,"due_at":300},"L1_MATHLIB":{"ok":true,"due_at":210}})
+            .to_string(),
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    participant.now = 211.0;
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    participant.now = 200.0;
+    sqlx::query("UPDATE tasks SET dispatch_enabled=0 WHERE task_id='t-tt'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE tasks SET dispatch_enabled=1 WHERE task_id='t-tt'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.claim_verification_job(&participant)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "vj-draft"
+    );
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier)
+                 VALUES('vj-own','L1','lean','example : True := trivial',100.0,'DRAFT')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
     // Untrusted worker: only the DRAFT-tier job is claimable.
     let draft = repo
         .claim_verification_job(&ClaimVerificationJobRequest {
@@ -1689,7 +1771,7 @@ async fn exercise_trust_tier_claim(dsn: &str, schema: &str) {
         .await
         .unwrap()
         .expect("untrusted worker must still claim DRAFT-tier jobs");
-    assert_eq!(draft.job_id, "vj-draft");
+    assert_eq!(draft.job_id, "vj-own");
     assert!(
         repo.claim_verification_job(&ClaimVerificationJobRequest {
             caller_trusted: true,

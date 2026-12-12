@@ -50,7 +50,7 @@ def request(url, path, token=None, body=None):
         return json.load(response)
 
 
-def exercise(url, token, db, proxy):
+def exercise(url, token, db, proxy, author):
     def rpc(method, **params):
         message = dict(jsonrpc="2.0", id=1, method=method, params=params)
         if proxy is None:
@@ -72,15 +72,23 @@ def exercise(url, token, db, proxy):
         assert worker["trusted"] == 0 and worker["backend"] == "lean"
         checks = json.loads(worker["selfcheck_state"])
         assert all(checks[k]["ok"] for k in ("L1", "L1_MATHLIB"))
+        assert json.loads(worker["capabilities"])["participant_shared_drafts"] is True
+    # If the participant filter regresses, these jobs win over the real draft.
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs
+            (job_id,kind,backend,source,created_at,priority,trust_tier,preferred_member_id)
+            VALUES ('private','L1','lean','example : True := by trivial',?,999,'DRAFT','outsider'),
+                   ('formal','L1','lean','example : True := by trivial',?,999,'AUTHORITATIVE',NULL)""",
+                     (time.time(), time.time()))
     print("Host accepted L1 and L1_MATHLIB", flush=True)
     rpc("initialize")
     tools = {tool["name"] for tool in rpc("tools/list")["tools"]}
     assert {"claim_next_node", "verify_draft", "get_verification_job", "save_checkpoint"} <= tools
     print("MCP initialized via", "client.pyz stdio" if proxy else "HTTP", flush=True)
-    claim = call("claim_next_node", agent_id="member", model_id="gpt-6.2-sol",
+    claim = call("claim_next_node", agent_id=author, model_id="gpt-6.2-sol",
                  harness="codex", task_ids=["even_sum_bound"])
     assert claim.get("node_id") == "demo_root", claim.get("reason")
-    common = dict(node_id="demo_root", agent_id="member", lease_epoch=claim["lease_epoch"])
+    common = dict(node_id="demo_root", agent_id=author, lease_epoch=claim["lease_epoch"])
     for proof, expected in [("by exact Nat.le_refl 99", False), ("by decide", True)]:
         sid = secrets.token_hex(12)
         receipt = call("verify_draft", **common, proof_body=proof, submission_id=sid)
@@ -95,6 +103,7 @@ def exercise(url, token, db, proxy):
             if not job:
                 raise AssertionError(("No verifier job", receipt["status"], (receipt.get("result") or {}).get("errors")))
             print("Worker receipt", job["status"], job["execution_class"], flush=True)
+            assert job["preferred_member_id"] == author
             assert job["worker_id"] == worker["worker_id"]
             assert job["backend"] == "lean" and job["trust_tier"] == "DRAFT"
             assert job["worker_member_id"] == "member" and job["requires_mathlib"]
@@ -110,7 +119,9 @@ def exercise(url, token, db, proxy):
     call("save_checkpoint", **common, release=True, note="Integration test", submission_id=secrets.token_hex(12))
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT status FROM nodes WHERE node_id='demo_root'").fetchone()[0] == "OPEN"
-    print("Lease released", flush=True)
+        assert conn.execute("""SELECT COUNT(*) FROM verification_jobs WHERE job_id IN ('private','formal')
+                            AND status='QUEUED' AND attempts=0""").fetchone()[0] == 2
+    print(f"Lease released. Draft by {author} checked by member. Private and formal jobs untouched.", flush=True)
 
 
 def exercise_registration(origin, db, service):
@@ -247,6 +258,7 @@ def run(args, stack):
     issued = request(origin, "/auth/github/device/activate", setup, dict(devices=devices))
     verifier = issued["draft_verifier"]["token"]
     print("Code-free GitHub registration and device activation passed", flush=True)
+    author = "member"
     if args.client:
         token = root / "draft_verifier.token"
         device_login.atomic_write(token, verifier + "\n")
@@ -266,6 +278,16 @@ def run(args, stack):
             else:
                 os.environ["HOME"] = previous_home
         print("Both device credentials revalidated without a second sign-in", flush=True)
+        author = "contributor"
+        second = "pm_setup_" + secrets.token_urlsafe(32)
+        with db.transaction() as conn:
+            conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)",
+                         (digest(second), 457, author, time.time()+900))
+        request(origin, "/api/github/join", second, dict(member_id=author, roles=["prover"]))
+        devices = [{"role": "prover", "name": "second"}]
+        peer = request(origin, "/auth/github/device/activate", second, dict(devices=devices))
+        prover = home / "contributor.token"
+        device_login.atomic_write(prover, peer["prover"]["token"] + "\n")
         proxy = stack.enter_context(subprocess.Popen(
             [sys.executable, "-I", installed, "mcp", "--url", origin + "/mcp", "--token-file", prover],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"))
@@ -280,7 +302,7 @@ def run(args, stack):
             device_login.deploy(origin, token, False)
         else:
             subprocess.run(dc + ["up", "-d", "--wait", "--wait-timeout", "360"], env=environment, check=True)
-        exercise(origin, issued["prover"]["token"], db, proxy)
+        exercise(origin, issued["prover"]["token"], db, proxy, author)
     except Exception:
         with db.transaction(write=False) as conn:
             for row in conn.execute("SELECT selfcheck_result FROM verifier_workers"):

@@ -331,7 +331,8 @@ impl VerifierQueueRepository for MockQueueRepo {
                     j.status == "QUEUED"
                         && j.backend == req.backend
                         && (!req.drafts_only || j.trust_tier == "DRAFT")
-                        && (!req.only_own
+                        // This repository has no task visibility data for cross-member claims.
+                        && (!(req.only_own || req.participant_shared_drafts)
                             || (j.trust_tier == "DRAFT"
                                 && req.worker_member_id.is_some()
                                 && j.preferred_member_id == req.worker_member_id))

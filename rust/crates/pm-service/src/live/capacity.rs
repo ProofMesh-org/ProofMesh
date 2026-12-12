@@ -130,11 +130,14 @@ impl<'a> Capacity<'a> {
         let dispatchable = online && effective <= now && w.backend == backend;
         let free = (i64::from(w.max_concurrency) - i64::from(w.active_jobs).max(d.leased)).max(0);
         let reserved_free = (free - i64::from(truthy(&caps["reserve_short_slot"]))).max(0);
-        let own = !w.trusted || truthy(&caps["only_own"]);
+        let participant = caps["participant_shared_drafts"] == true;
+        let own = (!w.trusted && !participant) || truthy(&caps["only_own"]);
         let checks = check_json(d.selfcheck_state.as_deref())?;
         let legacy = d.selfcheck_interval.is_none();
         let health = |path: &str| status(legacy, &checks[path], now);
         let ready = |path: &str| matches!(health(path), "HEALTHY" | "LEGACY");
+        let dispatchable =
+            dispatchable && (!participant || (!legacy && ready("L1") && ready("L1_MATHLIB")));
         let mut paths = BTreeMap::new();
         let l1_ok = supports_l1(w, caps);
         for kind in ["L1", "L2", "AXIOMS"] {
@@ -153,7 +156,11 @@ impl<'a> Capacity<'a> {
             if !dispatchable || !ready(path) {
                 continue;
             }
-            if backend == "mock" || own || shared_ready(caps, field) {
+            if backend == "mock"
+                || own
+                || (participant && kind != "L2")
+                || shared_ready(caps, field)
+            {
                 self.add(kind, free);
             }
             let long = caps["classes"]
@@ -185,7 +192,7 @@ impl<'a> Capacity<'a> {
             && backend == "lean"
             && paths.contains_key("L1")
             && mathlib_ready
-            && (own || shared_ready(caps, "modules"))
+            && (own || participant || shared_ready(caps, "modules"))
         {
             self.add("L1_MATHLIB", free);
         }

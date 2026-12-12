@@ -17,6 +17,7 @@ pub struct ValidatedCapabilities {
     pub declared_classes: Option<Vec<String>>,
     pub memory_pressure_paused: bool,
     pub only_own: bool,
+    pub participant_shared_drafts: bool,
     pub hardware: Option<Value>,
 }
 
@@ -297,6 +298,23 @@ pub fn validate_capabilities(raw_json: &str) -> Result<ValidatedCapabilities, Do
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    // Match the Lean project bundled in deploy/verifier/Dockerfile. This is an
+    // environment compatibility check, never a grant of verifier trust.
+    let participant_shared_drafts =
+        obj.get("participant_shared_drafts") == Some(&Value::Bool(true));
+    if participant_shared_drafts
+        && (only_own
+            || obj.get("image_tier").and_then(Value::as_str) != Some("basic")
+            || obj.get("build") != Some(&Value::Bool(false))
+            || obj.get("mathlib_available") != Some(&Value::Bool(true))
+            || obj.get("toolchain").and_then(Value::as_str) != Some("leanprover/lean4:v4.36.0")
+            || obj.get("mathlib_rev").and_then(Value::as_str)
+                != Some("fc4f59e577feb1a4956671bc04ac18aaaf8cd842"))
+    {
+        return Err(DomainError::BadRequest(
+            "unsupported participant draft environment".into(),
+        ));
+    }
     let sanitized_json = serde_json::to_string(&Value::Object(obj))
         .map_err(|_| DomainError::Internal("failed to serialize capabilities".into()))?;
 
@@ -307,6 +325,7 @@ pub fn validate_capabilities(raw_json: &str) -> Result<ValidatedCapabilities, Do
         declared_classes,
         memory_pressure_paused,
         only_own,
+        participant_shared_drafts,
         hardware,
     })
 }
