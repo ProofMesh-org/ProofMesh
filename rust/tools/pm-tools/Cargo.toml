@@ -10,10 +10,13 @@ publish = false
 regex-automata = "0.4"
 sha2.workspace = true
 serde_json.workspace = true
-reqwest = { workspace = true, features = ["blocking"] }
 regex = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tempfile = "3"
 zip = { version = "4", default-features = false }
 wait-timeout = "0.2"
-reqwest = { workspace = true, features = ["blocking"] }
+getrandom.workspace = true
+hex.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["process"] }
+reqwest = { workspace = true, features = ["blocking", "json"] }

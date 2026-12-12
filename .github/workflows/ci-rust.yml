@@ -5,7 +5,6 @@ on:
     paths:
       - 'rust/**'
       - 'scripts/export_pg_schema_bundle.py'
-      - 'scripts/check_summary_compat.py'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
       - 'proofmesh/broadcasts.py'
@@ -16,7 +15,6 @@ on:
     paths:
       - 'rust/**'
       - 'scripts/export_pg_schema_bundle.py'
-      - 'scripts/check_summary_compat.py'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
       - 'proofmesh/broadcasts.py'
@@ -91,7 +89,7 @@ jobs:
       - name: Check get_task_summary over the Rust and Python compatibility route
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked -p pm-host
-          PYTHONPATH="$GITHUB_WORKSPACE/.compat-host" python3 scripts/check_summary_compat.py rust/target/debug/pm-host
+          cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-summary-compat -- rust/target/debug/pm-host "$GITHUB_WORKSPACE/.compat-host"
       - name: Check the minimum supported Rust version
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("rust/Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
