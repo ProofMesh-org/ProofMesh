@@ -41,6 +41,33 @@ class ProbeContract(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(references[-1], "arm64", output.getvalue())
 
+    def test_tag_and_digest(self):
+        self.assertEqual(app.parse_image("host:444/team/img:v3"), ("host:444", "team/img", "v3", None))
+        self.assertEqual(app.parse_image("team/img@sha256:abc"), ("ghcr.io", "team/img", "latest", "sha256:abc"))
+
+    def test_verdict_codes_and_digest_output(self):
+        with (
+            patch.object(app, "fetch_token", return_value="fixture"),
+            patch.object(app, "fetch_manifest", return_value=({"layers": [{"digest":"abc", "size": 4096}]}, "")) as manifest,
+            patch.object(app, "probe_throughput", side_effect=[(1, 2.0), (0, 0.0)]),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(app.main(["--platform", "linux/arm64", "--image", "team/img@sha256:abc"]), 1)
+            self.assertIn("linux/arm64", output.getvalue())
+            self.assertNotIn(":latest@", output.getvalue())
+            self.assertEqual(manifest.call_args.args[2], "sha256:abc")
+            self.assertEqual(app.main([]), 2)
+
+    def test_invalid_budget_stops_before_io(self):
+        with patch.object(app, "_open") as network, contextlib.redirect_stderr(io.StringIO()):
+            for option in ("--timeout", "--max-estimate-minutes", "--probe-mb"):
+                for invalid in ("nan", "inf", "-1", "0"):
+                    with self.assertRaises(SystemExit) as error:
+                        app.main([option, invalid])
+                    self.assertEqual(error.exception.code, 2)
+            network.assert_not_called()
+
     def test_missing_platform(self):
         with self.assertRaisesRegex(ValueError, "no linux/arm64"):
             app.resolve_platform({"manifests": []}, "", "registry", "repo", "fixture", 3, "arm64")

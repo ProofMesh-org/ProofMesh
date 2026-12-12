@@ -99,7 +99,7 @@ def resolve_platform(manifest: dict, content_type: str, registry: str, repo: str
         if plat.get("architecture") == wanted and plat.get("os") == "linux":
             return fetch_manifest(registry, repo, entry["digest"], token, timeout)[0]
     available = ", ".join(
-        f"{m.get('platform', {}).get('architecture')}/{m.get('platform', {}).get('os', 'linux')}"
+        f"{m.get('platform', {}).get('os')}/{m.get('platform', {}).get('architecture')}"
         for m in manifest.get("manifests", [])
     )
     raise ValueError(f"no linux/{wanted} manifest in image index (have: {available or 'none'})")
@@ -134,7 +134,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="#483 pre-pull speed preflight for a large verifier image (anonymous, read-only)."
     )
-    parser.add_argument("--image", default=DEFAULT_IMAGE, help=f"image reference (default: {DEFAULT_IMAGE})")
+    parser.add_argument("--image", default=DEFAULT_IMAGE, help=f"image on GHCR or a compatible anonymous registry (default: {DEFAULT_IMAGE})")
     parser.add_argument("--platform", default=local_arch(), help="target ARCH or linux/ARCH (default: this machine)")
     parser.add_argument("--probe-mb", type=float, default=4.0, help="probe download size in MiB (default: 4)")
     parser.add_argument(
@@ -152,7 +152,7 @@ def main(argv=None) -> int:
     registry, repo, tag, digest = parse_image(args.image)
     ref = digest or tag
     probe_bytes = max(1, int(args.probe_mb * 1024 * 1024))
-    print(f"image    : {registry}/{repo}:{tag}" + (f"@{digest}" if digest else ""))
+    print(f"image    : {registry}/{repo}" + (f"@{digest}" if digest else f":{tag}"))
     print(f"platform : linux/{arch}")
 
     try:
