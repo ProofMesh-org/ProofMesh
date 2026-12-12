@@ -136,6 +136,7 @@ async fn exercise(config: PgPoolConfig) {
 
     transitions(&pool, host).await;
     rotate(&config).await;
+    catalogue_changes(&pool).await;
 }
 
 async fn transitions(pool: &PgPoolHandle, host: Checkpoint) {
@@ -347,4 +348,102 @@ async fn rotate(config: &PgPoolConfig) {
         fresh.close().await;
     }
     assert_eq!(seen.len(), 3);
+}
+
+async fn catalogue_changes(pool: &PgPoolHandle) {
+    use pm_data::goldbach_sync::catalogue::Scan;
+    use pm_domain::goldbach_sync::Detail;
+    use serde_json::json;
+    let db = pool.pool();
+    sqlx::raw_sql("INSERT INTO task_notes(task_id,author_member,author_role,kind,authority,content,created_at) VALUES
+        ('L-exp','host','host','goldbach_retired_from','authoritative','GOLDBACH_PROVED',6100),
+        ('L-leased','host','host','goldbach_created','authoritative','fixture',6100);
+        INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,merged_source)
+        VALUES('L-legacy','Synthetic','fixture','[]','lean','GOLDBACH_PROVED','merged');").execute(db).await.unwrap();
+    let scan = || Scan::start(pool, 7000.);
+    let catalogue = json!({"gaps":[{"id":"L-exp","proved":false},{"id":"L-leased","proved":false},
+        {"id":"L-legacy","proved":false},{"id":"L-low","proved":false},{"id":"L-missing","proved":false}]});
+    let detail = |id: &str, state: &str| {
+        Detail::parse(
+            id,
+            &json!({"id":id,"module":"Synthetic","statement":"fixture","status":state}),
+        )
+        .unwrap()
+    };
+    for gaps in [
+        json!([{"id":"L-low","proved":"false"}]),
+        json!([{"id":"L-low","proved":true},{"id":"L-low","proved":false}]),
+    ] {
+        assert!(scan()
+            .await
+            .unwrap()
+            .plan(pool, &json!({"gaps":gaps}))
+            .await
+            .is_err());
+    }
+    let retry = || async { scan().await.unwrap().plan(pool, &catalogue).await.unwrap() };
+    let batch = retry().await;
+    assert_eq!(
+        batch.ids().collect::<Vec<_>>(),
+        ["L-exp", "L-leased", "L-legacy"]
+    );
+    assert_eq!(batch.missing(), ["L-missing"]);
+    assert!(batch
+        .apply(pool, vec![detail("L-exp", "open")], 7000.)
+        .await
+        .is_err());
+    let details = || {
+        vec![
+            detail("L-exp", "grace_period"),
+            detail("L-leased", "open"),
+            detail("L-legacy", "open"),
+        ]
+    };
+    let mut bad = details();
+    bad[2].statement = "changed".into();
+    assert!(retry().await.apply(pool, bad, 7000.).await.is_err());
+    let statuses = || {
+        sqlx::query_scalar::<_,String>("SELECT status FROM tasks WHERE task_id IN ('L-exp','L-leased','L-legacy') ORDER BY task_id").fetch_all(db)
+    };
+    assert_eq!(statuses().await.unwrap(), ["GOLDBACH_PROVED"; 3]);
+    let stale = retry().await;
+    let committed = retry().await.apply(pool, details(), 7000.).await.unwrap();
+    assert_eq!(committed.progress().last_full_sync_at, 7000.);
+    assert_eq!(committed.progress().last_priority_sync_at, 6130.);
+    assert_eq!(
+        statuses().await.unwrap(),
+        ["GOLDBACH_STANDBY", "GOLDBACH_STANDBY", "MERGED"]
+    );
+    assert!(stale.apply(pool, details(), 7001.).await.is_err());
+    let next = retry().await;
+    assert_eq!(next.ids().collect::<Vec<_>>(), ["L-exp"]);
+    next.apply(pool, vec![detail("L-exp", "open")], 7200.)
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses().await.unwrap(),
+        ["ACTIVE", "GOLDBACH_STANDBY", "MERGED"]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM task_notes WHERE kind='goldbach_reopened'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        3
+    );
+    let closed = json!({"gaps":[{"id":"L-exp","proved":true}]});
+    let plan = scan().await.unwrap().plan(pool, &closed).await.unwrap();
+    assert!(plan
+        .apply(pool, vec![detail("L-exp", "open")], 7300.)
+        .await
+        .is_err());
+    let plan = scan().await.unwrap().plan(pool, &closed).await.unwrap();
+    let end = plan
+        .apply(pool, vec![detail("L-exp", "resolved")], 7300.)
+        .await
+        .unwrap();
+    assert_eq!(end.progress().fast_retirements, 3);
+    assert_eq!(statuses().await.unwrap()[0], "GOLDBACH_PROVED");
 }

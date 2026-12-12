@@ -229,6 +229,20 @@ impl Detail {
         if module.is_empty() || statement.is_empty() {
             return None;
         }
+        let state = ExternalState::parse(raw)?;
+        Some(Self {
+            task_id: expected.into(),
+            module,
+            statement,
+            state,
+        })
+    }
+}
+
+impl ExternalState {
+    /// Parse the common verdict fields of catalogue entries and detailed responses.
+    pub fn parse(raw: &Value) -> Option<Self> {
+        raw.as_object()?;
         let status = match &raw["status"] {
             Value::Null => String::new(),
             v => v.as_str()?.trim().to_ascii_lowercase(),
@@ -264,11 +278,6 @@ impl Detail {
         } else {
             ExternalState::Unknown
         };
-        Some(Self {
-            task_id: expected.into(),
-            module,
-            statement,
-            state,
-        })
+        Some(state)
     }
 }

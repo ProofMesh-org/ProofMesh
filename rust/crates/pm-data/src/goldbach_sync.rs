@@ -1,4 +1,5 @@
 //! Persist the scheduler checkpoint on the caller's business transaction.
+pub mod catalogue;
 pub mod priority;
 use crate::DataError;
 use pm_domain::goldbach_sync::{Progress, Source, Update};
