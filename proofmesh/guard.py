@@ -10,7 +10,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-MAX_PROOF_BYTES = 2 * 1024 * 1024  # 2 MiB platform limit
+from .goldbach_contract import MAX_SOURCE_FILE_BYTES, MODULE
+
+MAX_PROOF_BYTES = 2 * 1024 * 1024  # Internal Lean fragments and legacy certificate sources
 MAX_COMMUNITY_IMPORTS = 32
 
 _BOUND_L = r"(?<![A-Za-z0-9_])"
@@ -245,14 +247,14 @@ def check_lean_source(
     byte_count = len(source.encode("utf-8"))
     if not byte_count:
         return GuardResult(ok=False, errors=["proof file is empty"])
-    if byte_count > MAX_PROOF_BYTES:
-        # A final merge is checked as one source by Lean but submitted as a
-        # file bundle. Only the strict, named final guard may use that layout.
-        from .goldbach_sources import MODULE, submission_sources
+    final_merge = (not single_file and require_theorem and not allow_sorry and forbid_global_simp
+                   and allowed_imports is not None and target_module and MODULE.fullmatch(target_module))
+    if not final_merge and byte_count > MAX_PROOF_BYTES:
+        return GuardResult(False, [f"proof file exceeds {MAX_PROOF_BYTES} bytes (2 MiB)"])
+    if final_merge and byte_count > MAX_SOURCE_FILE_BYTES:
+        # Compile one canonical source, but require that the gateway can actually package it.
+        from .goldbach_sources import submission_sources
 
-        if (single_file or not require_theorem or allow_sorry or not forbid_global_simp
-                or allowed_imports is None or not target_module or not MODULE.fullmatch(target_module)):
-            return GuardResult(False, [f"proof file exceeds {MAX_PROOF_BYTES} bytes (2 MiB)"])
         try:
             submission_sources("lean/" + target_module.replace(".", "/") + ".lean", source, "source")
         except ValueError as exc:

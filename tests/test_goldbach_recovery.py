@@ -200,6 +200,27 @@ def multi_file_host_settings(pg_db):
     return settings
 
 
+def test_unsplittable_legacy_merge_does_not_claim(pg_db, tmp_path, monkeypatch):
+    ident = _GAP["id"]
+    backend = gw.PgGatewayStateBackend(pg_db)
+    backend.save_catalogue({ident: {"gap": _GAP, "root": "root", "problem": "goldbach", "inactive": False}})
+    gateway = gw.Gateway(SimpleNamespace(state=tmp_path, db=pg_db))
+    task = {
+        **gw.contract(_GAP),
+        "account": "Team",
+        "mode": "before_submit",
+        "root": "root",
+        "source": _oversized_merged_source().replace("x" * 65536, "x" * 131072, 1),
+        "backend": "lean",
+        "merge_version": 1,
+    }
+    monkeypatch.setattr(gateway, "policy", lambda _: task)
+    monkeypatch.setattr(gw, "account_env", lambda *_: pytest.fail("unexpected account lookup"))
+    with pytest.raises(gw.GatewayError, match="individual proof node"):
+        gateway.step(ident)
+    assert ident not in backend.read_jobs()
+
+
 @pytest.mark.parametrize("retry_case", ["automatic", "multi-file", "dead-claim", "dead-submit", "saved-receipt"])
 def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db, tmp_path, monkeypatch, retry_case, request):
     """远端接受上传后网络超时，重启后按官方状态对账成 accepted，全程只 claim/submit 一次。
@@ -288,7 +309,7 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
                 changes = [row.split("\t") for row in diff.splitlines()]
                 paths = [path for status, path in changes if status == "A"]
                 assert len(paths) == len(changes)
-                assert paths == sorted(paths) and 2 <= len(paths) <= 64
+                assert paths == sorted(paths) and len(paths) == 34
                 target = _GAP["file"]
                 assert target in paths
                 assert stale_path not in paths and not (repo / stale_path).exists()
@@ -299,9 +320,9 @@ def test_gateway_submit_timeout_after_remote_accept_reconciles_to_accepted(pg_db
                     assert _git(repo, "ls-tree", "HEAD", "--", path).startswith("100644 blob ")
                     blob = subprocess.check_output(["git", "show", f"HEAD:{path}"], cwd=repo)
                     assert blob == (repo / path).read_bytes()
-                    assert 0 < len(blob) <= 2 * 1024**2
+                    assert 0 < len(blob) <= 128 * 1024
                     blobs[path] = blob
-                assert 2 * 1024**2 < sum(map(len, blobs.values())) <= 8 * 1024**2
+                assert 2 * 1024**2 < sum(map(len, blobs.values())) <= 16 * 1024**2
                 sources = b"\n".join(blobs.values())
                 for index in range(33):
                     assert sources.count(f"\nnamespace ProofMesh.Node_n{index}\n".encode()) == 1

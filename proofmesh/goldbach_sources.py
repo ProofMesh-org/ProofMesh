@@ -2,11 +2,9 @@
 
 import re
 
-from .goldbach_contract import MODULE
+from .goldbach_contract import MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_SOURCE_FILE_BYTES, MODULE
 from .guard import MAX_PROOF_BYTES, visible_source
 
-MAX_BUNDLE_BYTES = 8 * 1024 * 1024
-MAX_BUNDLE_FILES = 64
 _IDENT = r"[A-Za-z][A-Za-z0-9_]*"
 _TARGET = re.compile(rf"lean/(?P<module>{_IDENT}(?:/{_IDENT})*)\.lean")
 _IMPORTS = re.compile(rf"(?:import {_IDENT}(?:\.{_IDENT})*\n)*")
@@ -76,7 +74,9 @@ def submission_sources(target: str, source: str, submit_format: str) -> dict[str
     if submit_format not in {"lean", "source", "kproof"}:
         raise ValueError("unsupported Goldbach submission format")
     original = source.encode()
-    if len(original) <= MAX_PROOF_BYTES:
+    # KProof is bound to the unmodified source and uses the legacy certificate adapter.
+    limit = MAX_PROOF_BYTES if submit_format == "kproof" else MAX_SOURCE_FILE_BYTES
+    if len(original) <= limit:
         return {target: original}
     if submit_format == "kproof":
         raise ValueError("oversized KProof source cannot be split without invalidating its certificate")
@@ -91,19 +91,19 @@ def submission_sources(target: str, source: str, submit_format: str) -> dict[str
     part = bytearray(imports)
     part_number = 1
     for node in nodes:
-        if len(part) + len(node) > MAX_PROOF_BYTES:
+        if len(part) + len(node) > MAX_SOURCE_FILE_BYTES:
             if part_number == 1 and part == imports:
-                raise ValueError("individual proof node exceeds the Goldbach file size limit")
+                raise ValueError("individual proof node exceeds the Goldbach file size limit (128 KiB including imports)")
             files[f"{prefix}/Part{part_number}.lean"] = bytes(part)
             part = bytearray(f"import {module}.Part{part_number}\n\n".encode())
             part_number += 1
-        if len(part) + len(node) > MAX_PROOF_BYTES:
-            raise ValueError("individual proof node exceeds the Goldbach file size limit")
+        if len(part) + len(node) > MAX_SOURCE_FILE_BYTES:
+            raise ValueError("individual proof node exceeds the Goldbach file size limit (128 KiB including imports)")
         part.extend(node)
     files[f"{prefix}/Part{part_number}.lean"] = bytes(part)
     files[target] = imports + f"import {module}.Part{part_number}\n".encode() + root
-    if len(files[target]) > MAX_PROOF_BYTES:
-        raise ValueError("root proof exceeds the Goldbach file size limit")
+    if len(files[target]) > MAX_SOURCE_FILE_BYTES:
+        raise ValueError("root proof exceeds the Goldbach file size limit (128 KiB including imports)")
     if len(files) > MAX_BUNDLE_FILES or sum(map(len, files.values())) > MAX_BUNDLE_BYTES:
         raise ValueError("Goldbach source bundle exceeds the file count or total byte limit")
     return files

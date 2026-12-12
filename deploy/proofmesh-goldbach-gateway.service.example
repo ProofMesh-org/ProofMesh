@@ -10,6 +10,8 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/proofmesh-goldbach
 # The gateway keeps its state in PostgreSQL; server.env carries PROOFMESH_DATABASE_URL.
 EnvironmentFile=/etc/proofmesh/server.env
+# Set PROOFMESH_GOLDBACH_CLI to the trusted absolute path of goldbach_cli.py.
+# The gateway and CLI use https://www.goldbach.tech unless GOLDBACH_SITE is set.
 EnvironmentFile=/etc/proofmesh/goldbach-gateway.env
 ExecStart=/opt/proofmesh/venv/bin/proofmesh goldbach-gateway run --url ${PROOFMESH_URL} --repo ${GOLDBACH_CHECKOUT} --state /var/lib/proofmesh-goldbach
 Restart=on-failure

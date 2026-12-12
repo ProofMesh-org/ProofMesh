@@ -49,7 +49,7 @@ from .import_gap import NoRedirect, public_gap
 from .local_config import StaleSetting
 
 UPSTREAM = "https://github.com/CGandGameEngineLearner/goldbach-proofs.git"
-SITE = "https://www.movan.tech/goldbach"
+SITE = os.environ.get("GOLDBACH_SITE", "https://www.goldbach.tech").rstrip("/")
 API = "/api/admin/goldbach"
 CLOSED_LEASE = {"accepted", "expired", "released"}
 TERMINAL = CLOSED_LEASE | {"error"}
@@ -429,6 +429,19 @@ def _prepare_submission_tree(repo, target, sources, *, pending):
 
 def official(repo, args, env=None, *, certificate=None):
     try:
+        env = dict(os.environ if env is None else env)
+        env.setdefault("GOLDBACH_SITE", SITE)
+        cli = os.environ.get("PROOFMESH_GOLDBACH_CLI")
+        if cli:
+            if not Path(cli).is_absolute() or not Path(cli).is_file():
+                raise GatewayError("PROOFMESH_GOLDBACH_CLI must point to an absolute standalone CLI path")
+            if certificate is not None:
+                raise GatewayError("standalone Goldbach CLI requires source submission")
+            # The standalone script imports its sibling package, not the task checkout.
+            if args[0] == "submit":
+                args = [arg for arg in args if arg != "--no-kproof"]
+            return command(repo, [sys.executable, "-E", "-s", cli, *args], env,
+                           label="Goldbach CLI", action=args[0])
         launcher = ["tools/goldbach.py"]
         label = None
         if certificate:
@@ -1375,14 +1388,12 @@ class Gateway:
             )
         return True
 
-    def submit(self, ident, job, task, entry, repo, env, *, registered=False):
+    def submit(self, ident, job, task, entry, repo, env, *, registered=False, sources=None):
         account = job["account"]
         submit_format = task.get("submit_format", "source")
         target = entry["gap"]["file"]
-        try:
-            sources = submission_sources(target, task["source"], submit_format)
-        except ValueError as exc:
-            raise GatewayError(str(exc)) from exc
+        if sources is None:
+            sources = self._submission_sources(task, entry)
         rejected_format = job.get("submit_format", "source")
         pending = job["state"] == "submitting"
         if pending and (task["merge_version"] != job["version"]
@@ -1645,6 +1656,13 @@ class Gateway:
             now=time.time() if now is None else now,
         )
 
+    @staticmethod
+    def _submission_sources(task, entry):
+        try:
+            return submission_sources(entry["gap"]["file"], task["source"], task.get("submit_format", "source"))
+        except ValueError as exc:
+            raise GatewayError(str(exc)) from exc
+
     def step(self, ident):
         job = self.jobs.get(ident, {})
         state = job.get("state")
@@ -1717,6 +1735,8 @@ class Gateway:
                 }
             else:
                 job = {**job, "state": "claimed"}
+        # Do not consume a Desk lease for a legacy merge that cannot be split.
+        sources = self._submission_sources(task, entry) if task["source"] else None
         if not job or state == "expired":
             # Journal the new checkout before claiming. A restart must never reuse an expired lease.
             attempt = job.get("attempt", 0) + 1 if state == "expired" else 0
@@ -1738,7 +1758,7 @@ class Gateway:
             env = account_env(self.args.repo, account)
             repo = self.checkout(self.checkout_path(ident))
         if self.ensure_lease(ident, job, entry, repo, env) and task["source"]:
-            self.submit(ident, job, task, entry, repo, env, registered=registered)
+            self.submit(ident, job, task, entry, repo, env, registered=registered, sources=sources)
 
     def cycle(self):
         cycle_started = time.monotonic()
