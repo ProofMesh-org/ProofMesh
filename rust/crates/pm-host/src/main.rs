@@ -8,6 +8,8 @@ mod archive_capacity_cli;
 mod background;
 mod checkpoint_sink;
 mod config;
+#[cfg(unix)]
+mod dispatch_cli;
 mod fallback;
 mod migrate_cli;
 #[cfg(unix)]
@@ -65,6 +67,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 async fn run_async() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1);
     let mut args = args.peekable();
+    #[cfg(unix)]
+    if args.peek().is_some_and(|arg| arg == "--dispatch-goldbach") {
+        args.next();
+        return dispatch_cli::run(args.collect()).await;
+    }
     #[cfg(unix)]
     if args.peek().is_some_and(|arg| arg == "--sync-goldbach") {
         args.next();

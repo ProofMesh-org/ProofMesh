@@ -299,7 +299,7 @@ impl Plan<'_> {
     }
 }
 
-fn frozen_contract(gap: &Value) -> Result<PublicGap, DataError> {
+pub(crate) fn frozen_contract(gap: &Value) -> Result<PublicGap, DataError> {
     // Only comment-free contracts can currently be reproduced here.
     let mut contract = public_gap(gap).map_err(|_| invalid())?;
     let file = format!("lean/{}.lean", contract.module_name.replace('.', "/"));
@@ -316,7 +316,7 @@ fn frozen_contract(gap: &Value) -> Result<PublicGap, DataError> {
 }
 
 // Confirm the frozen Host identity in one query and hold it until commit.
-async fn check_host(
+pub(crate) async fn check_host(
     db: &mut PgConnection,
     mut checks: BTreeMap<String, (String, PublicGap)>,
 ) -> Result<(), DataError> {

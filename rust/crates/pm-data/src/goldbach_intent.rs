@@ -221,15 +221,38 @@ pub async fn reserve_attempt(
     expected_outbox: i64,
     now: f64,
 ) -> Result<Option<i64>, DataError> {
+    let mut tx = pool.begin_read_write().await?;
+    super::goldbach_receipt::isolate_schema(&mut tx).await?;
+    let result = reserve_locked(
+        &mut tx,
+        intent,
+        account,
+        expected_jobs,
+        expected_outbox,
+        now,
+        true,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+async fn reserve_locked(
+    tx: &mut sqlx::PgConnection,
+    intent: SubmissionIntent<'_>,
+    account: &str,
+    expected_jobs: i64,
+    expected_outbox: i64,
+    now: f64,
+    apply: bool,
+) -> Result<Option<i64>, DataError> {
     let identity = intent.identity(now)?;
     if expected_jobs < 1 || expected_outbox < 1 || account.trim().is_empty() {
         return Err(invalid());
     }
     let key = &identity.idempotency_key;
-    let mut tx = pool.begin_read_write().await?;
-    super::goldbach_receipt::isolate_schema(&mut tx).await?;
-    let (jobs, j) = super::goldbach_receipt::load(&mut tx, "goldbach_gateway_jobs", true).await?;
-    let (mut doc, o) = super::goldbach_receipt::load(&mut tx, OUTBOX, true).await?;
+    let (jobs, j) = super::goldbach_receipt::load(&mut *tx, "goldbach_gateway_jobs", true).await?;
+    let (mut doc, o) = super::goldbach_receipt::load(&mut *tx, OUTBOX, true).await?;
     if (j, o) != (expected_jobs, expected_outbox) || doc["schema_version"] != 1 {
         return Err(invalid());
     }
@@ -292,6 +315,9 @@ pub async fn reserve_attempt(
         .as_u64()
         .and_then(|n| n.checked_add(1))
         .ok_or_else(invalid)?;
+    if !apply {
+        return Ok(Some(o));
+    }
     let entry = &mut doc["entries"][key];
     entry["state"] = json!("DISPATCHING");
     entry["attempts"] = json!(attempts + 1);
@@ -303,6 +329,216 @@ pub async fn reserve_attempt(
     doc["stats"]["dispatched"] = json!(count);
     let version=sqlx::query_scalar("UPDATE runtime_settings SET value=$1,version=version+1 WHERE name=$2 AND version=$3 RETURNING version")
        .bind(doc.to_string()).bind(OUTBOX).bind(o).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
-    tx.commit().await?;
     Ok(Some(version))
+}
+
+/// Single-schema sender session. Closing rather than returning the connection
+/// to the pool releases the session-level advisory lock even on cancellation.
+pub struct Sender(sqlx::pool::PoolConnection<sqlx::Postgres>);
+
+#[derive(PartialEq, Eq)]
+pub struct PreparedSource {
+    pub task: String,
+    pub account: String,
+    pub head: String,
+    pub model: String,
+    pub harness: String,
+    pub target: String,
+    pub source: String,
+    pub gap: Value,
+    pub attempt: u64,
+    version: i32,
+    policy_versions: [i64; 4],
+    jobs: i64,
+    outbox: i64,
+}
+impl PreparedSource {
+    pub fn key(&self) -> Result<String, DataError> {
+        Ok(self.intent(&self.digest()).identity(0.)?.idempotency_key)
+    }
+    fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(self.source.as_bytes()))
+    }
+    fn intent<'a>(&'a self, hash: &'a str) -> SubmissionIntent<'a> {
+        SubmissionIntent {
+            task_id: &self.task,
+            merge_version: self.version,
+            head: &self.head,
+            submit_format: "source",
+            source_sha256: hash,
+            kproof_sha256: None,
+        }
+    }
+}
+impl Sender {
+    pub async fn acquire(pool: &PgPoolHandle) -> Result<Self, DataError> {
+        let mut db = pool.pool().acquire().await?;
+        db.close_on_drop();
+        let locked: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_lock(hashtext('pm_goldbach_sender'),hashtext(current_schema()))",
+        ).fetch_one(&mut *db).await?;
+        if !locked {
+            return Err(invalid());
+        }
+        Ok(Self(db))
+    }
+    /// Double-check the exact source and all settings under locks. No CLI or
+    /// checkout access occurs inside this transaction.
+    pub async fn prepare(&mut self, id: &str) -> Result<PreparedSource, DataError> {
+        use sqlx::Acquire;
+        let mut tx = self.0.begin().await?;
+        let source = approved_source(&mut tx, id).await?;
+        let now = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
+            .fetch_one(&mut *tx)
+            .await?;
+        reserve_locked(
+            &mut tx,
+            source.intent(&source.digest()),
+            &source.account,
+            source.jobs,
+            source.outbox,
+            now,
+            false,
+        )
+        .await?
+        .ok_or_else(invalid)?;
+        tx.commit().await?;
+        Ok(source)
+    }
+    pub async fn reserve(
+        &mut self,
+        prepared: &PreparedSource,
+        now: f64,
+    ) -> Result<Option<i64>, DataError> {
+        use sqlx::Acquire;
+        let mut tx = self.0.begin().await?;
+        let fresh = approved_source(&mut tx, &prepared.task).await?;
+        if fresh != *prepared {
+            return Err(invalid());
+        }
+        let result = reserve_locked(
+            &mut tx,
+            fresh.intent(&fresh.digest()),
+            &fresh.account,
+            fresh.jobs,
+            fresh.outbox,
+            now,
+            true,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+async fn approved_source(
+    db: &mut sqlx::PgConnection,
+    id: &str,
+) -> Result<PreparedSource, DataError> {
+    use crate::{
+        goldbach_receipt::{isolate_schema, load},
+        goldbach_sync::catalogue_cache::{check_host, frozen_contract},
+    };
+    isolate_schema(db).await?;
+    // Avoid waiting on a writer holding a task while updating settings.
+    sqlx::query("SET LOCAL lock_timeout = '500ms'")
+        .execute(&mut *db)
+        .await?;
+    let setting = |v: Value| v.as_str().map(str::to_owned).ok_or_else(invalid);
+    let (account, account_version) = load(db, "goldbach_account", true).await?;
+    let account = setting(account)?;
+    let (mode, mode_version) = load(db, "goldbach_claim_mode", true).await?;
+    let mode = setting(mode)?;
+    let (format, format_version) = load(db, "goldbach_submit_format", true).await?;
+    let format = setting(format)?;
+    if !matches!(mode.as_str(), "before_submit" | "on_progress")
+        || format != "source"
+        || account.trim().is_empty()
+    {
+        return Err(invalid());
+    }
+    let (catalogue, catalogue_version) = load(db, "goldbach_gateway_catalogue", true).await?;
+    let (jobs, j) = load(db, "goldbach_gateway_jobs", true).await?;
+    let o = sqlx::query_scalar("SELECT version FROM runtime_settings WHERE name=$1 FOR UPDATE")
+        .bind(OUTBOX)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or_else(invalid)?;
+    let job = &jobs["jobs"][id];
+    let entry = &catalogue["catalogue"][id];
+    let field = |k: &str| {
+        job[k]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 200
+                    && !s.starts_with('-')
+                    && s.bytes().all(|b| b.is_ascii_graphic())
+            })
+            .map(str::to_owned)
+            .ok_or_else(invalid)
+    };
+    let root = field("root")?;
+    if !field("account")?.eq_ignore_ascii_case(&account)
+        || job["state"] != "submitting"
+        || job["submit_format"] != "source"
+        || job["submission_id"] != ""
+        || entry["root"] != root
+        || entry["inactive"] != false
+        || ["refresh_failed", "claims_only_pause"]
+            .iter()
+            .any(|k| entry.get(*k).is_some_and(|v| v != false))
+        || entry["problem"] != "goldbach"
+    {
+        return Err(invalid());
+    }
+    let gap = entry["gap"].clone();
+    let contract = frozen_contract(&gap)?;
+    use pm_domain::goldbach_sync::ExternalState;
+    if contract.task_id != id || !matches!(ExternalState::parse(&gap), Some(ExternalState::Open)) {
+        return Err(invalid());
+    }
+    check_host(db, [(id.to_owned(), (root.clone(), contract))].into()).await?;
+    let (version, source): (i32, String) = sqlx::query_as(
+        "SELECT merge_version,merged_source FROM tasks
+        WHERE task_id=$1 AND dispatch_enabled=1 AND status='PREFLIGHT_PASSED'
+          AND octet_length(merged_source) BETWEEN 1 AND 16777216
+          AND jsonb_typeof(tags::jsonb)='array' AND NOT (tags::jsonb ? $3)
+          AND (SELECT backend='docker' AND ok=1 AND guard_ok=1 AND compiler_checked=1
+                 FROM verifications WHERE node_id=$2 AND tier='L2'
+                 ORDER BY run_id DESC LIMIT 1 FOR SHARE)",
+    )
+    .bind(id)
+    .bind(&root)
+    .bind(pm_domain::CATALOGUE_PAUSE_TAG)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(invalid)?;
+    let plan = PreparedSource {
+        task: id.into(),
+        source,
+        account,
+        head: field("head")?,
+        model: field("model")?,
+        harness: field("harness")?,
+        target: gap["file"].as_str().ok_or_else(invalid)?.to_owned(),
+        gap,
+        attempt: match job.get("attempt") {
+            None => 0,
+            Some(n) => n.as_u64().ok_or_else(invalid)?,
+        },
+        version,
+        policy_versions: [
+            account_version,
+            mode_version,
+            format_version,
+            catalogue_version,
+        ],
+        jobs: j,
+        outbox: o,
+    };
+    if plan.policy_versions.iter().any(|version| *version < 1) {
+        return Err(invalid());
+    }
+    Ok(plan)
 }

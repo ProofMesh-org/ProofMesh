@@ -104,28 +104,12 @@ pub(super) async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(unix)]
-fn read_evidence(cli: &std::path::Path, checkout: &std::path::Path) -> Option<(Value, Value)> {
-    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
-    let git = checkout.join(".git");
-    if !git.symlink_metadata().ok()?.is_dir() {
-        return None;
-    }
-    let path = git.join("goldbach-lease.json");
+pub(super) fn read_evidence(
+    cli: &std::path::Path,
+    checkout: &std::path::Path,
+) -> Option<(Value, Value)> {
     let marker = || -> Option<Value> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            .ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > LIMIT {
-            return None;
-        }
-        let lease: Value = serde_json::from_slice(&bytes).ok()?;
+        let lease = pm_host::gateway_dispatch::lease(checkout)?;
         let requested = lease.get("requested")?.as_object()?;
         Some(
             serde_json::json!({"head":requested.get("head"),"uploaded":requested.get("uploaded"),"submission_id":requested.get("submission_id")}),
@@ -140,7 +124,7 @@ fn read_evidence(cli: &std::path::Path, checkout: &std::path::Path) -> Option<(V
     Some((status, requested))
 }
 
-fn report(result: Recovery, apply: bool) -> Result<(), Box<dyn Error>> {
+pub(super) fn report(result: Recovery, apply: bool) -> Result<(), Box<dyn Error>> {
     let state = match result {
         Recovery::Recorded if apply => "recorded",
         Recovery::Recorded => "would_record",

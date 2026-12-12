@@ -1,4 +1,4 @@
-//! Read-only Goldbach status evidence for local upload recovery.
+//! Goldbach status evidence and bounded command execution.
 //! The operator supplies a trusted executable and its working directory. Neither
 //! is discovered from a checkout, environment variable, or remote request.
 
@@ -115,7 +115,7 @@ pub(crate) fn read_catalogue(executable: &Path, site: &str) -> Result<Value, Sta
     serde_json::from_slice(&bytes).map_err(|_| StatusError::InvalidJson)
 }
 
-fn read_command(
+pub(crate) fn read_command(
     executable: &Path,
     directory: &Path,
     timeout: Duration,
