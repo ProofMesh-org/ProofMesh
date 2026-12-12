@@ -15,6 +15,8 @@ mod fallback;
 mod middleware;
 mod routes;
 mod service;
+mod traffic;
+pub use traffic::{TrafficConfig, TrafficMode};
 
 pub use error::ApiError;
 pub use extract::{
@@ -204,6 +206,7 @@ pub struct AppState {
     mcp: Option<Arc<dyn McpControlService>>,
     planner: Option<Arc<dyn PlannerControlService>>,
     settings: Option<Arc<dyn SettingsControlService>>,
+    traffic: Arc<traffic::Traffic>,
     telemetry: Arc<RouterTelemetry>,
     fallback: Option<Arc<dyn FallbackHandler>>,
     routes: BTreeSet<RouteGroup>,
@@ -215,6 +218,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn with_traffic(mut self, config: TrafficConfig) -> Self {
+        self.traffic = Arc::new(traffic::Traffic::new(config));
+        self
+    }
+
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
@@ -226,6 +234,7 @@ impl AppState {
             mcp: None,
             planner: None,
             settings: None,
+            traffic: Arc::new(traffic::Traffic::new(TrafficConfig::default())),
             telemetry: Arc::new(RouterTelemetry::new()),
             fallback: None,
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),
@@ -1631,6 +1640,123 @@ mod tests {
         let (status, _, body) = call(app, request("/api/site-notices?unread=invalid")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json(&body)["error"], "unread must be 0 or 1");
+    }
+
+    #[tokio::test]
+    async fn task_validators_follow_authorization_and_view() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+        for path in ["/api/tasks", "/api/tasks/T-1"] {
+            let (_, headers, body) = call(app.clone(), request_with_token(path, "member")).await;
+            assert_eq!(headers[header::ETAG], weak_etag(&body));
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+            let mut repeat = request_with_token(path, "member");
+            repeat
+                .headers_mut()
+                .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
+            let (status, _, body) = call(app.clone(), repeat).await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED);
+            assert!(body.is_empty());
+            let mut anonymous = request(path);
+            anonymous
+                .headers_mut()
+                .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
+            assert_eq!(
+                call(app.clone(), anonymous).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            let mut other = request_with_token("/api/tasks/T-2", "member");
+            other
+                .headers_mut()
+                .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
+            assert_eq!(call(app.clone(), other).await.0, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn head_leaves_the_full_daily_body_budget_for_get() {
+        let get = || request_with_token("/api/tasks", "member");
+        let state = state_with(&[RouteGroup::Tasks]);
+        let (status, _, body) = call(build_router(state.clone()), get()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        let app = build_router(state.with_traffic(TrafficConfig {
+            mode: TrafficMode::Enforce,
+            daily_bytes: body.len() as u64,
+            ..Default::default()
+        }));
+        let mut head = get();
+        *head.method_mut() = axum::http::Method::HEAD;
+        let (status, _, empty) = call(app.clone(), head).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(empty.is_empty());
+        assert_eq!(call(app.clone(), get()).await.0, StatusCode::OK);
+        assert_eq!(call(app, get()).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn query_budget_is_shared_by_member_and_slot_but_never_by_writes() {
+        for mode in [TrafficMode::Observe, TrafficMode::Enforce, TrafficMode::Off] {
+            let app = build_router(
+                state_with(&RouteGroup::ALL)
+                    .with_mcp_service(Some(Arc::new(StubMcp {
+                        scoped_forward: false,
+                    })))
+                    .with_metrics_service(Some(Arc::new(StubMetrics)))
+                    .with_traffic(TrafficConfig {
+                        mode,
+                        requests_per_sec: 1,
+                        ..Default::default()
+                    }),
+            );
+            let task = "/api/tasks/T-1";
+            let (status, _, body) = call(app.clone(), request_with_token(task, "member")).await;
+            assert_eq!(status, StatusCode::OK);
+            let tool = |name: &str| {
+                post_json(
+                    "/mcp",
+                    Some("pm_inst_slot1"),
+                    json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name}}),
+                )
+            };
+            let (status, headers, result) = call(app.clone(), tool("get_task_overview")).await;
+            if mode == TrafficMode::Enforce {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                assert!(header_text(&headers, "retry-after").parse::<u64>().unwrap() > 0);
+                assert_eq!(json(&result)["error"], "query rate limit exceeded");
+            } else {
+                assert_eq!(status, StatusCode::OK);
+            }
+            for name in [
+                "claim_node",
+                "submit_proof",
+                "renew_lease",
+                "get_verification_job",
+            ] {
+                assert_eq!(call(app.clone(), tool(name)).await.0, StatusCode::OK);
+            }
+            assert_eq!(
+                call(app.clone(), request_with_token(task, "admin")).await.0,
+                StatusCode::OK
+            );
+            let (_, _, metrics) = call(app, request_with_token("/metrics", "admin")).await;
+            let metrics = String::from_utf8(metrics).unwrap();
+            if mode == TrafficMode::Off {
+                assert!(!metrics.contains("proofmesh_query_"));
+                continue;
+            }
+            let detail = r#"{kind="member",member="Ada",route="task_overview"}"#;
+            let mcp = r#"{kind="member",member="Ada",route="mcp_get_task_overview"}"#;
+            assert!(metrics.contains(&format!(
+                "proofmesh_query_body_bytes_total{detail} {}",
+                body.len()
+            )));
+            assert!(metrics.contains(&format!("proofmesh_query_over_limit_total{mcp} 1")));
+            assert!(metrics.contains(&format!(
+                "proofmesh_query_rejected_total{mcp} {}",
+                u8::from(mode == TrafficMode::Enforce)
+            )));
+            assert!(!metrics.contains("pm_inst_slot1"));
+        }
     }
 
     #[tokio::test]

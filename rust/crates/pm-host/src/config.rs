@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use pm_domain::{RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME};
-use pm_router::RouteGroup;
+use pm_router::{RouteGroup, TrafficConfig, TrafficMode};
 use pm_service::auth::{StaticMember, StaticTokenConfig};
 use pm_service::live::tiers::{canonical_model_name, TierRules};
 use serde_json::Value;
@@ -58,6 +58,7 @@ pub struct HostConfig {
     pub trust_proxy_hops: usize,
     pub routes: BTreeSet<RouteGroup>,
     pub timeout: Duration,
+    pub traffic: TrafficConfig,
     /// Router deadline for forwarded requests; `None` means no router deadline.
     pub fallback_timeout: Option<Duration>,
     pub public_live_cache: Duration,
@@ -445,6 +446,7 @@ impl HostConfig {
             trust_proxy_hops,
             routes,
             timeout: Duration::from_secs(timeout_secs),
+            traffic: traffic_config(&lookup)?,
             fallback_timeout,
             public_live_cache: Duration::from_secs_f64(public_live_cache_secs),
             l1_sandbox,
@@ -493,6 +495,48 @@ impl HostConfig {
             planner_can_create_tasks,
         })
     }
+}
+
+fn traffic_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<TrafficConfig, String> {
+    let defaults = TrafficConfig::default();
+    let mode = match lookup("PROOFMESH_TRAFFIC_MODE").as_deref().map(str::trim) {
+        None | Some("observe") => TrafficMode::Observe,
+        Some("off") => TrafficMode::Off,
+        Some("enforce") => TrafficMode::Enforce,
+        _ => return Err("PROOFMESH_TRAFFIC_MODE must be off, observe or enforce".into()),
+    };
+    let positive = |key: &str, default: u32| -> Result<u32, String> {
+        let Some(raw) = lookup(key) else {
+            return Ok(default);
+        };
+        raw.trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("{key} must be a positive integer"))
+    };
+    let daily_bytes = lookup("PROOFMESH_TRAFFIC_DAILY_BYTES")
+        .map(|raw| raw.trim().parse::<u64>())
+        .transpose()
+        .map_err(|_| "PROOFMESH_TRAFFIC_DAILY_BYTES must be a non-negative integer")?
+        .unwrap_or(0);
+    Ok(TrafficConfig {
+        mode,
+        member_bytes_per_sec: positive(
+            "PROOFMESH_TRAFFIC_MEMBER_BPS",
+            defaults.member_bytes_per_sec,
+        )?,
+        global_bytes_per_sec: positive(
+            "PROOFMESH_TRAFFIC_GLOBAL_BPS",
+            defaults.global_bytes_per_sec,
+        )?,
+        requests_per_sec: positive(
+            "PROOFMESH_TRAFFIC_REQUEST_UNITS_PER_SEC",
+            defaults.requests_per_sec,
+        )?,
+        burst_seconds: positive("PROOFMESH_TRAFFIC_BURST_SECONDS", defaults.burst_seconds)?,
+        daily_bytes,
+    })
 }
 
 pub(crate) fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
@@ -949,5 +993,31 @@ pub(crate) fn token_config(config: &HostConfig) -> StaticTokenConfig {
         public_dashboard: config.public_dashboard,
         github_login: config.github_login,
         github_enforced: config.github_enforced,
+    }
+}
+
+#[cfg(test)]
+mod traffic_tests {
+    use super::*;
+
+    #[test]
+    fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
+        assert_eq!(traffic_config(&|_| None).unwrap(), TrafficConfig::default());
+        for (key, value) in [
+            ("PROOFMESH_TRAFFIC_MODE", "enabled"),
+            ("PROOFMESH_TRAFFIC_GLOBAL_BPS", "0"),
+            ("PROOFMESH_TRAFFIC_DAILY_BYTES", "-1"),
+            ("PROOFMESH_TRAFFIC_BURST_SECONDS", "0"),
+        ] {
+            assert!(traffic_config(&|name| (key == name).then(|| value.into())).is_err());
+        }
+        let config = traffic_config(&|key| match key {
+            "PROOFMESH_TRAFFIC_MODE" => Some("enforce".into()),
+            "PROOFMESH_TRAFFIC_MEMBER_BPS" => Some("512".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.mode, TrafficMode::Enforce);
+        assert_eq!(config.member_bytes_per_sec, 512);
     }
 }
