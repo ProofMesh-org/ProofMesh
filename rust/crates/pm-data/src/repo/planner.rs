@@ -205,6 +205,43 @@ fn decode_str_list(raw: &str) -> Result<Vec<String>, DomainError> {
         .map_err(|e| DomainError::Internal(format!("invalid JSON string array: {e}")))
 }
 
+// Lock all target nodes (or the proposal) before tasks. FOR SHARE allows
+// concurrent writes on unrelated nodes but conflicts with membership updates.
+// Read the policy under this lock, including after waiting for a revocation.
+async fn authorize_locked_targets(
+    tx: &mut PgConnection,
+    actor: &PlannerActor,
+    targets: &[sqlx::postgres::PgRow],
+) -> Result<(), DomainError> {
+    let mut task_ids = targets
+        .iter()
+        .map(|row| row.try_get::<String, _>("task_id"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlx)?;
+    task_ids.sort();
+    task_ids.dedup();
+    let tasks = sqlx::query(
+        "SELECT owner_planner, co_planners FROM tasks
+         WHERE task_id = ANY($1) ORDER BY task_id FOR SHARE",
+    )
+    .bind(&task_ids)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    if tasks.len() != task_ids.len() {
+        return Err(DomainError::NotFound(
+            "missing task for planner write".into(),
+        ));
+    }
+    for task in tasks {
+        let owner: Option<String> = task.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_raw: String = task.try_get("co_planners").map_err(map_sqlx)?;
+        let co_planners = decode_str_list(&co_raw)?;
+        check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
+    }
+    Ok(())
+}
+
 fn decode_task_metadata(r: &sqlx::postgres::PgRow) -> Result<TaskPolicyMetadata, DomainError> {
     let co_raw: String = r.try_get("co_planners").map_err(map_sqlx)?;
     let tags_raw: String = r.try_get("tags").map_err(map_sqlx)?;
@@ -462,8 +499,8 @@ impl PlannerWriteRepository for PgRepositories {
             .await
             .map_err(DataError::into_domain)?;
         let row = sqlx::query(
-            "SELECT t.owner_planner, t.co_planners \
-             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
+            "SELECT n.task_id \
+             FROM nodes n \
              WHERE n.node_id = $1 FOR UPDATE OF n",
         )
         .bind(node_id)
@@ -473,10 +510,7 @@ impl PlannerWriteRepository for PgRepositories {
         let Some(row) = row else {
             return Err(DomainError::NotFound(node_id.to_string()));
         };
-        let owner: Option<String> = row.try_get("owner_planner").map_err(map_sqlx)?;
-        let co_raw: String = row.try_get("co_planners").map_err(map_sqlx)?;
-        let co_planners = decode_str_list(&co_raw)?;
-        check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
+        authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
         sqlx::query("UPDATE nodes SET planner_guidance = $1 WHERE node_id = $2")
             .bind(guidance)
@@ -501,8 +535,8 @@ impl PlannerWriteRepository for PgRepositories {
             .await
             .map_err(DataError::into_domain)?;
         let row = sqlx::query(
-            "SELECT n.difficulty, n.min_tier, n.preferred_tier, t.owner_planner, t.co_planners \
-             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
+            "SELECT n.difficulty, n.min_tier, n.preferred_tier, n.task_id \
+             FROM nodes n \
              WHERE n.node_id = $1 FOR UPDATE OF n",
         )
         .bind(&params.node_id)
@@ -512,10 +546,7 @@ impl PlannerWriteRepository for PgRepositories {
         let Some(row) = row else {
             return Err(DomainError::NotFound(params.node_id.clone()));
         };
-        let owner: Option<String> = row.try_get("owner_planner").map_err(map_sqlx)?;
-        let co_raw: String = row.try_get("co_planners").map_err(map_sqlx)?;
-        let co_planners = decode_str_list(&co_raw)?;
-        check_can_manage_task(&params.actor, owner.as_deref(), &co_planners, false)?;
+        authorize_locked_targets(&mut tx, &params.actor, std::slice::from_ref(&row)).await?;
 
         let current_diff: String = row.try_get("difficulty").map_err(map_sqlx)?;
         let current_min: Option<String> = row.try_get("min_tier").map_err(map_sqlx)?;
@@ -565,8 +596,8 @@ impl PlannerWriteRepository for PgRepositories {
         sorted_ids.sort();
         sorted_ids.dedup();
         let rows = sqlx::query(
-            "SELECT n.node_id, n.status, n.lease_epoch, t.owner_planner, t.co_planners \
-             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
+            "SELECT n.node_id, n.status, n.lease_epoch, n.task_id \
+             FROM nodes n \
              WHERE n.node_id = ANY($1) ORDER BY n.node_id ASC FOR UPDATE OF n",
         )
         .bind(&sorted_ids)
@@ -579,13 +610,7 @@ impl PlannerWriteRepository for PgRepositories {
             ));
         }
 
-        // Verify ownership for every locked node before mutating any row.
-        for r in &rows {
-            let owner: Option<String> = r.try_get("owner_planner").map_err(map_sqlx)?;
-            let co_raw: String = r.try_get("co_planners").map_err(map_sqlx)?;
-            let co_planners = decode_str_list(&co_raw)?;
-            check_can_manage_task(&params.actor, owner.as_deref(), &co_planners, false)?;
-        }
+        authorize_locked_targets(&mut tx, &params.actor, &rows).await?;
 
         let mut released = Vec::new();
         let paused_flag = if params.paused { 1_i32 } else { 0_i32 };
@@ -659,8 +684,8 @@ impl PlannerWriteRepository for PgRepositories {
             .await
             .map_err(DataError::into_domain)?;
         let row = sqlx::query(
-            "SELECT n.status, n.lease_epoch, t.owner_planner, t.co_planners \
-             FROM nodes n JOIN tasks t ON t.task_id = n.task_id \
+            "SELECT n.status, n.lease_epoch, n.task_id \
+             FROM nodes n \
              WHERE n.node_id = $1 FOR UPDATE OF n",
         )
         .bind(node_id)
@@ -670,10 +695,7 @@ impl PlannerWriteRepository for PgRepositories {
         let Some(row) = row else {
             return Err(DomainError::NotFound(node_id.to_string()));
         };
-        let owner: Option<String> = row.try_get("owner_planner").map_err(map_sqlx)?;
-        let co_raw: String = row.try_get("co_planners").map_err(map_sqlx)?;
-        let co_planners = decode_str_list(&co_raw)?;
-        check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
+        authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
         let status: String = row.try_get("status").map_err(map_sqlx)?;
         if status != "LEASED" {
@@ -720,9 +742,8 @@ impl PlannerWriteRepository for PgRepositories {
             .await
             .map_err(DataError::into_domain)?;
         let row = sqlx::query(
-            "SELECT p.proposal_id, p.task_id, p.target_node_id, p.status, \
-                    t.owner_planner, t.co_planners \
-             FROM replan_proposals p JOIN tasks t ON t.task_id = p.task_id \
+            "SELECT p.proposal_id, p.task_id, p.target_node_id, p.status \
+             FROM replan_proposals p \
              WHERE p.proposal_id = $1 FOR UPDATE OF p",
         )
         .bind(proposal_id)
@@ -732,10 +753,7 @@ impl PlannerWriteRepository for PgRepositories {
         let Some(row) = row else {
             return Err(DomainError::NotFound(proposal_id.to_string()));
         };
-        let owner: Option<String> = row.try_get("owner_planner").map_err(map_sqlx)?;
-        let co_raw: String = row.try_get("co_planners").map_err(map_sqlx)?;
-        let co_planners = decode_str_list(&co_raw)?;
-        check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
+        authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
         let status: String = row.try_get("status").map_err(map_sqlx)?;
         if status != "PENDING" {

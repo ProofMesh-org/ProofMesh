@@ -14,6 +14,48 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+// Hold an uncommitted revocation until PostgreSQL confirms the writer is
+// waiting for it. A plain join would still see Bob's old authorization.
+async fn assert_revoked<T>(
+    pool: &PgPoolHandle,
+    write: impl std::future::Future<Output = Result<T, DomainError>>,
+) {
+    sqlx::query(r#"UPDATE tasks SET co_planners = '["Bob"]' WHERE task_id = 'L-goldbach-pg-1'"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let mut revoke = pool.begin_read_write().await.unwrap();
+    sqlx::query("UPDATE tasks SET co_planners = '[]' WHERE task_id = 'L-goldbach-pg-1'")
+        .execute(&mut *revoke)
+        .await
+        .unwrap();
+
+    tokio::pin!(write);
+    let blocked = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *revoke)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut write => panic!("planner write bypassed the pending revocation"),
+        result = tokio::time::timeout(Duration::from_secs(4), blocked) => {
+            result.expect("planner write did not wait for the task lock");
+        }
+    }
+    revoke.commit().await.unwrap();
+    assert!(matches!(write.await, Err(DomainError::Forbidden(_))));
+}
+
 async fn exercise_planner_and_settings(config: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let repo = PgRepositories::new(pool.clone());
@@ -322,6 +364,51 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .unwrap();
         tx.commit().await.unwrap();
     }
+    let bob = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("Bob".into()),
+    };
+    assert_revoked(&pool, repo.set_node_guidance(&bob, "root_pg_1", "stale")).await;
+    assert_revoked(
+        &pool,
+        repo.set_node_routing(&SetNodeRoutingDbParams {
+            actor: bob.clone(),
+            node_id: "root_pg_1".into(),
+            difficulty: Some("easy".into()),
+            min_tier: None,
+            preferred_tier: None,
+        }),
+    )
+    .await;
+    assert_revoked(
+        &pool,
+        repo.set_node_dispatch(&SetNodeDispatchDbParams {
+            actor: bob.clone(),
+            node_ids: vec!["root_pg_1".into(), "child_pg_1".into()],
+            paused: true,
+            reason: "stale".into(),
+            category: "HARD_WALL".into(),
+            force_release: true,
+            actor_label: "Bob".into(),
+            now: 2999.0,
+        }),
+    )
+    .await;
+    assert_revoked(
+        &pool,
+        repo.force_release_node(&bob, "root_pg_1", "stale", 2999.0),
+    )
+    .await;
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT planner_guidance='split by parity' AND difficulty='hard' AND status='LEASED'
+          AND NOT EXISTS (SELECT 1 FROM dispatch_events)
+         FROM nodes WHERE node_id='root_pg_1'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(unchanged);
+
     let disp = repo
         .set_node_dispatch(&SetNodeDispatchDbParams {
             actor: alice.clone(),
@@ -363,6 +450,11 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .unwrap();
         tx.commit().await.unwrap();
     }
+    assert_revoked(
+        &pool,
+        repo.reject_replan_proposal(&bob, "prop_pg_1", "Bob", "stale", 3024.0),
+    )
+    .await;
     assert!(matches!(
         repo.reject_replan_proposal(&eve, "prop_pg_1", "Eve", "hijack", 3025.0)
             .await
