@@ -21,6 +21,23 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 - 需要单独授权时使用 `proofmesh-client login --url "$PROOFMESH_URL" --role draft_verifier --token-out ~/.config/proofmesh/verifier.token`。
   受信任的团队验证需要单独的管理员授权、适用的准入策略及匹配的 Worker，不会因全选而启用。
 
+## DEV 预发测试
+
+确认 [Participant v3](../.github/workflows/participant-v3.yml) 的 dev-installer 任务成功后，
+先在 [预发站](https://proofmesh.dwknowledge.cloud) 绑定 GitHub。使用 Python 3.11+ 和 Docker Compose v2。
+以下命令仅安装预发个人 Verifier，去掉末尾的身份参数可打开多选菜单。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.sh | sh -s -- verifier
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.ps1))) verifier
+```
+
+终端显示 DEV 标识。安装目录、Host 凭据、MCP 名称及容器均与正式版隔离。
+预发站的身份授权独立于主站。仅测试个人草稿，不提升到可信验证。
+
 ## Host 发布前核对
 
 启用 GitHub 设备登录，核对 start、poll、account、activate 与多角色授权。配置 verifiers 路由组，
@@ -30,7 +47,7 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 客户端内置 Compose 配置，不依赖单独的静态文件路由。个人镜像由 [v3 流水线](../.github/workflows/participant-v3.yml)
 构建并验收。先合入 Engine 的 dev 分支，待已审核的 `release-tag` 变更进入默认分支 main 自动发布，确认新镜像双架构均可匿名读取，再合入 Client 主分支。
 Rust Host 必须包含本次草稿回执修复。旧版向普通回执写入空 artifact_sha256，Python 任务处理器会将编译结果误判为环境故障。
-Client 发布流水线从公开地址下载并逐一比对制品。通过后再合入 Web 的 dev 分支，主站邀请页会使用独立渠道。
+Client 发布流水线从公开地址下载并逐一比对制品。主站 Web 上线前核对正式渠道，预发 Web 只依赖 DEV 渠道。
 主站成员无需自行构建、配置镜像地址或手填令牌。
 
 ```sh

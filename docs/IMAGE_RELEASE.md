@@ -9,7 +9,22 @@
 
 [Participant v3](../.github/workflows/participant-v3.yml) 在原生 amd64 和 arm64 上复用已发布的
 Lean 4.36 和 Mathlib 层，叠加本次构建的独立 Worker。两种架构都要通过 Rust Host、PostgreSQL、
-Docker Compose 与真实 Lean 的正反例验收。PR 和 dev 推送只执行验收。发布版本随 `deploy/verifier/release-tag` 一同审查。
+Docker Compose 与真实 Lean 的正反例验收。PR 只验收，不能发布。
+
+### DEV 测试通道
+
+Verifier、Worker、打包脚本或此工作流的改动合入 dev 后，流水线自动发布
+`ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-<Engine 完整提交号>`。
+两个架构均用固定 Client 提交生成的测试包执行真实草稿验证。镜像通过匿名双架构索引检查后，
+将已验收的安装包发布到本仓独立分支 `v3-dev-dist`，再逐个比对公开下载。
+测试包绑定同一提交的镜像与预发 Host，详见[测试入口](MEMBER_ONBOARDING.md#dev-预发测试)。
+更新 Client 时在工作流中审查并更新固定提交号，无需跨仓写权限。
+失败可重跑同一提交，已有 DEV 标签只读。旧流水线无法覆盖较新的入口。
+需要回退时提交回退改动，验收后产生新的 DEV 版本。已安装的测试节点需重跑脚本更新。
+
+### 正式通道
+
+发布版本随 `deploy/verifier/release-tag` 一同审查。
 仅当该文件变更进入默认分支 main 时自动请求发布，普通代码合入不触发发布。
 手动重试也限定在默认分支，`version_tag` 必须与文件一致。两种入口均须匹配 Compose 版本，
 通过本次双架构验收且确认标签尚不存在才会发布镜像并

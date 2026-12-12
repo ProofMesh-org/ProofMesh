@@ -11,14 +11,18 @@ on:
       - 'deploy/verifier/**'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'proofmesh/worker.py'
-      - 'proofmesh/verifier*.py'
+      - 'scripts/build_worker.py'
+      - 'proofmesh/**/*.py'
+      - 'rust/crates/pm-service/src/verifier/**'
   push:
     branches: [dev, main]
     paths:
       - 'deploy/verifier/**'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
+      - 'scripts/build_worker.py'
+      - 'proofmesh/**/*.py'
+      - 'rust/crates/pm-service/src/verifier/**'
 permissions:
   contents: read
 concurrency:
@@ -42,6 +46,13 @@ jobs:
           ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
           path: fallback
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
+        with:
+          repository: ProofMesh-org/proofmesh-client
+          ref: f5244e173cbf24299ea1037cee65d0f0c0a19152
+          path: client
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -56,15 +67,35 @@ jobs:
           chmod 644 "$RUNNER_TEMP/worker/worker.pyz"
           docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
+      - name: Exercise the DEV installer against the same candidate
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
+        run: |
+          set -euo pipefail
+          diff -I '^    image:' deploy/verifier/compose.yml client/proofmesh_client/installers/compose.yml
+          (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA")
+          python client/scripts/check_bundle.py client/dist --dev-revision "$GITHUB_SHA"
+          docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" \
+            "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
+          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback --client client/dist/client.pyz
       - uses: actions/upload-artifact@v4
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && runner.arch == 'X64'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && runner.arch == 'X64'
+        with:
+          name: tested-dev-client
+          path: client/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && runner.arch == 'X64'
         with:
           name: tested-worker
           path: ${{ runner.temp }}/worker/worker.pyz
           if-no-files-found: error
 
   release-request:
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: >-
+      github.repository == 'ProofMesh-org/ProofMesh' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/dev') ||
+       (github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+        github.event.repository.default_branch == 'main'))
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.request.outputs.tag }}
@@ -73,12 +104,17 @@ jobs:
         with:
           persist-credentials: false
       - id: request
-        name: Require a reviewed release-tag change or explicit dispatch
+        name: Select an immutable DEV tag or require a reviewed main release
         env:
           BEFORE: ${{ github.event.before }}
           MANUAL_TAG: ${{ inputs.version_tag }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/dev ]]; then
+            echo "tag=participant-v3-dev-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$GITHUB_REF" == refs/heads/main ]]
           tag=$(cat deploy/verifier/release-tag)
           [[ "$tag" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
@@ -107,14 +143,21 @@ jobs:
         with:
           name: tested-worker
           path: worker
-      - name: Require the explicitly requested release version
+      - name: Check the channel and image before registry login
         env:
           REQUESTED_TAG: ${{ needs.release-request.outputs.tag }}
         run: |
           set -euo pipefail
-          [[ "$REQUESTED_TAG" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
-          image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
-          [[ "$image" == "ghcr.io/proofmesh-org/proofmesh-verifier:$REQUESTED_TAG" ]]
+          if [[ "$GITHUB_REF" == refs/heads/dev && "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$REQUESTED_TAG" == "participant-v3-dev-$GITHUB_SHA" ]]
+            image="ghcr.io/proofmesh-org/proofmesh-verifier:$REQUESTED_TAG"
+          else
+            [[ "$GITHUB_REF" == refs/heads/main ]]
+            [[ "$REQUESTED_TAG" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
+            image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
+            [[ "$image" == "ghcr.io/proofmesh-org/proofmesh-verifier:$REQUESTED_TAG" ]]
+          fi
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
           chmod 644 worker/worker.pyz
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -125,17 +168,67 @@ jobs:
       - name: Publish only the new participant channel
         run: |
           set -euo pipefail
-          image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
-          [[ "$image" =~ ^ghcr\.io/proofmesh-org/proofmesh-verifier:participant-v3\.[0-9]+\.[0-9]+$ ]]
-          if docker buildx imagetools inspect "$image" >/dev/null 2>"$RUNNER_TEMP/lookup-error"; then
-            echo "Existing tag left unchanged. Bump the image version for a new release."
-            exit 1
-          fi
-          if ! grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
+          if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>"$RUNNER_TEMP/lookup-error"; then
+            # A retry can finish publishing the same DEV installer after a transient failure.
+            [[ "$GITHUB_REF" == refs/heads/dev ]] || { echo "Release tag already exists"; exit 1; }
+          elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
+            docker buildx build --platform linux/amd64,linux/arm64 --network=none \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=${IMAGE##*:}" \
+              -f deploy/verifier/Dockerfile -t "$IMAGE" --push worker
+          else
             echo "Unable to confirm tag availability. Refusing to publish."
             exit 1
           fi
-          docker buildx build --platform linux/amd64,linux/arm64 --network=none \
-            -f deploy/verifier/Dockerfile -t "$image" --push worker
-          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$image" |
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$IMAGE" |
             jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+
+  dev-installer:
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-dev-client
+          path: dist
+      - name: Publish the tested DEV bundle without changing source branches
+        run: |
+          set -euo pipefail
+          jq -e --arg sha "$GITHUB_SHA" '.channel=="dev" and .engine_commit==$sha' dist/client-bundle.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          parent=()
+          previous=origin/v3-dev-dist
+          if git rev-parse --verify --quiet "$previous"; then
+            prior=$(git show "$previous:client-bundle.json" | jq -er .engine_commit)
+            [[ "$prior" =~ ^[0-9a-f]{40}$ ]]
+            git merge-base --is-ancestor "$prior" "$GITHUB_SHA"
+            parent=(-p "$(git rev-parse "$previous")")
+          fi
+          export GIT_INDEX_FILE="$RUNNER_TEMP/dev.index"
+          git add -f dist
+          tree=$(git write-tree --prefix=dist/)
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m "DEV installer for $GITHUB_SHA")
+          git push origin "$commit:refs/heads/v3-dev-dist"
+      - name: Verify anonymous DEV downloads
+        run: |
+          set -euo pipefail
+          channel=https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist
+          for attempt in {1..21}; do
+            ready=true
+            for file in dist/*; do
+              if ! curl -fsS --max-time 30 "$channel/${file##*/}" | cmp -s - "$file"; then
+                ready=false
+                break
+              fi
+            done
+            if "$ready"; then exit 0; fi
+            sleep 15
+          done
+          exit 1
