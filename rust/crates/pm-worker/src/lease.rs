@@ -1,6 +1,8 @@
 //! Personal draft lease lifecycle. The caller owns I/O and keeps the original
 //! claim request until the Host reply is known. Never retry ambiguous POSTs.
 mod execution;
+#[cfg(target_os = "linux")]
+pub(crate) mod wire;
 use crate::{Error, Registration};
 use pm_domain::ClaimedVerificationJob;
 use serde_json::{json, Value};
@@ -145,6 +147,10 @@ impl Lease {
                 && (result["guard_ok"] != true || result["compiler_checked"] != true))
         {
             return Err(Error::InvalidReply);
+        }
+        if result["failure_stage"] == "wire" && result["execution_class"] == "TRANSPORT" {
+            body["environment_verified"] = json!(false);
+            body["environment_fingerprint"] = Value::Null;
         }
         body["result"] = result;
         self.state = State::Unconfirmed;

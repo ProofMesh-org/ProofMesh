@@ -275,9 +275,11 @@ fn personal_process_registration_to_receipt() {
     for (epoch, expected) in [
         (1, "confirmed"),
         (1, "already_confirmed"),
-        (2, "unconfirmed"),
+        (2, "confirmed"),
+        (2, "already_confirmed"),
+        (3, "unconfirmed"),
     ] {
-        let daemon = expected == "confirmed";
+        let daemon = epoch == 1 && expected == "confirmed";
         let mut c = command(!daemon);
         let mut child = c
             .stdout(std::process::Stdio::piped())
@@ -365,10 +367,27 @@ fn personal_process_registration_to_receipt() {
                         ..Default::default()
                     });
                     job["lease_ttl"] = json!(90);
+                    if epoch == 2 {
+                        job["required_modules"] = json!([null]);
+                    }
                     reply(conn, 200, json!({"job":job}));
                 }
                 "/api/verifiers/jobs/sample/complete" => {
                     assert_eq!(body["lease_epoch"], epoch);
+                    if epoch == 2 {
+                        assert_eq!(body["result"]["ok"], false);
+                        assert_eq!(body["result"]["compiler_checked"], false);
+                        assert_eq!(body["result"]["execution_class"], "TRANSPORT");
+                        assert_eq!(body["result"]["retryable"], true);
+                        assert_eq!(body["result"]["counts_toward_job_outcome"], false);
+                        assert_eq!(body["environment_verified"], false);
+                        assert!(body["result"]["diagnostic"]
+                            .as_str()
+                            .unwrap()
+                            .contains("required_modules"));
+                        reply(conn, 200, json!({"ok":true}));
+                        continue;
+                    }
                     assert_eq!(body["result"]["ok"], true);
                     assert_eq!(body["result"]["compiler_checked"], true);
                     assert_eq!(

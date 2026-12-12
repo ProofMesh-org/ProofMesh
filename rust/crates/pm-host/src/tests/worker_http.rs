@@ -513,7 +513,7 @@ async fn check_offline_receipt(mut config: HostConfig, fixture_config: PgPoolCon
     let pool = migrated_pool(fixture_config).await;
     config.background_tasks = false;
     sqlx::query("INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority) VALUES
-        ('local','L1','lean','',1,'DRAFT','Alice',1),('foreign','L1','lean','',1,'DRAFT','Bob',10)")
+        ('local','L1','lean','',1,'DRAFT','Alice',1),('wire','L1','lean','',1,'DRAFT','Alice',0),('foreign','L1','lean','',1,'DRAFT','Bob',10)")
         .execute(pool.pool()).await.unwrap();
     let router = build_host_router(&config).await.unwrap();
     tokio::task::spawn_blocking(move || {
@@ -555,6 +555,17 @@ async fn check_offline_receipt(mut config: HostConfig, fixture_config: PgPoolCon
         lease.acknowledge(&receipt).unwrap();
         assert_eq!(lease.state(Instant::now()),State::Confirmed);
         assert!(lease.begin_completion(Instant::now(),failed).is_err());
+        let start=Instant::now();
+        let claim=post("jobs/claim",&reg.personal_claim().unwrap());
+        let mut wire=reg.accept_claim(&claim,start,Instant::now()).unwrap().unwrap();
+        assert_eq!(wire.job().job_id,"wire");
+        let failed=json!({"ok":false,"backend":"lean","guard_ok":true,"compiler_checked":false,
+            "execution_class":"TRANSPORT","retryable":true,"counts_toward_job_outcome":false,
+            "duration_ms":0,"failure_stage":"wire","failure_source":"worker",
+            "diagnostic":"unsupported or malformed verification input: required_modules"});
+        let body=wire.begin_completion(Instant::now(),failed).unwrap();
+        assert_eq!(body["environment_verified"],false);
+        wire.acknowledge(&post("jobs/wire/complete",&body)).unwrap();
     }).await.unwrap();
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT job_id,status FROM verification_jobs ORDER BY job_id")
@@ -565,7 +576,8 @@ async fn check_offline_receipt(mut config: HostConfig, fixture_config: PgPoolCon
         rows,
         [
             ("foreign".into(), "QUEUED".into()),
-            ("local".into(), "FAILED".into())
+            ("local".into(), "FAILED".into()),
+            ("wire".into(), "QUEUED".into())
         ]
     );
     pool.close().await;

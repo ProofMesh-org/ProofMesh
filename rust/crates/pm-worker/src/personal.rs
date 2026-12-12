@@ -185,7 +185,7 @@ impl<'a> Personal<'a> {
         if stop.load(Ordering::Acquire) {
             return Ok(Outcome::Paused);
         }
-        let Some(mut lease) = self.host.claim_draft(&mut self.reg)? else {
+        let Some((mut lease, invalid)) = self.host.claim_draft(&mut self.reg)? else {
             return Ok(Outcome::Idle);
         };
         match lease.state(Instant::now()) {
@@ -194,10 +194,14 @@ impl<'a> Personal<'a> {
             State::Lost => return Err(Error::NotReady),
             State::Running => {}
         }
-        let job = lease.job().clone();
-        let report = self.host.supervise(&mut lease, stop, |flag| {
-            execute(&self.verifier, &job, flag, self.reg.shared_drafts)
-        })?;
+        let report = if let Some(field) = invalid {
+            crate::lease::wire::failure(field)
+        } else {
+            let job = lease.job().clone();
+            self.host.supervise(&mut lease, stop, |flag| {
+                execute(&self.verifier, &job, flag, self.reg.shared_drafts)
+            })?
+        };
         if stop.load(Ordering::Acquire) {
             lease.cancel();
             return Err(Error::NotReady);

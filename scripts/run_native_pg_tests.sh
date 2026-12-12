@@ -45,7 +45,7 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
         check pg_migration_integration
         check pg_selfcheck
         check pg_verifier_workers_integration
-        check pm_worker lease::tests::
+        check pm_worker lease::
         check pm-host tests::worker_http::rust_worker_
         check pm_worker transport::recovery_tests::
     '

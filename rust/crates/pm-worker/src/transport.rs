@@ -147,18 +147,31 @@ impl Host {
         if reg.shared_drafts {
             return Err(Error::NotReady);
         }
-        self.claim_draft(reg)
-    }
-    pub(crate) fn claim_draft(&self, reg: &mut Registration) -> Result<Option<Lease>, Error> {
-        reg.sample_capacity(Instant::now(), local_memory);
-        let body = reg.draft_claim()?;
-        let sent = Instant::now();
-        let reply = self.post(&["jobs", "claim"], &body)?;
+        let (reply, sent) = self.request_draft(reg)?;
         let mut lease = reg.accept_claim(&reply, sent, Instant::now())?;
         if let Some(lease) = &mut lease {
             self.restore_completion(lease)?;
         }
         Ok(lease)
+    }
+    fn request_draft(&self, reg: &mut Registration) -> Result<(Value, Instant), Error> {
+        reg.sample_capacity(Instant::now(), local_memory);
+        let body = reg.draft_claim()?;
+        let sent = Instant::now();
+        let reply = self.post(&["jobs", "claim"], &body)?;
+        Ok((reply, sent))
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn claim_draft(
+        &self,
+        reg: &mut Registration,
+    ) -> Result<Option<(Lease, Option<&'static str>)>, Error> {
+        let (reply, sent) = self.request_draft(reg)?;
+        let mut claim = reg.decode_draft(&reply, sent, Instant::now())?;
+        if let Some((lease, _)) = &mut claim {
+            self.restore_completion(lease)?;
+        }
+        Ok(claim)
     }
     pub(crate) fn restore_completion(&self, lease: &mut Lease) -> Result<(), Error> {
         if let Some(journal) = &self.journal {
