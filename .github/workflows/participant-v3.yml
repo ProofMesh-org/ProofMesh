@@ -50,7 +50,7 @@ jobs:
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         with:
           repository: ProofMesh-org/proofmesh-client
-          ref: 88bd8a84fae8b8e3f60aa99ef06670663cf69a42
+          ref: dd0e1bae0408938f6cc3211d8aeac1ec1d32997e
           path: client
           persist-credentials: false
       - uses: actions/setup-python@v5

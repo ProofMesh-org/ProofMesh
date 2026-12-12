@@ -226,7 +226,8 @@ def run(args, stack):
     project = "pm-" + secrets.token_hex(8)
     proxy = None
     if args.client:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / project[3:] / "member"
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        root = home / ".config/proofmesh" / origin.encode().hex() / b"member".hex()
         root.mkdir(parents=True)
         # Match login --publish: import the installer from a temporary archive,
         # then move it before Compose reads its resources and stdio starts.
@@ -249,11 +250,25 @@ def run(args, stack):
         device_login.atomic_write(token, verifier + "\n")
         prover = root / "prover.token"
         device_login.atomic_write(prover, issued["prover"]["token"] + "\n")
+        # The setup session has been consumed. Reinstall must authenticate both
+        # files against the real Host without contacting GitHub again.
+        previous_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            cached = device_login.device_paths(argparse.Namespace(reauthorize=False), origin, True,
+                                               {"prover", "draft_verifier"})
+            assert cached == {"prover": prover, "draft_verifier": token}
+        finally:
+            if previous_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = previous_home
+        print("Both device credentials revalidated without a second sign-in", flush=True)
         proxy = stack.enter_context(subprocess.Popen(
             [sys.executable, "-I", installed, "mcp", "--url", origin + "/mcp", "--token-file", prover],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"))
         stack.callback(proxy.terminate)
-        project += "-member"
+        project = f"pm-{root.parent.name}-{root.name}"
         compose = root / "compose.yml"
     dc = ["docker", "compose", "-p", project, "-f", str(compose)]
     environment = dict(os.environ, PROOFMESH_URL=origin, PROOFMESH_TOKEN=verifier)
