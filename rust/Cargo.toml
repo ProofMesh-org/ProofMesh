@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "tools/pm-tools",
     "crates/pm-domain",
     "crates/pm-data",
     "crates/pm-service",

@@ -1148,6 +1148,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-tools"
+version = "0.1.0"
+dependencies = [
+ "regex-automata",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,11 @@
+{
+  "backend": "lean",
+  "baseline_id": "98ee76b6fe7d38183beb6c8b634f40fa4949d742ded61bc633a28b832c81f4de",
+  "images": {
+    "l1": "example.org/lean@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "l2": "example.org/heavy@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "modules": "example.org/modules@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "lean_toolchain": "leanprover/lean4:v4.36.0-rc1",
+  "tier": "heavy"
+}
