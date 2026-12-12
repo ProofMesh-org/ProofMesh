@@ -156,6 +156,9 @@ fn gates_bad_inputs_before_replacing_previous_artifacts() {
         ("if True: from . import dashboard", "Host-only"),
         ("import json; import third_party", "non-stdlib"),
         ("from imaginary.client import send", "non-stdlib"),
+        ("import annotationlib", "non-stdlib"),
+        ("from compression import zstd", "non-stdlib"),
+        ("import asyncore", "non-stdlib"),
     ] {
         fs::write(&code, source).unwrap();
         let bad = run(root, &out, &[]);
