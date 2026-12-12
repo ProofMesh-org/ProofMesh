@@ -1167,13 +1167,13 @@ class Verifier(VerificationChecks):
             return "SEMANTIC_REVIEW_REQUIRED"
         return "COMPILE_FAILED"
 
-    def check_environment(self, *, l2=False, image_id=None, imports=("Lean",)):
+    def check_environment(self, *, l2=False, image_id=None, imports=("Lean",), personal=False):
         """Compile one self-check probe here and report the resolved Lean version."""
         if not imports or any(not re.fullmatch(DECLARATION_NAME, item) for item in imports):
             raise ValueError("invalid verifier probe imports")
         # Module-mode imports avoid loading Mathlib's private declarations on
         # small participant machines. Do not rewrite members' actual submissions.
-        personal = os.environ.get("PROOFMESH_PARTICIPANT") == "1"
+        personal = personal or os.environ.get("PROOFMESH_PARTICIPANT") == "1"
         source = "module\n" if personal else ""
         source += "".join(f"import {item}\n" for item in imports)
         if personal:
@@ -1184,8 +1184,8 @@ class Verifier(VerificationChecks):
         )
         timeout = 20
         if personal:
-            # Allow cold disk reads while keeping both probes inside Compose's
-            # 300s startup window. The configured compile limit still applies.
+            # Allow cold disk reads in both participant modes. The configured
+            # compile limit and the sandbox resource limits still apply.
             timeout = 180 if "Mathlib" in imports else 60
         info = {}
         with self.workspace_reader(), self._compile_slots, lean_overlays((), image_id):

@@ -858,7 +858,8 @@ class VerifierWorker:
             if planned is not None and identity != planned:
                 raise ValueError("verifier environment changed during the probe round")
             imports = environment["imports"] if environment else ["Lean"]
-            errors, compiled, lean_version = self.verifier.check_environment(l2=l2, image_id=None, imports=imports)
+            errors, compiled, lean_version = self.verifier.check_environment(
+                l2=l2, image_id=None, imports=imports, personal=self.basic_inventory)
             ok = compiled and not errors and lean_version is not None
             if ok and not matching_lean_version(lean_version, environment["toolchain"] if environment else None):
                 errors = ["Resolved Lean version does not match the verifier toolchain"]
