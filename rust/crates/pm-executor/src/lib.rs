@@ -84,6 +84,39 @@ pub fn run_cache_build(
     mut limits: Limits,
     cancelled: &AtomicBool,
 ) -> io::Result<Output> {
+    let start = std::time::Instant::now();
+    let _lock = match workspace_lock(lock_file, true, limits, cancelled)? {
+        Ok(lock) => lock,
+        Err(termination) => {
+            return Ok(Output {
+                termination,
+                diagnostic: vec![],
+                elapsed: start.elapsed(),
+            })
+        }
+    };
+    limits.timeout = limits.timeout.saturating_sub(start.elapsed());
+    if limits.timeout.is_zero() {
+        return Ok(Output {
+            termination: Termination::TimedOut,
+            diagnostic: vec![],
+            elapsed: start.elapsed(),
+        });
+    }
+    let mut output = run(program, args, directory, input, limits, cancelled)?;
+    output.elapsed = start.elapsed();
+    Ok(output)
+}
+
+pub mod verification;
+
+#[cfg(target_os = "linux")]
+fn workspace_lock(
+    lock_file: &Path,
+    write: bool,
+    limits: Limits,
+    cancelled: &AtomicBool,
+) -> io::Result<Result<std::fs::File, Termination>> {
     use std::{
         fs::OpenOptions,
         os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
@@ -98,14 +131,21 @@ pub fn run_cache_build(
         ));
     }
     let start = Instant::now();
+    let mode = if write { libc::LOCK_EX } else { libc::LOCK_SH };
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(lock_file)?;
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "regular lock file required",
+        ));
+    }
     loop {
         let wait = limits.timeout.saturating_sub(start.elapsed());
         let stop = if cancelled.load(Ordering::Acquire) {
@@ -116,16 +156,11 @@ pub fn run_cache_build(
             None
         };
         if let Some(termination) = stop {
-            return Ok(Output {
-                termination,
-                diagnostic: vec![],
-                elapsed: start.elapsed(),
-            });
+            return Ok(Err(termination));
         }
         // SAFETY: lock owns this descriptor until run() has reaped the process group.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            limits.timeout = wait;
-            break;
+        if unsafe { libc::flock(lock.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+            return Ok(Ok(lock));
         }
         let error = io::Error::last_os_error();
         if !matches!(
@@ -136,7 +171,4 @@ pub fn run_cache_build(
         }
         thread::sleep(Duration::from_millis(5).min(wait));
     }
-    let mut output = run(program, args, directory, input, limits, cancelled)?;
-    output.elapsed = start.elapsed();
-    Ok(output)
 }

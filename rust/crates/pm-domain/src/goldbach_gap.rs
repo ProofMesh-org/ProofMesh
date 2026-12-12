@@ -185,7 +185,7 @@ fn check_proposition_guard(value: &str) -> Result<(), DomainError> {
             ));
         }
     }
-    let masked = mask_options(value, &mut errors)
+    let masked = mask_options(value, &mut errors, 2)
         .replace("@[local simp]", " ")
         .replace("@[simp]", " ");
     for (i, line) in masked.split('\n').enumerate() {
@@ -205,9 +205,11 @@ fn check_proposition_guard(value: &str) -> Result<(), DomainError> {
 
 // Match the scoped resource options in guard.py. Valid options disappear
 // from the token scan but their line breaks still count for diagnostics.
-fn mask_options(value: &str, errors: &mut Vec<String>) -> String {
+fn mask_options(value: &str, errors: &mut Vec<String>, first_line: usize) -> String {
     let mut masked = String::new();
     let mut cursor = 0;
+    let mut counted = 0;
+    let mut line = first_line;
     for (start, keyword) in value.match_indices("set_option") {
         let rest = &value[start + keyword.len()..];
         if !rest.starts_with(space) {
@@ -233,7 +235,8 @@ fn mask_options(value: &str, errors: &mut Vec<String>) -> String {
             continue;
         }
         if !digits.parse::<u32>().is_ok_and(|n| (1..=max).contains(&n)) {
-            let line = 2 + value[..start].matches('\n').count();
+            line += value[counted..start].matches('\n').count();
+            counted = start;
             errors.push(format!(
                 "line {line}: set_option {name} {digits} out of allowed range [1, {max}]"
             ));
@@ -245,6 +248,36 @@ fn mask_options(value: &str, errors: &mut Vec<String>) -> String {
     }
     masked.push_str(&value[cursor..]);
     masked
+}
+
+/// Strict single-file token rules, including comments. Unlike gap statements,
+/// compiler inputs have not had compact modulo notation normalized.
+pub fn strict_lean_tokens(source: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let masked = mask_options(source, &mut errors, 1).replace("@[local simp]", " ");
+    for (idx, line) in masked.lines().enumerate() {
+        let compact = line
+            .as_bytes()
+            .windows(2)
+            .position(|w| ascii_word(w[0] as char) && w[1] == b'%');
+        let token = forbidden_token(line);
+        let token = match (compact, token) {
+            (Some(i), Some(t)) if line.find(t).is_some_and(|pos| pos <= i) => t,
+            (Some(i), _) => &line[i..i + 2],
+            (_, Some(t)) => t,
+            _ => continue,
+        };
+        let hint = if token.ends_with('%') {
+            " (use Nat.mod a b instead of a%b)"
+        } else {
+            ""
+        };
+        errors.push(format!(
+            "line {}: \"{token}\" is not allowed in a proof file (code or comment){hint}",
+            idx + 1
+        ));
+    }
+    errors
 }
 
 fn take_prefix(text: &str, matches: fn(char) -> bool) -> &str {

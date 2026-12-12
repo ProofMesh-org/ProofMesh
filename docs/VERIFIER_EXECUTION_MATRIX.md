@@ -1,7 +1,6 @@
 # Verifier execution matrix (#500)
 
-At `827f72ea6cee` on Linux x86-64, [`pm-executor`](../rust/crates/pm-executor/)
-supports **trusted local probes**. Keep the [Python `Verifier`](../proofmesh/verifier.py)
+The original Linux x86-64 suite at `827f72ea6cee` covers [trusted local probes](../rust/crates/pm-executor/). Keep the [Python `Verifier`](../proofmesh/verifier.py)
 behind [`local_verifier`](../proofmesh/executor.py) for submission verification.
 Rust exposes separate import, memory and compiler APIs. A clean header or a
 `ProbeOutcome::Checked` does not authorize a submission.
@@ -11,7 +10,37 @@ workspace held stable throughout each probe. Process limits provide no filesyste
 or network isolation. Do not supply member source, job payloads, real projects,
 credentials or downloaded artifacts.
 
-## Execution modules
+## Strict L1 and local Lake builds
+
+[`verification::Verifier`](../rust/crates/pm-executor/src/verification.rs) accepts operator-owned absolute paths, baseline pins, a stable workspace lock and per-call limits. `verify` takes a single source, one to 128 evaluator-supplied frozen signatures (up to 16 KiB each), allowed imports and an optional module to exclude from imports. The caller owns admission, filesystem and network isolation, concurrency slots and the cancellation flag. No Worker automatically runs a lease through this API. Keep existing deployment controls and the previous executor for unsupported jobs.
+
+| Path | Evidence required | Measured result on Linux x86-64 |
+| --- | --- | --- |
+| Strict root-level L1 | Single file up to 2 MiB, allowed header, strict tokens, bounded local options, one exact visible definition per signature, pinned compiler and one axiom report per target | Lean 4.36.0 matched Python on a valid theorem, a false goal, syntax error, unknown identifier and forbidden placeholder. The comparison covers `ok`, `guard_ok`, `compiler_checked`, execution class and the 300-character whitespace-normalized digest after replacing the temporary proof filename with `<stdin>`. |
+| Two frozen declarations | Both reports in order, allowing only `propext`, `Classical.choice` and `Quot.sound` | Python `verify_module` gave `VERIFIED` and `COMPILE_FAILED` on the same two samples. Rust agreed on success and compiler evidence. Simulated missing first report, forbidden first axiom and success with a source error all failed. |
+| `build_module` | Trusted local Lake project, pinned manifest and toolchain, matching Lake Lean version, zero build exit and a nonempty regular `.olean` in the local build tree | Four simultaneous requests against a fresh fixture completed under one exclusive writer lock. `lake env` and the previous Python executor both imported the object and checked a dependent theorem. Lake manages incremental recompilation. |
+| Cancellation and budget | Shared reader lock, exclusive builder lock, end-to-end deadline, combined stdout/stderr budget, process group cleanup | Cancellation gave `TRANSPORT`, timeout gave `RESOURCE_LIMIT`, a missing tool gave `ENV_FAULT`. Each excluded the attempt from the job outcome. The synthetic compiler PID disappeared and another call succeeded. |
+
+`verify` uses anonymous stdin and returns a bounded diagnostic (4096 characters), digest, elapsed duration and execution flags. Only success or `LEAN_DIAG` counts toward the job outcome. A missing version measurement, even on a nonzero compiler exit, cannot establish a definitive proof verdict. A lock file persists by design. Keep all cooperating readers and writers on the same inode. Do not delete the lock or reuse the tree with another writer protocol. After a supervisor crash, drain the deployment's process group or container and check the workspace before restarting. Lake owns its own partial build products. No recovery code removes unrelated files.
+
+A separate writer process exited with code 23 while holding a lock and anonymous input. The waiting reader hit its deadline, the next writer reused the original inode and only the lock remained. This fixture does not simulate a supervisor dying with a running compiler.
+
+The supported subset excludes scoped declarations, template placeholders, global simp rewrites, overlays, evaluator suffixes, L2 toolkit preflight and certificates. It cannot establish sandbox readiness or full Worker compatibility. Roll back by stopping new dispatch, draining children, preserving the pinned project and samples and restoring the previous executor.
+
+### Reproduce the strict module comparison
+
+Use a dependency-free synthetic project, the real Lean and Lake 4.36.0 binaries and a Python environment with the reference verifier dependencies. The test creates its own project and invokes `lake update` there. Only fixed test constants run directly on the host. No member input is read.
+
+```sh
+export PM_EXECUTOR_LEAN_BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin"
+export PM_EXECUTOR_PYTHON="$(command -v python3)"
+export PM_GUARD_REFERENCE_PYTHON="$PM_EXECUTOR_PYTHON"
+cargo test --locked --offline --manifest-path rust/Cargo.toml -p pm-executor -- --include-ignored --test-threads=1
+```
+
+The fixture uses `-M 512 -j 1`, 400000 heartbeats, a 64 KiB combined output budget and a 20 second deadline per request. The cold Lake run reached its deadline under an 8 GiB virtual address limit on this machine. With a 16 GiB limit it completed. This is a per-process address-space ceiling, independent of physical memory and admission tiers. CI can run the simulated tests without the optional toolchain by omitting `--include-ignored`.
+
+## Original probe comparisons
 
 **Paired** means the test used the same inputs on both sides. **Separate**
 means each implementation ran its own fixtures. **Rust only** identifies

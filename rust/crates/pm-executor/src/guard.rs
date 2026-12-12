@@ -20,7 +20,7 @@ fn ascii_ident(c: char) -> bool {
 /// Default `visible_source` semantics: mask nested and line comments, keeping
 /// newlines and Unicode character positions. The import guard deliberately
 /// uses the comment-only mode, including when looking at literal text.
-fn mask_comments(source: &str) -> Option<String> {
+pub(crate) fn mask_comments(source: &str) -> Option<String> {
     let mut visible = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
     let mut depth = 0;

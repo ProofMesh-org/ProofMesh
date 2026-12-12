@@ -57,7 +57,7 @@ fn published_revision(dir: &Path) -> Result<Option<String>, &'static str> {
 }
 
 impl TrustedBaseline<'_> {
-    fn checked_version(&self, dir: &Path) -> Result<&str, &'static str> {
+    pub(crate) fn checked_version(&self, dir: &Path) -> Result<&str, &'static str> {
         let expected = version(self.lean_toolchain).ok_or("invalid verifier baseline")?;
         if !dir.is_absolute()
             || !lower_hex(self.lake_manifest_sha256, 64)

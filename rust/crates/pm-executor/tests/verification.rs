@@ -1,0 +1,332 @@
+#![cfg(target_os = "linux")]
+use pm_domain::ExecutionClass::*;
+use pm_executor::{
+    verification::{Module, Verifier},
+    Limits, ProbeOutcome, TrustedBaseline,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+const PIN: &str = "leanprover/lean4:v4.36.0";
+const GOOD: &str = "theorem one : True := by trivial\ntheorem two : True := one";
+const SIG: &[&str] = &["theorem one : True", "theorem two : True"];
+fn verifier<'a>(directory: &'a Path, lean: &'a Path, lock: &'a Path, sha: &'a str) -> Verifier<'a> {
+    Verifier {
+        directory,
+        lean,
+        lake: None,
+        workspace_lock: lock,
+        baseline: TrustedBaseline {
+            lean_toolchain: PIN,
+            lake_manifest_sha256: sha,
+            project_revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        limits: Limits {
+            timeout: Duration::from_secs(20),
+            output_bytes: 65536,
+            address_space_bytes: 16 << 30,
+        },
+        memory_mb: 512,
+        threads: 1,
+    }
+}
+#[test]
+fn audit_every_target_and_release_workspace_on_interrupt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let lock = dir.join("workspace.lock");
+    fs::write(dir.join("lean-toolchain"), PIN).unwrap();
+    fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
+    let sha = format!("{:x}", Sha256::digest(b"{}"));
+    let tool = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/module.sh"
+    ));
+    let mut v = verifier(dir, tool, &lock, &sha);
+    let stop = AtomicBool::new(false);
+    let m = Module {
+        source: GOOD,
+        signatures: SIG,
+        allowed_imports: &BTreeSet::new(),
+        target_module: None,
+    };
+    for source in [
+        "theorem one : True := by sorry",
+        "-- theorem one : True := by trivial",
+        "theorem one : True := by trivial\n#eval 1",
+        "theorem one : True := by trivial\nlemma one : True := by trivial",
+        "import Unknown\ntheorem one : True := by trivial",
+        "theorem one : True := by trivial -- x%2",
+    ] {
+        let result = v.verify(
+            &Module {
+                source,
+                signatures: &SIG[..1],
+                ..m
+            },
+            &stop,
+        );
+        assert!(!result.ok && !result.compiler_checked);
+        assert_eq!(result.execution_class, Some(LeanDiag));
+    }
+    for source in [
+        "namespace X\ntheorem one : True := by trivial\nend X",
+        "@[simp] theorem one : True := by trivial",
+    ] {
+        let result = v.verify(
+            &Module {
+                source,
+                signatures: &SIG[..1],
+                ..m
+            },
+            &stop,
+        );
+        assert_eq!(result.execution_class, Some(EnvFault));
+        assert!(!result.counts_toward_job_outcome());
+    }
+    let leader = dir.join("leader");
+    assert!(!leader.exists());
+    let scenario = dir.join("scenario");
+    for (case, expected) in [
+        ("bad", LeanDiag),
+        ("partial", EnvFault),
+        ("error", EnvFault),
+    ] {
+        fs::write(&scenario, case).unwrap();
+        let result = v.verify(&m, &stop);
+        assert_eq!(result.execution_class, Some(expected), "{result:?}");
+        assert!(!result.ok);
+    }
+    fs::write(&scenario, "busy").unwrap();
+    for cancel in [true, false] {
+        fs::remove_file(&leader).unwrap();
+        v.limits.timeout = Duration::from_millis(if cancel { 3000 } else { 500 });
+        let result = thread::scope(|scope| {
+            let job = scope.spawn(|| v.verify(&m, &stop));
+            let start = Instant::now();
+            while !leader.exists() {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                thread::yield_now();
+            }
+            if cancel {
+                stop.store(true, Ordering::Release);
+            }
+            job.join().unwrap()
+        });
+        let pid = fs::read_to_string(&leader).unwrap();
+        assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+        assert_eq!(
+            result.execution_class,
+            Some(if cancel { Transport } else { ResourceLimit })
+        );
+        assert!(!result.counts_toward_job_outcome());
+        stop.store(false, Ordering::Release);
+    }
+    fs::write(&scenario, "ok").unwrap();
+    v.limits.timeout = Duration::from_secs(5);
+    assert!(v.verify(&m, &stop).ok);
+    v.lean = Path::new("/missing/lean");
+    let result = v.verify(&m, &stop);
+    assert_eq!(result.execution_class, Some(EnvFault));
+    assert!(!result.compiler_checked);
+}
+
+#[test]
+#[ignore = "Requires pinned Lean/Lake 4.36.0 and the Python reference"]
+fn real_compilers_and_concurrent_cold_build() {
+    let bin = PathBuf::from(env::var_os("PM_EXECUTOR_LEAN_BIN").unwrap());
+    let lean = bin.join("lean");
+    let lake = bin.join("lake");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let lock = dir.join("workspace.lock");
+    fs::write(dir.join("lean-toolchain"), PIN).unwrap();
+    fs::write(
+        dir.join("lakefile.toml"),
+        "name = 'fixture'\nversion = '0.0.1'\n[[lean_lib]]\nname = 'Fixture'\n",
+    )
+    .unwrap();
+    fs::write(dir.join("Fixture.lean"), GOOD).unwrap();
+    assert!(Command::new(&lake)
+        .current_dir(dir)
+        .arg("update")
+        .status()
+        .unwrap()
+        .success());
+    let sha = format!(
+        "{:x}",
+        Sha256::digest(fs::read(dir.join("lake-manifest.json")).unwrap())
+    );
+    let mut v = verifier(dir, &lean, &lock, &sha);
+    v.lake = Some(&lake);
+    let stop = AtomicBool::new(false);
+    let barrier = Barrier::new(4);
+    let object = dir.join(".lake/build/lib/lean/Fixture.olean");
+    assert!(!object.exists());
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                barrier.wait();
+                let result = v.build_module("Fixture", &stop);
+                assert!(matches!(result, ProbeOutcome::Checked), "{result:?}");
+            });
+        }
+    });
+    assert!(object.is_file());
+    let imports = BTreeSet::from(["Fixture".to_string()]);
+    let imported = Module {
+        source: "import Fixture\ntheorem goal : True := one",
+        signatures: &["theorem goal : True"],
+        allowed_imports: &imports,
+        target_module: None,
+    };
+    let result = v.verify(&imported, &stop);
+    assert!(result.ok, "{result:?}");
+    let old = |source: &str, sig: &str| {
+        let out=Command::new(env::var_os("PM_EXECUTOR_PYTHON").unwrap()).current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).args(["-c",r#"import re,sys
+from proofmesh.verifier import Verifier
+v=Verifier('lean', lean_bin=sys.argv[1],project_dir=sys.argv[2],l1_sandbox='none',unsafe_host_l1=True)
+s,sig=sys.argv[3:]
+if sig:
+ r=v.verify(s,sig,allowed_imports=("Fixture",))
+ print(int(r.ok),int(r.guard_ok),int(r.compiler_checked),r.execution_class or 'OK',re.sub(r'\S+/Proof\.lean:', '<stdin>:', r.lean_error_digest))
+else:
+ r=v.verify_module(s,declarations=('one','two'),allowed_imports=())
+ print(r['status'],int(r['compiler_checked']))"#]).arg(&bin).arg(dir).args([source,sig]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let m = Module {
+        source: GOOD,
+        signatures: SIG,
+        allowed_imports: &BTreeSet::new(),
+        target_module: None,
+    };
+    assert_eq!(old(imported.source, imported.signatures[0]), "1 1 1 OK");
+    for (ty, proof) in [
+        ("True", "trivial"),
+        ("False", "trivial"),
+        ("True", "exact ("),
+        ("True", "exact missing"),
+        ("True", "sorry"),
+    ] {
+        let sig = format!("theorem goal : {ty}");
+        let source = format!("{sig} := by {proof}");
+        let result = v.verify(
+            &Module {
+                source: &source,
+                signatures: &[&sig],
+                ..m
+            },
+            &stop,
+        );
+        let summary = format!(
+            "{} {} {} {} {}",
+            result.ok as u8,
+            result.guard_ok as u8,
+            result.compiler_checked as u8,
+            result.execution_class.map_or("OK", |c| c.as_str()),
+            result.lean_error_digest
+        );
+        assert_eq!(summary.trim(), old(&source, &sig));
+    }
+    for (source, expected) in [
+        (GOOD, "VERIFIED 1"),
+        (
+            "theorem one : True := by exact missing\ntheorem two : True := by trivial",
+            "COMPILE_FAILED 1",
+        ),
+    ] {
+        let result = v.verify(&Module { source, ..m }, &stop);
+        assert_eq!(old(source, ""), expected);
+        assert!(result.compiler_checked);
+        assert_eq!(result.ok, expected == "VERIFIED 1");
+    }
+}
+
+#[test]
+fn restart_after_writer_exit_preserves_lock_inode_and_drops_anonymous_input() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::fs::MetadataExt,
+        process::Stdio,
+    };
+    const WRITER: &str = "PM_TEST_CACHE_WRITER";
+    if let Some(root) = env::var_os(WRITER) {
+        let path = PathBuf::from(root);
+        let lock = fs::File::create_new(path.join("workspace.lock")).unwrap();
+        use std::os::fd::AsRawFd;
+        // SAFETY: the fixture owns this descriptor until process exit.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let mut source = tempfile::tempfile_in(&path).unwrap();
+        source.write_all(b"synthetic").unwrap();
+        println!("locked");
+        std::io::stdout().flush().unwrap();
+        let mut release = String::new();
+        std::io::stdin().read_line(&mut release).unwrap();
+        std::process::exit(23);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let lock = dir.join("workspace.lock");
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "restart_after_writer_exit_preserves_lock_inode_and_drops_anonymous_input",
+            "--nocapture",
+        ])
+        .env(WRITER, dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.ends_with("locked\n") {
+        line.clear();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0);
+    }
+    let inode = lock.metadata().unwrap().ino();
+    let mut v = verifier(dir, Path::new("/bin/true"), &lock, "unused");
+    v.limits.timeout = Duration::from_millis(50);
+    let m = Module {
+        source: GOOD,
+        signatures: SIG,
+        allowed_imports: &BTreeSet::new(),
+        target_module: None,
+    };
+    let stop = AtomicBool::new(false);
+    assert_eq!(v.verify(&m, &stop).execution_class, Some(ResourceLimit));
+    drop(child.stdin.take());
+    assert_eq!(child.wait().unwrap().code(), Some(23));
+    let out = pm_executor::run_cache_build(
+        &lock,
+        Path::new("/bin/true"),
+        &[],
+        dir,
+        b"",
+        Limits {
+            timeout: Duration::from_secs(3),
+            ..v.limits
+        },
+        &stop,
+    )
+    .unwrap();
+    assert!(matches!(out.termination,pm_executor::Termination::Exited(s) if s.success()));
+    assert_eq!(lock.metadata().unwrap().ino(), inode);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}

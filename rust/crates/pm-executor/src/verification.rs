@@ -1,0 +1,341 @@
+//! Strict L1 checks in an already isolated, immutable Lean workspace.
+//! This adapter does not provision isolation, grant admission or emit L2 receipts.
+use crate::{guard, probe, LeanProbe, Limits, ProbeOutcome, TrustedBaseline};
+use pm_domain::{goldbach_gap::strict_lean_tokens, ExecutionClass};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+pub struct Verifier<'a> {
+    pub lean: &'a Path,
+    /// Use the pinned Lake environment for project imports.
+    pub lake: Option<&'a Path>,
+    pub directory: &'a Path,
+    pub baseline: TrustedBaseline<'a>,
+    pub memory_mb: u32,
+    pub threads: u16,
+    pub limits: Limits,
+    /// Stable path shared by all readers and builders of this Lake workspace.
+    pub workspace_lock: &'a Path,
+}
+
+/// Each signature comes from the evaluator and excludes the assignment.
+pub struct Module<'a> {
+    pub source: &'a str,
+    pub signatures: &'a [&'a str],
+    pub allowed_imports: &'a BTreeSet<String>,
+    pub target_module: Option<&'a str>,
+}
+
+#[derive(Debug)]
+pub struct Verdict {
+    pub ok: bool,
+    pub guard_ok: bool,
+    pub compiler_checked: bool,
+    pub execution_class: Option<ExecutionClass>,
+    pub diagnostic: String,
+    pub lean_error_digest: String,
+    pub elapsed: Duration,
+}
+impl Verdict {
+    pub fn counts_toward_job_outcome(&self) -> bool {
+        self.ok || self.execution_class == Some(ExecutionClass::LeanDiag)
+    }
+}
+
+fn frozen<'a>(visible: &str, signature: &'a str) -> Option<&'a str> {
+    let name = signature
+        .strip_prefix("theorem ")?
+        .split_whitespace()
+        .next()?;
+    if !probe::valid_declaration(name) || !signature.contains(':') {
+        return None;
+    }
+    let signature = signature.replace("\r\n", "\n");
+    let mut words = visible
+        .split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '.' | '\''))
+        .filter(|w| !w.is_empty())
+        .peekable();
+    let mut declarations = 0;
+    while let Some(token) = words.next() {
+        if matches!(token, "theorem" | "lemma" | "def" | "abbrev") && words.peek() == Some(&name) {
+            declarations += 1;
+        }
+    }
+    if declarations != 1 {
+        return None;
+    }
+    let matches = visible
+        .match_indices(&signature)
+        .filter(|(i, _)| {
+            let prefix = visible[..*i].rsplit('\n').next().unwrap_or("");
+            let tail = &visible[*i + signature.len()..];
+            prefix.trim_matches([' ', '\t']).is_empty()
+                && tail.starts_with(char::is_whitespace)
+                && tail
+                    .trim_start()
+                    .strip_prefix(":=")
+                    .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        })
+        .count();
+    (matches == 1).then_some(name)
+}
+
+impl Verifier<'_> {
+    /// Run once and require independent axiom evidence for every frozen theorem.
+    pub fn verify(&self, module: &Module<'_>, stop: &AtomicBool) -> Verdict {
+        use ExecutionClass::*;
+        let start = Instant::now();
+        let finish =
+            |guard_ok, compiler_checked, class: Option<ExecutionClass>, message: &str| Verdict {
+                ok: class.is_none() && guard_ok && compiler_checked,
+                guard_ok,
+                compiler_checked,
+                execution_class: class,
+                diagnostic: message.chars().take(4096).collect(),
+                lean_error_digest: message
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(300)
+                    .collect(),
+                elapsed: start.elapsed(),
+            };
+        if stop.load(Ordering::Acquire) {
+            return finish(true, false, Some(Transport), "verification cancelled");
+        }
+        if module.signatures.is_empty()
+            || module.signatures.len() > 128
+            || module.signatures.iter().any(|s| s.len() > 16384)
+        {
+            return finish(
+                false,
+                false,
+                Some(EnvFault),
+                "invalid frozen declaration set",
+            );
+        }
+        let header = guard::check_import_header(
+            module.source,
+            Some(module.allowed_imports),
+            module.target_module,
+            guard::MAX_COMMUNITY_IMPORTS,
+        )
+        .expect("constant community limit");
+        if !header.errors.is_empty() {
+            return finish(false, false, Some(LeanDiag), &header.errors.join("\n"));
+        }
+        if module.source.contains("@[simp]") {
+            return finish(
+                false,
+                false,
+                Some(EnvFault),
+                "global simp normalization requires the legacy executor",
+            );
+        }
+        let issues = strict_lean_tokens(module.source);
+        if !issues.is_empty() {
+            return finish(false, false, Some(LeanDiag), &issues.join("\n"));
+        }
+        let visible = guard::mask_comments(module.source)
+            .expect("balanced header")
+            .replace("\r\n", "\n");
+        // Only root declarations are supported. Do not let namespace aliases
+        // redirect an audit to a different declaration with the same short name.
+        if visible
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| {
+                matches!(
+                    w,
+                    "namespace"
+                        | "section"
+                        | "mutual"
+                        | "end"
+                        | "export"
+                        | "instance"
+                        | "private"
+                        | "protected"
+                )
+            })
+        {
+            return finish(
+                false,
+                false,
+                Some(EnvFault),
+                "unsupported declaration scope in strict module",
+            );
+        }
+        let mut names = BTreeSet::new();
+        let mut targets = Vec::new();
+        for signature in module.signatures {
+            if !signature
+                .strip_prefix("theorem ")
+                .and_then(|s| s.split_whitespace().next())
+                .is_some_and(probe::valid_declaration)
+                || !signature.contains(':')
+            {
+                return finish(false, false, Some(EnvFault), "invalid frozen signature");
+            }
+            let Some(name) = frozen(&visible, signature) else {
+                return finish(
+                    true,
+                    false,
+                    Some(LeanDiag),
+                    "expected exactly one frozen theorem signature",
+                );
+            };
+            if !names.insert(name) {
+                return finish(false, false, Some(EnvFault), "duplicate audit target");
+            }
+            targets.push(name);
+        }
+        #[cfg(target_os = "linux")]
+        let _reader = match crate::workspace_lock(
+            self.workspace_lock,
+            false,
+            Limits {
+                timeout: self.limits.timeout.saturating_sub(start.elapsed()),
+                ..self.limits
+            },
+            stop,
+        ) {
+            Ok(Ok(lock)) => lock,
+            Ok(Err(crate::Termination::Cancelled)) => {
+                return finish(true, false, Some(Transport), "verification cancelled")
+            }
+            Ok(Err(_)) => {
+                return finish(
+                    true,
+                    false,
+                    Some(ResourceLimit),
+                    "workspace lock deadline exceeded",
+                )
+            }
+            Err(_) => return finish(true, false, Some(EnvFault), "workspace lock unavailable"),
+        };
+        let version = match self.baseline.checked_version(self.directory) {
+            Ok(v) => v,
+            Err(e) => return finish(true, false, Some(EnvFault), e),
+        };
+        let mut limits = self.limits;
+        limits.timeout = limits.timeout.saturating_sub(start.elapsed());
+        if limits.timeout.is_zero() {
+            return finish(
+                true,
+                false,
+                Some(ResourceLimit),
+                "verification deadline exceeded",
+            );
+        }
+        let request = LeanProbe {
+            lean: self.lean,
+            directory: self.directory,
+            source: module.source,
+            declaration: targets[0],
+            memory_mb: self.memory_mb,
+            threads: self.threads,
+        };
+        let result =
+            probe::execute_targets(&request, limits, stop, Some(version), &targets, self.lake);
+        if stop.load(Ordering::Acquire) {
+            return finish(true, false, Some(Transport), "verification cancelled");
+        }
+        match result {
+            ProbeOutcome::Checked => finish(true, true, None, ""),
+            ProbeOutcome::Failed { class, diagnostic } => {
+                let message = diagnostic
+                    .lines()
+                    .filter(|line| !line.starts_with("ProofMeshSelfcheckLean:"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                finish(true, class == LeanDiag, Some(class), &message)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Verifier<'_> {
+    /// Only for modules in an operator-controlled Lake project. Lake owns its
+    /// incremental build cache. A zero exit without an object is not a build.
+    pub fn build_module(&self, name: &str, stop: &AtomicBool) -> ProbeOutcome {
+        use crate::Termination;
+        use pm_domain::ExecutionClass::*;
+        use std::ffi::OsStr;
+        let start = Instant::now();
+        let fail = |class, message: &str| ProbeOutcome::Failed {
+            class,
+            diagnostic: message.into(),
+        };
+        let Some(lake) = self.lake else {
+            return fail(EnvFault, "Lake unavailable");
+        };
+        if !name.is_ascii()
+            || !probe::valid_declaration(name)
+            || name.len() > guard::MAX_PROOF_BYTES
+            || !lake.is_absolute()
+        {
+            return fail(EnvFault, "invalid module build configuration");
+        }
+        let _writer = match crate::workspace_lock(self.workspace_lock, true, self.limits, stop) {
+            Ok(Ok(lock)) => lock,
+            Ok(Err(Termination::Cancelled)) => return fail(Transport, "build cancelled"),
+            Ok(Err(_)) => return fail(ResourceLimit, "workspace lock deadline exceeded"),
+            Err(_) => return fail(EnvFault, "workspace lock unavailable"),
+        };
+        let version = match self.baseline.checked_version(self.directory) {
+            Ok(v) => v,
+            Err(e) => return fail(EnvFault, e),
+        };
+        let target = format!("+{name}:olean");
+        let mut remaining = self.limits;
+        for args in [vec!["--version"], vec!["build", &target]] {
+            remaining.timeout = self.limits.timeout.saturating_sub(start.elapsed());
+            if remaining.timeout.is_zero() || remaining.output_bytes == 0 {
+                return fail(ResourceLimit, "module build budget exceeded");
+            }
+            let argv: Vec<_> = args.iter().map(OsStr::new).collect();
+            let Ok(out) = crate::run(lake, &argv, self.directory, b"", remaining, stop) else {
+                return fail(EnvFault, "Lake unavailable");
+            };
+            remaining.output_bytes -= out.diagnostic.len();
+            match out.termination {
+                Termination::Cancelled => return fail(Transport, "build cancelled"),
+                Termination::TimedOut | Termination::OutputLimit => {
+                    return fail(ResourceLimit, "module build budget exceeded")
+                }
+                Termination::Exited(status) if !status.success() => {
+                    return fail(EnvFault, "module build failed")
+                }
+                Termination::Exited(_) => {}
+            }
+            if args[0] == "--version"
+                && !String::from_utf8_lossy(&out.diagnostic)
+                    .trim_end()
+                    .ends_with(&format!("(Lean version {version})"))
+            {
+                return fail(EnvFault, "Lake toolchain mismatch");
+            }
+        }
+        let object = self
+            .directory
+            .join(".lake/build/lib/lean")
+            .join(name.replace('.', "/"))
+            .with_extension("olean");
+        if stop.load(Ordering::Acquire) {
+            return fail(Transport, "build cancelled");
+        }
+        if !object
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+            || self.baseline.checked_version(self.directory) != Ok(version)
+        {
+            return fail(EnvFault, "missing module object or changed baseline");
+        }
+        ProbeOutcome::Checked
+    }
+}

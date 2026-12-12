@@ -22,7 +22,7 @@ pub enum ProbeOutcome {
     },
 }
 
-fn valid_declaration(declaration: &str) -> bool {
+pub(crate) fn valid_declaration(declaration: &str) -> bool {
     declaration.split('.').all(|part| {
         let mut chars = part.chars();
         chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -99,8 +99,31 @@ pub(crate) fn execute(
     cancelled: &AtomicBool,
     expected_version: Option<&str>,
 ) -> ProbeOutcome {
+    execute_targets(
+        probe,
+        limits,
+        cancelled,
+        expected_version,
+        &[probe.declaration],
+        None,
+    )
+}
+
+pub(crate) fn execute_targets(
+    probe: &LeanProbe<'_>,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    expected_version: Option<&str>,
+    targets: &[&str],
+    lake: Option<&Path>,
+) -> ProbeOutcome {
     let fail = |class, diagnostic| ProbeOutcome::Failed { class, diagnostic };
-    if probe.memory_mb == 0 || probe.threads == 0 || !valid_declaration(probe.declaration) {
+    if !probe.lean.is_absolute()
+        || probe.memory_mb == 0
+        || probe.threads == 0
+        || targets.is_empty()
+        || targets.iter().any(|name| !valid_declaration(name))
+    {
         return fail(
             ExecutionClass::EnvFault,
             "invalid probe configuration".into(),
@@ -112,10 +135,13 @@ pub(crate) fn execute(
     } else {
         ""
     };
-    let source = format!(
-        "{}\n{version_command}#print axioms {}\n",
-        probe.source, probe.declaration
-    );
+    let mut source = format!("{}\n", probe.source);
+    for name in targets {
+        source.push_str("#print axioms ");
+        source.push_str(name);
+        source.push('\n');
+    }
+    source.push_str(version_command);
     let memory = probe.memory_mb.to_string();
     let threads = probe.threads.to_string();
     let args = [
@@ -128,9 +154,14 @@ pub(crate) fn execute(
         "--stdin",
     ]
     .map(OsStr::new);
+    let mut command = Vec::new();
+    if lake.is_some() {
+        command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
+    }
+    command.extend(args);
     let output = match run(
-        probe.lean,
-        &args,
+        lake.unwrap_or(probe.lean),
+        &command,
         probe.directory,
         source.as_bytes(),
         limits,
@@ -199,31 +230,42 @@ pub(crate) fn execute(
             if !version_matches {
                 return wrong_compiler();
             }
-            let last = diagnostic.trim_end().lines().last().unwrap_or("");
-            let head = format!("'{}'", probe.declaration);
+            if has_source_error(&diagnostic) {
+                return fail(
+                    ExecutionClass::EnvFault,
+                    "compiler returned success with source errors".into(),
+                );
+            }
             if diagnostic
                 .lines()
                 .any(|line| line.contains("declaration uses 'sorry'"))
             {
                 return fail(ExecutionClass::LeanDiag, diagnostic);
             }
-            if last == format!("{head} does not depend on any axioms") {
-                return ProbeOutcome::Checked;
-            }
-            if let Some(axioms) = last
-                .strip_prefix(&format!("{head} depends on axioms: ["))
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                if axioms.split(',').all(|name| {
-                    matches!(name.trim(), "propext" | "Classical.choice" | "Quot.sound")
-                }) {
-                    ProbeOutcome::Checked
-                } else {
-                    fail(ExecutionClass::LeanDiag, diagnostic)
+            let mut lines = diagnostic
+                .trim_end()
+                .lines()
+                .rev()
+                .filter(|line| !line.starts_with("ProofMeshSelfcheckLean:"));
+            for name in targets.iter().rev() {
+                let last = lines.next().unwrap_or("");
+                let head = format!("'{name}'");
+                if last == format!("{head} does not depend on any axioms") {
+                    continue;
                 }
-            } else {
-                fail(ExecutionClass::EnvFault, "missing Lean axiom report".into())
+                let Some(axioms) = last
+                    .strip_prefix(&format!("{head} depends on axioms: ["))
+                    .and_then(|s| s.strip_suffix(']'))
+                else {
+                    return fail(ExecutionClass::EnvFault, "missing Lean axiom report".into());
+                };
+                if !axioms.split(',').all(|item| {
+                    matches!(item.trim(), "propext" | "Classical.choice" | "Quot.sound")
+                }) {
+                    return fail(ExecutionClass::LeanDiag, diagnostic);
+                }
             }
+            ProbeOutcome::Checked
         }
     }
 }
