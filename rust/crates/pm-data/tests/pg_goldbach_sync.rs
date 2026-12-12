@@ -5,8 +5,17 @@ use pm_data::{
 use pm_domain::goldbach_sync::{Decision, Source, Tier, Update};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "pg_goldbach_sync/recovery.rs"]
+mod recovery;
+
 #[tokio::test]
 async fn independent_sync_checkpoints_and_priority_selection() {
+    isolated_schema(exercise).await;
+}
+
+async fn isolated_schema<F: std::future::Future<Output = ()> + 'static>(
+    case: impl FnOnce(PgPoolConfig) -> F,
+) {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
             std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
@@ -30,7 +39,7 @@ async fn independent_sync_checkpoints_and_priority_selection() {
         .unwrap();
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
-    let task = local.spawn_local(exercise(config));
+    let task = local.spawn_local(case(config));
     let result = local.run_until(task).await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
