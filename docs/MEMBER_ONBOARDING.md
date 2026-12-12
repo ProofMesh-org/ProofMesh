@@ -28,7 +28,7 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 旧版 2.14.0 的自检与参与者镜像不兼容，参见[镜像兼容说明](IMAGE_RELEASE.md#参与者镜像的-host-兼容性)。
 
 客户端内置 Compose 配置，不依赖单独的静态文件路由。个人镜像由 [v3 流水线](../.github/workflows/participant-v3.yml)
-构建并验收。先合入 Engine 的 dev 分支，经默认分支手动发布并确认新镜像双架构均可匿名读取，再合入 Client 主分支。
+构建并验收。先合入 Engine 的 dev 分支，待已审核的 `release-tag` 变更进入默认分支 main 自动发布，确认新镜像双架构均可匿名读取，再合入 Client 主分支。
 Rust Host 必须包含本次草稿回执修复。旧版向普通回执写入空 artifact_sha256，Python 任务处理器会将编译结果误判为环境故障。
 Client 发布流水线从公开地址下载并逐一比对制品。通过后再合入 Web 的 dev 分支，主站邀请页会使用独立渠道。
 主站成员无需自行构建、配置镜像地址或手填令牌。

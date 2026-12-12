@@ -14,7 +14,7 @@ on:
       - 'proofmesh/worker.py'
       - 'proofmesh/verifier*.py'
   push:
-    branches: [dev]
+    branches: [dev, main]
     paths:
       - 'deploy/verifier/**'
       - '.github/workflows/participant-v3.yml'
@@ -57,15 +57,44 @@ jobs:
           docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && runner.arch == 'X64'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && runner.arch == 'X64'
         with:
           name: tested-worker
           path: ${{ runner.temp }}/worker/worker.pyz
           if-no-files-found: error
 
+  release-request:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.request.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: request
+        name: Require a reviewed release-tag change or explicit dispatch
+        env:
+          BEFORE: ${{ github.event.before }}
+          MANUAL_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          tag=$(cat deploy/verifier/release-tag)
+          [[ "$tag" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            git fetch --no-tags --depth=1 origin "$BEFORE"
+            changed=$(git diff --name-only "$BEFORE" HEAD -- deploy/verifier/release-tag)
+            if [[ -z "$changed" ]]; then
+              exit 0
+            fi
+          else
+            [[ "$MANUAL_TAG" == "$tag" ]]
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: test
+    needs: [test, release-request]
+    if: needs.release-request.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -80,7 +109,7 @@ jobs:
           path: worker
       - name: Require the explicitly requested release version
         env:
-          REQUESTED_TAG: ${{ inputs.version_tag }}
+          REQUESTED_TAG: ${{ needs.release-request.outputs.tag }}
         run: |
           set -euo pipefail
           [[ "$REQUESTED_TAG" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
