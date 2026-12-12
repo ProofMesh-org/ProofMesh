@@ -138,6 +138,11 @@ pub struct PatrolNodeRow {
     pub statement: String,
     pub status: String,
     pub depends_on: Vec<String>,
+    /// Decomposition children (from `node_edges.parent_id` → `child_id`),
+    /// same task only. A `DECOMPOSED` node is closed only when every child
+    /// is itself closed, so the snapshot must carry the child relation
+    /// (issue #660 review: closed-subtree transitive closure).
+    pub children: Vec<String>,
     /// Whether the node carries a verified proof body.
     pub has_verified_body: bool,
 }
@@ -166,6 +171,48 @@ fn task_status_class(status: &str) -> Option<PatrolStatus> {
     }
 }
 
+/// Transitive dependency closure (issue #660 review). A dependency counts as
+/// closed only when the dependency node itself is closed: a `VERIFIED` node
+/// is closed when all of its own dependencies are closed (so a two-hop open
+/// dependency blocks its dependents), a `DECOMPOSED` node is closed when it
+/// has at least one child and every child is closed (a decomposition with
+/// open children is not finished), and anything else — unknown status,
+/// dangling reference, or a cycle in the dependency graph — stays
+/// conservatively not closed. Results are memoized per scan.
+fn dependency_closed(
+    id: &str,
+    by_id: &BTreeMap<&str, &PatrolNodeRow>,
+    children: &BTreeMap<&str, Vec<&str>>,
+    memo: &mut BTreeMap<String, bool>,
+    visiting: &mut BTreeSet<String>,
+) -> bool {
+    let Some(node) = by_id.get(id) else {
+        return false; // dangling dependency never counts as closed
+    };
+    if let Some(&closed) = memo.get(id) {
+        return closed;
+    }
+    if !visiting.insert(id.to_string()) {
+        return false; // dependency cycle: stay conservative
+    }
+    let closed = match node.status.as_str() {
+        "VERIFIED" => node
+            .depends_on
+            .iter()
+            .all(|dep| dependency_closed(dep, by_id, children, memo, visiting)),
+        "DECOMPOSED" => children.get(id).is_some_and(|kids| {
+            !kids.is_empty()
+                && kids
+                    .iter()
+                    .all(|kid| dependency_closed(kid, by_id, children, memo, visiting))
+        }),
+        _ => false,
+    };
+    visiting.remove(id);
+    memo.insert(id.to_string(), closed);
+    closed
+}
+
 /// Scan patrol candidates over a task/node snapshot. Frozen root
 /// propositions in completed states come first, then closed subtree nodes
 /// under unfinished tasks. Deterministic order: status class, then task id,
@@ -181,10 +228,21 @@ pub fn scan_patrol_candidates(
         .iter()
         .map(|t| (t.task_id.as_str(), t.status.as_str()))
         .collect();
-    let node_status: BTreeMap<&str, &str> = nodes
-        .iter()
-        .map(|n| (n.node_id.as_str(), n.status.as_str()))
-        .collect();
+    let node_by_id: BTreeMap<&str, &PatrolNodeRow> =
+        nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+    let children_by_parent: BTreeMap<&str, Vec<&str>> = {
+        let mut map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for node in nodes {
+            for child in &node.children {
+                map.entry(node.node_id.as_str())
+                    .or_default()
+                    .push(child.as_str());
+            }
+        }
+        map
+    };
+    let mut closure_memo: BTreeMap<String, bool> = BTreeMap::new();
+    let mut closure_visiting: BTreeSet<String> = BTreeSet::new();
 
     let mut out = Vec::new();
     for task in tasks {
@@ -216,13 +274,20 @@ pub fn scan_patrol_candidates(
         if node.status != "VERIFIED" || !node.has_verified_body {
             continue;
         }
-        // Dependency closure follows the workbench readiness semantics:
-        // every direct dependency must be VERIFIED or DECOMPOSED, and a
-        // dangling dependency never counts as closed.
+        // Dependency closure follows the workbench readiness semantics,
+        // computed over the transitive closure (issue #660 review): every
+        // direct dependency must itself be closed, where a VERIFIED node is
+        // closed when all of its own dependencies are closed, a DECOMPOSED
+        // node is closed when it has at least one child and every child is
+        // closed, and dangling or cyclic references never count as closed.
         let closed = node.depends_on.iter().all(|dep| {
-            node_status
-                .get(dep.as_str())
-                .is_some_and(|s| matches!(*s, "VERIFIED" | "DECOMPOSED"))
+            dependency_closed(
+                dep,
+                &node_by_id,
+                &children_by_parent,
+                &mut closure_memo,
+                &mut closure_visiting,
+            )
         });
         if !closed {
             continue;
@@ -263,12 +328,24 @@ mod tests {
     }
 
     fn node(id: &str, task_id: &str, status: &str, deps: &[&str], body: bool) -> PatrolNodeRow {
+        node_with_children(id, task_id, status, deps, &[], body)
+    }
+
+    fn node_with_children(
+        id: &str,
+        task_id: &str,
+        status: &str,
+        deps: &[&str],
+        children: &[&str],
+        body: bool,
+    ) -> PatrolNodeRow {
         PatrolNodeRow {
             task_id: task_id.into(),
             node_id: id.into(),
             statement: format!("stmt-{id}"),
             status: status.into(),
             depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            children: children.iter().map(|c| c.to_string()).collect(),
             has_verified_body: body,
         }
     }
@@ -337,14 +414,71 @@ mod tests {
     }
 
     #[test]
-    fn decomposed_dependency_counts_as_closed() {
+    fn decomposed_dependency_with_all_children_closed_counts_as_closed() {
+        let tasks = vec![task("L-a", "ACTIVE")];
+        let nodes = vec![
+            node_with_children("n-dep", "L-a", "DECOMPOSED", &[], &["n-child"], true),
+            node("n-child", "L-a", "VERIFIED", &[], true),
+            node("n-leaf", "L-a", "VERIFIED", &["n-dep"], true),
+        ];
+        let out = scan_patrol_candidates(&tasks, &nodes);
+        assert!(out.iter().any(|c| c.node_id.as_deref() == Some("n-leaf")));
+    }
+
+    #[test]
+    fn decomposed_dependency_with_open_child_blocks_closure() {
+        // Issue #660 review negative case ①: a DECOMPOSED node whose child
+        // is still OPEN is not finished, so its dependents stay out.
+        let tasks = vec![task("L-a", "ACTIVE")];
+        let nodes = vec![
+            node_with_children("n-dep", "L-a", "DECOMPOSED", &[], &["n-child"], true),
+            node("n-child", "L-a", "OPEN", &[], true),
+            node("n-leaf", "L-a", "VERIFIED", &["n-dep"], true),
+        ];
+        let out = scan_patrol_candidates(&tasks, &nodes);
+        assert!(out.iter().all(|c| c.node_id.as_deref() != Some("n-leaf")));
+    }
+
+    #[test]
+    fn decomposed_dependency_without_children_blocks_closure() {
+        // A decomposition with no recorded children is a dangling split:
+        // nothing verifies it, so it never counts as closed.
         let tasks = vec![task("L-a", "ACTIVE")];
         let nodes = vec![
             node("n-dep", "L-a", "DECOMPOSED", &[], true),
             node("n-leaf", "L-a", "VERIFIED", &["n-dep"], true),
         ];
         let out = scan_patrol_candidates(&tasks, &nodes);
-        assert!(out.iter().any(|c| c.node_id.as_deref() == Some("n-leaf")));
+        assert!(out.iter().all(|c| c.node_id.as_deref() != Some("n-leaf")));
+    }
+
+    #[test]
+    fn two_hop_open_dependency_blocks_closure() {
+        // Issue #660 review negative case ②: A -> B(VERIFIED) -> C(OPEN).
+        // B is verified but its own dependency is not closed, so A must not
+        // be reported as a patrol-closed subtree.
+        let tasks = vec![task("L-a", "ACTIVE")];
+        let nodes = vec![
+            node("n-c", "L-a", "OPEN", &[], true),
+            node("n-b", "L-a", "VERIFIED", &["n-c"], true),
+            node("n-a", "L-a", "VERIFIED", &["n-b"], true),
+        ];
+        let out = scan_patrol_candidates(&tasks, &nodes);
+        assert!(out.iter().all(|c| c.node_id.as_deref() != Some("n-a")));
+        assert!(out.iter().all(|c| c.node_id.as_deref() != Some("n-b")));
+    }
+
+    #[test]
+    fn cyclic_dependencies_stay_conservative() {
+        // A dependency cycle is a data anomaly: patrol stays conservative
+        // and emits nothing rather than guessing closure.
+        let tasks = vec![task("L-a", "ACTIVE")];
+        let nodes = vec![
+            node("n-x", "L-a", "VERIFIED", &["n-y"], true),
+            node("n-y", "L-a", "VERIFIED", &["n-x"], true),
+        ];
+        let out = scan_patrol_candidates(&tasks, &nodes);
+        assert!(out.is_empty());
     }
 
     #[test]

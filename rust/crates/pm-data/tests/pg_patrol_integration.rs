@@ -92,6 +92,35 @@ async fn postgres_patrol_repository_contract() {
     .execute(pool.pool())
     .await
     .unwrap();
+    // In-flight task with a decomposed node and one child edge: exercises
+    // the children projection and the completed-status merged_source gate
+    // (issue #660 review).
+    sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,merged_source,merge_version) \
+        VALUES('L-active','M','stmt-L-active','[]','lean','ACTIVE','src-active.lean',1)")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(node_id,task_id,statement,imports,status,depends_on,verified_body) \
+        VALUES('n-dec','L-active','stmt-dec','[]','DECOMPOSED','[]','body')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(node_id,task_id,statement,imports,status,depends_on,verified_body) \
+        VALUES('n-kid','L-active','stmt-kid','[]','VERIFIED','[]','body')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_edges(task_id,parent_id,child_id) \
+        VALUES('L-active','n-dec','n-kid')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
 
     // 1. Snapshot surfaces the seeded task and node.
     let snap = repo.patrol_snapshot().await.unwrap();
@@ -107,6 +136,23 @@ async fn postgres_patrol_repository_contract() {
             .any(|n| n.node_id == "n-1" && n.has_verified_body),
         "snapshot missing seeded verified node"
     );
+    // Completed statuses keep their merged_source; in-flight tasks do not
+    // fetch the (potentially huge) source column at all.
+    let merged_task = snap.tasks.iter().find(|t| t.task_id == "L-patrol").unwrap();
+    assert_eq!(merged_task.merged_source.as_deref(), Some("src.lean"));
+    let active_task = snap.tasks.iter().find(|t| t.task_id == "L-active").unwrap();
+    assert_eq!(
+        active_task.merged_source, None,
+        "in-flight task must not ship merged_source"
+    );
+    let dec = snap.nodes.iter().find(|n| n.node_id == "n-dec").unwrap();
+    assert_eq!(
+        dec.children,
+        vec!["n-kid".to_string()],
+        "node_edges children must project into the snapshot"
+    );
+    let kid = snap.nodes.iter().find(|n| n.node_id == "n-kid").unwrap();
+    assert!(kid.children.is_empty());
 
     // 2. First upsert is new; a re-run dedupes and bumps seen_count.
     let first = repo
@@ -164,6 +210,89 @@ async fn postgres_patrol_repository_contract() {
         .await
         .unwrap_err();
     assert!(matches!(err, DataError::NotFound(_)));
+
+    // 6. Batch upsert folds several candidates into one call (issue #660
+    // review: one patrol run is one write transaction, not one per candidate).
+    let outcomes = repo
+        .upsert_patrol_candidates(
+            &[
+                candidate("L-batch-1", "merged"),
+                candidate("L-batch-2", "preflight_passed"),
+            ],
+            700.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|o| o.is_new));
+    let list = repo.list_patrol_candidates().await.unwrap();
+    assert_eq!(list.len(), 3);
+
+    pool.close().await;
+}
+
+/// Two concurrent patrol runs upserting the same new candidate must not
+/// collide on the primary key (issue #660 review: 23505 race). Exactly one
+/// run reports the insert as new; the other folds into the committed row
+/// under `FOR UPDATE`, so `seen_count` lands on 2 with no error.
+#[tokio::test]
+async fn postgres_patrol_concurrent_upserts_do_not_collide() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!(
+        "pm_patrol_race_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    admin.close().await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 8,
+        acquire_timeout: Duration::from_secs(5),
+        statement_timeout: Some(Duration::from_secs(10)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+    let repo_a = PgRepositories::new(pool.clone());
+    let repo_b = PgRepositories::new(pool.clone());
+
+    let cand_a = candidate("L-race", "merged");
+    let cand_b = candidate("L-race", "merged");
+    let handle_a =
+        tokio::spawn(async move { repo_a.upsert_patrol_candidate(&cand_a, 100.0).await });
+    let handle_b =
+        tokio::spawn(async move { repo_b.upsert_patrol_candidate(&cand_b, 100.0).await });
+    let outcome_a = handle_a.await.unwrap().unwrap();
+    let outcome_b = handle_b.await.unwrap().unwrap();
+
+    assert_ne!(
+        outcome_a.is_new, outcome_b.is_new,
+        "exactly one concurrent run may report the candidate as new"
+    );
+    let repo_check = PgRepositories::new(pool.clone());
+    let list = repo_check.list_patrol_candidates().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].seen_count, 2);
+    assert_eq!(list[0].status_history.len(), 1);
 
     pool.close().await;
 }

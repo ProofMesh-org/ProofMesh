@@ -21,6 +21,7 @@ fn node(id: &str, task_id: &str, status: &str, deps: &[&str], body: bool) -> Pat
         statement: format!("stmt-{id}"),
         status: status.into(),
         depends_on: deps.iter().map(|d| d.to_string()).collect(),
+        children: Vec::new(),
         has_verified_body: body,
     }
 }
