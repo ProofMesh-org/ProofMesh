@@ -22,6 +22,7 @@ use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs};
 use crate::routes::json_response;
 use crate::service::{McpAuthOutcome, McpControlService};
+use crate::traffic::Query;
 use crate::AppState;
 
 /// Body limits aligned with `proofmesh/server.py:1088`.
@@ -222,7 +223,8 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    match mcp.dispatch_mcp(&session, &message, now).await {
+    let query = Query::mcp(&rpc_method, tool_name.as_deref());
+    let response = match mcp.dispatch_mcp(&session, &message, now).await {
         McpOutcome::NotificationAccepted => {
             if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
                 let ev = CheckpointEvent::new("router", "prover_mcp", "mcp.dispatch.route")
@@ -306,8 +308,18 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
                 );
             }
             let rebuilt = Request::from_parts(parts, Body::from(bytes));
-            crate::fallback::proxy(State(state), rebuilt).await
+            crate::fallback::proxy(State(state.clone()), rebuilt).await
         }
+    };
+    if let Some(query) = query {
+        let upstream_status = response.status();
+        let mut response = state.traffic.apply(&session.auth, query, response);
+        if upstream_status != response.status() {
+            attach_mcp_headers(&mut response);
+        }
+        response
+    } else {
+        response
     }
 }
 

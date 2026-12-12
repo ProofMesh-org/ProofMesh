@@ -11,6 +11,7 @@ use pm_service::auth::ReadRoute;
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs};
 use crate::routes::json_response;
+use crate::traffic::Query;
 use crate::AppState;
 
 pub async fn handler(State(state): State<AppState>, request: Request) -> Response {
@@ -37,7 +38,11 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
         Err(error) => return ApiError::from(error).into_response(),
     };
     match state.service().list_tasks(&auth, now, query).await {
-        Ok(tasks) => json_response(&serde_json::json!(tasks)),
+        Ok(tasks) => state.traffic.apply(
+            &auth,
+            Query::TASKS,
+            super::validated_json_response(&serde_json::json!(tasks), request.headers()),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -59,7 +64,11 @@ pub async fn overview(
         Err(error) => return ApiError::from(error).into_response(),
     };
     match state.service().task_overview(&auth, now, &task_id).await {
-        Ok(payload) => json_response(&payload),
+        Ok(payload) => state.traffic.apply(
+            &auth,
+            Query::TASK,
+            super::validated_json_response(&payload, request.headers()),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

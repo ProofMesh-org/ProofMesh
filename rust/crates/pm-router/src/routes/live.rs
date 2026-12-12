@@ -11,6 +11,7 @@ use pm_service::live::LiveSnapshot;
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
 use crate::routes::{conditional_response, json_response};
+use crate::traffic::Query;
 use crate::AppState;
 
 /// `GET /api/cluster/live?public=1`
@@ -59,7 +60,11 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
         )
         .await
     {
-        Ok(snapshot) => snapshot_response(&snapshot, request.headers()),
+        Ok(snapshot) => state.traffic.apply(
+            &auth,
+            Query::LIVE,
+            snapshot_response(&snapshot, request.headers()),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -150,19 +155,22 @@ pub async fn agent_notices(State(state): State<AppState>, request: Request) -> R
 /// is role-independent.
 pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Response {
     let now = now_seconds();
-    if let Err(error) = state
+    let auth = match state
         .service()
         .authorize(credentials(request.headers()), ReadRoute::Leaderboard, now)
         .await
     {
-        return ApiError::from(error).into_response();
-    }
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
     match state
         .service()
         .leaderboard(now, state.online_window_seconds())
         .await
     {
-        Ok(payload) => json_response(&payload),
+        Ok(payload) => state
+            .traffic
+            .apply(&auth, Query::BOARD, json_response(&payload)),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

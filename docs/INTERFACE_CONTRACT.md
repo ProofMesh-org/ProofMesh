@@ -12,6 +12,12 @@
   `do_GET`/`do_POST` 分发已随 #387 删除。
 - REST 路由通常返回 `{"error": <string>}`，部分附 `retry` / `reload_status` 等附加字段；状态码见 §6。
 
+任务列表和任务详情的 GET 支持 `ETag`。缓存按请求 URL 和身份隔离，每次携带
+`If-None-Match` 重新鉴权。命中时返回 304 和空正文，客户端沿用对应缓存。
+[查询限流](OPERATIONS_AND_DEPLOYMENT.md#查询流量与限流)也适用于部分 MCP 只读工具。
+收到 HTTP 429 后，丢弃过期轮询，至少等到 `Retry-After` 指定的时间再查最新状态。
+禁止据此自动重放认领、提交或续租。
+
 ## 2. REST 接口登记
 
 ### 2.1 浏览器与客户端入口
@@ -119,7 +125,7 @@
 | 401 | bearer 缺失；研究委派过期或撤销 |
 | 403 | 非同源 / origin 拒绝 / 角色越权（instance·verifier·admin·prover-token）/ GitHub cookie 无效 |
 | 404 | 登录禁用；未找到 |
-| 429 | 登录尝试过多 |
+| 429 | 登录尝试过多，或 Host 开启查询限流后超额。查询限流返回整数秒 `Retry-After` 和 JSON 字段 `error`、`retry_after_seconds` |
 | 503 | 数据库不可用、维护、配置重载 pending、连接上限或 Host 升级；响应细节依路由而定 |
 
 MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色不可用 MCP。

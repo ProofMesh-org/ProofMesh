@@ -1551,6 +1551,7 @@ pub async fn build_host_runtime(
     };
 
     let state = AppState::new(wired.read)
+        .with_traffic(config.traffic)
         .with_account_service(wired.account)
         .with_trust_proxy_hops(config.trust_proxy_hops)
         .with_metrics_service(wired.metrics)
