@@ -512,9 +512,10 @@ mod tests {
             inventory.environment_id().unwrap(),
             "sha256:a4bd2225c6186ff4f4954bec5010fcdd3a95eaba1a3528efa1029176b1664cb5"
         );
+        let names = ["Test".into()];
         let unicode = LocalInventory {
             toolchain: Some("custom\"α\\🧪"),
-            modules: Some(&["Test".into()]),
+            modules: Some(&names),
             ..Default::default()
         };
         assert_eq!(
@@ -536,6 +537,7 @@ mod tests {
             1.0,
         )
         .unwrap();
+        let names = ["Lean".into()];
         let heartbeat = Heartbeat {
             classes: &["LONG", "SHORT", "LONG"],
             reserve_short_slot: true,
@@ -548,7 +550,7 @@ mod tests {
             selfcheck: Some(check()),
             inventory: Some(LocalInventory {
                 toolchain: Some(TOOLCHAIN),
-                modules: Some(&["Lean".into()]),
+                modules: Some(&names),
                 ..Default::default()
             }),
             ..Heartbeat::new("worker-1")
@@ -835,9 +837,10 @@ mod tests {
             "A@bad",
             &"A".repeat(MAX_PROOF_BYTES + 1),
         ] {
+            let names = ["Valid".into(), name.into()];
             let hb = Heartbeat {
                 inventory: Some(LocalInventory {
-                    modules: Some(&["Valid".into(), name.into()]),
+                    modules: Some(&names),
                     ..Default::default()
                 }),
                 ..Heartbeat::new("test")
@@ -851,9 +854,10 @@ mod tests {
             format!("A.@{}", "0".repeat(64)),
             format!("A@x@{}", "0".repeat(64)),
         ] {
+            let builds = [build];
             let hb = Heartbeat {
                 inventory: Some(LocalInventory {
-                    module_builds: Some(&[build]),
+                    module_builds: Some(&builds),
                     ..Default::default()
                 }),
                 ..Heartbeat::new("test")
