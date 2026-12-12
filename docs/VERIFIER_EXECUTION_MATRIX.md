@@ -1,0 +1,178 @@
+# Verifier execution matrix (#500)
+
+At `827f72ea6cee` on Linux x86-64, [`pm-executor`](../rust/crates/pm-executor/)
+supports **trusted local probes**. Keep the [Python `Verifier`](../proofmesh/verifier.py)
+behind [`local_verifier`](../proofmesh/executor.py) for submission verification.
+Rust exposes separate import, memory and compiler APIs. A clean header or a
+`ProbeOutcome::Checked` does not authorize a submission.
+
+Use only the fixed synthetic fixtures below, a trusted compiler and a private
+workspace held stable throughout each probe. Process limits provide no filesystem
+or network isolation. Do not supply member source, job payloads, real projects,
+credentials or downloaded artifacts.
+
+## Execution modules
+
+**Paired** means the test used the same inputs on both sides. **Separate**
+means each implementation ran its own fixtures. **Rust only** identifies
+assertions with no Python comparison.
+
+| Rust entry point | Python reference | Observed scope and limits |
+| --- | --- | --- |
+| [`guard::check_import_header`](../rust/crates/pm-executor/src/guard.rs) | [`check_lean_source`](../proofmesh/guard.py) with `single_file=True, require_theorem=False` | **Paired** on 12 [text fixtures](../rust/crates/pm-executor/tests/guard.rs). Ordered imports including duplicates and ordered errors matched for comments, control characters, malformed and late imports, import policy and a file one byte over 2 MiB. **Rust only** accepted exactly 2 MiB and rejected community limits 0 and 1025. |
+| [`capacity::sample_memory`, `MemoryPressure`](../rust/crates/pm-executor/src/capacity.rs) | [`sample_memory`, `MemoryPressure.status`](../proofmesh/capacity.py) | **Separate** [Rust](../rust/crates/pm-executor/tests/capacity.rs) and [Python](../tests/test_capacity.py) fixtures covered v1 preference on hybrid hosts, v2 inactive-file accounting, missing or invalid stats, host and ancestor bounds, pause at 1 GiB and recovery after three spaced samples at 5 GiB. |
+| [`run`](../rust/crates/pm-executor/src/linux.rs) | `run_compiler` | **Separate**. [Rust lifecycle tests](../rust/crates/pm-executor/tests/lifecycle.rs) checked stdin, absent `HOME`, per-process `RLIMIT_AS` and group cleanup on timeout, cancellation and normal exit. [Python cleanup tests](../tests/test_compiler_cleanup.py) checked redirected children after launcher success with and without an output budget. |
+| [`run_cache_build`](../rust/crates/pm-executor/src/lib.rs) | `CompileLock`, `WorkspaceLock`, `Verifier.build_module` | **Separate**. Four Rust callers shared one persistent lock path. Their script checked the cache under the lock and built once. The [Python lock tests](../tests/test_worker_compile_lock.py) exercised reader/writer exclusion and parallel readers. No Lake build or artifact publication was compared. |
+| [`run_trusted_probe`](../rust/crates/pm-executor/src/probe.rs) | `Verifier.verify` with a frozen signature | **Paired** on four Lean cases below. **Rust only** in lifecycle tests. A missing tool and a silent successful exit gave `ENV_FAULT`. A simulated `sorryAx` report gave `LEAN_DIAG`. |
+| [`run_baseline_probe`](../rust/crates/pm-executor/src/baseline.rs) | `verify_toolchain_baseline`, `Verifier.check_environment`, [`matching_lean_version`](../proofmesh/verifier_health.py), then `Verifier.verify` | **Paired** on five Lean cases below. Rust measures the compiler version in the invocation that audits the target. Python runs a separate self-check. The fixture pins `lean-toolchain`, SHA-256 of the exact `lake-manifest.json` bytes and a synthetic project revision. |
+| `Termination`, `ProbeOutcome`, [`ExecutionClass`](../rust/crates/pm-domain/src/verifier.rs) | [`VerifyResult.receipt`, `apply_execution_class`](../proofmesh/verifier_contract.py) | **Paired** for `checked` and `LEAN_DIAG` labels only. Raw `TimedOut`, `OutputLimit` and `Cancelled` tests do not establish probe-level `RESOURCE_LIMIT` or `TRANSPORT` parity. [Python core tests](../tests/test_verifier_core.py) separately simulate memory-abort diagnostics and check receipt flags. |
+
+Three boundaries matter when interpreting these tests.
+
+- With an allowlist, the guard fixture rejected an unlisted import and a self-import.
+  With `None` it skipped both checks. The distinct `Conjectures.*` limit applied either way.
+- The Rust boundary fixture stayed active at 3 GiB and paused one byte below.
+  After missing and low readings, three consecutive 3.5 GiB samples resumed it.
+  Shared cgroup counters cannot identify which job experienced an OOM kill.
+- Rust's shared stdout/stderr budget produced `OutputLimit` and retained 37 bytes
+  for continuous stderr. In step 2 a Python child writes 42 bytes to stderr.
+  Bounded `run_compiler` retains 37, reports truncation and returns exit code 0.
+
+**Rust-only baseline checks.** The [synthetic compiler](../rust/crates/pm-executor/tests/baseline.rs)
+never ran for missing metadata, a different toolchain, a CRLF-to-LF manifest
+change or a conflicting revision. Each yielded `ENV_FAULT`. With matching pins,
+an absent revision marker allowed the simulated success, leaving the revision
+unconfirmed. Missing or wrong version output and another declaration's axiom
+report yielded `ENV_FAULT`. With real Lean 4.36.0 and a synthetic 4.35.0 pin,
+both the valid and false declarations yielded `ENV_FAULT` in Rust.
+
+### Python responsibilities outside the Rust probe API
+
+| Python surface | Limit of this comparison |
+| --- | --- |
+| `prepare_source`, `check_scoped_fragment`, `verify_template`, L1 `verify` | The header check omits forbidden tokens, scoped options, theorem and signature checks, fragment hygiene and multi-file rules. Mock and placeholder-permitting modes have no Rust probe equivalent here. |
+| `check_axioms` (`AXIOMS`), `preflight` (L2), `verify_module`, `certificate_export` | One named declaration per probe. No job verification, toolkit preflight, multi-target contract evaluation or certificate export. |
+| [Inventory](../proofmesh/verifier_inventory.py), [overlays](../proofmesh/overlays.py), `build_module`, `compile_overlay` | Pin checks and a cooperating writer lock do not verify package contents, build identities, overlay resolution or reader consistency during publication. |
+| `slot_limits`, sandbox selection and `VerifyResult` | No comparison of slot scheduling, isolation, diagnostic text, retryability, job accounting, timings or resource evidence. Worker admission, leases and reporting are outside [#500](493-python-inventory.md). |
+
+## Same-source Lean results
+
+Each populated result is the label asserted for **both** implementations.
+A dash means the fixture was absent from that test. The harness maps Rust
+`Checked` and Python `ok and compiler_checked` to `checked`. On failure it
+compares the class. The declaration column omits the `theorem goal :` prefix.
+
+| Synthetic declaration `goal` | [lean_parity](../rust/crates/pm-executor/tests/lean_parity.rs) | [baseline](../rust/crates/pm-executor/tests/baseline.rs) |
+| --- | --- | --- |
+| `True := by trivial` | `checked` | `checked` |
+| `(True = True) := propext Iff.rfl` | — | `checked` |
+| `False := by trivial` | `LEAN_DIAG` | `LEAN_DIAG` |
+| `True := by exact (` | `LEAN_DIAG` | — |
+| `True := by sorry` | `LEAN_DIAG` | `LEAN_DIAG` |
+| `axiom extra : True` followed by `True := extra` | — | `LEAN_DIAG` |
+
+Equal labels can hide different rejection stages. Python's strict guard rejects
+`sorry` and `axiom` before calling `lake env lean` on a file. Rust takes a
+declaration name, appends `#print axioms` and runs `lean --stdin`. Its API
+has no frozen-signature argument. Both Rust fixtures use `-M 512 -j 1`,
+a 64 KiB output budget and an 8 GiB per-process address-space ceiling.
+The Rust timeout is 20 seconds in `lean_parity` and 10 seconds in `baseline`.
+
+## Reproduce from the repository root
+
+Use Linux with procfs, an executable `rust/target`, `/bin/sh` with `ulimit -v`
+and the locked crates already cached. The [workspace](../rust/Cargo.toml)
+declares Rust 1.88.0 and [Python metadata](../pyproject.toml) requires Python
+3.11+ and pytest 8+ for development. The local run used Rust 1.100.1,
+Python 3.14.10 and pytest 9.2.0. No Host, database or Worker service is needed.
+
+### 1. Text, process, memory and simulated compiler fixtures
+
+Set `PM_GUARD_REFERENCE_PYTHON` as shown to activate the Python comparison.
+Without it, the guard tests check only Rust expectations.
+
+```sh
+(
+  set -eu
+  mkdir -p rust/target
+  export TMPDIR="$PWD/rust/target" CARGO_TARGET_DIR="$PWD/rust/target"
+  PM_GUARD_REFERENCE_PYTHON="$(command -v python3)" \
+    cargo test --offline --locked -j 1 --manifest-path rust/Cargo.toml -p pm-executor \
+      --test guard --test capacity --test lifecycle --test baseline --test lean_parity \
+      -- --test-threads=1
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B -m pytest -q -p no:cacheprovider \
+    tests/test_capacity.py tests/test_compiler_cleanup.py tests/test_verifier_core.py \
+    tests/test_worker_compile_lock.py::test_workspace_lock_serializes_builders_and_allows_readers \
+    tests/test_worker_compile_lock.py::test_workspace_lock_allows_parallel_readers \
+    -k 'not test_admission_url_tier_and_digest_contracts'
+)
+```
+
+Observed 13 Rust passes (2 guard, 6 capacity, 4 lifecycle, 1 baseline) and
+2 ignored Lean comparisons. Python reported 24 passed and 1 deselected.
+
+### 2. Check Python source rejection and diagnostic truncation
+
+The static check distinguishes a false proof that passes source preparation
+from forbidden tokens and a mismatched signature. The only child here is a
+fixed Python stderr writer. Expect `Python boundary checks passed`.
+
+```sh
+TMPDIR="$PWD/rust/target" python3 -B - <<'PY'
+from io import BytesIO
+from sys import executable
+from proofmesh.verifier import run_compiler
+from proofmesh.verifier_contract import prepare_source
+
+def prepare(source, signature="theorem goal : True"):
+    _, guard, errors = prepare_source(source, signature, allow_sorry=False,
+        target_module=None, allowed_imports=(), l2=False, audit_target="goal")
+    return guard, errors
+
+signature = "theorem goal : False"
+assert prepare(signature + " := by trivial", signature)[1] == []
+for source, token in [("theorem goal : True := by sorry", "sorry"),
+                      ("axiom extra : True\ntheorem goal : True := extra", "axiom")]:
+    guard, errors = prepare(source)
+    assert not guard.ok and errors and [f["token"] for f in guard.findings] == [token]
+guard, errors = prepare("theorem goal : True := by trivial", signature)
+assert guard.ok and errors == ["expected exactly one frozen theorem signature"]
+
+log, truncated = BytesIO(), []
+code, _ = run_compiler(
+    [executable, "-I", "-S", "-c", "import sys\nsys.stderr.write('abcdef' * 7)"],
+    output=log, cwd=None, timeout=5, local=True, max_output_bytes=37,
+    on_truncate=lambda: truncated.append(True),
+)
+assert code == 0 and truncated and log.getvalue() == (b"abcdef" * 7)[:37]
+print("Python boundary checks passed")
+PY
+```
+
+### 3. Opt in to the two real compiler comparisons
+
+Use the absolute directory containing the **installed Lean 4.36.0 and matching
+Lake binaries**. Adjust `bin` for a different installation. Skip this block if
+only download shims are available. Both harnesses run Lean on trusted constants
+without a submission sandbox. The baseline test runs `lake update` in a fresh
+dependency-free fixture. Cargo's `--offline` applies only to Cargo. Keep the
+fixture unchanged and both revision overrides empty so its marker is used.
+
+```sh
+(
+  set -eu
+  bin="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin"
+  "$bin/lean" --version
+  "$bin/lake" --version
+  mkdir -p rust/target
+  TMPDIR="$PWD/rust/target" CARGO_TARGET_DIR="$PWD/rust/target" \
+    PROOFMESH_PROJECT_REVISION= PROOFMESH_IMAGE_REVISION= \
+    PROOFMESH_COMPILE_LOCK_PATH="$PWD/rust/target/pm-executor-fixture.lock" \
+    PM_EXECUTOR_LEAN_BIN="$bin" PM_EXECUTOR_PYTHON="$(command -v python3)" \
+    cargo test --offline --locked -j 1 --manifest-path rust/Cargo.toml -p pm-executor \
+      --test baseline --test lean_parity -- --ignored --test-threads=1
+)
+```
+
+Observed one pass in each target, covering the nine paired cases above.
+An ignored or filtered test supplies no evidence for that comparison.
