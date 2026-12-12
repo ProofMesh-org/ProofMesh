@@ -1215,6 +1215,17 @@ where
             .await
     }
 
+    async fn promote_github_verifier(
+        &self,
+        auth: &AuthContext,
+        input: &pm_domain::PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DomainError> {
+        require_admin_role(auth)?;
+        let actor = auth.member_id.as_deref().unwrap_or("host");
+        self.admin.promote_github_verifier(actor, input, now).await
+    }
+
     async fn publish_notice(
         &self,
         auth: &AuthContext,

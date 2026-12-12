@@ -489,6 +489,29 @@ pub async fn admin_token_revoke(
     }
 }
 
+pub async fn promote_github_verifier(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::POST {
+        return crate::fallback::proxy(State(state), request).await;
+    }
+    let now = now_seconds();
+    let auth = match authorize_admin(&state, request.headers(), now).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let input = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
+        Ok(input) => input,
+        Err(err) => return err.into_response(),
+    };
+    match state
+        .account_service()
+        .promote_github_verifier(&auth, &input, now)
+        .await
+    {
+        Ok(count) => ok_json(&json!({"promoted_devices": count})),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustPayload {

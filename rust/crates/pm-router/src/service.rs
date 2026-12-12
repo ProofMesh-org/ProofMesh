@@ -484,6 +484,13 @@ pub trait AccountControlService: Send + Sync {
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DomainError>;
 
+    async fn promote_github_verifier(
+        &self,
+        auth: &AuthContext,
+        input: &pm_domain::PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DomainError>;
+
     async fn publish_notice(
         &self,
         auth: &AuthContext,
@@ -609,6 +616,14 @@ impl AccountControlService for UnwiredAccountControlService {
         _trusted: bool,
         _now: f64,
     ) -> Result<AdminMemberTokenRecord, DomainError> {
+        Err(account_unwired())
+    }
+    async fn promote_github_verifier(
+        &self,
+        _auth: &AuthContext,
+        _input: &pm_domain::PromoteGitHubVerifier,
+        _now: f64,
+    ) -> Result<u64, DomainError> {
         Err(account_unwired())
     }
     async fn publish_notice(

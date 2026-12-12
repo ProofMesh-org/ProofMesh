@@ -795,6 +795,21 @@ impl<R: AccountAdminRepository> AdminControlService<R> {
         Self { repo }
     }
 
+    pub async fn promote_github_verifier(
+        &self,
+        actor: &str,
+        input: &PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DomainError> {
+        if input.github_id <= 0 || input.member_id.is_empty() {
+            return Err(DomainError::BadRequest("invalid GitHub membership".into()));
+        }
+        self.repo
+            .promote_github_verifier(actor, input, now)
+            .await
+            .map_err(DataError::into_domain)
+    }
+
     pub async fn set_maintenance(
         &self,
         enabled: bool,

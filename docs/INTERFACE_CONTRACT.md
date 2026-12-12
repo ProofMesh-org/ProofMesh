@@ -42,6 +42,11 @@
 `goldbach` `goldbach/catalogue` `goldbach/report` `invites` `modules` `notices` `notices/revoke`
 `verifiers/cooldown` `verifiers/health-events` `verifiers/selfcheck-legacy`。
 
+`POST /api/admin/github/promote-verifier` 由 Rust Host 的 `admin-control` 路由组处理。
+请求携带 `github_id`、`member_id` 和按面板读取顺序传入的 `expected_roles` 数组。
+Host 只允许将已有的 `draft_verifier` 提升为 `trusted_verifier`，返回 `promoted_devices` 设备数。
+绑定不存在返回 404，角色变化或已提升返回 409。客户端应刷新成员列表，禁止自动重试为普通角色修改。
+
 ### 2.4 设备登录（GitHub OAuth）
 `/auth/github/`：`start` `callback` `session` `account` `logout`；设备流 `device/start` `device/poll`
 `device/activate`。登录限流 429；cookie 无效 403；登录禁用 404。

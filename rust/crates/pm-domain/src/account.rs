@@ -306,6 +306,33 @@ pub struct GitHubDeviceSummary {
     pub role: String,
 }
 
+/// Snapshot confirmed by an administrator. The server decides the only allowed change.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteGitHubVerifier {
+    pub github_id: i64,
+    pub member_id: String,
+    pub expected_roles: Vec<String>,
+}
+
+impl PromoteGitHubVerifier {
+    pub fn promoted_roles(&self, current: &[String]) -> Result<Vec<String>, DomainError> {
+        if current != self.expected_roles || !current.iter().any(|role| role == "draft_verifier") {
+            return Err(DomainError::Conflict(
+                "refresh the draft verifier membership".into(),
+            ));
+        }
+        validate_member_roles(current, None)?;
+        let mut roles = current.to_vec();
+        for role in &mut roles {
+            if role == "draft_verifier" {
+                *role = "trusted_verifier".into();
+            }
+        }
+        Ok(roles)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GitHubAuditEntry {
     pub id: i64,

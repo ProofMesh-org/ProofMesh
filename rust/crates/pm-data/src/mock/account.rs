@@ -60,6 +60,7 @@ pub struct MockAccountState {
     pub github_flows: BTreeMap<String, (String, f64)>,
     pub github_sessions: BTreeMap<String, MockGitHubSessionRow>,
     pub github_member_logins: BTreeMap<i64, String>,
+    pub github_members: BTreeMap<i64, GitHubMemberRecord>,
     pub github_devices: BTreeMap<i64, MockGitHubDeviceRow>,
     pub github_audit: Vec<GitHubAuditEntry>,
     pub notices: Vec<MockNoticeRow>,
@@ -635,6 +636,40 @@ impl AccountAdminRepository for MockAccountRepo {
             .worker_trusted
             .insert(record.member_id.clone(), trusted);
         Ok(record)
+    }
+
+    async fn promote_github_verifier(
+        &self,
+        actor: &str,
+        input: &PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let member = state
+            .github_members
+            .get_mut(&input.github_id)
+            .filter(|member| member.member_id == input.member_id)
+            .ok_or_else(|| DataError::NotFound("GitHub membership".into()))?;
+        member.roles = input
+            .promoted_roles(&member.roles)
+            .map_err(|err| DataError::Conflict(err.to_string()))?;
+        let mut promoted = 0;
+        for device in state.github_devices.values_mut() {
+            if device.github_id == input.github_id && device.role == "draft_verifier" {
+                device.role = "trusted_verifier".into();
+                promoted += 1;
+            }
+        }
+        let id = state.github_audit.len() as i64 + 1;
+        state.github_audit.push(GitHubAuditEntry {
+            id,
+            actor: actor.into(),
+            action: "promote_verifier".into(),
+            github_id: Some(input.github_id),
+            member_id: Some(input.member_id.clone()),
+            at: now,
+        });
+        Ok(promoted)
     }
 
     async fn create_github_flow(

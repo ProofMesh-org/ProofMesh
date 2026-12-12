@@ -477,7 +477,10 @@ impl AppState {
             if method == axum::http::Method::POST
                 && (matches!(
                     path,
-                    "/api/admin/notices" | "/api/admin/notices/revoke" | "/api/admin/maintenance"
+                    "/api/admin/github/promote-verifier"
+                        | "/api/admin/notices"
+                        | "/api/admin/notices/revoke"
+                        | "/api/admin/maintenance"
                 ) || is_single_segment_suffix(
                     path.strip_suffix("/revoke").unwrap_or(""),
                     "/api/admin/invites/",
@@ -928,6 +931,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/invites/{invite_id}/revoke",
                 any(routes::account::admin_invite_revoke),
+            )
+            .route(
+                "/api/admin/github/promote-verifier",
+                any(routes::account::promote_github_verifier),
             )
             .route("/api/admin/tokens", any(routes::account::admin_tokens))
             .route(
@@ -3573,7 +3580,22 @@ mod tests {
             phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/tokens/a/trust")
         );
 
+        let promotion = "/api/admin/github/promote-verifier";
+        assert!(phase4_state.serves_natively(&axum::http::Method::POST, promotion));
+        assert!(!phase4_state.serves_natively(&axum::http::Method::GET, promotion));
         let app = build_router(phase4_state);
+        let (status, _, _) =
+            call(app.clone(), post_json(promotion, Some("member"), json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let invalid = json!({
+            "github_id": 7,
+            "member_id": "test",
+            "expected_roles": ["draft_verifier"],
+            "roles": ["admin"]
+        });
+        let (status, _, _) =
+            call(app.clone(), post_json(promotion, Some("planner"), invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Malformed JSON on POST /api/invites/redeem -> 400
         let bad_json = Request::builder()

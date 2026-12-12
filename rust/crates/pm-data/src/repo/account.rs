@@ -104,6 +104,13 @@ pub trait AccountAdminRepository: Send + Sync {
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError>;
 
+    async fn promote_github_verifier(
+        &self,
+        actor: &str,
+        input: &PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DataError>;
+
     // GitHub OAuth flows, sessions, devices & audit (/auth/github/*)
     async fn create_github_flow(
         &self,
@@ -1103,6 +1110,53 @@ impl AccountAdminRepository for PgRepositories {
             .await?;
         tx.commit().await?;
         Ok(record)
+    }
+
+    async fn promote_github_verifier(
+        &self,
+        actor: &str,
+        input: &PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let current: String = sqlx::query_scalar(
+            "SELECT roles FROM github_members WHERE github_id = $1 AND member_id = $2 FOR UPDATE",
+        )
+        .bind(input.github_id)
+        .bind(&input.member_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DataError::NotFound("GitHub membership".into()))?;
+        let roles = input
+            .promoted_roles(&decode_roles_json(&current)?)
+            .map_err(|err| DataError::Conflict(err.to_string()))?;
+        sqlx::query("UPDATE github_members SET roles = $1 WHERE github_id = $2")
+            .bind(json!(roles).to_string())
+            .bind(input.github_id)
+            .execute(&mut *tx)
+            .await?;
+        // Authentication reads the device role on each request. Only the next
+        // authenticated heartbeat can mark a particular Worker as trusted.
+        let promoted = sqlx::query(
+            "UPDATE github_devices SET role = 'trusted_verifier'
+             WHERE github_id = $1 AND role = 'draft_verifier'",
+        )
+        .bind(input.github_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query(
+            "INSERT INTO github_audit(actor, action, github_id, member_id, at)
+             VALUES ($1, 'promote_verifier', $2, $3, $4)",
+        )
+        .bind(actor)
+        .bind(input.github_id)
+        .bind(&input.member_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(promoted)
     }
 
     async fn create_github_flow(
