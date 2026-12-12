@@ -50,7 +50,8 @@ jobs:
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         with:
           repository: ProofMesh-org/proofmesh-client
-          ref: e8edbfe5c5718eb451a5de010e05411ddf7f8010
+          # Test the Client PR before either main release. See docs/IMAGE_RELEASE.md.
+          ref: c0ba8773acba7e5eab4d4118bfca996b9e15af7f
           path: client
           persist-credentials: false
       - uses: actions/setup-python@v5
