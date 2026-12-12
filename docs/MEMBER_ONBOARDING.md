@@ -25,7 +25,7 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 
 确认 [Participant v3](../.github/workflows/participant-v3.yml) 的 dev-installer 任务成功后，
 先在 [预发站](https://proofmesh.dwknowledge.cloud) 绑定 GitHub。使用 Python 3.11+ 和 Docker Compose v2。
-以下命令仅安装预发个人 Verifier，去掉末尾的身份参数可打开多选菜单。
+维护者启用 DEV 发布通道并确认公开下载可用后，以下命令仅安装预发个人 Verifier，去掉末尾的身份参数可打开多选菜单。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.sh | sh -s -- verifier

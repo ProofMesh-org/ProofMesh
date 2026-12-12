@@ -13,13 +13,13 @@ Docker Compose 与真实 Lean 的正反例验收。PR 只验收，不能发布�
 
 ### DEV 测试通道
 
-Verifier、Worker、打包脚本或此工作流的改动合入 dev 后，流水线自动发布
+DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 Actions 变量 `ENABLE_PARTICIPANT_V3_DEV` 设为 `true`。启用后，Verifier、Worker、打包脚本或此工作流的改动合入 dev 时，流水线自动发布
 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-<Engine 完整提交号>`。
 两个架构均用固定 Client 提交生成的测试包执行真实草稿验证。镜像通过匿名双架构索引检查后，
 将已验收的安装包发布到本仓独立分支 `v3-dev-dist`，再逐个比对公开下载。
 测试包绑定同一提交的镜像与预发 Host，详见[测试入口](MEMBER_ONBOARDING.md#dev-预发测试)。
 更新 Client 时在工作流中审查并更新固定提交号，无需跨仓写权限。
-失败可重跑同一提交，已有 DEV 标签只读。旧流水线无法覆盖较新的入口。
+停用时删除该变量或将其设为 `false`，后续运行只验收。失败可重跑同一提交，已有 DEV 标签只读。旧流水线无法覆盖较新的入口。
 需要回退时提交回退改动，验收后产生新的 DEV 版本。已安装的测试节点需重跑脚本更新。
 
 ### 正式通道

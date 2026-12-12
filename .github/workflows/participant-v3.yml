@@ -78,7 +78,7 @@ jobs:
             "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback --client client/dist/client.pyz
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && runner.arch == 'X64'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.ENABLE_PARTICIPANT_V3_DEV == 'true' && runner.arch == 'X64'
         with:
           name: tested-dev-client
           path: client/dist/
@@ -93,7 +93,7 @@ jobs:
   release-request:
     if: >-
       github.repository == 'ProofMesh-org/ProofMesh' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/dev') ||
+      ((github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.ENABLE_PARTICIPANT_V3_DEV == 'true') ||
        (github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
         github.event.repository.default_branch == 'main'))
     runs-on: ubuntu-latest
@@ -185,7 +185,7 @@ jobs:
 
   dev-installer:
     needs: publish
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.ENABLE_PARTICIPANT_V3_DEV == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -32,9 +32,13 @@ def test_participant_publish_channel_and_permissions():
     request = workflow["jobs"]["release-request"]
     assert "github.event.repository.default_branch == 'main'" in request["if"]
     assert "github.event_name == 'push' && github.ref == 'refs/heads/dev'" in request["if"]
+    assert "vars.ENABLE_PARTICIPANT_V3_DEV == 'true'" in request["if"]
     installer = workflow["jobs"]["dev-installer"]
     assert installer["needs"] == "publish"
-    assert installer["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/dev'"
+    assert installer["if"] == (
+        "github.event_name == 'push' && github.ref == 'refs/heads/dev' && "
+        "vars.ENABLE_PARTICIPANT_V3_DEV == 'true'"
+    )
     assert installer["permissions"] == {"contents": "write"}
     assert publish["permissions"] == {"contents": "read", "packages": "write"}
     tag = (root / "deploy/verifier/release-tag").read_text().strip()
