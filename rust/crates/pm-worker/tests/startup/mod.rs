@@ -102,6 +102,12 @@ impl Node {
             assert_eq!(body["worker_id"], "fixture");
             assert_eq!(body["backend"], "lean");
             let caps = &body["capabilities"];
+            assert_eq!(body["max_concurrency"], 1);
+            assert_eq!(body["memory_tier"], "8g");
+            assert_eq!(caps["build"], false);
+            assert_eq!(caps["reserve_short_slot"], false);
+            assert_eq!(caps["self_update"], false);
+            assert!(caps.get("participant_shared_drafts").is_none());
             assert_eq!(caps["only_own"], true);
             assert_eq!(caps["image_tier"], "basic");
             assert_eq!(caps["classes"], json!(["SHORT"]));
@@ -234,4 +240,122 @@ fn personal_bundle_argv_replays_with_explicit_host_and_token_file() {
     }
     cmd.args(["--worker-id", "fixture", "--once"]);
     node.run(&mut cmd, &[DENIED], pm_worker::Error::Status(403));
+}
+
+#[test]
+fn node_cli_rejects_conflicting_options_and_unsupported_work() {
+    let node = Node::new();
+    for (mode, opt_in) in [
+        ("--personal", "isolated-personal"),
+        ("--shared-drafts", "isolated-shared-drafts"),
+    ] {
+        for args in [
+            &["--personal"][..],
+            &["--shared-drafts"],
+            &["--probe-host"],
+            &["--admission"],
+            &["--dev-mock"],
+            &["--backend", "mock"],
+            &["--tier", "heavy"],
+            &["--classes", "LONG"],
+            &["--memory-tier", "16g"],
+            &["--max-concurrency", "2"],
+            &["--reserve-short-slot"],
+            &["--build"],
+            &["--preset", "ops"],
+            &["--worker-id", "fixture", "--worker-id", "other"],
+            &["--url", "--once"],
+            &["--token-file", ""],
+        ] {
+            let out = node
+                .command()
+                .env("PROOFMESH_WORKER_MODE", opt_in)
+                // Prevent daemon startup even if an option becomes accepted.
+                .env_remove("PROOFMESH_URL")
+                .arg(mode)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{mode} {args:?}");
+            assert!(out.stdout.is_empty());
+            assert!(out.stderr.starts_with(b"Usage: pm-worker"));
+        }
+    }
+    assert!(fs::read_dir(node.root.path().join("state"))
+        .unwrap()
+        .next()
+        .is_none());
+    assert_eq!(
+        node.listener.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn shared_drafts_rejects_mode_mismatch_and_unqualified_nodes() {
+    let node = Node::new();
+    let reject = |cmd: &mut Command| node.run(cmd, &[], pm_worker::Error::Configuration);
+    let shared = || {
+        let mut cmd = node.command();
+        cmd.arg("--shared-drafts")
+            .env("PROOFMESH_WORKER_MODE", "isolated-shared-drafts");
+        cmd
+    };
+    let state = node.root.path().join("state");
+    reject(
+        node.command()
+            .arg("--personal")
+            .env_remove("PROOFMESH_WORKER_MODE"),
+    );
+    reject(
+        node.command()
+            .arg("--personal")
+            .env("PROOFMESH_WORKER_MODE", "isolated-shared-drafts"),
+    );
+    reject(
+        node.command()
+            .arg("--shared-drafts")
+            .env("PROOFMESH_SHARED_SLOT_MEMORY", "16g"),
+    );
+    assert!(fs::read_dir(&state).unwrap().next().is_none());
+
+    // A mismatched project would also fail later. Check that an incorrect
+    // slot budget is rejected before Host/journal creation in its own right.
+    reject(&mut shared());
+    reject(shared().env("PROOFMESH_SHARED_SLOT_MEMORY", "8g"));
+    assert!(!state.join("completions.sqlite").exists());
+    reject(shared().env("PROOFMESH_SHARED_SLOT_MEMORY", "16g"));
+    assert!(state.join("completions.sqlite").is_file());
+}
+
+#[test]
+fn invalid_explicit_options_do_not_fall_back_to_valid_environment() {
+    let node = Node::new();
+    for args in [
+        ["--worker-id", "invalid id"],
+        ["--url", "invalid"],
+        ["--token-file", "relative"],
+    ] {
+        node.run(
+            node.command().arg("--personal").args(args),
+            &[],
+            pm_worker::Error::Configuration,
+        );
+    }
+    // A token for probe mode cannot substitute for the node's credential file.
+    node.run(
+        node.command()
+            .arg("--personal")
+            .env_remove("PROOFMESH_TOKEN_FILE")
+            .env("PROOFMESH_TOKEN", "probe-fixture"),
+        &[],
+        pm_worker::Error::Configuration,
+    );
+    node.run(
+        node.command()
+            .arg("--personal")
+            .env("PROOFMESH_SHARED_SLOT_MEMORY", "16g"),
+        &[DENIED],
+        pm_worker::Error::Status(403),
+    );
 }
