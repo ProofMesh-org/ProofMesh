@@ -59,6 +59,8 @@ impl Registration {
             || job.trust_tier != "DRAFT"
             || job.backend != "lean"
             || job.lease_epoch <= 0
+            || !job.lease_expires_at.is_finite()
+            || job.lease_expires_at <= 0.0
             || sent > now
             || deadline <= now
         {
@@ -170,6 +172,38 @@ mod tests {
         raw["job"]["lease_ttl"] = json!(5);
         reg.accept_claim(&raw, now, now).unwrap().unwrap()
     }
+    #[test]
+    fn claims_reject_wrong_identity_scope_and_late_delivery() {
+        let now = Instant::now();
+        let mut reg = Registration::new("fixture".into()).unwrap();
+        reg.ready = true;
+        let mut raw = json!({"job":assigned(now).job()});
+        raw["job"]["lease_ttl"] = json!(1);
+        for (key, value) in [
+            ("worker_id", json!("other")),
+            ("lease_epoch", json!(0)),
+            ("trust_tier", json!("AUTHORITATIVE")),
+            ("kind", json!("L2")),
+            ("job_class", json!("LONG")),
+        ] {
+            let mut invalid = raw.clone();
+            invalid["job"][key] = value;
+            assert!(matches!(
+                reg.accept_claim(&invalid, now, now),
+                Err(Error::InvalidReply)
+            ));
+        }
+        assert!(matches!(
+            reg.accept_claim(&raw, now, now + Duration::from_secs(1)),
+            Err(Error::InvalidReply)
+        ));
+        assert!(matches!(
+            reg.accept_claim(&json!({"job":null,"selfcheck_retired":true}), now, now),
+            Err(Error::Retired)
+        ));
+        assert_eq!(reg.personal_claim(), Err(Error::Retired));
+    }
+
     #[test]
     fn timeout_and_conflicts_prevent_writeback() {
         let now = Instant::now();
