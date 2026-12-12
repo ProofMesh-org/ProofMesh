@@ -20,9 +20,10 @@ use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
-    CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
-    GoldbachCatalogue, HealthPolicyConfig, HeartbeatCertificateInput, InviteRecord,
-    MaintenanceState, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
+    CreateInviteInput, CreateTaskInput, CreatedInvite, DeviceActivateSpec, DevicePollOutcome,
+    DeviceStartOutcome, DomainError, ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue,
+    HealthPolicyConfig, HeartbeatCertificateInput, InviteRecord, IssuedDevice, MaintenanceState,
+    MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
     RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
     SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
@@ -30,9 +31,10 @@ use pm_domain::{
     WorkerHeartbeatResponse,
 };
 use pm_router::{
-    build_router, now_seconds, AccountControlService, AppState, FallbackHandler, McpAuthOutcome,
-    McpControlService, MetricsService, PlannerControlService, ReadService, RouterTelemetry,
-    RuntimeFlags, SettingsControlService, UnwiredAccountControlService, VerifierControlService,
+    build_router, now_seconds, AccountControlService, AppState, DeviceFlowControlService,
+    FallbackHandler, McpAuthOutcome, McpControlService, MetricsService, PlannerControlService,
+    ReadService, RouterTelemetry, RuntimeFlags, SettingsControlService,
+    UnwiredAccountControlService, UnwiredDeviceFlowService, VerifierControlService,
 };
 use pm_service::account::sha256_hex;
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
@@ -43,8 +45,9 @@ use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession};
 use pm_service::{
-    AdminControlService, AdminSettingsService, InviteTokenService, McpService, PlannerWriteService,
-    ProverInstanceService, SchemaMigrationService, ServiceRegistry, VerifierService,
+    AdminControlService, AdminSettingsService, GitHubDeviceFlowService, GitHubDeviceHttpClient,
+    InviteTokenService, McpService, PlannerWriteService, ProverInstanceService,
+    SchemaMigrationService, ServiceRegistry, VerifierService,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -1323,9 +1326,95 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
     Ok(report)
 }
 
+/// Device-flow boundary (#416 E) over the `pm-service` orchestration. The
+/// wrapper exists because the trait lives in `pm-router` while the service
+/// type lives in `pm-service` (orphan rule).
+pub struct HostDeviceFlowService<R> {
+    inner: GitHubDeviceFlowService<R>,
+}
+
+impl<R> HostDeviceFlowService<R> {
+    pub fn new(inner: GitHubDeviceFlowService<R>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl<R> DeviceFlowControlService for HostDeviceFlowService<R>
+where
+    R: AccountAdminRepository + AuthRepository + Send + Sync,
+{
+    async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
+        self.inner.device_start().await
+    }
+    async fn device_poll(
+        &self,
+        device_code: &str,
+        now: f64,
+    ) -> Result<DevicePollOutcome, DomainError> {
+        self.inner.device_poll(device_code, now).await
+    }
+    async fn device_activate(
+        &self,
+        bearer: &str,
+        devices: Vec<DeviceActivateSpec>,
+        now: f64,
+    ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
+        self.inner.activate_devices(bearer, &devices, now).await
+    }
+    async fn github_account_read(
+        &self,
+        bearer: &str,
+        now: f64,
+    ) -> Result<GitHubAccountRead, DomainError> {
+        self.inner.account_read(bearer, now).await
+    }
+}
+
+/// The `github-device` route group is enabled but no GitHub App credentials
+/// are configured: mirrors the Python Host's 404
+/// `{"error": "GitHub login is disabled"}` for every `/auth/github/*` route.
+pub struct DisabledDeviceFlowService;
+
+macro_rules! device_flow_disabled {
+    () => {
+        Err(DomainError::NotFound("GitHub login is disabled".into()))
+    };
+}
+
+#[async_trait]
+impl DeviceFlowControlService for DisabledDeviceFlowService {
+    async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
+        device_flow_disabled!()
+    }
+    async fn device_poll(
+        &self,
+        _device_code: &str,
+        _now: f64,
+    ) -> Result<DevicePollOutcome, DomainError> {
+        device_flow_disabled!()
+    }
+    async fn device_activate(
+        &self,
+        _bearer: &str,
+        _devices: Vec<DeviceActivateSpec>,
+        _now: f64,
+    ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
+        device_flow_disabled!()
+    }
+    async fn github_account_read(
+        &self,
+        _bearer: &str,
+        _now: f64,
+    ) -> Result<GitHubAccountRead, DomainError> {
+        device_flow_disabled!()
+    }
+}
+
 struct WiredServices {
     read: Arc<dyn ReadService>,
     account: Arc<dyn AccountControlService>,
+    device_flow: Arc<dyn DeviceFlowControlService>,
     metrics: Option<Arc<dyn MetricsService>>,
     verifier: Option<Arc<dyn VerifierControlService>>,
     mcp: Option<Arc<dyn McpControlService>>,
@@ -1523,6 +1612,26 @@ pub async fn build_host_runtime(
                 static_identities,
                 registry,
             ));
+            // Device flow (#416 E): real GitHub client when the App
+            // credentials are configured, otherwise the fail-closed 404 stub
+            // (Python: `github` unset → "GitHub login is disabled").
+            let device_flow: Arc<dyn DeviceFlowControlService> = match (
+                config.github_client_id.as_deref(),
+                config.github_client_secret.as_deref(),
+            ) {
+                // RFC 8628 device grant needs only the client_id; the secret
+                // is intentionally not sent outbound (issue #648 review),
+                // but both credentials must be present to enable the flow.
+                (Some(client_id), Some(_client_secret)) => {
+                    let client = GitHubDeviceHttpClient::new(client_id)
+                        .map_err(|_| "cannot initialize the GitHub device-flow client")?;
+                    Arc::new(HostDeviceFlowService::new(GitHubDeviceFlowService::new(
+                        repositories.clone(),
+                        Arc::new(client),
+                    )))
+                }
+                _ => Arc::new(DisabledDeviceFlowService),
+            };
             let host_settings: Arc<dyn SettingsControlService> =
                 Arc::new(HostSettingsService::new(operator_settings));
             // The Rust Host always wires the certificate queue next to the
@@ -1548,6 +1657,7 @@ pub async fn build_host_runtime(
             WiredServices {
                 read,
                 account,
+                device_flow,
                 metrics: Some(metrics),
                 verifier: Some(verifier),
                 mcp: Some(mcp),
@@ -1559,6 +1669,7 @@ pub async fn build_host_runtime(
         None if config.allow_unwired => WiredServices {
             read: Arc::new(UnwiredReadService),
             account: Arc::new(UnwiredAccountControlService),
+            device_flow: Arc::new(UnwiredDeviceFlowService),
             metrics: None,
             verifier: None,
             mcp: None,
@@ -1575,6 +1686,7 @@ pub async fn build_host_runtime(
 
     let state = AppState::new(wired.read)
         .with_account_service(wired.account)
+        .with_device_flow_service(wired.device_flow)
         .with_trust_proxy_hops(config.trust_proxy_hops)
         .with_metrics_service(wired.metrics)
         .with_verifier_service(wired.verifier)

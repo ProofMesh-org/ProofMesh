@@ -71,6 +71,12 @@ pub struct HostConfig {
     pub github_login: bool,
     pub open_registration: bool,
     pub github_enforced: bool,
+    /// GitHub App credentials for the device flow
+    /// (`PROOFMESH_GITHUB_CLIENT_ID`/`PROOFMESH_GITHUB_CLIENT_SECRET`, the
+    /// same variables the Python Host reads). `None` when neither is set;
+    /// setting only one is a configuration error (Python `App.configured`).
+    pub github_client_id: Option<String>,
+    pub github_client_secret: Option<String>,
     pub public_dashboard: bool,
     pub host_token: Option<String>,
     pub member_tokens: Vec<StaticMemberToken>,
@@ -230,7 +236,6 @@ impl HostConfig {
             Some(raw) => parse_member_tokens(&raw)?,
             None => load_python_member_tokens(&lookup)?,
         };
-        let github_login = flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN");
         let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION") {
             Some(_) => flag(&lookup, "PROOFMESH_OPEN_REGISTRATION"),
             None => lookup("PROOFMESH_ORIGIN").is_some_and(|origin| {
@@ -241,6 +246,35 @@ impl HostConfig {
             }),
         };
         let github_enforced = flag(&lookup, "PROOFMESH_RUST_GITHUB_ENFORCED");
+        // Python `github_auth.App.configured`: both unset disables GitHub
+        // login; exactly one set is a startup error rather than a silent
+        // half-configuration.
+        let github_client_id = lookup("PROOFMESH_GITHUB_CLIENT_ID")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let github_client_secret = lookup("PROOFMESH_GITHUB_CLIENT_SECRET")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        match (github_client_id.is_some(), github_client_secret.is_some()) {
+            (true, true) | (false, false) => {}
+            _ => {
+                return Err(
+                    "PROOFMESH_GITHUB_CLIENT_ID and PROOFMESH_GITHUB_CLIENT_SECRET must be \
+                     configured together"
+                        .into(),
+                );
+            }
+        }
+        // Issue #648 review: the device flow is wired exactly when both App
+        // credentials are present, but `AuthService` only validates
+        // `pm_device_*` tokens when GitHub login is on. An operator following
+        // the Python Host habit (credentials only, no
+        // `PROOFMESH_RUST_GITHUB_LOGIN`) would issue tokens every request
+        // then rejects with 401 — so complete credentials imply GitHub login
+        // (Python parity: `github_auth.App.configured` IS the credentials
+        // pair). The explicit flag can no longer contradict the credentials.
+        let github_login = flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN")
+            || (github_client_id.is_some() && github_client_secret.is_some());
         let fallback_timeout = match lookup("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -457,6 +491,8 @@ impl HostConfig {
             github_login,
             open_registration,
             github_enforced,
+            github_client_id,
+            github_client_secret,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
                 .map(|value| value.trim().to_lowercase())
             {

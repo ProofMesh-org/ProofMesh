@@ -4,6 +4,7 @@
 //! or the upstream Host directly.
 
 pub mod account;
+pub mod auth;
 pub mod dispatch;
 pub mod health;
 pub mod live;

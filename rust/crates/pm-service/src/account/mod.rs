@@ -2,7 +2,10 @@
 //! and schema migration handover services.
 //!
 //! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
-//! through `pm-data` repository traits.
+//! through `pm-data` repository traits. The device-flow submodule ([`device`]) is
+//! the exception that talks to GitHub over HTTP (via an injected client trait).
+
+pub mod device;
 
 use pm_data::{AccountAdminRepository, DataError, SchemaMigrationRepository};
 use pm_domain::*;
