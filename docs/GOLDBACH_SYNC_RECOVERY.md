@@ -76,3 +76,17 @@ Host 以 `goldbach_host_priority_rotation` 单独保存上一次轮转的任务 
 新任务、唯一根节点、来源记录及 Host 进度版本在同一个事务内提交。任务处于 `GOLDBACH_STANDBY`，`dispatch_enabled=0`。部分导入只使旧扫描版本失效，保留全量和优先轮次时间、次数与限流字段。重复导入相同契约不更新版本，既有任务的本地进度保持不变。冻结契约、根节点或进度版本冲突会回滚整批。
 
 在隔离 PG16 运行 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_goldbach_import --test pg_goldbach_sync`。此入口尚未接入定时器或生产环境。
+
+## Gateway 多目录复核
+
+`pm_host::gateway_scan::prepare` 先固定 Gateway 进度和缓存版本，再通过注入的 `DeskReader` 依次读取每个问题的目录、同一修订的注册表和活动页。读取时不占用数据库事务。`max_active` 限制全部目录合计的活动行数。分页结果需要从偏移零再次读取，只有两轮的 ID 集合相同时才使用第二轮的内容。这个限制不约束单条响应的字节数，实际传输适配器还需限制响应大小和请求时间。
+
+读取中断或丢弃计划时保留旧缓存。有效的限流截止时间只写入 `goldbach_gateway_sync_state`，重启后在截止前不请求任何目录。冲突时放弃旧计划，从零重新读取。读取成功后调用者仍须逐项提供 `Resolution`，所有决定与冻结契约校验通过后才会一起提交 `goldbach_gateway_catalogue` 和 Gateway 进度。错误或过期的旧缓存不能单独用作派发凭据。
+
+用隔离的 PostgreSQL 16 数据库复验。测试中第二个目录发生故障，再次读取遇到限流，旧计划无法提交。重新连接后先验证截止前上游调用数为零，再验证截止时一次完整扫描写入三个合成 ID 的首次发现时间。
+
+```sh
+PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --test gateway_scan
+```
+
+测试使用本地替身。这里没有启用生产网络适配器或定时任务。
