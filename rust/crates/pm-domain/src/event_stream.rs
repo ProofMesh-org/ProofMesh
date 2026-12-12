@@ -65,6 +65,12 @@ impl Record {
         normalize(&input, false, None)
     }
 
+    /// Stamp this normalized event at the local archive boundary without changing identity.
+    pub fn with_stored_ms(mut self, stored_ms: u64) -> Self {
+        self.0["stored_ms"] = stored_ms.into();
+        self
+    }
+
     /// Both local archive and external export use this serialization.
     pub fn json_line(&self) -> String {
         self.0.to_string()
