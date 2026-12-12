@@ -23,7 +23,7 @@ fn limits() -> Limits {
         address_space_bytes: 8 << 30,
     }
 }
-fn shell<'a>(script: &'a str) -> [&'a OsStr; 2] {
+fn shell(script: &str) -> [&OsStr; 2] {
     [OsStr::new("-c"), OsStr::new(script)]
 }
 fn wait_until(mut predicate: impl FnMut() -> bool) {

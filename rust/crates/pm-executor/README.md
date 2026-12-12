@@ -1,0 +1,5 @@
+# Local compiler probes
+
+This library currently supports trusted synthetic Lean probes on Linux. It does not verify submissions or replace the admission, guard, sandbox or certificate paths. The caller supplies absolute paths and owns the trusted working directory. The process group receives an empty environment, anonymous stdin, an address-space ceiling per process, a deadline and a shared stdout/stderr budget. Cancellation and timeout terminate the group. Builds sharing a cache must use the same persistent lock path. Other operating systems return an unsupported error.
+
+Run the lifecycle tests from the repository root with `cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor`. To compare the same four fixtures with the Python verifier, set `PM_EXECUTOR_LEAN_BIN` to the absolute directory containing Lean and Lake 4.36.0, and `PM_EXECUTOR_PYTHON` to the Python interpreter. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor --test lean_parity -- --ignored`. Only the valid declaration is accepted. The invalid proof, syntax error and placeholder are classified as Lean diagnostics.
