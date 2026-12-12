@@ -557,3 +557,52 @@ fn frozen_statement_guard_preserves_local_simp_boundaries() {
         assert!(!valid.compiler_checked && !valid.ok);
     }
 }
+
+#[test]
+fn strict_and_template_guards_match_legacy_proof_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let lock = path.join("workspace.lock");
+    let sha = format!("{:x}", Sha256::digest(b"{}"));
+    let v = verifier(path, Path::new("/missing-compiler"), &lock, &sha);
+    let stop = AtomicBool::new(false);
+    let sig = "theorem goal : True";
+    for (source, allowed, accepted) in [
+        (
+            "import Mathlib\ntheorem goal : True := by trivial\n",
+            BTreeSet::from(["Mathlib".to_owned()]),
+            true,
+        ),
+        ("theorem goal : True := by sorry\n", BTreeSet::new(), false),
+        (
+            "axiom bad : False\ntheorem goal : True := by trivial\n",
+            BTreeSet::new(),
+            false,
+        ),
+        (
+            "theorem goal : True := by\n  native_decide\n",
+            BTreeSet::new(),
+            false,
+        ),
+        (
+            "import Custom.Unapproved\ntheorem goal : True := by trivial\n",
+            BTreeSet::new(),
+            false,
+        ),
+    ] {
+        let module = Module {
+            source,
+            signatures: &[sig],
+            allowed_imports: &allowed,
+            target_module: None,
+        };
+        let strict = v.verify(&module, &stop);
+        assert_eq!(strict.guard_ok, accepted, "{source}: {strict:?}");
+        assert!(!strict.compiler_checked && !strict.ok);
+        if source.contains("sorry") {
+            let draft = v.verify_template(&module, &stop);
+            assert!(draft.guard_ok);
+            assert!(!draft.compiler_checked && !draft.elaborated);
+        }
+    }
+}

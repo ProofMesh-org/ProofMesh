@@ -342,13 +342,15 @@ mod tests {
         ));
         let path = root.join("events.jsonl");
         for enabled in [false, true] {
-            let cfg = CheckpointSinkConfig {
-                enabled,
-                path: Some(path.clone()),
-                slow_ms: 50.,
-                archive_dir: None,
-                archive_budget: None,
-            };
+            let cfg = CheckpointSinkConfig::from_lookup(|key| match key {
+                CHECKPOINT_ENABLED_ENV if enabled => Some("1".into()),
+                CHECKPOINT_PATH_ENV => Some(path.to_str().unwrap().into()),
+                CHECKPOINT_SLOW_MS_ENV => Some("50".into()),
+                _ => None,
+            });
+            assert_eq!(cfg.enabled, enabled);
+            assert_eq!(cfg.slow_ms, 50.);
+            assert_eq!(cfg.path.as_ref(), Some(&path));
             let sink = CheckpointLayer::from_config(&cfg).unwrap();
             tracing::subscriber::with_default(tracing_subscriber::registry().with(sink), || {
                 let ev = CheckpointEvent::new("worker", "verifier_queue", "worker.slot.complete")

@@ -10,8 +10,8 @@ From the repository root, use a temporary PG16 server with schema creation right
 
 | Coverage | IDs | Review rule |
 | --- | ---: | --- |
-| `mapped` | 161 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
-| `partial` | 103 | A related test exists. Keep the original for differences described in `qualification`. |
+| `mapped` | 165 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
+| `partial` | 99 | A related test exists. Keep the original for differences described in `qualification`. |
 | `legacy` | 109 | Keep the original behavior under test pending a replacement or an approved retirement. |
 
 `rust_target` lists comma-separated `path#function` references or `-` for an outstanding gap. The inventory check validates all references, uniqueness, the sorted ID digest and the classification of removed IDs. It runs with the source checkout. A missing case, stale secondary target, path traversal, duplicate ID or unmapped removal must fail validation. Counts describe review coverage only. Record actual passes, failures and ignored tests from the individual runs.
@@ -30,6 +30,8 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test legacy_in
 
 | Earlier fixture or behavior | Native target and expected result |
 | --- | --- |
+| Legacy checkpoint output and analysis | Resolve the enable switch, file and threshold with injected configuration. The four-row archive fixture requires a missing Worker claim, an oscillating task with hashed identity and a critical bridge finding. Default exit 0 becomes 2 with `--fail-on-critical`. Keep Python exception context manager coverage. |
+| Strict and template guards | [Static proof fixtures](../rust/crates/pm-executor/tests/verification.rs) check an allowed Mathlib import, forbidden axiom, native decision, unapproved import and strict versus template placeholders. No compiler is available to approve any proof. |
 | Worker valid extension lists | The wire validator accepts all three lists together, empty or containing Mathlib, with absent, null or named profile. Invalid JSON numbers cannot produce a lease or a TRANSPORT receipt. |
 | Goldbach gap, policy, retry and sync | Four `pm_domain` unit groups use in-memory values. They cover public projection, policy version conflicts, bounded retries, ambiguous receipts and rate limits without an official CLI or outbound requests. |
 | `pm-service/tests/live_parity.py` | [live_parity](../rust/crates/pm-service/tests/live_parity.rs) checks frozen public and private projections with and without attribution columns. Changing status to OPEN or inserting a public member key must fail comparison. See [fixture provenance](../rust/crates/pm-service/tests/fixtures/live_parity_provenance.md). |

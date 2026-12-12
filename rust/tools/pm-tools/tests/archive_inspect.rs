@@ -449,3 +449,100 @@ fn incomplete_joins_are_unknown_and_private_flags_are_not_echoed() {
     assert!(a["broken_hops_total"].is_null());
     assert_eq!(a["untracked_evidence_rows"], 1);
 }
+
+#[test]
+fn orphan_and_flapping_task_share_one_legacy_report() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("combined.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    let orphan = json!({"schema":"pm.checkpoint.v1","service":"pm-host","ts_ms":1,
+        "layer":"data","flow":"prover_mcp","stage":"mcp.enqueue.done","outcome":"ok",
+        "job_id":"vj_orphan","node_id":"n_1","lease_epoch":1,"after_state":"QUEUED",
+        "elapsed_ms":10.0,"anomaly_flags":["enqueue_no_worker_bridge"],"detail":{"replayed":false}});
+    writeln!(file, "{orphan}").unwrap();
+    for (ts, before, after) in [
+        (2, "ACTIVE", "GOLDBACH_STANDBY"),
+        (3, "GOLDBACH_STANDBY", "ACTIVE"),
+        (4, "ACTIVE", "GOLDBACH_STANDBY"),
+    ] {
+        let event = json!({"schema":"pm.checkpoint.v1","service":"goldbach-sync","ts_ms":ts,
+            "layer":"sync","flow":"goldbach_sync","stage":"gb.task.transition","outcome":"ok",
+            "task_id":"L-osc","before_state":before,"after_state":after,"elapsed_ms":ts+3});
+        writeln!(file, "{event}").unwrap();
+    }
+    drop(file);
+    let report = cli(
+        &[
+            "--file",
+            &input("sample", &path),
+            "--anomalies",
+            "--state-flaps",
+            "--limit",
+            "0",
+        ],
+        0,
+    );
+    assert_eq!(report["matched_rows"], 4);
+    let anomalies = &report["anomalies"];
+    assert_eq!(anomalies["has_critical"], true);
+    assert_eq!(
+        anomalies["broken_hops"][0]["kind"],
+        "enqueue_without_worker_claim"
+    );
+    assert!(anomalies["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["check_id"] == "CP-PRV-BRIDGE"));
+    let task = hex::encode(Sha256::digest(b"L-osc"));
+    assert_eq!(report["state_flaps"][0]["entity_id"], task);
+    assert!(!report.to_string().contains("L-osc"));
+    let label = input("sample", &path);
+    let gated = cli(
+        &[
+            "--file",
+            &label,
+            "--fail-on-critical",
+            "--state-flaps",
+            "--limit",
+            "0",
+        ],
+        2,
+    );
+    assert_eq!(gated["exit_code"], 2);
+    assert_eq!(gated["anomalies"], *anomalies);
+    assert_eq!(gated["state_flaps"], report["state_flaps"]);
+}
+
+#[test]
+fn severity_gate_distinguishes_unknown_from_clean_and_preserves_input_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input");
+    let file = input("sample", &path);
+    let args = ["--file", &file, "--fail-on-critical"];
+    assert_eq!(cli(&args, 4)["exit_code"], 4);
+    let clean = json!({"schema":"pm.checkpoint.v1","service":"pm-host","stage":"mcp.test","outcome":"ok","ts_ms":1});
+    for (data, status, verdict) in [
+        (String::new(), 1, Value::Null),
+        (TRACE.to_owned(), 3, Value::Null),
+        (format!("{clean}\n"), 0, json!(false)),
+        (
+            format!(
+                "{}bad row\n",
+                include_str!("fixtures/anomalies/input.jsonl")
+            ),
+            3,
+            json!(true),
+        ),
+    ] {
+        fs::write(&path, data).unwrap();
+        let report = cli(&args, status);
+        assert_eq!(report["exit_code"], status);
+        assert_eq!(report["anomalies"]["has_critical"], verdict);
+    }
+    cli(
+        &["--file", &file, "--fail-on-critical", "--fail-on-critical"],
+        64,
+    );
+}

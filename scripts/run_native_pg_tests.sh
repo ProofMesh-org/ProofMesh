@@ -77,6 +77,7 @@ grep -Eq '^test result: ok[.] 1 passed; 0 failed; 0 ignored' <<<"$report"
         check import
         check guard
         check verification frozen_statement_guard_preserves_local_simp_boundaries
+        check verification --exact strict_and_template_guards_match_legacy_proof_inputs
         check mcp_service input_validation_parity_tokens_paired_submission_fragments_and_modules
         check lifecycle probe_outcomes_preserve_python_execution_contract
         check capacity

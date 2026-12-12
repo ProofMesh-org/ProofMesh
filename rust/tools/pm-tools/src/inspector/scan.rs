@@ -302,7 +302,7 @@ impl<'a> Scan<'a> {
     pub fn report(self, expected: &BTreeSet<String>) -> (u8, Value) {
         let missing_count = expected.difference(&self.seen).count();
         let missing: Vec<_> = expected.difference(&self.seen).take(SAMPLE).collect();
-        let status = if self.findings.io_errors > 0 {
+        let mut status = if self.findings.io_errors > 0 {
             4
         } else if missing_count > 0
             || self.findings.bad_rows
@@ -331,6 +331,16 @@ impl<'a> Scan<'a> {
         }
         if let Some(anomalies) = self.anomalies {
             let report = anomalies.finish(!matches!(status, 3 | 4));
+            // Preserve missing-input, integrity and I/O statuses even if a
+            // readable subset already contains positive evidence.
+            if self.options.fail_on_critical && status == 0 {
+                status = match report["has_critical"].as_bool() {
+                    Some(false) => 0,
+                    Some(true) => 2,
+                    None => 3,
+                };
+                result["exit_code"] = json!(status);
+            }
             result["anomalies"] = report;
         }
         if let Some(waterfalls) = self.waterfalls {
