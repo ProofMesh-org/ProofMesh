@@ -109,12 +109,71 @@ fn input_and_header_contract() {
 }
 
 #[test]
+fn masked_header_and_raw_late_imports() {
+    assert_case(Case {
+        source: concat!(
+            "\x1c\nimport/- gap -/Conjectures.A\r\nimport Conjectures.A\n",
+            "import\u{a0}Main\n-- import Late",
+        ),
+        allowed: Some(&["Conjectures.A"]),
+        target: None,
+        limit: 1,
+        imports: &["Conjectures.A", "Conjectures.A"],
+        errors: &[
+            "proof file holds control characters",
+            "line 4: the word \"import\" appears after the import header lines",
+            "line 5: the word \"import\" appears after the import header lines",
+        ],
+    });
+
+    // An unmatched comment makes Python scan the entire header as raw text.
+    assert_case(Case {
+        source: "/- balanced -/\nimport Unknown\n/- open",
+        allowed: Some(&[]),
+        target: None,
+        limit: 1,
+        imports: &[],
+        errors: &[
+            "unbalanced comment in proof file",
+            "line 2: the word \"import\" appears after the import header lines",
+        ],
+    });
+}
+
+#[test]
+fn grh_allowlist_requires_a_dotted_descendant_and_excludes_self() {
+    let imports = [
+        "ResearchSupport.GRHSource.Nested.A",
+        "ResearchSupport.GRHSource",
+        "ResearchSupport.GRHSourceX.A",
+        "ResearchSupport.GRHSource.Goal",
+    ];
+    let source = format!("import {}", imports.join("\nimport "));
+    assert_case(Case {
+        source: &source,
+        allowed: Some(&["ResearchSupport.GRH"]),
+        target: Some("ResearchSupport.GRHSource.Goal"),
+        limit: 1,
+        imports: &imports,
+        errors: &[
+            "line 2: import ResearchSupport.GRHSource is not allowed",
+            "line 3: import ResearchSupport.GRHSourceX.A is not allowed",
+            "line 4: import ResearchSupport.GRHSource.Goal is not allowed",
+        ],
+    });
+}
+
+#[test]
 fn single_file_byte_limit_and_policy_arguments() {
     let limit = "α".repeat(MAX_PROOF_BYTES / 2);
-    assert!(check_import_header(&limit, None, None, 1)
-        .unwrap()
-        .errors
-        .is_empty());
+    assert_case(Case {
+        source: &limit,
+        allowed: None,
+        target: None,
+        limit: 1,
+        imports: &[],
+        errors: &[],
+    });
     assert_case(Case {
         source: &(limit + "a"),
         allowed: None,
