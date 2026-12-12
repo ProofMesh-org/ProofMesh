@@ -1,4 +1,4 @@
-# Rust Worker protocol library
+# Rust Worker protocol library and loopback CLI
 
 The library currently implements a single personal L1 draft lane. Use `transport::Host` on a dedicated blocking thread with an HTTPS base URL, a device credential and a nonzero timeout. Only loopback addresses may use HTTP. The client keeps the base path, rejects URL credentials, does not follow redirects and never automatically retries a POST.
 
@@ -35,3 +35,9 @@ Only a 200 JSON reply with `ok: true`, followed by a successful durable update, 
 The current Host has no verifier-authorized readback of a specific attempt's completion digest. The public verification-job endpoint is member-facing, and `409` does not establish delivery. A crash after reservation but before the write reaches the network therefore also remains `Unconfirmed`. This journal prevents ambiguous replay; it cannot prove the Host committed an unacknowledged POST. No job payload is retained for re-execution. These guarantees cover personal verification completions; claims, certificate/build queues and a daemon startup policy are separate.
 
 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker recovery_tests` runs with synthetic jobs and a loopback receiver. One test terminates the Worker subprocess after the receiver reads the whole POST but before it returns an acknowledgment. Additional cases race senders and inject a failed confirmation write.
+
+## Standalone compatibility probe
+
+Build with `cargo build --locked --manifest-path rust/Cargo.toml -p pm-worker --bin pm-worker`. `pm-worker --version` prints the package version (0.1.0 on this branch). To probe a controlled fixture Host, set `PROOFMESH_TOKEN` to its disposable device credential and run `pm-worker --probe-host --url http://127.0.0.1:8000 --worker-id fixture-probe`. Use a dedicated fixture Worker ID: this registers a heartbeat and can acquire a lease. The probe accepts literal loopback endpoints and uses the same transport configuration as the library, including its redirect and retry policy.
+
+Like the Python probe, it emits one `host_compatibility` JSON report for heartbeat, admission policy read, and personal zero-wait claim. Exit status is 0 when all three answer successfully, 1 for a failed probe, and 2 for invalid arguments or configuration. A retired heartbeat suppresses the claim. The Rust diagnostic advertises only the basic personal L1/SHORT lane and submits no self-check attestation. A returned job is reported by ID and left for the Host to reclaim; it is never compiled, renewed, or completed. Error reports include HTTP status but omit arbitrary Host error bodies. A green probe checks protocol reachability, not verification readiness or admission.

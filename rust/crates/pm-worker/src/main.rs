@@ -1,0 +1,52 @@
+use std::{env, process::ExitCode};
+const USAGE:&str="Usage: pm-worker --version\n       pm-worker --probe-host --url URL --worker-id ID\nProbe requires a literal loopback Host and PROOFMESH_TOKEN; a returned job is left to expire.";
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    let mut probe = false;
+    let mut url = None;
+    let mut worker = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" => {
+                println!("{}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "--probe-host" => probe = true,
+            "--url" | "--worker-id" => {
+                let Some(v) = args.next().filter(|s| !s.starts_with('-')) else {
+                    return usage();
+                };
+                if arg == "--url" {
+                    url = Some(v);
+                } else {
+                    worker = Some(v);
+                }
+            }
+            _ => return usage(),
+        }
+    }
+    let (true, Some(url), Some(worker), Ok(token)) =
+        (probe, url, worker, env::var("PROOFMESH_TOKEN"))
+    else {
+        return usage();
+    };
+    match pm_worker::transport::probe_loopback(&url, &worker, &token) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if report["ok"] == true {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(_) => usage(),
+    }
+}
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
