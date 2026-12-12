@@ -13,7 +13,7 @@ chmod 755 "$stage"
 cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
     -p pm-tools -p pm-sqlite-import --test import --test archive_inspect --test archive_drill \
     -p pm-data -p pm-service -p pm-host -p pm-worker -p pm-executor \
-    --test event_replay_cli --test archive_capacity_cli \
+    --test probe --test event_replay_cli --test archive_capacity_cli \
     --test guard --test verification --test mcp_service --test capacity --test lifecycle --test live_parity --test pg_selfcheck --test pg_verifier_workers_integration \
     --test pg_goldbach_import --test pg_goldbach_intent --test pg_goldbach_receipt --test pg_goldbach_sync \
     --test pg_integration --test pg_account_admin_integration --test pg_planner_settings_integration \
@@ -23,11 +23,11 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
            elif .reason == "compiler-artifact" and .executable and .target.name == "pm-host" and (.profile.test | not) then
              ["host-cli", .executable] | @tsv
            elif .reason == "compiler-artifact" and .executable and
-             (.profile.test or .target.name == "pm-sqlite-import" or .target.name == "pm-archive-inspect") then
+             (.profile.test or .target.name == "pm-worker" or .target.name == "pm-sqlite-import" or .target.name == "pm-archive-inspect") then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|live_parity|pm_worker|pm-host)
+            probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|live_parity|pm_worker|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
@@ -53,6 +53,7 @@ install -m755 rust/crates/pm-executor/tests/fixtures/probe-outcomes.sh "$stage/f
             "/suite/$binary" --test-threads=1 "$@" | tee /tmp/report
             grep -Eq "test result: ok[.] [1-9][0-9]* passed" /tmp/report
         }
+        check probe
         check event_replay_cli
         check archive_capacity_cli
         check archive_drill --exact synthetic_cross_node_archive_drill

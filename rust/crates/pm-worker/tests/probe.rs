@@ -6,6 +6,12 @@ use std::{
     thread,
 };
 
+fn worker_binary() -> std::path::PathBuf {
+    std::env::var_os("PM_NATIVE_TEST_DIR")
+        .map(|dir| std::path::Path::new(&dir).join("pm-worker"))
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_pm-worker").into())
+}
+
 fn reply(mut stream: std::net::TcpStream, status: u16, body: Value) {
     let text = body.to_string();
     write!(stream,"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len()).unwrap();
@@ -63,7 +69,7 @@ fn loopback_probe_reports_three_answers_without_execution() {
         assert_eq!(body["classes"], serde_json::json!(["SHORT"]));
         reply(s, 200, serde_json::json!({"job":null}));
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_pm-worker"))
+    let output = Command::new(worker_binary())
         .args([
             "--probe-host",
             "--url",
@@ -114,7 +120,7 @@ fn probe_requires_explicit_loopback_and_token() {
             None,
         ),
     ] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pm-worker"));
+        let mut cmd = Command::new(worker_binary());
         cmd.args(args).env_remove("PROOFMESH_TOKEN");
         if let Some(token) = token {
             cmd.env("PROOFMESH_TOKEN", token);
@@ -144,7 +150,7 @@ fn failed_heartbeat_still_probes_admission_and_claim_without_showing_job_or_erro
             serde_json::json!({"job":{"job_id":"fixture-job","source":"private-proof"}}),
         );
     });
-    let out = Command::new(env!("CARGO_BIN_EXE_pm-worker"))
+    let out = Command::new(worker_binary())
         .args([
             "--probe-host",
             "--worker-id",
@@ -174,7 +180,7 @@ fn retired_heartbeat_suppresses_claim() {
         let (_, _, s) = read(&listener);
         reply(s, 200, serde_json::json!({}));
     });
-    let out = Command::new(env!("CARGO_BIN_EXE_pm-worker"))
+    let out = Command::new(worker_binary())
         .args([
             "--probe-host",
             "--worker-id",
@@ -195,7 +201,7 @@ fn retired_heartbeat_suppresses_claim() {
 }
 #[test]
 fn version_matches_workspace_worker_without_credentials() {
-    let out = Command::new(env!("CARGO_BIN_EXE_pm-worker"))
+    let out = Command::new(worker_binary())
         .arg("--version")
         .env_remove("PROOFMESH_TOKEN")
         .output()
@@ -435,15 +441,15 @@ fn personal_process_registration_to_receipt() {
 #[test]
 fn native_bundle_matches_running_binary_and_rejects_scope_expansion() {
     use sha2::{Digest, Sha256};
-    let path = env!("CARGO_BIN_EXE_pm-worker");
-    let out = Command::new(path)
+    let path = worker_binary();
+    let out = Command::new(&path)
         .env_clear()
         .arg("--bundle-info")
         .output()
         .unwrap();
     assert!(out.status.success());
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let bytes = std::fs::read(path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
     assert_eq!(doc["schema"], 2);
     assert_eq!(doc["architecture"], std::env::consts::ARCH);
     assert_eq!(doc["worker_version"], env!("CARGO_PKG_VERSION"));
@@ -459,7 +465,7 @@ fn native_bundle_matches_running_binary_and_rejects_scope_expansion() {
         ["--once", "--once"],
         ["--token", "secret-canary"],
     ] {
-        let out = Command::new(path)
+        let out = Command::new(&path)
             .env_clear()
             .arg("--personal")
             .args(args)
@@ -467,5 +473,96 @@ fn native_bundle_matches_running_binary_and_rejects_scope_expansion() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2));
         assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-canary"));
+    }
+}
+
+#[test]
+fn probe_binds_heartbeat_instance_and_reports_each_failed_step() {
+    use serde_json::json;
+    for (admission, claim, retired) in [
+        (200, 200, false),
+        (404, 200, false),
+        (200, 400, false),
+        (200, 403, false),
+        (200, 200, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (path, body, conn) = read(&listener);
+            assert_eq!(path, "/api/verifiers/heartbeat");
+            let instance = body["capabilities"]["selfcheck_instance"].as_str().unwrap();
+            assert!(!instance.is_empty());
+            reply(conn, 200, json!({"selfcheck_generation":1}));
+            let (path, _, conn) = read(&listener);
+            assert!(path.starts_with("/api/verifiers/admission?"));
+            reply(
+                conn,
+                admission,
+                json!({"baseline_id":"fixture-token","probes":{"private":[]}}),
+            );
+            let (path, body, conn) = read(&listener);
+            assert_eq!(path, "/api/verifiers/jobs/claim");
+            assert_eq!(body["instance_id"], instance);
+            assert_eq!(body["wait_seconds"], 0);
+            reply(
+                conn,
+                claim,
+                json!({"job":{"job_id":"sample","source":"private-source"},"selfcheck_retired":retired}),
+            );
+        });
+        let out = Command::new(worker_binary())
+            .args([
+                "--probe-host",
+                "--worker-id",
+                "fixture",
+                "--url",
+                &format!("http://{addr}"),
+            ])
+            .env("PROOFMESH_TOKEN", "fixture-token")
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        let success = admission == 200 && claim == 200 && !retired;
+        assert_eq!(out.status.code(), Some(i32::from(!success)));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ok"], success);
+        assert_eq!(report["steps"]["heartbeat"]["ok"], true);
+        assert_eq!(report["steps"]["admission"]["ok"], admission == 200);
+        assert_eq!(report["steps"]["claim"]["ok"], claim == 200 && !retired);
+        if admission != 200 {
+            assert_eq!(report["steps"]["admission"]["http_status"], admission);
+        }
+        if claim != 200 {
+            assert_eq!(report["steps"]["claim"]["http_status"], claim);
+        }
+        if success {
+            assert_eq!(report["steps"]["claim"]["claimed_job"], true);
+        }
+        for private in ["fixture-token", "private-source"] {
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(private));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains(private));
+        }
+    }
+}
+
+#[test]
+fn probe_rejects_conflicting_modes_before_io() {
+    for flag in ["--once", "--admission", "--personal", "--shared-drafts"] {
+        let out = Command::new(worker_binary())
+            .args([
+                "--probe-host",
+                flag,
+                "--url",
+                "http://127.0.0.1:1",
+                "--worker-id",
+                "fixture",
+            ])
+            .env("PROOFMESH_TOKEN", "fixture-token")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("fixture-token"));
     }
 }
