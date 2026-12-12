@@ -348,7 +348,10 @@ SELECT n.seq, n.node_id, n.parent_node_id,
          ELSE 0 END AS has_assembly_body,
     n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,
     n.version, n.dispatch_paused, n.draft_checkpoint IS NOT NULL AS has_checkpoint,
-    ARRAY(SELECT e.child_id FROM node_edges e WHERE e.task_id=n.task_id AND e.parent_id=n.node_id ORDER BY e.seq) AS shared_children
+    ARRAY(SELECT e.child_id FROM node_edges e
+          JOIN nodes c ON c.task_id=e.task_id AND c.node_id=e.child_id
+          WHERE e.task_id=n.task_id AND e.parent_id=n.node_id AND c.status!='PRUNED'
+          ORDER BY e.seq) AS shared_children
 FROM nodes n
 WHERE n.task_id = $2 AND n.status != 'PRUNED'
 ORDER BY n.seq";

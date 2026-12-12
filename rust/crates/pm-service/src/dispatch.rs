@@ -452,9 +452,12 @@ pub fn build_dispatch_queue(
                 n.dispatch_paused && matches!(n.status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN")
             })
             .count() as i64;
+        let is_leaf = |n: &DispatchNodeRow| {
+            n.shared_children.is_empty() && !parents.contains(n.node_id.as_str())
+        };
         let open_nodes = nodes
             .iter()
-            .filter(|n| n.status == "OPEN" && !n.dispatch_paused)
+            .filter(|n| n.status == "OPEN" && !n.dispatch_paused && is_leaf(n))
             .count() as i64;
 
         // Task-level solvability through the catalogue projection's own code
@@ -473,6 +476,7 @@ pub fn build_dispatch_queue(
                 task_id: task.task_id.clone(),
                 node_id: n.node_id.clone(),
                 parent_node_id: n.parent_node_id.clone(),
+                has_active_shared_children: !n.shared_children.is_empty(),
                 status: n.status.clone(),
                 imports: n.imports.clone(),
                 depends_on: n.depends_on.clone(),
@@ -578,7 +582,7 @@ pub fn build_dispatch_queue(
                 }
                 continue;
             }
-            let open_leaf = !parents.contains(node.node_id.as_str());
+            let open_leaf = is_leaf(node);
             let deps_ready = node
                 .depends_on
                 .iter()
@@ -1057,6 +1061,35 @@ mod tests {
         assert_eq!(
             payload["unavailable_nodes"]["n"],
             "no compatible online authoritative L1 verifier"
+        );
+    }
+
+    #[test]
+    fn shared_children_exclude_the_parent_from_ready_dispatch() {
+        let mut parent = node("parent", "OPEN", 1);
+        parent.shared_children.push("child".into());
+        let bundles = [bundle(
+            "shared",
+            vec![parent, node("child", "OPEN", 2)],
+            false,
+        )];
+        let evidence = FakeEvidence {
+            environment_ready: true,
+        };
+        let ready = build_dispatch_queue(
+            &bundles,
+            "B",
+            &query("50", "true"),
+            &evidence,
+            &TierConfig::default(),
+            "lean",
+        );
+        let queue = ready["queue"].as_array().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0]["node_id"], "child");
+        assert_eq!(
+            ready["active_tasks"][0]["solvability"]["ready_open_nodes"],
+            1
         );
     }
 

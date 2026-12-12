@@ -192,10 +192,12 @@ pub(crate) fn solvability(
     let mut any_index = false;
     let mut any_deps = false;
     if task.open_nodes > 0 {
-        for node in nodes
-            .iter()
-            .filter(|n| n.status == "OPEN" && !n.dispatch_paused && !parents.contains(&n.node_id))
-        {
+        for node in nodes.iter().filter(|n| {
+            n.status == "OPEN"
+                && !n.dispatch_paused
+                && !n.has_active_shared_children
+                && !parents.contains(&n.node_id)
+        }) {
             open_nodes += 1;
             let deps_ready = node.depends_on.iter().all(|id| {
                 by_id
@@ -741,6 +743,10 @@ mod tests {
                 ..node("leaf", "OPEN", "Custom.A")
             },
             node("parent", "OPEN", "Hidden.Parent"),
+            NodeSummaryRecord {
+                has_active_shared_children: true,
+                ..node("shared-parent", "OPEN", "Hidden.SharedParent")
+            },
             node("dep", "VERIFIED", "Custom.B"),
             NodeSummaryRecord {
                 dispatch_paused: true,

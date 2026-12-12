@@ -873,20 +873,30 @@ fn build_task_overview_payload(
         "MOCK_CHECKED"
     };
 
+    let pruned: BTreeSet<_> = bundle
+        .nodes
+        .iter()
+        .filter(|n| n.status == "PRUNED")
+        .map(|n| n.node_id.as_str())
+        .collect();
+    // Keep the historical topology in the response. Only live edges take
+    // part in assembly and the leaf count.
     let mut shared_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut active_shared: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (parent, child) in &bundle.shared_edges {
-        shared_by_parent
-            .entry(parent.as_str())
-            .or_default()
-            .push(child.as_str());
+        shared_by_parent.entry(parent).or_default().push(child);
+        if !pruned.contains(child.as_str()) {
+            active_shared.entry(parent).or_default().push(child);
+        }
     }
-    let assemblable = compute_assemblable_nodes(bundle, &shared_by_parent);
+    let assemblable = compute_assemblable_nodes(bundle, &active_shared);
 
     let active_parents: BTreeSet<&str> = bundle
         .nodes
         .iter()
         .filter(|n| n.status != "PRUNED")
         .filter_map(|n| n.parent_node_id.as_deref())
+        .chain(active_shared.keys().copied())
         .collect();
     let ready_deps: BTreeSet<&str> = bundle
         .nodes
@@ -956,6 +966,7 @@ fn build_task_overview_payload(
         .nodes
         .iter()
         .map(|n| NodeSummaryRecord {
+            has_active_shared_children: active_shared.contains_key(n.node_id.as_str()),
             task_id: t.task_id.clone(),
             node_id: n.node_id.clone(),
             parent_node_id: n.parent_node_id.clone(),

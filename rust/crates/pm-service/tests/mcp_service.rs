@@ -2449,6 +2449,22 @@ async fn assemblable_fails_closed_for_entire_graph_when_dependency_cycle_exists(
         );
         s.shared_edges
             .insert(("t-pr".into(), "n-pruned-parent".into(), "n-active".into()));
+        for (id, child, seq) in [
+            ("n-branch", "n-active", 3),
+            ("n-leaf", "n-pruned-parent", 4),
+        ] {
+            s.nodes.insert(
+                id.into(),
+                MockProofNode {
+                    node_id: id.into(),
+                    task_id: "t-pr".into(),
+                    seq,
+                    ..Default::default()
+                },
+            );
+            s.shared_edges
+                .insert(("t-pr".into(), id.into(), child.into()));
+        }
     });
     let svc_pruned = McpService::new(repo_pruned, McpConfig::default());
     let ov_pruned = tool_json(&unwrap_reply(
@@ -2465,11 +2481,27 @@ async fn assemblable_fails_closed_for_entire_graph_when_dependency_cycle_exists(
             )
             .await,
     ));
-    let active_node = ov_pruned["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|n| n["node_id"] == "n-active")
-        .unwrap();
-    assert_eq!(active_node["assemblable"], true);
+    let find = |id: &str| {
+        ov_pruned["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(ov_pruned["solvability"]["open_nodes"], 1);
+    let blocked = |id: &str| {
+        find(id)["solvability"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "node is not dispatchable")
+    };
+    assert!(blocked("n-branch"));
+    assert!(!blocked("n-leaf"));
+    assert_eq!(
+        find("n-leaf")["shared_child_ids"],
+        json!(["n-pruned-parent"])
+    );
+    assert_eq!(find("n-active")["assemblable"], true);
 }

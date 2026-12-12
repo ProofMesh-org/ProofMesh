@@ -222,6 +222,7 @@ impl DecodeRow for TaskRecord {
 impl DecodeRow for NodeSummaryRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
+            has_active_shared_children: row.try_get("has_active_shared_children")?,
             task_id: row.try_get("task_id")?,
             node_id: row.try_get("node_id")?,
             parent_node_id: row.try_get("parent_node_id")?,

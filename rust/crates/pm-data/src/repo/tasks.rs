@@ -257,8 +257,12 @@ const NODES: &str = "
 SELECT task_id, node_id, parent_node_id, statement, imports, depends_on, version,
     CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status, dispatch_paused,
     difficulty, min_tier, preferred_tier, claimed_by, model_id, model_family, harness,
-    lease_expires_at, lease_epoch, seq
-FROM nodes
+    lease_expires_at, lease_epoch, seq,
+    EXISTS(SELECT 1 FROM node_edges e
+           JOIN nodes c ON c.task_id=e.task_id AND c.node_id=e.child_id
+           WHERE e.task_id=n.task_id AND e.parent_id=n.node_id AND c.status!='PRUNED'
+    ) AS has_active_shared_children
+FROM nodes n
 WHERE task_id = ANY($2::text[])
 ORDER BY task_id, seq";
 

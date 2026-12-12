@@ -195,6 +195,9 @@ pub struct TaskRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeSummaryRecord {
+    /// Internal projection for deciding whether this node is a leaf.
+    #[serde(skip)]
+    pub has_active_shared_children: bool,
     pub task_id: String,
     pub node_id: String,
     pub parent_node_id: Option<String>,

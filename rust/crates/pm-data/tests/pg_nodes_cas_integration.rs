@@ -2017,6 +2017,14 @@ async fn postgres_claims_follow_shared_edges() {
              INSERT INTO node_edges(task_id,parent_id,child_id)
                VALUES ('shared','parent','child'), ('shared','pruned-parent','pruned')",
         ).execute(pool.pool()).await.unwrap();
+        use pm_data::ClusterRepository;
+        let nodes = repo.dispatch_nodes("shared", 1_700_000_000.0).await.unwrap();
+        let find = |id: &str| nodes.iter().find(|n| n.node_id == id).unwrap();
+        assert_eq!(find("parent").shared_children, ["child"]);
+        assert!(find("pruned-parent").shared_children.is_empty());
+        let summary = repo.list_task_nodes("shared", 1_700_000_000.0).await.unwrap();
+        let parents: Vec<_> = summary.iter().filter(|n| n.has_active_shared_children).map(|n| n.node_id.as_str()).collect();
+        assert_eq!(parents, ["parent"]);
         check_shared_leaf_claims(&repo).await;
         pool.close().await;
     }).await;
