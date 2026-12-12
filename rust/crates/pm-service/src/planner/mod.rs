@@ -67,80 +67,7 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
             .await
             .map_err(DataError::into_domain)?;
 
-        let (registered, pool_version, focus_limit, candidates) = match rows.get("pool") {
-            Some(rec) => {
-                let val: serde_json::Value = serde_json::from_str(&rec.value_json)
-                    .map_err(|e| DomainError::Internal(format!("corrupt pool JSON: {e}")))?;
-                let limit = val
-                    .get("focus_limit")
-                    .and_then(|v| v.as_i64())
-                    .map_or(default_limit, |n| n as i32);
-                let ids = val
-                    .get("ids")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| item.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (true, rec.version, limit, ids)
-            }
-            None => (false, 0, default_limit, Vec::new()),
-        };
-
-        let default_policy = GoldbachPolicyValue {
-            enabled: true,
-            focus_limit,
-            mode: "auto".into(),
-            task_ids: Vec::new(),
-        };
-
-        let (version, saved_obj) = match rows.get("policy") {
-            Some(rec) => {
-                let obj: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_str(&rec.value_json)
-                        .map_err(|e| DomainError::Internal(format!("corrupt policy JSON: {e}")))?;
-                (rec.version, obj)
-            }
-            None => (0, serde_json::Map::new()),
-        };
-
-        let overridden = !saved_obj.is_empty();
-        let value = GoldbachPolicyValue {
-            enabled: saved_obj
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(default_policy.enabled),
-            focus_limit: saved_obj
-                .get("focus_limit")
-                .and_then(|v| v.as_i64())
-                .map_or(default_policy.focus_limit, |n| n as i32),
-            mode: saved_obj
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .map_or_else(|| default_policy.mode.clone(), String::from),
-            task_ids: saved_obj
-                .get("task_ids")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| item.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_else(|| default_policy.task_ids.clone()),
-        };
-
-        Ok(GoldbachPolicySnapshot {
-            editable: true,
-            version,
-            pool_version,
-            registered,
-            candidates,
-            default: default_policy,
-            value,
-            overridden,
-        })
+        pm_domain::goldbach_policy::snapshot(&rows, default_limit)
     }
 
     /// Update Goldbach policy with optimistic version CAS, mirroring `goldbach_policy.py::update`.
@@ -150,57 +77,20 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
         expected_version: Option<i64>,
         new_value: Option<&GoldbachPolicyValue>,
     ) -> Result<GoldbachPolicySnapshot, DomainError> {
-        let current = self.goldbach_policy_snapshot(3).await?;
-        if expected != &current.value || expected_version.is_some_and(|v| v != current.version) {
-            return Err(DomainError::Conflict(
-                "攻关配置已更新，请重新载入后再保存".into(),
-            ));
-        }
-        let payload = match new_value {
-            None => "{}".to_string(),
-            Some(v) => {
-                if !matches!(v.mode.as_str(), "auto" | "manual") {
-                    return Err(DomainError::BadRequest("无效的攻关开关或选题方式".into()));
-                }
-                if !(1..=100).contains(&v.focus_limit) {
-                    return Err(DomainError::BadRequest(
-                        "同时攻关题数应为 1 到 100 的整数".into(),
-                    ));
-                }
-                let unique: BTreeSet<&str> = v.task_ids.iter().map(String::as_str).collect();
-                if unique.len() != v.task_ids.len() {
-                    return Err(DomainError::BadRequest("请填写不重复的候选题号".into()));
-                }
-                if !current.registered && v.task_ids.iter().any(|id| !is_goldbach_gap_id(id)) {
-                    return Err(DomainError::BadRequest("请填写有效的 Goldbach 题号".into()));
-                }
-                if current.registered {
-                    let allowed: BTreeSet<&str> = current
-                        .candidates
-                        .iter()
-                        .chain(current.value.task_ids.iter())
-                        .map(String::as_str)
-                        .collect();
-                    if v.task_ids.iter().any(|id| !allowed.contains(id.as_str())) {
-                        return Err(DomainError::BadRequest(
-                            "请选择候选池内的题号，每题只填一次".into(),
-                        ));
-                    }
-                }
-                if v.enabled && v.mode == "manual" && v.task_ids.is_empty() {
-                    return Err(DomainError::BadRequest(
-                        "启用手动选题时请至少选择一道题".into(),
-                    ));
-                }
-                serde_json::to_string(v)
-                    .map_err(|e| DomainError::Internal(format!("serialize policy: {e}")))?
-            }
-        };
+        use pm_domain::goldbach_policy::{validate_update, DEFAULT_FOCUS_LIMIT};
+        let current = self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await?;
+        let update = validate_update(
+            &current,
+            expected,
+            expected_version,
+            &serde_json::json!(new_value),
+        )?;
+        let payload = update.changes.to_string();
         self.repo
             .save_runtime_setting_cas("policy", current.version, &payload)
             .await
             .map_err(DataError::into_domain)?;
-        self.goldbach_policy_snapshot(3).await
+        self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await
     }
 }
 
