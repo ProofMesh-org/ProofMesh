@@ -170,4 +170,73 @@ mod tests {
             Err(ReadError::Limit)
         );
     }
+
+    #[tokio::test]
+    async fn exact_page_without_total_requires_confirmation_and_bounds_both_passes() {
+        let rows: Vec<_> = (0..PAGE)
+            .map(|i| json!({"id":format!("L-item{i}")}))
+            .collect();
+        let full = json!({"tasks":rows});
+        let empty = json!({"tasks":[]});
+        let extra = json!({"tasks":[{"id":"L-extra"}]});
+        for (last, result) in [
+            (empty.clone(), Ok(PAGE)),
+            (extra.clone(), Err(ReadError::Limit)),
+        ] {
+            let mut pages = [full.clone(), empty.clone(), full.clone(), last].into_iter();
+            let mut offsets = Vec::new();
+            let read = active_tasks(
+                |offset, limit| {
+                    assert_eq!(limit, PAGE);
+                    offsets.push(offset);
+                    ready(Ok(pages.next().unwrap()))
+                },
+                PAGE,
+            )
+            .await;
+            assert_eq!(offsets, [0, PAGE, 0, PAGE]);
+            assert_eq!(read.map(|rows| rows.len()), result);
+        }
+        let mut pages = [full, extra].into_iter();
+        assert_eq!(
+            active_tasks(|_, _| ready(Ok(pages.next().unwrap())), PAGE).await,
+            Err(ReadError::Limit)
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_confirmation_discards_both_passes() {
+        let first = json!({"tasks":[{"id":"L-a"}],"available":2});
+        let second = json!({"tasks":[{"id":"L-b"}],"available":2});
+        let mut pages = [
+            Ok(first.clone()),
+            Ok(second),
+            Ok(first),
+            Err(ReadError::RateLimited(1200.)),
+        ]
+        .into_iter();
+        let mut offsets = Vec::new();
+        assert_eq!(
+            active_tasks(
+                |offset, _| {
+                    offsets.push(offset);
+                    ready(pages.next().unwrap())
+                },
+                2
+            )
+            .await,
+            Err(ReadError::RateLimited(1200.))
+        );
+        assert_eq!(offsets, [0, 1, 0, 1]);
+        let restarted = active_tasks(
+            |offset, _| {
+                assert_eq!(offset, 0);
+                ready(Ok(json!({"tasks":[{"id":"L-fresh"}]})))
+            },
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restarted.into_keys().collect::<Vec<_>>(), ["L-fresh"]);
+    }
 }
