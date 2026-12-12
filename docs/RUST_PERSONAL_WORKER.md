@@ -16,6 +16,17 @@ sha256sum "$PM_WORKER_BINARY"
 
 Select only schema 2 with `platform=linux`, a matching `architecture`, protocol range including 1 and the personal basic L1/SHORT runtime. Match `files.pm-worker` size and SHA-256 to the exact binary. Preserve the separate Python schema 1 directory for rollback. Neither an image reference nor a token belongs in the binary's argv template.
 
+### Check a staged release before installation
+
+Use a version-specific, operator-owned, read-only release root containing `linux-x86_64/pm-worker` and `linux-x86_64/worker-bundle.json` on x86-64. The selector uses Rust's local architecture name. Keep the entire tree immutable from verification through installation. Supply the Worker version and lowercase SHA-256 from an independently authenticated record. Do not take the pin from the candidate manifest. The selector does not authenticate a release signature or fetch assets.
+
+```sh
+cargo run --locked --offline --manifest-path rust/Cargo.toml -p pm-tools \
+  --bin select-personal-worker -- "$RELEASE_ROOT" "$WORKER_VERSION" "$TRUSTED_SHA256"
+```
+
+The selector checks the file digest and exact schema 2 contract before executing either identity probe with an empty environment. It prints a JSON object containing `path` and `bundle` on success. Use only that path for the image context or the service executable and check the copied file against the same pin. Stop on failure. It never starts a worker, searches other architectures or falls back to a Python bundle.
+
 ## Isolated deployment
 
 Use a dedicated environment that already enforces CPU, memory, process, storage, network and filesystem isolation. The compiler gets an empty inherited environment and anonymous input. It still runs under the Worker OS identity. Keep the pinned project immutable, do not mix trust domains and do not mount general home directories or a container socket. The [service example](../deploy/pm-worker-personal.service.example) is for an isolated VM only. Supply the [environment settings](../deploy/worker-personal.env.example), a private regular credential file and a persistent private state directory. The service uses `LoadCredential`. The binary accepts `PROOFMESH_TOKEN_FILE` or `--token-file`, never the token value on argv. Explicit `--url`, `--worker-id` and `--token-file` override their environment counterparts. Use HTTPS except for a local loopback fixture.
@@ -46,7 +57,7 @@ podman build --pull=never --network=none --target participant -f deploy/Dockerfi
 podman run --rm --network=none --read-only localhost/pm-worker:personal --bundle-info
 ```
 
-The offline fixture runs a loopback Rust protocol receiver and the independent Worker binary with real Lean, without Python. It checks one confirmed submission, a replayed claim with no second completion, a lost reply on a new epoch and refusal to claim on restart. The separate real Host test inspects PG directly.
+The offline fixture runs a loopback Rust protocol receiver and the independent Worker binary with real Lean, without Python. It checks a 503 retry with the same registration instance, one confirmed submission, SIGTERM during the next heartbeat without a second claim, a replayed claim with no second completion, a lost reply on a new epoch and refusal to claim on restart. The separate real Host test inspects PG directly.
 
 ## Compatibility and rollback
 

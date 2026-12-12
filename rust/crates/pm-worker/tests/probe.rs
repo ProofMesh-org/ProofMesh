@@ -252,10 +252,14 @@ fn personal_process_registration_to_receipt() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let command = || {
+    let command = |once: bool| {
         let mut c = Command::new(&worker);
-        c.args(["--personal", "--once"])
-            .env_clear()
+        if once {
+            c.args(["--personal", "--once"]);
+        } else {
+            c.arg("--personal");
+        }
+        c.env_clear()
             .env("PROOFMESH_WORKER_MODE", "isolated-personal")
             .env("PROOFMESH_URL", &url)
             .env("PROOFMESH_WORKER_ID", "fixture")
@@ -273,7 +277,8 @@ fn personal_process_registration_to_receipt() {
         (1, "already_confirmed"),
         (2, "unconfirmed"),
     ] {
-        let mut c = command();
+        let daemon = expected == "confirmed";
+        let mut c = command(!daemon);
         let mut child = c
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -282,6 +287,9 @@ fn personal_process_registration_to_receipt() {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut calls = Vec::new();
         let id = "b".repeat(32);
+        let mut instance = None;
+        let mut retried = false;
+        let mut stopped = false;
         loop {
             if child.try_wait().unwrap().is_some() {
                 break;
@@ -308,7 +316,24 @@ fn personal_process_registration_to_receipt() {
                     assert_eq!(caps["only_own"], true);
                     assert_eq!(caps["kinds"], json!(["L1"]));
                     let mut response = json!({"ok":true,"worker_id":"fixture","protocol_version":1,"effective_kinds":["L1"],"selfcheck_generation":1});
-                    if calls.len() == 1 {
+                    let current = caps["selfcheck_instance"].as_str().unwrap();
+                    assert_eq!(instance.get_or_insert_with(|| current.to_owned()), current);
+                    if daemon && !retried {
+                        retried = true;
+                        calls.pop();
+                        reply(conn, 503, json!({"ok":false}));
+                        continue;
+                    }
+                    if daemon && calls.len() == 5 {
+                        // Terminate while the next heartbeat is outstanding. Even a
+                        // healthy confirmation must not allow another claim.
+                        assert!(caps["selfcheck"]["result"].is_null());
+                        response["health_status"] = json!("HEALTHY");
+                        response["selfcheck_confirmed"] = json!(id);
+                        // SAFETY: the child is still waiting on this connection.
+                        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+                        stopped = true;
+                    } else if calls.len() == 1 {
                         response["health_status"] = json!("SELFCHECK_PENDING");
                         response["selfcheck_challenge"] = json!({"id":id,"environments":{"L1":{"instance":caps["selfcheck_instance"],"environment_id":caps["local_environment_id"],"backend":"lean","sandbox":"none","toolchain":pin,"imports":["Lean"]}}});
                     } else {
@@ -368,7 +393,10 @@ fn personal_process_registration_to_receipt() {
         );
         assert_eq!(
             calls.len(),
-            if expected == "already_confirmed" {
+            if daemon {
+                assert!(stopped && retried);
+                5
+            } else if expected == "already_confirmed" {
                 3
             } else {
                 4
@@ -378,7 +406,7 @@ fn personal_process_registration_to_receipt() {
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
         }
     }
-    let restart = command().output().unwrap();
+    let restart = command(true).output().unwrap();
     assert!(!restart.status.success());
     assert!(String::from_utf8_lossy(&restart.stderr).contains("unconfirmed"));
     assert!(listener.accept().is_err());
