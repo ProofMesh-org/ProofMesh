@@ -252,6 +252,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
         notice.id
     );
 
+    check_join_accounting(&pool, &repo).await;
     pool.close().await;
 }
 
@@ -310,4 +311,73 @@ ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close(
         .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
+    let db = pool.pool();
+    sqlx::query("INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES ('join-one',9001,'join-demo',5000),('join-two',9001,'join-demo',5000),('other',9002,'other',5000)").execute(db).await.unwrap();
+    let mut join = GitHubJoinParams {
+        session_hash: "join-one".into(),
+        code_hash: None,
+        open_registration: true,
+        member_id: "JoinDemo".into(),
+        roles: vec!["prover".into()],
+        now: 3000.,
+    };
+    assert_eq!(
+        repo.join_github(&join, &[]).await.unwrap().roles,
+        ["prover"]
+    );
+    join.roles = vec!["planner".into()];
+    assert!(repo.join_github(&join, &[]).await.is_err());
+    repo.create_invite(&InsertInviteParams {
+        invite_id: "join-invite".into(),
+        code_hash: "synthetic-join-code".into(),
+        code_hint: "fixture".into(),
+        role: "planner".into(),
+        roles: vec!["planner".into()],
+        max_uses: 2,
+        expires_at: Some(5000.),
+        created_by: Some("admin".into()),
+        created_at: 2999.,
+        note: "fixture".into(),
+    })
+    .await
+    .unwrap();
+    join.code_hash = Some("synthetic-join-code".into());
+    let other = GitHubJoinParams {
+        session_hash: "join-two".into(),
+        code_hash: join.code_hash.clone(),
+        open_registration: true,
+        member_id: join.member_id.clone(),
+        roles: join.roles.clone(),
+        now: 3001.,
+    };
+    let (a, b) = tokio::join!(repo.join_github(&join, &[]), repo.join_github(&other, &[]));
+    assert_eq!(a.unwrap().roles, ["planner"]);
+    assert_eq!(b.unwrap().roles, ["planner"]);
+    join.session_hash = "other".into();
+    join.member_id = "joindemo".into();
+    assert!(matches!(
+        repo.join_github(&join, &[]).await,
+        Err(DataError::Conflict(_))
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT uses_count FROM invite_codes WHERE invite_id='join-invite'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM github_audit WHERE github_id=9001 AND action='grant_planner'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        1
+    );
 }
