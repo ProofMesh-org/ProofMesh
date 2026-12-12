@@ -2,6 +2,8 @@
 #![cfg(unix)]
 
 use pm_domain::goldbach_receipt::{reconcile_observation, submit_key, Observation, Recovery};
+use pm_domain::goldbach_retry::{record_failure, Backoff, Decision, Failure};
+use pm_domain::goldbach_sync::ExternalState;
 use pm_host::gateway_status::{read_status, StatusError};
 use serde_json::{json, Value};
 use std::{
@@ -72,6 +74,8 @@ esac
             let status = read_status(&self.0.join("simulated-cli"), &directory, timeout)?;
             assert!(status.get("diagnostic").is_none());
             assert!(status.get("requested").is_none());
+            // Upload evidence alone cannot establish a catalogue verdict.
+            assert_eq!(ExternalState::parse(&status), Some(ExternalState::Unknown));
             Ok(reconcile_observation(
                 outbox,
                 jobs,
@@ -100,15 +104,25 @@ esac
             }}});
             let before = (outbox.clone(), jobs.clone());
             let start = Instant::now();
-            assert_eq!(
-                observe(&mut outbox, &mut jobs, 3.0),
-                expected,
-                "{name} / {state}"
-            );
+            let outcome = observe(&mut outbox, &mut jobs, 3.0);
+            assert_eq!(outcome, expected, "{name} / {state}");
             if name == "timeout" {
                 assert!(start.elapsed() >= timeout && start.elapsed() < Duration::from_secs(2));
             }
             if expected != Ok(Some(Recovery::Recorded)) {
+                if state == "DISPATCHING"
+                    && matches!(outcome, Err(_) | Ok(Some(Recovery::Unconfirmed)))
+                {
+                    let decision = record_failure(
+                        &mut outbox,
+                        &key,
+                        4.0,
+                        Failure::Ambiguous,
+                        Backoff::default(),
+                        0.5,
+                    );
+                    assert_eq!(decision, Some(Decision::AwaitEvidence));
+                }
                 assert_eq!((outbox, jobs), before, "{name} / {state}");
                 continue;
             }
@@ -183,13 +197,25 @@ fn gateway_status_evidence() {
                 &marker("old"),
                 Ok(Some(Recovery::Unconfirmed)),
             );
-            for state in ["working", "unknown"] {
-                cli.check(
-                    state,
-                    remote(state, "new"),
-                    &fresh,
-                    Ok(Some(Recovery::Unconfirmed)),
-                );
+            for state in ["working", "unknown", "proved", "open"] {
+                let mut reply = remote(state, "new");
+                reply["status"] = json!(state);
+                cli.check(state, reply, &fresh, Ok(Some(Recovery::Unconfirmed)));
+            }
+            // A fresh local marker cannot replace an ambiguous remote ID.
+            for (name, id) in [
+                ("absent-id", None),
+                ("null-id", Some(Value::Null)),
+                ("empty-id", Some(json!(""))),
+                ("different-id", Some(json!("other"))),
+            ] {
+                let mut reply = remote("accepted", "new");
+                if let Some(id) = id {
+                    reply["submission_id"] = id;
+                } else {
+                    reply.as_object_mut().unwrap().remove("submission_id");
+                }
+                cli.check(name, reply, &fresh, Ok(Some(Recovery::Unconfirmed)));
             }
             // A marker embedded in the CLI output cannot replace local evidence.
             for (name, local) in [
