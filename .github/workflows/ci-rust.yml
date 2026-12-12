@@ -42,7 +42,8 @@ concurrency:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    # Noble provides the matching PostgreSQL 16 client for the restore fixture.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -96,9 +97,12 @@ jobs:
         run: cargo test --manifest-path rust/Cargo.toml --workspace -- --nocapture
       - name: Exercise the released PostgreSQL migration and restore path
         run: |
-          if ! command -v pg_restore >/dev/null || ! command -v pg_dump >/dev/null; then
-            sudo apt-get update && sudo apt-get install -y postgresql-client
+          if [[ ! -x /usr/lib/postgresql/16/bin/pg_restore || ! -x /usr/lib/postgresql/16/bin/pg_dump ]]; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client-16
           fi
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          pg_dump --version | grep -E 'PostgreSQL\) 16\.'
+          pg_restore --version | grep -E 'PostgreSQL\) 16\.'
           cargo build --manifest-path rust/Cargo.toml --locked -p pm-host
           export PROOFMESH_MIGRATION_TEST_HOST="$PWD/rust/target/debug/pm-host"
           python3 -m pytest -q tests/test_pg_schema_migrations.py -k release_migration
