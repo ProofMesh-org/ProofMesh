@@ -157,7 +157,7 @@ impl Anomalies {
             findings.push(json!({"flag":flag,"count":count,"role":role,"check_id":check_id,"severity":severity,"title":title}));
         }
         self.events.sort_by_key(|e| e.at);
-        let complete = self.overflow == 0 && readable_window;
+        let complete = self.v1 > 0 && self.overflow == 0 && readable_window;
         let broken = if complete {
             missing_hops(&self.events)
         } else {

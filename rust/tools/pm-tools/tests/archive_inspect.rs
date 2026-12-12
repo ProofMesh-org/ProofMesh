@@ -424,6 +424,12 @@ fn incomplete_joins_are_unknown_and_private_flags_are_not_echoed() {
     row["detail"] = json!({"replayed":true});
     fs::write(&path, format!("{row}\n{TRACE}")).unwrap();
     let small = cli(&["--file", &file, "--anomalies", "--limit", "0"], 0);
+    for (bytes, code) in [(TRACE, 0), ("", 1)] {
+        fs::write(&path, bytes).unwrap();
+        let report = cli(&["--file", &file, "--anomalies"], code);
+        assert!(report["anomalies"]["has_critical"].is_null());
+        assert_eq!(report["anomalies"]["broken_hops_complete"], false);
+    }
     assert_eq!(small["anomalies"]["has_critical"], false);
     assert_eq!(small["anomalies"]["normalized_v2_rows_excluded"], 7);
     assert!(!small.to_string().contains("private-"));
