@@ -1,0 +1,123 @@
+[
+  {
+    "anomaly_flags": [
+      "request_timeout",
+      "slow_stage"
+    ],
+    "end_ts_ms": 130,
+    "has_error": true,
+    "hop_count": 4,
+    "hops": [
+      {
+        "after_state": "LEASED",
+        "anomaly_flags": [],
+        "before_state": "OPEN",
+        "elapsed_ms": 3.25,
+        "offset_ms": 0,
+        "omitted_flags": 0,
+        "outcome": "ok",
+        "service": "pm-host",
+        "stage": "mcp.enqueue.done",
+        "ts_ms": 100
+      },
+      {
+        "after_state": "LEASED",
+        "anomaly_flags": [],
+        "before_state": "OPEN",
+        "elapsed_ms": 3.25,
+        "offset_ms": 0,
+        "omitted_flags": 0,
+        "outcome": "fallback",
+        "service": "pm-worker",
+        "stage": "worker.slot.claim",
+        "ts_ms": 100
+      },
+      {
+        "after_state": "LEASED",
+        "anomaly_flags": [],
+        "before_state": "OPEN",
+        "elapsed_ms": 3.25,
+        "offset_ms": 20,
+        "omitted_flags": 0,
+        "outcome": "ok",
+        "service": "pm-worker",
+        "stage": "worker.slot.complete",
+        "ts_ms": 120
+      },
+      {
+        "after_state": "LEASED",
+        "anomaly_flags": [
+          "slow_stage",
+          "request_timeout"
+        ],
+        "before_state": "OPEN",
+        "elapsed_ms": 3.25,
+        "offset_ms": 30,
+        "omitted_flags": 0,
+        "outcome": "error",
+        "service": "pm-host",
+        "stage": "vjob.complete.host",
+        "ts_ms": 130
+      }
+    ],
+    "omitted_hops": 0,
+    "span_ms": 30,
+    "start_ts_ms": 100,
+    "trace_by": "request_id",
+    "trace_id": "97cc3059b672ef01834b8321ad876a451293fab491501f2cd8f022da258e6cf5"
+  },
+  {
+    "anomaly_flags": [],
+    "end_ts_ms": 110,
+    "has_error": false,
+    "hop_count": 1,
+    "hops": [
+      {
+        "after_state": "LEASED",
+        "anomaly_flags": [],
+        "before_state": "OPEN",
+        "elapsed_ms": 3.25,
+        "offset_ms": 0,
+        "omitted_flags": 0,
+        "outcome": "ok",
+        "service": "pm-host",
+        "stage": "http.request.done",
+        "ts_ms": 110
+      }
+    ],
+    "omitted_hops": 0,
+    "span_ms": 0,
+    "start_ts_ms": 110,
+    "trace_by": "request_id",
+    "trace_id": "f682691834f2281b07192ab0fd7001d206b57152853cf6937484120c564408ea"
+  },
+  {
+    "anomaly_flags": [
+      "slow_stage"
+    ],
+    "end_ts_ms": 140,
+    "has_error": false,
+    "hop_count": 1,
+    "hops": [
+      {
+        "after_state": "LEASED",
+        "anomaly_flags": [
+          "slow_stage"
+        ],
+        "before_state": "OPEN",
+        "elapsed_ms": 3.25,
+        "offset_ms": 0,
+        "omitted_flags": 0,
+        "outcome": "ok",
+        "service": "pm-host",
+        "stage": "http.request.done",
+        "ts_ms": 140
+      }
+    ],
+    "omitted_hops": 0,
+    "span_ms": 0,
+    "start_ts_ms": 140,
+    "trace_by": "request_id",
+    "trace_id": "1ad2f349dc64f24e26f4cb297bc5f0ddbb08c9c6221b0c6e2d28e8c355455a5b"
+  }
+]

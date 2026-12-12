@@ -43,6 +43,9 @@ impl State {
         }
     }
 }
+pub(super) fn safe_state(s: &str) -> &'static str {
+    State::from_label(s).display()
+}
 struct Transition {
     at: u64,
     before: Option<State>,

@@ -286,3 +286,95 @@ fn unknown_states_remain_distinct_and_labels_never_escape() {
     );
     assert!(!report.to_string().contains("private-"));
 }
+
+#[test]
+fn safe_waterfalls_match_the_python_projection() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/waterfalls");
+    let file = input("sample", &root.join("input.jsonl"));
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/waterfalls/expected.json")).unwrap();
+    let full = cli(
+        &[
+            "--file",
+            &file,
+            "--waterfall-by",
+            "request_id",
+            "--limit",
+            "0",
+        ],
+        0,
+    );
+    assert_eq!(full["waterfalls"], expected);
+    assert_eq!(full["waterfalls_input"]["without_key"], 1);
+    assert!(!full.to_string().contains("private-"));
+    assert!(!full.to_string().contains("r-a"));
+    let affected = cli(
+        &[
+            "--file",
+            &file,
+            "--waterfall-by",
+            "request_id",
+            "--only-anomalies",
+        ],
+        0,
+    );
+    assert_eq!(affected["waterfalls"], json!([expected[0], expected[2]]));
+    let filtered = cli(
+        &[
+            "--file",
+            &file,
+            "--waterfall-by",
+            "job_id",
+            "--job-id",
+            "synthetic-job",
+            "--from",
+            "120",
+            "--until",
+            "140",
+        ],
+        0,
+    );
+    assert_eq!(filtered["waterfalls"][0]["hop_count"], 2);
+    assert_eq!(filtered["waterfalls"][0]["span_ms"], 10);
+    cli(&["--file", &file, "--only-anomalies"], 64);
+    cli(&["--file", &file, "--waterfall-by", "source"], 64);
+}
+
+#[test]
+fn waterfall_bounds_do_not_hide_late_error_flags_or_early_hops() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("data");
+    let mut writer = fs::File::create(&file).unwrap();
+    for i in (1..=40).rev() {
+        writeln!(writer,"{}",json!({"schema":"pm.checkpoint.v1","service":"pm-host","stage":"private-stage","request_id":"private-id","ts_ms":i,"outcome":if i==40{"private-outcome"}else{"ok"},"elapsed_ms":"private-diagnostic","after_state":"private-state","anomaly_flags":if i==1{vec!["private-flag";25]}else{vec![]}})).unwrap();
+    }
+    for i in 0..130 {
+        writeln!(writer,"{}",json!({"schema":"pm.checkpoint.v1","service":"pm-host","stage":"http.request.done","request_id":format!("private-{i}"),"ts_ms":100+i,"outcome":"ok"})).unwrap();
+    }
+    writer.write_all(TRACE.as_bytes()).unwrap();
+    let report = cli(
+        &[
+            "--file",
+            &input("test", &file),
+            "--waterfall-by",
+            "request_id",
+            "--limit",
+            "0",
+        ],
+        0,
+    );
+    let groups = report["waterfalls"].as_array().unwrap();
+    assert_eq!(groups.len(), 10);
+    let first = &groups[0];
+    assert_eq!(first["hop_count"], 40);
+    assert_eq!(first["omitted_hops"], 8);
+    assert_eq!(first["hops"][0]["ts_ms"], 1);
+    assert_eq!(first["hops"][31]["ts_ms"], 32);
+    assert_eq!(first["span_ms"], 39);
+    assert_eq!(first["has_error"], true);
+    assert_eq!(first["hops"][0]["omitted_flags"], 9);
+    assert_eq!(report["waterfalls_input"]["untracked_rows"], 3);
+    assert_eq!(report["waterfalls_input"]["undisplayed_groups"], 118);
+    assert_eq!(report["waterfalls_input"]["normalized_v2_rows_excluded"], 7);
+    assert!(!report.to_string().contains("private-"));
+}

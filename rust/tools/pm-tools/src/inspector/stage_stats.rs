@@ -118,6 +118,13 @@ fn label(v: &str, vocabulary: &'static [&'static str]) -> &'static str {
         .unwrap_or("other")
 }
 
+pub(super) fn safe_stage(s: &str) -> &'static str {
+    label(s, STAGES)
+}
+pub(super) fn safe_flag(s: &str) -> &'static str {
+    label(s, FLAGS)
+}
+
 // Formatting the binary float directly matches Python round(x, precision),
 // including ties (scaling by 100 before rounding introduces another rounding).
 fn rounded(v: f64, precision: usize) -> f64 {
@@ -155,7 +162,7 @@ impl StageStats {
             }
         };
         self.v1_rows += 1;
-        let stage = label(row["stage"].as_str().unwrap_or(""), STAGES);
+        let stage = safe_stage(row["stage"].as_str().unwrap_or(""));
         let group = self.groups.entry(stage).or_default();
         group.latency.push(latency);
         group.errors += u64::from(!matches!(row["outcome"].as_str(), Some("ok" | "fallback")));
@@ -172,7 +179,7 @@ impl StageStats {
                 .filter_map(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                *group.flags.entry(label(flag, FLAGS)).or_default() += 1;
+                *group.flags.entry(safe_flag(flag)).or_default() += 1;
             }
         }
     }

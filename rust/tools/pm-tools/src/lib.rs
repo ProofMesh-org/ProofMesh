@@ -5,4 +5,5 @@ pub mod inspector {
     pub mod options;
     pub mod scan;
     mod stage_stats;
+    mod waterfalls;
 }

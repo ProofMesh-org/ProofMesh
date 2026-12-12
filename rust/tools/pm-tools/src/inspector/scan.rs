@@ -1,6 +1,7 @@
 use super::flaps::StateFlaps;
 use super::options::{hex_id, Input, Options};
 use super::stage_stats::StageStats;
+use super::waterfalls::Waterfalls;
 use pm_domain::event_stream::Reader;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -67,6 +68,7 @@ pub struct Scan<'a> {
     duplicates: Vec<Value>,
     stage_stats: Option<StageStats>,
     flaps: Option<StateFlaps>,
+    waterfalls: Option<Waterfalls>,
 }
 impl<'a> Scan<'a> {
     pub fn new(options: &'a Options) -> Self {
@@ -79,6 +81,10 @@ impl<'a> Scan<'a> {
             duplicates: Vec::new(),
             stage_stats: options.stage_stats.then(StageStats::default),
             flaps: options.state_flaps.then(StateFlaps::default),
+            waterfalls: options
+                .waterfall_by
+                .as_ref()
+                .map(|key| Waterfalls::new(key.clone())),
         }
     }
     fn accept(&mut self, loc: Location, buf: &[u8]) {
@@ -112,8 +118,11 @@ impl<'a> Scan<'a> {
         {
             return;
         }
-        if self.stage_stats.is_some() || self.flaps.is_some() {
+        if self.stage_stats.is_some() || self.flaps.is_some() || self.waterfalls.is_some() {
             let source: Value = serde_json::from_slice(buf).expect("Reader accepted this JSON");
+            if let Some(waterfalls) = &mut self.waterfalls {
+                waterfalls.observe(&source, v);
+            }
             if let Some(stats) = &mut self.stage_stats {
                 stats.observe(&source, v);
             }
@@ -309,6 +318,11 @@ impl<'a> Scan<'a> {
             let (findings, coverage) = flaps.finish();
             result["state_flaps"] = findings;
             result["state_flaps_input"] = coverage;
+        }
+        if let Some(waterfalls) = self.waterfalls {
+            let (groups, input) = waterfalls.finish(self.options.only_anomalies);
+            result["waterfalls"] = groups;
+            result["waterfalls_input"] = input;
         }
         (status, result)
     }
