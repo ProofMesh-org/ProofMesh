@@ -155,6 +155,7 @@ mod tests {
 mod account;
 pub mod checkpoint;
 pub mod event_stream;
+pub mod goldbach_gap;
 pub mod goldbach_receipt;
 pub mod goldbach_sync;
 mod hardware;
