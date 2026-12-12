@@ -1172,6 +1172,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-schema-bundle"
+version = "0.1.0"
+dependencies = [
+ "pm-domain",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "pm-service"
 version = "0.1.0"
 dependencies = [

@@ -57,15 +57,15 @@ Phase 4 的账号/管理面与 GitHub OAuth 尚无原生路由，按 fallback �
 
 ## 4. 单一 PostgreSQL 16 Schema 真相源
 
-- Phase 1–3 的 DDL 与有序迁移**唯一归属** `proofmesh/schema/` + `proofmesh/migrations.py`。
-  Rust 不建第二套迁移脚本，不引重量级 ORM。
+- DDL 与有序迁移统一由 `proofmesh/schema/sql/manifest.json` 引用的版本化 SQL 定义。
+  `pm-schema-bundle` 生成 Rust Host 内嵌制品，Python 兼容入口读取同一批资源。
 - 全 Workspace 只允许 `sqlx = "0.8"`（`rust/Cargo.toml` 的 workspace 依赖）与
   `pm-data::PgPoolHandle`；禁止 `tokio-postgres`、`deadpool-postgres` 等第二驱动/平行连接池。
 - `summary_on_*`、`clear_participant_budget`、`release_verifier_slot` 等触发器由
-  `proofmesh/db.py` 的 `TRIGGERS` 定义、随 schema 引导安装，**归 DB 维护**。Rust 写 SQL
+  `proofmesh/schema/sql/base/triggers.sql` 定义、随 schema 引导安装，**归 DB 维护**。Rust 写 SQL
   不得再扣 `active_jobs` 或再清预算——双扣按 P0 事故处理。
 - 删列/改列顺序固定：先改 Rust 读路径 → 过 `ci-rust.yml` 的 PG 16 契约测试 →
-  再在 `migrations.py` 追加迁移删列（如 `github_policy.legacy_deadline`）。禁止先删后改。
+  再在 SQL 清单追加迁移删列（如 `github_policy.legacy_deadline`）。禁止先删后改。
 
 ## 5. Rust 物理分层
 

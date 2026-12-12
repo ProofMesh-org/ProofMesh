@@ -3,7 +3,7 @@
 - 核心控制面位于 `rust/`（`pm-domain` / `pm-data` / `pm-service` / `pm-router` / `pm-host` + 黑盒 `pm-bench`），遵循 Rust 工具 `check-rust-layers` 的物理三层边界。
 - Python 仅保留三件关键运行时组件（Python 3.11+，`psycopg` 3 见 `pyproject.toml`）：
   1. 独立 Verifier Worker 闭环（`worker.py` / `verifier.py` / `guard.py` / `admission.py` 等，通过 `scripts/build_worker.py` 打包为无第三方依赖的 `worker.pyz`）；
-  2. PostgreSQL 16 单一 Schema 真相源与有序迁移引导（`proofmesh/schema/`、`migrations.py`、`broadcasts.py`、`db.py`、`pg.py`）；
+  2. PostgreSQL 16 兼容读者与旧迁移引导（版本化 SQL 唯一源位于 `proofmesh/schema/sql/`，Rust 工具 `pm-schema-bundle` 生成 Host 内嵌制品）；
   3. Goldbach 外联同步与提交网关（`goldbach_gateway.py`、`goldbach_sync.py`、`goldbach_host.py`、`goldbach_policy.py`、`goldbach_runtime.py`、`import_gap.py`）。
 - 保留根目录的 `feasibility_report.md`。
 - 禁止加入真实未核验证明、工作目录、租约、令牌或 KProof。官方提交只经过受控网关和官方工具。
