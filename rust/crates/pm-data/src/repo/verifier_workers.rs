@@ -51,6 +51,18 @@ pub type HeartbeatResult = (
     serde_json::Map<String, serde_json::Value>,
 );
 
+/// The completion contract belongs to the job, even if its worker has
+/// published a different backend since the claim.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerificationJobContext {
+    pub kind: String,
+    pub backend: String,
+    pub memory_tier: String,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub replica_count: i32,
+}
+
 #[async_trait]
 pub trait VerifierWorkerRepository: Send + Sync {
     async fn upsert_worker_heartbeat(
@@ -96,10 +108,20 @@ pub trait VerifierWorkerRepository: Send + Sync {
         now: f64,
     ) -> Result<Option<WorkerAdmissionGrant>, DataError>;
 
+    async fn get_verification_job_context(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<VerificationJobContext>, DataError>;
+
     async fn get_verification_job_attempts(
         &self,
         job_id: &str,
-    ) -> Result<Option<(i32, i32)>, DataError>;
+    ) -> Result<Option<(i32, i32)>, DataError> {
+        Ok(self
+            .get_verification_job_context(job_id)
+            .await?
+            .map(|job| (job.attempts, job.max_attempts)))
+    }
 
     async fn record_worker_outcome(
         &self,
@@ -380,19 +402,31 @@ impl VerifierWorkerRepository for PgRepositories {
         .transpose()
     }
 
-    async fn get_verification_job_attempts(
+    async fn get_verification_job_context(
         &self,
         job_id: &str,
-    ) -> Result<Option<(i32, i32)>, DataError> {
+    ) -> Result<Option<VerificationJobContext>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let row =
-            sqlx::query("SELECT attempts, max_attempts FROM verification_jobs WHERE job_id = $1")
-                .bind(job_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let row = sqlx::query(
+            "SELECT kind, backend, memory_tier, attempts, max_attempts,
+                    pm_json_array_length(replica_members) AS replica_count
+             FROM verification_jobs WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         tx.commit().await?;
-        row.map(|r| Ok((r.try_get("attempts")?, r.try_get("max_attempts")?)))
-            .transpose()
+        row.map(|r| {
+            Ok(VerificationJobContext {
+                kind: r.try_get("kind")?,
+                backend: r.try_get("backend")?,
+                memory_tier: r.try_get("memory_tier")?,
+                attempts: r.try_get("attempts")?,
+                max_attempts: r.try_get("max_attempts")?,
+                replica_count: r.try_get("replica_count")?,
+            })
+        })
+        .transpose()
     }
 
     async fn record_worker_outcome(

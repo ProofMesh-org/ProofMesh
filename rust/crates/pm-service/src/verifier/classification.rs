@@ -1,6 +1,15 @@
 //! Server-owned execution-axis fault attribution aligned with `proofmesh/verifier_contract.py`.
 
 use pm_domain::{ClassifiedOutcome, ExecutionClass, VerifyResultReport};
+use regex_automata::meta::Regex;
+use std::sync::LazyLock;
+
+static RESOURCE_FAILURE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\boom\b|\bexit(?:ed(?: with)?(?: code| status)?| code| status)?[ :=]+(?:124|137|143)\b",
+    )
+    .expect("valid resource failure regex")
+});
 
 const RESOURCE_MARKERS: &[&str] = &[
     "out of memory",
@@ -14,24 +23,16 @@ const RESOURCE_MARKERS: &[&str] = &[
     "timeout expired",
     "time limit exceeded",
     "resourcelimit",
-    "exit 124",
-    "exit 137",
-    "exit 143",
-    "exit code 124",
-    "exit code 137",
-    "exit code 143",
-    "exited with code 124",
-    "exited with code 137",
-    "exited with code 143",
 ];
+
+static OOM_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bexit 137\b|\boom_blowup\b").expect("valid OOM marker regex"));
 
 const OOM_MARKERS: &[&str] = &[
     "cgroup reported",
     "cgroup oom",
     "out of memory",
     "compiler process killed by sandbox oom",
-    "exit 137",
-    "oom_blowup",
 ];
 
 const TRANSPORT_MARKERS: &[&str] = &[
@@ -97,11 +98,20 @@ fn combined_lowercase_text(report: &VerifyResultReport) -> String {
 
 /// Detect confirmed compiler/cgroup OOM evidence (never arbitrary timeout prose).
 pub fn is_confirmed_oom(report: &VerifyResultReport) -> bool {
-    if report.compile_cgroup_oom_kill {
+    let nested_oom = report
+        .resource_limits
+        .as_ref()
+        .and_then(|limits| limits.get("compile_cgroup_oom_kill"))
+        .is_some_and(|evidence| match evidence {
+            serde_json::Value::Bool(value) => *value,
+            serde_json::Value::Number(value) => value.as_u64().is_some_and(|value| value > 0),
+            _ => false,
+        });
+    if report.compile_cgroup_oom_kill || nested_oom {
         return true;
     }
     let text = combined_lowercase_text(report);
-    OOM_MARKERS.iter().any(|m| text.contains(m))
+    OOM_PATTERN.is_match(&text) || OOM_MARKERS.iter().any(|m| text.contains(m))
 }
 
 /// Classify a worker verification report into the server-owned execution axis.
@@ -138,6 +148,7 @@ pub fn classify_verify_result(report: &VerifyResultReport) -> ClassifiedOutcome 
     }
 
     let resource_failure = confirmed_oom
+        || RESOURCE_FAILURE_PATTERN.is_match(&text)
         || RESOURCE_MARKERS.iter().any(|m| text.contains(m))
         || (!report.compiler_checked && reported_class == Some(ExecutionClass::ResourceLimit));
     if resource_failure {
