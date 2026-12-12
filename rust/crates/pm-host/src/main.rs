@@ -362,15 +362,6 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn closed_upstream() -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let addr = listener.local_addr().expect("addr");
-        drop(listener);
-        format!("http://{addr}")
-    }
-
     fn proxy_config(upstream: String, routes: BTreeSet<RouteGroup>) -> HostConfig {
         let mut config = unwired_config();
         config.fallback_upstream = Some(upstream);
@@ -841,14 +832,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fallback_reports_unreachable_upstreams() {
-        let upstream = closed_upstream().await;
+    async fn fallback_preserves_upstream_bad_gateway() {
+        let upstream = spawn(
+            Router::new().fallback(|| async { (StatusCode::BAD_GATEWAY, "gateway response") }),
+        )
+        .await;
         let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
         let router = build_host_router(&config).await.expect("router");
         let (status, _, body) = call(router, request("/api/tasks")).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
-        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(payload["error"], "upstream_unreachable");
+        assert_eq!(body, b"gateway response");
     }
 
     #[tokio::test]

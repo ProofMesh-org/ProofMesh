@@ -284,6 +284,33 @@ fn forwardable_response_header_except(name: &HeaderName, drop: &BTreeSet<String>
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fallback_reports_unreachable_upstreams() {
+        // A released port can be reused or yield an intermediary's HTTP 502.
+        // Refuse the connection inside reqwest before any socket is opened.
+        let client = reqwest::Client::builder()
+            .connector_layer(tower::layer::layer_fn(|_| {
+                tower::service_fn(|_| async {
+                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+                })
+            }))
+            .build()
+            .unwrap();
+        let upstream = Upstream {
+            base: Upstream::validate("http://127.0.0.1:8080").unwrap(),
+            client,
+        };
+        let request = Request::builder()
+            .uri("/api/tasks")
+            .body(Body::empty())
+            .unwrap();
+        let response = ProxyFallback::new(upstream).forward(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["error"], "upstream_unreachable");
+    }
+
     #[test]
     fn upstream_urls_are_validated() {
         let rejected = [
