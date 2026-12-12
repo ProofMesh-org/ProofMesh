@@ -219,3 +219,70 @@ fn legacy_stage_stats_bound_unknown_labels_and_explain_exclusions() {
     );
     assert!(!report.to_string().contains("private-"));
 }
+
+#[test]
+fn state_flaps_match_redacted_python_output_before_display_truncation() {
+    let file = input(
+        "sample",
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flaps/input.jsonl"),
+    );
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/flaps/expected.json")).unwrap();
+    let report = cli(
+        &[
+            "--file",
+            &file,
+            "--state-flaps",
+            "--stage-stats",
+            "--limit",
+            "0",
+        ],
+        0,
+    );
+    assert_eq!(report["state_flaps"], expected);
+    assert_eq!(
+        report["state_flaps_input"],
+        json!({"v1_rows":23,"transitions":21,"normalized_v2_rows_excluded":0})
+    );
+    assert!(report.get("stage_stats").is_some());
+    assert_eq!(report["rows"], json!([]));
+    assert!(cli(&["--file", &file], 0).get("state_flaps").is_none());
+    let subset = cli(
+        &[
+            "--file",
+            &file,
+            "--state-flaps",
+            "--task-id",
+            "fixture-g",
+            "--until",
+            "13",
+        ],
+        0,
+    );
+    assert_eq!(subset["state_flaps"], json!([]));
+}
+
+#[test]
+fn unknown_states_remain_distinct_and_labels_never_escape() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fixture");
+    let mut file = fs::File::create(&path).unwrap();
+    for (ts, after) in ["private-one", "private-two", "private-one", "private-two"]
+        .iter()
+        .enumerate()
+    {
+        writeln!(file,"{}",json!({"schema":"pm.checkpoint.v1","service":"pm-host","stage":"mcp.private-stage","node_id":"private-entity","ts_ms":ts,"before_state":"OPEN","after_state":after})).unwrap();
+    }
+    file.write_all(TRACE.as_bytes()).unwrap();
+    let report = cli(&["--file", &input("source", &path), "--state-flaps"], 0);
+    assert_eq!(report["state_flaps"][0]["revisits"], 2);
+    assert_eq!(
+        report["state_flaps"][0]["sequence"],
+        json!(["OPEN", "other", "other", "other", "other"])
+    );
+    assert_eq!(
+        report["state_flaps_input"]["normalized_v2_rows_excluded"],
+        7
+    );
+    assert!(!report.to_string().contains("private-"));
+}

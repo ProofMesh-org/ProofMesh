@@ -60,6 +60,12 @@ fn print_text(v: &serde_json::Value) {
             println!("stage={name} {stats}");
         }
     }
+    if let Some(flaps) = v.get("state_flaps").and_then(serde_json::Value::as_array) {
+        println!("state flap input={}", v["state_flaps_input"]);
+        for finding in flaps {
+            println!("state flap={finding}");
+        }
+    }
     for row in v["rows"].as_array().into_iter().flatten() {
         let e = &row["event"];
         println!(

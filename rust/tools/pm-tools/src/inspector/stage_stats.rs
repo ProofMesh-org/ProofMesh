@@ -135,8 +135,7 @@ fn percentile(sorted: &[f64], percent: f64) -> f64 {
     )
 }
 impl StageStats {
-    pub(super) fn observe(&mut self, bytes: &[u8], normalized: &Value) {
-        let row: Value = serde_json::from_slice(bytes).expect("Reader accepted this JSON");
+    pub(super) fn observe(&mut self, row: &Value, normalized: &Value) {
         if row["schema"] != CHECKPOINT_SCHEMA {
             self.normalized_rows += 1;
             return;

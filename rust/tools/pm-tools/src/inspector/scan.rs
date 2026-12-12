@@ -1,3 +1,4 @@
+use super::flaps::StateFlaps;
 use super::options::{hex_id, Input, Options};
 use super::stage_stats::StageStats;
 use pm_domain::event_stream::Reader;
@@ -65,6 +66,7 @@ pub struct Scan<'a> {
     rows: BTreeMap<(u64, Location), Value>,
     duplicates: Vec<Value>,
     stage_stats: Option<StageStats>,
+    flaps: Option<StateFlaps>,
 }
 impl<'a> Scan<'a> {
     pub fn new(options: &'a Options) -> Self {
@@ -76,6 +78,7 @@ impl<'a> Scan<'a> {
             rows: BTreeMap::new(),
             duplicates: Vec::new(),
             stage_stats: options.stage_stats.then(StageStats::default),
+            flaps: options.state_flaps.then(StateFlaps::default),
         }
     }
     fn accept(&mut self, loc: Location, buf: &[u8]) {
@@ -109,10 +112,14 @@ impl<'a> Scan<'a> {
         {
             return;
         }
-        if let Some(stats) = &mut self.stage_stats {
-            // Reader has accepted the record; access only the v1 diagnostic fields
-            // which normalization intentionally drops from archive timeline rows.
-            stats.observe(buf, v);
+        if self.stage_stats.is_some() || self.flaps.is_some() {
+            let source: Value = serde_json::from_slice(buf).expect("Reader accepted this JSON");
+            if let Some(stats) = &mut self.stage_stats {
+                stats.observe(&source, v);
+            }
+            if let Some(flaps) = &mut self.flaps {
+                flaps.observe(&source, v);
+            }
         }
         coverage.matched += 1;
         coverage.source_clock_matches += u64::from(stored.is_none());
@@ -297,6 +304,11 @@ impl<'a> Scan<'a> {
             let (stages, samples) = stats.finish();
             result["stage_stats"] = stages;
             result["stage_stats_input"] = samples;
+        }
+        if let Some(flaps) = self.flaps {
+            let (findings, coverage) = flaps.finish();
+            result["state_flaps"] = findings;
+            result["state_flaps_input"] = coverage;
         }
         (status, result)
     }
