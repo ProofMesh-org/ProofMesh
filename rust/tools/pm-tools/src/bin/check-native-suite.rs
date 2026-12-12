@@ -31,7 +31,7 @@ const GROUPS: &[(&str, usize)] = &[
     ("pg_goldbach_import", 3),
     ("pg_goldbach_intent", 1),
     ("pg_goldbach_receipt", 1),
-    ("pg_goldbach_sync", 7),
+    ("pg_goldbach_sync", 9),
     ("gateway_scan", 1),
     ("gateway_status_evidence", 1),
     ("reconcile_upload_cli", 2),
