@@ -66,7 +66,11 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     let checkpoint_cfg = CheckpointSinkConfig::from_env();
     let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
         .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
-    let checkpoint_filter = CheckpointLayer::layer_filter(checkpoint_cfg.enabled);
+    #[cfg(unix)]
+    checkpoint_layer.start_maintenance();
+    let checkpoint_filter = CheckpointLayer::layer_filter(
+        checkpoint_cfg.enabled || checkpoint_cfg.archive_dir.is_some(),
+    );
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
         .with(checkpoint_layer.with_filter(checkpoint_filter))
