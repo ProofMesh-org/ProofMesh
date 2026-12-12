@@ -81,6 +81,15 @@ pub trait ReadService: Send + Sync {
         ))
     }
 
+    /// Current agent broadcast feed attached to Worker claim and heartbeat replies.
+    async fn worker_broadcasts(
+        &self,
+        _recipient: Option<&str>,
+        _now: f64,
+    ) -> Result<Option<Value>, DomainError> {
+        Ok(None)
+    }
+
     /// Task catalogue for `GET /api/tasks`.
     async fn list_tasks(
         &self,
@@ -111,6 +120,18 @@ pub trait ReadService: Send + Sync {
     ) -> Result<Value, DomainError> {
         Err(DomainError::ServiceUnavailable(
             "task notes service is not wired".into(),
+        ))
+    }
+
+    /// Cross-task dispatch queue for `GET /api/dispatch/queue` (#416 E).
+    async fn dispatch_queue(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _query: &pm_service::dispatch::DispatchQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "dispatch queue service is not wired".into(),
         ))
     }
 }

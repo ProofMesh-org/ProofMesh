@@ -263,7 +263,7 @@ async fn catalogue_guards_filters_and_overview_visibility() {
             s.tasks.push(done);
         }
     });
-    let svc = WorkbenchService::new(db);
+    let svc = WorkbenchService::new(db, TierConfig::default());
     let all = TaskQuery::default();
     assert!(matches!(
         svc.list_tasks(&AuthContext::default(), 100., all).await,
@@ -1004,7 +1004,7 @@ async fn dependency_and_pause_state_limit_ready_open_nodes() {
             paused,
         ]);
     });
-    let svc = WorkbenchService::new(db.clone());
+    let svc = WorkbenchService::new(db.clone(), TierConfig::default());
     let ctx = member("prover", "Ada");
     let before = svc
         .list_tasks(&ctx, 100., Default::default())

@@ -244,6 +244,53 @@ impl DecodeRow for NodeSummaryRecord {
         })
     }
 }
+impl DecodeRow for DispatchTaskRow {
+    fn decode(row: &PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            task_id: row.try_get("task_id")?,
+            module_name: row.try_get("module_name")?,
+            owner_planner: row.try_get("owner_planner")?,
+            priority: row.try_get("priority")?,
+            tags: strings(row, "tags")?,
+            overlay_pins: row.try_get("overlay_pins")?,
+            trusted_module_versions: row.try_get("trusted_module_versions")?,
+            gateway_created: row.try_get("gateway_created")?,
+        })
+    }
+}
+impl DecodeRow for DispatchNodeRow {
+    fn decode(row: &PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            seq: row.try_get("seq")?,
+            node_id: row.try_get("node_id")?,
+            parent_node_id: row.try_get("parent_node_id")?,
+            status: row.try_get("status")?,
+            imports: strings(row, "imports")?,
+            lease_expires_at: row.try_get("lease_expires_at")?,
+            depends_on: strings(row, "depends_on")?,
+            has_assembly_body: row.try_get::<i32, _>("has_assembly_body")? != 0,
+            first_false_family: row.try_get("first_false_family")?,
+            first_false_version: row.try_get("first_false_version")?,
+            difficulty: row.try_get("difficulty")?,
+            min_tier: row.try_get("min_tier")?,
+            preferred_tier: row.try_get("preferred_tier")?,
+            version: row.try_get("version")?,
+            dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
+            has_checkpoint: row.try_get("has_checkpoint")?,
+            shared_children: row.try_get("shared_children")?,
+        })
+    }
+}
+impl DecodeRow for SkeletonHoleReceipt {
+    fn decode(row: &PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            author_tier: row.try_get("author_tier")?,
+            model_id: row.try_get("model_id")?,
+            member_key: row.try_get("member_key")?,
+            holes: row.try_get("holes")?,
+        })
+    }
+}
 impl DecodeRow for MemberTokenRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {

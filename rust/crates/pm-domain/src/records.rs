@@ -216,6 +216,56 @@ pub struct NodeSummaryRecord {
     pub seq: i64,
 }
 
+/// One dispatch-eligible task for the queue projection (#416 E dispatch):
+/// the retired `_dispatch_candidates` task row, with the gateway markers the
+/// old loop read from task_notes carried as EXISTS flags.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DispatchTaskRow {
+    pub task_id: String,
+    pub module_name: String,
+    pub owner_planner: Option<String>,
+    pub priority: i32,
+    pub tags: Vec<String>,
+    pub overlay_pins: String,
+    pub trusted_module_versions: String,
+    pub gateway_created: bool,
+}
+
+/// One node of a dispatch task, with queue-preview status semantics (an
+/// expired, unreclaimed lease reads as OPEN — retired READ_NODE_STATUS) and
+/// the ranking inputs the retired `_dispatch_candidates` node loop needs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DispatchNodeRow {
+    pub seq: i64,
+    pub node_id: String,
+    pub parent_node_id: Option<String>,
+    pub status: String,
+    pub imports: Vec<String>,
+    pub lease_expires_at: Option<f64>,
+    pub depends_on: Vec<String>,
+    pub has_assembly_body: bool,
+    pub first_false_family: Option<String>,
+    pub first_false_version: Option<i32>,
+    pub difficulty: String,
+    pub min_tier: Option<String>,
+    pub preferred_tier: Option<String>,
+    pub version: i32,
+    pub dispatch_paused: bool,
+    pub has_checkpoint: bool,
+    pub shared_children: Vec<String>,
+}
+
+/// One skeleton-hole receipt of a task (#416 E dispatch): the retired
+/// `_higher_tier_skeleton_holes` reads `$.holes` / `$.author_tier` from the
+/// submit_skeleton receipt of the earliest decomposing session per node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkeletonHoleReceipt {
+    pub author_tier: Option<String>,
+    pub model_id: String,
+    pub member_key: String,
+    pub holes: serde_json::Value,
+}
+
 /// Current-version failure evidence for one class on one open node.
 /// Aggregates contain no participant-authored diagnostics or identities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

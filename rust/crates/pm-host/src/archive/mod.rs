@@ -66,10 +66,21 @@ struct Active {
     bytes: u64,
 }
 
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A child between fork and exec may still hold a duplicate file
+        // description. Release the lock when the writer goes away.
+        // SAFETY: the file owns a valid, successfully locked descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 pub struct Archive {
     dir: PathBuf,
     directory: File,
-    _lock: File,
+    _lock: WriterLock,
     active: Active,
     sealed: Vec<Sealed>,
     sealed_bytes: u64,
@@ -101,10 +112,11 @@ impl Archive {
         }
         let directory = File::open(dir)?;
         let lock = options().create(true).open(dir.join("writer.lock"))?;
-        // SAFETY: flock borrows a valid fd; closing the held File releases it even on SIGKILL.
+        // SAFETY: flock borrows a valid fd owned by lock.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        let lock = WriterLock(lock);
         let mut sealed = Vec::new();
         let mut open_seq = None;
         for entry in fs::read_dir(dir)? {

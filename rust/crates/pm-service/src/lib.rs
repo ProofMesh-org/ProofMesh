@@ -9,6 +9,7 @@
 
 pub mod account;
 pub mod auth;
+pub mod dispatch;
 pub mod goldbach;
 pub mod live;
 pub mod mcp;
@@ -48,11 +49,11 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         credentials: auth::StaticTokenConfig,
         tiers: live::tiers::TierConfig,
     ) -> Self {
-        let live = LiveService::new(repo.clone(), system, &credentials, tiers);
+        let live = LiveService::new(repo.clone(), system, &credentials, tiers.clone());
         Self {
             auth: AuthService::new(repo.clone(), credentials),
             live,
-            workbench: WorkbenchService::new(repo),
+            workbench: WorkbenchService::new(repo, tiers),
         }
     }
 }

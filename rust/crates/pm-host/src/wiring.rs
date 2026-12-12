@@ -261,6 +261,19 @@ where
             .await
     }
 
+    async fn worker_broadcasts(
+        &self,
+        recipient: Option<&str>,
+        now: f64,
+    ) -> Result<Option<Value>, DomainError> {
+        Ok(Some(
+            self.registry
+                .live
+                .prover_broadcasts(recipient.unwrap_or_default(), now)
+                .await?,
+        ))
+    }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,
@@ -292,6 +305,19 @@ where
         self.registry
             .workbench
             .task_notes(auth, now, task_id, query)
+            .await
+    }
+
+    async fn dispatch_queue(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: &pm_service::dispatch::DispatchQuery,
+    ) -> Result<Value, DomainError> {
+        let backend = self.registry.live.runtime()?.backend;
+        self.registry
+            .workbench
+            .dispatch_queue(auth, now, query, &backend)
             .await
     }
 }
@@ -867,6 +893,15 @@ impl ReadService for UnwiredReadService {
         _now: f64,
         _task_id: &str,
         _query: &pm_domain::TaskNoteQuery,
+    ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn dispatch_queue(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
         Err(unwired())
     }
