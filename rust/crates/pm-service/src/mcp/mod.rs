@@ -1422,6 +1422,16 @@ fn optional_str_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError
     }
 }
 
+/// #644: the cross-caller block on `get_verification_job` is intentional — job
+/// payloads carry proof bodies and the submitting identity. Shared records
+/// (failure history, negative cache, checkpoint notes) may quote job ids that
+/// are private to their author, so the denial explains the rule and points at
+/// what actually works instead of inviting probes or retries.
+const VERIFICATION_JOB_PRIVATE_DENIAL: &str = "verification job belongs to another caller; \\
+    job payloads stay private to the submitting caller by design — a job id \\
+    quoted in a shared record is not necessarily readable: rely on the record's \\
+    own summary, or ask its author to re-verify or export reusable checkpoint code";
+
 fn authorize_verification_job(
     session: &McpSession,
     job: &PublicVerificationJobRecord,
@@ -1436,7 +1446,7 @@ fn authorize_verification_job(
                 && session.auth.member_id == job.authenticated_member)
     };
     if !allowed {
-        return Err((-32003, "verification job belongs to another caller".into()));
+        return Err((-32003, VERIFICATION_JOB_PRIVATE_DENIAL.to_string()));
     }
     Ok(())
 }

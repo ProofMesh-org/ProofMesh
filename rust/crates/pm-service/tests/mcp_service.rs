@@ -795,6 +795,16 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
         .await,
     );
     assert_eq!(bob_poll["error"]["code"], -32003);
+    // #644: the denial carries guidance, not just the block itself.
+    let denial_msg = bob_poll["error"]["message"].as_str().unwrap();
+    assert!(
+        denial_msg.contains("belongs to another caller"),
+        "{denial_msg}"
+    );
+    assert!(
+        denial_msg.contains("private to the submitting caller"),
+        "{denial_msg}"
+    );
 
     let ada_poll = tool_json(&unwrap_reply(
         svc.dispatch(
