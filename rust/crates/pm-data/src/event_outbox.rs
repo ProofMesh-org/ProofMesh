@@ -81,3 +81,61 @@ impl Delivery {
         Ok(changed.rows_affected() == 1)
     }
 }
+
+/// Half-open range inside one PostgreSQL repeatable-read snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayRange {
+    Cursor(i64, i64),
+    SourceMs(i64, i64),
+}
+
+/// Read-only view without a lease or acknowledgement capability.
+pub struct Replay<'a> {
+    tx: sqlx::Transaction<'a, sqlx::Postgres>,
+    range: ReplayRange,
+    after: i64,
+}
+impl<'a> Replay<'a> {
+    pub async fn open(pool: &'a PgPoolHandle, range: ReplayRange) -> Result<Self, DataError> {
+        let (ReplayRange::Cursor(start, end) | ReplayRange::SourceMs(start, end)) = range;
+        if start < 0 || end <= start {
+            return Err(DataError::Query("invalid replay range".into()));
+        }
+        Ok(Self {
+            tx: pool.begin_read_only().await?,
+            range,
+            after: 0,
+        })
+    }
+    pub async fn next_page(&mut self) -> Result<Vec<(i64, Record)>, DataError> {
+        let (column, start, end) = match self.range {
+            ReplayRange::Cursor(a, b) => ("cursor_id", a, b),
+            ReplayRange::SourceMs(a, b) => ("source_ms", a, b),
+        };
+        let rows = sqlx::query(&format!(
+            "SELECT o.*,producer_key::text AS producer FROM node_event_outbox o
+            WHERE cursor_id>$1 AND {column}>=$2 AND {column}<$3 ORDER BY cursor_id LIMIT 256"
+        ))
+        .bind(self.after)
+        .bind(start)
+        .bind(end)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let mut page = Vec::with_capacity(rows.len());
+        for row in rows {
+            let event = Delivery::decode(row)?;
+            let record = event
+                .record
+                .ok_or_else(|| DataError::Decode("invalid outbox record".into()))?;
+            page.push((event.cursor, record));
+        }
+        if let Some((last, _)) = page.last() {
+            self.after = *last;
+        }
+        Ok(page)
+    }
+    pub async fn close(self) -> Result<(), DataError> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+}

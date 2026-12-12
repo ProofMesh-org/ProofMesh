@@ -226,6 +226,7 @@ async fn pg_event_outbox_recovery() {
                     .await
                     .unwrap();
                 exercise_event_delivery(&pool).await;
+                exercise_replay(&pool).await;
                 pool.close().await;
             })
             .await
@@ -369,4 +370,68 @@ async fn exercise_event_delivery(pool: &pm_data::PgPoolHandle) {
         .unwrap(),
         0
     );
+}
+
+async fn exercise_replay(pool: &pm_data::PgPoolHandle) {
+    use pm_data::event_outbox::{Replay, ReplayRange};
+    use std::os::unix::fs::PermissionsExt;
+    let db = pool.pool();
+    sqlx::query("INSERT INTO verification_jobs(job_id,task_id,kind,backend,source,created_at)
+        SELECT 'batch-'||n,'synthetic-task','L1','mock','synthetic-body',1 FROM generate_series(1,257) n").execute(db).await.unwrap();
+    let all = ReplayRange::Cursor(0, i64::MAX);
+    let mut snapshot = Replay::open(pool, all).await.unwrap();
+    let first = snapshot.next_page().await.unwrap();
+    assert_eq!(first.len(), 256);
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id,task_id,kind,backend,source,created_at)
+        VALUES('late','synthetic-task','L1','mock','synthetic-body',1)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    assert_eq!(snapshot.next_page().await.unwrap().len(), 4);
+    assert!(snapshot.next_page().await.unwrap().is_empty());
+    snapshot.close().await.unwrap();
+    let query = "SELECT row_to_json(e)::text FROM node_event_outbox e ORDER BY cursor_id";
+    let before: Vec<String> = sqlx::query_scalar(query).fetch_all(db).await.unwrap();
+    let tmp = Temp::new();
+    let out = tmp.0.join("cursor");
+    let cursor = first[0].0;
+    let one = ReplayRange::Cursor(cursor, cursor + 1);
+    assert_eq!(replay::export(pool, one, &out).await.unwrap(), 1);
+    assert_eq!(
+        fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        replay::export(pool, all, &out).await.unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(rows(&out), vec![first[0].1.fields().clone()]);
+    let ms = first[0].1.fields()["source_ms"].as_i64().unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM node_event_outbox WHERE source_ms=$1")
+            .bind(ms)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let timed = tmp.0.join("time");
+    assert_eq!(
+        replay::export(pool, ReplayRange::SourceMs(ms, ms + 1), &timed)
+            .await
+            .unwrap(),
+        count as u64
+    );
+    assert!(rows(&timed)
+        .iter()
+        .all(|r| r["source_ms"] == ms && r["stored_ms"].is_null()));
+    let invalid = tmp.0.join("invalid");
+    assert!(replay::export(pool, ReplayRange::Cursor(4, 4), &invalid)
+        .await
+        .is_err());
+    assert!(!invalid.exists());
+    let full = tmp.0.join("full");
+    assert_eq!(replay::export(pool, all, &full).await.unwrap(), 261);
+    let after: Vec<String> = sqlx::query_scalar(query).fetch_all(db).await.unwrap();
+    assert_eq!(before, after);
 }

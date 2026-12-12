@@ -46,7 +46,15 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    match migrate_cli::parse_args(std::env::args().skip(1)) {
+    let args = std::env::args().skip(1);
+    #[cfg(unix)]
+    let mut args = args.peekable();
+    #[cfg(unix)]
+    if args.peek().is_some_and(|arg| arg == "--replay-events") {
+        args.next();
+        return replay_events(args.collect()).await;
+    }
+    match migrate_cli::parse_args(args) {
         Ok(migrate_cli::CliCommand::Serve) => run_server().await,
         Ok(migrate_cli::CliCommand::Migrate) => {
             std::process::exit(migrate_cli::run_migration_from_env().await);
@@ -56,6 +64,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(unix)]
+async fn replay_events(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    use pm_data::event_outbox::ReplayRange;
+    const USAGE: &str = "usage: pm-host --replay-events cursor|source-ms START END NEW_DIRECTORY";
+    let [kind, start, end, dir] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let (start, end) = (start.parse::<i64>()?, end.parse::<i64>()?);
+    let range = match kind.as_str() {
+        "cursor" => ReplayRange::Cursor(start, end),
+        "source-ms" => ReplayRange::SourceMs(start, end),
+        _ => return Err(USAGE.into()),
+    };
+    let config = migrate_cli::MigrationConfig::from_env()
+        .map_err(|_| "invalid PostgreSQL replay configuration")?;
+    let pool = pm_data::PgPoolHandle::connect(&config.pool)
+        .await
+        .map_err(|_| "replay database unavailable")?;
+    let count = pm_host::archive::replay::export(&pool, range, std::path::Path::new(dir)).await?;
+    println!("exported {count} events");
+    Ok(())
 }
 
 async fn run_server() -> Result<(), Box<dyn Error>> {

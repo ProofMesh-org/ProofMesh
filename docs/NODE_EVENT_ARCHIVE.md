@@ -85,6 +85,20 @@ UPDATE node_event_outbox SET isolated_reason=NULL, failures=0, available_at=cloc
 WHERE cursor_id=$1 AND isolated_reason='archive_io' AND archived_at IS NULL;
 ```
 
-暂停消费者时设置 `PROOFMESH_EVENT_CONSUMER=0` 并重启。需要停止新增时另执行 `ALTER TABLE verification_jobs DISABLE TRIGGER capture_verification_event`，记录停采窗口。回退保留表和档案。恢复消费者会继续处理未确认行。只读导出回放另行交付。
+暂停消费者时设置 `PROOFMESH_EVENT_CONSUMER=0` 并重启。需要停止新增时另执行 `ALTER TABLE verification_jobs DISABLE TRIGGER capture_verification_event`，记录停采窗口。回退保留表和档案。恢复消费者会继续处理未确认行。只读导出方法见下节。
 
 在已配置测试数据库的 Unix 环境运行 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --lib pg_event_outbox_recovery`。使用隔离模式和合成数据，覆盖回滚、双消费者、租约过期、写档后丢失确认、预算耗尽与扩容排空。测试直接推进租约时间并重开档案，未执行生产故障注入。
+
+### 从 PG 快照回放到新目录（Unix）
+
+在受信任的私有父目录运行。沿用 Host 的 PG 地址和模式配置，建议用仅有该模式 USAGE 和 `node_event_outbox` SELECT 权限的账号。命令直接进入只读导出，不运行迁移、HTTP 服务、租约消费或任何官方提交。以下两个例子分别按游标和事件来源时间筛选，都是左闭右开区间。时间单位为 Unix 毫秒。
+
+```sh
+pm-host --replay-events cursor 1 101 ./replay-cursor
+pm-host --replay-events source-ms 1797033600000 1797120000000 ./replay-time
+pm-archive-inspect --node replay=./replay-cursor --format json
+```
+
+每次命令开启一个 `REPEATABLE READ READ ONLY` 快照，按游标升序每页读取 256 行，包括待投、隔离和已确认记录。快照建立后提交的行要在下一次回放中查看。并发事务可能较晚提交较小的游标，跨次对账要覆盖重叠区间并按 `event_id` 去重。大量数据分窗导出可减少长事务和磁盘压力。
+
+输出目录必须不存在。工具创建权限 0700 的目录和权限 0600 的临时文件，完整读取并同步后用硬链接发布一个供检查器读取的 JSONL 段。目标文件系统须支持硬链接。未完成的临时文件不作为成功结果，失败后检查空间、格式及权限，使用新目录重试。每条记录沿用原事件 ID，`stored_ms` 保留 null，检查器使用 `source_ms`。该输出只能证明业务事件在数据库快照中可见。核实某个节点的持久化情况仍需检查其原始卷。
