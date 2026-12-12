@@ -1,0 +1,1 @@
+{"anomaly_flags":[],"detail":{},"elapsed_ms":3.5,"flow":"verifier_queue","job_id":"job-1","layer":"worker","outcome":"ok","schema":"pm.checkpoint.v1","service":"pm-worker","slow":false,"stage":"worker.heartbeat.send","task_id":"task-1","ts_ms":1797000000123}

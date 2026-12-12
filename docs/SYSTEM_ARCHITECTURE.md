@@ -43,7 +43,7 @@ Phase 4 的账号/管理面与 GitHub OAuth 尚无原生路由，按 fallback �
 
 | 阶段 | 迁入 Rust 的热面 | 中控单号 |
 | :--- | :--- | :--- |
-| Phase 0 | 5-crate 底座、`scripts/check_rust_layers.py`、`ci-rust.yml`（已完成） | #313 |
+| Phase 0 | 5-crate 底座、分层门禁、`ci-rust.yml`（已完成） | #313 |
 | Phase 1 | 6 条只读热路由 `/api/health`、`/api/runtime`、`/api/cluster/live`、`/api/models/tiers`、`/api/site-notices`、`/api/tasks` + 统一鉴权/ETag，其余透明 fallback（#316 实现已由 #357 合入 `dev`；#317 闭环验收进行中）；独立 `pm-bench` 黑盒压测/对拍 crate（#317，见 §5） | #316 / #317 |
 | Phase 2 | Verifier 写热面：`/api/verifiers/*`、`/metrics`、`SKIP LOCKED` 队列、`LISTEN/NOTIFY`、单活回收（原 #285 已关闭并收编至此） | #346 / #347 |
 | Phase 3 | MCP 核心状态机：`/mcp` 按工具粒度路由/Fallback、`lease_epoch` 乐观锁 CAS、升序行锁 | #348 |
@@ -79,9 +79,11 @@ pm-domain  ←  pm-data  ←  pm-service  ←  pm-router
 pm-bench：独立黑盒压测/对拍 crate，只走 HTTP，不依赖任何内部层与 DB 驱动
 ```
 
-箭头即唯一允许的依赖方向；反向依赖与源码级 `use` 由 `scripts/check_rust_layers.py` 在 CI 拒绝。
-**任何新 crate（如队列 crate）必须同步登记进 `scripts/check_rust_layers.py`** 的
-`FORBIDDEN_DEPS`（核心层另需 `REQUIRED_CRATES`），并保证 `--self-test` 通过，否则 `ci-rust.yml` 失败。
+箭头即唯一允许的依赖方向；反向依赖与源码级 `use` 由 `check-rust-layers` 在 CI 拒绝。
+**任何新 crate（如队列 crate）必须同步登记进 `check-rust-layers`** 的
+`BOUNDARIES`（核心层另需 `REQUIRED`），并保证 `--self-test` 通过，否则 `ci-rust.yml` 失败。
+
+实现与规则表位于 `rust/tools/pm-tools/src/bin/check-rust-layers.rs`。命令、正反样本和退出码见 [Rust 开发手册](../rust/README.md#layer-checker-contract-498)。
 
 ## 6. 分支与 CI 门禁
 
@@ -89,10 +91,10 @@ pm-bench：独立黑盒压测/对拍 crate，只走 HTTP，不依赖任何内部
 
 | 工作流 | 覆盖 | 阻断条件 |
 | :--- | :--- | :--- |
-| `ci.yml` | Python 3.11/3.13（另跑 Windows 3.12）+ PostgreSQL 16 服务：`pytest -q`、`scripts/build_worker.py` 打包、`check_verifier_image.py`、`check_rust_layers.py`（含 `--self-test`）、`python -m proofmesh.cli --version` | pytest、打包、Verifier 镜像契约或分层检查失败 |
-| `ci-rust.yml` | `check_rust_layers.py`（含 `--self-test`）、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（含 PG 16 契约）、按 workspace `rust-version` 用 `cargo +<msrv> check --locked` 校验 MSRV（#368） | 分层越界、格式、lint、PG 契约或 MSRV 任一失败 |
+| `ci.yml` | Python 3.11/3.13（另跑 Windows 3.12）+ PostgreSQL 16 服务：`pytest -q`、`scripts/build_worker.py` 打包、`check-verifier-image`、`check-rust-layers`（含 `--self-test`）、`python -m proofmesh.cli --version` | pytest、打包、Verifier 镜像契约或分层检查失败 |
+| `ci-rust.yml` | `check-rust-layers`（含 `--self-test`）、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（含 PG 16 契约）、按 workspace `rust-version` 用 `cargo +<msrv> check --locked` 校验 MSRV（#368） | 分层越界、格式、lint、PG 契约或 MSRV 任一失败 |
 | `deploy-staging.yml` | `dev` push / PR / 手动：先在 PostgreSQL 16 上跑 `pytest` 与分层、镜像检查，再构建静态 `pm-host`（musl）与 `worker.pyz` 发布包；仅非 PR 的 `dev` push 用 SSH 部署预发，最后对 `/api/runtime`、`/api/cluster/live` 做外部健康检查 | 契约、分层、构建或部署后健康检查失败 |
 | `images.yml` | 手动触发：构建 `basic`/`heavy` 镜像并推送 GHCR 不可变 digest | 仅显式触发，不随 push 发布 |
 
-结论：能改 schema 的只有 Python 迁移；能改分层规则的只有 `scripts/check_rust_layers.py`；
+结论：能改 schema 的只有 Python 迁移；能改分层规则的只有 `check-rust-layers`；
 跨仓契约的最终裁判是黑盒对拍与上述四个工作流，而不是某一侧的实现细节。

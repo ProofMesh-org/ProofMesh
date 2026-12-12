@@ -190,7 +190,7 @@ gh workflow run images.yml --ref dev \
 
 ```sh
 # Dockerfile 静态验收（非 root、OCI label、无 docker.sock、sha256sum -c、ARG 保留）
-python scripts/check_verifier_image.py
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
 
 # BuildKit 语法/结构 lint，不构建
 worker_bundle=$(mktemp -d)

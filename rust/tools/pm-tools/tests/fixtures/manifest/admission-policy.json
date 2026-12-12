@@ -1,0 +1,17 @@
+{
+  "baseline": {
+    "lake_manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "lean_toolchain": "leanprover/lean4:v4.36.0-rc1",
+    "project_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "probes": {
+    "math": [
+      "Mathlib"
+    ],
+    "std": [
+      "Std",
+      "Init"
+    ]
+  },
+  "session_seconds": 3600
+}
