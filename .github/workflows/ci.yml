@@ -49,6 +49,7 @@ jobs:
       - run: python -m pip install pytest "psycopg[binary]" "pyyaml>=6.0"
       - run: pytest -q
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --lib deleted_helpers
       - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$RUNNER_TEMP/worker-ci"
       - name: Verify deployment templates and Caddy routes
         run: |
@@ -98,6 +99,7 @@ jobs:
           & "$bin\psql.exe" -h 127.0.0.1 -U postgres -d postgres -tAc 'select version()'
       - run: python -m pip install pytest "psycopg[binary]" "pyyaml>=6.0"
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --lib deleted_helpers
       - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --rust-root rust
       - run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers --test deployment
       - run: pytest -q
