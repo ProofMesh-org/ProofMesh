@@ -8,6 +8,7 @@ use pm_domain::RuntimeInfo;
 pub mod bench;
 pub mod error;
 pub mod event_outbox;
+pub mod goldbach_intent;
 pub mod goldbach_receipt;
 pub mod goldbach_sync;
 pub(crate) mod inventory;
