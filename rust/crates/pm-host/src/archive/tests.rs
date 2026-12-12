@@ -435,3 +435,88 @@ async fn exercise_replay(pool: &pm_data::PgPoolHandle) {
     let after: Vec<String> = sqlx::query_scalar(query).fetch_all(db).await.unwrap();
     assert_eq!(before, after);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires rootless Podman and an already installed compatible image"]
+fn offline_container_recovery() {
+    use std::{sync::mpsc, thread, time::Duration};
+    struct Container(PathBuf);
+    impl Container {
+        fn id(&self) -> Option<String> {
+            let id = fs::read_to_string(&self.0).ok()?.trim().to_owned();
+            (id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())).then_some(id)
+        }
+    }
+    impl Drop for Container {
+        fn drop(&mut self) {
+            if let Some(id) = self.id() {
+                let _ = Command::new("podman")
+                    .args(["rm", "--force", "--ignore", &id])
+                    .status();
+            }
+        }
+    }
+    let work = Temp::new();
+    let fixture = work.0.join("fixture");
+    let volume = work.0.join("volume");
+    DirBuilder::new().mode(0o700).create(&volume).unwrap();
+    fs::copy(std::env::current_exe().unwrap(), &fixture).unwrap();
+    let image = std::env::var("PM_ARCHIVE_TEST_IMAGE")
+        .unwrap_or_else(|_| "docker.io/library/debian:trixie".into());
+    assert!(!image.is_empty() && !image.starts_with('-'));
+    let run = |reopen: bool, container: &Container| {
+        let mut cmd = Command::new("podman");
+        cmd.args([
+            "run",
+            "--network=none",
+            "--read-only",
+            "--pull=never",
+            "--cidfile",
+        ])
+        .arg(&container.0)
+        .arg("-v")
+        .arg(format!("{}:/fixture:ro,Z", fixture.display()))
+        .arg("-v")
+        .arg(format!("{}:/archive:Z", volume.display()))
+        .args([
+            "-e",
+            "PM_TEST_ARCHIVE_CRASH_CHILD=/archive",
+            "--entrypoint=/fixture",
+        ]);
+        if reopen {
+            cmd.args(["-e", "PM_TEST_ARCHIVE_REOPEN=1"]);
+        } else {
+            cmd.arg("-i").stdin(Stdio::piped());
+        }
+        cmd.arg(&image).args([
+            "--exact",
+            "archive::tests::archive_crash_child",
+            "--nocapture",
+        ]);
+        cmd
+    };
+    let writer = Container(work.0.join("writer.cid"));
+    let mut child = run(false, &writer).stdout(Stdio::piped()).spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("ARCHIVE_CHILD_READY") {
+                let _ = tx.send(());
+            }
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("missing durable-write barrier");
+    assert!(Command::new("podman")
+        .args(["kill", "--signal", "KILL", &writer.id().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(child.wait().unwrap().code(), Some(137));
+    reader.join().unwrap();
+    let reopened = Container(work.0.join("reopen.cid"));
+    assert!(run(true, &reopened).status().unwrap().success());
+    assert_eq!(ids(&volume), BTreeSet::from([1, 2, 3]));
+}
