@@ -117,6 +117,10 @@ jobs:
           cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-summary-compat -- rust/target/debug/pm-host "$GITHUB_WORKSPACE/.compat-host"
       - name: Check the minimum supported Rust version
         run: |
-          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("rust/Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          set -euo pipefail
+          msrv=$(cargo metadata --manifest-path rust/Cargo.toml --locked --no-deps --format-version 1 |
+            jq -er '[.packages[].rust_version] | unique |
+              if length == 1 and (.[0] | type == "string" and length > 0)
+              then .[0] else error("missing or inconsistent workspace rust-version values: \(.)") end')
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" check --manifest-path rust/Cargo.toml --locked --workspace --all-targets
