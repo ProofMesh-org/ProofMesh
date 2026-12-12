@@ -249,6 +249,8 @@ async fn exercise(config: PgPoolConfig) {
     }
 
     check_drift(&pool, mixed).await;
+    let stale = checkpoint(&pool, Source::Host).await;
+    let pending = plan(&["L-a", "L-z", "L-zz"]);
     let mut tx = pool.begin_read_write().await.unwrap();
     let host = Checkpoint::load(&mut tx, Source::Host).await.unwrap();
     let deferred = host
@@ -258,6 +260,49 @@ async fn exercise(config: PgPoolConfig) {
     let before = snapshot(&pool).await;
     assert!(plan(&["L-a"]).apply(&pool, deferred, 19.).await.is_err());
     assert_eq!(snapshot(&pool).await, before);
+
+    // Expiry does not revive the old selection. Both inserts around the
+    // matching L-z must roll back with the stale Host checkpoint.
+    assert!(matches!(
+        pending.apply(&pool, stale, 20.).await,
+        Err(DataError::Conflict(_))
+    ));
+    assert_eq!(snapshot(&pool).await, before);
+    check_duplicate_selection(&pool).await;
+}
+
+async fn check_duplicate_selection(pool: &PgPoolHandle) {
+    let first = checkpoint(pool, Source::Host).await;
+    let second = checkpoint(pool, Source::Host).await;
+    let version = first.version();
+    let progress = first.progress().clone();
+    let (a, b) = tokio::join!(
+        plan(&["L-d", "L-e"]).apply(pool, first, 20.),
+        plan(&["L-e", "L-d"]).apply(pool, second, 20.),
+    );
+    let winner = match (a, b) {
+        (Ok(host), Err(DataError::Conflict(_))) | (Err(DataError::Conflict(_)), Ok(host)) => host,
+        other => panic!("expected one commit and one stale selection, got {other:?}"),
+    };
+    assert_eq!(winner.version(), version + 1);
+    assert_eq!(winner.progress(), &progress);
+    let staged: Vec<String> = sqlx::query_scalar(
+        "SELECT t.task_id FROM tasks t JOIN nodes n USING(task_id) JOIN task_notes a USING(task_id)
+         WHERE t.task_id IN ('L-d','L-e') AND t.status='GOLDBACH_STANDBY' AND t.dispatch_enabled=0
+           AND n.parent_node_id IS NULL AND a.kind='goldbach_created' ORDER BY t.task_id",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(staged, ["L-d", "L-e"]);
+
+    let before = snapshot(pool).await;
+    let replay = plan(&["L-e", "L-d"])
+        .apply(pool, winner, 21.)
+        .await
+        .unwrap();
+    assert_eq!(replay.version(), version + 1);
+    assert_eq!(snapshot(pool).await, before);
 }
 
 async fn check_drift(pool: &PgPoolHandle, host: Checkpoint) {
