@@ -194,3 +194,46 @@ fn workspace_lock(
         thread::sleep(Duration::from_millis(5).min(wait));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod workspace_tests {
+    use super::*;
+    use std::{sync::atomic::Ordering, thread};
+
+    #[test]
+    fn shared_readers_exclude_writers_and_release_after_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workspace.lock");
+        let stop = AtomicBool::new(false);
+        let lock = |write| {
+            workspace_lock(
+                &file,
+                write,
+                Limits {
+                    timeout: Duration::from_millis(100),
+                    output_bytes: 4096,
+                    address_space_bytes: 1 << 30,
+                },
+                &stop,
+            )
+            .unwrap()
+        };
+        let first = lock(false).unwrap();
+        let second = thread::scope(|scope| scope.spawn(|| lock(false).unwrap()).join().unwrap());
+        assert!(matches!(lock(true), Err(Termination::TimedOut)));
+        drop(first);
+        assert!(matches!(lock(true), Err(Termination::TimedOut)));
+        drop(second);
+        let writer = lock(true).unwrap();
+        assert!(matches!(lock(false), Err(Termination::TimedOut)));
+        assert!(matches!(lock(true), Err(Termination::TimedOut)));
+        drop(writer);
+        let reader = lock(false).unwrap();
+        stop.store(true, Ordering::Release);
+        assert!(matches!(lock(true), Err(Termination::Cancelled)));
+        stop.store(false, Ordering::Release);
+        drop(lock(false).unwrap());
+        drop(reader);
+        drop(lock(true).unwrap());
+    }
+}

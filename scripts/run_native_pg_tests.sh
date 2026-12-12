@@ -12,14 +12,15 @@ chmod 755 "$stage"
 # Use Cargo's artifact paths, including when the target directory is customized.
 cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
     -p pm-data -p pm-service -p pm-host -p pm-worker -p pm-executor \
-    --test capacity --test live_parity --test pg_selfcheck --test pg_verifier_workers_integration \
+    --test capacity --test lifecycle --test live_parity --test pg_selfcheck --test pg_verifier_workers_integration \
+    --test pg_goldbach_import --test pg_goldbach_intent --test pg_goldbach_receipt --test pg_goldbach_sync \
     --test pg_migration_integration --lib --bin pm-host |
     jq -r 'if .reason == "compiler-message" then .message.rendered | stderr | empty
            elif .reason == "compiler-artifact" and .profile.test and .executable then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            capacity|live_parity|pg_selfcheck|pg_verifier_workers_integration|pg_migration_integration|pm_worker|pm-host)
+            pg_goldbach_*|capacity|lifecycle|pm_executor|live_parity|pg_selfcheck|pg_verifier_workers_integration|pg_migration_integration|pm_worker|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
@@ -40,9 +41,17 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
             grep -Eq "test result: ok[.] [1-9][0-9]* passed" /tmp/report
         }
         check capacity
+        check lifecycle successful_launcher_stops_redirected_child
+        check pm_executor workspace_tests::
         check pm_worker hardware::tests::
+        check pm_worker inventory::tests::
+        check pm_executor settings::tests::
         check live_parity
         check pg_migration_integration
+        check pg_goldbach_import
+        check pg_goldbach_intent
+        check pg_goldbach_receipt
+        check pg_goldbach_sync
         check pg_selfcheck
         check pg_verifier_workers_integration
         check pm_worker lease::
