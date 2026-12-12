@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
+      - 'scripts/run_native_pg_tests.sh'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
       - 'tests/test_pg_schema_migrations.py'
@@ -17,6 +18,7 @@ on:
   pull_request:
     paths:
       - 'rust/**'
+      - 'scripts/run_native_pg_tests.sh'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
       - 'tests/test_pg_schema_migrations.py'
@@ -93,6 +95,10 @@ jobs:
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Run workspace tests (including PostgreSQL 16 contract)
         run: cargo test --manifest-path rust/Cargo.toml --workspace -- --nocapture
+      - name: Run PG16, Host HTTP and Worker restart tests in a Python-free container
+        env:
+          PG_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: bash scripts/run_native_pg_tests.sh
       - name: Exercise the released PostgreSQL migration and restore path
         run: |
           if [[ ! -x /usr/lib/postgresql/16/bin/pg_restore || ! -x /usr/lib/postgresql/16/bin/pg_dump ]]; then

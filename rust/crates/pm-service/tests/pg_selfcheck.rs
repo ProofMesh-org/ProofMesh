@@ -6,50 +6,56 @@ use pm_domain::{
 };
 use pm_service::VerifierService;
 use serde_json::{json, Value};
-use std::{path::PathBuf, process::Command};
+struct Cleanup {
+    admin: PgPoolHandle,
+    schema: String,
+}
+impl Cleanup {
+    async fn finish(self) {
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(self.admin.pool())
+            .await
+            .unwrap();
+        self.admin.close().await;
+    }
+}
 
-async fn fixture(name: &str, seed: &str) -> Option<PgRepositories> {
+async fn fixture(name: &str, seed: &str) -> Option<(PgRepositories, Cleanup)> {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
             std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
-            Ok("1")
+            Ok("1"),
+            "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
         );
         return None;
     };
-    let schema = format!("pm_selfcheck_{name}_{}", std::process::id());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let output =
-        Command::new(std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-            .current_dir(root)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .arg("-c")
-            .arg(
-                "import os, sys
-from proofmesh.db import ProofMeshDB
-db = ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1])
-with db.transaction() as conn:
-    conn.execute(sys.argv[2])
-db.close()",
-            )
-            .arg(&schema)
-            .arg(seed)
-            .output()
-            .expect("launch Python canonical schema bootstrap");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let schema = format!("pm_selfcheck_{name}_{}", hex::encode(nonce));
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
-    Some(PgRepositories::new(pool))
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+    sqlx::query(seed).execute(pool.pool()).await.unwrap();
+    Some((PgRepositories::new(pool), Cleanup { admin, schema }))
 }
 
 #[tokio::test]
 async fn postgres_worker_selfcheck_accepts_only_the_current_probe_and_unlocks_its_path() {
-    let Some(repo) = fixture("current", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, requires_mathlib, priority)
+    let Some((repo, cleanup)) = fixture("current", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, requires_mathlib, priority)
          VALUES ('l1-mathlib', 'L1', 'lean', '', 1, 1, 20), ('l2', 'L2', 'lean', '', 1, 0, 10), ('l1', 'L1', 'lean', '', 1, 0, 0)").await else {
         return;
     };
@@ -248,11 +254,12 @@ async fn postgres_worker_selfcheck_accepts_only_the_current_probe_and_unlocks_it
         .unwrap()
         .unwrap();
     assert_eq!(stored.hardware_at, Some(now - 60.));
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn postgres_legacy_worker_dispatches_until_replacement_passes_required_probes() {
-    let Some(repo) = fixture(
+    let Some((repo, cleanup)) = fixture(
         "handoff",
         "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at)
          VALUES ('old-claim', 'L1', 'lean', '', 1), ('new-claim', 'L1', 'lean', '', 2)",
@@ -376,11 +383,12 @@ async fn postgres_legacy_worker_dispatches_until_replacement_passes_required_pro
         .unwrap()
         .unwrap();
     assert_eq!(job.job_id, "new-claim");
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn postgres_personal_claim_selects_only_the_members_draft() {
-    let Some(repo) = fixture("personal", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, trust_tier, preferred_member_id, priority)
+    let Some((repo, cleanup)) = fixture("personal", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, trust_tier, preferred_member_id, priority)
         VALUES ('personal', 'L1', 'lean', '', 1, 'DRAFT', 'alice', 1),
                ('shared', 'L1', 'lean', '', 1, 'DRAFT', 'bob', 2),
                ('official', 'L1', 'lean', '', 1, 'AUTHORITATIVE', 'alice', 3)").await else {
@@ -438,11 +446,12 @@ async fn postgres_personal_claim_selects_only_the_members_draft() {
         .await
         .unwrap()
         .is_none());
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn postgres_claim_uses_current_role_after_trusted_heartbeat() {
-    let Some(repo) = fixture("claim_role", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, trust_tier, priority)
+    let Some((repo, cleanup)) = fixture("claim_role", "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at, trust_tier, priority)
          VALUES ('auth', 'L1', 'mock', '', 1, 'AUTHORITATIVE', 10), ('draft', 'L1', 'mock', '', 2, 'DRAFT', 1)").await else { return; };
     let svc = VerifierService::new(repo, "mock", HealthPolicyConfig::default());
     let trusted = WorkerCaller {
@@ -494,11 +503,12 @@ async fn postgres_claim_uses_current_role_after_trusted_heartbeat() {
             .job_id,
         "auth"
     );
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn postgres_heartbeat_keeps_current_hardware_on_invalid_and_delayed_samples() {
-    let Some(repo) = fixture("hardware", "SELECT 1").await else {
+    let Some((repo, cleanup)) = fixture("hardware", "SELECT 1").await else {
         return;
     };
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
@@ -545,6 +555,7 @@ async fn postgres_heartbeat_keeps_current_hardware_on_invalid_and_delayed_sample
         assert_eq!(stored.hardware_at, Some(sampled.max(now - 2.)));
         assert_eq!(stored.hardware.unwrap()["cpu"]["model"], expected);
     }
+    cleanup.finish().await;
 }
 
 #[test]
@@ -553,7 +564,7 @@ fn rust_worker_pages_negotiate_a_personal_claim_with_postgres() {
         .enable_all()
         .build()
         .unwrap();
-    let Some(repo) = rt.block_on(fixture("rust_registration", "INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority,job_class)
+    let Some((repo, cleanup)) = rt.block_on(fixture("rust_registration", "INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority,job_class)
         VALUES ('mine','L1','lean','',1,'DRAFT','alice',1,'SHORT'),
                ('other','L1','lean','',1,'DRAFT','bob',5,'SHORT')")) else { return; };
     let caller = WorkerCaller {
@@ -653,4 +664,5 @@ fn rust_worker_pages_negotiate_a_personal_claim_with_postgres() {
     lease.acknowledge(&json!({"ok":true})).unwrap();
     assert_eq!(lease.state(now), pm_worker::lease::State::Confirmed);
     assert!(lease.heartbeat(now).is_err());
+    rt.block_on(cleanup.finish());
 }

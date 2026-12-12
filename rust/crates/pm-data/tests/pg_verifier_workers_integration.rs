@@ -6,15 +6,7 @@ use pm_data::{
 };
 use pm_domain::*;
 use serde_json::json;
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -27,25 +19,6 @@ fn test_dsn() -> Option<String> {
     }
 }
 
-fn bootstrap_schema(dsn: &str, schema: &str) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());
-    let output = Command::new(python)
-        .current_dir(root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PROOFMESH_DATABASE_URL", dsn)
-        .arg("-c")
-        .arg(BOOTSTRAP)
-        .arg(schema)
-        .output()
-        .expect("launch python canonical schema bootstrap");
-    assert!(
-        output.status.success(),
-        "bootstrap failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[tokio::test]
 async fn postgres_verifier_worker_repository_contract() {
     let Some(dsn) = test_dsn() else {
@@ -56,7 +29,13 @@ async fn postgres_verifier_worker_repository_contract() {
         .unwrap_or_default()
         .as_nanos();
     let schema = format!("pm_w2_{}_{}", std::process::id(), nanos % 1_000_000_000);
-    bootstrap_schema(&dsn, &schema);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    admin.close().await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
@@ -66,6 +45,13 @@ async fn postgres_verifier_worker_repository_contract() {
     })
     .await
     .expect("connect test schema");
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
     let repo = PgRepositories::new(pool.clone())
         .with_notify_channel(queue_channel_for_schema(Some(&schema)));
 
