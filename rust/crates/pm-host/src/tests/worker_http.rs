@@ -355,3 +355,75 @@ async fn check_inventory(mut config: HostConfig, fixture_config: PgPoolConfig) {
     }
     pool.close().await;
 }
+
+#[tokio::test]
+async fn rust_worker_offline_receipt_pg16() {
+    with_schema(check_offline_receipt).await;
+}
+
+// Exercise the Worker state machines against the real router without a socket.
+// The separate rust_worker_http_roundtrip test covers the reqwest transport.
+async fn check_offline_receipt(mut config: HostConfig, fixture_config: PgPoolConfig) {
+    use axum::{body::Body, http::Request};
+    use pm_worker::{lease::State, Error, Registration};
+    use std::time::Instant;
+    let pool = migrated_pool(fixture_config).await;
+    config.background_tasks = false;
+    sqlx::query("INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority) VALUES
+        ('local','L1','lean','',1,'DRAFT','Alice',1),('foreign','L1','lean','',1,'DRAFT','Bob',10)")
+        .execute(pool.pool()).await.unwrap();
+    let router = build_host_router(&config).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let post = |path:&str, body:&Value| {
+            let request = Request::post(format!("/api/verifiers/{path}"))
+                .header("authorization", "Bearer worker-fixture")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(body).unwrap())).unwrap();
+            let (status,_,bytes)=tokio::runtime::Handle::current().block_on(super::call(router.clone(),request));
+            assert_eq!(status,200);
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let mut reg=Registration::new("offline-test".into()).unwrap();
+        let toolchain="leanprover/lean4:v4.36.0";
+        let modules = ["Lean".to_string()];
+        let inventory=LocalInventory{toolchain:Some(toolchain),modules:Some(&modules),mathlib_available:Some(false),..Default::default()};
+        let send=|reg:&mut Registration,result:Option<&Value>| {
+            let mut h=Heartbeat::for_registration(reg,"none");
+            h.inventory=Some(inventory);
+            h.selfcheck.as_mut().unwrap().result=result;
+            let payload=h.payload().unwrap();
+            reg.heartbeat(payload,|page|Ok(post("heartbeat",page))).unwrap()
+        };
+        let first=send(&mut reg,None);
+        assert!(matches!(reg.personal_claim(),Err(Error::NotReady)));
+        let check=json!({"ok":true,"execution_class":null,"duration_ms":1,"local_environment_id":inventory.environment_id().unwrap(),"lean_version":"4.36.0","reported_toolchain":toolchain});
+        let result=json!({"id":first["selfcheck_challenge"]["id"],"checks":{"L1":check}});
+        let healthy=send(&mut reg,Some(&result));
+        assert_eq!(healthy["selfcheck_accepted"],result["id"]);
+        let start=Instant::now();
+        let claim=post("jobs/claim",&reg.personal_claim().unwrap());
+        let mut lease=reg.accept_claim(&claim,start,Instant::now()).unwrap().unwrap();
+        assert_eq!(lease.job().job_id,"local");
+        let failed=json!({"ok":false,"guard_ok":true,"compiler_checked":true,"backend":"lean","execution_class":"LEAN_DIAG","duration_ms":1});
+        let body=lease.begin_completion(Instant::now(),failed.clone()).unwrap();
+        let receipt=post("jobs/local/complete",&body);
+        assert_eq!(lease.state(Instant::now()),State::Unconfirmed);
+        lease.acknowledge(&receipt).unwrap();
+        lease.acknowledge(&receipt).unwrap();
+        assert_eq!(lease.state(Instant::now()),State::Confirmed);
+        assert!(lease.begin_completion(Instant::now(),failed).is_err());
+    }).await.unwrap();
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT job_id,status FROM verification_jobs ORDER BY job_id")
+            .fetch_all(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("foreign".into(), "QUEUED".into()),
+            ("local".into(), "FAILED".into())
+        ]
+    );
+    pool.close().await;
+}

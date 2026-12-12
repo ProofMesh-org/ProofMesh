@@ -179,3 +179,17 @@ Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task
 From the repository root run `CADDY_BIN=/absolute/path/to/caddy cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment -- --include-ignored`. Linux CI verifies the pinned Caddy 2.11.9 archive checksum before running this command. The eight static checks run without a binary. Two adaptation checks and the Linux metrics HTTP test require Caddy and are ignored unless explicitly selected. Missing Caddy causes the explicit run to fail.
 
 At `0aeed03`, running `python -m pytest -q tests/test_deploy_topology.py tests/test_deploy_templates.py` with the same `CADDY_BIN` produced 11 passes, exit 0. The Rust replacement produced 11 passes, exit 0. The topology file maps to seven static listener, service, route and documentation checks plus the default and overridden Caddy dial checks. The template file maps to `templates_are_sqlite_free` and `public_metrics_denied`. The HTTP test requires a 403 or 404 when both upstream sockets are absent, so proxying the request and returning 502 fails. Only the child Caddy process is stopped at teardown.
+
+### Offline Worker and Host protocol check (#499, #502)
+
+On Linux with Bash, jq, rootless Podman, cached Cargo dependencies and a local PostgreSQL 16 image compatible with the build machine's libc, run from the repository root
+
+```sh
+rust/tools/verify-worker-offline.sh docker.io/library/postgres:16
+```
+
+The script prints the local image digest and architecture. It builds the test executable offline and copies it into a disposable container with a read-only root filesystem, no external network and a fresh PostgreSQL cluster in tmpfs. It rejects `python` or `python3` on the container PATH and requires both named tests to pass. No host database configuration or source checkout is mounted.
+
+The paginated inventory test covers 16,385 modules and self-check recovery. The receipt test uses the Rust Worker state machines and the Host's in-process HTTP router. It checks that a personal claim leaves another member's job queued, that a simulated Lean diagnostic is stored as `FAILED`, and that acknowledging the same response twice does not permit a second completion. The fixture supplies synthetic check results. It does not launch Lean or a standalone Worker daemon.
+
+For the separate TCP transport test, configure an isolated test PostgreSQL 16 database and run `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host rust_worker_http_roundtrip`. This check requires loopback HTTP connectivity in the test environment.
