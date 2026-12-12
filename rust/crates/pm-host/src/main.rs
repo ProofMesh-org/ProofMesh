@@ -218,6 +218,7 @@ mod tests {
             metacognition: false,
             client_artifacts_hosted: false,
             github_login: false,
+            open_registration: false,
             github_enforced: false,
             public_dashboard: true,
             host_token: None,
@@ -464,11 +465,34 @@ mod tests {
         assert!(!config.metacognition);
         assert!(!config.client_artifacts_hosted);
         assert!(!config.github_login);
+        assert!(!config.open_registration);
         assert_eq!(config.l1_sandbox, "remote");
         assert_eq!(config.public_live_cache, Duration::from_secs(2));
         assert!(!config.unsafe_host_l1);
         assert!(config.tier_overrides.is_empty());
         assert!(config.member_tier_overrides.is_empty());
+    }
+
+    #[test]
+    fn open_registration_defaults_only_to_official_origins_and_respects_override() {
+        for (origin, override_value, expected) in [
+            ("https://proofmesh.goldbach.tech/", None, true),
+            ("https://proofmesh.dwknowledge.cloud", None, true),
+            ("https://proofmesh.goldbach.tech.example", None, false),
+            ("https://proofmesh.goldbach.tech", Some("0"), false),
+            ("https://private.example", Some("1"), true),
+        ] {
+            let mut vars = vec![
+                ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+                ("PROOFMESH_RUST_GITHUB_LOGIN", "1"),
+                ("PROOFMESH_ORIGIN", origin),
+            ];
+            if let Some(setting) = override_value {
+                vars.push(("PROOFMESH_OPEN_REGISTRATION", setting));
+            }
+            let config = HostConfig::from_lookup(lookup(&vars)).expect("config");
+            assert_eq!(config.open_registration, expected);
+        }
     }
 
     #[test]

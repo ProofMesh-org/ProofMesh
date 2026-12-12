@@ -26,6 +26,8 @@
 | GET | `/client-bundle.json` | 同一制品目录中的可选 Client 发布清单。存在时返回原始 JSON。目录未配置或文件缺失时返回 JSON 404，Client 随后尝试使用 `/client.pyz.sha256` 查更新。 |
 | OPTIONS | `*` | 可选 CORS 预检（`--cors-origin` / `PROOFMESH_CORS_ORIGIN` 已随 #387 退役，`pm-host` 无该配置） |
 | POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
+| GET | `/api/github/join` | 启用 GitHub 登录的 Rust Host 返回布尔字段 `open_registration` |
+| POST | `/api/github/join` | GitHub 网页或设备登录会话加入或追加身份，返回 `member_id` 和 `roles` |
 | POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |
 
 > 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine 将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 保持不变。
@@ -149,6 +151,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色�
 下面的兑换响应采自尚未开始旧令牌迁移的兼容 Host。开始迁移后，启用 GitHub 登录的成员通过团队邀请链接登录，在 `/account` 加入团队，再用发行版 Client 完成设备授权。详见[邀请与令牌运维说明](OPERATIONS_AND_DEPLOYMENT.md#两档自由组合邀请与令牌治理)。
 
 - `POST /api/admin/invites` body `{"role":"prover"}` → `{"invite_id":"inv_<hex>","code":"pmi_<secret>","code_hint":"pmi_<prefix>…","role":"prover","roles":["prover"],"max_uses":1,"uses_count":0,"expires_at":<ts>,"created_by":null,"revoked_at":null,"note":""}`（完整 code 仅创建响应给出一次）
+- `POST /api/github/join` 使用 JSON 字段 `member_id`、非空 `roles` 和可选 `code`。Researcher 映射为 `prover`，个人 `verifier` 只获 `draft_verifier`。开放注册时仅新增 `planner` 需要有效高级码，关闭时新增身份均需相应邀请。重复申请已有身份不扣次数。禁止改变现有成员 ID 或申请可信验证及管理员权限。旧账号待审和重名返回 409，授权不足返回 403。
 - `POST /api/invites/redeem` body `{"code":"pmi_<secret>","member_id":"<member>"}` → `{"ok":true,"token":"pm_<secret>","token_id":"tok_<hex>","token_hint":"pm_<prefix>…","member_id":"<member>","role":"prover","roles":["prover"],"invite_id":"inv_<hex>","trusted_verifier":…}`
 - `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
 - `GET /api/tasks`（member bearer）→ `[]`

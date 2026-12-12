@@ -55,6 +55,8 @@ pub const DEFAULT_ONLINE_WINDOW_SECONDS: f64 = 300.0;
 pub struct RuntimeFlags {
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
+    /// None means that GitHub sessions are not supported by this Host.
+    pub open_registration: Option<bool>,
 }
 
 /// Route groups the Rust Host can take over from the Python Host.
@@ -433,6 +435,12 @@ impl AppState {
         if self.routes.contains(&RouteGroup::Planner) && is_planner_native_route(method, path) {
             return true;
         }
+        if self.flags.open_registration.is_some()
+            && matches!(*method, axum::http::Method::GET | axum::http::Method::POST)
+            && path == "/api/github/join"
+        {
+            return true;
+        }
         if self.routes.contains(&RouteGroup::Invites)
             && method == axum::http::Method::POST
             && path == "/api/invites/redeem"
@@ -700,6 +708,12 @@ macro_rules! post_route_with_pair {
 pub fn build_router(state: AppState) -> Router {
     let routes = state.routes().clone();
     let mut app = Router::new();
+    if state.flags.open_registration.is_some() {
+        app = app.route(
+            "/api/github/join",
+            axum::routing::get(routes::account::join_policy).post(routes::account::join_github),
+        );
+    }
     if routes.contains(&RouteGroup::Health) {
         app = app.route(
             RouteGroup::Health.path(),
@@ -1317,6 +1331,7 @@ mod tests {
             .with_runtime_flags(RuntimeFlags {
                 metacognition: true,
                 client_artifacts_hosted: true,
+                open_registration: Some(true),
             });
         let (_, _, body) = call(build_router(state), request("/api/runtime")).await;
         let payload = json(&body);

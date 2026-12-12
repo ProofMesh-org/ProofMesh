@@ -1,9 +1,24 @@
 # 成员接入
 
-Client v3 使用统一脚本。先通过团队邀请绑定 GitHub，使用团队 HTTPS 地址运行
+Client v3 使用统一脚本。开放注册的团队只需 GitHub 授权。使用团队 HTTPS 地址运行
 `curl -fsSL "$PROOFMESH_URL/install.sh" | sh`。选择 Prover、Researcher、Planner 或
 Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀请已授权的数学组成员。
 按终端输出手动注册 MCP，或把配置提示交给本机 Agent。旧版安装请使用对应版本的文档。
+
+首次安装以 GitHub 用户名作为成员 ID。需要自定义 ID 时可先在个人中心加入。
+已绑定成员可以追加身份，保留原成员 ID 和设备。已有旧令牌绑定申请的账号请等待管理员审核。
+普通链接使用站点的 `/#invite`，无需生成邀请码。新增 Planner 时在个人中心打开高级邀请，
+或在终端隐藏输入高级邀请码。回车跳过 Planner 不影响其他已选身份。不要将邀请码交给 Agent。
+
+## 注册策略
+
+启用 GitHub 登录的 Rust Host 提供 `GET /api/github/join` 查询注册策略。
+`POST /api/github/join` 要求有效 GitHub 网页会话或短期设备授权，按成员 ID 和所选角色加入或追加权限。
+当 `PROOFMESH_ORIGIN` 指向主站或预发站时默认开放普通注册，其他站点默认需要邀请。
+可用 `PROOFMESH_OPEN_REGISTRATION=0` 关闭，或设置为 `1` 主动开放。
+私有站点关闭普通注册时，请先在个人中心使用对应邀请码加入。
+匿名兑换接口仍要求邀请码。高级码只在实际新增 Planner 时扣减次数（私有站点按兑换授权计次）。
+公开注册不会授予管理员或可信验证权限。旧 Host 继续使用原邀请流程。
 
 ## Verifier
 
@@ -24,7 +39,7 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 ## DEV 预发测试
 
 确认 [Participant v3](../.github/workflows/participant-v3.yml) 的 dev-installer 任务成功后，
-先在 [预发站](https://proofmesh.dwknowledge.cloud) 绑定 GitHub。使用 Python 3.11+ 和 Docker Compose v2。
+在安装过程中通过 GitHub 登录[预发站](https://proofmesh.dwknowledge.cloud)。使用 Python 3.11+ 和 Docker Compose v2。
 维护者启用 DEV 发布通道并确认公开下载可用后，以下命令仅安装预发个人 Verifier，去掉末尾的身份参数可打开多选菜单。
 
 ```sh

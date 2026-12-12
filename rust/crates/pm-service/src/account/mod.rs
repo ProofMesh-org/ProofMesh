@@ -537,6 +537,44 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
             .map_err(DataError::into_domain)
     }
 
+    pub async fn join_github(
+        &self,
+        secret: &str,
+        input: GitHubJoinInput,
+        open_registration: bool,
+        reserved_members: &[String],
+        now: f64,
+    ) -> Result<GitHubMembership, DomainError> {
+        if !secret.starts_with(GITHUB_WEB_TOKEN_PREFIX) && !secret.starts_with("pm_setup_") {
+            return Err(DomainError::Unauthorized("GitHub login required".into()));
+        }
+        let member_id = validate_member_id(&input.member_id)?;
+        if contains_proofmesh_secret(&member_id) {
+            return Err(DomainError::BadRequest(
+                "member_id cannot contain credentials".into(),
+            ));
+        }
+        // Normalize the requested subset only. The repository checks the grant
+        // against the existing membership and invitation in a single transaction.
+        let roles = resolve_redeemed_roles("planner", Some(&input.roles))?.1;
+        let code = input.code.trim();
+        let params = GitHubJoinParams {
+            session_hash: sha256_hex(secret),
+            code_hash: (!code.is_empty()).then(|| sha256_hex(code)),
+            open_registration,
+            member_id,
+            roles,
+            now,
+        };
+        self.repo
+            .join_github(&params, reserved_members)
+            .await
+            .map_err(|e| match e {
+                DataError::NotFound(msg) => DomainError::Forbidden(msg),
+                e => e.into_domain(),
+            })
+    }
+
     pub async fn redeem_invite(
         &self,
         input: RedeemInviteInput,

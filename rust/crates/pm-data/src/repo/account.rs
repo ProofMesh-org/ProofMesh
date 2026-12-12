@@ -79,6 +79,11 @@ pub trait AccountAdminRepository: Send + Sync {
     ) -> Result<ProverPulseResult, DataError>;
 
     // Invites & member tokens (/api/invites/redeem, /api/admin/invites*, /api/admin/tokens*)
+    async fn join_github(
+        &self,
+        params: &GitHubJoinParams,
+        reserved_members: &[String],
+    ) -> Result<GitHubMembership, DataError>;
     async fn create_invite(&self, params: &InsertInviteParams) -> Result<InviteRecord, DataError>;
     async fn list_invites(&self, now: f64) -> Result<Vec<InviteRecord>, DataError>;
     async fn revoke_invite(&self, invite_id: &str, now: f64) -> Result<InviteRecord, DataError>;
@@ -305,6 +310,50 @@ async fn release_prover_agent_tx(
             checkpoint_json = %ev.to_json_line()
         );
     }
+    Ok(())
+}
+
+async fn check_new_member(
+    conn: &mut PgConnection,
+    member: &str,
+    reserved_members: &[String],
+) -> Result<(), DataError> {
+    // Serialize concurrent redemptions that resolve to the same case-insensitive
+    // member_id; member_tokens has no LOWER(member_id) unique constraint.
+    // Use the 2-arg (int4, int4) advisory lock namespace so it is physically isolated
+    // from Python's 1-arg schema-scoped pg_advisory_xact_lock(hashtext(current_schema())).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_id'), hashtext(lower($1)))")
+        .bind(member)
+        .execute(&mut *conn)
+        .await?;
+
+    let reserved = reserved_members
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(member));
+    let taken = if reserved {
+        true
+    } else {
+        sqlx::query(
+                "SELECT 1 FROM member_tokens WHERE LOWER(member_id) = LOWER($1) \
+                 UNION ALL SELECT 1 FROM github_requests WHERE LOWER(member_id) = LOWER($1) \
+                 UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
+                 UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
+                 UNION ALL SELECT 1 FROM tasks, \
+                     jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
+                     WHERE LOWER(co.val) = LOWER($1) \
+                 LIMIT 1",
+            )
+            .bind(member)
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_some()
+    };
+    if taken {
+        return Err(DataError::Conflict(
+            "member_id is already registered".into(),
+        ));
+    }
+
     Ok(())
 }
 
@@ -767,6 +816,131 @@ impl AccountAdminRepository for PgRepositories {
         Ok(record)
     }
 
+    async fn join_github(
+        &self,
+        params: &GitHubJoinParams,
+        reserved_members: &[String],
+    ) -> Result<GitHubMembership, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let session: Option<(i64, String)> = sqlx::query_as(
+            "SELECT github_id,login FROM github_sessions WHERE session_hash=$1 AND expires_at>$2 FOR SHARE",
+        )
+        .bind(&params.session_hash)
+        .bind(params.now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (uid, login) =
+            session.ok_or_else(|| DataError::NotFound("GitHub session expired".into()))?;
+        // Two browser/device sessions can join simultaneously before a member row exists.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?;
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT member_id,roles FROM github_members WHERE github_id=$1 FOR UPDATE",
+        )
+        .bind(uid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let member = &params.member_id;
+        let current = if let Some((bound, raw)) = &existing {
+            let roles = decode_roles_json(raw)?;
+            if roles.is_empty() {
+                return Err(DataError::NotFound("team membership was removed".into()));
+            }
+            if bound != member {
+                return Err(DataError::Conflict("GitHub account already bound".into()));
+            }
+            roles
+        } else {
+            if sqlx::query("SELECT 1 FROM github_requests WHERE github_id=$1")
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some()
+            {
+                return Err(DataError::Conflict("pending legacy binding".into()));
+            }
+            Vec::new()
+        };
+        let roles = extend_member_roles(&current, &params.roles);
+        if roles.iter().all(|r| current.contains(r)) {
+            return Ok(GitHubMembership {
+                member_id: member.clone(),
+                roles,
+            });
+        }
+        let adding_planner =
+            roles.iter().any(|r| r == "planner") && !current.iter().any(|r| r == "planner");
+        if adding_planner || !params.open_registration {
+            let denied =
+                || DataError::NotFound("valid invitation required for requested roles".into());
+            let code = params.code_hash.as_ref().ok_or_else(denied)?;
+            // Keep the same lock order as legacy redemption: invitation, then member name.
+            let used = sqlx::query(
+                "UPDATE invite_codes SET uses_count=uses_count+1 WHERE code_hash=$1
+                 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>$2)
+                 AND uses_count<max_uses AND roles::jsonb=jsonb_build_array(role)
+                 AND (role='planner' OR (role='prover' AND NOT $3))",
+            )
+            .bind(code)
+            .bind(params.now)
+            .bind(adding_planner)
+            .execute(&mut *tx)
+            .await?;
+            if used.rows_affected() != 1 {
+                return Err(denied());
+            }
+        }
+        let encoded = json!(roles).to_string();
+        let action = if existing.is_some() {
+            sqlx::query("UPDATE github_members SET roles=$1 WHERE github_id=$2")
+                .bind(encoded)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
+            if adding_planner {
+                "grant_planner"
+            } else {
+                "add_roles"
+            }
+        } else {
+            check_new_member(&mut tx, member, reserved_members).await?;
+            let inserted = sqlx::query(
+                "INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+                 VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            )
+            .bind(uid)
+            .bind(login)
+            .bind(member)
+            .bind(encoded)
+            .bind(params.now)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() != 1 {
+                return Err(DataError::Conflict(
+                    "member_id is already registered".into(),
+                ));
+            }
+            "bind"
+        };
+        sqlx::query(
+            "INSERT INTO github_audit(actor,action,github_id,member_id,at) VALUES($1,$2,$3,$4,$5)",
+        )
+        .bind(uid.to_string())
+        .bind(action)
+        .bind(uid)
+        .bind(member)
+        .bind(params.now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(GitHubMembership {
+            member_id: member.clone(),
+            roles,
+        })
+    }
+
     async fn redeem_invite(
         &self,
         params: &RedeemInviteDbParams,
@@ -814,41 +988,7 @@ impl AccountAdminRepository for PgRepositories {
             resolve_redeemed_roles(&invite_role, params.requested_roles.as_deref())
                 .map_err(|e| DataError::Conflict(e.to_string()))?;
 
-        // Serialize concurrent redemptions that resolve to the same case-insensitive
-        // member_id; member_tokens has no LOWER(member_id) unique constraint.
-        // Use the 2-arg (int4, int4) advisory lock namespace so it is physically isolated
-        // from Python's 1-arg schema-scoped pg_advisory_xact_lock(hashtext(current_schema())).
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_id'), hashtext(lower($1)))")
-            .bind(&params.member_id)
-            .execute(&mut *tx)
-            .await?;
-
-        let reserved = params
-            .reserved_members
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&params.member_id));
-        let taken = if reserved {
-            true
-        } else {
-            sqlx::query(
-                "SELECT 1 FROM member_tokens WHERE LOWER(member_id) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM tasks, \
-                     jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
-                     WHERE LOWER(co.val) = LOWER($1) \
-                 LIMIT 1",
-            )
-            .bind(&params.member_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some()
-        };
-        if taken {
-            return Err(DataError::Conflict(
-                "member_id is already registered".into(),
-            ));
-        }
+        check_new_member(&mut tx, &params.member_id, &params.reserved_members).await?;
 
         let updated = sqlx::query(
             "UPDATE invite_codes SET uses_count = uses_count + 1 \

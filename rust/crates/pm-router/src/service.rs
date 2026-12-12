@@ -379,6 +379,16 @@ pub trait SettingsControlService: Send + Sync {
 /// Implemented in the composition root (`pm-host`) so `pm-router` stays free of `pm-data`/`sqlx`.
 #[async_trait]
 pub trait AccountControlService: Send + Sync {
+    async fn join_github(
+        &self,
+        _secret: &str,
+        _input: pm_domain::GitHubJoinInput,
+        _open: bool,
+        _now: f64,
+    ) -> Result<pm_domain::GitHubMembership, DomainError> {
+        Err(account_unwired())
+    }
+
     async fn redeem_invite(
         &self,
         input: RedeemInviteInput,

@@ -143,6 +143,16 @@ impl SchemaMigrationRepository for MockAccountRepo {
 
 #[async_trait]
 impl AccountAdminRepository for MockAccountRepo {
+    async fn join_github(
+        &self,
+        _: &pm_domain::GitHubJoinParams,
+        _: &[String],
+    ) -> Result<pm_domain::GitHubMembership, DataError> {
+        Err(DataError::Unavailable(
+            "GitHub registration requires PostgreSQL".into(),
+        ))
+    }
+
     async fn set_maintenance(
         &self,
         enabled: bool,

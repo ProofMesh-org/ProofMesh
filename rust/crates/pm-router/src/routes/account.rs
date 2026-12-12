@@ -135,10 +135,7 @@ fn ok_json<T: serde::Serialize>(value: &T) -> Response {
 // POST /api/invites/redeem
 // ---------------------------------------------------------------------------
 
-pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
-    if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
-    }
+fn allow_attempt(state: &AppState, request: &Request) -> bool {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -157,12 +154,47 @@ pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> R
     } else {
         peer
     };
-    if !state
+    state
         .invite_attempts
         .lock()
         .expect("invite attempt limiter")
         .allow(ip, Instant::now())
+}
+
+// An unbound GitHub cookie cannot access the member-only runtime endpoint.
+pub async fn join_policy(State(state): State<AppState>) -> Response {
+    ok_json(&json!({"open_registration": state.runtime_flags().open_registration}))
+}
+
+pub async fn join_github(State(state): State<AppState>, request: Request) -> Response {
+    if !allow_attempt(&state, &request) {
+        return ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too many join attempts")
+            .into_response();
+    }
+    let pm_service::auth::Credentials::Bearer(secret) = credentials(request.headers()) else {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "GitHub login required").into_response();
+    };
+    let secret = secret.to_owned();
+    let input = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let open = state.runtime_flags().open_registration == Some(true);
+    match state
+        .account_service()
+        .join_github(&secret, input, open, now_seconds())
+        .await
     {
+        Ok(member) => status_json(StatusCode::OK, &member),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::POST {
+        return crate::fallback::proxy(State(state), request).await;
+    }
+    if !allow_attempt(&state, &request) {
         return ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many invite attempts; try again later",

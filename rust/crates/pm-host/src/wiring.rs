@@ -1027,6 +1027,18 @@ where
     R: Clone + AccountAdminRepository + AuthRepository + ClusterRepository + Send + Sync + 'static,
     S: Send + Sync + 'static,
 {
+    async fn join_github(
+        &self,
+        secret: &str,
+        input: pm_domain::GitHubJoinInput,
+        open: bool,
+        now: f64,
+    ) -> Result<pm_domain::GitHubMembership, DomainError> {
+        self.invites
+            .join_github(secret, input, open, &self.reserved_members, now)
+            .await
+    }
+
     async fn redeem_invite(
         &self,
         input: RedeemInviteInput,
@@ -1531,6 +1543,7 @@ pub async fn build_host_runtime(
         .with_runtime_flags(RuntimeFlags {
             metacognition: config.metacognition,
             client_artifacts_hosted: config.client_artifacts_hosted,
+            open_registration: config.github_login.then_some(config.open_registration),
         })
         .with_host_started_at(Some(now_seconds()));
     Ok(HostRuntime {

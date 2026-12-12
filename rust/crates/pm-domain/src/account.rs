@@ -231,6 +231,54 @@ pub struct CreatedInvite {
     pub code: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubJoinInput {
+    pub member_id: String,
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub code: String,
+}
+
+pub struct GitHubJoinParams {
+    pub session_hash: String,
+    pub code_hash: Option<String>,
+    pub open_registration: bool,
+    pub member_id: String,
+    pub roles: Vec<String>,
+    pub now: f64,
+}
+
+#[derive(Serialize)]
+pub struct GitHubMembership {
+    pub member_id: String,
+    pub roles: Vec<String>,
+}
+
+/// Planner and admin already imply Prover. Never replace an existing verifier
+/// clearance or downgrade a primary role when enrolling another device.
+pub fn extend_member_roles(current: &[String], requested: &[String]) -> Vec<String> {
+    let mut roles: BTreeSet<_> = current.iter().cloned().collect();
+    for role in requested {
+        match role.as_str() {
+            "planner" if !roles.contains("admin") => {
+                roles.remove("prover");
+                roles.insert(role.clone());
+            }
+            "prover" if !roles.contains("planner") && !roles.contains("admin") => {
+                roles.insert(role.clone());
+            }
+            "draft_verifier"
+                if !roles.contains("admin") && !roles.iter().any(|role| is_verifier_role(role)) =>
+            {
+                roles.insert(role.clone());
+            }
+            _ => {}
+        }
+    }
+    roles.into_iter().collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedeemInviteInput {
@@ -567,6 +615,18 @@ pub fn format_github_web_cookie(value: &str, max_age_secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_ordinary_roles_keeps_stronger_grants() {
+        let requested = vec!["prover".to_string(), "draft_verifier".to_string()];
+        for current in [
+            vec!["admin".to_string()],
+            vec!["planner".to_string(), "trusted_verifier".to_string()],
+            vec!["prover".to_string(), "verifier".to_string()],
+        ] {
+            assert_eq!(extend_member_roles(&current, &requested), current);
+        }
+    }
 
     #[test]
     fn member_id_matches_ascii_32_contract() {

@@ -69,6 +69,7 @@ pub struct HostConfig {
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
     pub github_login: bool,
+    pub open_registration: bool,
     pub github_enforced: bool,
     pub public_dashboard: bool,
     pub host_token: Option<String>,
@@ -230,6 +231,15 @@ impl HostConfig {
             None => load_python_member_tokens(&lookup)?,
         };
         let github_login = flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN");
+        let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION") {
+            Some(_) => flag(&lookup, "PROOFMESH_OPEN_REGISTRATION"),
+            None => lookup("PROOFMESH_ORIGIN").is_some_and(|origin| {
+                matches!(
+                    origin.trim_end_matches('/'),
+                    "https://proofmesh.dwknowledge.cloud" | "https://proofmesh.goldbach.tech"
+                )
+            }),
+        };
         let github_enforced = flag(&lookup, "PROOFMESH_RUST_GITHUB_ENFORCED");
         let fallback_timeout = match lookup("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS") {
             Some(raw) => {
@@ -445,6 +455,7 @@ impl HostConfig {
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),
             github_login,
+            open_registration,
             github_enforced,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
                 .map(|value| value.trim().to_lowercase())
