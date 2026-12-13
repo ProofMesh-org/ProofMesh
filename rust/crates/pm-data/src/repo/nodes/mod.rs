@@ -346,9 +346,15 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
 
 /// Read-only repository boundary for Phase 4 MCP read tools (`get_task_overview`,
 /// `get_allowed_import_signatures`, `search_task_imports`, `search_toolkit_catalog`,
-/// `search_verified_lemmas`).
+/// `search_verified_lemmas`, `list_failure_history`).
 #[async_trait]
 pub trait McpReadRepository: Send + Sync {
+    async fn list_failure_history(
+        &self,
+        query: &ListFailureHistoryQuery,
+        now: f64,
+    ) -> Result<FailureHistoryPage, DataError>;
+
     /// Fetch frozen import scope for a single task (read-only).
     async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError>;
 
@@ -510,6 +516,14 @@ impl NodeWriteRepository for PgRepositories {
 
 #[async_trait]
 impl McpReadRepository for PgRepositories {
+    async fn list_failure_history(
+        &self,
+        query: &ListFailureHistoryQuery,
+        now: f64,
+    ) -> Result<FailureHistoryPage, DataError> {
+        overview::list_failure_history(self, query, now).await
+    }
+
     async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError> {
         overview::get_task_scope(self, task_id).await
     }

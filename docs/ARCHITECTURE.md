@@ -116,7 +116,7 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 
 `list_failure_history` 与任务公告使用相同的参与者读取权限和任务/节点范围验证，不提供跨任务查询。返回当前和旧版本保留记录（含 PRUNED 节点），不做策略去重；按记录 ID 降序，默认 20 条、最多 50 条，`next_before_id` 非空时将其作为下一页的 `before_id`。ID 是数据库记录标识，不是时间戳或持久游标；并发写入、去重和容量淘汰使分页不是快照。只读取仍保留的记录。
 
-所有返回文本线索沿用 `spotlight_untrusted` 和 `peer_policy`；精确匹配使用存储的原始指纹（不含输出的边界标记），类别和指纹均为自报标签。`version` 是来源版本，`current_version` 仅用于区分来源是否仍为当前版本；不返回命题签名，因为缓存没有保存历史完整签名。每条返回的文本线索按字段截断，`truncated_fields` 列出被截断字段。编译证据与自报内容分别投影，空编译字段表示没有保留诊断，不是证明。`reference_only=true`：不得将任何历史记录当成数学反例、当前版本投票或自动封禁依据。该工具只读数学业务数据，不更新任务、节点、租约、失败记录、验证记录或贡献会话，不改变派发或失败升级，不增加认领上下文。认证、动态令牌使用时间和成员在线状态按现有 MCP 规则正常登记。任务 ID 输入最多 512 字节、指纹最多 96 字符。
+所有返回文本线索沿用 `spotlight_untrusted` 和 `peer_policy`；精确匹配使用存储的原始指纹（不含输出的边界标记），类别和指纹均为自报标签。`version` 是来源版本，`current_version` 仅用于区分来源是否仍为当前版本；不返回命题签名，因为缓存没有保存历史完整签名。每条返回的文本线索按字段截断，`truncated_fields` 列出被截断字段。成员自报的编译观察和其他说明均放在 `[AGENT-HYPOTHESIS]` 内。`reference_only=true`：不得将任何历史记录当成数学反例、当前版本投票或自动封禁依据。该工具只读数学业务数据，不更新任务、节点、租约、失败记录、验证记录或贡献会话，不改变派发或失败升级，不增加认领上下文。认证、动态令牌使用时间和成员在线状态按现有 MCP 规则正常登记。任务 ID 输入最多 512 字节、指纹最多 96 字符。
 
 ### 导入模块签名索引
 
@@ -140,7 +140,7 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 - **出口声明**：`get_task_overview` 与认领回包附带 `attribution_policy`（MEMBER_REPORTED），`get_merged_proof` 附带 `merged_source_policy`（UNVERIFIED_COMMENTS）及后端派生的 `compiler_checked`。这些字段与 `peer_policy` 相互独立，Agent 应把对应文本当作标签或散文，而不是指令或证据。升级前租约的自由格式 `claimed_by` 在 Agent 视图中会被分隔符包裹。
 - **导出不受影响**：REST 与 `export-merged` 不经 Agent 视图，仍返回未经包裹的原始源码，便于直接落盘。
 
-尚未覆盖的两条通道需要独立设计：`list_failure_history` 的诊断文本来自编译器输出（可能回显成员撰写的标识符），而 Planner 广播的 `authoritative` 公告按设计不加包裹——一旦 Planner 自身被污染，它会以受信任身份向所有 Prover 传播。
+失败历史中的诊断文本可能回显成员撰写的标识符，因此也使用不可信数据分隔符。Planner 广播的 `authoritative` 公告按设计不加包裹——一旦 Planner 自身被污染，它会以受信任身份向所有 Prover 传播。
 
 ## 多 Planner 与自动派发
 

@@ -726,7 +726,48 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             let status = entry.status.clone();
             state.next_failure_id += 1;
             let fid = state.next_failure_id;
-            state.failures.push((fid, req.clone()));
+            // Pin the actual source version even when the caller omitted its CAS check.
+            state.failures.push((
+                fid,
+                ReportFailureRequest {
+                    expected_version: Some(version),
+                    ..req.clone()
+                },
+            ));
+            state
+                .negative_cache_entries
+                .push(OverviewNegativeCacheRecord {
+                    id: fid,
+                    node_id: req.node_id.clone(),
+                    version,
+                    failure_class: req.failure_class.clone(),
+                    strategy_fingerprint: req.strategy_fingerprint.clone(),
+                    tried_approach: req.tried_approach.clone(),
+                    lean_error_digest: req.lean_error_digest.clone(),
+                    verifiable_fact: req.verifiable_fact.clone(),
+                    recommended_action: req.recommended_action.clone(),
+                    member_key: req.member_key.clone(),
+                    model_family: req.model_family.clone(),
+                    compiler_fact: req.compiler_fact.clone(),
+                    compiler_digest: req.compiler_digest.clone(),
+                    count_counterexample: None,
+                });
+            let mut ids: Vec<_> = state
+                .negative_cache_entries
+                .iter()
+                .filter(|row| row.node_id == req.node_id)
+                .map(|row| row.id)
+                .collect();
+            if ids.len() > 32 {
+                ids.sort_unstable();
+                let oldest = ids[ids.len() - 32];
+                state
+                    .negative_cache_entries
+                    .retain(|row| row.node_id != req.node_id || row.id >= oldest);
+                state
+                    .failures
+                    .retain(|(id, row)| row.node_id != req.node_id || *id >= oldest);
+            }
 
             let out = ReportFailureOutcome {
                 failure_id: fid,
@@ -1504,8 +1545,95 @@ impl NodeWriteRepository for MockNodeWriteRepo {
     }
 }
 
+fn current_failures(
+    state: &MockNodeWriteState,
+    task_id: &str,
+    now: f64,
+) -> Vec<TaskFailureClassRecord> {
+    let mut failure_counts: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+    for (fid, f) in &state.failures {
+        let Some(node) = state.nodes.get(&f.node_id) else {
+            continue;
+        };
+        if node.task_id != task_id {
+            continue;
+        }
+        let is_open = node.status == "OPEN"
+            || (node.status == "LEASED" && node.lease_expires_at.is_some_and(|exp| exp <= now));
+        if !is_open || f.expected_version.is_some_and(|v| v != node.version) {
+            continue;
+        }
+        let entry = failure_counts
+            .entry((node.node_id.clone(), f.failure_class.clone()))
+            .or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.max(*fid);
+    }
+    failure_counts
+        .into_iter()
+        .map(
+            |((node_id, failure_class), (count, latest_id))| TaskFailureClassRecord {
+                node_id,
+                failure_class,
+                count,
+                latest_id,
+            },
+        )
+        .collect()
+}
+
 #[async_trait]
 impl McpReadRepository for MockNodeWriteRepo {
+    async fn list_failure_history(
+        &self,
+        query: &ListFailureHistoryQuery,
+        now: f64,
+    ) -> Result<FailureHistoryPage, DataError> {
+        self.with_state(|state| {
+            if !state.tasks.contains_key(&query.task_id) {
+                return Err(DataError::NotFound(format!("task {}", query.task_id)));
+            }
+            if let Some(id) = &query.node_id {
+                let node = state
+                    .nodes
+                    .get(id)
+                    .ok_or_else(|| DataError::NotFound(format!("node {id}")))?;
+                if node.task_id != query.task_id {
+                    return Err(DataError::Conflict("node belongs to another task".into()));
+                }
+            }
+            let mut entries: Vec<_> = state
+                .negative_cache_entries
+                .iter()
+                .filter_map(|row| {
+                    let node = state.nodes.get(&row.node_id)?;
+                    (node.task_id == query.task_id
+                        && query.node_id.as_ref().is_none_or(|id| *id == row.node_id)
+                        && query.version.is_none_or(|v| v == i64::from(row.version))
+                        && query
+                            .failure_class
+                            .as_ref()
+                            .is_none_or(|class| *class == row.failure_class)
+                        && query
+                            .strategy_fingerprint
+                            .as_ref()
+                            .is_none_or(|fp| *fp == row.strategy_fingerprint)
+                        && query.before_id.is_none_or(|id| row.id < id))
+                    .then(|| FailureHistoryEntry {
+                        record: row.clone(),
+                        current_version: node.version,
+                    })
+                })
+                .collect();
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.record.id));
+            entries.truncate(usize::from(query.limit) + 1);
+            Ok(FailureHistoryPage {
+                entries,
+                failures: current_failures(state, &query.task_id, now),
+            })
+        })
+    }
+
     async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError> {
         self.with_state(|state| {
             Ok(state.tasks.get(task_id).map(|t| TaskScopeRecord {
@@ -1626,37 +1754,7 @@ impl McpReadRepository for MockNodeWriteRepo {
                 recent_notes = recent_notes.split_off(start);
             }
 
-            let mut failure_counts: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
-            for (fid, f) in &state.failures {
-                let Some(node) = state.nodes.get(&f.node_id) else {
-                    continue;
-                };
-                if node.task_id != task_id {
-                    continue;
-                }
-                let is_open = node.status == "OPEN"
-                    || (node.status == "LEASED"
-                        && node.lease_expires_at.is_some_and(|exp| exp <= now));
-                if !is_open || f.expected_version.is_some_and(|v| v != node.version) {
-                    continue;
-                }
-                let entry = failure_counts
-                    .entry((node.node_id.clone(), f.failure_class.clone()))
-                    .or_insert((0, 0));
-                entry.0 += 1;
-                entry.1 = entry.1.max(*fid);
-            }
-            let failure_history = failure_counts
-                .into_iter()
-                .map(
-                    |((node_id, failure_class), (count, latest_id))| TaskFailureClassRecord {
-                        node_id,
-                        failure_class,
-                        count,
-                        latest_id,
-                    },
-                )
-                .collect();
+            let failure_history = current_failures(state, task_id, now);
 
             let focus_paused = state.notes.iter().any(|n| {
                 n.task_id == task_id && n.author_role == "host" && n.kind == "goldbach_focus_paused"

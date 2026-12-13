@@ -1,21 +1,29 @@
 //! Native Prover read paths, broadcasts, and replan proposals.
 //!
 //! This module deliberately contains the MCP-shaped validation and response
-//! assembly.  SQL and transaction boundaries stay behind `McpProverRepository`.
+//! assembly.  SQL and transaction boundaries stay in pm-data.
 
 use super::{McpService, McpSession, NativeToolError};
 use crate::live::tiers::tier_catalog_payload;
 use pm_data::{McpProverRepository, NodeWriteRepository};
 use serde_json::{json, Value};
 
+mod history;
+
 const GUIDE: &str = crate::mcp::catalog::DECOMPOSITION_GUIDANCE;
 
 pub(crate) fn input_schema(name: &str) -> Value {
     let properties = match name {
         "get_model_tiers" => json!({"model_id":{"type":"string"}}),
-        "list_failure_history" => {
-            json!({"task_id":{"type":"string"},"node_id":{"type":"string"},"version":{"type":"integer"},"failure_class":{"type":"string"},"strategy_fingerprint":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"before_id":{"type":"integer"}})
-        }
+        "list_failure_history" => json!({
+            "task_id":{"type":"string","minLength":1,"maxLength":512},
+            "node_id":{"type":"string","minLength":1,"maxLength":128},
+            "version":{"type":"integer","minimum":1,"maximum":i64::MAX},
+            "failure_class":{"type":"string","enum":super::FAILURE_CLASSES},
+            "strategy_fingerprint":{"type":"string","maxLength":96},
+            "limit":{"type":"integer","minimum":1,"maximum":50,"default":20},
+            "before_id":{"type":"integer","minimum":1,"maximum":i64::MAX},
+        }),
         "list_global_notices" => {
             json!({"after_id":{"type":"integer","minimum":0},"unread":{"type":"boolean"}})
         }
@@ -87,33 +95,7 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             }
             Some(payload)
         }
-        "list_failure_history" => {
-            let task_id = required(args, "task_id")?;
-            validate_bounded(args, "limit", 1, 50)?;
-            let bundle = service
-                .repo
-                .get_task_overview_bundle(task_id, now)
-                .await
-                .map_err(pm_data::DataError::into_domain)?
-                .ok_or_else(|| pm_domain::DomainError::NotFound(format!("task {task_id}")))?;
-            let mut failures: Vec<Value> = bundle
-                .failure_history
-                .into_iter()
-                .map(|r| json!(r))
-                .collect();
-            if let Some(node_id) = args.get("node_id").and_then(Value::as_str) {
-                failures.retain(|v| v.get("node_id").and_then(Value::as_str) == Some(node_id));
-            }
-            if let Some(class) = args.get("failure_class").and_then(Value::as_str) {
-                if !crate::mcp::catalog::FAILURE_CLASSES.contains(&class) {
-                    return Err(
-                        pm_domain::DomainError::BadRequest("unknown failure_class".into()).into(),
-                    );
-                }
-                failures.retain(|v| v.get("failure_class").and_then(Value::as_str) == Some(class));
-            }
-            Some(json!({"task_id":task_id,"failures":failures,"next_cursor":null}))
-        }
+        "list_failure_history" => Some(history::list(service, session, args, now).await?),
         "list_global_notices" | "acknowledge_global_notice" => Some(
             service
                 .repo
@@ -138,23 +120,4 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
         _ => None,
     };
     Ok(result)
-}
-
-fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, NativeToolError> {
-    match args.get(key) {
-        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value),
-        _ => Err(pm_domain::DomainError::BadRequest(format!("{key} is required")).into()),
-    }
-}
-
-fn validate_bounded(args: &Value, key: &str, min: i64, max: i64) -> Result<(), NativeToolError> {
-    if let Some(value) = args.get(key) {
-        if value.as_i64().is_none_or(|n| !(min..=max).contains(&n)) {
-            return Err(pm_domain::DomainError::BadRequest(format!(
-                "{key} must be an integer from {min} to {max}"
-            ))
-            .into());
-        }
-    }
-    Ok(())
 }

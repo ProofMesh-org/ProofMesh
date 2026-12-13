@@ -521,7 +521,7 @@ pub struct OverviewProposalRecord {
     pub seq: i64,
 }
 
-/// Current-version negative_cache row used by `get_task_overview`.
+/// Retained negative_cache row. Overview reads restrict this to the current version.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverviewNegativeCacheRecord {
     pub id: i64,
@@ -538,6 +538,32 @@ pub struct OverviewNegativeCacheRecord {
     pub compiler_fact: String,
     pub compiler_digest: String,
     pub count_counterexample: Option<String>,
+}
+
+/// Exact filters for a descending page of retained failure evidence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListFailureHistoryQuery {
+    pub task_id: String,
+    pub node_id: Option<String>,
+    pub version: Option<i64>,
+    pub failure_class: Option<String>,
+    pub strategy_fingerprint: Option<String>,
+    pub before_id: Option<i64>,
+    pub limit: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureHistoryEntry {
+    pub record: OverviewNegativeCacheRecord,
+    pub current_version: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureHistoryPage {
+    /// At most limit + 1 rows, including a lookahead for the next page.
+    pub entries: Vec<FailureHistoryEntry>,
+    /// Existing Rust summary for open nodes, independent of historical pagination.
+    pub failures: Vec<crate::TaskFailureClassRecord>,
 }
 
 /// Read-only task overview bundle returned by `McpReadRepository::get_task_overview_bundle`.
