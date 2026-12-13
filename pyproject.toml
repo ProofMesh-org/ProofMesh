@@ -15,11 +15,6 @@ dependencies = ["psycopg[binary]>=3.2"]
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pyyaml>=6.0"]
 
-[project.scripts]
-proofmesh = "proofmesh.cli:main"
-proofmesh-goldbach-sync = "proofmesh.goldbach_sync:main"
-proofmesh-import-gap = "proofmesh.import_gap:main"
-
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]
 

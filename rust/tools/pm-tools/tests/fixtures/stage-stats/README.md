@@ -8,7 +8,7 @@ For supported v1 producer labels, field names and calculations match Python `com
 
 ```sh
 fixture=rust/tools/pm-tools/tests/fixtures/stage-stats
-python3 scripts/checkpoint_inspector.py --file "$fixture/input.jsonl" --json-out /tmp/pm-stage-reference.json
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test archive_inspect
 cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin pm-archive-inspect -- --file "test=$fixture/input.jsonl" --limit 0 --stage-stats > /tmp/pm-stage-rust.json
 python3 -c 'import json; load=lambda p: json.load(open(p))["stage_stats"]; assert load("/tmp/pm-stage-reference.json") == load("/tmp/pm-stage-rust.json")'
 ```

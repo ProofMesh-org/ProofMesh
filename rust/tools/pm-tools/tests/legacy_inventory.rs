@@ -25,9 +25,10 @@ fn validate(text: &str) -> Result<(), String> {
         if !ids.insert(*id) {
             return Err(format!("duplicate: {id}"));
         }
-        if !matches!(*status, "retained" | "removed")
+        if !matches!(*status, "retained" | "removed" | "archived")
             || !matches!(*coverage, "mapped" | "partial" | "legacy")
             || (*status == "removed" && *coverage != "mapped")
+            || (*status == "archived" && (*coverage != "legacy" || *target != "-"))
         {
             return Err(format!("invalid classification: {id}"));
         }

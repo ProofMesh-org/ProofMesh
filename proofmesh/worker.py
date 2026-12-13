@@ -605,7 +605,7 @@ class VerifierWorker:
                     self._pending_update = normalize_version(response["host_version"])
 
     def _restart(self):
-        command = [sys.executable, "-m", "proofmesh.cli", "verifier-worker", *self._argv]
+        command = [sys.executable, "-m", "proofmesh.worker", *self._argv]
         # Keep the original cwd for relative CLI paths, but import the verified
         # installation even if the worker was started from an older checkout.
         if os.name == "nt":
@@ -1455,7 +1455,7 @@ def replay_command():
     """
     if running_zipapp() or Path(sys.argv[0]).suffix.lower() == ".pyz":
         return f"python {shlex.quote(sys.argv[0] or 'worker.pyz')}"
-    return "proofmesh verifier-worker"
+    return "python -m proofmesh.worker"
 
 
 def _probe_url_text(url):

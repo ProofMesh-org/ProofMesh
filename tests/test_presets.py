@@ -12,7 +12,7 @@ from proofmesh.worker import main, parse_worker_arguments, replay_command, worke
 
 SECRET_URL = "https://laurel:hunter2@host.example:8443/api?job=1"
 CLEAN_URL = "https://host.example:8443/api?job=1"
-CONSOLE_SCRIPT = "proofmesh verifier-worker"
+CONSOLE_SCRIPT = "python -m proofmesh.worker"
 
 
 def parsed(argv=()):
@@ -206,7 +206,7 @@ def test_print_command_prints_a_replayable_command_after_validation(monkeypatch,
     with pytest.raises(SystemExit):
         main(["--print-command", "--url", CLEAN_URL])
     tokens = shlex.split(capsys.readouterr().err.splitlines()[0])
-    assert tokens[:2] == ["proofmesh", "verifier-worker"]
+    assert tokens[:3] == ["python", "-m", "proofmesh.worker"]
     assert CLEAN_URL in tokens
 
 
@@ -228,7 +228,7 @@ def test_render_command_omits_the_preset_and_inert_flags():
 # --------------------------------------------------------------------------
 
 
-def test_installed_worker_replay_prefix_is_the_console_script(monkeypatch):
+def test_installed_worker_replay_prefix_is_the_module(monkeypatch):
     monkeypatch.setattr(worker_module, "running_zipapp", lambda: False)
     monkeypatch.setattr(sys, "argv", ["/usr/local/bin/proofmesh"])
     assert replay_command() == CONSOLE_SCRIPT
@@ -236,8 +236,8 @@ def test_installed_worker_replay_prefix_is_the_console_script(monkeypatch):
     parser = worker_parser()
     args = parser.parse_args(["--url", "https://host.example", "--reserve-short-slot"])
     tokens = shlex.split(render_command(parser, args, prog=replay_command()))
-    assert tokens[:2] == ["proofmesh", "verifier-worker"]
-    again = parser.parse_args(tokens[2:])
+    assert tokens[:3] == ["python", "-m", "proofmesh.worker"]
+    again = parser.parse_args(tokens[3:])
     assert (again.url, again.reserve_short_slot) == ("https://host.example", True)
 
 

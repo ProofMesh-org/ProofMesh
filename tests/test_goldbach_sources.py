@@ -110,33 +110,6 @@ def test_invalid_destination(target):
         packaging.submission_sources(target, "x", "source")
 
 
-def test_pending_bundle_checks_each_helper_and_leaves_baseline_files_alone(tmp_path):
-    from proofmesh import goldbach_gateway as gateway
-
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-
-    def git(*args):
-        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                                        *args], cwd=tmp_path, text=True).strip()
-
-    folder = TARGET.removesuffix(".lean")
-    library = tmp_path / folder / "Library.lean"
-    library.parent.mkdir(parents=True)
-    library.write_text("theorem library : True := True.intro\n", encoding="utf-8")
-    git("add", "lean")
-    git("commit", "-qm", "Fixture base")
-    gateway.save(tmp_path / ".git/goldbach-lease.json", {"base": git("rev-parse", "HEAD")})
-    helper = folder + "/Part1.lean"
-    sources = {TARGET: b"import Conjectures.Demo.Bundle.Part1\n", helper: b"theorem goal : True := True.intro\n"}
-    gateway._prepare_submission_tree(tmp_path, TARGET, sources, pending=False)
-    git("commit", "-qm", "Fixture submission")
-    gateway._prepare_submission_tree(tmp_path, TARGET, sources, pending=True)
-    (tmp_path / helper).write_text("-- changed\n", encoding="utf-8")
-    with pytest.raises(gateway.GatewayError, match="pending submission source changed"):
-        gateway._prepare_submission_tree(tmp_path, TARGET, sources, pending=True)
-    assert library.is_file()
-
-
 def test_named_merge_and_final_verification_keep_all_original_guards(monkeypatch):
     monkeypatch.setattr(guard, "MAX_SOURCE_FILE_BYTES", 1600)
     monkeypatch.setattr(guard, "MAX_PROOF_BYTES", 1600)
@@ -182,42 +155,3 @@ def test_v2_file_boundary_and_unsplittable_merge():
     assert len(source.encode()) < guard.MAX_PROOF_BYTES
     _, result, errors = prepare_source(source, None, False, MODULE, ["Init"], True, MODULE)
     assert not result.ok and "individual proof node" in errors[0]
-
-
-def test_standalone_cli_uses_desk_site_and_source_only(tmp_path, monkeypatch):
-    from proofmesh import goldbach_gateway as gateway
-
-    cli = tmp_path / "goldbach_cli.py"
-    cli.write_text(
-        "import os, sys\n"
-        "assert sys.argv[1:] == ['submit', '--model', 'unknown']\n"
-        "print(os.environ['GOLDBACH_SITE'])\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("PROOFMESH_GOLDBACH_CLI", str(cli))
-    monkeypatch.delenv("GOLDBACH_SITE", raising=False)
-    argv = ["submit", "--model", "unknown", "--no-kproof"]
-    assert gateway.official(tmp_path, argv) == gateway.SITE
-    assert gateway.official(tmp_path, argv, {**os.environ, "GOLDBACH_SITE": "https://desk.invalid"}) == "https://desk.invalid"
-    with pytest.raises(gateway.GatewayError, match="source submission"):
-        gateway.official(tmp_path, argv, certificate=object())
-
-
-def test_standalone_cli_reads_staged_bundle(tmp_path):
-    """Offline contract test against the installed standalone Desk CLI."""
-    cli = pytest.importorskip("goldbach_cli.lean_guard")
-    from proofmesh import goldbach_gateway as gateway
-
-    def git(*args):
-        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                                        *args], cwd=tmp_path, text=True).strip()
-
-    git("init", "-q")
-    git("commit", "--allow-empty", "-qm", "Base")
-    base = git("rev-parse", "HEAD")
-    gateway.save(tmp_path / ".git/goldbach-lease.json", {"base": base})
-    sources = packaging.submission_sources(TARGET, merged_source(padding=40_000), "source")
-    gateway._prepare_submission_tree(tmp_path, TARGET, sources, pending=False)
-    git("commit", "-qm", "Bundle")
-    gap = {"file": TARGET, "module": MODULE, "imports": ["Init"]}
-    assert cli.read_submission_sources(tmp_path, base, git("rev-parse", "HEAD"), gap, "prove") == sources

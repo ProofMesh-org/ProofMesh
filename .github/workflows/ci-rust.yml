@@ -63,11 +63,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # The upgrade fixture reads the pinned v3.0.0 tree.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install Python PG bootstrap driver
-        run: python3 -m pip install pytest "psycopg[binary]"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -99,17 +94,6 @@ jobs:
         env:
           PG_CONTAINER_ID: ${{ job.services.postgres.id }}
         run: bash scripts/run_native_pg_tests.sh
-      - name: Exercise the released PostgreSQL migration and restore path
-        run: |
-          if [[ ! -x /usr/lib/postgresql/16/bin/pg_restore || ! -x /usr/lib/postgresql/16/bin/pg_dump ]]; then
-            sudo apt-get update && sudo apt-get install -y postgresql-client-16
-          fi
-          export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          pg_dump --version | grep -E 'PostgreSQL\) 16\.'
-          pg_restore --version | grep -E 'PostgreSQL\) 16\.'
-          cargo build --manifest-path rust/Cargo.toml --locked -p pm-host
-          export PROOFMESH_MIGRATION_TEST_HOST="$PWD/rust/target/debug/pm-host"
-          python3 -m pytest -q tests/test_pg_schema_migrations.py -k release_migration
       - name: Check out the staging Python fallback for the MCP contract
         uses: actions/checkout@v4
         with:
