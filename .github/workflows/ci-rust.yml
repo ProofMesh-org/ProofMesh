@@ -101,6 +101,11 @@ jobs:
           path: .compat-host
           sparse-checkout: proofmesh
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install psycopg for historical Python fallback comparison
+        run: python3 -m pip install "psycopg[binary]"
       - name: Check get_task_summary over the Rust and Python compatibility route
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked -p pm-host

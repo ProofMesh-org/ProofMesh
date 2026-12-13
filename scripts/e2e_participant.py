@@ -233,7 +233,8 @@ def run(args, stack):
         except OSError:
             time.sleep(.25)
     assert request(origin, "/api/github/join")["open_registration"] is True
-    exercise_registration(origin, db, service)
+    if not args.client:
+        exercise_registration(origin, db, service)
     account = request(origin, "/auth/github/account", setup, {})
     assert not account["member_id"] and not account["roles"]
     compose = ROOT / "deploy/verifier/compose.yml"
