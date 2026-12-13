@@ -90,7 +90,7 @@ Six of the 24 test modules appear in the first table. Four directly load a scrip
 | Schema bootstrap, upgrade, cancellation, restore and concurrency | [`test_pg_schema_migrations.py`](../tests/test_pg_schema_migrations.py#L277) |
 | Worker admission and retry | [`test_worker_admission.py`](../tests/test_worker_admission.py), [`test_worker_admission_retry.py`](../tests/test_worker_admission_retry.py), [`test_worker_admission_startup.py`](../tests/test_worker_admission_startup.py) |
 | Scheduling, resources and transport | [`test_presets.py`](../tests/test_presets.py), [`test_http_transport_replay.py`](../tests/test_http_transport_replay.py) |
-| Compiler and verifier | [`test_compiler_cleanup.py`](../tests/test_compiler_cleanup.py), [`test_worker_compile_lock.py`](../tests/test_worker_compile_lock.py), [`test_verifier_core.py`](../tests/test_verifier_core.py), [`test_verifier_inventory.py`](../tests/test_verifier_inventory.py) |
+| Compiler and verifier | [`test_worker_compile_lock.py`](../tests/test_worker_compile_lock.py), [`test_verifier_core.py`](../tests/test_verifier_core.py), [`test_verifier_inventory.py`](../tests/test_verifier_inventory.py). Compiler cleanup is retired into the native lifecycle suite. |
 | Goldbach gateway, recovery, settlement and import | [`test_goldbach_core.py`](../tests/test_goldbach_core.py), [`test_goldbach_pg_state.py`](../tests/test_goldbach_pg_state.py), [`test_goldbach_points.py`](../tests/test_goldbach_points.py), [`test_goldbach_recovery.py`](../tests/test_goldbach_recovery.py), [`test_goldbach_sources.py`](../tests/test_goldbach_sources.py), [`test_import_gap.py`](../tests/test_import_gap.py) |
 
 ### Python inside Rust checks

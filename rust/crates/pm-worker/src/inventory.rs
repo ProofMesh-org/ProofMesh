@@ -777,6 +777,51 @@ mod tests {
     }
 
     #[test]
+    fn module_build_pages_preserve_order_and_one_batch_identity() {
+        let names: Vec<_> = (0..9000)
+            .map(|n| format!("Toy.Module{n}{}", "x".repeat(1000)))
+            .collect();
+        let builds: Vec<_> = names
+            .iter()
+            .map(|name| format!("{name}@{}", "a".repeat(64)))
+            .collect();
+        let heartbeat = Heartbeat {
+            image_tier: "heavy",
+            admission: true,
+            inventory: Some(LocalInventory {
+                modules: Some(&names),
+                module_builds: Some(&builds),
+                toolchain: Some(TOOLCHAIN),
+                mathlib_rev: Some(REV),
+                ..Default::default()
+            }),
+            ..Heartbeat::new("paged")
+        };
+
+        let pages: Vec<_> = heartbeat.pages(BATCH).unwrap().collect();
+        assert!(pages.len() > 1);
+        for (index, page) in pages.iter().enumerate() {
+            assert!(serde_json::to_vec(page).unwrap().len() <= 8 * 1024 * 1024);
+            let batch = &page["capabilities"]["inventory_batch"];
+            assert_eq!(batch["id"], BATCH);
+            assert_eq!(batch["index"], index);
+            assert_eq!(batch["total"], pages.len());
+        }
+        let paged_names: Vec<_> = pages
+            .iter()
+            .flat_map(|page| page["capabilities"]["modules"].as_array().unwrap())
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect();
+        let paged_builds: Vec<_> = pages
+            .iter()
+            .flat_map(|page| page["capabilities"]["module_builds"].as_array().unwrap())
+            .map(|build| build.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(paged_names, names);
+        assert_eq!(paged_builds, builds);
+    }
+
+    #[test]
     fn discovery_failure_and_mock_never_invent_a_local_environment() {
         let mut hb = Heartbeat {
             image_tier: "heavy",

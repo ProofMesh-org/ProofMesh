@@ -256,25 +256,33 @@ fn probe_outcomes_preserve_python_execution_contract() {
 // streams, so an EOF on the output pipe cannot stand in for a process check.
 #[test]
 fn successful_launcher_stops_redirected_child() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = r#"
-        /bin/sh -c 'echo $$ > child.tmp && /bin/mv child.tmp child.pid && exec /bin/sleep 30' >/dev/null 2>&1 &
-        while [ ! -f child.pid ]; do /bin/sleep 0.01; done
-        echo 'parent done'
-    "#;
-    let output = run(
-        Path::new("/bin/sh"),
-        &shell(script),
-        dir.path(),
-        b"",
-        limits(),
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    assert!(matches!(output.termination,Termination::Exited(s) if s.success()));
-    assert_eq!(output.diagnostic, b"parent done\n");
-    let child = fs::read_to_string(dir.path().join("child.pid")).unwrap();
-    let pid = child.trim().parse::<u32>().unwrap();
-    assert!(pid > 0);
-    wait_until(|| !alive(child.trim()));
+    // Exercise both the ordinary and tightly bounded output paths. The
+    // descendant redirects both streams, so closing the parent's pipes cannot
+    // be mistaken for terminating the descendant.
+    for output_bytes in [64, 4096] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+            /bin/sh -c 'echo $$ > child.tmp && /bin/mv child.tmp child.pid && exec /bin/sleep 30' >/dev/null 2>&1 &
+            while [ ! -f child.pid ]; do /bin/sleep 0.01; done
+            echo 'parent done'
+        "#;
+        let output = run(
+            Path::new("/bin/sh"),
+            &shell(script),
+            dir.path(),
+            b"",
+            Limits {
+                output_bytes,
+                ..limits()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(matches!(output.termination,Termination::Exited(s) if s.success()));
+        assert_eq!(output.diagnostic, b"parent done\n");
+        let child = fs::read_to_string(dir.path().join("child.pid")).unwrap();
+        let pid = child.trim().parse::<u32>().unwrap();
+        assert!(pid > 0);
+        wait_until(|| !alive(child.trim()));
+    }
 }
