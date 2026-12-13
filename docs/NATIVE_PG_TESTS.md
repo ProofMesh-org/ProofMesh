@@ -17,8 +17,8 @@ GitHub Actions shows a table for the two environments after a successful run. Co
 | Coverage | IDs | Review rule |
 | --- | ---: | --- |
 | `mapped` | 175 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
-| `partial` | 102 | A related test exists. Keep the original for differences described in `qualification`. |
-| `legacy` | 96 | Keep the original behavior under test pending a replacement or an approved retirement. |
+| `partial` | 106 | A related test exists. Keep the original for differences described in `qualification`. |
+| `legacy` | 92 | Keep the original behavior under test pending a replacement or an approved retirement. |
 
 `rust_target` lists comma-separated `path#function` references or `-` for an outstanding gap. The inventory check validates all references, uniqueness, the sorted ID digest and the classification of removed IDs. It runs with the source checkout. A missing case, stale secondary target, path traversal, duplicate ID or unmapped removal must fail validation. Counts describe review coverage only. Record actual passes, failures and ignored tests from the individual runs.
 
@@ -73,6 +73,20 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test legacy_in
 | Worker lifecycle and migration | [Host HTTP](../rust/crates/pm-host/src/tests/worker_http.rs) covers real loopback HTTP, inventory and in-process receipts. [Lease tests](../rust/crates/pm-worker/src/lease.rs) check cancellation of a real process and timeout fencing. [Migration contract](../rust/crates/pm-data/tests/pg_migration_integration.rs) covers bootstrap, races and repair. The separate release restore suite still uses Python. |
 
 For a failure check, run `env -u PROOFMESH_DATABASE_URL PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-service --test pg_selfcheck postgres_personal_claim_selects_only_the_members_draft`. Expect a named failure and Cargo exit 101. To revert this group, restore the previous workflow and both fixture bootstraps together. Retain the earlier pytest commands until the remaining paths and parameterized cases have reviewed equivalents.
+
+## Issue #499 remaining legacy parity batch
+
+This batch closes the remaining 51 `legacy` IDs in the eight retained Python files as one review unit. The final inventory has 1 newly added Rust test and 1 ID upgraded to `partial`. The 50 IDs that remain `legacy` are retained for concrete runtime boundaries.
+
+- 21 `test_presets.py` IDs remain Python-only because replay command rendering, URL user-info redaction, argparse abbreviation semantics, console-script versus zipapp detection and legacy print-command exit behavior belong to the Python Worker CLI.
+- 7 `test_goldbach_pg_state.py` IDs remain Python-only because they exercise legacy Goldbach CLI backend selection, the no-database startup gate, file-state opt-in and sidecar cleanup. Rust PG tests cover the persisted records and reconnect behavior, while they do not launch that CLI.
+- 6 `test_http_transport_replay.py` IDs remain Python-only because they assert the old urllib connection-pool retry matrix for bodyless POST, PATCH, GET, HEAD and PUT requests. The Rust Worker transport test covers the claim POST lost-response safety path.
+- 6 `test_import_gap.py` IDs remain Python-only because they assert importer CLI argument forwarding, decomposed skeleton rejection before database construction and URL request payload shape. Rust PG import tests cover atomic database import after CLI parsing.
+- 3 `test_import_boundaries.py` IDs remain Python-only because they inspect the live Python module graph and console entry-point version output. There is no equivalent Rust import graph or Python console script.
+- 5 `test_goldbach_recovery.py` IDs remain Python-only because they classify and redact diagnostics emitted by the official legacy CLI. Rust retry tests cover policy decisions and terminal accounting without invoking that CLI.
+- 1 `test_checkpoint_log.py` ID remains Python-only because it checks the Python exception context-manager protocol. Rust covers checkpoint file creation, redaction, timing and archive analysis.
+
+The new `goldbach_pure_projection_identity_and_roles_match_legacy_contract` test covers the pure projection, deterministic submission identity and draft-verifier role portion of `test_goldbach_core.py`. Its outbox transition and external-error classification checks remain Python-only, so the ID is `partial`.
 
 ## Remaining comparisons
 
