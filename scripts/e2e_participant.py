@@ -157,7 +157,9 @@ def exercise_registration(origin, db, service):
     join(web, "basic", ["trusted_verifier"], expected=403)
     join(web, "basic", ["planner"], expected=403)
     join(web, "basic", ["planner"], ordinary["code"], 403)
-    assert join(web, "basic", ["verifier"], advanced["code"]) == ["draft_verifier"]
+    # A first-time member gets both low-tier roles without consuming the planner invite.
+    initial = join(web, "basic", ["verifier"], advanced["code"])
+    assert set(initial) == {"draft_verifier", "prover"}
     join(other, "BASIC", ["planner"], advanced["code"], 409)
     join(web, "changed", ["prover"], expected=409)
     assert set(join(web, "basic", ["prover"])) == {"draft_verifier", "prover"}
