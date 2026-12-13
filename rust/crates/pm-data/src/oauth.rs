@@ -46,6 +46,7 @@ pub struct OAuthGrantRecord {
     pub revoked: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 #[async_trait]
 pub trait OAuthRepository: Send + Sync {
     async fn register(&self, client: OAuthClientRecord, now: f64) -> Result<(), DataError>;

@@ -67,6 +67,7 @@ impl OAuthManager {
     pub async fn client(&self, id: &str) -> Result<Option<OAuthClient>, DomainError> {
         self.repo.client(id).await.map_err(map)
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn issue_code(
         &self,
         client: &str,
