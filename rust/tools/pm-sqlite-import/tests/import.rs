@@ -11,6 +11,7 @@ use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
 use std::{
     path::Path,
     process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -84,13 +85,16 @@ async fn isolated(case: impl AsyncFnOnce(&str, PgPoolHandle) + 'static) {
         eprintln!("Skipping PostgreSQL importer scenario (PROOFMESH_DATABASE_URL unset)");
         return;
     };
+    // Parallel cases can observe the same clock tick in this process.
+    static NEXT_CASE: AtomicUsize = AtomicUsize::new(0);
     let schema = format!(
-        "pm_import_{}_{}",
+        "pm_import_{}_{}_{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_CASE.fetch_add(1, Ordering::Relaxed)
     );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await

@@ -82,7 +82,7 @@ assertions with no Python comparison.
 | Rust entry point | Python reference | Observed scope and limits |
 | --- | --- | --- |
 | [`guard::check_import_header`](../rust/crates/pm-executor/src/guard.rs) | [`check_lean_source`](../proofmesh/guard.py) with `single_file=True, require_theorem=False` | **Paired** on 12 [text fixtures](../rust/crates/pm-executor/tests/guard.rs). Ordered imports including duplicates and ordered errors matched for comments, control characters, malformed and late imports, import policy and a file one byte over 2 MiB. **Rust only** accepted exactly 2 MiB and rejected community limits 0 and 1025. |
-| [`capacity::sample_memory`, `MemoryPressure`](../rust/crates/pm-executor/src/capacity.rs) | [`sample_memory`, `MemoryPressure.status`](../proofmesh/capacity.py) | **Separate** [Rust](../rust/crates/pm-executor/tests/capacity.rs) and [Python](../tests/test_capacity.py) fixtures covered v1 preference on hybrid hosts, v2 inactive-file accounting, missing or invalid stats, host and ancestor bounds, pause at 1 GiB and recovery after three spaced samples at 5 GiB. |
+| [`capacity::sample_memory`, `MemoryPressure`](../rust/crates/pm-executor/src/capacity.rs) | [`sample_memory`, `MemoryPressure.status`](../proofmesh/capacity.py) | **Separate** [Rust](../rust/crates/pm-executor/tests/capacity.rs) and retired Python fixtures covered v1 preference on hybrid hosts, v2 inactive-file accounting, missing or invalid stats, host and ancestor bounds, pause at 1 GiB and recovery after three spaced samples at 5 GiB. |
 | [`run`](../rust/crates/pm-executor/src/linux.rs) | `run_compiler` | **Separate**. [Rust lifecycle tests](../rust/crates/pm-executor/tests/lifecycle.rs) checked stdin, absent `HOME`, per-process `RLIMIT_AS` and group cleanup on timeout, cancellation and normal exit. [Python cleanup tests](../tests/test_compiler_cleanup.py) checked redirected children after launcher success with and without an output budget. |
 | [`run_cache_build`](../rust/crates/pm-executor/src/lib.rs) | `CompileLock`, `WorkspaceLock`, `Verifier.build_module` | **Separate**. Four Rust callers shared one persistent lock path. Their script checked the cache under the lock and built once. The [Python lock tests](../tests/test_worker_compile_lock.py) exercised reader/writer exclusion and parallel readers. No Lake build or artifact publication was compared. |
 | [`run_trusted_probe`](../rust/crates/pm-executor/src/probe.rs) | `Verifier.verify` with a frozen signature | **Paired** on four Lean cases below. **Rust only** in lifecycle tests. A missing tool and a silent successful exit gave `ENV_FAULT`. A simulated `sorryAx` report gave `LEAN_DIAG`. |
@@ -163,7 +163,7 @@ Without it, the guard tests check only Rust expectations.
       --test guard --test capacity --test lifecycle --test baseline --test lean_parity \
       -- --test-threads=1
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B -m pytest -q -p no:cacheprovider \
-    tests/test_capacity.py tests/test_compiler_cleanup.py tests/test_verifier_core.py \
+    tests/test_compiler_cleanup.py tests/test_verifier_core.py \
     tests/test_worker_compile_lock.py::test_workspace_lock_serializes_builders_and_allows_readers \
     tests/test_worker_compile_lock.py::test_workspace_lock_allows_parallel_readers \
     -k 'not test_admission_url_tier_and_digest_contracts'
@@ -171,7 +171,7 @@ Without it, the guard tests check only Rust expectations.
 ```
 
 Observed 13 Rust passes (2 guard, 6 capacity, 4 lifecycle, 1 baseline) and
-2 ignored Lean comparisons. Python reported 24 passed and 1 deselected.
+2 ignored Lean comparisons. The historical Python run included six capacity cases retired in #499.
 
 ### 2. Check Python source rejection and diagnostic truncation
 

@@ -14,9 +14,9 @@ The HTTP client samples host and cgroup headroom before each heartbeat and perso
 
 On Linux, `Host::heartbeat` attaches `capabilities.hardware` before splitting inventory pages. Each registration caches the last valid sample for 60 seconds using a monotonic clock. `collected_at` uses Unix seconds. The Host allowlist also runs before transmission. The inventory includes CPU topology, kernel, host memory, root filesystem usage, and cgroup v2 limits and throttling. On cgroup v1 the container measurements are unknown. Missing procfs readings can yield zero total or unknown available memory. Hardware inventory never determines claim eligibility. Other platforms retain the caller's payload.
 
-The Python Worker still ships. Keep `tests/test_hardware.py` while comparing the following cases on Linux with `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker hardware`.
+The Python Worker still ships. Run the Rust replacements for the retired Python cases on Linux with `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker hardware`.
 
-| Python case | Rust case | Expected result |
+| Historical Python case | Rust case | Expected result |
 | --- | --- | --- |
 | `test_cpu_fields_counts_physical_cores_across_all_cpuinfo_blocks` | `physical_cores_are_socket_core_pairs` | Four distinct socket/core pairs. Use the first model and 2400 MHz reading. A repeated pair adds no physical core. |
 | `test_hardware_cache_is_first_sample_then_at_sixty_seconds` | `refresh_at_sixty_seconds_and_keep_last_good_sample` | Samples at 0 and 60 seconds, reuse at 10 and 59.999 seconds. A failed refresh preserves the last sample. |

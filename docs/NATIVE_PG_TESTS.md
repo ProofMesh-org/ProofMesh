@@ -12,7 +12,20 @@ GitHub Actions shows a table for the two environments after a successful run. Co
 
 ## Historical pytest inventory
 
-[The baseline](499-baseline.tsv) freezes 373 parameterized pytest IDs at `d31e57f7f6a152b214443d9fa52fcfd06a7b9e2d`. For `continuity`, compare against `81a3a583e0c1e8b8480b63a799b8aebac0b0d6f5`. That collection retained 361 IDs and removed 12. Its 76 new IDs are outside this baseline. Shared `conftest.py` fixtures and the standalone Live parity driver do not have their own IDs.
+[The baseline](499-baseline.tsv) freezes 373 parameterized pytest IDs at `d31e57f7f6a152b214443d9fa52fcfd06a7b9e2d`. The initial `continuity` comparison used `81a3a583e0c1e8b8480b63a799b8aebac0b0d6f5`. That collection retained 361 IDs and removed 12. Its 76 new IDs are outside this baseline. Shared `conftest.py` fixtures and the standalone Live parity driver do not have their own IDs.
+
+After the #499 retirement batch, 332 IDs are retained and 41 removed. All 41 removed IDs are mapped. The 373 frozen IDs and coverage totals are unchanged.
+
+The Rust CI workspace step runs all four groups on Linux with PostgreSQL 16 required. The [Python-free runner](../rust/tools/pm-tools/src/bin/check-native-suite.rs) repeats `capacity`, `pm_worker hardware::tests::` and the full `import` binary. The import guard scans the source checkout in the workspace step.
+
+| Python file | Baseline IDs retired | Coverage and exceptions |
+| --- | ---: | --- |
+| `test_deleted_modules_have_no_importers.py` | 16/16 | [pm-tools import guard](../rust/tools/pm-tools/src/build_worker/imports.rs) scans the repository and checks seven forbidden spellings and eight permitted imports. |
+| `test_capacity.py` | 6/6 | [pm-executor capacity](../rust/crates/pm-executor/tests/capacity.rs) exercises both missing and malformed statistics. |
+| `test_hardware.py` | 3/3 | [pm-worker hardware](../rust/crates/pm-worker/src/hardware.rs) covers CPU topology, cache timing and mounted cgroups. |
+| [test_sqlite_to_pg_migration.py](../tests/test_sqlite_to_pg_migration.py) | 4/5 | [Importer transactions](../rust/tools/pm-sqlite-import/tests/cases/transaction.rs) cover both writer races and both owner variants. The rollback test stays because only Python emits the checkpoint callbacks. It requires verify/error alone on failure, then verify/ok followed by commit/ok on retry. |
+
+Collection before retirement found 34 cases. The only additions since the baseline were four trigger modes in the migration suite. All four retired with coverage in `capture_trigger_returns_to_its_original_mode`, outside the 29 retired baseline IDs.
 
 | Coverage | IDs | Review rule |
 | --- | ---: | --- |

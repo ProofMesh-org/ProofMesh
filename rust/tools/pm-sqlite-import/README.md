@@ -44,7 +44,7 @@ sha256sum "$snapshot"
 
 ## Python 与 Rust 的事务回归对照
 
-以 `19ec447` 为基线，在同一个 PG16 测试实例上分别运行旧 Python 套件和 Rust CLI 套件。每个场景使用独立 schema 与合成 SQLite 快照。[Python 原用例](../../../tests/test_sqlite_to_pg_migration.py) 保留；[Rust 事务用例](tests/cases/transaction.rs) 从外部运行导入器，通过真实数据库状态、退出码和报错验证行为。
+以 `19ec447` 为基线，在同一个 PG16 测试实例上分别运行旧 Python 套件和 Rust CLI 套件。每个场景使用独立 schema 与合成 SQLite 快照。[Python 套件](../../../tests/test_sqlite_to_pg_migration.py) 现仅保留校验失败和重试时的 checkpoint 回调顺序检查。[Rust 事务用例](tests/cases/transaction.rs) 从外部运行导入器，通过真实数据库状态、退出码和报错验证行为。
 
 | Python 场景 | Rust 复现与实际结果 |
 | --- | --- |
@@ -61,4 +61,4 @@ PROOFMESH_REQUIRE_PG_TEST=1 python -m pytest -q tests/test_sqlite_to_pg_migratio
 PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-sqlite-import
 ```
 
-此次 Python 为 9 passed，Rust 为 9 passed（含已有 3 项；两类归属和四种触发器模式各在单项 Rust 测试内遍历）。Python 的 checkpoint 回调次序仍由旧测试覆盖；Rust 使用 CLI 退出码、诊断及已提交数据作为判据。Rust `--dry-run` 只检查源快照，目标空表预检属于 `--import`。
+退役前 Python 为 9 passed，Rust 为 9 passed（含已有 3 项；两类归属和四种触发器模式各在单项 Rust 测试内遍历）。Python 的 checkpoint 回调次序仍由旧测试覆盖；Rust 使用 CLI 退出码、诊断及已提交数据作为判据。Rust `--dry-run` 只检查源快照，目标空表预检属于 `--import`。
