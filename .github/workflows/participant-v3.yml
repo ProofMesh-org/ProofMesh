@@ -52,15 +52,13 @@ jobs:
           ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
           path: fallback
           persist-credentials: false
-      - id: client
-        run: |
-          sha=$(jq -er '.client | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         with:
           repository: ProofMesh-org/proofmesh-client
-          ref: ${{ steps.client.outputs.sha }}
+          # Do not dispatch a privileged workflow with a computed checkout ref.
+          # test_participant_publish_channel_and_permissions checks release.json.
+          ref: 05d0d7cf64f094f549fcc9904fabec11eef798cb
           path: client
           persist-credentials: false
       - uses: actions/setup-python@v5

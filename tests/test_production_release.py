@@ -115,6 +115,28 @@ def test_reject_stale_host_and_assets(tmp_path, monkeypatch):
 
 
 @linux
+def test_host_archive_accepts_build_sidecar_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    for extra in ("pm-host.sha256", "unexpected"):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+            for name in ("pm-host", extra):
+                item = tarfile.TarInfo("./bin/" + name)
+                item.size = len(name)
+                archive.addfile(item, io.BytesIO(name.encode()))
+        stream.seek(0)
+        dest = tmp_path / extra
+        dest.mkdir()
+        if extra == "unexpected":
+            with pytest.raises(ValueError, match="unexpected release entry"):
+                receive.unpack(stream, dest)
+        else:
+            receive.unpack(stream, dest)
+            assert os.access(dest / "bin/pm-host", os.X_OK)
+            assert not os.access(dest / "bin/pm-host.sha256", os.X_OK)
+
+
+@linux
 @pytest.mark.parametrize("name", ["../outside", "/outside", "web/link"])
 def test_reject_archive_escape(tmp_path, name, monkeypatch):
     monkeypatch.setattr(receive, "require_space", lambda *_: None)
@@ -240,8 +262,100 @@ def test_preflight_failure_leaves_no_release_or_switched_links(tmp_path, monkeyp
         assert not (tmp_path / "releases" / new).exists()
         raise RuntimeError("backup interrupted")
 
+    with pytest.raises(RuntimeError, match="smoke token"):
+        monkeypatch.setattr(receive, "SMOKE_TOKEN", tmp_path / "missing.token")
+        receive.receive(f"host {old} {new}", io.BytesIO())
+    assert not list((tmp_path / "releases").iterdir())
+    monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
     monkeypatch.setattr(receive, "preflight", fail)
     with pytest.raises(RuntimeError, match="backup interrupted"):
         receive.receive(f"host {old} {new}", io.BytesIO())
     assert not list((tmp_path / "releases").iterdir())
     assert receive.read(tmp_path / "host/release.json")["engine"] == old
+
+
+@linux
+def test_old_profile_and_v3_artifacts_cannot_cross_channels(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    legacy = tmp_path / "legacy-client"
+    candidate = tmp_path / "candidate"
+    client = candidate / "client"
+    legacy.mkdir()
+    client.mkdir(parents=True)
+    (candidate / "web").mkdir()
+    (candidate / "web/index.html").write_bytes(b"home")
+    served = {"/": b"home"}
+    for name in receive.CLIENT_FILES:
+        old = f"v2-{name}".encode()
+        if name == "client-bundle.json":
+            old = b'{"client_version":"2.15.0"}'
+        if name.startswith("install."):
+            old = b"__ORIGIN__/client.pyz"
+        (legacy / name).write_bytes(old)
+        served["/" + name] = old.replace(b"__ORIGIN__", receive.PUBLIC.encode())
+        served["/client/v3/" + name] = f"v3-{name}".encode()
+        (client / name).write_bytes(served["/client/v3/" + name])
+
+    monkeypatch.setattr(receive, "fetch", lambda url: served[url.removeprefix(receive.PUBLIC)])
+    receive.verify("assets", candidate)
+    for name in receive.CLIENT_FILES:
+        with monkeypatch.context() as changed:
+            changed.setitem(served, "/" + name, served["/client/v3/" + name])
+            with pytest.raises(RuntimeError, match="production content mismatch"):
+                receive.verify("assets", candidate)
+
+
+@linux
+def test_github_gate_requires_session_callback_and_public_redirect(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from urllib.error import HTTPError
+    from urllib.parse import urlencode
+    import secrets
+
+    state = secrets.token_urlsafe()
+    params = {
+        "state": state, "client_id": secrets.token_hex(8),
+        "code_challenge_method": "S256", "code_challenge": secrets.token_urlsafe(),
+        "redirect_uri": receive.PUBLIC + "/auth/github/callback",
+    }
+    statuses = {"/auth/github/session": 200, "/auth/github/callback": 403}
+
+    class Login(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/auth/github/start":
+                self.send_response(302)
+                self.send_header("Location", "https://github.com/login/oauth/authorize?" + urlencode(params))
+                self.send_header("Set-Cookie", f"__Host-proofmesh_state={state}; Secure; Path=/; HttpOnly")
+                self.end_headers()
+                return
+            self.send_response(statuses.get(self.path, 200))
+            self.end_headers()
+            if self.path == "/api/github/join":
+                self.wfile.write(b'{"open_registration":true}')
+            elif self.path == "/auth/github/session":
+                self.wfile.write(b'{"login":null,"bound":false}')
+
+    with HTTPServer(("127.0.0.1", 0), Login) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            receive.check_github(origin)
+            with monkeypatch.context() as changed:
+                changed.setitem(statuses, "/auth/github/session", 404)
+                with pytest.raises(HTTPError):
+                    receive.check_github(origin)
+            with monkeypatch.context() as changed:
+                changed.setitem(statuses, "/auth/github/callback", 404)
+                with pytest.raises(RuntimeError, match="callback"):
+                    receive.check_github(origin)
+            params["redirect_uri"] = "https://staging.example/auth/github/callback"
+            with pytest.raises(RuntimeError, match="redirect"):
+                receive.check_github(origin)
+        finally:
+            server.shutdown()
+            thread.join()
