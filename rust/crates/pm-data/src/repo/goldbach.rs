@@ -48,6 +48,16 @@ pub struct GoldbachTaskSnapshot {
     pub source: Option<String>,
 }
 
+impl GoldbachTaskSnapshot {
+    /// A successful preflight alone cannot release source for KProof.
+    pub fn source_for_format(&self, format: &str, certificates_enabled: bool) -> Option<&str> {
+        if format == "kproof" && !(certificates_enabled && self.certificate_ready) {
+            return None;
+        }
+        self.source.as_deref()
+    }
+}
+
 #[async_trait]
 pub trait GoldbachReadRepository: Send + Sync {
     /// Plan-view candidate task ids: lean `L-*` tasks with a decomposed or

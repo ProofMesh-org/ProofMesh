@@ -5,6 +5,8 @@ use pm_data::{
 use pm_domain::goldbach_sync::{Decision, Source, Tier, Update};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "pg_goldbach_sync/outbox.rs"]
+mod outbox;
 #[path = "pg_goldbach_sync/recovery.rs"]
 mod recovery;
 
@@ -23,6 +25,10 @@ async fn isolated_schema<F: std::future::Future<Output = ()> + 'static>(
         );
         return;
     };
+    // Full schema migrations and DROP CASCADE each hold hundreds of PG locks.
+    // Limit parallel schemas without serializing writers inside each scenario.
+    static SCHEMAS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _permit = SCHEMAS.acquire().await.unwrap();
     let schema = format!(
         "pm_sync_{}_{}",
         std::process::id(),

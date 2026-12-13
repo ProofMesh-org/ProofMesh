@@ -159,6 +159,7 @@ pub mod event_stream;
 pub mod focus_selection;
 pub mod gateway_catalogue;
 pub mod goldbach_gap;
+pub mod goldbach_outbox;
 pub mod goldbach_policy;
 pub mod goldbach_receipt;
 pub mod goldbach_retry;

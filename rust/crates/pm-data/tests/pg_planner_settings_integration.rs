@@ -162,6 +162,34 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
             .unwrap(),
         b"KPRF\x01fixture"
     );
+    // Vary one input at a time, including a wrong magic with a matching digest.
+    let valid = b"KPRF\x01fixture".as_slice();
+    for (artifact, digest_ok, source_ok, version, dependencies, expected) in [
+        (None, true, true, 2, "[]", false),
+        (Some(b"wrong format".as_slice()), true, true, 2, "[]", false),
+        (Some(valid), false, true, 2, "[]", false),
+        (Some(valid), true, false, 2, "[]", false),
+        (Some(valid), true, true, 1, "[]", false),
+        (Some(valid), true, true, 2, "not JSON", false),
+        (Some(valid), true, true, 2, "{}", false),
+        (Some(valid), true, true, 2, "null", false),
+        (Some(valid), true, true, 2, "[]", true),
+    ] {
+        sqlx::query("UPDATE certificate_jobs SET artifact=$1,artifact_sha256=CASE WHEN $2 AND $1::bytea IS NOT NULL THEN encode(sha256($1),'hex') ELSE $6 END,
+            source_sha256=CASE WHEN $3 THEN $7 ELSE repeat('0',64) END,merge_version=$4,dependency_json=$5 WHERE task_id=$8")
+            .bind(artifact).bind(digest_ok).bind(source_ok).bind(version).bind(dependencies)
+            .bind(if artifact.is_none() {certificate.job_artifact_sha256.clone().unwrap()} else {"0".repeat(64)})
+            .bind(&certificate.job_source_sha256).bind(id).execute(pool.pool()).await.unwrap();
+        let view = repo.goldbach_task_snapshot(id).await.unwrap().unwrap();
+        assert_eq!(view.certificate_ready, expected);
+        for format in ["kproof", "lean"] {
+            assert_eq!(
+                view.source_for_format(format, true),
+                ready.source.as_deref().filter(|_| expected)
+            );
+        }
+        assert_eq!(view.source_for_format("kproof", false), None);
+    }
     assert!(repo.goldbach_task_exists(id).await.unwrap());
     assert!(!repo.goldbach_task_exists("L-missing").await.unwrap());
     assert!(repo.goldbach_credit_rows(id).await.unwrap().is_empty());

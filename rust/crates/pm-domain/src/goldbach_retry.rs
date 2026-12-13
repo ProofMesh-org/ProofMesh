@@ -42,6 +42,21 @@ impl Backoff {
         Some((delay * (1. + self.jitter_ratio * (2. * sample - 1.))).min(self.max_seconds))
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    Retryable,
+    Terminal,
+}
+
+/// Classification alone never proves that an upload is absent.
+pub fn classify_http_error(status: u16) -> Option<ErrorClass> {
+    match status {
+        408 | 429 | 500..=599 => Some(ErrorClass::Retryable),
+        400..=499 => Some(ErrorClass::Terminal),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Failure {
     /// No reliable response. Neither time nor an exhausted budget proves rejection.
@@ -92,15 +107,13 @@ pub fn record_failure(
     else {
         return Some(Decision::AwaitEvidence);
     };
-    if !(400..=599).contains(&status) {
-        return None;
-    }
+    let retryable = classify_http_error(status)? == ErrorClass::Retryable;
     let attempts = entry["attempts"].as_u64()?;
     let max = entry["max_attempts"].as_u64()?;
     if attempts == 0 || max == 0 || !entry["history"].is_array() {
         return None;
     }
-    let retryable = matches!(status, 408 | 429 | 500..=599);
+
     let (state, reason, counter, deadline) = if !retryable {
         (
             "FAILED_TERMINAL",

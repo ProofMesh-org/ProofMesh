@@ -169,12 +169,7 @@ where
         };
         let tags: Vec<String> = serde_json::from_str(&snapshot.tags).unwrap_or_default();
         let catalogue_paused = tags.iter().any(|tag| tag == CATALOGUE_PAUSE_TAG);
-        // KProof submissions only carry source when the certificate queue is
-        // live and this merge version already has a ready certificate.
-        let mut source = snapshot.source.clone();
-        if format == "kproof" && !(self.certificates_enabled && snapshot.certificate_ready) {
-            source = None;
-        }
+        let source = snapshot.source_for_format(format, self.certificates_enabled);
         let imports: Value =
             serde_json::from_str(&snapshot.imports).unwrap_or(Value::Array(Vec::new()));
         Ok(json!({

@@ -1,4 +1,5 @@
 //! Local upload receipt reconciliation. No state here authorizes another upload.
+use crate::goldbach_outbox::{gateway_transition, outbox_transition};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -47,6 +48,7 @@ pub fn recover(outbox: &mut Value, jobs: &mut Value, key: &str, now: f64) -> Opt
         "REMOTE_ACCEPTED" => {}
         _ => return None,
     }
+    let reconciled = outbox_transition(state, "RECONCILED")?;
     let receipt = entry["remote_ref"].as_str()?;
     let job = jobs["jobs"].get(task)?;
     let payload = &entry["payload"];
@@ -95,18 +97,19 @@ pub fn recover(outbox: &mut Value, jobs: &mut Value, key: &str, now: f64) -> Opt
         return None;
     }
     if update_job {
+        let submitted = gateway_transition(job["state"].as_str(), "submitted")?;
         let job = &mut jobs["jobs"][task];
         if job["state"] == "blocked" {
             job.as_object_mut()?.remove("resume_state");
             job["diagnostic"] = json!("");
         }
         job["submission_id"] = json!(receipt);
-        job["state"] = json!("submitted");
+        job["state"] = json!(submitted);
         job["failures"] = json!(0);
         job["updated"] = json!(now);
     }
     let entry = &mut outbox["entries"][key];
-    entry["state"] = json!("RECONCILED");
+    entry["state"] = json!(reconciled);
     entry["updated_at"] = json!(now);
     entry["last_error"] = json!("");
     entry["error_class"] = json!("");

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 const TARGET: &str = "L-target";
 
-async fn setup(config: &PgPoolConfig) -> PgPoolHandle {
+pub(super) async fn setup(config: &PgPoolConfig) -> PgPoolHandle {
     let pool = PgPoolHandle::connect(config).await.unwrap();
     pm_data::apply_schema_migrations(&pool, &pm_data::load_schema_bundle().unwrap(), 1.)
         .await
@@ -396,7 +396,7 @@ async fn concurrent_retirement_commits_one_prior_status() {
     .await;
 }
 
-async fn record(pool: &PgPoolHandle, source: Source, update: Update) {
+pub(super) async fn record(pool: &PgPoolHandle, source: Source, update: Update) {
     let mut tx = pool.begin_read_write().await.unwrap();
     Checkpoint::load(&mut tx, source)
         .await

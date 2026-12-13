@@ -14,7 +14,7 @@ GitHub Actions shows a table for the two environments after a successful run. Co
 
 [The baseline](499-baseline.tsv) freezes 373 parameterized pytest IDs at `d31e57f7f6a152b214443d9fa52fcfd06a7b9e2d`. The initial `continuity` comparison used `81a3a583e0c1e8b8480b63a799b8aebac0b0d6f5`. That collection retained 361 IDs and removed 12. Its 76 new IDs are outside this baseline. Shared `conftest.py` fixtures and the standalone Live parity driver do not have their own IDs.
 
-After the #499 retirement batch, 332 IDs are retained and 41 removed. All 41 removed IDs are mapped. The 373 frozen IDs and coverage totals are unchanged.
+After the #499 retirement batch, 332 IDs are retained and 41 removed. All 41 removed IDs are mapped. The inventory still contains 373 frozen IDs.
 
 The Rust CI workspace step runs all four groups on Linux with PostgreSQL 16 required. The [Python-free runner](../rust/tools/pm-tools/src/bin/check-native-suite.rs) repeats `capacity`, `pm_worker hardware::tests::` and the full `import` binary. The import guard scans the source checkout in the workspace step.
 
@@ -29,8 +29,8 @@ Collection before retirement found 34 cases. The only additions since the baseli
 
 | Coverage | IDs | Review rule |
 | --- | ---: | --- |
-| `mapped` | 175 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
-| `partial` | 106 | A related test exists. Keep the original for differences described in `qualification`. |
+| `mapped` | 181 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
+| `partial` | 100 | A related test exists. Keep the original for differences described in `qualification`. |
 | `legacy` | 92 | Keep the original behavior under test pending a replacement or an approved retirement. |
 
 `rust_target` lists comma-separated `path#function` references or `-` for an outstanding gap. The inventory check validates all references, uniqueness, the sorted ID digest and the classification of removed IDs. It runs with the source checkout. A missing case, stale secondary target, path traversal, duplicate ID or unmapped removal must fail validation. Counts describe review coverage only. Record actual passes, failures and ignored tests from the individual runs.
@@ -51,11 +51,11 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test legacy_in
 | --- | --- |
 | Legacy checkpoint output and analysis | Resolve the enable switch, file and threshold with injected configuration. The four-row archive fixture requires a missing Worker claim, an oscillating task with hashed identity and a critical bridge finding. Default exit 0 becomes 2 with `--fail-on-critical`. Keep Python exception context manager coverage. |
 | Strict and template guards | [Static proof fixtures](../rust/crates/pm-executor/tests/verification.rs) check an allowed Mathlib import, forbidden axiom, native decision, unapproved import and strict versus template placeholders. No compiler is available to approve any proof. |
-| Goldbach certificate snapshot | Existing PG planner/settings integration checks current merge version, source and artifact digests, corrupt artifacts, stale merge and missing jobs. Keep Python malformed dependency and submit-format cases. |
+| Goldbach certificate snapshot | Existing PG planner/settings integration checks current merge version, source and artifact digests, corrupt artifacts, stale merge and missing jobs. The same test checks malformed and non-array dependency JSON and the source returned for both `lean` and `kproof`. |
 | Personal Worker startup | [Process tests](../rust/crates/pm-worker/tests/startup/mod.rs) check token file permissions, URL errors, bundle argument replay and a Lean heartbeat. Truncated HTTP bodies and bad status lines retry in daemon mode, while `--once` stops. A complete invalid JSON response or 403 stops. Both modes reject conflicting flags. Startup checks explicit options, personal scheduling constraints and shared mode prerequisites without granting team admission. |
 | Goldbach recovery across full and priority scans | [PG16 recovery](../rust/crates/pm-data/tests/pg_goldbach_sync/recovery.rs) checks terminal observations through withdrawal, duplicate retirement history, disabled focus, stale writers, paused tasks and independent deadlines across reconnects. Observe task row blocking before the competing writer commits or rolls back. External checkout and Python callback assertions remain in the old suite. Rust records rate-limit deferrals separately from completed runs. |
 | Worker valid extension lists | The wire validator accepts all three lists together, empty or containing Mathlib, with absent, null or named profile. Invalid JSON numbers cannot produce a lease or a TRANSPORT receipt. |
-| Goldbach gap, policy, retry and sync | Four `pm_domain` unit groups use in-memory values. They cover public projection, policy version conflicts, bounded retries, ambiguous receipts and rate limits without an official CLI or outbound requests. |
+| Goldbach gap, policy, retry and sync | The `pm_domain` tests use in-memory values. They cover public projection, policy version conflicts, bounded retries, ambiguous receipts and rate limits without an official CLI or outbound requests. |
 | `pm-service/tests/live_parity.py` | [live_parity](../rust/crates/pm-service/tests/live_parity.rs) checks frozen public and private projections with and without attribution columns. Changing status to OPEN or inserting a public member key must fail comparison. See [fixture provenance](../rust/crates/pm-service/tests/fixtures/live_parity_provenance.md). |
 | `tests/test_capacity.py` recovery, parent and host bounds | [capacity](../rust/crates/pm-executor/tests/capacity.rs) uses injected procfs and cgroup trees. Pause at 1 GiB, resume after three samples at 5 GiB. Parent remaining 4 GiB and host available 3 GiB bound the 8 GiB group. |
 | Same file, missing and malformed inactive file counters, clamp and hybrid hierarchy | `missing_or_invalid_stats_use_raw_usage` covers both inputs at 1 GiB. `clamps_reclaimed_cache` caps at 8 GiB. `hybrid_prefers_explicit_v1_memory` expects two OOM kills and 1 GiB free. |
@@ -99,7 +99,26 @@ This batch closes the remaining 51 `legacy` IDs in the eight retained Python fil
 - 5 `test_goldbach_recovery.py` IDs remain Python-only because they classify and redact diagnostics emitted by the official legacy CLI. Rust retry tests cover policy decisions and terminal accounting without invoking that CLI.
 - 1 `test_checkpoint_log.py` ID remains Python-only because it checks the Python exception context-manager protocol. Rust covers checkpoint file creation, redaction, timing and archive analysis.
 
-The new `goldbach_pure_projection_identity_and_roles_match_legacy_contract` test covers the pure projection, deterministic submission identity and draft-verifier role portion of `test_goldbach_core.py`. Its outbox transition and external-error classification checks remain Python-only, so the ID is `partial`.
+## Issue #499 Goldbach partial review
+
+Six of 33 retained cases moved to `mapped`. The other 27 still require Python. Counts refer to frozen pytest IDs, including parameter variants. The review leaves all Python tests in place.
+
+| Suite | Reviewed | Mapped in this batch | Still partial |
+| --- | ---: | ---: | ---: |
+| `test_goldbach_core.py` | 8 | 3 | 5 |
+| `test_goldbach_pg_state.py` | 3 | 1 | 2 |
+| `test_goldbach_recovery.py` | 22 | 2 | 20 |
+
+[Domain contracts](../rust/crates/pm-domain/tests/goldbach_core.rs) check normalization, transitions, identity and explicit HTTP status classification. The [planner settings fixture](../rust/crates/pm-data/tests/pg_planner_settings_integration.rs) exercises the same format filter used by the gateway. [PG outbox cases](../rust/crates/pm-data/tests/pg_goldbach_sync/outbox.rs) run inside `pg_goldbach_sync`. They cover pool settings, root creation, priority timing, pending UUID and deadline persistence, contention, an injected zero-row insert and receipt recovery. The [Host dispatch fixture](../rust/crates/pm-host/tests/dispatch_cli.rs) counts actual calls to a local stand-in across disconnect and replay. Registration ends at `submitted`. A later verdict is separate.
+
+The remaining comparisons are grouped by the exact behavior still needed.
+
+- **Core (5)**. Both memory and PG owners hold a dispatch callback open while another caller competes. Rust reservations protect one key, while the Host sender lock spans a schema. Python also exercises child exit 31 followed by a second attempt and both backends' four ordered JSONL dispatch events, including keys and timings.
+- **PG state (2)**. PG settings CAS clears each deadline independently and preserves the old mixed cursor. Keep Python dashboard projection, explicit clear methods and the restarted CLI reaching Gateway without either sync callback.
+- **Recovery (4 gateway variants)**. Keep the Git checkout, automatic timeout, blocked claim replacement, blocked submit reset and saved receipt paths. Python checks claim and upload counts, final accepted verdict, published SHA, report totals and absence of sidecars.
+- **Recovery (8 failure and restart cases)**. Keep the claim probe and progress commit crash, five claim rejection callbacks (400, 403, 404, 409, 422), bare 503 retry dispatches and the timeout-after-acceptance PG reopen with zero sidecars. Rust checks the 104 and 112 deadlines and three reservations with one UUID only after confirmed absence. An ambiguous upload waits for evidence. The PG fixture records completed runs before setting the deadline because Rust rejects completion during live backoff.
+- **Recovery (5 scheduling cases)**. Keep full and priority callback order, rate-limited probe counts and returned report lists. Rust counts deferrals separately from completed runs. The three paused-focus variants still require working-checkout status calls and Python focus results.
+- **Recovery (3 manual retries)**. Both bound claim markers must survive with attempt 2 and the same claim UUID. The Python upload test reopens a one-attempt timeout. Rust requires confirmed absence, then checks one new reservation with the original UUID and refusal to reopen a saved receipt.
 
 ## Remaining comparisons
 
