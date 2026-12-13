@@ -201,6 +201,54 @@ mod workspace_tests {
     use std::{sync::atomic::Ordering, thread};
 
     #[test]
+    fn readers_pin_artifact_until_the_last_handle_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("workspace.lock");
+        let artifact = dir.path().join("Other.olean");
+        std::fs::write(&artifact, b"original").unwrap();
+        let stop = AtomicBool::new(false);
+        let limits = Limits {
+            timeout: Duration::from_secs(5),
+            output_bytes: 4096,
+            address_space_bytes: 1 << 30,
+        };
+        let read = || {
+            workspace_lock(&lock, false, limits, &stop)
+                .unwrap()
+                .unwrap()
+        };
+        let build = |timeout| {
+            run_cache_build(
+                &lock,
+                Path::new("/bin/sh"),
+                &[
+                    OsStr::new("-c"),
+                    OsStr::new("printf replacement > Other.olean"),
+                ],
+                dir.path(),
+                b"",
+                Limits { timeout, ..limits },
+                &stop,
+            )
+            .unwrap()
+            .termination
+        };
+        let first = read();
+        let pin = std::fs::read(&artifact).unwrap();
+        thread::scope(|scope| {
+            let second = scope.spawn(read).join().unwrap();
+            drop(first);
+            let blocked = scope.spawn(|| build(Duration::from_millis(100)));
+            assert!(matches!(blocked.join().unwrap(), Termination::TimedOut));
+            assert_eq!(std::fs::read(&artifact).unwrap(), pin);
+            drop(second);
+        });
+        assert!(matches!(build(limits.timeout), Termination::Exited(s) if s.success()));
+        let _reader = read();
+        assert_eq!(std::fs::read(artifact).unwrap(), b"replacement");
+    }
+
+    #[test]
     fn shared_readers_exclude_writers_and_release_after_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("workspace.lock");

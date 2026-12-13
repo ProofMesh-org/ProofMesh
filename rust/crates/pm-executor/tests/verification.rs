@@ -606,3 +606,70 @@ fn strict_and_template_guards_match_legacy_proof_inputs() {
         }
     }
 }
+
+#[test]
+fn memory_abort_verdict_requires_runtime_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("lean-toolchain"), PIN).unwrap();
+    fs::write(path.join("lake-manifest.json"), "{}").unwrap();
+    let lean = env::var_os("PM_NATIVE_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
+        .join("fixtures/probe-outcomes.sh");
+    let lock = path.join("workspace.lock");
+    let sha = format!("{:x}", Sha256::digest(b"{}"));
+    let v = verifier(path, &lean, &lock, &sha);
+    for (name, class, checked) in [
+        ("memory_abort", Some(ResourceLimit), false),
+        ("signal_abort", Some(ResourceLimit), false),
+        ("mentioned_abort", Some(LeanDiag), true),
+        ("quoted_abort", Some(EnvFault), false),
+        ("mentioned_memory", Some(EnvFault), false),
+        ("successful_abort_text", None, true),
+    ] {
+        let sig = format!("theorem {name} : True");
+        let result = v.verify(
+            &Module {
+                source: &format!("{sig} := by trivial"),
+                signatures: &[&sig],
+                allowed_imports: &BTreeSet::new(),
+                target_module: None,
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(result.guard_ok, "{name}: {result:?}");
+        assert_eq!(result.execution_class, class, "{name}: {result:?}");
+        assert_eq!(result.ok, class.is_none());
+        assert_eq!(result.compiler_checked, checked);
+        assert_eq!(result.counts_toward_job_outcome(), checked);
+        assert!(!result.diagnostic.contains("ProofMeshSelfcheckLean:"));
+        if class == Some(ResourceLimit) {
+            assert!(result.diagnostic.contains("memory limit (-M)"));
+            assert!(result.diagnostic.contains("libc++abi: terminating due to uncaught exception of type lean::memory_exception: excessive memory consumption detected at 'interpreter' (potential solution: increase memory consumption threshold)"));
+        }
+    }
+}
+
+#[test]
+fn qualified_proof_and_template_preserve_the_same_frozen_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("workspace.lock");
+    let v = verifier(dir.path(), Path::new("/missing-compiler"), &lock, "");
+    let stop = AtomicBool::new(false);
+    let sig = "theorem Conjectures.Demo.Check : True";
+    for proof in ["trivial", "sorry"] {
+        let module = Module {
+            source: &format!("{sig} := by {proof}"),
+            signatures: &[sig],
+            target_module: Some("Conjectures.Demo.Check"),
+            allowed_imports: &BTreeSet::new(),
+        };
+        let strict = v.verify(&module, &stop);
+        assert_eq!(strict.guard_ok, proof == "trivial", "{strict:?}");
+        assert!(!strict.ok && !strict.compiler_checked);
+        let template = v.verify_template(&module, &stop);
+        assert!(template.guard_ok);
+        assert!(!template.elaborated && !template.compiler_checked);
+    }
+}

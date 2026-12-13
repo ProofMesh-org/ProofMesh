@@ -125,6 +125,21 @@ impl Toolchain {
 mod tests {
     use super::*;
     #[test]
+    fn threads_follow_effective_slots_and_cpu_quota() {
+        for (slots, threads) in [(1, 11), (4, 2), (16, 1)] {
+            let options = Options {
+                max_concurrency: Some(slots),
+                ..Default::default()
+            };
+            assert_eq!(
+                options.slot("8g", 24, Some("1100000 100000")).unwrap().1,
+                threads
+            );
+            assert_eq!(options.slot("8g", 11, None).unwrap().1, threads);
+        }
+    }
+
+    #[test]
     fn presets_never_override_explicit_flags_or_imply_admission() {
         let node = Options::default().with_preset("node").unwrap();
         assert_eq!(node.slot("8g", 24, None), Some((6963, 24)));

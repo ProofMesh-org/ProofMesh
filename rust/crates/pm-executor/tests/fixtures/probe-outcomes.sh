@@ -1,5 +1,6 @@
 #!/bin/sh
 input=$(/bin/cat)
+case "$input" in *Lean.versionString*) echo "ProofMeshSelfcheckLean:4.36.0" ;; esac
 abort="libc++abi: terminating due to uncaught exception of type lean::memory_exception: excessive memory consumption detected at 'interpreter' (potential solution: increase memory consumption threshold)"
 case "$input" in
   *"#print axioms category_error"*) printf '%s\n' '<stdin>:1:2: error(lean.unknownIdentifier): categorized failure'; exit 1 ;;

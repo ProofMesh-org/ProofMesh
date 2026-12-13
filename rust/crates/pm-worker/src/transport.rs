@@ -252,6 +252,8 @@ mod tests {
     fn rejects_insecure_or_credential_bearing_urls() {
         for url in [
             "http://example.invalid",
+            "ftp://host.example",
+            "http://host.example/api",
             "https://user@example.invalid",
             "https://example.invalid/?token=fixture",
             "https://example.invalid/#private",
@@ -265,7 +267,11 @@ mod tests {
 
     #[test]
     fn accepts_loopback_http_for_admission_transport() {
-        for url in ["http://127.0.0.1:8765", "http://localhost:8765"] {
+        for url in [
+            "https://host.example/api",
+            "http://127.0.0.1:8765",
+            "http://localhost:8765",
+        ] {
             assert!(Host::new(url, "fixture", Duration::from_secs(1)).is_ok());
         }
     }
