@@ -459,6 +459,34 @@ where
                     )
                     .await?
             )),
+            "replan_node" | "review_count_counterexample" => {
+                if tool == "review_count_counterexample" {
+                    let _ = required(args, "node_id")?;
+                    if required_i64(args, "failure_id")? <= 0 {
+                        return Err(DomainError::BadRequest(
+                            "failure_id must be positive".into(),
+                        ));
+                    }
+                    let decision = required(args, "decision")?;
+                    if !matches!(decision, "confirm" | "dismiss") {
+                        return Err(DomainError::BadRequest(
+                            "decision must be confirm or dismiss".into(),
+                        ));
+                    }
+                    if required(args, "review_note")?.len() > 2048 {
+                        return Err(DomainError::BadRequest("review_note is too long".into()));
+                    }
+                } else {
+                    let _ = required(args, "node_id")?;
+                }
+                Ok(if tool == "replan_node" {
+                    self.repo.replan_node(&actor(session), args, now).await?
+                } else {
+                    self.repo
+                        .review_count_counterexample(&actor(session), args, now)
+                        .await?
+                })
+            }
             _ => Err(DomainError::BadRequest("unknown planner tool".into())),
         }
     }

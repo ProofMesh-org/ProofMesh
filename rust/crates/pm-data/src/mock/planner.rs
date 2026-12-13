@@ -177,6 +177,66 @@ impl RuntimeSettingsRepository for MockPlannerRepo {
 
 #[async_trait]
 impl PlannerWriteRepository for MockPlannerRepo {
+    async fn replan_node(
+        &self,
+        _actor: &PlannerActor,
+        args: &serde_json::Value,
+        _now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        let node_id = args
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::BadRequest("node_id is required".into()))?;
+        let mut state = self.state.write().expect("mock planner lock");
+        let node = state
+            .nodes
+            .get_mut(node_id)
+            .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
+        if node.status == "PRUNED" {
+            return Err(DomainError::Conflict("cannot replan a pruned node".into()));
+        }
+        node.status = "OPEN".into();
+        Ok(
+            serde_json::json!({"node_id": node_id, "version": node.lease_epoch + 1, "status": "OPEN"}),
+        )
+    }
+
+    async fn review_count_counterexample(
+        &self,
+        _actor: &PlannerActor,
+        args: &serde_json::Value,
+        _now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        let node_id = args
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::BadRequest("node_id is required".into()))?;
+        let failure_id = args
+            .get("failure_id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| DomainError::BadRequest("failure_id is required".into()))?;
+        let decision = args
+            .get("decision")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::BadRequest("decision is required".into()))?;
+        if !matches!(decision, "confirm" | "dismiss") {
+            return Err(DomainError::BadRequest(
+                "decision must be confirm or dismiss".into(),
+            ));
+        }
+        let mut state = self.state.write().expect("mock planner lock");
+        let node = state
+            .nodes
+            .get_mut(node_id)
+            .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
+        if decision == "confirm" {
+            node.status = "NEEDS_REPLAN".into();
+        }
+        Ok(
+            serde_json::json!({"node_id":node_id,"version":node.lease_epoch,"failure_id":failure_id,"disposition":if decision == "confirm" {"CONFIRMED"} else {"DISMISSED"},"status":node.status}),
+        )
+    }
+
     async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
         Ok(self.inspect(|state| {
             state

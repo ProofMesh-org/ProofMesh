@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const PLANNER_TOOLS: [&str; 14] = [
+const PLANNER_TOOLS: [&str; 16] = [
     "list_tasks",
     "get_task_summary",
     "get_merged_proof",
@@ -24,6 +24,8 @@ const PLANNER_TOOLS: [&str; 14] = [
     "set_node_dispatch",
     "force_release_node",
     "resolve_failure_aggregate",
+    "replan_node",
+    "review_count_counterexample",
 ];
 
 #[derive(Default)]

@@ -126,7 +126,7 @@ fn cold_domains_always_route_to_python_fallback() {
         default_policy.route("submit_refinement"),
         McpToolRoute::FallbackPython
     );
-    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 43);
+    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 45);
 }
 
 #[tokio::test]

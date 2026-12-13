@@ -178,6 +178,8 @@ pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "set_node_dispatch",
     "force_release_node",
     "resolve_failure_aggregate",
+    "replan_node",
+    "review_count_counterexample",
 ];
 
 pub const FAILURE_CLASSES: &[&str] = &[

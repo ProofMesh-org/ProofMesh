@@ -2215,6 +2215,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 | "set_node_dispatch"
                 | "force_release_node"
                 | "resolve_failure_aggregate"
+                | "replan_node"
+                | "review_count_counterexample"
         ) {
             let backend = self.config.planner_tools.as_ref().ok_or_else(|| {
                 NativeToolError::Domain(DomainError::ServiceUnavailable(

@@ -34,6 +34,12 @@ pub(crate) fn input_schema(name: &str) -> Value {
         "review_replan_proposal" => {
             json!({"proposal_id":{"type":"string"},"decision":{"type":"string","enum":["approve","reject"]},"review_note":{"type":"string"},"small_case":{"type":"string"},"counterexample":{"type":"string"}})
         }
+        "replan_node" => {
+            json!({"node_id":{"type":"string","minLength":1},"new_statement":{"type":"string"},"child_specs":{"type":"array","maxItems":8},"glue_proof":{"type":"string"},"proof_body":{"type":"string"},"keep_children":{"type":"array","items":{"type":"string"}}})
+        }
+        "review_count_counterexample" => {
+            json!({"node_id":{"type":"string","minLength":1},"failure_id":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["confirm","dismiss"]},"review_note":{"type":"string","minLength":1,"maxLength":2048}})
+        }
         _ => json!({}),
     };
     let mut schema = json!({"type":"object","properties":properties});
@@ -44,6 +50,10 @@ pub(crate) fn input_schema(name: &str) -> Value {
         "propose_replan" => json!(["target_node_id", "glue_proof", "rationale"]),
         "list_replan_proposals" => json!(["task_id"]),
         "review_replan_proposal" => json!(["proposal_id", "decision"]),
+        "replan_node" => json!(["node_id"]),
+        "review_count_counterexample" => {
+            json!(["node_id", "failure_id", "decision", "review_note"])
+        }
         _ => json!([]),
     };
     schema["required"] = required;
