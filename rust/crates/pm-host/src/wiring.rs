@@ -45,7 +45,7 @@ use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
 use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
-use pm_service::mcp::{McpConfig, McpOutcome, McpSession};
+use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::oauth::OAuthManager;
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubDeviceFlowService, GitHubDeviceHttpClient,
@@ -1660,6 +1660,10 @@ pub(crate) async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
+            let mcp_config = mcp_config.with_planner_tools(Arc::new(RepositoryPlannerTools::new(
+                repositories.clone(),
+                &config.backend,
+            )));
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),

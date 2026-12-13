@@ -463,6 +463,22 @@ impl PlannerWriteRepository for MockPlannerRepo {
         })
     }
 
+    async fn resolve_failure_aggregate(
+        &self,
+        _actor: &PlannerActor,
+        aggregate_id: i64,
+        reason: &str,
+        _now: f64,
+    ) -> Result<ResolveFailureAggregateResult, DomainError> {
+        Ok(ResolveFailureAggregateResult {
+            aggregate_id,
+            status: "RESOLVED".into(),
+            reason: reason.into(),
+            resumed_node_ids: Vec::new(),
+            skipped_manual_pause_ids: Vec::new(),
+        })
+    }
+
     async fn node_task_id(&self, node_id: &str) -> Result<Option<String>, DomainError> {
         let state = self.state.read().expect("mock planner lock");
         Ok(state.nodes.get(node_id).map(|n| n.task_id.clone()))

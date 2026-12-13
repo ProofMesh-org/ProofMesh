@@ -164,6 +164,20 @@ pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "search_task_imports",
     "search_toolkit_catalog",
     "search_verified_lemmas",
+    "list_tasks",
+    "get_task_summary",
+    "get_merged_proof",
+    "get_leaderboard",
+    "get_task_credits",
+    "get_dispatch_queue",
+    "get_cluster_verifiers",
+    "create_task",
+    "update_task_policy",
+    "set_node_guidance",
+    "set_node_routing",
+    "set_node_dispatch",
+    "force_release_node",
+    "resolve_failure_aggregate",
 ];
 
 pub const FAILURE_CLASSES: &[&str] = &[

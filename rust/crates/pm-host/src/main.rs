@@ -2494,10 +2494,7 @@ mod tests {
             .set(setting, 1, &serde_json::Value::Null)
             .await
             .unwrap();
-        assert_eq!(
-            call(app.clone(), mcp_create()).await.0,
-            StatusCode::IM_A_TEAPOT
-        );
+        assert_eq!(call(app.clone(), mcp_create()).await.0, StatusCode::OK);
         let (status, _, body) = call(app.clone(), create_req()).await;
         assert_eq!(status, StatusCode::CREATED);
         let created: serde_json::Value = serde_json::from_slice(&body).expect("created json");

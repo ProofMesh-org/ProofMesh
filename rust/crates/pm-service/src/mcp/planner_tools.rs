@@ -1,0 +1,430 @@
+//! Native Planner MCP adapters for the task read path and control plane.
+//!
+//! The adapter deliberately sits above the existing service and repository
+//! layers.  It contains JSON-RPC argument decoding and wire shaping only.
+
+use super::McpSession;
+use async_trait::async_trait;
+use pm_data::{
+    ClusterRepository, GoldbachEvidenceRepository, GoldbachReadRepository, PlannerWriteRepository,
+    RuntimeSettingsRepository, TaskRepository, VerifierWorkerRepository,
+};
+use pm_domain::{
+    CreateTaskInput, DomainError, PlannerActor, SetNodeDispatchInput, SetNodeRoutingInput,
+    TaskQuery, UpdateTaskPolicyInput,
+};
+use serde_json::{json, Value};
+
+#[async_trait]
+pub trait PlannerToolsBackend: Send + Sync {
+    async fn call(
+        &self,
+        session: &McpSession,
+        tool: &str,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, DomainError>;
+}
+
+// Keep this helper module independent from MCP dispatch internals.  The public
+// backend is also useful to Host wiring and to integration tests.
+#[derive(Clone)]
+pub struct RepositoryPlannerTools<R> {
+    repo: R,
+    backend: String,
+}
+
+impl<R> RepositoryPlannerTools<R> {
+    pub fn new(repo: R, backend: impl Into<String>) -> Self {
+        Self {
+            repo,
+            backend: backend.into(),
+        }
+    }
+}
+
+fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, DomainError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| DomainError::BadRequest(format!("{key} must be a non-empty string")))
+}
+
+fn optional_string(args: &Value, key: &str) -> Result<Option<String>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) => Ok(Some(v.clone())),
+        Some(_) => Err(DomainError::BadRequest(format!("{key} must be a string"))),
+    }
+}
+
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(v)) => Ok(Some(*v)),
+        Some(_) => Err(DomainError::BadRequest(format!("{key} must be a boolean"))),
+    }
+}
+
+fn optional_i32(args: &Value, key: &str) -> Result<Option<i32>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(v)) => v
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| DomainError::BadRequest(format!("{key} must be an integer")))
+            .map(Some),
+        Some(_) => Err(DomainError::BadRequest(format!("{key} must be an integer"))),
+    }
+}
+
+fn required_i64(args: &Value, key: &str) -> Result<i64, DomainError> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| DomainError::BadRequest(format!("{key} must be a positive integer")))
+}
+
+fn optional_i64(args: &Value, key: &str) -> Result<Option<i64>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(v)) => v
+            .as_i64()
+            .ok_or_else(|| DomainError::BadRequest(format!("{key} must be an integer")))
+            .map(Some),
+        Some(_) => Err(DomainError::BadRequest(format!("{key} must be an integer"))),
+    }
+}
+
+fn optional_string_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| DomainError::BadRequest(format!("{key} must contain strings")))
+            })
+            .collect(),
+        Some(_) => Err(DomainError::BadRequest(format!("{key} must be a list"))),
+    }
+}
+
+fn actor(session: &McpSession) -> PlannerActor {
+    PlannerActor {
+        role: session
+            .auth
+            .primary_role
+            .clone()
+            .unwrap_or_else(|| "prover".into()),
+        member_id: session.auth.member_id.clone(),
+    }
+}
+
+#[async_trait]
+impl<R> PlannerToolsBackend for RepositoryPlannerTools<R>
+where
+    R: 'static
+        + Clone
+        + TaskRepository
+        + ClusterRepository
+        + GoldbachEvidenceRepository
+        + GoldbachReadRepository
+        + PlannerWriteRepository
+        + RuntimeSettingsRepository
+        + VerifierWorkerRepository,
+{
+    async fn call(
+        &self,
+        session: &McpSession,
+        tool: &str,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        match tool {
+            "list_tasks" => {
+                let ready_only = optional_bool(args, "ready_only")?.unwrap_or(false);
+                let managed_only = optional_bool(args, "managed_only")?.unwrap_or(false);
+                let service =
+                    crate::workbench::WorkbenchService::new(self.repo.clone(), Default::default());
+                Ok(json!(
+                    service
+                        .list_tasks(
+                            &session.auth,
+                            now,
+                            TaskQuery {
+                                ready_only,
+                                managed_only,
+                            },
+                        )
+                        .await?
+                ))
+            }
+            "get_task_summary" => {
+                let task_id = required(args, "task_id")?;
+                let limit = optional_i64(args, "limit")?.unwrap_or(50);
+                let offset = optional_i64(args, "offset")?.unwrap_or(0);
+                if !(1..=200).contains(&limit) {
+                    return Err(DomainError::BadRequest(
+                        "limit must be between 1 and 200".into(),
+                    ));
+                }
+                if offset < 0 {
+                    return Err(DomainError::BadRequest(
+                        "offset must be non-negative".into(),
+                    ));
+                }
+                let since_change = optional_i64(args, "since_change")?;
+                if since_change.is_some_and(|v| v < 0) {
+                    return Err(DomainError::BadRequest(
+                        "since_change must be non-negative".into(),
+                    ));
+                }
+                let node_filter = optional_string(args, "node_id")?;
+                let task = self
+                    .repo
+                    .get_task(task_id)
+                    .await
+                    .map_err(pm_data::DataError::into_domain)?
+                    .ok_or_else(|| DomainError::NotFound(task_id.into()))?;
+                let all_nodes = self
+                    .repo
+                    .list_task_nodes(task_id, now)
+                    .await
+                    .map_err(pm_data::DataError::into_domain)?;
+                let total_nodes = all_nodes.len();
+                let mut nodes: Vec<_> = all_nodes
+                    .into_iter()
+                    .filter(|node| node_filter.as_deref().is_none_or(|id| node.node_id == id))
+                    .collect();
+                let start = offset as usize;
+                let end = start.saturating_add(limit as usize).min(nodes.len());
+                nodes = if start >= end {
+                    Vec::new()
+                } else {
+                    nodes[start..end].to_vec()
+                };
+                let failure_history = self
+                    .repo
+                    .task_failure_history(task_id, now)
+                    .await
+                    .map_err(pm_data::DataError::into_domain)?;
+                Ok(json!({
+                    "task": task,
+                    "counts": {
+                        "nodes": nodes.len(),
+                        "open": nodes.iter().filter(|n| n.status == "OPEN").count(),
+                        "leased": nodes.iter().filter(|n| n.status == "LEASED").count(),
+                        "verified": nodes.iter().filter(|n| n.status == "VERIFIED").count(),
+                    },
+                    "paused_count": nodes.iter().filter(|n| n.dispatch_paused).count(),
+                        "nodes": nodes,
+                        "change_cursor": since_change.unwrap_or(0),
+                        "next_offset": if end < total_nodes { Some(offset + limit) } else { None::<i64> },
+                    "failure_history": failure_history,
+                    "policy": "Pages observe current state and are not a frozen snapshot.",
+                }))
+            }
+            "get_merged_proof" => {
+                let task_id = required(args, "task_id")?;
+                let task = self
+                    .repo
+                    .get_task(task_id)
+                    .await
+                    .map_err(pm_data::DataError::into_domain)?
+                    .ok_or_else(|| DomainError::NotFound(task_id.into()))?;
+                Ok(json!({
+                    "status": task.status,
+                    "backend": task.backend,
+                    "module_name": task.module_name,
+                    "allowed_imports": task.allowed_imports,
+                    "merged_source": task.merged_source,
+                    "merge_error": task.merge_error,
+                    "compiler_checked": task.merged_source.is_some() && task.backend == "lean",
+                    "merged_source_policy": "Merged source is released only after the Host merge checks pass.",
+                }))
+            }
+            "get_task_credits" => {
+                let task_id = required(args, "task_id")?;
+                use crate::goldbach::GoldbachGatewaySurface;
+                Ok(crate::goldbach::GoldbachGatewayService::new(
+                    self.repo.clone(),
+                    self.repo.clone(),
+                    false,
+                )
+                .goldbach_credits(task_id)
+                .await?)
+            }
+            "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
+            "get_dispatch_queue" => {
+                let text = |key: &str| args.get(key).and_then(Value::as_str);
+                let query = crate::dispatch::DispatchQuery::parse(
+                    text("model_family"),
+                    args.get("required_tags").map(|_| "present"),
+                    text("limit"),
+                    text("model_id"),
+                    text("ready_only"),
+                )?;
+                let service =
+                    crate::workbench::WorkbenchService::new(self.repo.clone(), Default::default());
+                service
+                    .dispatch_queue(&session.auth, now, &query, &self.backend)
+                    .await
+            }
+            "get_cluster_verifiers" => Ok(json!(self
+                .repo
+                .list_workers(None, now)
+                .await
+                .map_err(pm_data::DataError::into_domain)?)),
+            "create_task" => {
+                let input = CreateTaskInput {
+                    task_id: args
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or(crate::planner::generate_entity_id("task")?),
+                    root_node_id: args
+                        .get("root_node_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or(crate::planner::generate_entity_id("root")?),
+                    module_name: required(args, "module_name")?.into(),
+                    frozen_statement: required(args, "frozen_statement")?.into(),
+                    imports: optional_string_list(args, "imports")?,
+                    backend: args
+                        .get("backend")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&self.backend)
+                        .into(),
+                    allowed_imports: args
+                        .get("allowed_imports")
+                        .map(|_| optional_string_list(args, "allowed_imports"))
+                        .transpose()?,
+                    shared_prelude: optional_string(args, "shared_prelude")?.unwrap_or_default(),
+                    owner_planner: optional_string(args, "owner_planner")?,
+                    co_planners: optional_string_list(args, "co_planners")?,
+                    priority: optional_i32(args, "priority")?.unwrap_or(10),
+                    tags: optional_string_list(args, "tags")?,
+                    dispatch_enabled: optional_bool(args, "dispatch_enabled")?.unwrap_or(true),
+                    catalogue_paused: optional_bool(args, "catalogue_paused")?,
+                };
+                Ok(json!(
+                    crate::planner::PlannerWriteService::new(self.repo.clone())
+                        .with_planner_can_create_tasks(session.planner_can_create_tasks)
+                        .create_task(&actor(session), input)
+                        .await?
+                ))
+            }
+            "update_task_policy" => {
+                let input = UpdateTaskPolicyInput {
+                    task_id: required(args, "task_id")?.into(),
+                    priority: optional_i32(args, "priority")?,
+                    tags: args
+                        .get("tags")
+                        .map(|_| optional_string_list(args, "tags"))
+                        .transpose()?,
+                    expected_tags: args
+                        .get("expected_tags")
+                        .map(|_| optional_string_list(args, "expected_tags"))
+                        .transpose()?,
+                    catalogue_paused: optional_bool(args, "catalogue_paused")?,
+                    co_planners: args
+                        .get("co_planners")
+                        .map(|_| optional_string_list(args, "co_planners"))
+                        .transpose()?,
+                    dispatch_enabled: optional_bool(args, "dispatch_enabled")?,
+                    owner_planner: if args
+                        .as_object()
+                        .is_some_and(|o| o.contains_key("owner_planner"))
+                    {
+                        Some(optional_string(args, "owner_planner")?)
+                    } else {
+                        None
+                    },
+                };
+                Ok(json!(
+                    crate::planner::PlannerWriteService::new(self.repo.clone())
+                        .update_task_policy(&actor(session), input)
+                        .await?
+                ))
+            }
+            "set_node_guidance" => Ok(json!(
+                crate::planner::PlannerWriteService::new(self.repo.clone())
+                    .set_node_guidance(
+                        &actor(session),
+                        required(args, "node_id")?,
+                        optional_string(args, "guidance")?
+                            .unwrap_or_default()
+                            .as_str()
+                    )
+                    .await?
+            )),
+            "set_node_routing" => {
+                let input = SetNodeRoutingInput {
+                    node_id: required(args, "node_id")?.into(),
+                    difficulty: optional_string(args, "difficulty")?,
+                    min_tier: if args.as_object().is_some_and(|o| o.contains_key("min_tier")) {
+                        Some(optional_string(args, "min_tier")?)
+                    } else {
+                        None
+                    },
+                    preferred_tier: if args
+                        .as_object()
+                        .is_some_and(|o| o.contains_key("preferred_tier"))
+                    {
+                        Some(optional_string(args, "preferred_tier")?)
+                    } else {
+                        None
+                    },
+                };
+                Ok(json!(
+                    crate::planner::PlannerWriteService::new(self.repo.clone())
+                        .set_node_routing(&actor(session), input)
+                        .await?
+                ))
+            }
+            "set_node_dispatch" => {
+                let input = SetNodeDispatchInput {
+                    node_ids: optional_string_list(args, "node_ids")?,
+                    paused: optional_bool(args, "paused")?.ok_or_else(|| {
+                        DomainError::BadRequest("paused must be a boolean".into())
+                    })?,
+                    reason: optional_string(args, "reason")?.unwrap_or_default(),
+                    category: optional_string(args, "category")?.unwrap_or_else(|| "MANUAL".into()),
+                    force_release: optional_bool(args, "force_release")?.unwrap_or(false),
+                };
+                Ok(json!(
+                    crate::planner::PlannerWriteService::new(self.repo.clone())
+                        .set_node_dispatch(&actor(session), input, now)
+                        .await?
+                ))
+            }
+            "force_release_node" => Ok(json!(
+                crate::planner::PlannerWriteService::new(self.repo.clone())
+                    .force_release_node(
+                        &actor(session),
+                        required(args, "node_id")?,
+                        optional_string(args, "reason")?
+                            .unwrap_or_default()
+                            .as_str(),
+                        now
+                    )
+                    .await?
+            )),
+            "resolve_failure_aggregate" => Ok(json!(
+                crate::planner::PlannerWriteService::new(self.repo.clone())
+                    .resolve_failure_aggregate(
+                        &actor(session),
+                        required_i64(args, "aggregate_id")?,
+                        optional_string(args, "reason")?
+                            .unwrap_or_default()
+                            .as_str(),
+                        now,
+                    )
+                    .await?
+            )),
+            _ => Err(DomainError::BadRequest("unknown planner tool".into())),
+        }
+    }
+}

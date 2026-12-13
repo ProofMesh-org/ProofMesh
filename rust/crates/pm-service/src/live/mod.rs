@@ -211,6 +211,30 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
         Ok(result)
     }
 }
+
+/// Planner MCP shares the exact leaderboard projection without constructing
+/// the HTTP-facing LiveService, whose system adapter is unrelated to MCP.
+pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
+    repo: &R,
+    now: f64,
+) -> Result<Value, DomainError> {
+    let raw = repo
+        .live_projection(now, 90.0, false)
+        .await
+        .map_err(DataError::into_domain)?;
+    let report = contribution::aggregate(&raw.contributions, &online_members(&raw), &[])?;
+    let boards = report.leaderboards;
+    let members = boards.get("members").cloned().unwrap_or_else(|| json!([]));
+    Ok(json!({
+        "tasks_total": raw.tasks.len(),
+        "tasks_merged": raw.totals.tasks_merged,
+        "members": members,
+        "models": boards.get("models").cloned().unwrap_or_else(|| json!([])),
+        "harnesses": boards.get("harnesses").cloned().unwrap_or_else(|| json!([])),
+        "scoring_formula": boards.get("scoring_formula").cloned().unwrap_or(Value::Null),
+        "leaderboard_markdown": leaderboard_markdown(&members),
+    }))
+}
 impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     /// Authenticated health response for the Phase 1 adapter. A dead pool is a service error.
     pub async fn health_for(&self, auth: &AuthContext) -> Result<Value, DomainError> {

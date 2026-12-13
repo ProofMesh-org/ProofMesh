@@ -312,6 +312,15 @@ pub struct ForceReleaseNodeResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveFailureAggregateResult {
+    pub aggregate_id: i64,
+    pub status: String,
+    pub reason: String,
+    pub resumed_node_ids: Vec<String>,
+    pub skipped_manual_pause_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectReplanProposalInput {
     pub proposal_id: String,
     pub review_note: String,

@@ -491,6 +491,28 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .await
     }
 
+    pub async fn resolve_failure_aggregate(
+        &self,
+        actor: &PlannerActor,
+        aggregate_id: i64,
+        reason: &str,
+        now: f64,
+    ) -> Result<ResolveFailureAggregateResult, DomainError> {
+        if aggregate_id < 1 {
+            return Err(DomainError::BadRequest(
+                "aggregate_id must be positive".into(),
+            ));
+        }
+        if reason.len() > 512 {
+            return Err(DomainError::BadRequest(
+                "invalid reason (maximum 512 bytes)".into(),
+            ));
+        }
+        self.repo
+            .resolve_failure_aggregate(actor, aggregate_id, &clean_planner_text(reason), now)
+            .await
+    }
+
     pub async fn reject_replan_proposal(
         &self,
         actor: &PlannerActor,

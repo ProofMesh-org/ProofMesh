@@ -85,6 +85,14 @@ pub trait PlannerWriteRepository: Send + Sync {
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
 
+    async fn resolve_failure_aggregate(
+        &self,
+        actor: &PlannerActor,
+        aggregate_id: i64,
+        reason: &str,
+        now: f64,
+    ) -> Result<ResolveFailureAggregateResult, DomainError>;
+
     async fn node_task_id(&self, node_id: &str) -> Result<Option<String>, DomainError>;
 
     async fn reject_replan_proposal(
@@ -709,6 +717,96 @@ impl PlannerWriteRepository for PgRepositories {
             status: "OPEN".into(),
             released: true,
             reason: reason.to_string(),
+        })
+    }
+
+    async fn resolve_failure_aggregate(
+        &self,
+        actor: &PlannerActor,
+        aggregate_id: i64,
+        reason: &str,
+        now: f64,
+    ) -> Result<ResolveFailureAggregateResult, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(DataError::into_domain)?;
+        let row = sqlx::query(
+            "SELECT aggregate_id, task_id, status, paused_node_ids FROM failure_aggregates
+             WHERE aggregate_id=$1 FOR UPDATE",
+        )
+        .bind(aggregate_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| DomainError::NotFound(aggregate_id.to_string()))?;
+        let task_id: String = row.try_get("task_id").map_err(map_sqlx)?;
+        let task = sqlx::query("SELECT owner_planner, co_planners FROM tasks WHERE task_id=$1")
+            .bind(&task_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        let owner: Option<String> = task.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_planners: Vec<String> = serde_json::from_str(
+            task.try_get::<String, _>("co_planners")
+                .map_err(map_sqlx)?
+                .as_str(),
+        )
+        .map_err(|_| DomainError::Internal("invalid stored co_planners".into()))?;
+        check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
+        let status: String = row.try_get("status").map_err(map_sqlx)?;
+        if status == "RESOLVED" {
+            tx.commit().await.map_err(map_sqlx)?;
+            return Ok(ResolveFailureAggregateResult {
+                aggregate_id,
+                status,
+                reason: reason.to_string(),
+                resumed_node_ids: Vec::new(),
+                skipped_manual_pause_ids: Vec::new(),
+            });
+        }
+        let paused: Vec<String> = serde_json::from_str(
+            row.try_get::<String, _>("paused_node_ids")
+                .map_err(map_sqlx)?
+                .as_str(),
+        )
+        .map_err(|_| DomainError::Internal("invalid stored paused_node_ids".into()))?;
+        let origin = format!("AUTO_FAILURE_AGGREGATE_{aggregate_id}");
+        let mut resumed = Vec::new();
+        let mut skipped = Vec::new();
+        for node_id in paused {
+            let node = sqlx::query(
+                "SELECT dispatch_paused, dispatch_pause_origin FROM nodes WHERE node_id=$1 FOR UPDATE",
+            )
+            .bind(&node_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            let Some(node) = node else { continue };
+            let paused_now: i32 = node.try_get("dispatch_paused").map_err(map_sqlx)?;
+            let node_origin: String = node.try_get("dispatch_pause_origin").map_err(map_sqlx)?;
+            if paused_now != 0 && node_origin == origin {
+                sqlx::query("UPDATE nodes SET dispatch_paused=0, pause_reason='', pause_category='', dispatch_pause_origin='' WHERE node_id=$1")
+                    .bind(&node_id).execute(&mut *tx).await.map_err(map_sqlx)?;
+                sqlx::query("INSERT INTO dispatch_events(node_id,actor,paused,category,reason,created_at) VALUES($1,$2,0,'MANUAL',$3,$4)")
+                    .bind(&node_id).bind(actor.member_id.as_deref().unwrap_or(&actor.role))
+                    .bind(format!("Resolved failure aggregate {aggregate_id}: {reason}").chars().take(512).collect::<String>())
+                    .bind(now).execute(&mut *tx).await.map_err(map_sqlx)?;
+                resumed.push(node_id);
+            } else if paused_now != 0 {
+                skipped.push(node_id);
+            }
+        }
+        sqlx::query("UPDATE failure_aggregates SET status='RESOLVED', paused_node_ids='[]', resolved_at=$1, resolution_reason=$2, updated_at=$1 WHERE aggregate_id=$3")
+            .bind(now).bind(reason).bind(aggregate_id).execute(&mut *tx).await.map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(ResolveFailureAggregateResult {
+            aggregate_id,
+            status: "RESOLVED".into(),
+            reason: reason.into(),
+            resumed_node_ids: resumed,
+            skipped_manual_pause_ids: skipped,
         })
     }
 

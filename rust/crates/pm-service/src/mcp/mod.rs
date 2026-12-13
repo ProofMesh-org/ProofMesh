@@ -2,6 +2,8 @@
 //! (`pm-service::mcp`, strictly zero SQL / zero HTTP).
 
 pub mod catalog;
+pub mod planner_tools;
+pub use planner_tools::{PlannerToolsBackend, RepositoryPlannerTools};
 mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
@@ -139,6 +141,7 @@ pub struct McpConfig {
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
     pub forward_scoped_toolkit: bool,
+    pub planner_tools: Option<Arc<dyn PlannerToolsBackend>>,
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -170,6 +173,7 @@ impl Default for McpConfig {
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
             forward_scoped_toolkit: false,
+            planner_tools: None,
         }
     }
 }
@@ -188,6 +192,11 @@ impl McpConfig {
     pub fn with_import_evidence(mut self, evidence: Arc<dyn ImportEvidence>) -> Self {
         self.import_evidence = evidence;
         self.observed_verifier_ready = true;
+        self
+    }
+
+    pub fn with_planner_tools(mut self, backend: Arc<dyn PlannerToolsBackend>) -> Self {
+        self.planner_tools = Some(backend);
         self
     }
 }
@@ -2189,6 +2198,33 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     ) -> Result<Value, NativeToolError> {
         if let Some(result) = prover_tools::execute(self, session, tool_name, args, now).await? {
             return Ok(result);
+        }
+        if matches!(
+            tool_name,
+            "list_tasks"
+                | "get_task_summary"
+                | "get_merged_proof"
+                | "get_leaderboard"
+                | "get_task_credits"
+                | "get_dispatch_queue"
+                | "get_cluster_verifiers"
+                | "create_task"
+                | "update_task_policy"
+                | "set_node_guidance"
+                | "set_node_routing"
+                | "set_node_dispatch"
+                | "force_release_node"
+                | "resolve_failure_aggregate"
+        ) {
+            let backend = self.config.planner_tools.as_ref().ok_or_else(|| {
+                NativeToolError::Domain(DomainError::ServiceUnavailable(
+                    "native planner tools are not configured".into(),
+                ))
+            })?;
+            return backend
+                .call(session, tool_name, args, now)
+                .await
+                .map_err(NativeToolError::Domain);
         }
         match tool_name {
             "claim_node" => {
