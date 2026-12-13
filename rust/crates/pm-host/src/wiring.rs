@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use axum::Router;
 use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
-    LeaseReclaimer, McpProverRepository, MetricsRepository, NodeWriteRepository, PgOAuthRepository, PgPoolConfig,
-    PgPoolHandle, PgRepositories, PgSystemRepository, PlannerWriteRepository,
+    LeaseReclaimer, McpProverRepository, MetricsRepository, NodeWriteRepository, PgOAuthRepository,
+    PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository, PlannerWriteRepository,
     RuntimeSettingsRepository, SchemaMigrationRepository, VerifierQueueRepository,
     VerifierWorkerRepository,
 };
