@@ -58,7 +58,7 @@ impl InviteAttempts {
     }
 }
 
-async fn read_json_body<T: for<'de> Deserialize<'de>>(
+pub(super) async fn read_json_body<T: for<'de> Deserialize<'de>>(
     request: Request,
     limit: usize,
 ) -> Result<T, ApiError> {
@@ -98,7 +98,7 @@ async fn authorize_member(
     Ok(auth)
 }
 
-async fn authorize_admin(
+pub(super) async fn authorize_admin(
     state: &AppState,
     headers: &HeaderMap,
     now: f64,

@@ -77,8 +77,7 @@ pub enum RouteGroup {
     ProverAgents,
     /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance,settings}`.
     AdminControl,
-    /// Phase 4 opt-in (#416 E): GitHub device flow — `/auth/github/device/*`
-    /// plus the account read segment.
+    /// Phase 4 opt-in (#416 E): GitHub device flow — `/auth/github/device/*`.
     GitHubDevice,
     Metrics,
     Verifiers,
@@ -446,9 +445,13 @@ impl AppState {
         if (is_read
             && matches!(
                 path,
-                "/auth/github/start" | "/auth/github/callback" | "/auth/github/session"
+                "/auth/github/start"
+                    | "/auth/github/callback"
+                    | "/auth/github/session"
+                    | "/auth/github/account"
             ))
-            || (method == axum::http::Method::POST && path == "/auth/github/logout")
+            || (method == axum::http::Method::POST
+                && matches!(path, "/auth/github/logout" | "/auth/github/account"))
         {
             return true;
         }
@@ -517,7 +520,6 @@ impl AppState {
                 "/auth/github/device/start"
                     | "/auth/github/device/poll"
                     | "/auth/github/device/activate"
-                    | "/auth/github/account"
             )
         {
             return true;
@@ -557,7 +559,8 @@ impl AppState {
             if method == axum::http::Method::POST
                 && (matches!(
                     path,
-                    "/api/admin/github/promote-verifier"
+                    "/api/admin/github"
+                        | "/api/admin/github/promote-verifier"
                         | "/api/admin/notices"
                         | "/api/admin/notices/revoke"
                         | "/api/admin/maintenance"
@@ -831,6 +834,10 @@ pub fn build_router(state: AppState) -> Router {
             "/auth/github/logout",
             axum::routing::post(routes::github::logout),
         );
+    app = app.route(
+        "/auth/github/account",
+        axum::routing::get(routes::github::session).post(routes::auth::account),
+    );
     if state.flags.open_registration.is_some() {
         app = app.route(
             "/api/github/join",
@@ -1088,6 +1095,10 @@ pub fn build_router(state: AppState) -> Router {
     }
     if routes.contains(&RouteGroup::AdminControl) {
         app = app
+            .route(
+                "/api/admin/github",
+                axum::routing::post(routes::auth::manage),
+            )
             .route("/api/admin/invites", any(routes::account::admin_invites))
             .route(
                 "/api/admin/invites/{invite_id}/revoke",
@@ -1118,9 +1129,6 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/admin/settings", any(routes::account::admin_settings));
     }
     if routes.contains(&RouteGroup::GitHubDevice) {
-        // Device flow (#416 E): POST-only native routes; every other method
-        // (notably `GET /auth/github/account`) keeps flowing to the Python
-        // Host through the `post_route!` fallback.
         app = app
             .route(
                 "/auth/github/device/start",
@@ -1133,10 +1141,6 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/auth/github/device/activate",
                 post_route!(routes::auth::device_activate),
-            )
-            .route(
-                "/auth/github/account",
-                post_route!(routes::auth::account_read),
             );
     }
 
@@ -4272,15 +4276,24 @@ mod tests {
             }
             Ok(issued)
         }
-        async fn github_account_read(
+        async fn github_account(
             &self,
             _bearer: &str,
+            body: Value,
             _now: f64,
         ) -> Result<GitHubAccountRead, DomainError> {
             if self.account_expired {
                 return Err(DomainError::Forbidden("GitHub session expired".into()));
             }
+            if body != json!({}) {
+                return Err(DomainError::BadRequest(
+                    "GitHub account already bound".into(),
+                ));
+            }
             Ok(GitHubAccountRead {
+                work: pm_domain::empty_github_work(),
+                verifier_history: vec![],
+                verifier_mode: "remote".into(),
                 github_id: 42,
                 login: "octo".into(),
                 member_id: Some("Ada".into()),
@@ -4431,7 +4444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_account_forwards_registration_and_legacy_binding() {
+    async fn device_account_never_forwards_registration_or_legacy_binding() {
         let app = build_router(
             device_flow_state(Arc::new(StubDeviceFlow::ok()))
                 .with_fallback(Some(Arc::new(EchoFallback))),
@@ -4445,13 +4458,8 @@ mod tests {
                 device_post_auth("/auth/github/account", input.clone(), "pm_setup_test"),
             )
             .await;
-            assert_eq!(status, StatusCode::IM_A_TEAPOT);
-            let echo = json(&body);
-            assert_eq!(echo["auth"], "Bearer pm_setup_test");
-            assert_eq!(
-                serde_json::from_str::<Value>(echo["body"].as_str().unwrap()).unwrap(),
-                input
-            );
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(json(&body)["error"], "GitHub account already bound");
         }
         let (status, _, body) = call(
             app,
@@ -4467,7 +4475,7 @@ mod tests {
         let flow = Arc::new(StubDeviceFlow::ok());
         let app = build_router(device_flow_state(flow));
 
-        // A standalone Host cannot approve legacy bindings or revoke web devices.
+        // Setup sessions cannot revoke devices.
         let (status, _, body) = call(
             app.clone(),
             device_post_auth(
@@ -4477,12 +4485,8 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(json(&body)["error"]
-            .as_str()
-            .unwrap()
-            .contains("compatibility Host"));
-
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], "GitHub account already bound");
         // poll without a string device_code fails like the Python string().
         let (status, _, body) = call(
             app.clone(),
@@ -4510,9 +4514,9 @@ mod tests {
                 "{path}"
             );
         }
-        // GET stays with the Python Host (session status lives there).
-        assert!(!on.serves_natively(&axum::http::Method::GET, "/auth/github/account"));
+        assert!(on.serves_natively(&axum::http::Method::GET, "/auth/github/account"));
         let off = state_with(&[RouteGroup::Runtime]);
+        assert!(off.serves_natively(&axum::http::Method::POST, "/auth/github/account"));
         assert!(!off.serves_natively(&axum::http::Method::POST, "/auth/github/device/start"));
         // Unwired service answers 503 instead of pretending to work.
         let app = build_router(state_with(&[RouteGroup::GitHubDevice]));

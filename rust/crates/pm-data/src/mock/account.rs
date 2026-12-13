@@ -4,6 +4,7 @@
 use crate::{AccountAdminRepository, AuthRepository, DataError, SchemaMigrationRepository};
 use async_trait::async_trait;
 use pm_domain::*;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
@@ -54,6 +55,7 @@ pub struct MockAccountState {
     pub invites: BTreeMap<String, MockInviteRow>,
     pub tokens: BTreeMap<String, MockTokenRow>,
     pub worker_trusted: BTreeMap<String, bool>,
+    pub github_policy_enabled: bool,
     pub github_legacy_deadline: Option<f64>,
     pub existing_github_members: BTreeSet<String>,
     pub existing_task_planners: BTreeSet<String>,
@@ -63,6 +65,7 @@ pub struct MockAccountState {
     pub github_members: BTreeMap<i64, GitHubMemberRecord>,
     pub github_devices: BTreeMap<i64, MockGitHubDeviceRow>,
     /// Pending binding requests: `github_id -> member_id` (account read `pending`).
+    pub pending: BTreeMap<i64, (String, serde_json::Value)>,
     pub github_requests: BTreeMap<i64, String>,
     pub github_audit: Vec<GitHubAuditEntry>,
     pub notices: Vec<MockNoticeRow>,
@@ -210,12 +213,313 @@ fn release_github_device_replacement_mem(
 impl AccountAdminRepository for MockAccountRepo {
     async fn join_github(
         &self,
-        _: &pm_domain::GitHubJoinParams,
-        _: &[String],
-    ) -> Result<pm_domain::GitHubMembership, DataError> {
-        Err(DataError::Unavailable(
-            "GitHub registration requires PostgreSQL".into(),
-        ))
+        p: &GitHubJoinParams,
+        reserved: &[String],
+    ) -> Result<GitHubMembership, DataError> {
+        let mut s = self.state.write().unwrap();
+        let session = s
+            .github_sessions
+            .get(&p.session_hash)
+            .filter(|x| x.expires_at > p.now)
+            .ok_or(DataError::InvalidGitHubSession)?
+            .clone();
+        let uid = session.github_id;
+        let current = if let Some(m) = s.github_members.get(&uid) {
+            if p.bind_only || m.member_id != p.member_id {
+                return Err(DataError::Conflict("GitHub account already bound".into()));
+            }
+            if m.roles.is_empty() {
+                return Err(DataError::NotFound("team membership was removed".into()));
+            }
+            m.roles.clone()
+        } else {
+            let taken = |m: &String| m.eq_ignore_ascii_case(&p.member_id);
+            if (!p.bind_only && s.github_requests.contains_key(&uid))
+                || reserved.iter().any(taken)
+                || s.github_members.values().any(|m| taken(&m.member_id))
+                || s.tokens.values().any(|m| taken(&m.record.member_id))
+                || s.github_requests
+                    .iter()
+                    .any(|(id, m)| *id != uid && taken(m))
+                || s.existing_task_planners.iter().any(taken)
+                || s.existing_github_members.iter().any(taken)
+            {
+                return Err(DataError::Conflict(
+                    "member_id is already registered".into(),
+                ));
+            }
+            vec![]
+        };
+        let roles = if p.bind_only {
+            let invite = s
+                .invites
+                .values_mut()
+                .find(|i| {
+                    Some(&i.code_hash) == p.code_hash.as_ref()
+                        && i.record.revoked_at.is_none()
+                        && i.record.expires_at.is_none_or(|t| t > p.now)
+                        && i.record.uses_count < i.record.max_uses
+                })
+                .ok_or_else(|| {
+                    DataError::NotFound("invalid, expired, or exhausted invite code".into())
+                })?;
+            let roles =
+                crate::repo::binding_roles(&invite.record.role, &invite.record.roles, &p.roles)?;
+            invite.record.uses_count += 1;
+            roles
+        } else {
+            extend_member_roles(&current, &p.roles)
+        };
+        let adding = roles.iter().any(|r| r == "planner" && !current.contains(r));
+        if !p.bind_only
+            && roles.iter().any(|r| !current.contains(r))
+            && (adding || !p.open_registration)
+        {
+            let inv = s
+                .invites
+                .values_mut()
+                .find(|i| {
+                    Some(&i.code_hash) == p.code_hash.as_ref()
+                        && i.record.revoked_at.is_none()
+                        && i.record.expires_at.is_none_or(|t| t > p.now)
+                        && i.record.uses_count < i.record.max_uses
+                        && (i.record.role == "planner" || (!adding && i.record.role == "prover"))
+                        && i.record.roles.as_slice() == std::slice::from_ref(&i.record.role)
+                })
+                .ok_or_else(|| {
+                    DataError::NotFound("valid invitation required for requested roles".into())
+                })?;
+            inv.record.uses_count += 1;
+        }
+        if current.is_empty() {
+            s.github_members.insert(
+                uid,
+                GitHubMemberRecord {
+                    github_id: uid,
+                    login: session.login,
+                    member_id: p.member_id.clone(),
+                    roles: roles.clone(),
+                    joined_at: p.now,
+                    legacy_blocked: false,
+                },
+            );
+            s.github_requests.remove(&uid);
+            s.pending.remove(&uid);
+            s.audit(
+                &uid.to_string(),
+                "bind",
+                Some(uid),
+                Some(p.member_id.clone()),
+                p.now,
+            );
+        } else {
+            s.github_members.get_mut(&uid).unwrap().roles = roles.clone();
+        }
+        Ok(GitHubMembership {
+            member_id: p.member_id.clone(),
+            roles,
+        })
+    }
+
+    async fn github_activity(
+        &self,
+        _: &str,
+        _: bool,
+        _: f64,
+        _: f64,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError> {
+        Ok((empty_github_work(), vec![]))
+    }
+
+    async fn request_binding(
+        &self,
+        session: &str,
+        hash: &str,
+        id: &str,
+        members: &LegacyMembers,
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut s = self.state.write().unwrap();
+        let session = s
+            .github_sessions
+            .get(session)
+            .filter(|x| x.expires_at > now)
+            .ok_or(DataError::InvalidGitHubSession)?
+            .clone();
+        let uid = session.github_id;
+        if s.github_legacy_deadline.is_some_and(|d| d <= now) {
+            return Err(DataError::NotFound("legacy migration window closed".into()));
+        }
+        let (member, roles) = s.eligible(hash, members).ok_or_else(|| {
+            DataError::NotFound("an active named non-admin member token is required".into())
+        })?;
+        if s.github_members.contains_key(&uid)
+            || s.github_members
+                .values()
+                .any(|m| m.member_id.eq_ignore_ascii_case(&member))
+        {
+            return Err(DataError::Conflict("member already bound".into()));
+        }
+        s.github_requests.insert(uid, member.clone());
+        let request = json!({
+            "github_id":uid,"member_id":member,"login":session.login,
+            "roles":json!(roles).to_string(),"request_id":id,"requested_at":now
+        });
+        s.pending.insert(uid, (hash.into(), request));
+        s.audit(&uid.to_string(), "request", Some(uid), Some(member), now);
+        Ok(())
+    }
+
+    async fn manage_github(
+        &self,
+        actor: &str,
+        action: GitHubManagement,
+        members: &LegacyMembers,
+        now: f64,
+    ) -> Result<serde_json::Value, DataError> {
+        let mut s = self.state.write().unwrap();
+        let missing = || DataError::NotFound("not found".into());
+        match action {
+            GitHubManagement::List => {}
+            GitHubManagement::Start { session_hash } => {
+                if !s
+                    .github_sessions
+                    .get(&session_hash)
+                    .filter(|r| r.expires_at > now)
+                    .and_then(|r| s.github_members.get(&r.github_id))
+                    .is_some_and(|m| m.member_id == actor && m.roles.iter().any(|r| r == "admin"))
+                {
+                    return Err(DataError::InvalidGitHubSession);
+                }
+                s.github_legacy_deadline.get_or_insert(now + 30. * 86400.);
+                s.audit(actor, "start_migration", None, None, now);
+            }
+            GitHubManagement::Review {
+                uid,
+                request_id,
+                approve,
+            } => {
+                let (hash, row) = s
+                    .pending
+                    .get(&uid)
+                    .filter(|(_, v)| v["request_id"] == request_id)
+                    .ok_or_else(missing)?
+                    .clone();
+                let member = s.github_requests[&uid].clone();
+                if approve {
+                    let denied =
+                        || DataError::NotFound("legacy credential no longer eligible".into());
+                    let (name, roles) = s.eligible(&hash, members).ok_or_else(denied)?;
+                    if s.github_legacy_deadline.is_some_and(|d| d <= now)
+                        || member != name
+                        || row["roles"]
+                            .as_str()
+                            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                            .as_ref()
+                            != Some(&roles)
+                    {
+                        return Err(denied());
+                    }
+                    if s.github_members.contains_key(&uid)
+                        || s.github_members
+                            .values()
+                            .any(|m| m.member_id.eq_ignore_ascii_case(&member))
+                    {
+                        return Err(DataError::Conflict("member already bound".into()));
+                    }
+                    s.github_members.insert(
+                        uid,
+                        GitHubMemberRecord {
+                            github_id: uid,
+                            login: row["login"].as_str().unwrap().into(),
+                            member_id: name,
+                            roles,
+                            joined_at: now,
+                            legacy_blocked: false,
+                        },
+                    );
+                    s.github_requests
+                        .retain(|_, m| !m.eq_ignore_ascii_case(&member));
+                    s.pending.retain(|_, (_, v)| {
+                        !v["member_id"]
+                            .as_str()
+                            .unwrap()
+                            .eq_ignore_ascii_case(&member)
+                    });
+                }
+                s.pending.remove(&uid);
+                s.github_requests.remove(&uid);
+                s.audit(
+                    actor,
+                    if approve { "bind" } else { "reject" },
+                    Some(uid),
+                    Some(member),
+                    now,
+                );
+            }
+            GitHubManagement::Membership { uid, roles } => {
+                let m = s.github_members.get_mut(&uid).ok_or_else(missing)?;
+                let remove = roles.is_none();
+                m.roles = roles.unwrap_or_default();
+                m.legacy_blocked = true;
+                let member = m.member_id.clone();
+                s.github_policy_enabled = true;
+                if remove {
+                    s.github_sessions.retain(|_, r| r.github_id != uid);
+                }
+                for d in s
+                    .github_devices
+                    .values()
+                    .filter(|d| d.github_id == uid)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    release_github_device_replacement_mem(&mut s, uid, &d.name, &d.role);
+                    s.github_devices.remove(&d.id);
+                }
+                for i in s
+                    .prover_instances
+                    .values_mut()
+                    .filter(|i| i.member_id == member)
+                {
+                    i.session_hash = None;
+                    i.issuer_hash = None;
+                }
+                s.audit(
+                    actor,
+                    if remove { "remove" } else { "roles" },
+                    Some(uid),
+                    Some(member),
+                    now,
+                );
+            }
+        }
+        let mut legacy=s.tokens.values().map(|t|json!({
+            "source":"invite","member_id":t.record.member_id,"token_hint":t.record.token_hint,
+            "revoked_at":t.record.revoked_at,"last_used_at":t.record.last_used_at
+        })).collect::<Vec<_>>();
+        legacy.extend(members.values().map(|(name, _)| {
+            json!({
+                "source":"static","member_id":name,"token_hint":"static",
+                "revoked_at":null,"last_used_at":null
+            })
+        }));
+        let members = s
+            .github_members
+            .values()
+            .map(|m| {
+                json!({
+                    "github_id":m.github_id,"login":m.login,"member_id":m.member_id,
+                    "roles":json!(m.roles).to_string(),"joined_at":m.joined_at,
+                    "legacy_blocked":i32::from(m.legacy_blocked)
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "deadline":s.github_legacy_deadline,"legacy":legacy,"members":members,
+            "requests":s.pending.values().map(|(_,v)|v).collect::<Vec<_>>(),
+            "audit":s.github_audit.iter().rev().take(50).collect::<Vec<_>>()
+        }))
     }
 
     async fn set_maintenance(
@@ -903,6 +1207,7 @@ impl AccountAdminRepository for MockAccountRepo {
 
     async fn revoke_github_device(
         &self,
+        session: Option<&str>,
         github_id: i64,
         device_id: i64,
         actor: &str,
@@ -910,6 +1215,19 @@ impl AccountAdminRepository for MockAccountRepo {
         now: f64,
     ) -> Result<(), DataError> {
         let mut state = self.state.write().expect("mock account lock");
+        if let Some(hash) = session {
+            if !state
+                .github_sessions
+                .get(hash)
+                .is_some_and(|s| s.github_id == github_id && s.expires_at > now)
+                || !state
+                    .github_members
+                    .get(&github_id)
+                    .is_some_and(|m| m.member_id == member_id && !m.roles.is_empty())
+            {
+                return Err(DataError::InvalidGitHubSession);
+            }
+        }
         let dev = state
             .github_devices
             .get(&device_id)
@@ -1120,7 +1438,7 @@ impl AuthRepository for MockAccountRepo {
     async fn github_policy(&self) -> Result<GitHubPolicyRecord, DataError> {
         let state = self.state.read().expect("mock account lock");
         Ok(GitHubPolicyRecord {
-            enforced: state.github_legacy_deadline.is_some(),
+            enforced: state.github_policy_enabled || state.github_legacy_deadline.is_some(),
             legacy_deadline: state.github_legacy_deadline,
         })
     }
@@ -1190,5 +1508,37 @@ impl AuthRepository for MockAccountRepo {
                 issuer_hash: i.issuer_hash.clone(),
                 last_seen_at: i.last_seen_at,
             }))
+    }
+}
+
+impl MockAccountState {
+    fn eligible(&self, hash: &str, members: &LegacyMembers) -> Option<(String, Vec<String>)> {
+        let (name, roles) = members.get(hash).cloned().or_else(|| {
+            self.tokens
+                .values()
+                .find(|t| t.token_hash == hash && t.record.revoked_at.is_none())
+                .map(|t| (t.record.member_id.clone(), t.record.roles.clone()))
+        })?;
+        if name.is_empty() {
+            return None;
+        }
+        Some((name, migration_roles(&roles)?))
+    }
+    fn audit(
+        &mut self,
+        actor: &str,
+        action: &str,
+        github_id: Option<i64>,
+        member_id: Option<String>,
+        at: f64,
+    ) {
+        self.github_audit.push(GitHubAuditEntry {
+            id: self.github_audit.len() as i64 + 1,
+            actor: actor.into(),
+            action: action.into(),
+            github_id,
+            member_id,
+            at,
+        });
     }
 }

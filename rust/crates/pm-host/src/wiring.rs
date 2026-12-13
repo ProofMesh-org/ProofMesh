@@ -1354,7 +1354,7 @@ impl<R> HostDeviceFlowService<R> {
 #[async_trait]
 impl<R> DeviceFlowControlService for HostDeviceFlowService<R>
 where
-    R: AccountAdminRepository + AuthRepository + Send + Sync,
+    R: Clone + AccountAdminRepository + AuthRepository + Send + Sync,
 {
     async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
         self.inner.device_start().await
@@ -1374,12 +1374,22 @@ where
     ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
         self.inner.activate_devices(bearer, &devices, now).await
     }
-    async fn github_account_read(
+    async fn manage_github(
+        &self,
+        actor: &str,
+        bearer: &str,
+        body: Value,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        self.inner.manage(actor, bearer, body, now).await
+    }
+    async fn github_account(
         &self,
         bearer: &str,
+        body: Value,
         now: f64,
     ) -> Result<GitHubAccountRead, DomainError> {
-        self.inner.account_read(bearer, now).await
+        self.inner.account(bearer, body, now).await
     }
 }
 
@@ -1396,6 +1406,15 @@ macro_rules! device_flow_disabled {
 
 #[async_trait]
 impl DeviceFlowControlService for DisabledDeviceFlowService {
+    async fn manage_github(
+        &self,
+        _: &str,
+        _: &str,
+        _: Value,
+        _: f64,
+    ) -> Result<Value, DomainError> {
+        device_flow_disabled!()
+    }
     async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
         device_flow_disabled!()
     }
@@ -1414,9 +1433,10 @@ impl DeviceFlowControlService for DisabledDeviceFlowService {
     ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
         device_flow_disabled!()
     }
-    async fn github_account_read(
+    async fn github_account(
         &self,
         _bearer: &str,
+        _body: Value,
         _now: f64,
     ) -> Result<GitHubAccountRead, DomainError> {
         device_flow_disabled!()
@@ -1520,6 +1540,16 @@ pub(crate) async fn build_with_github(
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
+            let legacy = tokens
+                .members
+                .iter()
+                .map(|(token, m)| {
+                    (
+                        pm_service::account::sha256_hex(token),
+                        (m.member_id.clone(), m.roles.clone()),
+                    )
+                })
+                .collect();
             let mut reserved_members = Vec::new();
             let mut static_identities = Vec::new();
             for member in tokens.members.values() {
@@ -1665,10 +1695,10 @@ pub(crate) async fn build_with_github(
                             origin,
                         )?));
                     }
-                    Arc::new(HostDeviceFlowService::new(GitHubDeviceFlowService::new(
-                        repositories.clone(),
-                        client,
-                    )))
+                    Arc::new(HostDeviceFlowService::new(
+                        GitHubDeviceFlowService::new(repositories.clone(), client)
+                            .with_account_config(legacy, config.worker_stale_window.as_secs_f64()),
+                    ))
                 }
                 _ => Arc::new(DisabledDeviceFlowService),
             };

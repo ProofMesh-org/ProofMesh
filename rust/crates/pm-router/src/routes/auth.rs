@@ -1,5 +1,5 @@
 //! Phase 4 GitHub device-flow routes (`/auth/github/device/*` + the account
-//! read segment, #416 E) — ported from the Python `server.py` dispatch
+//! writes, #416 E) — ported from the Python `server.py` dispatch
 //! (`github_account` branch, @c290de4^).
 //!
 //! Wire contract (mirrors the old Host exactly):
@@ -7,15 +7,14 @@
 //! - `POST /auth/github/device/poll`   → 200 `{status}` or `{status:"approved", setup_token, device_token_version:1}`
 //! - `POST /auth/github/device/activate` → **201**; `{"devices":[...]}` answers the
 //!   `issued` map, the single `{"role","name"}` form answers `issued[role]` directly
-//! - `POST /auth/github/account`       → 200 for the empty-object read;
-//!   writes use the compatibility Host or native invitation redemption.
+//! - `POST /auth/github/account`       → 200 account snapshot after each action.
 //!
 //! device/* is anonymous + IP rate-limited (same `InviteAttempts` gate as
 //! `/api/invites/redeem`, old `server.py:1039`); activate/account carry a
 //! bearer. No secret (setup token, device token, GitHub credentials) is ever
 //! logged by these handlers.
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -184,63 +183,41 @@ pub async fn device_activate(State(state): State<AppState>, request: Request) ->
     }
 }
 
-/// Empty object reads the account. Retain the original body and credentials
-/// for client writes that the compatibility Host handles during rollout.
-pub async fn account_read(State(state): State<AppState>, request: Request) -> Response {
-    if !allow_attempt(&state, &request) {
-        return rate_limited();
+fn session_token(req: &Request) -> String {
+    match crate::credentials(req.headers()) {
+        pm_service::auth::Credentials::Bearer(t) => t.to_owned(),
+        _ => String::new(),
     }
-    let bearer = bearer_of(&request);
-    let (parts, stream) = request.into_parts();
-    let bytes = match to_bytes(stream, AUTH_JSON_LIMIT).await {
-        Ok(bytes) => bytes,
-        Err(_) => return ApiError::payload_too_large("payload_too_large").into_response(),
-    };
-    let body = match decode_body(&bytes) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => return ApiError::bad_request("expected JSON object").into_response(),
-        Err(error) => return error.into_response(),
-    };
-    if !body.is_empty() {
-        if let Some(upstream) = state.fallback() {
-            return upstream
-                .forward(Request::from_parts(parts, Body::from(bytes)))
-                .await;
-        }
-        if body.contains_key("token") || body.contains_key("revoke_device") {
-            return ApiError::service_unavailable(
-                "this account action requires the compatibility Host",
-            )
-            .into_response();
-        }
-        let Ok(input) = serde_json::from_value::<pm_domain::GitHubJoinInput>(Value::Object(body))
-        else {
-            return ApiError::bad_request("expected named token or invitation").into_response();
-        };
-        let now = now_seconds();
-        match state.device_flow().github_account_read(&bearer, now).await {
-            Err(e) => return ApiError::from(e).into_response(),
-            Ok(account) if account.member_id.is_some() => {
-                return ApiError::bad_request("GitHub account already bound").into_response()
-            }
-            Ok(_) => {}
-        }
-        // The client selected invitation redemption, even on a deployment
-        // that also offers open registration.
-        if let Err(e) = state
-            .account_service()
-            .join_github(&bearer, input, false, now)
-            .await
-        {
-            return ApiError::from(e).into_response();
-        }
+}
+
+pub async fn account(State(state): State<AppState>, req: Request) -> Result<Response, ApiError> {
+    super::github::same_origin(&state, &req)?;
+    if !allow_attempt(&state, &req) {
+        return Ok(rate_limited());
     }
-    match state
+    let bearer = session_token(&req);
+    let body = super::account::read_json_body(req, 4096).await?;
+    let account = state
         .device_flow()
-        .github_account_read(&bearer, now_seconds())
-        .await
-    {
-        Ok(account) => reply(StatusCode::OK, &account),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+        .github_account(&bearer, body, now_seconds())
+        .await?;
+    Ok(super::json_response(&json!(account)))
+}
+
+pub async fn manage(State(state): State<AppState>, req: Request) -> Result<Response, ApiError> {
+    super::github::same_origin(&state, &req)?;
+    let now = now_seconds();
+    let admin = super::account::authorize_admin(&state, req.headers(), now).await?;
+    let bearer = session_token(&req);
+    let body = super::account::read_json_body(req, 4096).await?;
+    let result = state
+        .device_flow()
+        .manage_github(
+            admin.member_id.as_deref().unwrap_or("host"),
+            &bearer,
+            body,
+            now,
+        )
+        .await?;
+    Ok(super::json_response(&result))
 }

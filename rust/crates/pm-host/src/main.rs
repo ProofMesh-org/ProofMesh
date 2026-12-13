@@ -193,6 +193,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     mod gateway_pg;
+    mod github_account_pg;
     mod oauth_pg;
     mod settings_pg;
     mod toolkit_pg;

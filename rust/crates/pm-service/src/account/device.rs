@@ -15,6 +15,8 @@
 //!   the golden vectors in `tests` below and by `ProofMesh-client/contract/
 //!   device-token-vectors.json`).
 
+#[path = "device_actions.rs"]
+mod actions;
 use super::{base64url_no_pad, sha256_hex, SecretGenerator, SystemSecretGenerator};
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
@@ -358,6 +360,8 @@ impl GitHubDeviceApi for GitHubDeviceHttpClient {
 #[derive(Clone)]
 pub struct GitHubDeviceFlowService<R> {
     repo: R,
+    members: pm_domain::LegacyMembers,
+    stale: f64,
     github: Arc<dyn GitHubDeviceApi>,
     secrets: Arc<dyn SecretGenerator>,
 }
@@ -369,6 +373,8 @@ where
     pub fn new(repo: R, github: Arc<dyn GitHubDeviceApi>) -> Self {
         Self {
             repo,
+            members: Default::default(),
+            stale: 90.,
             github,
             secrets: Arc::new(SystemSecretGenerator),
         }
@@ -552,14 +558,6 @@ where
         Ok(issued)
     }
 
-    /// `POST /auth/github/account` read segment (device-flow subset).
-    ///
-    /// The Python `account()` also serves the web flow's write actions and the
-    /// `work`/`verifier_history`/`verifier_mode` fields; those belong to the
-    /// web-flow cut. The bearer here is a session credential (`pm_setup_` or
-    /// `pm_web_`): `pm_device_` tokens live in `github_devices`, not in
-    /// `github_sessions`, so a device bearer correctly answers
-    /// "GitHub session expired" exactly like Python.
     pub async fn account_read(
         &self,
         bearer: &str,
@@ -595,7 +593,23 @@ where
             .list_github_devices(session.github_id)
             .await
             .map_err(DataError::into_domain)?;
+        let (work, verifier_history) = match &member_id {
+            Some(member) => self
+                .repo
+                .github_activity(
+                    member,
+                    bearer.starts_with(GITHUB_SETUP_TOKEN_PREFIX),
+                    now,
+                    self.stale,
+                )
+                .await
+                .map_err(DataError::into_domain)?,
+            None => (pm_domain::empty_github_work(), vec![]),
+        };
         Ok(GitHubAccountRead {
+            work,
+            verifier_history,
+            verifier_mode: "remote".into(),
             github_id: session.github_id,
             login: session.login,
             member_id,
@@ -1300,6 +1314,102 @@ mod tests {
     // -------------------------------------------------------------------------
     // account read + device identity
     // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn account_revoke_is_web_only_and_scoped_to_the_owner() {
+        use serde_json::json;
+        let repo = prover_repo();
+        let svc = service(repo.clone(), MockGitHubApi::approved());
+        for token in ["pm_web_test", "pm_setup_test"] {
+            seed_session(&repo, token, 42, "octo", 2000.);
+        }
+        repo.create_github_device(42, "desk", "prover", "hash")
+            .await
+            .unwrap();
+        repo.create_github_device(43, "other", "prover", "other")
+            .await
+            .unwrap();
+        for body in [
+            json!({"revoke_device":false}),
+            json!({"revoke_device":1.5}),
+            json!({"revoke_device":1,"token":"x"}),
+        ] {
+            assert!(matches!(
+                svc.account("pm_web_test", body, 100.).await,
+                Err(DomainError::BadRequest(_))
+            ));
+        }
+        let revoke = json!({"revoke_device":1});
+        assert!(svc
+            .account("pm_setup_test", revoke.clone(), 100.)
+            .await
+            .is_err());
+        assert!(matches!(
+            svc.account("pm_web_test", json!({"revoke_device":2}), 100.)
+                .await,
+            Err(DomainError::NotFound(_))
+        ));
+        assert!(svc.device_identity("hash").await.unwrap().is_some());
+        assert!(svc
+            .account("pm_web_test", revoke, 100.)
+            .await
+            .unwrap()
+            .devices
+            .is_empty());
+        assert!(svc.device_identity("hash").await.unwrap().is_none());
+        repo.inspect(|s| {
+            assert_eq!(s.github_audit.len(), 1);
+            assert!(s.github_devices.contains_key(&2));
+        });
+    }
+
+    #[tokio::test]
+    async fn account_migration_rechecks_deadline_and_preserves_failed_request() {
+        use serde_json::json;
+        let repo = MockAccountRepo::new();
+        seed_session(&repo, "pm_setup_test", 42, "octo", 2000.);
+        let svc = service(repo.clone(), MockGitHubApi::approved()).with_account_config(
+            BTreeMap::from([
+                (
+                    sha256_hex("legacy"),
+                    ("Ada".into(), vec!["trusted_verifier".into()]),
+                ),
+                (
+                    sha256_hex("privileged"),
+                    ("Root".into(), vec!["admin".into()]),
+                ),
+            ]),
+            90.,
+        );
+        for token in ["privileged", "unknown"] {
+            assert!(matches!(
+                svc.account("pm_setup_test", json!({"token":token}), 100.)
+                    .await,
+                Err(DomainError::Forbidden(_))
+            ));
+        }
+        let result = svc
+            .account("pm_setup_test", json!({"token":"legacy"}), 100.)
+            .await
+            .unwrap();
+        assert_eq!(result.pending.as_deref(), Some("Ada"));
+        let view = svc.manage("Admin", "", json!({}), 100.).await.unwrap();
+        let request = &view["requests"][0];
+        assert_eq!(request["roles"], r#"["draft_verifier"]"#);
+        assert!(request.get("credential_hash").is_none());
+        repo.seed(|s| s.github_legacy_deadline = Some(101.));
+        let review = |action: &str| json!({"action":action,"github_id":42,"request_id":request["request_id"]});
+        assert!(matches!(
+            svc.manage("Admin", "", review("approve"), 101.).await,
+            Err(DomainError::Forbidden(_))
+        ));
+        assert_eq!(
+            svc.manage("Admin", "", review("reject"), 102.)
+                .await
+                .unwrap()["requests"],
+            json!([])
+        );
+    }
 
     #[tokio::test]
     async fn account_read_returns_session_view() {

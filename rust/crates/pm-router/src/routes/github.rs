@@ -108,14 +108,7 @@ pub async fn session(State(state): State<AppState>, req: Request) -> Result<Resp
 
 pub async fn logout(State(state): State<AppState>, req: Request) -> Result<Response, ApiError> {
     let flow = service(&state)?;
-    let mut origins = req.headers().get_all(header::ORIGIN).iter();
-    let origin = origins.next();
-    if origins.next().is_some()
-        || origin.is_some_and(|h| h != flow.origin())
-        || (origin.is_none() && req.headers().contains_key(header::COOKIE))
-    {
-        return Err(ApiError::forbidden("same-origin request required"));
-    }
+    same_origin(&state, &req)?;
     let bearer = token(&req).map(str::to_owned);
     if !super::auth::read_body_json(req).await?.is_object() {
         return Err(ApiError::bad_request("expected JSON object"));
@@ -129,4 +122,16 @@ pub async fn logout(State(state): State<AppState>, req: Request) -> Result<Respo
         format_github_web_cookie("", 0).parse().unwrap(),
     );
     Ok(r)
+}
+
+pub(super) fn same_origin(state: &AppState, req: &Request) -> Result<(), ApiError> {
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    let origin = origins.next();
+    if origins.next().is_some()
+        || origin.is_some_and(|h| state.web.as_ref().is_none_or(|flow| h != flow.origin()))
+        || (origin.is_none() && req.headers().contains_key(header::COOKIE))
+    {
+        return Err(ApiError::forbidden("same-origin request required"));
+    }
+    Ok(())
 }

@@ -542,6 +542,26 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
         reserved_members: &[String],
         now: f64,
     ) -> Result<GitHubMembership, DomainError> {
+        self.join(
+            secret,
+            input,
+            open_registration,
+            reserved_members,
+            now,
+            false,
+        )
+        .await
+    }
+
+    async fn join(
+        &self,
+        secret: &str,
+        input: GitHubJoinInput,
+        open_registration: bool,
+        reserved_members: &[String],
+        now: f64,
+        bind_only: bool,
+    ) -> Result<GitHubMembership, DomainError> {
         if !secret.starts_with(GITHUB_WEB_TOKEN_PREFIX) && !secret.starts_with("pm_setup_") {
             return Err(DomainError::Unauthorized("GitHub login required".into()));
         }
@@ -553,9 +573,15 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
         }
         // Normalize the requested subset only. The repository checks the grant
         // against the existing membership and invitation in a single transaction.
-        let roles = resolve_redeemed_roles("planner", Some(&input.roles))?.1;
+        let roles = if bind_only {
+            // Account requests are resolved against the actual invitation under lock.
+            input.roles
+        } else {
+            resolve_redeemed_roles("planner", Some(&input.roles))?.1
+        };
         let code = input.code.trim();
         let params = GitHubJoinParams {
+            bind_only,
             session_hash: sha256_hex(secret),
             code_hash: (!code.is_empty()).then(|| sha256_hex(code)),
             open_registration,
@@ -826,7 +852,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         now: f64,
     ) -> Result<(), DomainError> {
         self.repo
-            .revoke_github_device(github_id, device_id, member_id, member_id, now)
+            .revoke_github_device(None, github_id, device_id, member_id, member_id, now)
             .await
             .map_err(DataError::into_domain)
     }

@@ -241,6 +241,9 @@ pub struct GitHubJoinInput {
 }
 
 pub struct GitHubJoinParams {
+    /// Account binding accepts raw requested roles (empty inherits the invitation).
+    /// The join endpoint supplies normalized roles and permits adding grants.
+    pub bind_only: bool,
     pub session_hash: String,
     pub code_hash: Option<String>,
     pub open_registration: bool,
@@ -458,13 +461,49 @@ pub struct IssuedDevice {
     pub role: String,
 }
 
-/// `POST /auth/github/account` read-segment reply for the device flow.
-///
-/// The Python `account()` also reports `work`/`verifier_history`/`verifier_mode`;
-/// those belong to the full account surface of the web-flow cut and are not part
-/// of the device-flow contract consumed by the client installer.
+/// Legacy credentials keyed only by SHA-256 digest.
+pub type LegacyMembers = std::collections::BTreeMap<String, (String, Vec<String>)>;
+
+pub fn migration_roles(roles: &[String]) -> Option<Vec<String>> {
+    let (primary, mut roles) = validate_member_roles(roles, None).ok()?;
+    if primary == "admin" {
+        return None;
+    }
+    for role in &mut roles {
+        if is_verifier_role(role) {
+            *role = "draft_verifier".into()
+        }
+    }
+    roles.sort();
+    Some(roles)
+}
+
+pub fn empty_github_work() -> serde_json::Value {
+    serde_json::json!({"active":{"total":0,"nodes":[]},"solved":{"total":0,"nodes":[]}})
+}
+
+pub enum GitHubManagement {
+    List,
+    Start {
+        session_hash: String,
+    },
+    Review {
+        uid: i64,
+        request_id: String,
+        approve: bool,
+    },
+    Membership {
+        uid: i64,
+        roles: Option<Vec<String>>,
+    },
+}
+
+/// Account snapshot returned after reads and writes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubAccountRead {
+    pub work: serde_json::Value,
+    pub verifier_history: Vec<serde_json::Value>,
+    pub verifier_mode: String,
     pub github_id: i64,
     pub login: String,
     pub member_id: Option<String>,

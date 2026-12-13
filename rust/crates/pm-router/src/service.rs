@@ -667,7 +667,7 @@ impl AccountControlService for UnwiredAccountControlService {
 }
 
 /// Phase 4 GitHub device-flow boundary (`/auth/github/device/*` plus the
-/// account read segment, #416 E).
+/// account and membership actions, #416 E).
 ///
 /// Implemented in the composition root (`pm-host`) over
 /// `pm_service::GitHubDeviceFlowService`; `pm-router` never sees the outbound
@@ -695,10 +695,19 @@ pub trait DeviceFlowControlService: Send + Sync {
     ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
         Err(device_flow_unwired())
     }
-    /// `POST /auth/github/account` read segment (device-flow subset).
-    async fn github_account_read(
+    async fn manage_github(
+        &self,
+        _actor: &str,
+        _bearer: &str,
+        _body: Value,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(device_flow_unwired())
+    }
+    async fn github_account(
         &self,
         _bearer: &str,
+        _body: Value,
         _now: f64,
     ) -> Result<GitHubAccountRead, DomainError> {
         Err(device_flow_unwired())

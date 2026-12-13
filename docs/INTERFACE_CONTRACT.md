@@ -36,7 +36,7 @@
 | POST | `/api/github/join` | GitHub 网页或设备登录会话加入或追加身份，返回 `member_id` 和 `roles` |
 | POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |
 
-> 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine 将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 保持不变。
+> 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine 将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 返回账号详情（见 2.4）。
 
 Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回。配置了兼容服务时，Host 使用当前凭据查询该服务的生效策略。仅当成员和主角色一致时，才透传值为 `true` 的 `planner_configures_exploration`、`allow_planner_adopt` 和 `allow_agent_approve_replan`。由 Rust 接管 MCP 时，原生会话不开放重规划审批，省略 `allow_agent_approve_replan`。查询最多使用剩余请求时间的一半，上限 1 秒。兼容服务不可用或查询超时时省略这些字段。课题归属和写入权限仍由服务端校验。
 
@@ -59,7 +59,7 @@ Host 只允许将已有的 `draft_verifier` 提升为 `trusted_verifier`，返�
 
 ### 2.4 GitHub 网页与设备登录
 
-Rust `pm-host` 原生处理下列四条网页路由，无需 Python fallback 或 `github-device` 路由组。
+Rust `pm-host` 原生处理下列网页和账号路由，无需 Python fallback 或 `github-device` 路由组。
 启用需 PostgreSQL、`PROOFMESH_RUST_GITHUB_LOGIN=1`、`PROOFMESH_GITHUB_CLIENT_ID`、
 `PROOFMESH_GITHUB_CLIENT_SECRET` 和规范 HTTPS `PROOFMESH_ORIGIN`（本地回环可用 HTTP）。
 缺少 origin 时仅禁用网页登录。两种 Cookie 均使用 `Path=/; Secure; HttpOnly; SameSite=Lax`。
@@ -69,8 +69,28 @@ Rust `pm-host` 原生处理下列四条网页路由，无需 Python fallback 或
 - `GET /auth/github/session` 接受网页 Cookie 或显式 Bearer（优先），返回 `{"login":"octo","bound":true}`。未绑定时保留用户名，未登录、过期或成员资格已移除时返回 `{"login":null,"bound":false}`。
 - `POST /auth/github/logout` 接受 `{}`，Cookie 请求要求 Origin 匹配，失败返回 403。成功吊销当前网页会话，清除 Cookie 并返回 `{"ok":true}`。
 
-`/auth/github/`：`start` `callback` `session` `account` `logout`；设备流 `device/start` `device/poll`
-`device/activate`。登录限流 429；cookie 无效 403；登录禁用 404。
+- `GET /auth/github/account` 与 `GET /auth/github/session` 共用会话状态。
+- `POST /auth/github/account` 使用网页 Cookie 或 Bearer（`pm_web_`、`pm_setup_`）。显式 Authorization 优先，失效时不回退到 Cookie。设备令牌不能充当账号会话。
+
+账号和管理 POST 接受最多 4096 字节的 `application/json` 对象。带 Cookie 必须提供唯一且与规范来源相同的 Origin。纯 Bearer 可以省略 Origin，提供时也必须匹配。跨源、会话过期或成员已移除返回 403。非法参数返回 400，超限返回 413，媒体类型不符返回 415。账号和设备流共用邀请限流，超限返回 429。
+
+| 账号请求体 | 行为 |
+| --- | --- |
+| `{}` | 读取当前账号 |
+| `{"code":"…","member_id":"Ada","roles":["prover"]}` | 未绑定账号使用邀请码加入。三个键都必需，`roles: null` 继承邀请角色。重名返回 409，无效或耗尽的邀请返回 403 |
+| `{"token":"…"}` | 未绑定账号在迁移窗口内凭有效的具名非管理员旧令牌申请绑定。验证角色降为 `draft_verifier`，重复申请替换旧申请 |
+| `{"revoke_device":17}` | 仅已绑定网页会话可吊销自己的设备。ID 必须是整数，设备不存在或不属于当前账号返回 404 |
+
+成功均返回 200 和操作后的 `github_id`、`login`、`member_id`、`roles`、`pending`、`devices`、`work`、`verifier_mode`、`verifier_history`。
+`pending` 是待审成员名称或 null。设备仅含 `id/name/role`，按 ID 排序。`work.solved` 和 `work.active` 各含 `total` 与最多 20 个节点。仅 setup 会话可见本人 Worker 历史。
+
+设备流由 `github-device` 路由组提供。先 POST `/auth/github/device/start` 和 `/auth/github/device/poll`，再用一次性 setup Bearer POST `/auth/github/device/activate`。
+单个 `{"name":"desk","role":"prover"}` 返回 201 和 `token/member_id/role`，批量 `{"devices":[…]}` 返回按角色索引的对象。使用新 setup 重登同名同角色设备会轮换令牌，保留设备 ID。轮换和吊销均使旧令牌失效，释放关联 Prover 工作并清除实例会话。
+
+管理员通过 `admin-control` 组的 `POST /api/admin/github` 管理迁移。`{}` 返回 `deadline/legacy/members/requests/audit`，审计按最新优先最多 50 条。写操作返回相同结构。
+`{"action":"start_migration"}` 要求已批准的 GitHub 网页管理员并设置一次性的 30 天窗口。
+`approve`、`reject` 需传 `github_id` 与当前 `request_id`，过期申请编号返回 404，批准时复核凭据和角色。
+`roles` 需传 `github_id` 和 `roles`，`remove` 需传 `github_id`。两者均禁用该成员的旧凭据并撤销设备和实例会话，移除时同时删除 GitHub 会话。
 
 ### 2.5 实例 / Worker HTTP
 - Worker/Verifier：`POST /api/verifiers/*`；`GET /api/verifiers/admission`；`POST /api/verifiers/heartbeat`、

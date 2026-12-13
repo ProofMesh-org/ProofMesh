@@ -496,6 +496,7 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
     let db = pool.pool();
     sqlx::query("INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES ('join-one',9001,'join-demo',5000),('join-two',9001,'join-demo',5000),('other',9002,'other',5000)").execute(db).await.unwrap();
     let mut join = GitHubJoinParams {
+        bind_only: false,
         session_hash: "join-one".into(),
         code_hash: None,
         open_registration: true,
@@ -552,6 +553,7 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
     .unwrap();
     join.code_hash = Some("synthetic-join-code".into());
     let other = GitHubJoinParams {
+        bind_only: false,
         session_hash: "join-two".into(),
         code_hash: join.code_hash.clone(),
         open_registration: true,
