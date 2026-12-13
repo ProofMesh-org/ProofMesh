@@ -5,7 +5,7 @@ use crate::repo::{
     is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
     is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
 };
-use crate::{DataError, McpReadRepository, NodeWriteRepository};
+use crate::{DataError, McpProverRepository, McpReadRepository, NodeWriteRepository};
 use async_trait::async_trait;
 use pm_domain::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +34,9 @@ pub struct MockProofTask {
     pub merged_source: Option<String>,
     pub merge_error: Option<String>,
 }
+
+#[async_trait]
+impl McpProverRepository for MockNodeWriteRepo {}
 
 impl Default for MockProofTask {
     fn default() -> Self {

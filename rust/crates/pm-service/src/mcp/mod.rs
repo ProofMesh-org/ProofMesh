@@ -2,6 +2,7 @@
 //! (`pm-service::mcp`, strictly zero SQL / zero HTTP).
 
 pub mod catalog;
+mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
 pub mod toolkit;
@@ -22,7 +23,7 @@ use crate::workbench::{
     failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly, ImportEvidence,
     ImportReadiness,
 };
-use pm_data::{DataError, NodeWriteRepository};
+use pm_data::{DataError, McpProverRepository, NodeWriteRepository};
 use pm_domain::{
     clean_planner_text, ChildNodeSpec, ClaimNextNodeRequest, ClaimNodeRequest,
     CommitDecompositionRequest, DomainError, EnqueueVerificationJobRequest, ListNotesQuery,
@@ -1772,7 +1773,7 @@ fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
     Ok(out)
 }
 
-impl<R: NodeWriteRepository> McpService<R> {
+impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     /// Enqueue a verification job through the HTTP REST endpoint
     /// (`POST /api/verification-jobs`), sharing exact validation and authorization
     /// with the MCP `verify_draft` / `submit_proof` tools.
@@ -2065,7 +2066,7 @@ impl<R: NodeWriteRepository> McpService<R> {
             .map(|name| {
                 json!({
                     "name": name,
-                    "inputSchema": {"type": "object"},
+                    "inputSchema": prover_tools::input_schema(name),
                 })
             })
             .collect();
@@ -2186,6 +2187,9 @@ impl<R: NodeWriteRepository> McpService<R> {
         args: &Value,
         now: f64,
     ) -> Result<Value, NativeToolError> {
+        if let Some(result) = prover_tools::execute(self, session, tool_name, args, now).await? {
+            return Ok(result);
+        }
         match tool_name {
             "claim_node" => {
                 let node_id = required_str(args, "node_id")?;

@@ -23,7 +23,7 @@ pub use goldbach::{
     GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
 };
 pub use metrics::MetricsRepository;
-pub use nodes::{McpReadRepository, NodeWriteRepository};
+pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use patrol::PatrolRepository;
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;

@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use axum::Router;
 use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
-    LeaseReclaimer, MetricsRepository, NodeWriteRepository, PgOAuthRepository, PgPoolConfig,
+    LeaseReclaimer, McpProverRepository, MetricsRepository, NodeWriteRepository, PgOAuthRepository, PgPoolConfig,
     PgPoolHandle, PgRepositories, PgSystemRepository, PlannerWriteRepository,
     RuntimeSettingsRepository, SchemaMigrationRepository, VerifierQueueRepository,
     VerifierWorkerRepository,
@@ -572,7 +572,7 @@ impl<A, N, S> McpControlService for HostMcpService<A, N, S>
 where
     S: RuntimeSettingsRepository + 'static,
     A: AuthRepository + Send + Sync + 'static,
-    N: NodeWriteRepository + Send + Sync + 'static,
+    N: NodeWriteRepository + McpProverRepository + Send + Sync + 'static,
 {
     async fn authenticate_mcp(
         &self,

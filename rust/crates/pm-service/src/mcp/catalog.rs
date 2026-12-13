@@ -135,6 +135,16 @@ pub const COLD_FALLBACK_TOOLS: &[&str] = &[
 /// guards, and axiom auditing are wired upstream of `NodeWriteRepository::commit_decomposition`.
 /// The native commit primitives remain testable via explicit `McpRoutingPolicy::new(...)` opt-in.
 pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
+    "get_decomposition_guide",
+    "get_model_tiers",
+    "list_failure_history",
+    "list_global_notices",
+    "acknowledge_global_notice",
+    "publish_global_notice",
+    "revoke_global_notice",
+    "propose_replan",
+    "list_replan_proposals",
+    "review_replan_proposal",
     "claim_node",
     "claim_next_node",
     "renew_lease",
