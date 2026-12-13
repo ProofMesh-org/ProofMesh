@@ -127,8 +127,8 @@ def switch(link, target):
     os.replace(pending, link)
 
 
-def fetch(url):
-    with urlopen(url, timeout=5) as response:
+def fetch(url, *, timeout=5):
+    with urlopen(url, timeout=timeout) as response:
         if response.url != url:
             raise ValueError("unexpected redirect")
         return response.read()
@@ -156,10 +156,10 @@ def check_mcp(target):
 def check_cluster(origin):
     url = origin + "/api/cluster/live?public=1"
     try:
-        body = fetch(url)
+        body = fetch(url, timeout=30)
     except TimeoutError:
-        # A cold public snapshot can outlast one read. Keep the same deadline on retry.
-        body = fetch(url)
+        # A cold snapshot can exceed the short deadline used for static files.
+        body = fetch(url, timeout=30)
     json.loads(body)
 
 

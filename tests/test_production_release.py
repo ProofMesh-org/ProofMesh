@@ -25,7 +25,8 @@ def test_cluster_gate_retries_only_one_timeout(monkeypatch):
     origin = "https://host.test"
     replies = iter([TimeoutError(), b"{}", TimeoutError(), TimeoutError(), b"invalid"])
 
-    def fetch(url):
+    def fetch(url, *, timeout):
+        assert timeout == 30
         assert url == origin + "/api/cluster/live?public=1"
         result = next(replies)
         if isinstance(result, TimeoutError):
