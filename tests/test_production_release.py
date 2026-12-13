@@ -20,6 +20,26 @@ ROOT = Path(__file__).resolve().parents[1]
 linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux forced SSH command")
 
 
+@linux
+def test_cluster_gate_retries_only_one_timeout(monkeypatch):
+    origin = "https://host.test"
+    replies = iter([TimeoutError(), b"{}", TimeoutError(), TimeoutError(), b"invalid"])
+
+    def fetch(url):
+        assert url == origin + "/api/cluster/live?public=1"
+        result = next(replies)
+        if isinstance(result, TimeoutError):
+            raise result
+        return result
+
+    monkeypatch.setattr(receive, "fetch", fetch)
+    receive.check_cluster(origin)
+    with pytest.raises(TimeoutError):
+        receive.check_cluster(origin)
+    with pytest.raises(json.JSONDecodeError):
+        receive.check_cluster(origin)
+
+
 def test_production_contract():
     pins = plan.plan(ROOT)
     assert pins["image"].endswith((ROOT / "deploy/verifier/release-tag").read_text().strip())

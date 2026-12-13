@@ -153,6 +153,16 @@ def check_mcp(target):
         raise RuntimeError("public MCP did not expose the participant contract")
 
 
+def check_cluster(origin):
+    url = origin + "/api/cluster/live?public=1"
+    try:
+        body = fetch(url)
+    except TimeoutError:
+        # A cold public snapshot can outlast one read. Keep the same deadline on retry.
+        body = fetch(url)
+    json.loads(body)
+
+
 def verify(component, target):
     if component == "host":
         pid = subprocess.check_output(
@@ -165,7 +175,7 @@ def verify(component, target):
             runtime = json.loads(fetch(origin + "/api/runtime"))
             if runtime["version"] != read(target / "release.json")["version"]:
                 raise RuntimeError("wrong runtime version")
-            json.loads(fetch(origin + "/api/cluster/live?public=1"))
+            check_cluster(origin)
         # Device registration capability, without creating accounts or leases.
         json.loads(fetch(PUBLIC + "/api/github/join"))
         check_mcp(target)
