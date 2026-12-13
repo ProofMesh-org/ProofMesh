@@ -222,6 +222,23 @@ async fn policy(db: &mut PgConnection, now: f64) -> Result<SchedulePolicyRecord,
     let latest = optional(db, sqlx::query(LATEST_GENERATION).bind(now)).await?;
     Ok(schedule(latest.as_ref(), now))
 }
+async fn snapshot(
+    db: &mut PgConnection,
+    now: f64,
+    window: f64,
+) -> Result<ClusterLiveRaw, DataError> {
+    Ok(ClusterLiveRaw {
+        usage: usage(db, now).await?,
+        maintenance: maintenance(db).await?,
+        schedule: policy(db, now).await?,
+        tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
+        totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
+        recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
+        recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
+        ..presence(db, now, window).await?
+    })
+}
+
 async fn presence(
     db: &mut PgConnection,
     now: f64,
@@ -237,23 +254,6 @@ async fn presence(
         active_leases: list(db, sqlx::query(ACTIVE_LEASES).bind(now)).await?,
         verifiers: list(db, sqlx::query(VERIFIERS)).await?,
         ..Default::default()
-    })
-}
-
-async fn snapshot(
-    db: &mut PgConnection,
-    now: f64,
-    window: f64,
-) -> Result<ClusterLiveRaw, DataError> {
-    Ok(ClusterLiveRaw {
-        usage: usage(db, now).await?,
-        maintenance: maintenance(db).await?,
-        schedule: policy(db, now).await?,
-        tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
-        totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
-        recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
-        recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
-        ..presence(db, now, window).await?
     })
 }
 
