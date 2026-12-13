@@ -193,17 +193,57 @@ where
                     .list_task_nodes(task_id, now)
                     .await
                     .map_err(pm_data::DataError::into_domain)?;
+                if let Some(target_node_id) = node_filter.as_deref() {
+                    if since_change.is_some() || offset != 0 {
+                        return Err(DomainError::BadRequest(
+                            "node_id cannot be combined with a paging cursor".into(),
+                        ));
+                    }
+                    let node = all_nodes
+                        .into_iter()
+                        .find(|node| node.node_id == target_node_id)
+                        .ok_or_else(|| DomainError::NotFound(target_node_id.into()))?;
+                    return Ok(json!({
+                        "task": task,
+                        "node": node,
+                    }));
+                }
+                let mut counts = std::collections::BTreeMap::<String, usize>::new();
+                let mut active_parents = std::collections::BTreeSet::<String>::new();
+                for node in &all_nodes {
+                    *counts.entry(node.status.clone()).or_insert(0) += 1;
+                    if node.status != "PRUNED" {
+                        if let Some(parent) = &node.parent_node_id {
+                            active_parents.insert(parent.clone());
+                        }
+                    }
+                }
+                let catalogue_paused = task.tags.iter().any(|t| t == "goldbach:catalogue-paused");
+                let open_dispatchable =
+                    if task.status == "ACTIVE" && task.dispatch_enabled && !catalogue_paused {
+                        all_nodes
+                            .iter()
+                            .filter(|node| {
+                                node.status == "OPEN"
+                                    && !node.dispatch_paused
+                                    && !active_parents.contains(&node.node_id)
+                            })
+                            .count()
+                    } else {
+                        0
+                    };
+                counts.insert("OPEN".into(), open_dispatchable);
+                let paused_count = all_nodes
+                    .iter()
+                    .filter(|node| node.dispatch_paused && node.status != "PRUNED")
+                    .count();
                 let total_nodes = all_nodes.len();
-                let mut nodes: Vec<_> = all_nodes
-                    .into_iter()
-                    .filter(|node| node_filter.as_deref().is_none_or(|id| node.node_id == id))
-                    .collect();
                 let start = offset as usize;
-                let end = start.saturating_add(limit as usize).min(nodes.len());
-                nodes = if start >= end {
+                let end = start.saturating_add(limit as usize).min(total_nodes);
+                let nodes = if start >= end {
                     Vec::new()
                 } else {
-                    nodes[start..end].to_vec()
+                    all_nodes[start..end].to_vec()
                 };
                 let failure_history = self
                     .repo
@@ -212,16 +252,11 @@ where
                     .map_err(pm_data::DataError::into_domain)?;
                 Ok(json!({
                     "task": task,
-                    "counts": {
-                        "nodes": nodes.len(),
-                        "open": nodes.iter().filter(|n| n.status == "OPEN").count(),
-                        "leased": nodes.iter().filter(|n| n.status == "LEASED").count(),
-                        "verified": nodes.iter().filter(|n| n.status == "VERIFIED").count(),
-                    },
-                    "paused_count": nodes.iter().filter(|n| n.dispatch_paused).count(),
-                        "nodes": nodes,
-                        "change_cursor": since_change.unwrap_or(0),
-                        "next_offset": if end < total_nodes { Some(offset + limit) } else { None::<i64> },
+                    "counts": counts,
+                    "paused_count": paused_count,
+                    "nodes": nodes,
+                    "change_cursor": since_change.unwrap_or(0),
+                    "next_offset": if end < total_nodes { Some(offset + limit) } else { None::<i64> },
                     "failure_history": failure_history,
                     "policy": "Pages observe current state and are not a frozen snapshot.",
                 }))
