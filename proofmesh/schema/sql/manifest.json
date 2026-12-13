@@ -130,6 +130,12 @@
       "name": "patrol-candidates",
       "sql": "migrations/0010-patrol-candidates.sql",
       "checksum": "d7e4784e8fe205bc6b46ea5245bde0ca8b804c97b59b18db212b5fab278ba37d"
+    },
+    {
+      "version": 11,
+      "name": "mcp-oauth",
+      "sql": "migrations/0011-mcp-oauth.sql",
+      "checksum": "696e32cc8bf383e6e8c66fc52e86e872750019016dfbd9c6ba7276c3360ba3b4"
     }
   ]
 }

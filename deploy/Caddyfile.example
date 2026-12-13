@@ -32,7 +32,7 @@
         respond /metrics 404
         # The default matches pm-host.env.example. Override this address in the
         # Caddy environment to switch all Engine routes together.
-        @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
+        @engine path /api/* /mcp /oauth/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server /auth/github/start /auth/github/callback /auth/github/session /auth/github/device/* /auth/github/logout
         handle @engine {
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }

@@ -15,6 +15,7 @@ pub(crate) mod inventory;
 pub mod migrate;
 pub mod mock;
 pub mod notify;
+pub mod oauth;
 pub mod pool;
 mod quorum;
 pub mod reclaim;
@@ -30,6 +31,7 @@ pub use mock::{
     MockQueueRepo, MockRepo, MockVerifierRepo,
 };
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
+pub use oauth::*;
 pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;

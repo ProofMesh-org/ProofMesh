@@ -12,9 +12,10 @@ use async_trait::async_trait;
 use axum::Router;
 use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
-    LeaseReclaimer, MetricsRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories, PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
-    SchemaMigrationRepository, VerifierQueueRepository, VerifierWorkerRepository,
+    LeaseReclaimer, MetricsRepository, NodeWriteRepository, PgOAuthRepository, PgPoolConfig,
+    PgPoolHandle, PgRepositories, PgSystemRepository, PlannerWriteRepository,
+    RuntimeSettingsRepository, SchemaMigrationRepository, VerifierQueueRepository,
+    VerifierWorkerRepository,
 };
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
@@ -44,6 +45,7 @@ use pm_service::live::LiveSnapshot;
 use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession};
+use pm_service::oauth::OAuthManager;
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubDeviceFlowService, GitHubDeviceHttpClient,
     InviteTokenService, McpService, PlannerWriteService, ProverInstanceService,
@@ -1430,6 +1432,7 @@ struct WiredServices {
     planner: Option<Arc<dyn PlannerControlService>>,
     settings: Option<Arc<dyn SettingsControlService>>,
     background: BackgroundTasks,
+    oauth: Arc<OAuthManager>,
 }
 
 pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> {
@@ -1593,7 +1596,11 @@ pub async fn build_host_runtime(
                 verifier_svc = verifier_svc.with_selfcheck_baseline(&baseline_policy)?;
             }
             let verifier_svc = Arc::new(verifier_svc);
-            let auth_svc = Arc::new(AuthService::new(repositories.clone(), tokens));
+            let oauth = Arc::new(OAuthManager::with_repository(Arc::new(
+                PgOAuthRepository::new(pool.clone()),
+            )));
+            let auth_svc =
+                Arc::new(AuthService::new(repositories.clone(), tokens).with_oauth(oauth.clone()));
             let control = Arc::new(HostVerifierService::new(
                 auth_svc.clone(),
                 verifier_svc,
@@ -1670,6 +1677,7 @@ pub async fn build_host_runtime(
                 planner: Some(planner),
                 settings: Some(host_settings),
                 background,
+                oauth,
             }
         }
         None if config.allow_unwired => WiredServices {
@@ -1682,6 +1690,7 @@ pub async fn build_host_runtime(
             planner: None,
             settings: None,
             background: BackgroundTasks::empty(),
+            oauth: Arc::new(OAuthManager::new()),
         },
         None => {
             return Err(
@@ -1700,6 +1709,7 @@ pub async fn build_host_runtime(
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
+        .with_oauth(wired.oauth)
         .with_telemetry(router_telemetry)
         .with_fallback(fallback)
         .with_routes(config.routes.clone())

@@ -14,7 +14,7 @@ async fn rust_worker_inventory_http_pg16() {
     with_schema(check_inventory).await;
 }
 
-async fn with_schema<F: std::future::Future<Output = ()> + 'static>(
+pub(super) async fn with_schema<F: std::future::Future<Output = ()> + 'static>(
     check: fn(HostConfig, PgPoolConfig) -> F,
 ) {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
@@ -62,7 +62,7 @@ async fn with_schema<F: std::future::Future<Output = ()> + 'static>(
     result.unwrap();
 }
 
-async fn migrated_pool(fixture_config: PgPoolConfig) -> PgPoolHandle {
+pub(super) async fn migrated_pool(fixture_config: PgPoolConfig) -> PgPoolHandle {
     let pool = PgPoolHandle::connect(&fixture_config).await.unwrap();
     pm_data::apply_schema_migrations(
         &pool,

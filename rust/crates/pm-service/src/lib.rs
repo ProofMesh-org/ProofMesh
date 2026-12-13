@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod goldbach;
 pub mod live;
 pub mod mcp;
+pub mod oauth;
 pub mod patrol;
 pub mod planner;
 pub mod verifier;

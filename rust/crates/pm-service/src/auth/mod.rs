@@ -1,4 +1,5 @@
 //! Read-only credential resolution. Transport adapters select the route before authorization.
+use crate::oauth::OAuthManager;
 use pm_data::{AuthRepository, DataError};
 use pm_domain::{
     CheckpointEvent, CheckpointOutcome, DomainError, GitHubMemberRecord, GitHubPolicyRecord,
@@ -7,6 +8,7 @@ use pm_domain::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub const VERIFIER_ROLES: &[&str] = &["verifier", "draft_verifier", "trusted_verifier"];
 
@@ -210,6 +212,7 @@ pub struct AuthService<R> {
     github_enforced: bool,
     host_hash: Option<String>,
     members: BTreeMap<String, StaticMember>,
+    oauth: Arc<OAuthManager>,
 }
 impl<R: AuthRepository> AuthService<R> {
     pub fn new(repo: R, config: StaticTokenConfig) -> Self {
@@ -228,7 +231,13 @@ impl<R: AuthRepository> AuthService<R> {
                 .filter(|(s, _)| !s.is_empty())
                 .map(|(s, m)| (digest(&s), m))
                 .collect(),
+            oauth: Arc::new(OAuthManager::new()),
         }
+    }
+
+    pub fn with_oauth(mut self, oauth: Arc<OAuthManager>) -> Self {
+        self.oauth = oauth;
+        self
     }
 
     fn static_identity(&self, hash: &str) -> Result<Option<AuthContext>, DomainError> {
@@ -425,7 +434,29 @@ impl<R: AuthRepository> AuthService<R> {
         credentials: Credentials<'_>,
         now: f64,
     ) -> Result<AuthContext, DomainError> {
-        let ctx = self.resolve_identity(credentials, now).await?;
+        let ctx = match credentials {
+            Credentials::Bearer(secret) if secret.starts_with("pmo_") => {
+                let (member_id, granted) = self.oauth.access(secret, now).await?;
+                let member = self
+                    .repo
+                    .github_member(&member_id)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .ok_or_else(unauthorized)?;
+                let roles: Vec<_> = member
+                    .roles
+                    .into_iter()
+                    .filter(|r| granted.contains(r))
+                    .collect();
+                if roles.is_empty() {
+                    return Err(DomainError::Forbidden(
+                        "OAuth grant no longer permits any current role".into(),
+                    ));
+                }
+                identity(Some(member_id), &roles)?
+            }
+            _ => self.resolve_identity(credentials, now).await?,
+        };
         if !ctx.authenticated() {
             return Err(unauthorized());
         }

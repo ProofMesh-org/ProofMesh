@@ -264,7 +264,20 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             }
             return crate::fallback::proxy(State(state), request).await;
         }
-        Err(err) => return ApiError::from(err).into_response(),
+        Err(err) => {
+            let mut response = ApiError::from(err).into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                let origin = super::oauth::origin(&request);
+                if let Ok(value) = HeaderValue::from_str(&format!(
+                    "Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource\""
+                )) {
+                    response
+                        .headers_mut()
+                        .insert(header::WWW_AUTHENTICATE, value);
+                }
+            }
+            return response;
+        }
     };
 
     if let Err(err) = check_json_content_type(request.headers()) {

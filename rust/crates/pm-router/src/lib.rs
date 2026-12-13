@@ -25,6 +25,7 @@ pub use extract::{
 };
 pub use fallback::{proxy, FallbackHandler};
 pub use middleware::RouterTelemetry;
+pub use pm_service::oauth::OAuthManager;
 pub use routes::endpoint_directory;
 pub use service::{
     AccountControlService, DeviceFlowControlService, McpAuthOutcome, McpControlService,
@@ -224,6 +225,7 @@ pub struct AppState {
     flags: RuntimeFlags,
     host_started_at: Option<f64>,
     online_window_seconds: f64,
+    oauth: Arc<OAuthManager>,
 }
 
 impl AppState {
@@ -253,6 +255,7 @@ impl AppState {
             flags: RuntimeFlags::default(),
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
+            oauth: Arc::new(OAuthManager::new()),
         }
     }
 
@@ -295,6 +298,10 @@ impl AppState {
     /// Wires the Phase 3 MCP JSON-RPC 2.0 and verification-job service.
     pub fn with_mcp_service(mut self, mcp: Option<Arc<dyn McpControlService>>) -> Self {
         self.mcp = mcp;
+        self
+    }
+    pub fn with_oauth(mut self, oauth: Arc<OAuthManager>) -> Self {
+        self.oauth = oauth;
         self
     }
 
@@ -387,6 +394,9 @@ impl AppState {
 
     pub fn mcp(&self) -> Option<&dyn McpControlService> {
         self.mcp.as_deref()
+    }
+    pub fn oauth(&self) -> &OAuthManager {
+        self.oauth.as_ref()
     }
 
     pub fn planner(&self) -> Option<&dyn PlannerControlService> {
@@ -604,10 +614,39 @@ fn is_mcp_native_route(method: &axum::http::Method, path: &str) -> bool {
     if path == "/mcp" {
         return is_read || method == axum::http::Method::POST;
     }
+    if is_read
+        && matches!(
+            path,
+            "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-protected-resource/mcp"
+                | "/.well-known/oauth-authorization-server"
+        )
+    {
+        return true;
+    }
+    if method == axum::http::Method::POST
+        && matches!(
+            path,
+            "/oauth/register" | "/oauth/authorize" | "/oauth/token" | "/oauth/revoke"
+        )
+    {
+        return true;
+    }
+    if is_read && path == "/oauth/authorize" {
+        return true;
+    }
     if method == axum::http::Method::POST && path == "/api/verification-jobs" {
         return true;
     }
     if is_read && path == "/api/toolkit/search" {
+        return true;
+    }
+    if is_read && path == "/api/me/oauth-tokens" {
+        return true;
+    }
+    if method == axum::http::Method::DELETE
+        && is_single_segment_suffix(path, "/api/me/oauth-tokens/")
+    {
         return true;
     }
     is_read && is_single_segment_suffix(path, "/api/verification-jobs/")
@@ -895,6 +934,36 @@ pub fn build_router(state: AppState) -> Router {
         app = app
             .route("/mcp", any(routes::mcp::mcp_handler))
             .route(
+                "/.well-known/oauth-protected-resource",
+                axum::routing::get(routes::oauth::protected_resource),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                axum::routing::get(routes::oauth::protected_resource),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                axum::routing::get(routes::oauth::authorization_server),
+            )
+            .route(
+                "/oauth/register",
+                axum::routing::post(routes::oauth::register),
+            )
+            .route(
+                "/oauth/authorize",
+                axum::routing::get(routes::oauth::authorize).post(routes::oauth::authorize_post),
+            )
+            .route("/oauth/token", axum::routing::post(routes::oauth::token))
+            .route("/oauth/revoke", axum::routing::post(routes::oauth::revoke))
+            .route(
+                "/api/me/oauth-tokens",
+                axum::routing::get(routes::oauth::list_tokens),
+            )
+            .route(
+                "/api/me/oauth-tokens/{id}",
+                axum::routing::delete(routes::oauth::delete_token),
+            )
+            .route(
                 "/api/verification-jobs",
                 post_route!(routes::mcp::enqueue_verification_job),
             )
@@ -1048,6 +1117,7 @@ pub fn build_router(state: AppState) -> Router {
 
 #[cfg(test)]
 mod tests {
+    mod oauth;
     use super::*;
     use axum::body::Body;
     use axum::http::{header, HeaderMap, Request, StatusCode};
