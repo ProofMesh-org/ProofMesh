@@ -55,6 +55,9 @@ fn read_request(
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let path = line.split_whitespace().nth(1).unwrap().to_owned();
+    if path.starts_with("/api/verifiers/admission?") {
+        assert!(line.starts_with("GET "));
+    }
     let mut len = 0;
     loop {
         line.clear();
@@ -600,5 +603,52 @@ fn probe_rejects_conflicting_modes_before_io() {
         assert_eq!(out.status.code(), Some(2));
         assert!(out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("fixture-token"));
+    }
+}
+
+#[test]
+fn admission_get_reports_framing_json_and_status_failures_without_replay() {
+    use pm_worker::Error;
+    use serde_json::json;
+    let transport = json!({"ok":false,"error":Error::Transport.to_string()});
+    let invalid = json!({"ok":false,"error":Error::InvalidReply.to_string()});
+    let forbidden = json!({"ok":false,"http_status":403});
+    for (response, expected) in [
+        ("invalid status from temporary proxy\r\n", transport.clone()),
+        ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 51\r\n\r\n{\"member_id\":\"valid-prefix\"}", transport.clone()),
+        ("HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{", transport),
+        ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n{", invalid),
+        ("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", forbidden),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                Command::new(worker_binary())
+                    .env_clear()
+                    .env("PROOFMESH_TOKEN", "probe-token")
+                    .args(["--probe-host", "--worker-id", "fixture", "--url", &base])
+                    .output().unwrap()
+            });
+            let (path, _, conn) = read(&listener);
+            assert_eq!(path, "/api/verifiers/heartbeat");
+            reply(conn, 200, json!({"ok":true}));
+            let (path, body, mut conn) = read(&listener);
+            assert_eq!(path, "/api/verifiers/admission?worker_id=fixture&tier=basic");
+            assert!(body.is_null());
+            conn.write_all(response.as_bytes()).unwrap();
+            drop(conn);
+            let (path, _, conn) = read(&listener);
+            assert_eq!(path, "/api/verifiers/jobs/claim");
+            reply(conn, 200, json!({"job":null}));
+            let output = client.join().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["steps"]["admission"], expected, "{response:?}");
+            assert_eq!(report["steps"]["claim"]["ok"], true);
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        });
     }
 }

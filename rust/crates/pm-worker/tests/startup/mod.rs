@@ -152,6 +152,22 @@ fn personal_token_file_and_url_validation() {
     ] {
         reject(node.command().args(["--personal", "--url", &url]));
     }
+    let untrusted = "https://fixture-user:fixture-pass@host.example:8443/api?job=1";
+    reject(
+        node.command()
+            .arg("--personal")
+            .env("PROOFMESH_URL", untrusted),
+    );
+    let output = node
+        .command()
+        .args(["--personal", "--print-command", "--url", untrusted])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.starts_with("Usage: pm-worker"));
+    assert!(!error.contains("fixture-user") && !error.contains("fixture-pass"));
     let alias = node.root.path().join("alias");
     symlink(&node.token, &alias).unwrap();
     reject(
@@ -223,6 +239,10 @@ fn personal_bundle_argv_replays_with_explicit_host_and_token_file() {
     let bundle: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let argv = bundle["argv"].as_array().unwrap();
     assert_eq!(argv[0], "{artifact}");
+    assert!(argv
+        .iter()
+        .all(|arg| !arg.as_str().unwrap().contains(['\r', '\n'])));
+    assert!(argv.windows(2).any(|pair| pair == ["--backend", "lean"]));
     assert_eq!(
         bundle["runtime"],
         json!({"backend":"lean","tier":"basic","only_own":true,"kinds":["L1"],"classes":["SHORT"]})
@@ -263,6 +283,14 @@ fn node_cli_rejects_conflicting_options_and_unsupported_work() {
             &["--reserve-short-slot"],
             &["--build"],
             &["--preset", "ops"],
+            &["--preset", "node"],
+            &["--preset", "cluster"],
+            &["--no-build"],
+            &["--no-bu"],
+            &["--reserve-sho"],
+            &["--no-re"],
+            &["--max-conc", "3"],
+            &["--max-concurrency=2"],
             &["--worker-id", "fixture", "--worker-id", "other"],
             &["--url", "--once"],
             &["--token-file", ""],

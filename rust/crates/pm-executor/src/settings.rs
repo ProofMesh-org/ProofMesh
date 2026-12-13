@@ -165,6 +165,49 @@ mod tests {
         assert!(ops.with_preset("cluster").is_none());
     }
     #[test]
+    fn worker_presets_fill_only_unset_options() {
+        let node = Options {
+            max_concurrency: Some(1),
+            reserve_short_slot: Some(false),
+            build: Some(false),
+            admission: false,
+        };
+        let ops = Options {
+            max_concurrency: None,
+            reserve_short_slot: Some(true),
+            build: Some(true),
+            admission: false,
+        };
+        for (name, defaults) in [("node", node), ("ops", ops)] {
+            assert_eq!(Options::default().with_preset(name), Some(defaults));
+            for build in [None, Some(false), Some(true)] {
+                for reserve_short_slot in [None, Some(false), Some(true)] {
+                    for max_concurrency in [None, Some(3)] {
+                        let stated = Options {
+                            build,
+                            reserve_short_slot,
+                            max_concurrency,
+                            admission: true,
+                        };
+                        let expected = Options {
+                            build: build.or(defaults.build),
+                            reserve_short_slot: reserve_short_slot.or(defaults.reserve_short_slot),
+                            max_concurrency: max_concurrency.or(defaults.max_concurrency),
+                            admission: true,
+                        };
+                        assert_eq!(
+                            stated.with_preset(name),
+                            Some(expected),
+                            "{name} {stated:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(Options::default().with_preset("cluster"), None);
+    }
+
+    #[test]
     fn canonical_toolchain_and_override_precedence() {
         let t = Toolchain::resolve(Some("other/lean:v4.36.0"), Some("4.38.0-rc1"));
         assert_eq!(t.source, Source::Environment);

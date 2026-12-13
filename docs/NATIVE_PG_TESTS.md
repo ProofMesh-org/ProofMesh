@@ -29,9 +29,9 @@ Collection before retirement found 34 cases. The only additions since the baseli
 
 | Coverage | IDs | Review rule |
 | --- | ---: | --- |
-| `mapped` | 181 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
-| `partial` | 100 | A related test exists. Keep the original for differences described in `qualification`. |
-| `legacy` | 92 | Keep the original behavior under test pending a replacement or an approved retirement. |
+| `mapped` | 191 | Inspect the named assertions and matching inputs. A mapping alone grants no permission to delete a test. |
+| `partial` | 92 | A related test exists. Keep the original for differences described in `qualification`. |
+| `legacy` | 90 | Keep the original behavior under test pending a replacement or an approved retirement. |
 
 `rust_target` lists comma-separated `path#function` references or `-` for an outstanding gap. The inventory check validates all references, uniqueness, the sorted ID digest and the classification of removed IDs. It runs with the source checkout. A missing case, stale secondary target, path traversal, duplicate ID or unmapped removal must fail validation. Counts describe review coverage only. Record actual passes, failures and ignored tests from the individual runs.
 
@@ -86,6 +86,24 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test legacy_in
 | Worker lifecycle and migration | [Host HTTP](../rust/crates/pm-host/src/tests/worker_http.rs) covers real loopback HTTP, inventory and in-process receipts. [Lease tests](../rust/crates/pm-worker/src/lease.rs) check cancellation of a real process and timeout fencing. [Migration contract](../rust/crates/pm-data/tests/pg_migration_integration.rs) covers bootstrap, races and repair. The separate release restore suite still uses Python. |
 
 For a failure check, run `env -u PROOFMESH_DATABASE_URL PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-service --test pg_selfcheck postgres_personal_claim_selects_only_the_members_draft`. Expect a named failure and Cargo exit 101. To revert this group, restore the previous workflow and both fixture bootstraps together. Retain the earlier pytest commands until the remaining paths and parameterized cases have reviewed equivalents.
+
+## Issue #499 Worker bundle, presets and HTTP review
+
+All 57 reviewed IDs remain in pytest. The [inventory](499-baseline.tsv) links each one to its Rust assertions. The counts below exclude IDs already mapped or classified as legacy before this review.
+
+| Suite | Reviewed | Newly mapped | Still partial |
+| --- | ---: | ---: | ---: |
+| Worker bundle | 38 | 4 | 34 |
+| Presets | 11 | 3 | 8 |
+| Admission startup | 7 | 2 | 5 |
+| HTTP replay | 1 | 1 | 0 |
+| Total | 57 | 10 | 47 |
+
+- **Bundle**. The [builder tests](../rust/tools/pm-tools/tests/build_worker.rs) compare complete schema-1 argv for Lean, mock and empty metadata, exclude the Docker image from heavy argv and check the GPU error text and exit code. A real checkout build verifies archive membership, launcher, protocol, size and SHA-256. Python still runs the archive under `-I` for version and help. The [native CLI](../rust/crates/pm-worker/tests/startup/mod.rs) uses a generic configuration error for exposed or empty token files. Python checks specific permission and empty-file messages. The three backend cases retain Python's warning for either legacy value, its conversion of mock to Lean, and the explicit development mock switch. Rust accepts Lean silently and rejects both mock forms.
+- **Malformed claims**. All 29 [HTTP cases](../rust/crates/pm-worker/src/transport/draft_roundtrip.rs) now follow rejection with an idle response and a successful completion on the same registration and journal. The valid job reuses the original job ID and epoch. Python returns false and inspects counters and thread-local state. Rust returns `InvalidReply` and the daemon exits before another tick. Infinity and NaN fail at JSON decoding in Rust, while Python supplies floats directly.
+- **Presets**. [Typed settings](../rust/crates/pm-executor/src/settings.rs) cover both default sets, explicit overrides, admission opt-in and rejection of `cluster`. Eight cases still need argparse destination tracking, abbreviation or full negative flag parsing, explicitly stated null values, dictionary key checks against parser actions, shell replay of ops settings or the URL diagnostic from `--print-command`. The native CLI replays a personal argv array and rejects the print switch itself.
+- **Admission**. The [probe](../rust/crates/pm-worker/tests/probe.rs) issues one admission GET and distinguishes complete malformed JSON from HTTP 403 without retrying either. It reports transport failure for a short fixed body with a valid JSON prefix, incomplete chunks and a bad status line. Five cases still require Python's admission retry loop. It logs `IncompleteRead` or `BadStatusLine`, waits one second before recovery (including a gzip policy after truncation), and exhausts seven attempts after waits of 1, 2, 4, 8, 15 and 15 seconds. The native probe is single-shot. Personal daemon retries apply to heartbeat and stop immediately under `--once`.
+- **Replay**. The [socket test](../rust/crates/pm-worker/src/transport/recovery_tests.rs) reads the complete claim POST on the heartbeat connection, then loses the response or holds it past the timeout. Client EOF and an empty accept queue show closure and zero fresh requests. The six other urllib method and body variants remain legacy.
 
 ## Issue #499 remaining legacy parity batch
 

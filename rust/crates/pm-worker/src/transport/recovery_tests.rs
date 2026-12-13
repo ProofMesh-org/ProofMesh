@@ -60,6 +60,10 @@ fn read_request(listener: &TcpListener) -> (String, Value, TcpStream) {
             Err(e) => panic!("{e}"),
         }
     };
+    read_post(stream)
+}
+
+fn read_post(stream: TcpStream) -> (String, Value, TcpStream) {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -92,6 +96,69 @@ fn read_request(listener: &TcpListener) -> (String, Value, TcpStream) {
 fn reply(mut conn: TcpStream, body: Value) {
     let bytes = body.to_string();
     write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",bytes.len(),bytes).unwrap();
+}
+
+#[test]
+fn pooled_claim_disconnect_and_timeout_do_not_replay() {
+    // A proxy can terminate keep-alive or synthesize a 502. Isolate loopback
+    // traffic without mutating the environment of parallel tests.
+    if env::var_os("PM_DIRECT_CLAIM_TEST").is_none() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "transport::recovery_tests::pooled_claim_disconnect_and_timeout_do_not_replay",
+            ])
+            .env("PM_DIRECT_CLAIM_TEST", "1")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{log} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    check_pooled_claim(true, Duration::from_secs(5));
+    check_pooled_claim(false, Duration::from_secs(1));
+}
+
+fn check_pooled_claim(disconnect: bool, timeout: Duration) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = Host::new(&base, SECRET, timeout).unwrap();
+    let body = json!({"worker_id":"fixture"});
+    thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            assert_eq!(host.post(&["heartbeat"], &body), Ok(json!({})));
+            host.post(&["jobs", "claim"], &body)
+        });
+        let (path, _, mut conn) = read_request(&listener);
+        assert_eq!(path, "/api/verifiers/heartbeat");
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}")
+            .unwrap();
+        // Read the whole POST on the original socket before losing the response.
+        let (path, sent, mut conn) = read_post(conn);
+        assert_eq!(path, "/api/verifiers/jobs/claim");
+        assert_eq!(sent, body);
+        if disconnect {
+            conn.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        // Otherwise leave both halves open until the configured request timeout.
+        assert_eq!(
+            conn.read(&mut [0]).unwrap(),
+            0,
+            "client must close the pooled socket"
+        );
+        assert_eq!(client.join().unwrap(), Err(Error::Transport));
+    });
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

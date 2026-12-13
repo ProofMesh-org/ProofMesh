@@ -205,23 +205,29 @@ fn unusable_claims_never_execute_or_send_a_completion() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let host = open(
-        &format!("http://{}", listener.local_addr().unwrap()),
-        &dir.path().join("worker.sqlite"),
-    );
     let stop = AtomicBool::new(false);
-    for wire in wires {
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    for (index, wire) in wires.into_iter().enumerate() {
+        // Each malformed fixture starts from epoch 1. Reuse that exact key
+        // for the valid follow-up to expose any stale completion fence.
+        let epoch = 1;
+        let host = open(&base, &dir.path().join(format!("case-{index}.sqlite")));
         let mut reg = registration();
         thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let (path,first,mut conn) = read_request(&listener);
-                assert_eq!(path,"/api/verifiers/jobs/claim");
+                let (path, first, mut conn) = read_request(&listener);
+                assert_eq!(path, "/api/verifiers/jobs/claim");
                 write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",wire.len(),wire).unwrap();
                 drop(conn);
-                let (next,second,conn) = read_request(&listener);
-                assert_eq!(next,path);
-                assert_ne!(first["claim_id"],second["claim_id"]);
-                reply(conn,json!({"job":null}));
+                let (next, second, conn) = read_request(&listener);
+                assert_eq!(next, path);
+                for body in [&first, &second] {
+                    assert_eq!(body["claim_id"].as_str().unwrap().len(), 32);
+                }
+                assert_ne!(first["claim_id"], second["claim_id"]);
+                reply(conn, json!({"job":null}));
+                let completed = exchange(&listener, claim(epoch), epoch);
+                assert_eq!(completed["result"]["ok"], true);
             });
             let mut run = || {
                 run_draft(&host, &mut reg, &stop, |_, _| {
@@ -229,7 +235,16 @@ fn unusable_claims_never_execute_or_send_a_completion() {
                 })
             };
             assert_eq!(run(), Err(Error::InvalidReply));
+            assert_eq!(host.completion_state(WORKER, JOB, epoch).unwrap(), None);
             assert_eq!(run(), Ok(Outcome::Idle));
+            // Same registration and journal. Only the third call can occupy the slot.
+            assert_eq!(
+                run_draft(&host, &mut reg, &stop, |job, _| {
+                    assert_eq!(job.lease_epoch, epoch);
+                    json!({"backend":"lean","ok":true,"guard_ok":true,"compiler_checked":true})
+                }),
+                Ok(Outcome::Confirmed)
+            );
             server.join().unwrap();
         });
         assert!(host.pending_completions(WORKER).unwrap().is_empty());

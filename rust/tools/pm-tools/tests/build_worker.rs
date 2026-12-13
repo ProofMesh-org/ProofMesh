@@ -517,3 +517,47 @@ fn archive_contains_exactly_the_reachable_worker_modules() {
         reject(root, &out, &[], reason);
     }
 }
+
+#[test]
+fn checkout_bundle_manifest_matches_host_free_archive() {
+    let out = tempfile::tempdir().unwrap();
+    let report = success(run(&project(), out.path(), &[]));
+    assert_eq!(report, verify_digest(out.path()));
+    assert_eq!(report["schema"], 1);
+    assert_eq!(report["protocol"], json!({"min":1,"max":1}));
+    let modules = report["modules"].as_array().unwrap();
+    for required in [
+        "worker",
+        "worker_version",
+        "hardware",
+        "redirect",
+        "goldbach_sources",
+    ] {
+        assert!(modules.contains(&json!(required)), "missing {required}");
+    }
+    for forbidden in [
+        "db",
+        "service",
+        "server",
+        "rpc",
+        "verifier_pool",
+        "queue_backend",
+        "submissions",
+        "exploration",
+        "goldbach_runtime",
+    ] {
+        assert!(!modules.contains(&json!(forbidden)), "included {forbidden}");
+    }
+    let mut zip =
+        zip::ZipArchive::new(fs::File::open(out.path().join("worker.pyz")).unwrap()).unwrap();
+    assert_eq!(zip.len(), modules.len() + 1);
+    assert_eq!(
+        std::io::read_to_string(zip.by_name("__main__.py").unwrap()).unwrap(),
+        "from proofmesh.worker import main\nraise SystemExit(main())\n"
+    );
+    for module in modules {
+        let path = format!("proofmesh/{}.py", module.as_str().unwrap());
+        assert!(!path.starts_with("proofmesh/db") && !path.starts_with("proofmesh/server"));
+        assert!(zip.by_name(&path).unwrap().is_file());
+    }
+}
