@@ -74,7 +74,9 @@ prepare_client() (
 client_commit=$(prepare_client)
 
 # A released tag is immutable. Retries may only reuse our own image.
-if [[ "$NEW_IMAGE" == true ]]; then
+# A live retry already has a verified image. Compare the public digest and all
+# staged files to that exact release below, without pulling the Lean layers again.
+if [[ "$NEW_IMAGE" == true && "$previous" != "$GITHUB_SHA" ]]; then
   if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>"$work/lookup"; then
     docker pull "$IMAGE"
     test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$GITHUB_SHA"
