@@ -5,32 +5,28 @@ on:
     paths:
       - 'rust/**'
       - 'docs/499-baseline.tsv'
+      - 'docs/505-python-residual.tsv'
+      - '**/*.py'
+      - 'deploy/pm-host*'
+      - '**/Dockerfile*'
       - 'scripts/run_native_pg_tests.sh'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
-      - 'tests/test_pg_schema_migrations.py'
-      - 'scripts/migrate_sqlite_to_pg.py'
       - 'pyproject.toml'
       - '.gitattributes'
-      - 'proofmesh/broadcasts.py'
-      - 'proofmesh/db.py'
-      - 'proofmesh/pg.py'
-      - 'proofmesh/migrations.py'
   pull_request:
     paths:
       - 'rust/**'
       - 'docs/499-baseline.tsv'
+      - 'docs/505-python-residual.tsv'
+      - '**/*.py'
+      - 'deploy/pm-host*'
+      - '**/Dockerfile*'
       - 'scripts/run_native_pg_tests.sh'
       - '.github/workflows/ci-rust.yml'
       - 'proofmesh/schema/**'
-      - 'tests/test_pg_schema_migrations.py'
-      - 'scripts/migrate_sqlite_to_pg.py'
       - 'pyproject.toml'
       - '.gitattributes'
-      - 'proofmesh/broadcasts.py'
-      - 'proofmesh/db.py'
-      - 'proofmesh/pg.py'
-      - 'proofmesh/migrations.py'
   workflow_dispatch:
   workflow_call:
 
@@ -91,6 +87,8 @@ jobs:
         run: |
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
+      - name: Enforce the controlled Python residual set and Rust Engine runtime surface
+        run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test python_residual -- --nocapture
       - name: Check formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
       - name: Clippy lint

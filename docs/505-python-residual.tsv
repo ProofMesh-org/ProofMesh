@@ -1,0 +1,79 @@
+path	category	owner	retirement_precondition
+proofmesh/__init__.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/admission.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/broadcasts.py	legacy_runtime	#501	Retire legacy broadcast readers after outbox replay parity
+proofmesh/capacity.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/checkpoint_log.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/cli.py	cli_retained	#498/#505	Rust CLI replacement and documented command compatibility acceptance
+proofmesh/db.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/executor.py	legacy_runtime	#500	Move Goldbach sync and gap execution to the native executor
+proofmesh/goldbach.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/goldbach_contract.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/goldbach_gateway.py	goldbach_gateway	#496/#497	Rust Goldbach gateway, sync, import and official submission regression acceptance
+proofmesh/goldbach_host.py	goldbach_gateway	#496/#497	Rust Goldbach gateway, sync, import and official submission regression acceptance
+proofmesh/goldbach_kproof_submit.py	goldbach_gateway	#496/#497	Rust Goldbach gateway, sync, import and official submission regression acceptance
+proofmesh/goldbach_points.py	goldbach_gateway	#496/#497	Rust Goldbach gateway, sync, import and official submission regression acceptance
+proofmesh/goldbach_policy.py	goldbach_gateway	#496/#497	Rust Goldbach gateway, sync, import and official submission regression acceptance
+proofmesh/goldbach_runtime.py	goldbach_gateway	#496/#497	Rust Goldbach gateway, sync, import and official submission regression acceptance
+proofmesh/goldbach_sources.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/goldbach_sync.py	goldbach_gateway	#496/#497	Rust Goldbach gateway, sync, import and official submission regression acceptance
+proofmesh/guard.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/hardware.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/http_transport.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/import_gap.py	goldbach_gateway	#496/#497	Rust Goldbach gateway, sync, import and official submission regression acceptance
+proofmesh/local_config.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/migrations.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/overlays.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/pg.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/presets.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/redirect.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/schema/__init__.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/schema/_source.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/schema/collaboration.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/schema/exploration.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/schema/identity.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/schema/metadata.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/schema/tasks.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/schema/verification.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+proofmesh/timeouts.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/toolchain.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/updater.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/verifier.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/verifier_contract.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/verifier_health.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/verifier_inventory.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/verifier_modules.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/worker.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/worker_protocol.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+proofmesh/worker_version.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
+scripts/build_worker.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
+scripts/check_image_pull.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
+scripts/checkpoint_inspector.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
+scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-to-end replacement and rollback evidence
+scripts/migrate_sqlite_to_pg.py	pg_reader_migration	#495/#503	Rust schema bundle and SQLite-to-PostgreSQL import migration acceptance
+scripts/release_smoke.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
+tests/conftest.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_checkpoint_log.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_compiler_cleanup.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_goldbach_core.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_goldbach_pg_state.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_goldbach_points.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_goldbach_recovery.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_goldbach_sources.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_http_transport_replay.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_image_pull_preflight.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_import_boundaries.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_import_gap.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_participant_compose.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_pg_schema_migrations.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_presets.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_release_smoke.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_sqlite_to_pg_migration.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_verifier_core.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_verifier_inventory.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_worker_admission.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_worker_admission_retry.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_worker_admission_startup.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_worker_bundle.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_worker_compile_lock.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_worker_probe_host.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review

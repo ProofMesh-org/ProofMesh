@@ -25,11 +25,11 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
            elif .reason == "compiler-artifact" and .executable and .target.name == "pm-host" and (.profile.test | not) then
              ["host-cli", .executable] | @tsv
            elif .reason == "compiler-artifact" and .executable and
-             (.profile.test or .target.name == "check-native-suite" or .target.name == "pm-worker" or .target.name == "pm-sqlite-import" or .target.name == "pm-archive-inspect") then
+             (.profile.test or .target.name == "check-native-suite" or .target.name == "native-host-smoke" or .target.name == "pm-worker" or .target.name == "pm-sqlite-import" or .target.name == "pm-archive-inspect") then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            check-native-suite|host_sync|gateway_scan|gateway_status_evidence|reconcile_upload_cli|probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
+            check-native-suite|native-host-smoke|host_sync|gateway_scan|gateway_status_evidence|reconcile_upload_cli|probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
@@ -57,11 +57,13 @@ grep -Eq '^test result: ok[.] 1 passed; 0 failed; 0 ignored' <<<"$report"
 "$runtime" run --rm --network="container:$PG_CONTAINER_ID" --read-only \
     --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --user 65534:65534 \
     --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256 \
+    -e NO_PROXY=localhost,127.0.0.1,::1 -e no_proxy=localhost,127.0.0.1,::1 \
     -e PM_NATIVE_TEST_DIR=/suite -v "$stage:/suite:ro,Z" -e PROOFMESH_DATABASE_URL -e PROOFMESH_REQUIRE_PG_TEST=1 \
     docker.io/library/debian:trixie /bin/bash -euo pipefail -c '
         for interpreter in python python3; do
             if command -v "$interpreter"; then exit 1; fi
         done
+        timeout --kill-after=5s 60s /suite/native-host-smoke /suite/host-cli
         timeout --kill-after=10s 15m /suite/check-native-suite
     ' | tee "$work/shared.log"
 
@@ -71,6 +73,7 @@ summary=$(tail -n 1 "$work/shared.log")
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
     {
         echo '### Native tests without Python'
+        echo "Host migration and four HTTP contracts passed."
         echo
         echo '| Test environment | Groups | Passed | Ignored |'
         echo '| --- | ---: | ---: | ---: |'
