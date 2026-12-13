@@ -78,8 +78,7 @@ pub enum RouteGroup {
     /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance,settings}`.
     AdminControl,
     /// Phase 4 opt-in (#416 E): GitHub device flow — `/auth/github/device/*`
-    /// plus the account read segment. The web-flow routes stay with the
-    /// Python Host until their own cut.
+    /// plus the account read segment.
     GitHubDevice,
     Metrics,
     Verifiers,
@@ -225,10 +224,19 @@ pub struct AppState {
     flags: RuntimeFlags,
     host_started_at: Option<f64>,
     online_window_seconds: f64,
+    web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
     oauth: Arc<OAuthManager>,
 }
 
 impl AppState {
+    pub fn with_github_web(
+        mut self,
+        web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
+    ) -> Self {
+        self.web = web;
+        self
+    }
+
     pub fn with_traffic(mut self, config: TrafficConfig) -> Self {
         self.traffic = Arc::new(traffic::Traffic::new(config));
         self
@@ -255,6 +263,7 @@ impl AppState {
             flags: RuntimeFlags::default(),
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
+            web: None,
             oauth: Arc::new(OAuthManager::new()),
         }
     }
@@ -434,6 +443,15 @@ impl AppState {
     /// reach a native Rust handler; every other method or route falls back.
     pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
         let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+        if (is_read
+            && matches!(
+                path,
+                "/auth/github/start" | "/auth/github/callback" | "/auth/github/session"
+            ))
+            || (method == axum::http::Method::POST && path == "/auth/github/logout")
+        {
+            return true;
+        }
         if is_read {
             if self.routes.iter().any(|group| {
                 !matches!(
@@ -796,7 +814,23 @@ macro_rules! post_route_with_pair {
 /// Builds the router for the configured route set.
 pub fn build_router(state: AppState) -> Router {
     let routes = state.routes().clone();
-    let mut app = Router::new();
+    let mut app = Router::new()
+        .route(
+            "/auth/github/start",
+            axum::routing::get(routes::github::start),
+        )
+        .route(
+            "/auth/github/callback",
+            axum::routing::get(routes::github::callback),
+        )
+        .route(
+            "/auth/github/session",
+            axum::routing::get(routes::github::session),
+        )
+        .route(
+            "/auth/github/logout",
+            axum::routing::post(routes::github::logout),
+        );
     if state.flags.open_registration.is_some() {
         app = app.route(
             "/api/github/join",

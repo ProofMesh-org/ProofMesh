@@ -200,7 +200,7 @@ pub trait GitHubDeviceApi: Send + Sync {
 /// `except (OSError, ValueError) -> ConnectionError`.
 pub struct GitHubDeviceHttpClient {
     http: reqwest::Client,
-    client_id: String,
+    pub(super) client_id: String,
 }
 
 impl GitHubDeviceHttpClient {
@@ -216,7 +216,11 @@ impl GitHubDeviceHttpClient {
         })
     }
 
-    async fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<Value, GitHubApiError> {
+    pub(super) async fn post_form(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+    ) -> Result<Value, GitHubApiError> {
         let response = self
             .http
             .post(url)

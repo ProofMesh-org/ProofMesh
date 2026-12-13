@@ -41,3 +41,20 @@ async fn discovery_and_redirect_registration() {
         }
     }
 }
+
+#[tokio::test]
+async fn disabled_web_login_stays_native() {
+    let app = build_router(state_with(&[RouteGroup::Mcp]));
+    for req in [
+        request("/auth/github/start"),
+        request("/auth/github/callback"),
+        request("/auth/github/session"),
+        Request::post("/auth/github/logout")
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        let (status, _, body) = call(app.clone(), req).await;
+        assert_eq!(status, 404);
+        assert_eq!(json(&body)["error"], "GitHub login is disabled");
+    }
+}

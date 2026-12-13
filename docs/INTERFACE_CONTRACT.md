@@ -57,7 +57,18 @@ Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回
 Host 只允许将已有的 `draft_verifier` 提升为 `trusted_verifier`，返回 `promoted_devices` 设备数。
 绑定不存在返回 404，角色变化或已提升返回 409。客户端应刷新成员列表，禁止自动重试为普通角色修改。
 
-### 2.4 设备登录（GitHub OAuth）
+### 2.4 GitHub 网页与设备登录
+
+Rust `pm-host` 原生处理下列四条网页路由，无需 Python fallback 或 `github-device` 路由组。
+启用需 PostgreSQL、`PROOFMESH_RUST_GITHUB_LOGIN=1`、`PROOFMESH_GITHUB_CLIENT_ID`、
+`PROOFMESH_GITHUB_CLIENT_SECRET` 和规范 HTTPS `PROOFMESH_ORIGIN`（本地回环可用 HTTP）。
+缺少 origin 时仅禁用网页登录。两种 Cookie 均使用 `Path=/; Secure; HttpOnly; SameSite=Lax`。
+
+- `GET /auth/github/start` 设置 600 秒的 `__Host-proofmesh_state`，302 到 GitHub（PKCE S256）。可传 URL 编码的站内绝对路径 `next`，默认 `/`，非法路径返回 400。
+- `GET /auth/github/callback` 一次性消费与 Cookie 匹配的 state，签发 8 小时的 `__Host-proofmesh_session`，302 回到原路径。MCP 客户端的 `/oauth/authorize?...` 查询串原样保留，仍需成员确认授权。状态不符、过期或重放返回 403，上游失败返回 503。
+- `GET /auth/github/session` 接受网页 Cookie 或显式 Bearer（优先），返回 `{"login":"octo","bound":true}`。未绑定时保留用户名，未登录、过期或成员资格已移除时返回 `{"login":null,"bound":false}`。
+- `POST /auth/github/logout` 接受 `{}`，Cookie 请求要求 Origin 匹配，失败返回 403。成功吊销当前网页会话，清除 Cookie 并返回 `{"ok":true}`。
+
 `/auth/github/`：`start` `callback` `session` `account` `logout`；设备流 `device/start` `device/poll`
 `device/activate`。登录限流 429；cookie 无效 403；登录禁用 404。
 

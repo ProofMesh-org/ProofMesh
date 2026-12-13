@@ -252,6 +252,7 @@ mod tests {
             open_registration: false,
             github_enforced: false,
             github_client_id: None,
+            github_origin: None,
             github_client_secret: None,
             public_dashboard: true,
             host_token: None,

@@ -18,7 +18,64 @@ async fn body(r: Response, status: u16) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-async fn grant(c: &Client, url: &str, cookie: &str) -> (String, String) {
+struct Github;
+#[async_trait::async_trait]
+impl pm_service::account::web::GitHubWebApi for Github {
+    async fn identify(
+        &self,
+        secret: &str,
+        callback: &str,
+        code: &str,
+        verifier: &str,
+    ) -> Result<pm_service::GitHubProfile, pm_service::GitHubApiError> {
+        assert_eq!(secret, "fixture");
+        assert_eq!(callback, "https://host.test/auth/github/callback");
+        assert_eq!(code, "approved");
+        assert_eq!(verifier.len(), 64);
+        Ok(pm_service::GitHubProfile {
+            id: 1,
+            login: "ada".into(),
+        })
+    }
+}
+
+async fn login_web(c: &Client, url: &str, start: &str, get: &str) -> String {
+    let r = c.get(format!("{url}{start}")).send().await.unwrap();
+    assert_eq!(r.status(), 302);
+    let github = Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+    assert_eq!(github.origin().ascii_serialization(), "https://github.com");
+    let query = github
+        .query_pairs()
+        .into_owned()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(query["code_challenge_method"], "S256");
+    let state = &query["state"];
+    let cookie = format!("__Host-proofmesh_state={state}");
+    assert!(r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .starts_with(&cookie));
+    let callback = format!("{url}/auth/github/callback?code=approved&state={state}&next=/ignored");
+    assert_eq!(c.get(&callback).send().await.unwrap().status(), 403);
+    let finish = || c.get(&callback).header("cookie", &cookie).send();
+    let r = finish().await.unwrap();
+    assert_eq!(r.status(), 302);
+    assert_eq!(r.headers()["location"], get.strip_prefix(url).unwrap());
+    assert_eq!(finish().await.unwrap().status(), 403);
+    let set = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(set.ends_with("; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=28800"));
+    let session = set.split(';').next().unwrap();
+    assert_eq!(
+        session
+            .strip_prefix("__Host-proofmesh_session=pm_web_")
+            .unwrap()
+            .len(),
+        43
+    );
+    session.into()
+}
+
+async fn grant(c: &Client, url: &str, cookie: Option<&str>) -> (String, String, String) {
     let r = c
         .post(format!("{url}/oauth/register"))
         .header("content-type", "application/json")
@@ -39,7 +96,11 @@ async fn grant(c: &Client, url: &str, cookie: &str) -> (String, String) {
         .to_str()
         .unwrap()
         .contains("%26redirect_uri"));
-    let r = c.get(get).header("cookie", cookie).send().await.unwrap();
+    let cookie = match cookie {
+        Some(t) => t.to_string(),
+        None => login_web(c, url, login.headers()["location"].to_str().unwrap(), &get).await,
+    };
+    let r = c.get(get).header("cookie", &cookie).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let html = r.text().await.unwrap();
     assert!(html.contains("value=\"prover\"") && html.contains("value=\"trusted_verifier\""));
@@ -52,7 +113,7 @@ async fn grant(c: &Client, url: &str, cookie: &str) -> (String, String) {
         .unwrap();
     let consent = |role: &str, tag: &str| {
         c.post(&auth)
-            .header("cookie", cookie)
+            .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!("{params}&role={role}&csrf={tag}"))
             .send()
@@ -73,7 +134,7 @@ async fn grant(c: &Client, url: &str, cookie: &str) -> (String, String) {
         .into_owned()
         .collect::<std::collections::HashMap<_, _>>();
     assert_eq!(pairs["state"], "a&b");
-    (id, pairs.remove("code").unwrap())
+    (id, pairs.remove("code").unwrap(), cookie)
 }
 
 async fn post(c: &Client, url: &str, path: &str, params: String) -> Response {
@@ -103,8 +164,9 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     let pool = migrated_pool(fixture).await;
     config.github_login = true;
     config.routes.insert(pm_router::RouteGroup::Mcp);
-    let web = format!("pm_web_{}", "a".repeat(43));
-    let cookie = format!("__Host-proofmesh_session={web}");
+    config.github_origin = Some("https://host.test".into());
+    config.github_client_id = Some("app".into());
+    config.github_client_secret = Some("fixture".into());
     sqlx::query(
         r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
         VALUES(1,'ada','Ada','["prover","trusted_verifier"]',1)"#,
@@ -112,25 +174,58 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     .execute(pool.pool())
     .await
     .unwrap();
-    sqlx::query("INSERT INTO github_sessions VALUES($1,1,'ada',$2)")
-        .bind(pm_service::auth::sha256_bearer(&web))
-        .bind(pm_router::now_seconds() + 600.)
-        .execute(pool.pool())
-        .await
-        .unwrap();
     let c = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let first = spawn(build_host_router(&config).await.unwrap()).await;
+    let first = spawn(
+        crate::wiring::build_with_github(
+            &config,
+            #[cfg(unix)]
+            None,
+            Some(std::sync::Arc::new(Github)),
+        )
+        .await
+        .unwrap()
+        .router,
+    )
+    .await;
+    for next in [
+        "//other.test",
+        "/\\other.test",
+        "https://other.test",
+        "/%2fother.test",
+    ] {
+        let mut target = Url::parse(&format!("{first}/auth/github/start")).unwrap();
+        target.query_pairs_mut().append_pair("next", next);
+        assert_eq!(c.get(target).send().await.unwrap().status(), 400);
+    }
     let r = c.post(format!("{first}/mcp")).send().await.unwrap();
     assert_eq!(r.status(), 401);
     assert!(r.headers()["www-authenticate"]
         .to_str()
         .unwrap()
         .starts_with("Bearer resource_metadata="));
-    let (id, code) = grant(&c, &first, &cookie).await;
+    let (id, code, cookie) = grant(&c, &first, None).await;
+    let token = cookie.split_once('=').unwrap().1;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT session_hash FROM github_sessions")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        pm_service::auth::sha256_bearer(token)
+    );
     let second = spawn(build_host_router(&config).await.unwrap()).await;
+    let session = format!("{second}/auth/github/session");
+    for req in [
+        c.get(&session).header("cookie", &cookie),
+        c.get(&session).bearer_auth(token),
+    ] {
+        assert_eq!(
+            body(req.send().await.unwrap(), 200).await,
+            json!({"login":"ada","bound":true})
+        );
+    }
     let exchange = |url: &str, id: &str, code: &str, v: &str| {
         let form = format!(
             "grant_type=authorization_code&client_id={id}&code={code}\
@@ -191,13 +286,13 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         tools(&c, &third, revoked, 401).await;
     }
     body(post(&c, &third, "token", refresh(&last)).await, 400).await;
-    let (other, code) = grant(&c, &third, &cookie).await;
+    let (other, code, _) = grant(&c, &third, Some(&cookie)).await;
     let active = body(
         exchange(&third, &other, &code, VERIFIER).await.unwrap(),
         200,
     )
     .await;
-    let (another, code) = grant(&c, &first, &cookie).await;
+    let (another, code, _) = grant(&c, &first, Some(&cookie)).await;
     let separate = body(
         exchange(&second, &another, &code, VERIFIER).await.unwrap(),
         200,
@@ -240,7 +335,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     assert_eq!(row["roles"], json!(["prover"]));
     assert_eq!(
         c.delete(format!("{path}/{}", row["id"].as_str().unwrap()))
-            .header("cookie", cookie)
+            .header("cookie", &cookie)
             .send()
             .await
             .unwrap()
@@ -248,4 +343,42 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         200
     );
     tools(&c, &first, &active, 401).await;
+
+    let logout = || {
+        c.post(format!("{third}/auth/github/logout"))
+            .header("cookie", &cookie)
+            .body("{}")
+    };
+    assert_eq!(logout().send().await.unwrap().status(), 403);
+    assert_eq!(
+        logout()
+            .header("origin", "https://other.test")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        body(
+            c.get(&session).bearer_auth(token).send().await.unwrap(),
+            200
+        )
+        .await["bound"],
+        true
+    );
+    let r = logout()
+        .header("origin", "https://host.test")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .ends_with("Max-Age=0"));
+    assert_eq!(body(r, 200).await, json!({"ok":true}));
+    assert_eq!(
+        body(c.get(session).bearer_auth(token).send().await.unwrap(), 200).await,
+        json!({"login":null,"bound":false})
+    );
 }

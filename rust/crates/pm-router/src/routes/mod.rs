@@ -6,6 +6,7 @@
 pub mod account;
 pub mod auth;
 pub mod dispatch;
+pub mod github;
 pub mod health;
 pub mod live;
 pub mod mcp;

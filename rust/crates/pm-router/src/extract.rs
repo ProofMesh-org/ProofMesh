@@ -44,7 +44,7 @@ pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
     valid_session_cookie(value).then_some(value)
 }
 
-fn valid_session_cookie(value: &str) -> bool {
+pub(crate) fn valid_session_cookie(value: &str) -> bool {
     value.strip_prefix("pm_web_").is_some_and(|rest| {
         rest.len() == 43
             && rest

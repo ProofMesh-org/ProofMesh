@@ -51,7 +51,7 @@ fn bearer_of(request: &Request) -> String {
         .unwrap_or_default()
 }
 
-async fn read_body_json(request: Request) -> Result<Value, ApiError> {
+pub(super) async fn read_body_json(request: Request) -> Result<Value, ApiError> {
     let bytes = to_bytes(request.into_body(), AUTH_JSON_LIMIT)
         .await
         .map_err(|_| ApiError::payload_too_large("payload_too_large"))?;

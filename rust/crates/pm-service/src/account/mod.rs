@@ -2,10 +2,11 @@
 //! and schema migration handover services.
 //!
 //! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
-//! through `pm-data` repository traits. The device-flow submodule ([`device`]) is
-//! the exception that talks to GitHub over HTTP (via an injected client trait).
+//! through `pm-data` repository traits. The [`device`] and [`web`] submodules use
+//! injected clients to talk to GitHub over HTTP.
 
 pub mod device;
+pub mod web;
 
 use pm_data::{AccountAdminRepository, DataError, SchemaMigrationRepository};
 use pm_domain::*;
@@ -717,12 +718,24 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         self
     }
 
-    pub async fn begin_oauth_flow(&self, now: f64) -> Result<StartedGitHubFlow, DomainError> {
+    pub async fn begin_oauth_flow(
+        &self,
+        next: &str,
+        now: f64,
+    ) -> Result<StartedGitHubFlow, DomainError> {
+        web::validate_next(next)?;
         let state = self.secrets.token_urlsafe(32)?;
         let verifier = self.secrets.token_urlsafe(48)?;
         let state_hash = sha256_hex(&state);
         self.repo
-            .create_github_flow(&state_hash, &verifier, now, now + GITHUB_FLOW_TTL_SECS)
+            // The verifier alphabet excludes newlines. Keep the return path
+            // in the same single-use TEXT record, never in GitHub's URL.
+            .create_github_flow(
+                &state_hash,
+                &format!("{verifier}\n{next}"),
+                now,
+                now + GITHUB_FLOW_TTL_SECS,
+            )
             .await
             .map_err(DataError::into_domain)?;
         let code_challenge = base64url_no_pad(&Sha256::digest(verifier.as_bytes()));
@@ -738,7 +751,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         cookie_state: &str,
         code: &str,
         now: f64,
-    ) -> Result<String, DomainError> {
+    ) -> Result<(String, String), DomainError> {
         if state.is_empty()
             || cookie_state.is_empty()
             || !constant_time_eq(state, cookie_state)
@@ -751,8 +764,12 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .consume_github_flow(&sha256_hex(state), now)
             .await
             .map_err(DataError::into_domain)?;
-        verifier
-            .ok_or_else(|| DomainError::Forbidden("GitHub login expired or already used".into()))
+        let record = verifier
+            .ok_or_else(|| DomainError::Forbidden("GitHub login expired or already used".into()))?;
+        // Legacy flows stored only a verifier.
+        let (verifier, next) = record.split_once('\n').unwrap_or((&record, "/"));
+        web::validate_next(next)?;
+        Ok((verifier.into(), next.into()))
     }
 
     pub async fn create_web_session(
@@ -1200,7 +1217,7 @@ mod tests {
         let repo = MockAccountRepo::new();
         let svc = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
 
-        let started = svc.begin_oauth_flow(500.0).await.unwrap();
+        let started = svc.begin_oauth_flow("/", 500.0).await.unwrap();
         // State mismatch rejected
         assert!(matches!(
             svc.consume_oauth_flow(&started.state, "wrong", "code123", 510.0)
@@ -1209,7 +1226,7 @@ mod tests {
             DomainError::Forbidden(_)
         ));
         // Single-use consume succeeds once, second attempt fails
-        let verifier = svc
+        let (verifier, _) = svc
             .consume_oauth_flow(&started.state, &started.state, "code123", 510.0)
             .await
             .unwrap();

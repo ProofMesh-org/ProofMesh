@@ -72,7 +72,9 @@ pub struct HostConfig {
     pub github_login: bool,
     pub open_registration: bool,
     pub github_enforced: bool,
-    /// GitHub App credentials for the device flow
+    /// Canonical browser origin. Device-only installations may omit it.
+    pub github_origin: Option<String>,
+    /// GitHub App credentials shared by browser and device flows
     /// (`PROOFMESH_GITHUB_CLIENT_ID`/`PROOFMESH_GITHUB_CLIENT_SECRET`, the
     /// same variables the Python Host reads). `None` when neither is set;
     /// setting only one is a configuration error (Python `App.configured`).
@@ -491,6 +493,7 @@ impl HostConfig {
             github_login,
             open_registration,
             github_enforced,
+            github_origin: lookup("PROOFMESH_ORIGIN"),
             github_client_id,
             github_client_secret,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
