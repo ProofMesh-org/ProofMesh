@@ -10,6 +10,7 @@ pub mod skeleton;
 pub mod toolkit;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
+use crate::live::ModelTierCatalog;
 use crate::mcp::catalog::{
     is_admin_tool, is_known_tool, is_planner_tool, is_prover_tool, is_scoped_research_tool,
     tools_for_role, ExplorationDiscovery, McpRoutingPolicy, McpToolRoute, DECOMPOSITION_GUIDANCE,
@@ -136,6 +137,7 @@ pub struct McpConfig {
     pub initial_activity_ttl_seconds: f64,
     pub max_active_leases_per_member: Option<i64>,
     pub routing: McpRoutingPolicy,
+    pub model_tiers: ModelTierCatalog,
     pub signature_index: Arc<SignatureIndex>,
     pub toolkit_catalog: Arc<ToolkitCatalog>,
     pub import_evidence: Arc<dyn ImportEvidence>,
@@ -168,6 +170,7 @@ impl Default for McpConfig {
             initial_activity_ttl_seconds: 600.0,
             max_active_leases_per_member: None,
             routing: McpRoutingPolicy::default(),
+            model_tiers: ModelTierCatalog::default(),
             signature_index: Arc::new(SignatureIndex::empty()),
             toolkit_catalog: Arc::new(ToolkitCatalog::empty_unavailable()),
             import_evidence: Arc::new(BaseImportsOnly),

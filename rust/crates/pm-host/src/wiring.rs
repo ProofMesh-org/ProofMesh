@@ -1672,10 +1672,10 @@ pub(crate) async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let mcp_config = mcp_config.with_planner_tools(Arc::new(RepositoryPlannerTools::new(
-                repositories.clone(),
-                &config.backend,
-            )));
+            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(
+                RepositoryPlannerTools::new(repositories.clone(), &config.backend),
+            ));
+            mcp_config.model_tiers = registry.live.model_tier_catalog();
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),

@@ -13,14 +13,22 @@ use pm_domain::{ClusterLiveRaw, DomainError, HealthStatus, RuntimeInfo, Schedule
 use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use tiers::{tier_catalog_payload, TierConfig};
+
+/// The HTTP and MCP readers share the host's rules and redaction inputs.
+#[derive(Clone, Default)]
+pub struct ModelTierCatalog {
+    tiers: Arc<TierConfig>,
+    secrets: Arc<[String]>,
+}
 
 pub struct LiveService<R, S> {
     pub(crate) evidence: std::sync::Arc<dyn crate::workbench::ImportEvidence>,
     repo: R,
     system: DefaultHostService<S>,
-    tiers: TierConfig,
-    secrets: Vec<String>,
+    tiers: Arc<TierConfig>,
+    secrets: Arc<[String]>,
     public_dashboard: bool,
     pub worker_stale_seconds: f64,
     tier_summary: Value,
@@ -40,8 +48,8 @@ impl<R, S> LiveService<R, S> {
             repo,
             system: DefaultHostService::new(system),
             tier_summary: tiers::summary(&tiers.tier_overrides),
-            tiers,
-            secrets,
+            tiers: Arc::new(tiers),
+            secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
             worker_stale_seconds: 90.0,
         }
@@ -63,6 +71,25 @@ impl<R, S> LiveService<R, S> {
         model_id: Option<&str>,
     ) -> Result<Value, DomainError> {
         self.authorize(auth, ReadRoute::ModelTiers)?;
+        self.model_tier_catalog().query(auth, model_id)
+    }
+
+    pub fn model_tier_catalog(&self) -> ModelTierCatalog {
+        ModelTierCatalog {
+            tiers: self.tiers.clone(),
+            secrets: self.secrets.clone(),
+        }
+    }
+}
+
+impl ModelTierCatalog {
+    // Each transport authorizes the caller separately. Prover instances may
+    // use the MCP tool even though they cannot access dashboard routes.
+    pub(crate) fn query(
+        &self,
+        auth: &AuthContext,
+        model_id: Option<&str>,
+    ) -> Result<Value, DomainError> {
         let rules = self
             .tiers
             .rules(auth.member_id.as_deref().filter(|_| auth.authenticated()));

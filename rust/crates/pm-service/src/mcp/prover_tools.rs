@@ -4,7 +4,6 @@
 //! assembly.  SQL and transaction boundaries stay behind `McpProverRepository`.
 
 use super::{McpService, McpSession, NativeToolError};
-use crate::live::tiers::tier_catalog_payload;
 use pm_data::{McpProverRepository, NodeWriteRepository};
 use serde_json::{json, Value};
 
@@ -76,16 +75,15 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
     let result = match name {
         "get_decomposition_guide" => Some(json!({"format":"markdown","markdown":GUIDE})),
         "get_model_tiers" => {
-            let mut payload = tier_catalog_payload(&[]);
-            if let Some(model_id) = args.get("model_id").and_then(Value::as_str) {
-                let normalized = crate::live::tiers::normalize_model_id(model_id)?;
-                payload["classification"] = crate::live::tiers::classify_model(&normalized, &[]);
-            } else if args.get("model_id").is_some() {
-                return Err(
-                    pm_domain::DomainError::BadRequest("model_id must be a string".into()).into(),
-                );
-            }
-            Some(payload)
+            let model_id = args
+                .get("model_id")
+                .map(|id| {
+                    id.as_str().ok_or_else(|| {
+                        pm_domain::DomainError::BadRequest("model_id must be a string".into())
+                    })
+                })
+                .transpose()?;
+            Some(service.config.model_tiers.query(&session.auth, model_id)?)
         }
         "list_failure_history" => {
             let task_id = required(args, "task_id")?;
