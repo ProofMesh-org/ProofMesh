@@ -76,6 +76,30 @@ For a failure check, run `env -u PROOFMESH_DATABASE_URL PROOFMESH_REQUIRE_PG_TES
 
 ## Remaining comparisons
 
+## Issue #499 Worker and Verifier batch
+
+The six retained legacy files in this batch contain 44 pytest IDs. The review
+closed two IDs to `partial` coverage and kept 42 as `legacy`. The partial
+coverage is deliberately narrow. Rust now checks the admission URL transport
+rules, including secure remote URLs and HTTP loopback exceptions, and its
+compiler workspace test checks shared-reader and exclusive-writer locking.
+Those tests do not cover Python's tier normalization, canonical admission
+fingerprints or automatic verifier-slot sizing.
+
+The 42 retained legacy IDs remain required because the current Rust Worker has
+no team-admission challenge, grant-reuse or certificate-export path. The eight
+startup cases and four retry cases exercise the Python admission-policy HTTP
+reader, including incomplete gzip and chunked bodies, malformed status lines,
+retry limits and permanent errors. The six stage cases exercise challenge,
+baseline, L1, L2 and certificate failure redaction plus grant suppression.
+The mock-verifier case depends on the Python mock backend. The tier and digest
+parts of the other verifier case remain Python-only. The remaining 22 Worker bundle cases depend on the direct
+Python result helper, AXIOMS and queue routing, non-finite JSON parsing, or
+legacy scheduling and backend compatibility flags. The two compile-lock IDs
+also retain Python's slot-count assertions. None of these legacy cases is a
+PostgreSQL test, so they remain in this document to keep the native inventory
+and its reason for retention together.
+
 The original `d31e57f` pytest inventory has 373 parameterized IDs across 23 test modules, plus the shared `conftest.py` and separate Live driver. At `81a3a58` there are 437 pytest IDs. Of these, 361 keep the same ID and 76 were added. The 12 earlier IDs absent from this checkout are the 11 deployment tests in [deployment.rs](../rust/tools/pm-tools/tests/deployment.rs) and the combined repository gate split across [layers.rs](../rust/tools/pm-tools/tests/layers.rs) and [verifier_recipe_cli.rs](../rust/tools/pm-tools/tests/verifier_recipe_cli.rs). Matching IDs indicate inventory overlap only.
 
 The [draft HTTP tests](../rust/crates/pm-worker/src/transport/draft_roundtrip.rs) exercise the daemon after registration, using a loopback Host and a disposable completion journal. The 104 cases cover 81 malformed extension lists, three missing extension lists, seven invalid import lists, a missing allowed-import list, six fingerprints and six finite malformed budgets. Each invalid input must skip the execution callback, report once and leave no pending completion. The budget cases also check an idle claim. A subsequent valid epoch on the same registration executes once, with both epochs confirmed in the journal. The instrumented executor substitutes for Lean. Successful return, no pending record and the next successful job check slot release in the synchronous Rust worker. Python tracks this using two internal counters.

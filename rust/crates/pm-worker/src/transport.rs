@@ -264,6 +264,13 @@ mod tests {
     }
 
     #[test]
+    fn accepts_loopback_http_for_admission_transport() {
+        for url in ["http://127.0.0.1:8765", "http://localhost:8765"] {
+            assert!(Host::new(url, "fixture", Duration::from_secs(1)).is_ok());
+        }
+    }
+
+    #[test]
     fn invalid_heartbeat_clears_previous_readiness_before_io() {
         let host = Host::new("https://example.invalid", "fixture", Duration::from_secs(1)).unwrap();
         let mut reg = Registration::new("test".into()).unwrap();
