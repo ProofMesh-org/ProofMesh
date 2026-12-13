@@ -68,7 +68,7 @@ pub struct RegistryService<R, S> {
     registry: Arc<ServiceRegistry<R, S>>,
     /// Short-lived cache for the anonymous public snapshot; the Python host
     /// serves the same snapshot for `public_live_cache_seconds`.
-    public_live_cache: SnapshotCache,
+    public_live_cache: [SnapshotCache; 5],
     health_extras: HealthExtras,
 }
 
@@ -105,7 +105,7 @@ impl<R, S> RegistryService<R, S> {
     ) -> Self {
         Self {
             registry,
-            public_live_cache: SnapshotCache::new(public_live_cache_ttl),
+            public_live_cache: std::array::from_fn(|_| SnapshotCache::new(public_live_cache_ttl)),
             health_extras,
         }
     }
@@ -181,11 +181,21 @@ where
         public: bool,
         host_started_at: Option<f64>,
         online_window_seconds: f64,
+        sections: pm_service::live::LiveSections,
     ) -> Result<LiveSnapshot, DomainError> {
         let cacheable = public && !auth.authenticated();
+        // Anonymous variants must never share a validator or a cached body.
+        let index = match sections {
+            pm_service::live::LiveSections::Online => 4,
+            pm_service::live::LiveSections::Dashboard {
+                tasks_summary,
+                leaderboards,
+            } => usize::from(tasks_summary) + 2 * usize::from(leaderboards),
+        };
+        let cache = &self.public_live_cache[index];
         let started = std::time::Instant::now();
         if cacheable {
-            if let Some(snapshot) = self.public_live_cache.cached().await {
+            if let Some(snapshot) = cache.cached().await {
                 if tracing::enabled!(
                     target: pm_domain::checkpoint::CHECKPOINT_TARGET,
                     tracing::Level::INFO
@@ -198,10 +208,7 @@ where
                     .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
                     .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
                     .detail_kv("hit", serde_json::json!(true))
-                    .detail_kv(
-                        "ttl_secs",
-                        serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
-                    );
+                    .detail_kv("ttl_secs", serde_json::json!(cache.ttl.as_secs_f64()));
                     tracing::info!(
                         target: pm_domain::checkpoint::CHECKPOINT_TARGET,
                         checkpoint_json = %ev.to_json_line()
@@ -213,10 +220,17 @@ where
         let snapshot = self
             .registry
             .live
-            .cluster_live(auth, now, public, host_started_at, online_window_seconds)
+            .cluster_live_sections(
+                auth,
+                now,
+                public,
+                host_started_at,
+                online_window_seconds,
+                sections,
+            )
             .await?;
         if cacheable {
-            self.public_live_cache.store(snapshot.clone()).await;
+            cache.store(snapshot.clone()).await;
             if tracing::enabled!(
                 target: pm_domain::checkpoint::CHECKPOINT_TARGET,
                 tracing::Level::INFO
@@ -229,10 +243,7 @@ where
                 .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
                 .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
                 .detail_kv("hit", serde_json::json!(false))
-                .detail_kv(
-                    "ttl_secs",
-                    serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
-                );
+                .detail_kv("ttl_secs", serde_json::json!(cache.ttl.as_secs_f64()));
                 tracing::info!(
                     target: pm_domain::checkpoint::CHECKPOINT_TARGET,
                     checkpoint_json = %ev.to_json_line()
@@ -848,6 +859,7 @@ impl ReadService for UnwiredReadService {
         _public: bool,
         _host_started_at: Option<f64>,
         _online_window_seconds: f64,
+        _sections: pm_service::live::LiveSections,
     ) -> Result<LiveSnapshot, DomainError> {
         Err(unwired())
     }

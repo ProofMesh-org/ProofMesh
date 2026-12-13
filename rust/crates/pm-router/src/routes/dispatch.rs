@@ -11,7 +11,7 @@ use pm_service::auth::ReadRoute;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value};
-use crate::routes::json_response;
+
 use crate::traffic::Query;
 use crate::AppState;
 
@@ -61,7 +61,7 @@ pub async fn queue(State(state): State<AppState>, request: Request) -> Response 
             request.method(),
             &auth,
             Query::QUEUE,
-            json_response(&payload),
+            super::validated_json_response(&payload, request.headers()),
         ),
         Err(error) => ApiError::from(error).into_response(),
     }

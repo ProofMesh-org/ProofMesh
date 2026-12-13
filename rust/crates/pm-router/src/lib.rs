@@ -1256,13 +1256,20 @@ mod tests {
             public: bool,
             _host_started_at: Option<f64>,
             _online_window_seconds: f64,
+            sections: pm_service::live::LiveSections,
         ) -> Result<LiveSnapshot, DomainError> {
             if let Some(error) = &self.live_error {
                 return Err(error.clone());
             }
+            if sections == pm_service::live::LiveSections::Online {
+                return Ok(LiveSnapshot {
+                    etag: weak_etag(b"badge"),
+                    payload: json!({"online":{"total_nodes":0,"window_seconds":300}}),
+                });
+            }
             let payload = json!({
                 "runtime": {"service": SERVICE_NAME},
-                "online": {"total_nodes": 0},
+                "online": {"total_nodes": 0, "window_seconds":300},
                 "outcomes": {"tasks_total": 0},
                 "tasks_summary": [{
                     "task_id": "T-1", "module_name": "Main", "status": "OPEN", "open_nodes": 1
@@ -1368,6 +1375,11 @@ mod tests {
         ) -> Result<Value, DomainError> {
             if task_id == "missing" {
                 return Err(DomainError::NotFound(task_id.to_string()));
+            }
+            if task_id == "with-source" && _auth.planner() {
+                return Ok(
+                    json!({"task_id": task_id, "merged_source": "example : True := trivial"}),
+                );
             }
             Ok(json!({
                 "task_id": task_id,
@@ -1730,6 +1742,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn online_badge_is_counts_only_and_has_an_independent_validator() {
+        let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+        let path = "/api/cluster/live?public=1&view=online";
+        let (status, headers, body) = call(app.clone(), request(path)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json(&body),
+            json!({"online":{"total_nodes":0,"window_seconds":300}})
+        );
+        for (url, expected) in [
+            (path, StatusCode::NOT_MODIFIED),
+            ("/api/cluster/live?public=1", StatusCode::OK),
+            (
+                "/api/cluster/live?public=0&view=online",
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let mut req = request(url);
+            req.headers_mut()
+                .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
+            assert_eq!(call(app.clone(), req).await.0, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn cluster_live_view_follows_identity_not_the_query() {
         let app = build_router(state_with(&[RouteGroup::ClusterLive]));
 
@@ -1810,9 +1847,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_summary_keeps_the_full_planner_view_available_on_demand() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+        let path = "/api/tasks/with-source";
+        let (_, headers, body) = call(app.clone(), request_with_token(path, "planner")).await;
+        assert!(json(&body)["merged_source"].is_string());
+        let mut slim = request_with_token("/api/tasks/with-source?include_proofs=0", "planner");
+        slim.headers_mut()
+            .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
+        let (status, _, body) = call(app, slim).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body), json!({"task_id":"with-source"}));
+    }
+
+    #[tokio::test]
     async fn task_validators_follow_authorization_and_view() {
         let app = build_router(state_with(&RouteGroup::ALL));
-        for path in ["/api/tasks", "/api/tasks/T-1"] {
+        for path in [
+            "/api/tasks",
+            "/api/tasks/T-1",
+            "/api/dispatch/queue",
+            "/api/leaderboard",
+        ] {
             let (_, headers, body) = call(app.clone(), request_with_token(path, "member")).await;
             assert_eq!(headers[header::ETAG], weak_etag(&body));
             assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");

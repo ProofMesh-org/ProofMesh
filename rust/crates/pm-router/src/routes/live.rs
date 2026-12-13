@@ -49,6 +49,16 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
     // Anonymous callers and verifier-only members see the redacted snapshot;
     // every other authenticated role keeps the private diagnostics.
     let public = !auth.authenticated() || auth.verifier_only();
+    let sections = if query_value(&pairs, "view") == Some("online") {
+        pm_service::live::LiveSections::Online
+    } else {
+        let omit = query_value(&pairs, "omit").unwrap_or_default();
+        let includes = |section| !omit.split(',').any(|s| s == section);
+        pm_service::live::LiveSections::Dashboard {
+            tasks_summary: includes("tasks_summary"),
+            leaderboards: includes("leaderboards"),
+        }
+    };
     match state
         .service()
         .cluster_live(
@@ -57,6 +67,7 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
             public,
             state.host_started_at(),
             state.online_window_seconds(),
+            sections,
         )
         .await
     {
@@ -173,7 +184,7 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
             request.method(),
             &auth,
             Query::BOARD,
-            json_response(&payload),
+            super::validated_json_response(&payload, request.headers()),
         ),
         Err(error) => ApiError::from(error).into_response(),
     }

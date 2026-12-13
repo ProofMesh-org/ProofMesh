@@ -88,6 +88,18 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
     let snapshot = repo.cluster_live_snapshot(100., 10.).await.unwrap();
     let public = repo.live_projection(100., 10., false).await.unwrap();
     let private = repo.live_projection(100., 10., true).await.unwrap();
+    let online = repo.online_projection(100., 10.).await.unwrap();
+    assert_eq!(online.presence, public.presence);
+    assert_eq!(online.active_leases, public.active_leases);
+    assert_eq!(online.researchers, public.researchers);
+    assert_eq!(online.verifiers, public.verifiers);
+    assert_eq!(online.capacity.host, public.capacity.host);
+    let slim = repo
+        .live_projection_with_details(100., 10., true, false)
+        .await
+        .unwrap();
+    assert!(slim.task_nodes.is_empty() && slim.task_failures.is_empty());
+    assert_eq!(slim.tasks, private.tasks);
     assert!(public.task_failures.is_empty());
     assert_eq!(
         private.task_failures["t"],

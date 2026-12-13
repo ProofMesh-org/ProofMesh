@@ -150,6 +150,7 @@ pub(super) fn aggregate(
     input: &ContributionInputs,
     online: &BTreeSet<String>,
     tiers: &[(String, String)],
+    include_leaderboards: bool,
 ) -> Result<Report, DomainError> {
     let mut groups = Groups::default();
     let nodes = input
@@ -157,7 +158,11 @@ pub(super) fn aggregate(
         .iter()
         .map(|n| (n.node_id.as_str(), n))
         .collect();
-    let impact = proof_impact(&input.nodes, &nodes)?;
+    let impact = if include_leaderboards {
+        proof_impact(&input.nodes, &nodes)?
+    } else {
+        BTreeMap::new()
+    };
     for n in &input.nodes {
         let Some(author) = n.contributor.as_deref() else {
             continue;
@@ -249,6 +254,9 @@ pub(super) fn aggregate(
         lines += person.lines;
         assists += person.handoffs.len();
         triggers += person.triggers.len();
+        if !include_leaderboards {
+            continue;
+        }
         let seconds = round(counts.active_seconds, 1);
         let minutes = round(seconds / 60., 2);
         let impact = round(impact.get(name).copied().unwrap_or_default(), 2);
@@ -264,6 +272,17 @@ pub(super) fn aggregate(
             .unwrap()
             .extend(metrics.as_object().unwrap().clone());
         ranking.push((score, impact, counts.verified_leaves, seconds, name, row));
+    }
+    let tokens = json!({"self_reported_total":tokens,"self_reported_input":input_tokens,
+            "self_reported_output":output_tokens,"self_reported_exploration":research_tokens});
+    let outcomes = json!({"verified_leaves":leaves,"accepted_decompositions":decomps,"verified_lines":lines,
+            "assisted_handoffs":assists,"useful_replan_triggers":triggers});
+    if !include_leaderboards {
+        return Ok(Report {
+            tokens,
+            outcomes,
+            leaderboards: Value::Null,
+        });
     }
     total = round(total, 2);
     ranking.sort_by(|a, b| {
@@ -304,10 +323,8 @@ pub(super) fn aggregate(
         })
         .collect();
     Ok(Report {
-        tokens: json!({"self_reported_total":tokens,"self_reported_input":input_tokens,
-            "self_reported_output":output_tokens,"self_reported_exploration":research_tokens}),
-        outcomes: json!({"verified_leaves":leaves,"accepted_decompositions":decomps,"verified_lines":lines,
-            "assisted_handoffs":assists,"useful_replan_triggers":triggers}),
+        tokens,
+        outcomes,
         leaderboards: json!({"members":members,"models":models,"harnesses":harnesses,"scoring_formula":SCORING_FORMULA}),
     })
 }
@@ -342,6 +359,7 @@ mod tests {
             inputs,
             &BTreeSet::from(["A".to_owned()]),
             &[("model".into(), "S".into())],
+            true,
         )
         .unwrap()
     }

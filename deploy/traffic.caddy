@@ -1,0 +1,31 @@
+# Optional site-level import. Set PROOFMESH_TRAFFIC_LOG to a private writable file.
+# Record only fixed route labels and response statistics, never URIs or headers.
+map {path} {pm_route} {
+    /api/cluster/live live
+    /api/tasks tasks
+    ~^/api/tasks/[^/]+$ task
+    /api/dispatch/queue queue
+    /api/leaderboard leaderboard
+    /api/verifiers/heartbeat heartbeat
+    /mcp mcp
+    default other
+}
+log_append pm_route {pm_route}
+log_append pm_encoding {http.response.header.Content-Encoding}
+log {
+    output file {$PROOFMESH_TRAFFIC_LOG} {
+        mode 0600
+        roll_size 8MiB
+        roll_keep 3
+        roll_keep_for 48h
+    }
+    format filter {
+        wrap json
+        fields {
+            request delete
+            resp_headers delete
+            user_id delete
+            bytes_read delete
+        }
+    }
+}

@@ -9,7 +9,7 @@ use pm_domain::{TaskNoteQuery, TaskQuery};
 use pm_service::auth::ReadRoute;
 
 use crate::error::ApiError;
-use crate::extract::{credentials, now_seconds, parse_pairs};
+use crate::extract::{credentials, now_seconds, parse_pairs, query_value};
 use crate::routes::json_response;
 use crate::traffic::Query;
 use crate::AppState;
@@ -64,13 +64,30 @@ pub async fn overview(
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let include_proofs = match query_value(&pairs, "include_proofs") {
+        None | Some("1") => true,
+        Some("0") => false,
+        _ => return ApiError::bad_request("include_proofs must be 0 or 1").into_response(),
+    };
     match state.service().task_overview(&auth, now, &task_id).await {
-        Ok(payload) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::TASK,
-            super::validated_json_response(&payload, request.headers()),
-        ),
+        Ok(mut payload) => {
+            // The current node projection already excludes proof terms.
+            if !include_proofs {
+                if let Some(task) = payload.as_object_mut() {
+                    task.remove("merged_source");
+                }
+            }
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::TASK,
+                super::validated_json_response(&payload, request.headers()),
+            )
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }

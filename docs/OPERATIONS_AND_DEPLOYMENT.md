@@ -501,9 +501,34 @@ proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 
 Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/zhu-chen/ProofMesh.git` 安装对应的 `vX.Y.Z` 标签，也可用 `--source` / `--update-source` 指定可信来源。Worker 自动升级默认关闭；开启后会等待在途认领、编译和回传全部完成后再升级并重启，失败则冷却后恢复领单。
 
+## 降低轮询流量
+
+旧调用方无需改参数。新 Web 按页面选择响应内容，建议先升级 Engine。直接使用 HTTP 的脚本应启用自动解压，例如 `curl --compressed`。未声明支持压缩的请求仍会收到原始响应。Engine 内的流量预算继续按代理压缩前的响应体计量。
+
+- 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes` 和 `online.window_seconds`。与完整快照共用权限规则，数据库仅读在线统计所需的记录。
+- 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略当前标签不展示的数据。缺省请求保留完整响应。匿名缓存按视图分开，私有快照不进入共享缓存。
+- 工作台通过 `GET /api/tasks/{id}?include_proofs=0` 省略 Planner 的合并源码。完整详情仍遵循原权限。节点本身只含状态、命题和调度等信息。
+- 任务列表、详情、调度队列和排行榜支持 `If-None-Match`。只有视图内容不变才返回空体 304。客户端按完整查询地址和登录身份隔离缓存，凭据改变时清空。内容有变化时返回所选视图的完整新内容。
+
+### 可选的代理流量计量
+
+随附的 [traffic.caddy](../deploy/traffic.caddy) 在 Caddy 2.11.6 验证过。若站点已有访问日志，合并现有配置，避免重复登记同一站点。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。先验证完整配置。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时。仅使用固定路径分类，删除请求、响应头和用户标识。默认模板不启用日志。
+
+对选定时间窗口内的日志按路径与编码汇总，检查未压缩的大响应和 304 命中。下面的命令读取单个文件，跨轮转窗口时应合并相应归档。
+
+```sh
+jq -s 'group_by([.pm_route,.pm_encoding]) | map({
+  route: .[0].pm_route, encoding: (.[0].pm_encoding // ""),
+  requests: length, bytes: (map(.size) | add),
+  unchanged: (map(select(.status == 304)) | length)
+})' "$PROOFMESH_TRAFFIC_LOG"
+```
+
+`size` 记录经过编码的 HTTP 响应体字节，未包含 TLS 和协议头。对比相同长度、相近活跃度的窗口，单独核对网卡出站总量和云厂商计费数据。
+
 ## Caddy 与 pm-host 的同域部署
 
-同机部署时，Caddy 接收公网 HTTPS，并为 `/api/cluster/live` 和 `/api/verifiers` 启用 Zstandard 和 gzip 压缩。将 [pm-host.service.example](../deploy/pm-host.service.example)、[pm-host.env.example](../deploy/pm-host.env.example) 和 [Caddyfile.example](../deploy/Caddyfile.example) 配套使用。服务单元读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`；启动前准备已迁移的 PostgreSQL 16 数据库和 Host 凭据。
+同机部署时，Caddy 接收公网 HTTPS，并为集群快照、Verifier 列表、任务列表与详情、调度队列和排行榜启用 Zstandard 和 gzip 协商压缩。将 [pm-host.service.example](../deploy/pm-host.service.example)、[pm-host.env.example](../deploy/pm-host.env.example) 和 [Caddyfile.example](../deploy/Caddyfile.example) 配套使用。服务单元读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`；启动前准备已迁移的 PostgreSQL 16 数据库和 Host 凭据。
 
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |

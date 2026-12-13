@@ -17,11 +17,29 @@ pub trait ClusterRepository: Send + Sync {
         now: f64,
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError>;
+    async fn online_projection(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.live_projection_with_details(now, online_window_seconds, false, false)
+            .await
+    }
     async fn live_projection(
         &self,
         now: f64,
         online_window_seconds: f64,
         private: bool,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.live_projection_with_details(now, online_window_seconds, private, true)
+            .await
+    }
+    async fn live_projection_with_details(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        private: bool,
+        task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError>;
 
     /// Dispatch queue projection (#416 E): tasks eligible for dispatch under
@@ -111,11 +129,23 @@ impl ClusterRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
-    async fn live_projection(
+    async fn online_projection(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let mut raw = presence(&mut tx, now, online_window_seconds).await?;
+        raw.capacity.host = super::capacity::host(&mut tx).await?;
+        tx.commit().await?;
+        Ok(raw)
+    }
+    async fn live_projection_with_details(
         &self,
         now: f64,
         online_window_seconds: f64,
         private: bool,
+        task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let mut value = snapshot(&mut tx, now, online_window_seconds).await?;
@@ -125,8 +155,10 @@ impl ClusterRepository for PgRepositories {
         }
         value.capacity = super::capacity::fetch(&mut tx, now, private).await?;
         value.contributions = super::contribution::load(&mut tx).await?;
-        (value.task_nodes, value.task_failures) =
-            tasks::live_details(&mut tx, now, &value.tasks, private).await?;
+        if task_details {
+            (value.task_nodes, value.task_failures) =
+                tasks::live_details(&mut tx, now, &value.tasks, private).await?;
+        }
         tx.commit().await?;
         Ok(value)
     }
@@ -190,7 +222,7 @@ async fn policy(db: &mut PgConnection, now: f64) -> Result<SchedulePolicyRecord,
     let latest = optional(db, sqlx::query(LATEST_GENERATION).bind(now)).await?;
     Ok(schedule(latest.as_ref(), now))
 }
-async fn snapshot(
+async fn presence(
     db: &mut PgConnection,
     now: f64,
     window: f64,
@@ -201,17 +233,27 @@ async fn snapshot(
         .await?;
     Ok(ClusterLiveRaw {
         researchers,
+        presence: list(db, sqlx::query(PRESENCE).bind(now - window)).await?,
+        active_leases: list(db, sqlx::query(ACTIVE_LEASES).bind(now)).await?,
+        verifiers: list(db, sqlx::query(VERIFIERS)).await?,
+        ..Default::default()
+    })
+}
+
+async fn snapshot(
+    db: &mut PgConnection,
+    now: f64,
+    window: f64,
+) -> Result<ClusterLiveRaw, DataError> {
+    Ok(ClusterLiveRaw {
         usage: usage(db, now).await?,
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
         tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
         totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
-        presence: list(db, sqlx::query(PRESENCE).bind(now - window)).await?,
-        active_leases: list(db, sqlx::query(ACTIVE_LEASES).bind(now)).await?,
-        verifiers: list(db, sqlx::query(VERIFIERS)).await?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
-        ..Default::default()
+        ..presence(db, now, window).await?
     })
 }
 
