@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import signal
+import sys
 
 import pytest
 
 import proofmesh.verifier as verifier_module
+from proofmesh import local_config
 from proofmesh.admission import digest, fingerprint, normalize_tier, validate_host_url
 from proofmesh.guard import check_lean_source, check_scoped_fragment
 from proofmesh.verifier import Verifier
@@ -152,3 +155,73 @@ def test_admission_url_tier_and_digest_contracts():
     assert fingerprint({"lean_toolchain": "v4.36.0", "tier": "basic"}) == fingerprint(
         {"tier": "basic", "lean_toolchain": "v4.36.0"}
     )
+
+def test_extra_lean_path_dirs_windows_separator(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    raw = f'"{a}"; {b};relative;.'
+    assert local_config.extra_lean_path_dirs({"PROOFMESH_EXTRA_PATH": raw}, sep=";") == [str(a), str(b)]
+
+
+def test_extra_lean_path_dirs_dedup_and_relative(tmp_path):
+    a = tmp_path / "a"
+    a.mkdir()
+    raw = os.pathsep.join([str(a), str(a), "rel", "a/b", ""])
+    assert local_config.extra_lean_path_dirs({"PROOFMESH_EXTRA_PATH": raw}) == [str(a)]
+
+
+def test_build_lean_env_windows_adds_git_when_include_git_false(monkeypatch, tmp_path):
+    git_dir = tmp_path / "git" / "cmd"
+    git_dir.mkdir(parents=True)
+    git = git_dir / ("git.exe" if sys.platform == "win32" else "git")
+    git.write_text("")
+    if sys.platform != "win32":
+        git.chmod(0o755)
+    monkeypatch.setattr(local_config.os, "name", "nt")
+    env = local_config.build_lean_env(
+        base_env={"PATH": str(git_dir), "SYSTEMROOT": str(tmp_path / "win")})
+    assert str(git_dir) in env["PATH"].split(os.pathsep)
+
+
+def test_build_lean_env_posix_omits_git_without_include_git(monkeypatch, tmp_path):
+    git_dir = tmp_path / "git" / "cmd"
+    git_dir.mkdir(parents=True)
+    git = git_dir / ("git.exe" if sys.platform == "win32" else "git")
+    git.write_text("")
+    if sys.platform != "win32":
+        git.chmod(0o755)
+    monkeypatch.setattr(local_config.os, "name", "posix")
+    env = local_config.build_lean_env(base_env={"PATH": str(git_dir)})
+    assert all(os.path.normcase(entry) != os.path.normcase(str(git_dir))
+               for entry in env["PATH"].split(os.pathsep))
+
+
+def test_build_lean_env_extra_path_default_isolated(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    base_env = {"PATH": "", "PROOFMESH_EXTRA_PATH": str(tools)}
+    assert all(os.path.normcase(entry) != os.path.normcase(str(tools))
+               for entry in local_config.build_lean_env(base_env=base_env)["PATH"].split(os.pathsep))
+    env = local_config.build_lean_env(base_env=base_env, include_extra=True)
+    assert str(tools) in env["PATH"].split(os.pathsep)
+
+
+def test_build_lean_env_extra_path_after_lean_bin(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    lean_bin = tmp_path / "lean" / "bin"
+    lean_bin.mkdir(parents=True)
+    env = local_config.build_lean_env(
+        str(lean_bin), base_env={"PATH": "", "PROOFMESH_EXTRA_PATH": str(tools)}, include_extra=True)
+    entries = [os.path.normcase(entry) for entry in env["PATH"].split(os.pathsep)]
+    assert entries[0] == os.path.normcase(str(lean_bin))
+    assert entries.index(os.path.normcase(str(tools))) > 0
+
+
+def test_build_lean_env_missing_git_is_not_fatal(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_config.os, "name", "nt")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    env = local_config.build_lean_env(base_env={"PATH": str(empty), "SYSTEMROOT": str(tmp_path / "win")})
+    assert "PATH" in env

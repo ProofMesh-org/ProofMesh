@@ -358,7 +358,29 @@ def add_l1_options(parser, *, images=True, external="unsafe-host-l1"):
     parser.add_argument("--" + external, action=argparse.BooleanOptionalAction, default=None)
 
 
-def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=False):
+def extra_lean_path_dirs(host, sep=None):
+    """Operator-provided extra tool directories, sanitized for child PATHs.
+
+    Entries are stripped of surrounding whitespace and quotes; relative paths
+    and paths containing NUL bytes are ignored. Duplicates are compared with
+    ``os.path.normcase`` so Windows paths differing only by case collapse.
+    """
+    dirs = []
+    for raw in host.get("PROOFMESH_EXTRA_PATH", "").split(os.pathsep if sep is None else sep):
+        entry = raw.strip()
+        if len(entry) >= 2 and entry[0] == entry[-1] and entry[0] in "\"'":
+            entry = entry[1:-1].strip()
+        if not entry or "\x00" in entry or not Path(entry).is_absolute():
+            continue
+        key = os.path.normcase(entry)
+        if any(os.path.normcase(d) == key for d in dirs):
+            continue
+        dirs.append(entry)
+    return dirs
+
+
+def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=False,
+                   include_extra=False):
     host = os.environ if base_env is None else base_env
     home = str(temp_home or tempfile.gettempdir())
     env = dict(CACHE_ENV, HOME=home)
@@ -375,10 +397,19 @@ def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=
         lake = shutil.which("lake", path=host.get("PATH", os.defpath))
         if lake and str(Path(lake).absolute().parent) not in dirs:
             lean_bin = Path(lake).absolute().parent
-    if include_git:
+    # `lake env lean` resolves project dependencies through git; on Windows the
+    # minimal PATH built above never contains it, so verify locally only works
+    # when git is discoverable from the host PATH.
+    if include_git or os.name == "nt":
         git = shutil.which("git", path=host.get("PATH", os.defpath))
         if git:
             dirs.append(str(Path(git).absolute().parent))
+    if include_extra:
+        existing = {os.path.normcase(d) for d in dirs}
+        for extra in extra_lean_path_dirs(host):
+            if os.path.normcase(extra) not in existing:
+                dirs.append(extra)
+                existing.add(os.path.normcase(extra))
     if lean_bin:
         dirs.insert(0, str(lean_bin))
     env["PATH"] = os.pathsep.join(dict.fromkeys(d for d in dirs if d))

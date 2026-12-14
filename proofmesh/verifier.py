@@ -421,7 +421,7 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
     cmd = [sys.executable, str(script), str(source_path), "--repo", str(goldbach_repo),
            "--module", module, "--rel-path", rel_path, "--community-imports", ",".join(community_imports)]
     if _worker_lease.get() is None:
-        return subprocess.run(cmd, env=build_lean_env(), capture_output=True, text=True, timeout=timeout, check=True)
+        return subprocess.run(cmd, env=build_lean_env(include_extra=True), capture_output=True, text=True, timeout=timeout, check=True)
     with tempfile.TemporaryFile() as output:
         code, _ = run_compiler(cmd, output=output, cwd=None, local=False, timeout=timeout)
         output.seek(0)
