@@ -200,3 +200,25 @@ def test_verification_receipt_and_compiler_use_same_artifact_during_build(contai
     assert receipt["environment_verified"]
     assert receipt["environment_fingerprint"]["module_builds"] == compiled == [original]
     assert build_ref("Toy.Other", (".olean", b"replacement")) in published["module_builds"]
+
+
+@pytest.mark.parametrize("mode", ["libraries", "sandbox", "container"])
+def test_inventory_caps_output_before_readback(container_worker, monkeypatch, mode):
+    verifier = container_worker.verifier
+    limit = 8192
+    monkeypatch.setattr(verifier_inventory, "MAX_SCAN_OUTPUT_BYTES", limit)
+    monkeypatch.setattr(verifier_inventory, "build_l1_bwrap_command", lambda *a, **kw: ["lake", "env"])
+
+    def oversized(command, *, output, max_output_bytes, **options):
+        assert max_output_bytes == limit + 1
+        output.write(b"x" * max_output_bytes)
+        return 0, None
+
+    monkeypatch.setattr(verifier_inventory, "run_compiler", oversized)
+    with pytest.raises(verifier_inventory.ScanOutputTooLarge):
+        if mode == "libraries":
+            verifier_inventory._installed_libraries(verifier.project_dir, verifier.lean_bin)
+        elif mode == "sandbox":
+            verifier_inventory._sandbox_scan(verifier.project_dir, verifier)
+        else:
+            verifier_inventory._container_scan(verifier.project_dir, verifier)

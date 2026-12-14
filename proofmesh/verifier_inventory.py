@@ -79,9 +79,12 @@ exec lake env sh -c {shlex.quote(LAKE_SCAN)}
 def _installed_libraries(project, lean_bin):
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
         status, _ = run_compiler(["lake", "env"], output=output, cwd=project,
-                                 timeout=SCAN_TIMEOUT, local=True, lean_bin=lean_bin, temp_home=home)
+                                 timeout=SCAN_TIMEOUT, local=True, lean_bin=lean_bin, temp_home=home,
+                                 max_output_bytes=MAX_SCAN_OUTPUT_BYTES + 1)
         if status:
             raise ValueError("could not read the local Lake library search path")
+        if output.seek(0, os.SEEK_END) > MAX_SCAN_OUTPUT_BYTES:
+            raise ScanOutputTooLarge("Lake library search path exceeded its output limit")
         output.seek(0)
         settings = {}
         for line in output:
@@ -136,7 +139,7 @@ def _sandbox_scan(project, verifier, *options):
                                      timeout=SCAN_TIMEOUT, lake_args=("sh", "-c", LAKE_SCAN, "sh", *options))
     with tempfile.TemporaryFile() as output:
         status, _ = run_compiler(command, output=output, cwd=project, timeout=SCAN_TIMEOUT + 6, local=True,
-                                 lean_bin=verifier.lean_bin)
+                                 lean_bin=verifier.lean_bin, max_output_bytes=MAX_SCAN_OUTPUT_BYTES + 1)
         if status:
             raise ValueError("could not scan Lake libraries in the verifier sandbox")
         output.seek(0)

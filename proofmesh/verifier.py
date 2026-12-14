@@ -42,6 +42,9 @@ from .verifier_contract import (DECLARATION_NAME, EXECUTION_CLASSES, FAILURE_ORI
 BENCHMARK_SCOPE = "ProofMeshBenchmarkCandidate"
 BENCHMARK_CONTRACT = "ProofMeshBenchmarkContract"
 MAX_BENCHMARK_LOG_BYTES = 1024 * 1024
+# Per invocation. Keep additional room for normal Lake build and dependency output.
+MAX_COMPILER_LOG_BYTES = 8 * 1024 * 1024
+COMPILER_OUTPUT_LIMIT = "compiler diagnostic resource limit exceeded or output incomplete"
 LEAN_START_MARKER = "ProofMeshBenchmarkLeanStarted"
 _overlay_paths = ContextVar("lean_overlay_paths", default=())
 _overlay_image = ContextVar("lean_overlay_image", default=None)
@@ -580,6 +583,21 @@ def _available_pipe_reader(pipe):
     return read
 
 
+def _run_with_log_limit(cmd, **options):
+    """Do not consume an artifact when the compiler log was incomplete."""
+    truncated = False
+
+    def mark_truncated():
+        nonlocal truncated
+        truncated = True
+
+    result = run_compiler(cmd, max_output_bytes=MAX_COMPILER_LOG_BYTES,
+                          on_truncate=mark_truncated, **options)
+    if truncated:
+        raise OSError(COMPILER_OUTPUT_LIMIT)
+    return result
+
+
 def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None, include_git=False,
                  lean_path=(), on_invoke=None, max_output_bytes=None, on_truncate=None, deadline=None):
     env = build_lean_env(lean_bin, temp_home=temp_home, include_git=include_git)
@@ -615,8 +633,9 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
     def keep_chunk(chunk):
         nonlocal written
         keep = chunk[:max(0, max_output_bytes - written)]
-        output.write(keep)
-        written += len(keep)
+        if keep:
+            output.write(keep)
+            written += len(keep)
         if len(keep) < len(chunk) and on_truncate is not None:
             on_truncate()
 
@@ -903,8 +922,8 @@ class Verifier(VerificationChecks):
                 # In-place deployment: the container is the sandbox, and the browser
                 # of the export runs exactly like an L1 compile would.
                 command = ["lake", "env", *argv]
-            code, _ = run_compiler(command, output=log, cwd=self.project_dir, timeout=outer_timeout,
-                                   local=True, lean_bin=self.lean_bin)
+            code, _ = _run_with_log_limit(command, output=log, cwd=self.project_dir, timeout=outer_timeout,
+                                        local=True, lean_bin=self.lean_bin)
         return code
 
     def build_module(self, module, image, baseline):
@@ -923,8 +942,8 @@ class Verifier(VerificationChecks):
         with self.compile_lock.slot(), self.workspace_lock.write(), self._compile_slots:
             command = ["lake", "build", f"+{module}:olean"]
             with tempfile.TemporaryFile() as log:
-                code, _ = run_compiler(command, output=log, cwd=self.project_dir,
-                                       timeout=self.l2_timeout, local=True, lean_bin=self.lean_bin)
+                code, _ = _run_with_log_limit(command, output=log, cwd=self.project_dir,
+                                              timeout=self.l2_timeout, local=True, lean_bin=self.lean_bin)
                 if code:
                     log.seek(0)
                     err_text = log.read(2048).decode(errors="replace") or "module build failed"
@@ -1182,11 +1201,10 @@ class Verifier(VerificationChecks):
             'theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide\n'
             '#eval IO.println ("ProofMeshSelfcheckLean:" ++ Lean.versionString)\n'
         )
-        timeout = 20
-        if personal:
-            # Allow cold disk reads in both participant modes. The configured
-            # compile limit and the sandbox resource limits still apply.
-            timeout = 180 if "Mathlib" in imports else 60
+        # Cold Mathlib imports can exceed the lightweight probe budget on any
+        # Worker. _compile also enforces the configured L1/L2 deadline.
+        mathlib = any(item == "Mathlib" or item.startswith("Mathlib.") for item in imports)
+        timeout = 180 if mathlib else (60 if personal else 20)
         info = {}
         with self.workspace_reader(), self._compile_slots, lean_overlays((), image_id):
             errors, compiled, _ = self._compile(source, l2, False, "proofMeshSelfcheck", version_info=info,
@@ -1263,9 +1281,11 @@ class Verifier(VerificationChecks):
                                           timeout=outer_timeout, local=True,
                                           lean_bin=self.lean_bin, temp_home=home_dir, lean_path=overlays,
                                           **({"deadline": deadline} if deadline is not None else {}),
-                                          **({"include_git": True, "on_invoke": lambda argv: observed.update(command=argv, launcher_invoked=True, compiler_invoked=None),
-                                              "max_output_bytes": MAX_BENCHMARK_LOG_BYTES,
-                                              "on_truncate": _mark_truncated}
+                                          max_output_bytes=(MAX_BENCHMARK_LOG_BYTES if observed is not None
+                                                            else MAX_COMPILER_LOG_BYTES),
+                                          on_truncate=_mark_truncated,
+                                          **({"include_git": True, "on_invoke": lambda argv: observed.update(
+                                              command=argv, launcher_invoked=True, compiler_invoked=None)}
                                              if observed is not None else {}))
                 compile_ms = round((time.monotonic() - run_start) * 1000)
             except OSError as exc:
@@ -1311,6 +1331,9 @@ class Verifier(VerificationChecks):
                     errors.append("launcher exited without observable Lean execution")
                     checked = False
                 return errors, checked, usage
+            # Even an exit-0 prefix can omit a later placeholder or audit failure.
+            if stream_truncated:
+                return [COMPILER_OUTPUT_LIMIT], False, usage
             diagnostic = ""
             if code or version_info is not None:
                 diagnostic, _ = self._read_bounded_output(output, keep_tail=True)
@@ -1402,9 +1425,9 @@ class Verifier(VerificationChecks):
             command = ["lake", "env", "lean", *lean_options, "-R", str(source), "-o", str(olean),
                        str(module_source)]
             local, lean_path = True, tuple(dependencies)
-        with self.workspace_reader(), tempfile.TemporaryFile() as diagnostic:
-            code, _ = run_compiler(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
-                                   local=local, lean_bin=self.lean_bin, lean_path=lean_path)
+        with self.workspace_reader(), self._compile_slots, tempfile.TemporaryFile() as diagnostic:
+            code, _ = _run_with_log_limit(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
+                                          local=local, lean_bin=self.lean_bin, lean_path=lean_path)
             if code:
                 message, _ = self._read_bounded_output(diagnostic, keep_tail=True)
                 message = self._compact_compiler_diagnostic(message)
