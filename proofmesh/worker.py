@@ -920,14 +920,21 @@ class VerifierWorker:
         return self._selfcheck_result is not None and all(
             check["ok"] for check in self._selfcheck_result["checks"].values())
 
+    def _claims_blocked(self):
+        # Read these flags while holding _lock, including after probe heartbeats.
+        return (self._pending_update or self.stop_event.is_set()
+                or self._dispatch_paused or self._selfcheck_retired)
+
     def run_once(self, wait_seconds=0):
         with self._lock:
-            if (self._pending_update or self.stop_event.is_set()
-                    or self._dispatch_paused or self._selfcheck_retired):
+            if self._claims_blocked() or self._selfchecking:
                 return False
-            due = self.selfcheck_interval and time.monotonic() >= self._selfcheck_due
-            probe = due and not self._selfchecking and not self._active
+            probe = self.selfcheck_interval and time.monotonic() >= self._selfcheck_due
             if probe:
+                # Stop refilling free slots once a probe is due. A long poll
+                # can still return a lease before it appears in _active.
+                if self._in_flight or self._active:
+                    return False
                 self._selfchecking = True
             elif self.selfcheck_interval and self._selfcheck_reported is None:
                 return False
@@ -945,7 +952,7 @@ class VerifierWorker:
                             probe = False
                             self._lock.notify_all()
                     with self._lock:
-                        if self._selfcheck_reported is None:
+                        if self._claims_blocked() or self._selfcheck_reported is None:
                             return False
                 # Keep the shared slot available to local compilers between polls.
                 if self.verifier.compile_lock.enabled:

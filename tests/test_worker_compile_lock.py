@@ -134,3 +134,86 @@ def test_withdrawn_writer_wakes_waiting_reader(monkeypatch):
         reader_done = executor.submit(reader)
         writer_done.result(timeout=5)
         assert reader_done.result(timeout=5)
+
+
+@pytest.mark.parametrize("running_job", [True, False], ids=["active-job", "long-poll"])
+def test_due_selfcheck_drains_slots_before_one_probe(monkeypatch, running_job):
+    from concurrent.futures import ThreadPoolExecutor
+
+    worker = _make_worker(max_concurrency=3, selfcheck_interval=60)
+    monkeypatch.setattr(worker.verifier.compile_lock, "enabled", False)
+    worker._selfcheck_reported = "previous"
+    worker._selfcheck_due = float("inf")
+    monkeypatch.setattr(worker._memory_pressure, "status", lambda: {"paused": False})
+    entered = threading.Event()
+    finish = threading.Event()
+    checking = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def claim(wait):
+        calls.append(("claim", wait))
+        if wait == 5:
+            with worker._lock:
+                worker._active = int(running_job)
+            entered.set()
+            assert finish.wait(5)
+            with worker._lock:
+                worker._active = 0
+        return True
+
+    def selfcheck():
+        calls.append(("probe", worker._in_flight))
+        checking.set()
+        assert release.wait(5)
+        worker._selfcheck_due = float("inf")
+        worker._selfcheck_reported = "new"
+
+    monkeypatch.setattr(worker, "_claim_and_execute", claim)
+    monkeypatch.setattr(worker, "_run_selfcheck", selfcheck)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(worker.run_once, 5)
+            assert entered.wait(5)
+            with worker._lock:
+                worker._selfcheck_due = 0
+            # A spare slot used to claim more work or race a pending long poll.
+            assert not worker.run_once()
+            assert calls == [("claim", 5)]
+            finish.set()
+            assert first.result(timeout=5)
+            probe = pool.submit(worker.run_once, 2)
+            assert checking.wait(5)
+            assert not worker.run_once()
+            assert calls == [("claim", 5), ("probe", 1)]
+            release.set()
+            assert probe.result(timeout=5)
+        finally:
+            finish.set()
+            release.set()
+    assert calls == [("claim", 5), ("probe", 1), ("claim", 2)]
+    assert not worker._selfchecking and worker._in_flight == 0
+
+
+def test_interrupted_selfcheck_releases_slot_and_respects_pause(monkeypatch):
+    worker = _make_worker(max_concurrency=2, selfcheck_interval=60)
+    monkeypatch.setattr(worker.verifier.compile_lock, "enabled", False)
+    worker._selfcheck_reported = "previous"
+    worker._selfcheck_due = 0
+    monkeypatch.setattr(worker._memory_pressure, "status", lambda: {"paused": False})
+    monkeypatch.setattr(worker, "_claim_and_execute", lambda wait: pytest.fail("unexpected claim"))
+
+    def interrupted():
+        raise OSError("probe unavailable")
+
+    monkeypatch.setattr(worker, "_run_selfcheck", interrupted)
+    with pytest.raises(OSError, match="probe unavailable"):
+        worker.run_once()
+    assert not worker._selfchecking and worker._in_flight == 0
+
+    def pause_in_heartbeat():
+        worker._dispatch_paused = True
+
+    monkeypatch.setattr(worker, "_run_selfcheck", pause_in_heartbeat)
+    assert not worker.run_once()
+    assert not worker._selfchecking and worker._in_flight == 0
