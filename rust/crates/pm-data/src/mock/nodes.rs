@@ -363,6 +363,11 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             if !req.planner_override && node.dispatch_paused {
                 return Err(DataError::Conflict("node dispatch paused".into()));
             }
+            if !req.permits_minimum(node.min_tier.as_deref()) {
+                return Err(DataError::Conflict(
+                    "model does not meet node minimum tier".into(),
+                ));
+            }
             let expired =
                 node.status == "LEASED" && node.lease_expires_at.is_some_and(|e| e <= req.now);
             let active_takeover =

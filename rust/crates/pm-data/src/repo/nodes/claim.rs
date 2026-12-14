@@ -61,6 +61,12 @@ pub(super) async fn claim_node(
         return Err(DataError::Conflict("node dispatch is paused".into()));
     }
 
+    if !req.permits_minimum(row.try_get("min_tier")?) {
+        return Err(DataError::Conflict(
+            "model does not meet node minimum tier".into(),
+        ));
+    }
+
     let expired_lease =
         node_status == "LEASED" && lease_expires_at.is_some_and(|exp| exp <= req.now);
     let active_takeover =
@@ -967,7 +973,7 @@ pub(super) async fn lock_nodes_ascending(
 
 const LOCK_NODE_WITH_TASK: &str = "
 SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,
-       n.lease_expires_at, n.depends_on,
+       n.lease_expires_at, n.depends_on, n.min_tier,
        t.status AS task_status, t.dispatch_enabled, t.tags AS task_tags
 FROM nodes n
 JOIN tasks t USING(task_id)

@@ -32,14 +32,21 @@ pub trait PlannerToolsBackend: Send + Sync {
 pub struct RepositoryPlannerTools<R> {
     repo: R,
     backend: String,
+    workbench: crate::workbench::WorkbenchService<R>,
 }
 
-impl<R> RepositoryPlannerTools<R> {
+impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
     pub fn new(repo: R, backend: impl Into<String>) -> Self {
         Self {
+            workbench: crate::workbench::WorkbenchService::new(repo.clone(), Default::default()),
             repo,
             backend: backend.into(),
         }
+    }
+
+    pub fn with_workbench(mut self, workbench: crate::workbench::WorkbenchService<R>) -> Self {
+        self.workbench = workbench;
+        self
     }
 }
 
@@ -146,10 +153,8 @@ where
             "list_tasks" => {
                 let ready_only = optional_bool(args, "ready_only")?.unwrap_or(false);
                 let managed_only = optional_bool(args, "managed_only")?.unwrap_or(false);
-                let service =
-                    crate::workbench::WorkbenchService::new(self.repo.clone(), Default::default());
                 Ok(json!(
-                    service
+                    self.workbench
                         .list_tasks(
                             &session.auth,
                             now,
@@ -301,9 +306,7 @@ where
                     text("model_id"),
                     text("ready_only"),
                 )?;
-                let service =
-                    crate::workbench::WorkbenchService::new(self.repo.clone(), Default::default());
-                service
+                self.workbench
                     .dispatch_queue(&session.auth, now, &query, &self.backend)
                     .await
             }

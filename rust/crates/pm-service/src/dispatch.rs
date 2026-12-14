@@ -11,9 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use pm_domain::{DispatchNodeRow, DispatchTaskRow, DomainError, SkeletonHoleReceipt};
 use serde_json::{json, Value};
 
-use crate::live::tiers::{
-    canonical_model_name, classify_model, normalize_model_id, tier_rank, TierConfig,
-};
+use crate::live::tiers::{canonical_model_name, normalize_model_id, tier_rank, TierConfig};
 use crate::workbench::ImportEvidence;
 
 /// Retired `attribution.MODEL_ID` character set: a leading alphanumeric,
@@ -450,22 +448,7 @@ pub fn build_dispatch_queue(
             for receipt in &bundle.holes {
                 let tier = match receipt.author_tier.as_deref() {
                     Some(tier) => tier.to_string(),
-                    None => {
-                        let mut rules = tiers.tier_overrides.clone();
-                        if let Some(personal) = tiers.member_tier_overrides.get(&receipt.member_key)
-                        {
-                            for (key, value) in personal {
-                                match rules.iter_mut().find(|(existing, _)| existing == key) {
-                                    Some(slot) => slot.1 = value.clone(),
-                                    None => rules.push((key.clone(), value.clone())),
-                                }
-                            }
-                        }
-                        classify_model(&receipt.model_id, &rules)["tier"]
-                            .as_str()
-                            .unwrap_or("U")
-                            .to_string()
-                    }
+                    None => tiers.tier_for(&receipt.model_id, Some(&receipt.member_key)),
                 };
                 if tier_rank(&tier) > tier_rank("C") {
                     if let Some(list) = receipt.holes.as_array() {

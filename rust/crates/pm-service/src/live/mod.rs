@@ -83,6 +83,33 @@ impl<R, S> LiveService<R, S> {
 }
 
 impl ModelTierCatalog {
+    /// A nonempty list is essential: the repository interprets an empty
+    /// list as unrestricted. U and C share the minimum rank.
+    pub(crate) fn eligible_minima(
+        &self,
+        auth: &AuthContext,
+        model_id: &str,
+    ) -> Result<Vec<String>, DomainError> {
+        let model = self.checked_model(model_id)?;
+        let tier = self.tiers.tier_for(
+            &model,
+            auth.member_id.as_deref().filter(|_| auth.authenticated()),
+        );
+        Ok(["C", "B", "A", "S"]
+            .into_iter()
+            .filter(|minimum| tiers::tier_rank(minimum) <= tiers::tier_rank(&tier))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn checked_model(&self, id: &str) -> Result<String, DomainError> {
+        let normalized = tiers::normalize_model_id(id)?;
+        if scrub(id, &self.secrets) != id {
+            return Err(DomainError::BadRequest("invalid model_id".into()));
+        }
+        Ok(normalized)
+    }
+
     // Each transport authorizes the caller separately. Prover instances may
     // use the MCP tool even though they cannot access dashboard routes.
     pub(crate) fn query(
@@ -95,10 +122,7 @@ impl ModelTierCatalog {
             .rules(auth.member_id.as_deref().filter(|_| auth.authenticated()));
         let mut value = tier_catalog_payload(&rules);
         if let Some(id) = model_id {
-            let normalized = tiers::normalize_model_id(id)?;
-            if scrub(id, &self.secrets) != id {
-                return Err(DomainError::BadRequest("invalid model_id".into()));
-            }
+            let normalized = self.checked_model(id)?;
             value["classification"] = tiers::classify_model(&normalized, &rules);
         }
         redact(&mut value, &self.secrets);

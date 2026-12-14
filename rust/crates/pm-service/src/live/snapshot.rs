@@ -51,12 +51,14 @@ pub(super) fn project<R, S: SystemRepository>(
             p["leased_nodes"] = json!(p["leased_nodes"].as_i64().unwrap_or(0) + 1);
         }
     }
-    for p in provers.values_mut() {
-        p["model_tier"] = tiers::classify_model(
+    for (member, p) in &mut provers {
+        // Public snapshots are shared. A member exception is visible only
+        // to its owner and administrators on the private dashboard.
+        let personal = !public && (admin || viewer_member.as_ref() == Some(member));
+        p["model_tier"] = json!(svc.tiers.tier_for(
             p["model_id"].as_str().unwrap_or("unknown"),
-            &svc.tiers.tier_overrides,
-        )["tier"]
-            .clone();
+            personal.then_some(member.as_str()),
+        ));
     }
     let researchers: BTreeSet<_> = raw.researchers.iter().cloned().collect();
     let planner_count = planner_ids.difference(&researchers).count();

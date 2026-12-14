@@ -84,6 +84,46 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         }
     }
 
+    // The tier predicate must apply before a direct lease or a SKIP LOCKED
+    // claim mutates the node. The unrestricted race below should still win all 32.
+    sqlx::query("UPDATE nodes SET min_tier = 'S' WHERE task_id = 'task_0'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let blocked = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "node_0_0".into(),
+            member_key: "tier-check".into(),
+            agent_id: "tier-check:1".into(),
+            allowed_tiers: vec!["C".into(), "B".into(), "A".into()],
+            now,
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(blocked, Err(DataError::Conflict(message)) if message.contains("minimum tier"))
+    );
+    let skipped = repo
+        .claim_next_node(&ClaimNextNodeRequest {
+            task_ids: Some(vec!["task_0".into()]),
+            member_key: "tier-check".into(),
+            agent_id: "tier-check:1".into(),
+            allowed_tiers: vec!["C".into()],
+            now,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(skipped.is_none());
+    let unchanged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM nodes WHERE task_id = 'task_0' AND status = 'OPEN'
+         AND claimed_by IS NULL AND lease_epoch = 0",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(unchanged, 4);
+
     // 1. Eight concurrent provers claim 32 nodes from two disjoint four-task scopes.
     let mut set = JoinSet::new();
     for p in 0..8_usize {

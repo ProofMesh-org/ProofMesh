@@ -2282,13 +2282,19 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 } else {
                     self.config.initial_activity_ttl_seconds
                 };
+                let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+                let allowed_tiers = self
+                    .config
+                    .model_tiers
+                    .eligible_minima(&session.auth, model)?;
                 let lease = self
                     .repo
                     .claim_node(&ClaimNodeRequest {
                         node_id: node_id.to_string(),
                         agent_id,
                         member_key,
-                        model_id: optional_str(args, "model_id").unwrap_or("unknown").into(),
+                        model_id: model.into(),
+                        allowed_tiers,
                         model_family: optional_str(args, "model_family")
                             .unwrap_or("unknown")
                             .into(),
@@ -2328,13 +2334,19 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         None => task_ids = Some(vec![task_id.to_string()]),
                     }
                 }
+                let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+                let allowed_tiers = self
+                    .config
+                    .model_tiers
+                    .eligible_minima(&session.auth, model)?;
                 let lease = self
                     .repo
                     .claim_next_node(&ClaimNextNodeRequest {
                         task_ids,
                         agent_id,
                         member_key,
-                        model_id: optional_str(args, "model_id").unwrap_or("unknown").into(),
+                        model_id: model.into(),
+                        allowed_tiers,
                         model_family: optional_str(args, "model_family")
                             .unwrap_or("unknown")
                             .into(),
@@ -2342,7 +2354,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         harness_version: optional_str(args, "harness_version")
                             .unwrap_or("unknown")
                             .into(),
-                        allowed_tiers: Vec::new(),
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         now,

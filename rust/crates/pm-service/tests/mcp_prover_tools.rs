@@ -110,6 +110,78 @@ async fn model_tiers_match_http_for_global_and_member_overrides() {
 }
 
 #[tokio::test]
+async fn model_tiers_drive_both_native_claim_paths_for_the_authenticated_member() {
+    use pm_data::mock::{MockProofNode, MockProofTask};
+
+    let model = "gpt-6.3-astra";
+    let tiers = TierConfig {
+        tier_overrides: vec![(model.into(), "A".into())],
+        member_tier_overrides: [("ada".into(), vec![(model.into(), "S".into())])].into(),
+    };
+    let live = LiveService::new((), (), &StaticTokenConfig::default(), tiers);
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|state| {
+        state.tasks.insert(
+            "toy".into(),
+            MockProofTask {
+                task_id: "toy".into(),
+                ..Default::default()
+            },
+        );
+        for id in ["first", "second"] {
+            state.nodes.insert(
+                id.into(),
+                MockProofNode {
+                    node_id: id.into(),
+                    task_id: "toy".into(),
+                    min_tier: Some("S".into()),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let service = McpService::new(
+        repo,
+        McpConfig {
+            model_tiers: live.model_tier_catalog(),
+            ..Default::default()
+        },
+    );
+    let call = |member: &str, name: &str, arguments: Value| {
+        let mut prover = session(member, "prover");
+        prover.auth.agent_id = Some(format!("{member}:slot"));
+        prover.auth.instance_enabled = Some(true);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                            "params":{"name":name,"arguments":arguments}});
+        let service = &service;
+        async move { reply(service.dispatch(&prover, &request, 10.).await)["result"].clone() }
+    };
+    let payload = |result: &Value| -> Value {
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    for id in [model, "unlisted-unknown"] {
+        let next = call("bo", "claim_next_node", json!({"model_id":id})).await;
+        assert_eq!(payload(&next)["dispatched"], false);
+        let manual = call("bo", "claim_node", json!({"model_id":id,"node_id":"first"})).await;
+        assert_eq!(manual["isError"], true);
+        assert!(manual["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("minimum tier"));
+    }
+    let first = call(
+        "ada",
+        "claim_node",
+        json!({"model_id":model,"node_id":"first"}),
+    )
+    .await;
+    assert_eq!(payload(&first)["node_id"], "first");
+    let next = call("ada", "claim_next_node", json!({"model_id":model})).await;
+    assert_eq!(payload(&next)["node_id"], "second");
+}
+
+#[tokio::test]
 async fn model_tiers_keep_defaults_and_validate_explicit_model_ids() {
     let service = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
     let prover = session("ada", "prover");

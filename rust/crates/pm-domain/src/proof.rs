@@ -44,6 +44,18 @@ pub struct ClaimNodeRequest {
     /// and the short initial-activity reclaim deadline.
     #[serde(default)]
     pub planner_override: bool,
+    /// Minimum tiers allowed for a targeted claim. An empty list preserves
+    /// legacy repository callers; native Prover requests always supply a list.
+    #[serde(default)]
+    pub allowed_tiers: Vec<String>,
+}
+
+impl ClaimNodeRequest {
+    pub fn permits_minimum(&self, minimum: Option<&str>) -> bool {
+        self.planner_override
+            || self.allowed_tiers.is_empty()
+            || minimum.is_none_or(|m| self.allowed_tiers.iter().any(|tier| tier == m))
+    }
 }
 
 /// Request to claim the next ranked eligible open node via `FOR UPDATE SKIP LOCKED`.
