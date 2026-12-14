@@ -37,9 +37,11 @@ pub use reclaim::LeaseReclaimer;
 pub use repo::*;
 
 pub mod reflux_congestion;
+pub mod score_ledger;
+pub mod task_breaker;
 pub use goldbach_sync::scan::GoldbachSyncHealthRepository;
 pub use reflux_congestion::RefluxCongestionRepository;
-pub mod task_breaker;
+pub use score_ledger::{ScoreEventInput, ScoreEventSource, ScoreLedgerRepository};
 pub use task_breaker::TaskBreakerRepository;
 
 /// Synchronous host wiring and runtime metadata used by the service layer.

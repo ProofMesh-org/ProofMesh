@@ -75,6 +75,12 @@
       "name": "mcp-oauth",
       "sql": "CREATE TABLE IF NOT EXISTS oauth_clients (\n    client_id TEXT PRIMARY KEY,\n    client_name TEXT NOT NULL,\n    redirect_uris TEXT NOT NULL,\n    created_at DOUBLE PRECISION NOT NULL,\n    last_registered_at DOUBLE PRECISION NOT NULL\n);\nCREATE TABLE IF NOT EXISTS oauth_authorization_codes (\n    code_hash TEXT PRIMARY KEY,\n    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,\n    redirect_uri TEXT NOT NULL,\n    code_challenge TEXT NOT NULL,\n    resource TEXT,\n    member_id TEXT NOT NULL,\n    granted_roles TEXT NOT NULL,\n    expires_at DOUBLE PRECISION NOT NULL,\n    consumed_at DOUBLE PRECISION\n);\nCREATE INDEX IF NOT EXISTS oauth_codes_expiry ON oauth_authorization_codes(expires_at);\nCREATE TABLE IF NOT EXISTS oauth_tokens (\n    token_id TEXT PRIMARY KEY,\n    token_hash TEXT NOT NULL UNIQUE,\n    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,\n    member_id TEXT NOT NULL,\n    granted_roles TEXT NOT NULL,\n    family_id TEXT NOT NULL,\n    kind TEXT NOT NULL CHECK(kind IN ('access','refresh')),\n    expires_at DOUBLE PRECISION NOT NULL,\n    used_at DOUBLE PRECISION,\n    revoked_at DOUBLE PRECISION,\n    last_used_at DOUBLE PRECISION\n);\nCREATE INDEX IF NOT EXISTS oauth_tokens_member ON oauth_tokens(member_id, revoked_at);\nCREATE INDEX IF NOT EXISTS oauth_tokens_family ON oauth_tokens(family_id);\n",
       "checksum": "696e32cc8bf383e6e8c66fc52e86e872750019016dfbd9c6ba7276c3360ba3b4"
+    },
+    {
+      "version": 12,
+      "name": "internal-score-ledger",
+      "sql": "-- #507 S1: internal score ledger (append-only, reversal-based rollback).\n-- Sources distinguish floor / problem_pass / report / reversal so a split can\n-- be traced back and reversed without deleting history.\nCREATE TABLE IF NOT EXISTS internal_score_events (\n    event_id TEXT PRIMARY KEY,\n    source TEXT NOT NULL CHECK (source IN ('floor', 'problem_pass', 'report', 'reversal')),\n    member_id TEXT NOT NULL,\n    subject TEXT NOT NULL DEFAULT '',\n    points DOUBLE PRECISION NOT NULL,\n    ratio_snapshot DOUBLE PRECISION,\n    reversal_of TEXT REFERENCES internal_score_events(event_id),\n    idempotency_key TEXT UNIQUE,\n    created_at DOUBLE PRECISION NOT NULL\n);\nCREATE INDEX IF NOT EXISTS internal_score_events_member\n    ON internal_score_events(member_id, created_at);",
+      "checksum": "59a18222226713be50c09896c4c5cef4d911fbf09ebe39fe06b382f84a1bee36"
     }
   ]
 }
