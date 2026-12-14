@@ -215,7 +215,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色�
 下面的兑换响应采自尚未开始旧令牌迁移的兼容 Host。开始迁移后，启用 GitHub 登录的成员通过团队邀请链接登录，在 `/account` 加入团队，再用发行版 Client 完成设备授权。详见[邀请与令牌运维说明](OPERATIONS_AND_DEPLOYMENT.md#两档自由组合邀请与令牌治理)。
 
 - `POST /api/admin/invites` body `{"role":"prover"}` → `{"invite_id":"inv_<hex>","code":"pmi_<secret>","code_hint":"pmi_<prefix>…","role":"prover","roles":["prover"],"max_uses":1,"uses_count":0,"expires_at":<ts>,"created_by":null,"revoked_at":null,"note":""}`（完整 code 仅创建响应给出一次）
-- `POST /api/github/join` 使用 JSON 字段 `member_id`、非空 `roles` 和可选 `code`。Researcher 映射为 `prover`，个人 `verifier` 只获 `draft_verifier`。开放注册时仅新增 `planner` 需要有效高级码，关闭时新增身份均需相应邀请。重复申请已有身份不扣次数。禁止改变现有成员 ID 或申请可信验证及管理员权限。旧账号待审和重名返回 409，授权不足返回 403。
+- `POST /api/github/join` 使用 JSON 字段 `member_id`、非空 `roles` 和可选 `code`。开放注册时，首次申请 Prover、Researcher 或个人 Verifier 中任一普通身份，即使不传邀请码，也会同时获得 `prover` 和 `draft_verifier`。Researcher 复用 Prover 权限。新增 `planner` 需要有效高级码，关闭开放注册时新增身份均需相应邀请。已有成员不自动补回之前被撤销的身份。重复申请已有身份不扣次数。禁止改变现有成员 ID 或申请可信验证及管理员权限。旧账号待审和重名返回 409，授权不足返回 403。
 - `POST /api/invites/redeem` body `{"code":"pmi_<secret>","member_id":"<member>"}` → `{"ok":true,"token":"pm_<secret>","token_id":"tok_<hex>","token_hint":"pm_<prefix>…","member_id":"<member>","role":"prover","roles":["prover"],"invite_id":"inv_<hex>","trusted_verifier":…}`
 - `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
 - `GET /api/tasks`（member bearer）→ `[]`

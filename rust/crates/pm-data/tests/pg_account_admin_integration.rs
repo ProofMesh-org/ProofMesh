@@ -542,6 +542,23 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
         vec!["draft_verifier".to_string(), "prover".to_string()]
     );
     lock.rollback().await.unwrap();
+
+    // A second session for the same account can use the other low-tier grant.
+    // Repeated login must neither change the binding nor duplicate its audit.
+    join.session_hash = "join-two".into();
+    join.roles = vec!["draft_verifier".into()];
+    let mut repeated = repo.join_github(&join, &[]).await.unwrap().roles;
+    repeated.sort();
+    assert_eq!(repeated, joined_roles);
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM github_audit WHERE github_id=9001 AND member_id='JoinDemo'",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(actions, ["bind"]);
+
+    join.session_hash = "join-one".into();
     join.roles = vec!["planner".into()];
     assert!(repo.join_github(&join, &[]).await.is_err());
     repo.create_invite(&InsertInviteParams {
