@@ -324,26 +324,146 @@ mod tests {
         assert_eq!(payload["metacognition"], true);
     }
 
+    fn snapshot(n: usize) -> LiveSnapshot {
+        LiveSnapshot {
+            payload: serde_json::json!({"online":{"total_nodes":n}}),
+            etag: format!("W/\"{n}\""),
+        }
+    }
+
     #[tokio::test]
     async fn anonymous_live_snapshot_cache_honours_ttl() {
         let cache = SnapshotCache::new(Duration::from_secs(60));
-        assert!(cache.cached().await.is_none());
-        cache
-            .store(LiveSnapshot {
-                payload: serde_json::json!({"online": {"total_nodes": 0}}),
-                etag: "W/\"cached\"".to_string(),
-            })
-            .await;
-        assert!(cache.cached().await.is_some());
+        let (first, hit) = cache.get_or_load(async { Ok(snapshot(1)) }).await.unwrap();
+        assert!(!hit);
+        let (second, hit) = cache
+            .get_or_load(async { panic!("cache hit should not poll the loader") })
+            .await
+            .unwrap();
+        assert!(hit);
+        assert_eq!(second.etag, first.etag);
 
         let disabled = SnapshotCache::new(Duration::ZERO);
-        disabled
-            .store(LiveSnapshot {
-                payload: serde_json::json!({}),
-                etag: "W/\"disabled\"".to_string(),
-            })
-            .await;
-        assert!(disabled.cached().await.is_none());
+        for n in 1..=2 {
+            let (fresh, hit) = disabled
+                .get_or_load(async { Ok(snapshot(n)) })
+                .await
+                .unwrap();
+            assert!(!hit);
+            assert_eq!(fresh.etag, snapshot(n).etag);
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_live_snapshot_cache_shares_misses_and_refreshes_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Arc::new(SnapshotCache::new(Duration::from_secs(60)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            requests.spawn(async move {
+                cache
+                    .get_or_load(async {
+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        tokio::task::yield_now().await;
+                        Ok(snapshot(n))
+                    })
+                    .await
+                    .unwrap()
+            });
+        }
+        let mut misses = 0;
+        while let Some(reply) = requests.join_next().await {
+            let (item, hit) = reply.unwrap();
+            assert_eq!(item.etag, snapshot(1).etag);
+            misses += usize::from(!hit);
+        }
+        assert_eq!(misses, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn anonymous_live_snapshot_cache_expires_from_completion() {
+        let cache = SnapshotCache::new(Duration::from_millis(10));
+        let (_, hit) = cache.get_or_load(async { Ok(snapshot(1)) }).await.unwrap();
+        assert!(!hit);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let (newer, hit) = cache.get_or_load(async { Ok(snapshot(2)) }).await.unwrap();
+        assert!(!hit);
+        assert_eq!(newer.etag, snapshot(2).etag);
+    }
+
+    #[tokio::test]
+    async fn anonymous_live_snapshot_cache_never_shares_member_responses() {
+        let service = mock_registry_service(
+            Duration::from_secs(60),
+            HealthExtras {
+                l1_sandbox: "none".into(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        );
+        let anon = AuthContext::default();
+        let member = prover_auth();
+        for (auth, now, public, expected) in [
+            (&anon, 100., true, 100.),
+            (&member, 101., false, 101.),
+            (&member, 102., true, 102.),
+            (&anon, 103., true, 100.),
+        ] {
+            let live = service
+                .cluster_live(auth, now, public, None, 90.)
+                .await
+                .unwrap();
+            assert_eq!(live.payload["runtime"]["server_time"], expected);
+        }
+        assert!(service
+            .cluster_live(&anon, 104., false, None, 90.)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn anonymous_live_snapshot_cache_recovers_after_cancellation_and_failure() {
+        use tokio::sync::oneshot;
+        let cache = Arc::new(SnapshotCache::new(Duration::from_secs(60)));
+        let (started, ready) = oneshot::channel();
+        let pending = cache.clone();
+        let leader = tokio::spawn(async move {
+            pending
+                .get_or_load(async {
+                    started.send(()).unwrap();
+                    std::future::pending().await
+                })
+                .await
+        });
+        ready.await.unwrap();
+        let follower = cache.clone();
+        let waiter = tokio::spawn(async move {
+            follower
+                .get_or_load(async {
+                    Err(pm_domain::DomainError::ServiceUnavailable("retry".into()))
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        let failure = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            failure,
+            Err(pm_domain::DomainError::ServiceUnavailable(_))
+        ));
+        let (_, hit) = cache.get_or_load(async { Ok(snapshot(2)) }).await.unwrap();
+        assert!(!hit);
+        let (item, hit) = cache.get_or_load(async { Ok(snapshot(3)) }).await.unwrap();
+        assert!(hit);
+        assert_eq!(item.etag, snapshot(2).etag);
     }
 
     fn request(uri: &str) -> Request<Body> {

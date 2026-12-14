@@ -72,28 +72,56 @@ pub struct RegistryService<R, S> {
     health_extras: HealthExtras,
 }
 
-/// Anonymous public snapshot cache mirroring Python's `public_live_cache_seconds`.
+/// One anonymous public view. Concurrent readers share a single in-progress load.
 pub(crate) struct SnapshotCache {
     ttl: Duration,
-    slot: tokio::sync::Mutex<Option<(std::time::Instant, LiveSnapshot)>>,
+    slot: std::sync::Mutex<Arc<tokio::sync::OnceCell<SnapshotLoad>>>,
+}
+
+struct SnapshotLoad {
+    completed: std::time::Instant,
+    value: Result<LiveSnapshot, DomainError>,
 }
 
 impl SnapshotCache {
     pub(crate) fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            slot: tokio::sync::Mutex::new(None),
+            slot: Default::default(),
         }
     }
 
-    pub(crate) async fn cached(&self) -> Option<LiveSnapshot> {
-        let guard = self.slot.lock().await;
-        let (stored_at, snapshot) = guard.as_ref()?;
-        (stored_at.elapsed() < self.ttl).then(|| snapshot.clone())
-    }
-
-    pub(crate) async fn store(&self, snapshot: LiveSnapshot) {
-        *self.slot.lock().await = Some((std::time::Instant::now(), snapshot));
+    /// The generation pointer is only held while picking the cell. An old
+    /// reader cannot publish into a newer generation, even if it resumes late.
+    /// A cancelled initializer leaves the cell available for another waiter.
+    pub(crate) async fn get_or_load(
+        &self,
+        load: impl std::future::Future<Output = Result<LiveSnapshot, DomainError>>,
+    ) -> Result<(LiveSnapshot, bool), DomainError> {
+        if self.ttl.is_zero() {
+            return load.await.map(|snapshot| (snapshot, false));
+        }
+        let cell = {
+            let mut slot = self.slot.lock().expect("live cache");
+            if slot.get().is_some_and(|cached| {
+                cached.value.is_err() || cached.completed.elapsed() >= self.ttl
+            }) {
+                *slot = Arc::default();
+            }
+            Arc::clone(&slot)
+        };
+        let mut hit = true;
+        let cached = cell
+            .get_or_init(|| async {
+                hit = false;
+                let value = load.await;
+                SnapshotLoad {
+                    completed: std::time::Instant::now(),
+                    value,
+                }
+            })
+            .await;
+        cached.value.clone().map(|snapshot| (snapshot, hit))
     }
 }
 
@@ -191,62 +219,35 @@ where
         host_started_at: Option<f64>,
         online_window_seconds: f64,
     ) -> Result<LiveSnapshot, DomainError> {
-        let cacheable = public && !auth.authenticated();
+        let load = self.registry.live.cluster_live(
+            auth,
+            now,
+            public,
+            host_started_at,
+            online_window_seconds,
+        );
+        if !public || auth.authenticated() {
+            return load.await;
+        }
         let started = std::time::Instant::now();
-        if cacheable {
-            if let Some(snapshot) = self.public_live_cache.cached().await {
-                if tracing::enabled!(
-                    target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                    tracing::Level::INFO
-                ) {
-                    let ev = pm_domain::checkpoint::CheckpointEvent::new(
-                        "host",
-                        "pg_sre",
-                        "cache.live.lookup",
-                    )
+        let (snapshot, hit) = self.public_live_cache.get_or_load(load).await?;
+        if tracing::enabled!(
+            target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+            tracing::Level::INFO
+        ) {
+            let ev =
+                pm_domain::checkpoint::CheckpointEvent::new("host", "pg_sre", "cache.live.lookup")
                     .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
                     .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-                    .detail_kv("hit", serde_json::json!(true))
+                    .detail_kv("hit", serde_json::json!(hit))
                     .detail_kv(
                         "ttl_secs",
                         serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
                     );
-                    tracing::info!(
-                        target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                        checkpoint_json = %ev.to_json_line()
-                    );
-                }
-                return Ok(snapshot);
-            }
-        }
-        let snapshot = self
-            .registry
-            .live
-            .cluster_live(auth, now, public, host_started_at, online_window_seconds)
-            .await?;
-        if cacheable {
-            self.public_live_cache.store(snapshot.clone()).await;
-            if tracing::enabled!(
+            tracing::info!(
                 target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                tracing::Level::INFO
-            ) {
-                let ev = pm_domain::checkpoint::CheckpointEvent::new(
-                    "host",
-                    "pg_sre",
-                    "cache.live.lookup",
-                )
-                .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
-                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-                .detail_kv("hit", serde_json::json!(false))
-                .detail_kv(
-                    "ttl_secs",
-                    serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
-                );
-                tracing::info!(
-                    target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                    checkpoint_json = %ev.to_json_line()
-                );
-            }
+                checkpoint_json = %ev.to_json_line()
+            );
         }
         Ok(snapshot)
     }
