@@ -10,7 +10,7 @@
 //! (never invented), and repeated `pending` verdicts burn at most
 //! [`MAX_REPORT_ATTEMPTS`] attempts before the item is marked stuck.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pm_data::goldbach_report::{
     apply_report_result, build_distribution_payload, parse_report_response, receiver_url,
@@ -145,8 +145,35 @@ pub async fn report_tick(
         );
         return Ok(0);
     }
+    report_tick_stopping(pool, ledger, client, &origin, secret, signer, now, None).await
+}
+
+/// Same as [`report_tick`] but checks `stop` between items and enforces a
+/// per-tick time budget, so a long backlog cannot delay shutdown or run with
+/// an expired first-request timestamp (review T5).
+#[allow(clippy::too_many_arguments)]
+pub async fn report_tick_stopping(
+    pool: &PgPoolHandle,
+    ledger: &dyn ScoreLedgerRepository,
+    client: &reqwest::Client,
+    origin: &str,
+    secret: &[u8],
+    signer: u64,
+    now: f64,
+    stop: Option<watch::Receiver<bool>>,
+) -> Result<usize, DataError> {
+    let stop = stop.map(std::sync::Mutex::new);
     match with_session_advisory_lock(pool, TICK_LOCK_KEY, || {
-        report_tick_inner(pool, ledger, client, &origin, secret, signer, now)
+        report_tick_inner(
+            pool,
+            ledger,
+            client,
+            origin,
+            secret,
+            signer,
+            now,
+            stop.as_ref(),
+        )
     })
     .await?
     {
@@ -155,6 +182,36 @@ pub async fn report_tick(
     }
 }
 
+/// Persist one item's transport-state fields, reloading the latest staging
+/// document so ledger-applied confirmed state is never clobbered (T2).
+async fn persist_item_state(
+    pool: &PgPoolHandle,
+    receipt_key: &str,
+    reported: bool,
+    attempts: u32,
+    stuck: bool,
+) -> Result<bool, DataError> {
+    for _ in 0..3 {
+        let mut snapshot = load_staging_snapshot(pool).await?;
+        let Some(item) = snapshot
+            .doc
+            .items
+            .iter_mut()
+            .find(|item| item.receipt_key == receipt_key)
+        else {
+            return Ok(false);
+        };
+        item.reported = reported;
+        item.report_attempts = attempts;
+        item.report_stuck = stuck;
+        if save_staging_cas(pool, &snapshot.doc, snapshot.version).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn report_tick_inner(
     pool: &PgPoolHandle,
     ledger: &dyn ScoreLedgerRepository,
@@ -163,8 +220,11 @@ async fn report_tick_inner(
     secret: &[u8],
     signer: u64,
     now: f64,
+    stop: Option<&std::sync::Mutex<watch::Receiver<bool>>>,
 ) -> Result<usize, DataError> {
-    let mut snapshot = load_staging_snapshot(pool).await?;
+    const TICK_BUDGET: Duration = Duration::from_secs(240);
+    let started = Instant::now();
+    let snapshot = load_staging_snapshot(pool).await?;
     let mut member_ids: Vec<String> = snapshot
         .doc
         .items
@@ -179,180 +239,176 @@ async fn report_tick_inner(
     }
     let roster: Roster = cluster_roster(pool, &member_ids).await?;
     let mut advanced = 0usize;
-    for item in snapshot.doc.items.iter_mut() {
-        if !reportable(item) {
+    for original in &snapshot.doc.items {
+        if !reportable(original) {
             continue;
         }
-        if item.report_attempts >= MAX_REPORT_ATTEMPTS {
-            item.report_stuck = true;
-            advanced += 1;
-            continue;
+        if started.elapsed() > TICK_BUDGET {
+            tracing::warn!(target: "proofmesh.report", "tick budget reached; remaining items deferred");
+            break;
         }
-        let Some(identity) = identity_for(item) else {
-            continue;
+        let stopped = match stop {
+            Some(rx) => match rx.lock() {
+                Ok(receiver) => *receiver.borrow(),
+                // A poisoned mutex still reflects a stop request conservatively.
+                Err(_) => true,
+            },
+            None => false,
         };
-        let payload = build_distribution_payload(
-            &identity,
-            item.total_points.unwrap_or_default(),
-            &item.ratio_vector,
-            &roster,
-        );
-        if payload.members.is_empty() {
-            // Nothing splittable against the known roster: keep staged, do not
-            // burn attempts on an empty batch.
-            continue;
+        if stopped {
+            break;
         }
-        let body = match serde_json::to_string(&payload) {
-            Ok(body) => body,
-            Err(err) => {
-                // Per-item failures burn that item's attempt and move on: an
-                // unserialisable batch must not abort the tick and discard the
-                // progress already made on earlier items (review T2).
-                tracing::warn!(target: "proofmesh.report", %err, "payload serialization failed");
-                item.report_attempts += 1;
-                advanced += 1;
+        let mut reported = original.reported;
+        let mut attempts = original.report_attempts;
+        let mut stuck = original.report_stuck;
+        let mut changed = false;
+        if attempts >= MAX_REPORT_ATTEMPTS {
+            stuck = true;
+            changed = true;
+        } else if let Some(identity) = identity_for(original) {
+            let payload = build_distribution_payload(
+                &identity,
+                original.total_points.unwrap_or_default(),
+                &original.ratio_vector,
+                &roster,
+            );
+            if payload.members.is_empty() {
+                // Nothing splittable against the known roster: keep staged, do
+                // not burn attempts on an empty batch.
                 continue;
             }
-        };
-        let (time_header, signature) = sign_headers(
-            secret,
-            "POST",
-            DISTRIBUTIONS_PATH,
-            now.max(0.) as u64,
-            &body,
-        );
-        let response = match client
-            .post(format!("{base_url}{}", DISTRIBUTIONS_PATH))
-            .header("X-PM-Uid", signer.to_string())
-            .header("X-PM-Time", time_header)
-            .header("X-PM-Signature", signature)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                // Transport failure: burn this attempt, keep the queue moving.
-                tracing::warn!(target: "proofmesh.report", %err, "receiver send failed");
-                item.report_attempts += 1;
-                advanced += 1;
-                continue;
-            }
-        };
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|len| len > MAX_RESPONSE_BYTES)
-        {
-            item.report_attempts += 1;
-            advanced += 1;
-            continue;
-        }
-        let body = match read_body_capped(response).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::warn!(target: "proofmesh.report", %err, "receiver body rejected");
-                item.report_attempts += 1;
-                advanced += 1;
-                continue;
-            }
-        };
-        let text = match String::from_utf8(body) {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(target: "proofmesh.report", %err, "receiver body not utf-8");
-                item.report_attempts += 1;
-                advanced += 1;
-                continue;
-            }
-        };
-        let outcome = match serde_json::from_str::<Value>(&text)
-            .map_err(|err| err.to_string())
-            .and_then(|json| parse_report_response(&json).map_err(|err| err.to_string()))
-        {
-            Ok(outcome) => outcome,
-            Err(message) => {
-                tracing::warn!(target: "proofmesh.report", %message, "receiver verdict unparsable");
-                item.report_attempts += 1;
-                advanced += 1;
-                continue;
-            }
-        };
-        match outcome {
-            ReportOutcome::Posted { .. } | ReportOutcome::NoCredit => {
-                let applied = apply_report_result(
-                    pool,
-                    ledger,
-                    &identity.desk,
-                    &identity.submission_id,
-                    &outcome,
-                    &roster,
-                    now,
-                )
-                .await;
-                let applied = match applied {
-                    Ok(applied) => applied,
-                    Err(err) => {
-                        // A ledger failure on this batch keeps it unreported for
-                        // a later retry; it must not abort the remaining items.
-                        tracing::warn!(
-                            target: "proofmesh.report",
-                            %err,
-                            receipt_key = %item.receipt_key,
-                            "verdict apply failed; batch kept for retry"
-                        );
-                        item.report_attempts += 1;
-                        advanced += 1;
-                        continue;
+            match serde_json::to_string(&payload) {
+                Err(err) => {
+                    tracing::warn!(target: "proofmesh.report", %err, "payload serialization failed");
+                    attempts += 1;
+                    changed = true;
+                }
+                Ok(body) => {
+                    // Sign immediately before each send: a long backlog must not
+                    // reuse the tick-start timestamp past the receiver's window.
+                    let sign_time = now_seconds().max(now).max(0.) as u64;
+                    let (time_header, signature) =
+                        sign_headers(secret, "POST", DISTRIBUTIONS_PATH, sign_time, &body);
+                    let response = client
+                        .post(format!("{base_url}{}", DISTRIBUTIONS_PATH))
+                        .header("X-PM-Uid", signer.to_string())
+                        .header("X-PM-Time", time_header)
+                        .header("X-PM-Signature", signature)
+                        .header("Content-Type", "application/json")
+                        .body(body)
+                        .send()
+                        .await;
+                    let mut outcome: Option<ReportOutcome> = None;
+                    match response {
+                        Err(err) => {
+                            tracing::warn!(target: "proofmesh.report", %err, "receiver send failed");
+                            attempts += 1;
+                            changed = true;
+                        }
+                        Ok(response) => {
+                            if !response.status().is_success()
+                                || response
+                                    .content_length()
+                                    .is_some_and(|len| len > MAX_RESPONSE_BYTES)
+                            {
+                                attempts += 1;
+                                changed = true;
+                            } else if response.status().as_u16() == 429 {
+                                tracing::warn!(target: "proofmesh.report", "receiver rate limited; remaining items deferred");
+                                break;
+                            } else {
+                                match read_body_capped(response).await {
+                                    Err(err) => {
+                                        tracing::warn!(target: "proofmesh.report", %err, "receiver body rejected");
+                                        attempts += 1;
+                                        changed = true;
+                                    }
+                                    Ok(bytes) => match String::from_utf8(bytes) {
+                                        Err(err) => {
+                                            tracing::warn!(target: "proofmesh.report", %err, "receiver body not utf-8");
+                                            attempts += 1;
+                                            changed = true;
+                                        }
+                                        Ok(text) => match serde_json::from_str::<Value>(&text)
+                                            .map_err(|err| err.to_string())
+                                            .and_then(|json| {
+                                                parse_report_response(&json)
+                                                    .map_err(|err| err.to_string())
+                                            }) {
+                                            Ok(parsed) => outcome = Some(parsed),
+                                            Err(message) => {
+                                                tracing::warn!(target: "proofmesh.report", %message, "receiver verdict unparsable");
+                                                attempts += 1;
+                                                changed = true;
+                                            }
+                                        },
+                                    },
+                                }
+                            }
+                        }
                     }
-                };
-                if applied == ApplyOutcome::Applied {
-                    item.reported = true;
-                    advanced += 1;
-                } else {
-                    // A gate (e.g. the ledger switch) refused the verdict:
-                    // leave the batch unreported so a later tick retries once
-                    // re-enabled, instead of losing it silently.
-                    tracing::warn!(
-                        target: "proofmesh.report",
-                        receipt_key = %item.receipt_key,
-                        "report verdict not applied; batch kept for retry"
-                    );
+                    if let Some(outcome) = outcome {
+                        match outcome {
+                            ReportOutcome::Posted { .. } | ReportOutcome::NoCredit => {
+                                let applied = apply_report_result(
+                                    pool,
+                                    ledger,
+                                    &identity.desk,
+                                    &identity.submission_id,
+                                    &outcome,
+                                    &roster,
+                                    now,
+                                )
+                                .await;
+                                match applied {
+                                    Ok(ApplyOutcome::Applied) => {
+                                        reported = true;
+                                        changed = true;
+                                    }
+                                    Ok(_) => {
+                                        tracing::warn!(
+                                            target: "proofmesh.report",
+                                            receipt_key = %original.receipt_key,
+                                            "report verdict not applied; batch kept for retry"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            target: "proofmesh.report",
+                                            %err,
+                                            receipt_key = %original.receipt_key,
+                                            "verdict apply failed; batch kept for retry"
+                                        );
+                                        attempts += 1;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            ReportOutcome::Pending => {
+                                attempts += 1;
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             }
-            ReportOutcome::Pending => {
-                item.report_attempts += 1;
-                advanced += 1;
+        }
+        if changed {
+            match persist_item_state(pool, &original.receipt_key, reported, attempts, stuck).await {
+                Ok(true) => advanced += 1,
+                Ok(false) => tracing::warn!(
+                    target: "proofmesh.report",
+                    receipt_key = %original.receipt_key,
+                    "item state was not persisted (missing item or CAS conflict)"
+                ),
+                Err(err) => tracing::warn!(
+                    target: "proofmesh.report",
+                    %err,
+                    receipt_key = %original.receipt_key,
+                    "item state persist failed"
+                ),
             }
         }
-    }
-    // apply_report_result drains staging per posted verdict mid-tick and
-    // bumps the row version, so the snapshot loaded at tick start is stale
-    // by save time. Reload and merge the tick's transport-state fields
-    // (only the tick writes them; confirmed/captured state belongs to the
-    // fresh document) before the CAS save.
-    let mut fresh = load_staging_snapshot(pool).await?;
-    for fresh_item in fresh.doc.items.iter_mut() {
-        if let Some(tick_item) = snapshot
-            .doc
-            .items
-            .iter()
-            .find(|item| item.receipt_key == fresh_item.receipt_key)
-        {
-            fresh_item.reported = tick_item.reported;
-            fresh_item.report_attempts = tick_item.report_attempts;
-            fresh_item.report_stuck = tick_item.report_stuck;
-        }
-    }
-    if !save_staging_cas(pool, &fresh.doc, fresh.version).await? {
-        // A concurrent writer moved the staging version: drop this tick's
-        // staging mutations. Ledger writes are idempotent on the shared
-        // settle key and the next tick retries, so nothing is lost.
-        tracing::warn!(
-            target: "proofmesh.report",
-            "staging CAS conflict; tick state deferred to next tick"
-        );
     }
     Ok(advanced)
 }
@@ -406,7 +462,7 @@ pub fn spawn_proofmesh_report_loop(
                 continue;
             };
             let ledger = PgRepositories::new(pool.clone());
-            match report_tick(
+            match report_tick_stopping(
                 &pool,
                 &ledger,
                 &client,
@@ -414,6 +470,7 @@ pub fn spawn_proofmesh_report_loop(
                 secret.as_bytes(),
                 signer,
                 now_seconds(),
+                Some(shutdown_rx.clone()),
             )
             .await
             {
