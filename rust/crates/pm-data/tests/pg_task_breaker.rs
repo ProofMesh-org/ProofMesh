@@ -5,9 +5,10 @@
 //! paused-population view on the repository read boundary.
 
 use pm_data::{
-    task_breaker::{run_task_breaker_pass, TaskBreakerRepository},
-    PgPoolConfig, PgPoolHandle, PgRepositories,
+    task_breaker::{apply_catalogue_pause_tag, run_task_breaker_pass, TaskBreakerRepository},
+    DataError, PgPoolConfig, PgPoolHandle, PgRepositories, PlannerWriteRepository,
 };
+use pm_domain::{PlannerActor, UpdateTaskPolicyDbParams, CATALOGUE_PAUSE_TAG};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn test_dsn() -> Option<String> {
@@ -28,7 +29,7 @@ async fn seed_failures(pool: &PgPoolHandle, node_id: &str, class: &str, times: u
                  node_id, version, failure_class, strategy_fingerprint, tried_approach,
                  lean_error_digest, verifiable_fact, recommended_action, model_family,
                  compiler_fact, compiler_digest)
-             VALUES($1, 1, $2, 'fp', '', '', '', '', 'm', '', '')",
+             VALUES($1, (SELECT version FROM nodes WHERE node_id=$1), $2, 'fp', '', '', '', '', 'm', '', '')",
         )
         .bind(node_id)
         .bind(class)
@@ -38,11 +39,8 @@ async fn seed_failures(pool: &PgPoolHandle, node_id: &str, class: &str, times: u
     }
 }
 
-#[tokio::test]
-async fn postgres_task_breaker_contract() {
-    let Some(dsn) = test_dsn() else {
-        return;
-    };
+async fn setup() -> Option<(PgPoolHandle, PgPoolHandle, String)> {
+    let dsn = test_dsn()?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -74,6 +72,23 @@ async fn postgres_task_breaker_contract() {
     .await
     .unwrap();
 
+    Some((pool, admin, schema))
+}
+
+async fn teardown(pool: PgPoolHandle, admin: PgPoolHandle, schema: String) {
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+#[tokio::test]
+async fn postgres_task_breaker_contract() {
+    let Some((pool, admin, schema)) = setup().await else {
+        return;
+    };
     // L-breaker-a: 10 STATEMENT_FALSE -> trips at the default threshold.
     // L-breaker-b: 20 LOCAL_STUCK -> secondary signal only, never trips.
     // L-breaker-c: 3 STATEMENT_FALSE, already catalogue-paused -> no trip.
@@ -244,10 +259,159 @@ async fn postgres_task_breaker_contract() {
     assert_eq!(doc["records"].as_array().unwrap().len(), 3);
     assert!(doc["trip_state"]["L-breaker-e"]["paused_by_breaker"].is_boolean());
 
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(admin.pool())
+    teardown(pool, admin, schema).await;
+}
+
+async fn seed_gap(pool: &PgPoolHandle, tags: &str) {
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,tags)
+         VALUES('L-reset','M','stmt','[]','lean',$1)",
+    )
+    .bind(tags)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(node_id,task_id,statement,imports)
+         VALUES('root','L-reset','stmt','[]'), ('other','L-reset','stmt','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+}
+
+async fn gap_tags(pool: &PgPoolHandle) -> String {
+    sqlx::query_scalar("SELECT tags FROM tasks WHERE task_id='L-reset'")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn replan_and_resume_require_fresh_failures_even_after_eviction() {
+    let Some((pool, admin, schema)) = setup().await else {
+        return;
+    };
+    seed_gap(&pool, r#"["keep"]"#).await;
+    seed_failures(&pool, "root", "STATEMENT_FALSE", 2).await;
+    seed_failures(&pool, "other", "STATEMENT_FALSE", 2).await;
+    let trip = run_task_breaker_pass(&pool, 100., 2, 5, true)
         .await
         .unwrap();
-    admin.close().await;
-    pool.close().await;
+    assert_eq!(trip.paused_now, ["L-reset"]);
+    let repo = PgRepositories::new(pool.clone());
+    let actor = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("Planner".into()),
+    };
+    repo.replan_node(&actor, &serde_json::json!({"node_id":"root"}), 105.)
+        .await
+        .unwrap();
+    // Existing leases can still report while the catalogue is paused.
+    seed_failures(&pool, "other", "STATEMENT_FALSE", 2).await;
+    let resumed = repo
+        .update_task_policy(&UpdateTaskPolicyDbParams {
+            actor,
+            task_id: "L-reset".into(),
+            catalogue_paused: Some(false),
+            priority: None,
+            tags: None,
+            expected_tags: None,
+            co_planners: None,
+            dispatch_enabled: None,
+            owner_planner: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed.tags, ["keep"]);
+
+    // Simulate a stale replica and the next normal pass. Losing the alert
+    // snapshot must not lose the acknowledgement.
+    sqlx::query("DELETE FROM runtime_settings WHERE name='task_breaker_snapshot'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let unchanged = run_task_breaker_pass(&pool, 400., 2, 5, true)
+        .await
+        .unwrap();
+    assert!(unchanged.paused_now.is_empty() && unchanged.alerts.is_empty());
+    assert!(unchanged.snapshot.records.is_empty());
+    assert_eq!(gap_tags(&pool).await, r#"["keep"]"#);
+
+    sqlx::query("DELETE FROM negative_cache WHERE node_id='other'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    seed_failures(&pool, "root", "STATEMENT_FALSE", 1).await;
+    assert!(run_task_breaker_pass(&pool, 700., 2, 5, true)
+        .await
+        .unwrap()
+        .paused_now
+        .is_empty());
+    seed_failures(&pool, "root", "STATEMENT_FALSE", 1).await;
+    let retrip = run_task_breaker_pass(&pool, 1000., 2, 5, true)
+        .await
+        .unwrap();
+    assert_eq!(retrip.alerts, ["L-reset"]);
+    assert_eq!(retrip.paused_now, ["L-reset"]);
+    assert_eq!(retrip.snapshot.records[0].false_count, 2);
+    assert!(gap_tags(&pool).await.contains(CATALOGUE_PAUSE_TAG));
+
+    // A tag-only resume also acknowledges the pause even if the snapshot is stale.
+    sqlx::query("UPDATE tasks SET tags='[]' WHERE task_id='L-reset'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let next = run_task_breaker_pass(&pool, 1300., 2, 5, true)
+        .await
+        .unwrap();
+    assert!(next.paused_now.is_empty() && next.snapshot.records.is_empty());
+    assert_eq!(gap_tags(&pool).await, "[]");
+    teardown(pool, admin, schema).await;
+}
+
+#[tokio::test]
+async fn obsolete_versions_and_pruned_nodes_cannot_pause_a_gap() {
+    let Some((pool, admin, schema)) = setup().await else {
+        return;
+    };
+    seed_gap(&pool, "[]").await;
+    for node in ["root", "other"] {
+        seed_failures(&pool, node, "STATEMENT_FALSE", 5).await;
+    }
+    sqlx::query("UPDATE nodes SET version=2 WHERE node_id='root'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE nodes SET status='PRUNED' WHERE node_id='other'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(!apply_catalogue_pause_tag(&pool, "L-reset").await.unwrap());
+    let pass = run_task_breaker_pass(&pool, 100., 1, 5, true)
+        .await
+        .unwrap();
+    assert!(pass.snapshot.records.is_empty());
+    assert_eq!(gap_tags(&pool).await, "[]");
+    teardown(pool, admin, schema).await;
+}
+
+#[tokio::test]
+async fn malformed_catalogue_tags_are_preserved_byte_for_byte() {
+    let Some((pool, admin, schema)) = setup().await else {
+        return;
+    };
+    let malformed = r#"["keep",broken"#;
+    seed_gap(&pool, malformed).await;
+    seed_failures(&pool, "root", "STATEMENT_FALSE", 10).await;
+    assert!(matches!(
+        apply_catalogue_pause_tag(&pool, "L-reset").await,
+        Err(DataError::Decode(_))
+    ));
+    assert!(matches!(
+        run_task_breaker_pass(&pool, 100., 10, 5, true).await,
+        Err(DataError::Decode(_))
+    ));
+    assert_eq!(gap_tags(&pool).await, malformed);
+    teardown(pool, admin, schema).await;
 }

@@ -5,6 +5,8 @@
 //! - **Breaker**: per-task `STATEMENT_FALSE` failure counts from
 //!   `negative_cache` (joined through `nodes`, which carries no task-side
 //!   timestamp or failure column of its own) plus the active lease backlog.
+//!   Only the current version of non-pruned nodes counts. A resume starts a
+//!   new window of evidence, independent of snapshot retention and cache eviction.
 //!   A task at or past the false-count threshold (default 10, the issue
 //!   口径) trips; `LOCAL_STUCK` is a secondary signal recorded but never
 //!   trips alone. Alerting dedupes against the snapshot's trip state: a
@@ -35,6 +37,7 @@ pub const DEFAULT_LEASE_THRESHOLD: i64 = 5;
 pub const FALSE_CLASS: &str = "STATEMENT_FALSE";
 pub const STUCK_CLASS: &str = "LOCAL_STUCK";
 const SNAPSHOT_SCHEMA_VERSION: u64 = 1;
+const EVIDENCE_PREFIX: &str = "task_breaker_evidence:";
 
 /// Per-task facts one pass aggregates: failure classes from `negative_cache`
 /// (via `nodes.task_id`) plus currently active leases.
@@ -44,6 +47,8 @@ pub struct TaskFailureFacts {
     pub false_count: i64,
     pub stuck_count: i64,
     pub active_leases: i64,
+    #[serde(default)]
+    pub reset_through: i64,
 }
 
 /// A tripped task: current facts plus the lease-backlog flag and the human
@@ -68,6 +73,9 @@ pub struct TripState {
     pub tripped_at: f64,
     pub false_count_at_trip: i64,
     pub paused_by_breaker: bool,
+    /// Negative-cache ID through which the planner acknowledged failures.
+    #[serde(default)]
+    pub reset_through: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,45 +121,43 @@ pub struct BreakerPassOutcome {
     pub paused_now: Vec<String>,
 }
 
-/// Pure trip gate: a task trips once its cumulative `STATEMENT_FALSE` count
+/// Pure trip gate: a task trips once its current `STATEMENT_FALSE` count
 /// reaches the threshold. `LOCAL_STUCK` never trips alone (secondary signal).
 pub fn facts_trip(facts: &TaskFailureFacts, false_threshold: i64) -> bool {
     facts.false_count >= false_threshold
 }
 
-/// Alert dedup: alert on first trip, then only when the false count grew
-/// beyond the count recorded at the previous trip.
+/// Alert on a fresh trip or on a growing count in the same evidence window.
 pub fn should_alert(previous: Option<&TripState>, facts: &TaskFailureFacts) -> bool {
     match previous {
         None => true,
-        Some(prev) => facts.false_count > prev.false_count_at_trip,
+        Some(prev) => {
+            facts.reset_through != prev.reset_through
+                || facts.false_count > prev.false_count_at_trip
+        }
     }
 }
 
-/// Carry trip history forward: keep `tripped_at` for tasks that still trip
-/// (refreshing the count watermark), stamp newly tripped tasks with `now`,
-/// drop tasks that stopped tripping.
+/// Deduplicate only within a single evidence window. A resume and a fresh
+/// trip can both occur between ticks, even with an unchanged cache count.
 pub fn advance_trip_state(
     previous: &BTreeMap<String, TripState>,
-    tripped: &[(String, i64)],
+    tripped: &[TaskFailureFacts],
     now: f64,
 ) -> BTreeMap<String, TripState> {
     tripped
         .iter()
-        .map(|(task_id, false_count)| {
-            let entry = previous
-                .get(task_id)
-                .map(|prev| TripState {
-                    tripped_at: prev.tripped_at,
-                    false_count_at_trip: *false_count,
-                    paused_by_breaker: prev.paused_by_breaker,
-                })
-                .unwrap_or(TripState {
-                    tripped_at: now,
-                    false_count_at_trip: *false_count,
-                    paused_by_breaker: false,
-                });
-            (task_id.clone(), entry)
+        .map(|facts| {
+            let prior = previous
+                .get(&facts.task_id)
+                .filter(|entry| entry.reset_through == facts.reset_through);
+            let state = TripState {
+                tripped_at: prior.map_or(now, |entry| entry.tripped_at),
+                false_count_at_trip: facts.false_count,
+                paused_by_breaker: prior.is_some_and(|entry| entry.paused_by_breaker),
+                reset_through: facts.reset_through,
+            };
+            (facts.task_id.clone(), state)
         })
         .collect()
 }
@@ -257,14 +263,112 @@ pub async fn save_breaker_snapshot(
     Ok(())
 }
 
-/// Idempotent catalogue-pause application for one task. Returns `true` only
-/// when this call newly added the pause tag. Domain rule enforced here: the
-/// tag applies to Goldbach gap tasks only (`is_goldbach_gap_id`), and the
-/// tag list is rebuilt through `compute_updated_task_tags` so normalization
-/// (dedup, caps, pause-tag placement) matches the planner API path. The
-/// "admin" role argument satisfies that function's planner/admin gate; this
-/// is the host-internal system path, never a user-credential route. Never
-/// removes a tag: resuming stays manual.
+// Keep the fence separate from the periodically replaced alert snapshot.
+// A pause records the last observed ID atomically with the tag. While the tag
+// remains, show the original trip. Clearing it acknowledges at least that ID,
+// even for an older planner which only clears the tag. The planner also
+// includes reports that arrived between pause and resume.
+async fn save_evidence_window(
+    conn: &mut sqlx::PgConnection,
+    task_id: &str,
+    reset_through: i64,
+    paused_through: i64,
+) -> Result<(), DataError> {
+    let value = serde_json::json!({
+        "reset_through": reset_through,
+        "paused_through": paused_through,
+    });
+    sqlx::query(
+        "INSERT INTO runtime_settings(name,value,version) VALUES ($1,$2,1)
+         ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value, version=runtime_settings.version+1",
+    )
+    .bind(format!("{EVIDENCE_PREFIX}{task_id}"))
+    .bind(value.to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Caller holds the task row lock and clears the tag in this transaction.
+pub(crate) async fn acknowledge_task_failures(
+    conn: &mut sqlx::PgConnection,
+    task_id: &str,
+) -> Result<(), DataError> {
+    let through: i64 = sqlx::query_scalar(
+        "SELECT GREATEST(
+             (SELECT MAX(nc.id) FROM negative_cache nc JOIN nodes n USING (node_id)
+               WHERE n.task_id=$1),
+             (SELECT (value::jsonb->>'paused_through')::bigint FROM runtime_settings WHERE name=$2),
+             0::bigint)",
+    )
+    .bind(task_id)
+    .bind(format!("{EVIDENCE_PREFIX}{task_id}"))
+    .fetch_one(&mut *conn)
+    .await?;
+    save_evidence_window(conn, task_id, through, through).await
+}
+
+struct FailureEvidence {
+    facts: TaskFailureFacts,
+    latest_id: i64,
+}
+
+// Use the same projection for the batch scan and the fresh read after
+// acquiring FOR UPDATE. Never use a count as an ID: each node retains only
+// its last 32 reports. Guard the JSON cast so malformed tags reach the
+// strict decoder in the write path instead of aborting the aggregate.
+async fn failure_evidence(
+    conn: &mut sqlx::PgConnection,
+    task_id: Option<&str>,
+) -> Result<Vec<FailureEvidence>, DataError> {
+    let rows = sqlx::query_as::<_, (String, i64, i64, i64, i64)>(
+        "WITH windows AS (
+             SELECT t.task_id,
+                    CASE WHEN r.name IS NULL THEN 0
+                         WHEN pm_json_extract_jsonb(t.tags, '$') ? $3
+                         THEN (r.value::jsonb->>'reset_through')::bigint
+                         ELSE (r.value::jsonb->>'paused_through')::bigint END AS cutoff
+               FROM tasks t LEFT JOIN runtime_settings r ON r.name=$4 || t.task_id
+              WHERE ($5::text IS NULL OR t.task_id=$5)
+         )
+         SELECT n.task_id, COUNT(*) FILTER (WHERE nc.failure_class=$1),
+                COUNT(*) FILTER (WHERE nc.failure_class=$2), w.cutoff, MAX(nc.id)
+           FROM negative_cache nc JOIN nodes n USING (node_id)
+           JOIN windows w ON w.task_id=n.task_id
+          WHERE n.status <> 'PRUNED' AND nc.version=n.version AND nc.id > w.cutoff
+          GROUP BY n.task_id, w.cutoff",
+    )
+    .bind(FALSE_CLASS)
+    .bind(STUCK_CLASS)
+    .bind(pm_domain::CATALOGUE_PAUSE_TAG)
+    .bind(EVIDENCE_PREFIX)
+    .bind(task_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(task_id, false_count, stuck_count, reset_through, latest_id)| FailureEvidence {
+                facts: TaskFailureFacts {
+                    task_id,
+                    false_count,
+                    stuck_count,
+                    active_leases: 0,
+                    reset_through,
+                },
+                latest_id,
+            },
+        )
+        .collect())
+}
+
+fn decode_task_tags(raw: &str) -> Result<Vec<String>, DataError> {
+    serde_json::from_str(raw)
+        .map_err(|error| DataError::Decode(format!("invalid task tags: {error}")))
+}
+
+/// Idempotent system pause. Only active Goldbach gaps with enough current
+/// evidence are eligible. A stale scan cannot override a concurrent resume.
 pub async fn apply_catalogue_pause_tag(
     pool: &crate::PgPoolHandle,
     task_id: &str,
@@ -272,22 +376,35 @@ pub async fn apply_catalogue_pause_tag(
     if !pm_domain::is_goldbach_gap_id(task_id) {
         return Ok(false);
     }
+    pause_if_tripped(pool, task_id, false_threshold(pool).await?).await
+}
+
+async fn pause_if_tripped(
+    pool: &crate::PgPoolHandle,
+    task_id: &str,
+    threshold: i64,
+) -> Result<bool, DataError> {
     let mut tx = pool.begin_read_write().await?;
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT tags FROM tasks WHERE task_id=$1 AND status='ACTIVE' FOR UPDATE")
-            .bind(task_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((raw,)) = row else {
-        tx.commit().await?;
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT tags FROM tasks WHERE task_id=$1 AND status='ACTIVE' FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(raw) = raw else {
         return Ok(false);
     };
-    let current: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let current = decode_task_tags(&raw)?;
     if current
         .iter()
         .any(|tag| tag == pm_domain::CATALOGUE_PAUSE_TAG)
     {
-        tx.commit().await?;
+        return Ok(false);
+    }
+    let Some(evidence) = failure_evidence(&mut tx, Some(task_id)).await?.pop() else {
+        return Ok(false);
+    };
+    if !facts_trip(&evidence.facts, threshold) {
         return Ok(false);
     }
     let updated =
@@ -300,6 +417,13 @@ pub async fn apply_catalogue_pause_tag(
         .bind(task_id)
         .execute(&mut *tx)
         .await?;
+    save_evidence_window(
+        &mut tx,
+        task_id,
+        evidence.facts.reset_through,
+        evidence.latest_id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -323,17 +447,7 @@ pub async fn run_task_breaker_pass(
     }
     let previous = load_breaker_snapshot(pool).await?;
     let mut tx = pool.begin_read_only().await?;
-    let failures: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT n.task_id,
-                COUNT(*) FILTER (WHERE nc.failure_class = $1) AS false_count,
-                COUNT(*) FILTER (WHERE nc.failure_class = $2) AS stuck_count
-           FROM negative_cache nc JOIN nodes n ON n.node_id = nc.node_id
-          GROUP BY n.task_id",
-    )
-    .bind(FALSE_CLASS)
-    .bind(STUCK_CLASS)
-    .fetch_all(&mut *tx)
-    .await?;
+    let failures = failure_evidence(&mut tx, None).await?;
     let leases: Vec<(String, i64)> = sqlx::query_as(
         "SELECT task_id, COUNT(*)
            FROM nodes
@@ -348,22 +462,15 @@ pub async fn run_task_breaker_pass(
     tx.commit().await?;
 
     let lease_map: BTreeMap<String, i64> = leases.into_iter().collect();
-    let mut facts_list: Vec<TaskFailureFacts> = failures
+    let mut tripped: Vec<TaskFailureFacts> = failures
         .into_iter()
-        .map(|(task_id, false_count, stuck_count)| TaskFailureFacts {
-            active_leases: *lease_map.get(&task_id).unwrap_or(&0),
-            task_id,
-            false_count,
-            stuck_count,
-        })
-        .collect();
-    facts_list.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-
-    let tripped: Vec<TaskFailureFacts> = facts_list
-        .iter()
+        .map(|failure| failure.facts)
         .filter(|facts| facts_trip(facts, false_threshold))
-        .cloned()
         .collect();
+    for facts in &mut tripped {
+        facts.active_leases = *lease_map.get(&facts.task_id).unwrap_or(&0);
+    }
+    tripped.sort_by(|a, b| a.task_id.cmp(&b.task_id));
     let records: Vec<BreakerRecord> = tripped
         .iter()
         .map(|facts| breaker_record(facts, lease_threshold))
@@ -373,21 +480,18 @@ pub async fn run_task_breaker_pass(
         .filter(|facts| should_alert(previous.trip_state.get(&facts.task_id), facts))
         .map(|facts| facts.task_id.clone())
         .collect();
-    let tripped_pairs: Vec<(String, i64)> = tripped
-        .iter()
-        .map(|facts| (facts.task_id.clone(), facts.false_count))
-        .collect();
-    let mut trip_state = advance_trip_state(&previous.trip_state, &tripped_pairs, now);
-
+    let mut trip_state = advance_trip_state(&previous.trip_state, &tripped, now);
     let mut paused_now: Vec<String> = Vec::new();
+    let mut decode_error = None;
     if auto_pause {
-        for (task_id, _) in &tripped_pairs {
-            match apply_catalogue_pause_tag(pool, task_id).await {
+        for (task_id, entry) in &mut trip_state {
+            if !pm_domain::is_goldbach_gap_id(task_id) {
+                continue;
+            }
+            match pause_if_tripped(pool, task_id, false_threshold).await {
                 Ok(true) => {
                     paused_now.push(task_id.clone());
-                    if let Some(entry) = trip_state.get_mut(task_id) {
-                        entry.paused_by_breaker = true;
-                    }
+                    entry.paused_by_breaker = true;
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -398,6 +502,9 @@ pub async fn run_task_breaker_pass(
                         error = %error,
                         "task breaker auto-pause failed for task"
                     );
+                    if matches!(error, DataError::Decode(_)) {
+                        decode_error = Some(error);
+                    }
                 }
             }
         }
@@ -412,6 +519,9 @@ pub async fn run_task_breaker_pass(
         trip_state,
     };
     save_breaker_snapshot(pool, &snapshot).await?;
+    if let Some(error) = decode_error {
+        return Err(error);
+    }
     Ok(BreakerPassOutcome {
         snapshot,
         alerts,
@@ -487,6 +597,7 @@ mod tests {
             false_count,
             stuck_count,
             active_leases: leases,
+            reset_through: 0,
         }
     }
 
@@ -515,10 +626,36 @@ mod tests {
             tripped_at: 100.,
             false_count_at_trip: 10,
             paused_by_breaker: false,
+            reset_through: 0,
         };
         assert!(!should_alert(Some(&state), &case));
         // Further growth re-alerts.
         assert!(should_alert(Some(&state), &facts("t", 11, 0, 0)));
+    }
+
+    #[test]
+    fn malformed_tags_are_decode_errors_never_empty_defaults() {
+        for raw in ["not json", "null", "{}", r#"["keep", 42]"#] {
+            assert!(matches!(decode_task_tags(raw), Err(DataError::Decode(_))));
+        }
+        assert_eq!(decode_task_tags(r#"["keep"]"#).unwrap(), ["keep"]);
+    }
+
+    #[test]
+    fn fresh_window_retrips_even_when_cache_count_did_not_grow() {
+        let mut first = facts("L-test", 2, 0, 0);
+        let mut previous = advance_trip_state(&BTreeMap::new(), &[first.clone()], 100.);
+        previous.get_mut("L-test").unwrap().paused_by_breaker = true;
+        assert!(!should_alert(previous.get("L-test"), &first));
+        first.reset_through = 104;
+        first.false_count = 0;
+        assert!(!facts_trip(&first, 2));
+        first.false_count = 2;
+        assert!(facts_trip(&first, 2));
+        assert!(should_alert(previous.get("L-test"), &first));
+        let next = advance_trip_state(&previous, &[first], 400.);
+        assert_eq!(next["L-test"].tripped_at, 400.);
+        assert!(!next["L-test"].paused_by_breaker);
     }
 
     #[test]
@@ -529,13 +666,14 @@ mod tests {
                 tripped_at: 100.,
                 false_count_at_trip: 10,
                 paused_by_breaker: true,
+                reset_through: 0,
             },
         )]
         .into_iter()
         .collect();
         let next = advance_trip_state(
             &previous,
-            &[("old".to_string(), 12), ("new".to_string(), 10)],
+            &[facts("old", 12, 0, 0), facts("new", 10, 0, 0)],
             500.,
         );
         // Still-tripped task keeps its first-trip stamp, refreshes the count,
@@ -579,6 +717,7 @@ mod tests {
                     tripped_at: 5.,
                     false_count_at_trip: 10,
                     paused_by_breaker: true,
+                    reset_through: 0,
                 },
             )]
             .into_iter()
