@@ -18,8 +18,7 @@
 //! `no_credit` resolves the batch with zero events (revocation); `pending`
 //! keeps the batch for a later retry.
 
-use crate::problem_pass::{load_staging_snapshot, save_staging_cas};
-use crate::score_ledger::{ScoreEventInput, ScoreEventSource, ScoreLedgerRepository};
+use crate::score_ledger::ScoreLedgerRepository;
 use crate::DataError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +30,8 @@ pub const DISTRIBUTIONS_PATH: &str = "/api/internal/proofmesh/distributions";
 pub const HEARTBEAT_PATH: &str = "/api/internal/proofmesh/heartbeat";
 /// Contribution unit scale: amounts ship as integers of 1e-6 points.
 pub const UNIT_SCALE: f64 = 1_000_000.;
+/// Version tag of the distributions request/response contract (A1).
+pub const REPORT_CONTRACT_VERSION: u32 = 1;
 const HMAC_BLOCK: usize = 64;
 
 /// One member row of a distributions payload.
@@ -45,6 +46,10 @@ pub struct DistributionMember {
 /// A `/api/internal/proofmesh/distributions` request body.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DistributionPayload {
+    /// Explicit wire-contract version for the distributions channel (A1).
+    /// Weights are 1e-6-point integers; awards returned by the main site are
+    /// whole points. Anything incompatible must bump this and be negotiated.
+    pub contract_version: u32,
     pub desk: String,
     pub gap: String,
     pub submission_id: String,
@@ -108,6 +113,7 @@ pub fn build_distribution_payload(
         0
     };
     DistributionPayload {
+        contract_version: REPORT_CONTRACT_VERSION,
         desk: identity.desk.clone(),
         gap: identity.gap.clone(),
         submission_id: identity.submission_id.clone(),
@@ -242,7 +248,7 @@ pub enum ApplyOutcome {
 /// awards being recorded.
 pub async fn apply_report_result(
     pool: &crate::PgPoolHandle,
-    ledger: &dyn ScoreLedgerRepository,
+    _ledger: &dyn ScoreLedgerRepository,
     desk: &str,
     submission_id: &str,
     outcome: &ReportOutcome,
@@ -255,14 +261,60 @@ pub async fn apply_report_result(
     if matches!(outcome, ReportOutcome::Pending) {
         return Ok(ApplyOutcome::NotApplied);
     }
-    if !report_enabled(pool).await? || !ledger.score_ledger_enabled().await? {
+    if !report_enabled(pool).await? || !ledger_enabled(pool).await? {
         return Ok(ApplyOutcome::NotApplied);
     }
-    // Validate the whole response against the stored batch and its exact
-    // requested UID set BEFORE any ledger write (review A3).
-    let mut snapshot = load_staging_snapshot(pool).await?;
-    let Some(index) = snapshot
-        .doc
+    // One transaction for validation, ledger append and staging drain, under
+    // the same receipt advisory lock as confirm_problem_pass: the manual and
+    // report paths serialize on (schema, submission_id) and cannot mix (A5).
+    let mut tx = pool.begin_read_write().await?;
+    sqlx::query(
+        "SELECT pg_catalog.set_config('search_path',pg_catalog.quote_ident(current_schema()),true)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext($1))")
+        .bind(submission_id)
+        .execute(&mut *tx)
+        .await?;
+    let report_switch: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(REPORT_SWITCH_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let ledger_switch: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(crate::score_ledger::SWITCH_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !report_switch
+        .as_deref()
+        .map(parse_report_switch)
+        .unwrap_or(false)
+        || !ledger_switch
+            .as_deref()
+            .map(crate::score_ledger::parse_score_ledger_switch)
+            .unwrap_or(false)
+    {
+        return Ok(ApplyOutcome::NotApplied);
+    }
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT value, version FROM runtime_settings WHERE name=$1 FOR UPDATE")
+            .bind(crate::problem_pass::STAGING_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((raw, version)) = row else {
+        return Err(DataError::NotFound(format!(
+            "staged problem pass {submission_id:?} not found"
+        )));
+    };
+    let value: Value = serde_json::from_str(&raw).map_err(|err| {
+        DataError::Decode(format!("problem-pass staging row is not valid json: {err}"))
+    })?;
+    let mut doc = crate::problem_pass::ProblemPassStaging::read(&value).ok_or_else(|| {
+        DataError::Decode("problem-pass staging row has an unsupported shape".into())
+    })?;
+    let Some(index) = doc
         .items
         .iter()
         .position(|item| item.receipt_key == submission_id)
@@ -271,18 +323,15 @@ pub async fn apply_report_result(
             "staged problem pass {submission_id:?} not found"
         )));
     };
-    let frozen_members: std::collections::BTreeSet<String> = snapshot.doc.items[index]
-        .ratio_vector
-        .keys()
-        .cloned()
-        .collect();
+    let frozen_members: std::collections::BTreeSet<String> =
+        doc.items[index].ratio_vector.keys().cloned().collect();
     let expected: BTreeMap<u64, String> = roster
         .iter()
         .filter(|(member, _)| frozen_members.contains(*member))
         .map(|(member, (uid, _))| (*uid, member.clone()))
         .collect();
-    let already_confirmed = snapshot.doc.items[index].confirmed;
-    let previously_confirmed_points = snapshot.doc.items[index].confirmed_points;
+    let already_confirmed = doc.items[index].confirmed;
+    let previously_confirmed_points = doc.items[index].confirmed_points;
     let mut awarded_points = 0f64;
     if let ReportOutcome::Posted { awards } = outcome {
         let mut seen = std::collections::BTreeSet::new();
@@ -304,12 +353,13 @@ pub async fn apply_report_result(
         }
         if already_confirmed {
             // Identical replay is a pure read; a changed decision on an
-            // already confirmed batch is a loud conflict (review A4).
+            // already confirmed batch is a loud conflict (A4).
             if (awarded_points - previously_confirmed_points).abs() > 1e-9 {
                 return Err(DataError::Conflict(
                     "confirmed report batch replayed with different awards".into(),
                 ));
             }
+            tx.commit().await?;
             return Ok(ApplyOutcome::Applied);
         }
         for (uid, units) in awards {
@@ -317,55 +367,86 @@ pub async fn apply_report_result(
                 continue;
             };
             let points = *units as f64 / UNIT_SCALE;
-            let inserted = ledger
-                .append_score_event(&ScoreEventInput {
-                    source: ScoreEventSource::ProblemPass,
-                    member_id: member_id.clone(),
-                    subject: format!("{desk}:{submission_id}"),
-                    points,
-                    ratio_snapshot: None,
-                    reversal_of: None,
-                    idempotency_key: Some(format!("{submission_id}:settle:{member_id}")),
-                    created_at: now,
-                })
-                .await?;
-            match inserted {
-                crate::score_ledger::AppendOutcome::Appended
-                | crate::score_ledger::AppendOutcome::Replayed
-                | crate::score_ledger::AppendOutcome::AlreadyReversed => {}
-                crate::score_ledger::AppendOutcome::Conflict => {
-                    return Err(DataError::Conflict(
-                        "score ledger idempotency conflict on report settle key".into(),
-                    ))
-                }
-                crate::score_ledger::AppendOutcome::Disabled => {
-                    return Ok(ApplyOutcome::NotApplied)
-                }
+            if !points.is_finite() || points < 0. {
+                return Err(DataError::Query("invalid report award".into()));
+            }
+            let key = format!("{submission_id}:settle:{member_id}");
+            let inserted = sqlx::query(
+                "INSERT INTO internal_score_events
+                    (event_id, source, member_id, subject, points, ratio_snapshot,
+                     reversal_of, idempotency_key, created_at)
+                 VALUES (gen_random_uuid()::text, 'problem_pass', $1, $2, $3, NULL, NULL, $4, $5)
+                 ON CONFLICT (idempotency_key) DO NOTHING",
+            )
+            .bind(member_id)
+            .bind(format!("{desk}:{submission_id}"))
+            .bind(points)
+            .bind(&key)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() == 1 {
+                continue;
+            }
+            let stored: Option<(String, String, String, f64, Option<f64>)> = sqlx::query_as(
+                "SELECT source, member_id, subject, points, ratio_snapshot
+                 FROM internal_score_events WHERE idempotency_key=$1",
+            )
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((source, stored_member, stored_subject, stored_points, stored_ratio)) = stored
+            else {
+                return Err(DataError::Conflict(
+                    "score ledger settle key could not be verified".into(),
+                ));
+            };
+            let identical = source == "problem_pass"
+                && stored_member == *member_id
+                && stored_subject == format!("{desk}:{submission_id}")
+                && stored_points == points
+                && stored_ratio.is_none();
+            if !identical {
+                return Err(DataError::Conflict(
+                    "score ledger idempotency conflict on report settle key".into(),
+                ));
             }
         }
     } else if already_confirmed {
+        tx.commit().await?;
         return Ok(ApplyOutcome::Applied);
     }
-    for _attempt in 0..3 {
-        let mut doc = snapshot.doc.clone();
-        if let Some(item) = doc
-            .items
-            .iter_mut()
-            .find(|item| item.receipt_key == submission_id)
-        {
-            item.confirmed = true;
-            // Record the total awarded amount, not just the rows newly
-            // inserted in this call: a replay must not erase it (review A4).
-            item.confirmed_points = awarded_points;
-        }
-        if save_staging_cas(pool, &doc, snapshot.version).await? {
-            return Ok(ApplyOutcome::Applied);
-        }
-        snapshot = load_staging_snapshot(pool).await?;
+    doc.items[index].confirmed = true;
+    doc.items[index].confirmed_points = awarded_points;
+    let payload = serde_json::to_string(&doc)
+        .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
+    let updated = sqlx::query(
+        "UPDATE runtime_settings SET value=$2, version=version+1 WHERE name=$1 AND version=$3",
+    )
+    .bind(crate::problem_pass::STAGING_KEY)
+    .bind(&payload)
+    .bind(version)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(DataError::Conflict(
+            "problem-pass staging write conflict".into(),
+        ));
     }
-    Err(DataError::Query(
-        "problem-pass staging write conflict".into(),
-    ))
+    tx.commit().await?;
+    Ok(ApplyOutcome::Applied)
+}
+
+async fn ledger_enabled(pool: &crate::PgPoolHandle) -> Result<bool, DataError> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(crate::score_ledger::SWITCH_KEY)
+            .fetch_optional(pool.pool())
+            .await?;
+    Ok(row
+        .as_deref()
+        .map(crate::score_ledger::parse_score_ledger_switch)
+        .unwrap_or(false))
 }
 
 #[cfg(test)]
