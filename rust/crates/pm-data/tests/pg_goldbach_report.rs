@@ -105,7 +105,7 @@ async fn postgres_report_contract() {
     .collect();
     let now = 1_765_756_800.;
     let posted = || ReportOutcome::Posted {
-        awards: vec![(101, 50_000_000), (102, 50_000_000)],
+        awards: vec![(101, 50), (102, 50)],
     };
 
     // Ledger on, report switch off; three staged passes awaiting verdicts.
@@ -205,7 +205,7 @@ async fn postgres_report_contract() {
         "D1",
         "S3",
         &ReportOutcome::Posted {
-            awards: vec![(999, 5_000_000), (101, 10_000_000), (102, 0)],
+            awards: vec![(999, 5), (101, 10), (102, 0)],
         },
         &roster,
         now,
@@ -219,7 +219,7 @@ async fn postgres_report_contract() {
         "D1",
         "S3",
         &ReportOutcome::Posted {
-            awards: vec![(101, 10_000_000)],
+            awards: vec![(101, 10)],
         },
         &roster,
         now,
@@ -233,7 +233,7 @@ async fn postgres_report_contract() {
         "D1",
         "S9",
         &ReportOutcome::Posted {
-            awards: vec![(101, 5_000_000), (102, 5_000_000)],
+            awards: vec![(101, 5), (102, 5)],
         },
         &roster,
         now,
@@ -252,7 +252,7 @@ async fn postgres_report_contract() {
         "D1",
         "S3",
         &ReportOutcome::Posted {
-            awards: vec![(101, 10_000_000), (102, 5_000_000)],
+            awards: vec![(101, 10), (102, 5)],
         },
         &roster,
         now,
@@ -268,7 +268,7 @@ async fn postgres_report_contract() {
         "D1",
         "S3",
         &ReportOutcome::Posted {
-            awards: vec![(101, 10_000_000), (102, 5_000_000)],
+            awards: vec![(101, 10), (102, 5)],
         },
         &roster,
         now,

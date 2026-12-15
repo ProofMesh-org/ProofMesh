@@ -172,7 +172,7 @@ pub enum ReportOutcome {
     Pending,
     /// Explicit revocation: resolve the batch with zero events.
     NoCredit,
-    /// Settled: per-UID awards in contribution units.
+    /// Settled: per-UID awards in whole points (the receiver's unit).
     Posted { awards: Vec<(u64, u64)> },
 }
 
@@ -344,7 +344,7 @@ pub async fn apply_report_result(
                     "distribution response names a UID that was not requested".into(),
                 ));
             }
-            awarded_points += *units as f64 / UNIT_SCALE;
+            awarded_points += *units as f64;
         }
         if seen.len() != expected.len() {
             return Err(DataError::Query(
@@ -366,7 +366,7 @@ pub async fn apply_report_result(
             let Some(member_id) = expected.get(uid) else {
                 continue;
             };
-            let points = *units as f64 / UNIT_SCALE;
+            let points = *units as f64;
             if !points.is_finite() || points < 0. {
                 return Err(DataError::Query("invalid report award".into()));
             }
