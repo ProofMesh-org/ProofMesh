@@ -9,7 +9,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pm_data::goldbach_report::DISTRIBUTIONS_PATH;
 use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
 use serde_json::{json, Value};
 
@@ -59,38 +58,26 @@ fn spawn_receiver(verdicts: Vec<Value>) -> (String, mpsc::Receiver<Value>) {
             let mut buf = Vec::new();
             let mut header_end = None;
             let mut chunk = [0u8; 1024];
-            loop {
-                let Ok(n) = stream.read(&mut chunk) else {
-                    break;
-                };
+            while let Ok(n) = stream.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
                 buf.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos);
-                    let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
-                    let length: usize = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .starts_with("content-length:")
-                                .then(|| line.split(':').nth(1).unwrap().trim().parse().ok())?
-                        })
-                        .unwrap_or(0);
-                    let _ = length;
-                    // Body length is small in tests; read what is buffered plus a drain.
-                    stream
-                        .set_read_timeout(Some(Duration::from_millis(200)))
-                        .ok();
-                    while let Ok(n) = stream.read(&mut chunk) {
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
+                let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                header_end = Some(pos);
+                // Body length is small in tests; read what is buffered plus a drain.
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(200)))
+                    .ok();
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
                     }
-                    break;
+                    buf.extend_from_slice(&chunk[..n]);
                 }
+                break;
             }
             let headers = header_end
                 .map(|pos| String::from_utf8_lossy(&buf[..pos]).to_string())
