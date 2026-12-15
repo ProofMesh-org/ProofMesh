@@ -279,8 +279,18 @@ pub async fn apply_report_result(
                     created_at: now,
                 })
                 .await?;
-            if inserted == 1 {
-                drained_points += points;
+            match inserted {
+                crate::score_ledger::AppendOutcome::Appended => drained_points += points,
+                crate::score_ledger::AppendOutcome::Replayed
+                | crate::score_ledger::AppendOutcome::AlreadyReversed => {}
+                crate::score_ledger::AppendOutcome::Conflict => {
+                    return Err(DataError::Conflict(
+                        "score ledger idempotency conflict on report settle key".into(),
+                    ))
+                }
+                crate::score_ledger::AppendOutcome::Disabled => {
+                    return Ok(ApplyOutcome::NotApplied)
+                }
             }
         }
         resolved = true;
