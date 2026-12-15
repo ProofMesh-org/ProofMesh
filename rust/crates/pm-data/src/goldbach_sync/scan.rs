@@ -10,12 +10,13 @@
 //! authenticated selective-import path ([`super::import`]); this module only
 //! makes discovery visible and tiered so that path has a bounded, queryable
 //! selection basis.
-use crate::{DataError, PgPoolHandle};
+use crate::{DataError, PgPoolHandle, PgRepositories, RuntimeSettingsRepository};
 use async_trait::async_trait;
 use pm_domain::is_goldbach_gap_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 /// `runtime_settings` key holding the health snapshot document.
 pub const HEALTH_KEY: &str = "goldbach_sync_health";
@@ -78,8 +79,12 @@ pub struct SyncHealthSnapshot {
     /// Last failure detail; null after a successful scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Rate-limit deadline carried from the last failure, 0 when clear.
+    /// Longest outstanding rate-limit deadline, 0 when clear.
     pub retry_after: f64,
+    /// Shared cadence, extended to cover the reader timeout while a scan is
+    /// in flight. A crashed scanner cannot block another replica forever.
+    #[serde(default)]
+    pub next_scan_at: f64,
 }
 
 impl SyncHealthSnapshot {
@@ -110,6 +115,7 @@ impl SyncHealthSnapshot {
             missing_items: Vec::new(),
             last_error: None,
             retry_after: 0.,
+            next_scan_at: 0.,
         }
     }
 }
@@ -232,145 +238,289 @@ pub struct ScanReport {
     pub persisted_items: usize,
 }
 
-/// Run one discovery pass against a freshly read catalogue document: diff
-/// against local tasks, merge first-seen timestamps, and persist the health
-/// snapshot. Tasks are read-only here; the only write is [`HEALTH_KEY`].
+/// The local projection used by discovery. Settings and local task reads
+/// finish before or after the upstream call, never across it.
+#[async_trait]
+pub trait DiscoveryRepository: RuntimeSettingsRepository {
+    async fn imported_task_ids(&self, ids: &[&str]) -> Result<BTreeSet<String>, DataError>;
+}
+
+#[async_trait]
+impl DiscoveryRepository for PgRepositories {
+    async fn imported_task_ids(&self, ids: &[&str]) -> Result<BTreeSet<String>, DataError> {
+        let local: Vec<String> =
+            sqlx::query_scalar("SELECT task_id FROM tasks WHERE task_id=ANY($1::text[])")
+                .bind(ids)
+                .fetch_all(self.pool.pool())
+                .await?;
+        Ok(local.into_iter().collect())
+    }
+}
+
+#[async_trait]
+impl DiscoveryRepository for crate::MockPlannerRepo {
+    async fn imported_task_ids(&self, ids: &[&str]) -> Result<BTreeSet<String>, DataError> {
+        Ok(self.inspect(|state| {
+            ids.iter()
+                .filter(|id| state.tasks.contains_key(**id))
+                .map(|id| (*id).to_owned())
+                .collect()
+        }))
+    }
+}
+
+/// A settings version is the fencing token for exactly one catalogue read.
+/// Keep the snapshot used for first-seen timestamps at the same version.
+#[derive(Debug)]
+pub struct ScanAttempt {
+    previous: SyncHealthSnapshot,
+    version: i64,
+    now: f64,
+    next_scan_at: f64,
+}
+
+#[derive(Debug)]
+pub enum ScanAdmission {
+    Deferred { until: f64, retry_after: f64 },
+    Ready(ScanAttempt),
+}
+
+const MAX_CAS_ATTEMPTS: usize = 3;
+
+fn validate_time(now: f64) -> Result<(), DataError> {
+    if !now.is_finite() || now < 0. {
+        return Err(DataError::Query("invalid scan time".into()));
+    }
+    Ok(())
+}
+
+/// Acquire the next eligible scan before contacting the upstream. A
+/// simultaneous first insert or update can have only one CAS winner.
+pub async fn claim_goldbach_sync_scan(
+    repo: &impl RuntimeSettingsRepository,
+    now: f64,
+    local_retry_after: f64,
+    interval: Duration,
+    reader_timeout: Duration,
+) -> Result<ScanAdmission, DataError> {
+    validate_time(now)?;
+    if interval.is_zero() {
+        return Err(DataError::Query("invalid discovery interval".into()));
+    }
+    for _ in 0..MAX_CAS_ATTEMPTS {
+        let (mut previous, version) = load_snapshot_doc(repo).await?;
+        let retry_after = previous.retry_after.max(local_retry_after);
+        let until = retry_after
+            .max(previous.next_scan_at)
+            .max(previous.last_attempt_at);
+        if now < until {
+            return Ok(ScanAdmission::Deferred { until, retry_after });
+        }
+        previous.last_attempt_at = now;
+        previous.next_scan_at = now + interval.max(reader_timeout).as_secs_f64();
+        match save_snapshot(repo, version, &previous).await {
+            Ok(version) => {
+                return Ok(ScanAdmission::Ready(ScanAttempt {
+                    previous,
+                    version,
+                    now,
+                    next_scan_at: now + interval.as_secs_f64(),
+                }))
+            }
+            Err(DataError::Conflict(_)) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(DataError::Conflict("discovery claim changed".into()))
+}
+
+/// Commit a supplied catalogue without performing any upstream I/O. Background
+/// callers must obtain a claim *before* reading and complete that exact claim.
 pub async fn run_goldbach_sync_scan(
     pool: &PgPoolHandle,
     catalogue: &Value,
     now: f64,
     allow: &[String],
 ) -> Result<ScanReport, DataError> {
-    if !now.is_finite() || now < 0. {
-        return Err(DataError::Query("invalid scan time".into()));
+    validate_time(now)?;
+    let repo = PgRepositories::new(pool.clone());
+    let (previous, version) = load_snapshot_doc(&repo).await?;
+    if now
+        < previous
+            .last_attempt_at
+            .max(previous.retry_after)
+            .max(previous.next_scan_at)
+    {
+        return Err(DataError::Conflict(
+            "stale or deferred discovery result".into(),
+        ));
     }
-    let (gaps, invalid_skipped) = parse_catalogue_gaps(catalogue)?;
-    let catalogue_revision = catalogue["catalogue_revision"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .map(str::to_owned);
-    let ids: Vec<&str> = gaps.iter().map(|gap| gap.id.as_str()).collect();
-    let mut tx = pool.begin_read_only().await?;
-    let local: Vec<String> =
-        sqlx::query_scalar("SELECT task_id FROM tasks WHERE task_id=ANY($1::text[])")
-            .bind(&ids)
-            .fetch_all(&mut *tx)
-            .await?;
-    tx.commit().await?;
-    let local: std::collections::BTreeSet<String> = local.into_iter().collect();
-    let open_gaps = gaps.iter().filter(|gap| !gap.proved).count() as u64;
-    let imported_gaps = gaps.iter().filter(|gap| local.contains(&gap.id)).count() as u64;
-    let discovered: Vec<CatalogueGap> = gaps
-        .iter()
-        .filter(|gap| !gap.proved && !local.contains(&gap.id))
-        .cloned()
-        .collect();
-    let missing_total = discovered.len() as u64;
-
-    let previous = load_snapshot_doc(pool).await?;
-    let (items, candidates, truncated) = merge_discovered(&previous, &discovered, true, allow, now);
-    let snapshot = SyncHealthSnapshot {
-        schema_version: SNAPSHOT_VERSION,
-        scanned_at: now,
-        last_attempt_at: now,
-        catalogue_revision,
-        open_gaps,
-        imported_gaps,
-        missing_total,
-        candidates,
-        invalid_skipped,
-        truncated,
-        missing_items: items,
-        last_error: None,
-        retry_after: 0.,
-    };
-    save_snapshot(pool, &snapshot).await?;
-    Ok(ScanReport {
-        scanned_at: now,
-        catalogue_revision: snapshot.catalogue_revision,
-        open_gaps,
-        imported_gaps,
-        missing_total,
-        candidates,
-        invalid_skipped,
-        truncated,
-        persisted_items: snapshot.missing_items.len(),
-    })
+    ScanAttempt {
+        previous,
+        version,
+        now,
+        next_scan_at: 0.,
+    }
+    .complete(&repo, catalogue, allow)
+    .await
 }
 
-/// Record a failed scan attempt (upstream unavailable or rate limited) without
-/// touching the last successful counts. The snapshot keeps its previous
-/// `scanned_at`; `last_error` and `retry_after` carry the failure forward.
+impl ScanAttempt {
+    /// Never retry a stale success against a fresh version. Doing so could
+    /// discard a 429 received while the catalogue was being read.
+    pub async fn complete(
+        &self,
+        repo: &impl DiscoveryRepository,
+        catalogue: &Value,
+        allow: &[String],
+    ) -> Result<ScanReport, DataError> {
+        let now = self.now;
+        let (gaps, invalid_skipped) = parse_catalogue_gaps(catalogue)?;
+        let catalogue_revision = catalogue["catalogue_revision"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_owned);
+        let ids: Vec<&str> = gaps.iter().map(|gap| gap.id.as_str()).collect();
+        let local = repo.imported_task_ids(&ids).await?;
+        let open_gaps = gaps.iter().filter(|gap| !gap.proved).count() as u64;
+        let imported_gaps = gaps.iter().filter(|gap| local.contains(&gap.id)).count() as u64;
+        let discovered: Vec<CatalogueGap> = gaps
+            .iter()
+            .filter(|gap| !gap.proved && !local.contains(&gap.id))
+            .cloned()
+            .collect();
+        let missing_total = discovered.len() as u64;
+
+        let (items, candidates, truncated) =
+            merge_discovered(&self.previous, &discovered, true, allow, now);
+        let snapshot = SyncHealthSnapshot {
+            schema_version: SNAPSHOT_VERSION,
+            scanned_at: now,
+            last_attempt_at: now,
+            catalogue_revision,
+            open_gaps,
+            imported_gaps,
+            missing_total,
+            candidates,
+            invalid_skipped,
+            truncated,
+            missing_items: items,
+            last_error: None,
+            retry_after: 0.,
+            next_scan_at: self.next_scan_at,
+        };
+        save_snapshot(repo, self.version, &snapshot).await?;
+        Ok(ScanReport {
+            scanned_at: now,
+            catalogue_revision: snapshot.catalogue_revision,
+            open_gaps,
+            imported_gaps,
+            missing_total,
+            candidates,
+            invalid_skipped,
+            truncated,
+            persisted_items: snapshot.missing_items.len(),
+        })
+    }
+
+    pub async fn fail(
+        &self,
+        repo: &impl RuntimeSettingsRepository,
+        error: &str,
+        retry_after: f64,
+    ) -> Result<f64, DataError> {
+        persist_failure(repo, error, retry_after, self.now, Some(self)).await
+    }
+}
+
+/// Record an independently observed failure without replacing the last
+/// successful catalogue or shortening another replica's retry deadline.
 pub async fn record_goldbach_sync_error(
     pool: &PgPoolHandle,
     error: &str,
     retry_after: f64,
     now: f64,
 ) -> Result<(), DataError> {
-    if !now.is_finite() || now < 0. {
-        return Err(DataError::Query("invalid scan time".into()));
+    persist_failure(
+        &PgRepositories::new(pool.clone()),
+        error,
+        retry_after,
+        now,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn persist_failure(
+    repo: &impl RuntimeSettingsRepository,
+    error: &str,
+    retry_after: f64,
+    now: f64,
+    claim: Option<&ScanAttempt>,
+) -> Result<f64, DataError> {
+    validate_time(now)?;
+    for _ in 0..MAX_CAS_ATTEMPTS {
+        let (mut snapshot, version) = load_snapshot_doc(repo).await?;
+        let stale = now < snapshot.last_attempt_at || claim.is_some_and(|c| c.version != version);
+        let extends = retry_after.is_finite()
+            && retry_after > now.max(snapshot.last_attempt_at).max(snapshot.retry_after);
+        // An obsolete result can only extend a still-relevant rate limit.
+        // It cannot release a newer claim or roll back attempt metadata.
+        if !extends && (stale || now < snapshot.retry_after) {
+            return Ok(snapshot.retry_after);
+        }
+        if !stale {
+            snapshot.last_attempt_at = now;
+            if let Some(claim) = claim {
+                snapshot.next_scan_at = claim.next_scan_at;
+            }
+        }
+        snapshot.last_error = Some(error.chars().take(500).collect());
+        snapshot.retry_after = if extends { retry_after } else { 0. };
+        match save_snapshot(repo, version, &snapshot).await {
+            Ok(_) => return Ok(snapshot.retry_after),
+            Err(DataError::Conflict(_)) => continue,
+            Err(error) => return Err(error),
+        }
     }
-    let mut snapshot = load_snapshot_doc(pool).await?;
-    snapshot.last_attempt_at = now;
-    snapshot.last_error = Some(error.chars().take(500).collect());
-    snapshot.retry_after = if retry_after.is_finite() && retry_after > now {
-        retry_after
-    } else {
-        0.
-    };
-    save_snapshot(pool, &snapshot).await
+    Err(DataError::Conflict(
+        "discovery failure update changed".into(),
+    ))
 }
 
-/// Retry window persisted by the last failed attempt. The sync loop seeds its
-/// in-memory backoff from this so a restarted process honors the upstream
-/// window instead of issuing its first tick immediately.
-pub async fn goldbach_sync_health_retry_after(pool: &PgPoolHandle) -> f64 {
-    load_snapshot_doc(pool)
-        .await
-        .ok()
-        .and_then(|snapshot| {
-            (snapshot.retry_after.is_finite() && snapshot.retry_after > 0.)
-                .then_some(snapshot.retry_after)
-        })
-        .unwrap_or(0.)
+/// Read-only inspection. The Host uses the versioned claim on every tick.
+pub async fn goldbach_sync_health_retry_after(pool: &PgPoolHandle) -> Result<f64, DataError> {
+    Ok(load_snapshot_doc(&PgRepositories::new(pool.clone()))
+        .await?
+        .0
+        .retry_after)
 }
 
-async fn load_snapshot_doc(pool: &PgPoolHandle) -> Result<SyncHealthSnapshot, DataError> {
-    let mut tx = pool.begin_read_only().await?;
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
-            .bind(HEALTH_KEY)
-            .fetch_optional(&mut *tx)
-            .await?;
-    tx.commit().await?;
-    let Some(raw) = row else {
-        return Ok(SyncHealthSnapshot::empty());
+async fn load_snapshot_doc(
+    repo: &impl RuntimeSettingsRepository,
+) -> Result<(SyncHealthSnapshot, i64), DataError> {
+    let Some(row) = repo.read_runtime_setting(HEALTH_KEY).await? else {
+        return Ok((SyncHealthSnapshot::empty(), 0));
     };
-    let value: Value = serde_json::from_str(&raw)
+    let value: Value = serde_json::from_str(&row.value_json)
         .map_err(|_| DataError::Decode("invalid sync health document".into()))?;
-    SyncHealthSnapshot::read(&value)
-        .ok_or_else(|| DataError::Decode("unknown sync health version".into()))
+    let snapshot = SyncHealthSnapshot::read(&value)
+        .ok_or_else(|| DataError::Decode("unknown sync health version".into()))?;
+    Ok((snapshot, row.version))
 }
 
 async fn save_snapshot(
-    pool: &PgPoolHandle,
+    repo: &impl RuntimeSettingsRepository,
+    version: i64,
     snapshot: &SyncHealthSnapshot,
-) -> Result<(), DataError> {
+) -> Result<i64, DataError> {
     let payload = serde_json::to_string(snapshot)
         .map_err(|_| DataError::Decode("invalid sync health document".into()))?;
-    let mut tx = pool.begin_read_write().await?;
-    // Single-writer loop document: last successful scan wins, so a plain
-    // upsert is sufficient and does not need the scheduler's version fence.
-    sqlx::query(
-        "INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)
-         ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value,version=runtime_settings.version+1",
-    )
-    .bind(HEALTH_KEY)
-    .bind(payload)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    Ok(repo
+        .save_runtime_setting_cas(HEALTH_KEY, version, &payload)
+        .await?
+        .version)
 }
 
 /// Read-side repository boundary for `GET /api/goldbach/sync-health`. The
@@ -387,7 +537,7 @@ impl GoldbachSyncHealthRepository for crate::repo::PgRepositories {
         if !now.is_finite() || now < 0. {
             return Err(DataError::Query("invalid health time".into()));
         }
-        let snapshot = load_snapshot_doc(&self.pool).await?;
+        let (snapshot, _) = load_snapshot_doc(self).await?;
         let mut tx = self.pool.begin_read_only().await?;
         let (created, paused): (i64, i64) = sqlx::query_as(
             "SELECT
@@ -502,10 +652,120 @@ mod tests {
         assert_eq!(items.len(), MAX_MISSING_ITEMS);
     }
 
+    async fn claim(repo: &crate::MockPlannerRepo, now: f64) -> ScanAttempt {
+        let admission = claim_goldbach_sync_scan(
+            repo,
+            now,
+            0.,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        let ScanAdmission::Ready(attempt) = admission else {
+            panic!("expected an eligible scan at {now}");
+        };
+        attempt
+    }
+
+    #[tokio::test]
+    async fn stale_success_cannot_erase_a_newer_429_or_replace_the_last_good_catalogue() {
+        let repo = crate::MockPlannerRepo::new();
+        let good = json!({"catalogue_revision": "good", "gaps": [{"id":"L-good","proved":false}]});
+        claim(&repo, 100.)
+            .await
+            .complete(&repo, &good, &[])
+            .await
+            .unwrap();
+        let old = claim(&repo, 160.).await;
+        let newer = claim(&repo, 280.).await; // prior reader's claim expired
+        assert_eq!(newer.fail(&repo, "rate_limited", 600.).await.unwrap(), 600.);
+        let before = load_snapshot_doc(&repo).await.unwrap();
+        assert_eq!(before.0.retry_after, 600.);
+        assert_eq!(before.0.scanned_at, 100.);
+        assert_eq!(before.0.last_attempt_at, 280.);
+        assert_eq!(before.0.catalogue_revision.as_deref(), Some("good"));
+        let late = old.complete(&repo, &json!({"gaps":[]}), &[]).await;
+        assert!(matches!(late, Err(DataError::Conflict(_))));
+        // The Host records scan errors as well. Neither that write nor a
+        // shorter delayed 429 may alter the new snapshot or its version.
+        assert_eq!(old.fail(&repo, "stale", 0.).await.unwrap(), 600.);
+        assert_eq!(old.fail(&repo, "rate_limited", 500.).await.unwrap(), 600.);
+        assert_eq!(load_snapshot_doc(&repo).await.unwrap(), before);
+        claim(&repo, 600.)
+            .await
+            .complete(&repo, &good, &[])
+            .await
+            .unwrap();
+        let (after, _) = load_snapshot_doc(&repo).await.unwrap();
+        assert_eq!(after.retry_after, 0.);
+        assert!(after.last_error.is_none());
+        assert_eq!(after.missing_items[0].first_seen_at, 100.);
+    }
+
+    #[tokio::test]
+    async fn a_late_429_can_only_extend_backoff_and_never_rewind_newer_success() {
+        let repo = crate::MockPlannerRepo::new();
+        let old = claim(&repo, 100.).await;
+        claim(&repo, 220.)
+            .await
+            .complete(&repo, &json!({"gaps":[]}), &[])
+            .await
+            .unwrap();
+        assert_eq!(old.fail(&repo, "rate_limited", 400.).await.unwrap(), 400.);
+        for deadline in [0., 350., f64::NAN] {
+            assert_eq!(
+                persist_failure(&repo, "unavailable", deadline, 230., None)
+                    .await
+                    .unwrap(),
+                400.
+            );
+        }
+        let (snapshot, _) = load_snapshot_doc(&repo).await.unwrap();
+        assert_eq!(snapshot.last_attempt_at, 220.);
+        assert_eq!(snapshot.scanned_at, 220.);
+        assert_eq!(snapshot.next_scan_at, 280.);
+        assert_eq!(snapshot.last_error.as_deref(), Some("rate_limited"));
+        assert_eq!(snapshot.retry_after, 400.);
+    }
+
+    #[tokio::test]
+    async fn abandoned_scan_blocks_duplicates_until_its_bounded_timeout() {
+        let repo = crate::MockPlannerRepo::new();
+        let replica = repo.clone();
+        let _lost = claim(&repo, 100.).await;
+        for now in [100., 160., 219.] {
+            assert!(matches!(
+                claim_goldbach_sync_scan(
+                    &replica,
+                    now,
+                    0.,
+                    Duration::from_secs(60),
+                    Duration::from_secs(120)
+                )
+                .await
+                .unwrap(),
+                ScanAdmission::Deferred {
+                    until: 220.,
+                    retry_after: 0.
+                }
+            ));
+        }
+        let recovered = claim(&replica, 220.).await;
+        assert_eq!(
+            recovered.fail(&replica, "unavailable", 0.).await.unwrap(),
+            0.
+        );
+        let _later = claim(&repo, 280.).await;
+    }
+
     #[test]
     fn snapshot_roundtrip_rejects_unknown_version() {
         let snapshot = SyncHealthSnapshot::empty();
         let value = snapshot.to_value();
+        let mut legacy = value.clone();
+        legacy.as_object_mut().unwrap().remove("next_scan_at");
+        assert_eq!(SyncHealthSnapshot::read(&legacy), Some(snapshot.clone()));
         assert_eq!(SyncHealthSnapshot::read(&value), Some(snapshot));
         assert!(SyncHealthSnapshot::read(&json!({"schema_version":2})).is_none());
         assert!(SyncHealthSnapshot::read(&json!({})).is_none());
