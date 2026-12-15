@@ -96,11 +96,16 @@ impl ProblemPassStaging {
 
     pub fn read(value: &Value) -> Option<Self> {
         // A complete document with an unknown schema version must not be
-        // silently read as v1 (review C4).
-        if value.get("schema_version").and_then(Value::as_u64) != Some(STAGING_SCHEMA_VERSION) {
+        // silently read as v1 (review C4). v1 records remain readable: their
+        // transport fields default to empty/zero and the frozen ratio vector
+        // is never recomputed.
+        let version = value.get("schema_version").and_then(Value::as_u64)?;
+        if version != 1 && version != STAGING_SCHEMA_VERSION {
             return None;
         }
-        serde_json::from_value(value.clone()).ok()
+        let mut doc: Self = serde_json::from_value(value.clone()).ok()?;
+        doc.schema_version = STAGING_SCHEMA_VERSION;
+        Some(doc)
     }
 
     pub fn to_value(&self) -> Value {
@@ -809,9 +814,16 @@ mod tests {
         assert!(ProblemPassStaging::read(&serde_json::json!({"schema_version": 99})).is_none());
         // A complete document carrying an unknown schema version is rejected.
         assert!(ProblemPassStaging::read(&serde_json::json!({
-            "schema_version": 2, "captured_at": 0., "items": []
+            "schema_version": 99, "captured_at": 0., "items": []
         }))
         .is_none());
+        // v1 records remain readable and migrate to the current version
+        // without touching frozen weights.
+        let v1 = ProblemPassStaging::read(&serde_json::json!({
+            "schema_version": 1, "captured_at": 0., "items": []
+        }))
+        .expect("v1 staging remains readable");
+        assert_eq!(v1.schema_version, STAGING_SCHEMA_VERSION);
     }
 
     #[test]
