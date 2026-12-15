@@ -161,6 +161,8 @@ async fn postgres_report_contract() {
         .unwrap();
     assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::Applied);
     assert_eq!(problem_pass_count(&pool).await, 2);
+    // The replay must not erase the previously recorded confirmed points (A4).
+    assert_eq!(item_confirmed(&pool, "S1").await.1, 100.);
 
     // 4. Pending keeps the batch for a later retry.
     let outcome = apply_report_result(
@@ -195,20 +197,50 @@ async fn postgres_report_contract() {
     assert_eq!(points, 0.);
     assert_eq!(problem_pass_count(&pool).await, 2);
 
-    // 6. Unknown award UIDs are skipped; an unstaged submission drains nothing.
-    apply_report_result(
+    // 6. Unknown award UIDs, missing requested UIDs and unstaged submissions
+    //    are rejected before any ledger write (review A3).
+    let unknown_uid = apply_report_result(
         &pool,
         &repo,
         "D1",
-        "S9",
+        "S3",
         &ReportOutcome::Posted {
-            awards: vec![(999, 5_000_000)],
+            awards: vec![(999, 5_000_000), (101, 10_000_000), (102, 0)],
         },
         &roster,
         now,
     )
     .await
-    .unwrap();
+    .expect_err("unrequested uid must be rejected");
+    assert!(matches!(unknown_uid, pm_data::DataError::Query(_)));
+    let missing_uid = apply_report_result(
+        &pool,
+        &repo,
+        "D1",
+        "S3",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 10_000_000)],
+        },
+        &roster,
+        now,
+    )
+    .await
+    .expect_err("missing requested uid must be rejected");
+    assert!(matches!(missing_uid, pm_data::DataError::Query(_)));
+    let unstaged = apply_report_result(
+        &pool,
+        &repo,
+        "D1",
+        "S9",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 5_000_000), (102, 5_000_000)],
+        },
+        &roster,
+        now,
+    )
+    .await
+    .expect_err("unstaged submission must be rejected");
+    assert!(matches!(unstaged, pm_data::DataError::NotFound(_)));
     assert_eq!(problem_pass_count(&pool).await, 2);
 
     // 7. With the ledger switch off the whole apply no-ops (no drain without
@@ -220,7 +252,7 @@ async fn postgres_report_contract() {
         "D1",
         "S3",
         &ReportOutcome::Posted {
-            awards: vec![(101, 10_000_000)],
+            awards: vec![(101, 10_000_000), (102, 5_000_000)],
         },
         &roster,
         now,
@@ -236,13 +268,15 @@ async fn postgres_report_contract() {
         "D1",
         "S3",
         &ReportOutcome::Posted {
-            awards: vec![(101, 10_000_000)],
+            awards: vec![(101, 10_000_000), (102, 5_000_000)],
         },
         &roster,
         now,
     )
     .await
     .unwrap();
-    assert_eq!(problem_pass_count(&pool).await, 3);
+    assert_eq!(problem_pass_count(&pool).await, 4);
     assert_eq!(problem_pass_balance(&pool, "m-a").await, 60.);
+    let (_, confirmed_points) = item_confirmed(&pool, "S3").await;
+    assert_eq!(confirmed_points, 15.);
 }

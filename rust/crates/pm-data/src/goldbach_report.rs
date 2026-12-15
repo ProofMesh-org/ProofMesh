@@ -83,7 +83,11 @@ pub fn build_distribution_payload(
 ) -> DistributionPayload {
     let mut members: Vec<DistributionMember> = Vec::new();
     let total: u64 = if total_points.is_finite() && total_points > 0. {
-        let total_units = (total_points * UNIT_SCALE).ceil() as u64;
+        // The full denominator stays fixed at round(total_points * scale):
+        // unbound members' shares keep their weight reserved here even though
+        // they have no uid row in `members` (review A2). Round, do not ceil:
+        // 0.07 * 1e7 is 700000.0000000001 in f64 and must stay 700000.
+        let total_units = (total_points * UNIT_SCALE).round().max(0.) as u64;
         for (member_id, share) in shares {
             if !share.is_finite() || *share <= 0. {
                 continue;
@@ -91,7 +95,7 @@ pub fn build_distribution_payload(
             let Some((uid, login)) = roster.get(member_id) else {
                 continue;
             };
-            let units = (((*share * total_units as f64).ceil()) as u64).max(1);
+            let units = ((*share * total_units as f64).round() as u64).max(1);
             members.push(DistributionMember {
                 uid: *uid,
                 login: login.clone(),
@@ -99,7 +103,7 @@ pub fn build_distribution_payload(
             });
         }
         members.sort_by_key(|member| member.uid);
-        members.iter().map(|member| member.weight).sum()
+        total_units
     } else {
         0
     };
@@ -248,18 +252,68 @@ pub async fn apply_report_result(
     if !now.is_finite() || now < 0. {
         return Err(DataError::Query("invalid report time".into()));
     }
+    if matches!(outcome, ReportOutcome::Pending) {
+        return Ok(ApplyOutcome::NotApplied);
+    }
     if !report_enabled(pool).await? || !ledger.score_ledger_enabled().await? {
         return Ok(ApplyOutcome::NotApplied);
     }
-    let mut drained_points = 0f64;
-    let mut resolved = false;
+    // Validate the whole response against the stored batch and its exact
+    // requested UID set BEFORE any ledger write (review A3).
+    let mut snapshot = load_staging_snapshot(pool).await?;
+    let Some(index) = snapshot
+        .doc
+        .items
+        .iter()
+        .position(|item| item.receipt_key == submission_id)
+    else {
+        return Err(DataError::NotFound(format!(
+            "staged problem pass {submission_id:?} not found"
+        )));
+    };
+    let frozen_members: std::collections::BTreeSet<String> = snapshot.doc.items[index]
+        .ratio_vector
+        .keys()
+        .cloned()
+        .collect();
+    let expected: BTreeMap<u64, String> = roster
+        .iter()
+        .filter(|(member, _)| frozen_members.contains(*member))
+        .map(|(member, (uid, _))| (*uid, member.clone()))
+        .collect();
+    let already_confirmed = snapshot.doc.items[index].confirmed;
+    let previously_confirmed_points = snapshot.doc.items[index].confirmed_points;
+    let mut awarded_points = 0f64;
     if let ReportOutcome::Posted { awards } = outcome {
-        let mut by_uid: BTreeMap<u64, String> = BTreeMap::new();
-        for (member_id, (uid, _login)) in roster {
-            by_uid.insert(*uid, member_id.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for (uid, units) in awards {
+            if !seen.insert(*uid) {
+                return Err(DataError::Decode("duplicate award uid".into()));
+            }
+            if !expected.contains_key(uid) {
+                return Err(DataError::Query(
+                    "distribution response names a UID that was not requested".into(),
+                ));
+            }
+            awarded_points += *units as f64 / UNIT_SCALE;
+        }
+        if seen.len() != expected.len() {
+            return Err(DataError::Query(
+                "distribution response omits a requested member UID".into(),
+            ));
+        }
+        if already_confirmed {
+            // Identical replay is a pure read; a changed decision on an
+            // already confirmed batch is a loud conflict (review A4).
+            if (awarded_points - previously_confirmed_points).abs() > 1e-9 {
+                return Err(DataError::Conflict(
+                    "confirmed report batch replayed with different awards".into(),
+                ));
+            }
+            return Ok(ApplyOutcome::Applied);
         }
         for (uid, units) in awards {
-            let Some(member_id) = by_uid.get(uid) else {
+            let Some(member_id) = expected.get(uid) else {
                 continue;
             };
             let points = *units as f64 / UNIT_SCALE;
@@ -271,17 +325,13 @@ pub async fn apply_report_result(
                     points,
                     ratio_snapshot: None,
                     reversal_of: None,
-                    // Shared settle key with the manual confirm path
-                    // (problem_pass): whichever settles first books; the
-                    // second is a no-op on this key, so the two paths can
-                    // never double-credit one batch.
                     idempotency_key: Some(format!("{submission_id}:settle:{member_id}")),
                     created_at: now,
                 })
                 .await?;
             match inserted {
-                crate::score_ledger::AppendOutcome::Appended => drained_points += points,
-                crate::score_ledger::AppendOutcome::Replayed
+                crate::score_ledger::AppendOutcome::Appended
+                | crate::score_ledger::AppendOutcome::Replayed
                 | crate::score_ledger::AppendOutcome::AlreadyReversed => {}
                 crate::score_ledger::AppendOutcome::Conflict => {
                     return Err(DataError::Conflict(
@@ -293,20 +343,7 @@ pub async fn apply_report_result(
                 }
             }
         }
-        resolved = true;
-    } else if matches!(outcome, ReportOutcome::NoCredit) {
-        resolved = true;
-    }
-    if !resolved {
-        return Ok(ApplyOutcome::NotApplied);
-    }
-    let mut snapshot = load_staging_snapshot(pool).await?;
-    if !snapshot
-        .doc
-        .items
-        .iter()
-        .any(|item| item.receipt_key == submission_id)
-    {
+    } else if already_confirmed {
         return Ok(ApplyOutcome::Applied);
     }
     for _attempt in 0..3 {
@@ -317,14 +354,13 @@ pub async fn apply_report_result(
             .find(|item| item.receipt_key == submission_id)
         {
             item.confirmed = true;
-            item.confirmed_points = drained_points;
+            // Record the total awarded amount, not just the rows newly
+            // inserted in this call: a replay must not erase it (review A4).
+            item.confirmed_points = awarded_points;
         }
         if save_staging_cas(pool, &doc, snapshot.version).await? {
             return Ok(ApplyOutcome::Applied);
         }
-        // CAS conflict: a concurrent writer moved the version; reload and
-        // re-apply the drain (ledger rows are already idempotent on the
-        // shared settle key).
         snapshot = load_staging_snapshot(pool).await?;
     }
     Err(DataError::Query(
@@ -391,11 +427,27 @@ mod tests {
             version: 1,
         };
         let payload = build_distribution_payload(&identity, 10.0, &shares, &roster);
-        // m-b is unbound: omitted from members, never invented.
+        // m-b is unbound: omitted from members, never invented, while the full
+        // denominator keeps its reserved share (review A2).
         assert_eq!(payload.members.len(), 1);
         assert_eq!(payload.members[0].uid, 101);
         assert_eq!(payload.members[0].weight, 5_000_000);
-        assert_eq!(payload.total, 5_000_000);
+        assert_eq!(payload.total, 10_000_000);
+
+        // Rounding happens once and exactly: 0.07 * 1e7 is 700000.0000000001
+        // in f64 and must not ceiling to 700001.
+        let roster7: Roster = [
+            ("m-a".to_string(), (101, "a".to_string())),
+            ("m-b".to_string(), (102, "b".to_string())),
+        ]
+        .into_iter()
+        .collect();
+        let shares7: BTreeMap<String, f64> = [("m-a".to_string(), 0.07), ("m-b".to_string(), 0.93)]
+            .into_iter()
+            .collect();
+        let exact = build_distribution_payload(&identity, 10.0, &shares7, &roster7);
+        assert_eq!(exact.members[0].weight, 700_000);
+        assert_eq!(exact.members[1].weight, 9_300_000);
 
         let tiny: BTreeMap<String, f64> = [
             ("m-a".to_string(), 0.000_000_01),
