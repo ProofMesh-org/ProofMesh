@@ -83,6 +83,19 @@ class VerificationCancelled(subprocess.SubprocessError):
     """The Host revoked the worker's compile lease."""
 
 
+def verification_process_error(exc):
+    """Stable receipt text. Exceptions can contain the entire argv and local paths."""
+    if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+        return "compiler timeout expired"
+    if isinstance(exc, VerificationCancelled):
+        return "verification lease revoked"
+    if isinstance(exc, ConnectionError):
+        return "verification transport error"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return "Toolkit preflight did not complete"
+    return "compiler failed to launch or complete"
+
+
 @contextmanager
 def compile_lease(cancelled, remaining_seconds=None):
     deadline = None if remaining_seconds is None else time.monotonic() + remaining_seconds
@@ -619,6 +632,14 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
             raise VerificationCancelled("verification lease revoked")
         if lease_deadline is not None:
             deadline = lease_deadline if deadline is None else min(deadline, lease_deadline)
+
+    # Probes can propagate TimeoutExpired before any receipt is built. Never
+    # attach paths or the sandbox argv, even when the lease is already over.
+    def check_deadline(limit):
+        if limit is not None and time.monotonic() >= limit:
+            raise subprocess.TimeoutExpired("compiler", timeout)
+
+    check_deadline(deadline)
     if Path(cmd[0]).name == "systemd-run":
         env = _scope_env(env)
     if os.name == "nt":
@@ -651,8 +672,7 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
         if job is not None:
             launch = [sys.executable, "-I", "-S", "-c", _WINDOWS_COMPILER_GATE, *cmd]
             options["stdin"] = subprocess.PIPE
-        if deadline is not None and time.monotonic() >= deadline:
-            raise subprocess.TimeoutExpired(cmd, timeout)
+        check_deadline(deadline)
         process = subprocess.Popen(launch, **options)
     except BaseException:
         if job is not None:
@@ -745,8 +765,7 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                     reap()
                     drain_remaining()
                     return process.returncode, peak
-                if time.monotonic() >= process_deadline:
-                    raise subprocess.TimeoutExpired(cmd, timeout)
+                check_deadline(process_deadline)
                 if not chunk:
                     time.sleep(0.02)
         except BaseException:
@@ -1035,10 +1054,8 @@ class Verifier(VerificationChecks):
                         else:
                             errors, compiled, usage = run_compile(source, l2, allow_sorry)
                         resource_limits.update(cgroup_evidence)
-                except subprocess.CalledProcessError as exc:
-                    errors.append("Toolkit preflight did not complete: " + (exc.stderr or exc.stdout or str(exc))[:4096])
-                except (OSError, subprocess.TimeoutExpired, VerificationCancelled) as exc:
-                    errors.append(str(exc))
+                except (OSError, subprocess.SubprocessError) as exc:
+                    errors.append(verification_process_error(exc))
         fact = ""
         if compiled:
             fact = ("Lean rejected the generated source" if errors else

@@ -425,6 +425,76 @@ def test_long_single_line_diagnostic_retains_the_source_error(monkeypatch, lean_
     assert len(result.diagnostic) == 4096
 
 
+@pytest.mark.parametrize("sandbox", ["none", "bwrap"])
+def test_expired_compile_deadline_never_echoes_the_command(lean_verifier, sandbox, monkeypatch):
+    import threading
+
+    lean_verifier.active_sandbox = sandbox
+    lean_verifier.use_systemd_scope = False
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("expired process launched"))
+    sig = "theorem demo : True"
+    with verifier_module.compile_lease(threading.Event(), remaining_seconds=0):
+        result = lean_verifier.verify(f"{sig} := by trivial\n", sig)
+    assert result.execution_class == "RESOURCE_LIMIT"
+    assert result.retryable and not result.counts_toward_job_outcome and not result.compiler_checked
+    assert result.errors == [result.diagnostic] == [result.lean_error_digest]
+    assert "timeout" in result.diagnostic.lower()
+    for private in ("Proof.lean", "proof.lean", "lake", "bwrap", str(lean_verifier.project_dir)):
+        assert private not in str(result.receipt(provenance=True))
+
+
+def test_environment_probe_timeout_exception_omits_argv(lean_verifier):
+    import threading
+
+    with verifier_module.compile_lease(threading.Event(), remaining_seconds=0):
+        with pytest.raises(subprocess.TimeoutExpired) as caught:
+            lean_verifier.check_environment()
+    assert "timed out" in str(caught.value)
+    assert caught.value.cmd == "compiler"
+    assert "Proof.lean" not in repr(caught.value)
+
+
+def test_running_compiler_timeout_exception_omits_argv(tmp_path):
+    command = [sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)", str(tmp_path / "private.lean")]
+    with tempfile.TemporaryFile() as output, pytest.raises(subprocess.TimeoutExpired) as caught:
+        verifier_module.run_compiler(command, output=output, cwd=tmp_path, timeout=0.1, local=True)
+    assert caught.value.cmd == "compiler"
+    assert str(tmp_path) not in repr(caught.value)
+
+
+@pytest.mark.parametrize(("exception", "expected"), [
+    (lambda cmd: subprocess.TimeoutExpired(cmd, 5, output=b"private-output"), "RESOURCE_LIMIT"),
+    (lambda cmd: FileNotFoundError(2, "private-output", cmd[-1]), "ENV_FAULT"),
+    (lambda cmd: PermissionError(13, "private-output", cmd[-1]), "ENV_FAULT"),
+    (lambda cmd: verifier_module.VerificationCancelled("private-output"), "TRANSPORT"),
+])
+def test_launch_failures_only_publish_safe_categories(lean_verifier, monkeypatch, exception, expected):
+    def fail(command, **_options):
+        raise exception(["private-launcher", *command])
+
+    monkeypatch.setattr(verifier_module, "run_compiler", fail)
+    sig = "theorem demo : True"
+    result = lean_verifier.verify(f"{sig} := by trivial\n", sig)
+    assert result.execution_class == expected
+    assert result.retryable and not result.counts_toward_job_outcome
+    assert not result.compiler_checked
+    assert result.errors == [result.diagnostic] == [result.lean_error_digest]
+    for private in ("private-output", "private-launcher", "Proof.lean", str(lean_verifier.project_dir)):
+        assert private not in str(result.receipt(provenance=True))
+
+
+def test_toolkit_exception_never_echoes_its_command_or_stderr(lean_verifier, monkeypatch):
+    def fail(path, **_options):
+        raise subprocess.CalledProcessError(1, ["private-toolkit", str(path)], stderr=f"failure in {path}")
+
+    monkeypatch.setattr(verifier_module, "run_toolkit_guards", fail)
+    sig = "theorem Conjectures.Demo.Sample : True"
+    result = lean_verifier.preflight(f"{sig} := by trivial\n", sig, target_module="Conjectures.Demo.Sample")
+    assert result.execution_class == "ENV_FAULT" and result.retryable
+    assert result.diagnostic == "Toolkit preflight did not complete"
+    assert "Proof.lean" not in str(result.receipt(provenance=True))
+
+
 def test_admission_url_tier_and_digest_contracts():
     validate_host_url("https://host.example/api", secure_for="admission")
     validate_host_url("http://127.0.0.1:8765", secure_for="admission")

@@ -191,6 +191,25 @@ def _leased_verification_job():
     }
 
 
+@pytest.mark.parametrize(("error", "expected"), [
+    (subprocess.TimeoutExpired(["private-launcher", "private-source"], 5), "RESOURCE_LIMIT"),
+    (PermissionError(13, "permission denied", "private-source"), "ENV_FAULT"),
+])
+def test_worker_fallback_sanitizes_verification_process_exceptions(monkeypatch, error, expected):
+    worker = object.__new__(VerifierWorker)
+    worker.verifier = type("VerifierStub", (), {"backend": "lean"})()
+
+    def fail(_job):
+        raise error
+
+    monkeypatch.setattr(worker, "_execute", fail)
+    completion = worker._verification_result({**_leased_verification_job(), "backend": "lean"})
+    result = completion["result"]
+    assert result["execution_class"] == expected
+    assert result["retryable"] and not result["counts_toward_job_outcome"]
+    assert "private-" not in str(completion)
+
+
 @pytest.fixture
 def claim_worker(monkeypatch):
     worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
