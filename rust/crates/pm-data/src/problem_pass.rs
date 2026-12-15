@@ -1,0 +1,402 @@
+//! #507 S2 v1: problem-pass hook and staging, ledger confirmation split.
+//!
+//! The main site accepts a collective submission out-of-band; the moment our
+//! side observes `REMOTE_ACCEPTED` (the `goldbach_outbox` runtime document)
+//! the pass is *captured* into a staging snapshot together with the cluster
+//! ratio vector at that instant — the split weights are time-sensitive and
+//! must be frozen at capture, not at confirmation. The ledger itself stays
+//! untouched until the counterparty's confirmed score arrives
+//! (`confirm_problem_pass`), which expands `total × ratio` into one
+//! `problem_pass` event per cluster member and drains the staged item.
+//!
+//! Design contract (user decision 2026-12-15, slice plan (b)): the ledger
+//! holds confirmed scores only — no placeholder rows ever. Capture is gated
+//! by its own switch (`problem_pass_hook_enabled`, default off); confirmation
+//! writes go through [`crate::score_ledger::ScoreLedgerRepository`] and are
+//! gated by the existing `internal_score_ledger` switch.
+//!
+//! Ratio source for v1 is the ledger balance share (pm-data local). An empty
+//! vector means "nothing splittable": confirm then appends zero events and
+//! records the drain without inventing numbers. The counterparty's
+//! submission-interface contract (S2 v2) may replace this source.
+
+use crate::score_ledger::ScoreLedgerRepository;
+use crate::DataError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub const STAGING_KEY: &str = "problem_pass_staging";
+pub const HOOK_SWITCH_KEY: &str = "problem_pass_hook_enabled";
+const STAGING_SCHEMA_VERSION: u64 = 1;
+const OUTBOX_KEY: &str = "goldbach_outbox";
+const ACCEPTED_STATE: &str = "REMOTE_ACCEPTED";
+
+/// One captured pass: the split weights frozen at capture instant.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StagedProblemPass {
+    /// Idempotency anchor (outbox entry idempotency key or map key).
+    pub receipt_key: String,
+    pub task_id: String,
+    /// member -> share of the cluster at capture instant.
+    pub ratio_vector: BTreeMap<String, f64>,
+    pub captured_at: f64,
+    /// True once a confirmed score has been drained into the ledger.
+    pub confirmed: bool,
+    /// Points actually appended at confirmation (0 when unsplitable).
+    pub confirmed_points: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProblemPassStaging {
+    pub schema_version: u64,
+    pub captured_at: f64,
+    pub items: Vec<StagedProblemPass>,
+}
+
+impl ProblemPassStaging {
+    pub fn empty() -> Self {
+        Self {
+            schema_version: STAGING_SCHEMA_VERSION,
+            captured_at: 0.,
+            items: Vec::new(),
+        }
+    }
+
+    pub fn read(value: &Value) -> Option<Self> {
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).ok().unwrap_or(Value::Null)
+    }
+
+    pub fn known_keys(&self) -> std::collections::BTreeSet<String> {
+        self.items
+            .iter()
+            .map(|item| item.receipt_key.clone())
+            .collect()
+    }
+}
+
+/// Parse the capture switch document; anything missing or malformed stays off.
+pub fn parse_problem_pass_switch(value: &str) -> bool {
+    serde_json::from_str::<Value>(value)
+        .ok()
+        .and_then(|doc| doc.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+pub async fn problem_pass_hook_enabled(pool: &crate::PgPoolHandle) -> Result<bool, DataError> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(HOOK_SWITCH_KEY)
+            .fetch_optional(pool.pool())
+            .await?;
+    Ok(row
+        .as_deref()
+        .map(parse_problem_pass_switch)
+        .unwrap_or(false))
+}
+
+/// Cluster share of each member's ledger balance; empty when the ledger
+/// holds nothing (nothing splittable — documented, never invented).
+pub fn ratio_vector(balances: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    let total: f64 = balances.values().sum();
+    if !total.is_finite() || total <= 0. {
+        return BTreeMap::new();
+    }
+    balances
+        .iter()
+        .filter(|(_, points)| points.is_finite() && **points > 0.)
+        .map(|(member, points)| (member.clone(), points / total))
+        .collect()
+}
+
+/// Diff accepted receipts against already-staged keys; newly accepted ones
+/// become staged items carrying the frozen ratio vector.
+pub fn stage_new_passes(
+    previous: &ProblemPassStaging,
+    accepted: &[(String, String)],
+    ratios: &BTreeMap<String, f64>,
+    now: f64,
+) -> Vec<StagedProblemPass> {
+    let known = previous.known_keys();
+    accepted
+        .iter()
+        .filter(|(key, _)| !known.contains(key))
+        .map(|(key, task_id)| StagedProblemPass {
+            receipt_key: key.clone(),
+            task_id: task_id.clone(),
+            ratio_vector: ratio_vector(ratios),
+            captured_at: now,
+            confirmed: false,
+            confirmed_points: 0.,
+        })
+        .collect()
+}
+
+/// Expand a confirmed total over the frozen ratio vector: one
+/// (member, points, ratio) triple per positive-share member.
+pub fn expand_confirmation(item: &StagedProblemPass, total_points: f64) -> Vec<(String, f64, f64)> {
+    if !total_points.is_finite() || total_points <= 0. {
+        return Vec::new();
+    }
+    item.ratio_vector
+        .iter()
+        .map(|(member, ratio)| (member.clone(), total_points * ratio, *ratio))
+        .collect()
+}
+
+pub async fn load_staging(pool: &crate::PgPoolHandle) -> Result<ProblemPassStaging, DataError> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(STAGING_KEY)
+            .fetch_optional(pool.pool())
+            .await?;
+    Ok(row
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|doc| ProblemPassStaging::read(&doc))
+        .unwrap_or_else(ProblemPassStaging::empty))
+}
+
+pub async fn save_staging(
+    pool: &crate::PgPoolHandle,
+    staging: &ProblemPassStaging,
+) -> Result<(), DataError> {
+    let payload = serde_json::to_string(staging)
+        .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
+    let mut tx = pool.begin_read_write().await?;
+    sqlx::query(
+        "INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, version = runtime_settings.version + 1",
+    )
+    .bind(STAGING_KEY)
+    .bind(payload)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn ledger_balances(
+    pool: &crate::PgPoolHandle,
+    now: f64,
+) -> Result<BTreeMap<String, f64>, DataError> {
+    let rows: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT member_id, SUM(points) FROM internal_score_events
+          WHERE created_at <= $1
+          GROUP BY member_id",
+    )
+    .bind(now)
+    .fetch_all(pool.pool())
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// One capture pass: read the outbox document, diff `REMOTE_ACCEPTED`
+/// entries against staging, freeze the current ratio vector into the new
+/// items, persist. Read-only against business tables; the only write is the
+/// staging snapshot row. Returns the newly staged items.
+pub async fn capture_problem_passes(
+    pool: &crate::PgPoolHandle,
+    now: f64,
+) -> Result<Vec<StagedProblemPass>, DataError> {
+    if !now.is_finite() || now < 0. {
+        return Err(DataError::Query("invalid problem-pass time".into()));
+    }
+    if !problem_pass_hook_enabled(pool).await? {
+        return Ok(Vec::new());
+    }
+    let previous = load_staging(pool).await?;
+    let doc: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(OUTBOX_KEY)
+            .fetch_optional(pool.pool())
+            .await?;
+    let outbox: Value = doc
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or(Value::Null);
+    let mut accepted: Vec<(String, String)> = Vec::new();
+    if let Some(entries) = outbox["entries"].as_object() {
+        for (key, entry) in entries {
+            if entry["state"].as_str() != Some(ACCEPTED_STATE) {
+                continue;
+            }
+            let receipt_key = entry["idempotency_key"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| key.clone());
+            let task_id = entry["task_id"].as_str().unwrap_or_default().to_string();
+            accepted.push((receipt_key, task_id));
+        }
+    }
+    let new_items = stage_new_passes(
+        &previous,
+        &accepted,
+        &ledger_balances(pool, now).await?,
+        now,
+    );
+    if new_items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = previous.items.clone();
+    items.extend(new_items.clone());
+    save_staging(
+        pool,
+        &ProblemPassStaging {
+            schema_version: STAGING_SCHEMA_VERSION,
+            captured_at: now,
+            items,
+        },
+    )
+    .await?;
+    Ok(new_items)
+}
+
+/// Confirmation drain: append `problem_pass` ledger events (total × frozen
+/// ratio, one per cluster member) through the switch-gated ledger repository,
+/// then mark the staged item drained. Idempotent: a confirmed item is never
+/// split twice, and the ledger's idempotency keys guard replays. Returns the
+/// number of ledger events appended for this receipt.
+pub async fn confirm_problem_pass(
+    repo: &crate::repo::PgRepositories,
+    receipt_key: &str,
+    total_points: f64,
+    now: f64,
+) -> Result<usize, DataError> {
+    if !total_points.is_finite() || total_points < 0. {
+        return Err(DataError::Query("invalid confirmed points".into()));
+    }
+    let mut staging = load_staging(&repo.pool).await?;
+    let Some(index) = staging
+        .items
+        .iter()
+        .position(|item| item.receipt_key == receipt_key)
+    else {
+        return Err(DataError::NotFound(format!(
+            "staged problem pass {receipt_key:?} not found"
+        )));
+    };
+    if staging.items[index].confirmed {
+        return Ok(0usize);
+    }
+    let splits = expand_confirmation(&staging.items[index], total_points);
+    let mut appended = 0usize;
+    for (member_id, points, ratio) in &splits {
+        repo.append_score_event(&crate::score_ledger::ScoreEventInput {
+            source: crate::score_ledger::ScoreEventSource::ProblemPass,
+            member_id: member_id.clone(),
+            subject: receipt_key.to_string(),
+            points: *points,
+            ratio_snapshot: Some(*ratio),
+            reversal_of: None,
+            idempotency_key: Some(format!("problem_pass:{receipt_key}:{member_id}")),
+            created_at: now,
+        })
+        .await?;
+        appended += 1;
+    }
+    let total_appended: f64 = splits.iter().map(|(_, points, _)| *points).sum();
+    staging.items[index].confirmed = true;
+    staging.items[index].confirmed_points = total_appended;
+    save_staging(&repo.pool, &staging).await?;
+    Ok(appended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn balances() -> BTreeMap<String, f64> {
+        [("a".to_string(), 60.), ("b".to_string(), 40.)]
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn ratio_vector_splits_and_guards_empty() {
+        let vector = ratio_vector(&balances());
+        assert!((vector["a"] - 0.6).abs() < f64::EPSILON);
+        assert!((vector["b"] - 0.4).abs() < f64::EPSILON);
+        assert!(ratio_vector(&BTreeMap::new()).is_empty());
+        assert!(ratio_vector(&[("a".to_string(), 0.)].into_iter().collect()).is_empty());
+        assert!(ratio_vector(&[("a".to_string(), -5.)].into_iter().collect()).is_empty());
+    }
+
+    #[test]
+    fn staging_diffs_against_known_keys() {
+        let previous = ProblemPassStaging {
+            schema_version: 1,
+            captured_at: 10.,
+            items: vec![StagedProblemPass {
+                receipt_key: "old".into(),
+                task_id: "L-old".into(),
+                ratio_vector: balances(),
+                captured_at: 10.,
+                confirmed: false,
+                confirmed_points: 0.,
+            }],
+        };
+        let staged = stage_new_passes(
+            &previous,
+            &[
+                ("old".to_string(), "L-old".into()),
+                ("new".to_string(), "L-new".into()),
+            ],
+            &balances(),
+            100.,
+        );
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].receipt_key, "new");
+        assert!((staged[0].ratio_vector["a"] - 0.6).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn confirmation_expands_and_guards_bad_totals() {
+        let item = StagedProblemPass {
+            receipt_key: "k".into(),
+            task_id: "L-t".into(),
+            ratio_vector: ratio_vector(&balances()),
+            captured_at: 10.,
+            confirmed: false,
+            confirmed_points: 0.,
+        };
+        let splits = expand_confirmation(&item, 100.);
+        assert_eq!(splits.len(), 2);
+        assert!((splits[0].1 - 60.).abs() < f64::EPSILON);
+        assert!(expand_confirmation(&item, 0.).is_empty());
+        assert!(expand_confirmation(&item, -1.).is_empty());
+        let empty = StagedProblemPass {
+            ratio_vector: BTreeMap::new(),
+            ..item
+        };
+        assert!(expand_confirmation(&empty, 100.).is_empty());
+    }
+
+    #[test]
+    fn switch_and_staging_round_trip() {
+        assert!(!parse_problem_pass_switch(""));
+        assert!(parse_problem_pass_switch(r#"{"enabled":true}"#));
+        let staging = ProblemPassStaging {
+            schema_version: 1,
+            captured_at: 10.,
+            items: vec![StagedProblemPass {
+                receipt_key: "k".into(),
+                task_id: "L-t".into(),
+                ratio_vector: ratio_vector(&balances()),
+                captured_at: 10.,
+                confirmed: true,
+                confirmed_points: 100.,
+            }],
+        };
+        let back = ProblemPassStaging::read(&staging.to_value()).unwrap();
+        assert_eq!(back.items.len(), 1);
+        assert!(back.items[0].confirmed);
+        assert_eq!(back.known_keys().into_iter().collect::<Vec<_>>(), vec!["k"]);
+        assert!(ProblemPassStaging::read(&serde_json::json!({"schema_version": 99})).is_none());
+    }
+}

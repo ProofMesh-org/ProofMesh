@@ -36,6 +36,7 @@ pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;
 
+pub mod problem_pass;
 pub mod reflux_congestion;
 pub mod score_ledger;
 pub mod task_breaker;

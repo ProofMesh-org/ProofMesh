@@ -1,0 +1,209 @@
+//! #507 S2 v1: PG16 contract for the problem-pass hook: capture freezes the
+//! cluster ratio vector at the REMOTE_ACCEPTED instant, staging diffs against
+//! known keys, confirmation expands total × ratio into switch-gated ledger
+//! events (idempotent, never twice), and the capture switch keeps the hook
+//! off by default.
+
+use pm_data::{
+    problem_pass::{capture_problem_passes, confirm_problem_pass, ProblemPassStaging},
+    PgPoolConfig, PgPoolHandle, PgRepositories, ScoreLedgerRepository,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn test_dsn() -> Option<String> {
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn postgres_problem_pass_contract() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!(
+        "pm_problem_pass_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 8,
+        acquire_timeout: Duration::from_secs(5),
+        statement_timeout: Some(Duration::from_secs(10)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+
+    // Ledger balances frozen before any pass: a=60, b=40 -> 0.6/0.4 shares.
+    for (member_id, points) in [("m-a", 60.0), ("m-b", 40.0)] {
+        sqlx::query(
+            "INSERT INTO internal_score_events
+                (event_id, source, member_id, subject, points, ratio_snapshot,
+                 reversal_of, idempotency_key, created_at)
+             VALUES (gen_random_uuid()::text, 'floor', $1, 'seed', $2, NULL, NULL, $3, 1)",
+        )
+        .bind(member_id)
+        .bind(points)
+        .bind(format!("seed:{member_id}"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+    // Outbox: two REMOTE_ACCEPTED entries (one without an explicit
+    // idempotency_key, exercising the map-key fallback) and one pending.
+    sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)")
+        .bind("goldbach_outbox")
+        .bind(
+            serde_json::json!({
+                "schema_version": 1,
+                "entries": {
+                    "submit:L-a:aaa": {
+                        "task_id": "L-a",
+                        "state": "REMOTE_ACCEPTED",
+                        "idempotency_key": "submit:L-a:aaa"
+                    },
+                    "submit:L-c:ccc": {
+                        "task_id": "L-c",
+                        "state": "REMOTE_ACCEPTED"
+                    },
+                    "submit:L-b:bbb": {
+                        "task_id": "L-b",
+                        "state": "PENDING"
+                    }
+                },
+                "stats": {}
+            })
+            .to_string(),
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    let t0 = 1_700_000_000.;
+    // Capture switch off by default: no staging, no writes.
+    let staged = capture_problem_passes(&pool, t0).await.unwrap();
+    assert!(staged.is_empty());
+    sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)")
+        .bind("problem_pass_hook_enabled")
+        .bind(r#"{"enabled":true}"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)")
+        .bind("internal_score_ledger")
+        .bind(r#"{"enabled":true}"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    // First capture: two accepted receipts staged with the frozen 0.6/0.4
+    // vector; the pending entry stays out.
+    let staged = capture_problem_passes(&pool, t0 + 10.).await.unwrap();
+    assert_eq!(staged.len(), 2);
+    assert_eq!(staged[0].receipt_key, "submit:L-a:aaa");
+    assert_eq!(staged[1].receipt_key, "submit:L-c:ccc");
+    assert!((staged[0].ratio_vector["m-a"] - 0.6).abs() < f64::EPSILON);
+    assert!((staged[0].ratio_vector["m-b"] - 0.4).abs() < f64::EPSILON);
+    // Second capture: nothing new.
+    let staged = capture_problem_passes(&pool, t0 + 20.).await.unwrap();
+    assert!(staged.is_empty());
+
+    // Confirmation drains total × ratio into the ledger, once.
+    let repo = PgRepositories::new(pool.clone());
+    let appended = confirm_problem_pass(&repo, "submit:L-a:aaa", 100., t0 + 30.)
+        .await
+        .unwrap();
+    assert_eq!(appended, 2);
+    let balance_a: f64 = repo.score_balance("m-a", t0 + 40.).await.unwrap();
+    let balance_b: f64 = repo.score_balance("m-b", t0 + 40.).await.unwrap();
+    assert!((balance_a - 120.).abs() < f64::EPSILON);
+    assert!((balance_b - 80.).abs() < f64::EPSILON);
+    // Re-confirm is a no-op (staging flag + idempotency keys).
+    let appended = confirm_problem_pass(&repo, "submit:L-a:aaa", 100., t0 + 40.)
+        .await
+        .unwrap();
+    assert_eq!(appended, 0);
+    // Unknown receipt key fails closed.
+    let err = confirm_problem_pass(&repo, "nope", 10., t0 + 40.)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, pm_data::DataError::NotFound(_)));
+
+    // Staging snapshot records the drain.
+    let row: String =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name='problem_pass_staging'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    let staging: ProblemPassStaging = serde_json::from_str(&row).unwrap();
+    assert_eq!(staging.items.len(), 2);
+    let drained = staging
+        .items
+        .iter()
+        .find(|item| item.receipt_key == "submit:L-a:aaa")
+        .unwrap();
+    assert!(drained.confirmed);
+    assert!((drained.confirmed_points - 100.).abs() < f64::EPSILON);
+
+    // A newly accepted receipt after the first capture stages on the next
+    // pass; turning the hook off freezes capture again.
+    sqlx::query(
+        "INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind("goldbach_outbox")
+    .bind(
+        serde_json::json!({
+            "schema_version": 1,
+            "entries": {
+                "submit:L-a:aaa": {"task_id": "L-a", "state": "REMOTE_ACCEPTED", "idempotency_key": "submit:L-a:aaa"},
+                "submit:L-c:ccc": {"task_id": "L-c", "state": "REMOTE_ACCEPTED"},
+                "submit:L-d:ddd": {"task_id": "L-d", "state": "REMOTE_ACCEPTED", "idempotency_key": "submit:L-d:ddd"}
+            },
+            "stats": {}
+        })
+        .to_string(),
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let staged = capture_problem_passes(&pool, t0 + 50.).await.unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].receipt_key, "submit:L-d:ddd");
+    sqlx::query("UPDATE runtime_settings SET value='{\"enabled\":false}' WHERE name='problem_pass_hook_enabled'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let staged = capture_problem_passes(&pool, t0 + 60.).await.unwrap();
+    assert!(staged.is_empty());
+
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    pool.close().await;
+}
