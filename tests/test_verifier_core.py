@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -133,6 +139,129 @@ def test_lean_memory_limit_requires_a_runtime_abort(
         assert "compile_cgroup_oom_kill" not in receipt["resource_limits"]
     elif execution_class == "LEAN_DIAG":
         assert result.compiler_checked and result.counts_toward_job_outcome
+
+
+def test_bwrap_certificate_command_mounts_overlay_paths(tmp_path):
+    overlay = tmp_path / "overlay cache"
+    overlay.mkdir()
+    command = verifier_module.build_l1_bwrap_command(
+        None,
+        lean_bin=None,
+        project_dir=tmp_path,
+        memory="8g",
+        pids_limit=64,
+        cpus=2,
+        use_systemd_scope=False,
+        lake_args=["sh", "-c", "true"],
+        overlays=(overlay,),
+    )
+    assert any(
+        command[index:index + 3] == ["--ro-bind", str(overlay.resolve()), str(overlay.resolve())]
+        for index in range(len(command) - 2)
+    )
+
+
+def test_certificate_export_passes_overlays_to_bwrap(tmp_path, monkeypatch):
+    overlay = tmp_path / "overlay cache"
+    overlay.mkdir()
+    verifier = Verifier(
+        "lean",
+        project_dir=tmp_path,
+        l1_sandbox="none",
+        unsafe_host_l1=True,
+        compile_lock_path=tmp_path / "compiler.lock",
+    )
+    verifier.active_sandbox = "bwrap"
+    captured = {}
+
+    def build_command(*_args, **kwargs):
+        captured.update(kwargs)
+        return ["true"]
+
+    monkeypatch.setattr(verifier_module, "build_l1_bwrap_command", build_command)
+    monkeypatch.setattr(verifier_module, "run_compiler", lambda *_args, **_kwargs: (0, None))
+    with tempfile.TemporaryFile() as log:
+        code = verifier.certificate_export(
+            ["sh", "-c", "true"], root=tmp_path, log=log, overlays=(overlay,)
+        )
+    assert code == 0
+    assert captured["overlays"] == (overlay,)
+
+
+def test_certificate_materializes_overlay_iterator_once_for_search_and_mounts(tmp_path):
+    from proofmesh import goldbach
+
+    class StopExport(Exception):
+        pass
+
+    class Export:
+        l2_timeout = 10
+
+        def certificate_export(self, payload, *, root, log, timeout, overlays):
+            assert overlays == (first.resolve(), second.resolve())
+            assert payload[6] == os.pathsep.join(map(str, overlays))
+            assert timeout == self.l2_timeout
+            raise StopExport
+
+    first, second = tmp_path / "first cache", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    module = "Conjectures.Demo.Sample"
+    with pytest.raises(StopExport):
+        goldbach.certificate(Export(), f"theorem {module} : True := by trivial\n", module, "True", [],
+                             overlays=(path for path in (first, second)))
+
+
+def test_certificate_overlay_mounts_reject_private_paths_and_leave_source_mode_alone(tmp_path, monkeypatch):
+    home = tmp_path / "user"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    project = tmp_path / "project"
+    project.mkdir()
+    opts = dict(lean_bin=None, project_dir=project, memory="8g", pids_limit=64, use_systemd_scope=False)
+    payload = ["sh", "-c", "true"]
+    empty = verifier_module.build_l1_bwrap_command(None, lake_args=payload, overlays=(), **opts)
+    assert empty[-len(payload):] == payload
+    assert empty == verifier_module.build_l1_bwrap_command(None, lake_args=payload, **opts)
+    for private in (home, home / ".ssh" / "keys", home / ".config" / "secret"):
+        with pytest.raises(ValueError, match="private L1 sandbox mount"):
+            verifier_module.build_l1_bwrap_command(None, lake_args=payload, overlays=(private,), **opts)
+    source = project / "Proof.lean"
+    command = verifier_module.build_l1_bwrap_command(source, overlays=(tmp_path / "cache",), **opts)
+    assert "/tmp/proofmesh-overlay-0" in command
+    assert command[-1] == "/tmp/proof.lean"
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not shutil.which("bwrap"), reason="requires Linux bubblewrap")
+def test_certificate_bwrap_mount_permissions(tmp_path):
+    # Exercise the actual mount arguments in an isolated mount namespace. The
+    # fixed shell fixture only checks file permissions and never invokes Lean.
+    project, scratch, overlay = (tmp_path / name for name in ("project", "scratch", "cache directory"))
+    for path in (project, scratch, overlay):
+        path.mkdir()
+    (overlay / "marker").write_text("cache", encoding="utf-8")
+    command = verifier_module.build_l1_bwrap_command(
+        None, lean_bin=None, project_dir=project, memory="8g", pids_limit=64, use_systemd_scope=False,
+        lake_args=["sh", "-c", "true"], overlays=(overlay,), writable=(scratch,),
+    )
+    mounts = []
+    for index, flag in enumerate(command):
+        if flag in ("--bind", "--ro-bind") and command[index + 1] in {str(overlay), str(scratch)}:
+            mounts.extend(command[index:index + 3])
+    assert mounts == ["--ro-bind", str(overlay), str(overlay), "--bind", str(scratch), str(scratch)]
+    prefix = ["bwrap", "--unshare-user", "--unshare-pid", "--clearenv", "--die-with-parent"]
+    for path in ("/bin", "/usr", "/lib", "/lib64"):
+        if Path(path).exists():
+            prefix.extend(["--ro-bind", path, path])
+    probe = subprocess.run([*prefix, "--", "/bin/sh", "-c", "exit 0"], capture_output=True, timeout=10)
+    if probe.returncode:
+        pytest.skip("bubblewrap user namespaces unavailable")
+    subprocess.run([
+        *prefix, *mounts, "--remount-ro", "/", "--", "/bin/sh", "-ec",
+        'test "$(cat "$1/marker")" = cache; if (echo changed > "$1/marker"); then exit 1; fi; '
+        'echo ok > "$2/probe"', "fixture", str(overlay), str(scratch),
+    ], capture_output=True, check=True, timeout=10)
+    assert (overlay / "marker").read_text(encoding="utf-8") == "cache"
+    assert (scratch / "probe").read_text(encoding="utf-8") == "ok\n"
 
 
 def test_admission_url_tier_and_digest_contracts():

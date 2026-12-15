@@ -97,14 +97,16 @@ def certificate(verifier, source, module, statement, allowed_imports, *, overlay
             directory.mkdir()
         for name, value in (("source.lean", source), ("statement.txt", statement)):
             (inputs / name).write_bytes(value.encode("utf-8"))
-        search = os.pathsep.join(str(Path(path).resolve()) for path in overlays)
+        overlay_paths = tuple(Path(path).resolve() for path in overlays)
+        search = os.pathsep.join(map(str, overlay_paths))
         # The export payload is the shell script argument vector. The verifier
         # appends the shared ``--threads``/``-M``/``-j`` budget and runs it in the
         # same sandbox and slot domain as an L1/L2 compile.
         payload = ["sh", "-c", _CERTIFICATE, "proofmesh-certificate", module,
                    module.replace(".", "/"), search, str(inputs), str(outputs), str(build)]
         with tempfile.TemporaryFile() as log:
-            code = verifier.certificate_export(payload, root=root, log=log, timeout=verifier.l2_timeout)
+            code = verifier.certificate_export(payload, root=root, log=log, timeout=verifier.l2_timeout,
+                                               overlays=overlay_paths)
             if code:
                 log.seek(0)
                 raise ValueError("certificate export failed: "

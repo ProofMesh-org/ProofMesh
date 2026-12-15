@@ -380,12 +380,17 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
     if project_dir:
         command += _bwrap_mount(Path(project_dir).resolve())
     options = list(lean_options or [f"--threads={cpus}", *LEAN_OPTIONS])
-    if overlays or overlay_build is not None:
+    if overlay_build is not None or (source_path is not None and overlays):
         mounts, lean = _bwrap_overlay_command(source_path, overlays, overlay_build, lean_options=options)
         command += mounts
     else:
         if source_path is not None:
             command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
+        else:
+            # The certificate shell payload uses these same absolute paths
+            # in LEAN_PATH. Only the export scratch tree is writable.
+            for path in overlays:
+                command += _bwrap_mount(Path(path).resolve())
         lean = list(lake_args or ("lean", *options, "/tmp/proof.lean"))
     # Writable scratch trees (the certificate export work root) must be bound
     # before ``--remount-ro /``: bwrap creates the mount point on the still
@@ -894,7 +899,7 @@ class Verifier(VerificationChecks):
         with self.compile_lock.slot(), self.workspace_lock.read():
             yield
 
-    def certificate_export(self, payload, *, root, log, timeout=None):
+    def certificate_export(self, payload, *, root, log, timeout=None, overlays=()):
         """Run a Goldbach certificate pipeline inside this Worker's compile domain.
 
         Certificate export used to call ``run_compiler`` directly: it bypassed the
@@ -917,7 +922,7 @@ class Verifier(VerificationChecks):
                     None, lean_bin=self.lean_bin, project_dir=self.project_dir,
                     memory=limits["memory"], pids_limit=self.l1_pids_limit, cpus=limits["cpus"],
                     timeout=inner_timeout, kill_after=kill_after, use_systemd_scope=self.use_systemd_scope,
-                    lake_args=argv, writable=(root,))
+                    lake_args=argv, overlays=overlays, writable=(root,))
             else:
                 # In-place deployment: the container is the sandbox, and the browser
                 # of the export runs exactly like an L1 compile would.
