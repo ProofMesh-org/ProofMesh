@@ -18,7 +18,7 @@
 //! `no_credit` resolves the batch with zero events (revocation); `pending`
 //! keeps the batch for a later retry.
 
-use crate::problem_pass::{load_staging, save_staging};
+use crate::problem_pass::{load_staging_snapshot, save_staging_cas};
 use crate::score_ledger::{ScoreEventInput, ScoreEventSource, ScoreLedgerRepository};
 use crate::DataError;
 use serde::{Deserialize, Serialize};
@@ -216,12 +216,26 @@ pub async fn report_enabled(pool: &crate::PgPoolHandle) -> Result<bool, DataErro
     Ok(row.as_deref().map(parse_report_switch).unwrap_or(false))
 }
 
+/// Result of applying one distributions verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// The verdict settled: awards booked (`posted`) or the batch settled with
+    /// zero credit (`no_credit`), and the staged item drained.
+    Applied,
+    /// A gate (report or ledger switch) refused the verdict, or the verdict
+    /// carries nothing to settle (`pending`); nothing was written, so callers
+    /// must not treat the batch as settled.
+    NotApplied,
+}
+
 /// Apply one distributions verdict: `posted` appends one `problem_pass`
-/// event per known award UID (idempotency key `(desk, submission_id, uid)`)
-/// and drains the staged pass; `no_credit` drains with zero events; `pending`
-/// changes nothing. Requires both the report switch and the ledger switch:
-/// with the ledger off the whole apply is a no-op, so a batch is never
-/// resolved without its awards being recorded.
+/// event per known award UID under the shared settle key
+/// (`{submission_id}:settle:{member_id}`, idempotent against the manual
+/// confirm path) and drains the staged pass; `no_credit` drains with zero
+/// events; `pending` changes nothing. Requires both the report switch and the
+/// ledger switch: with the ledger off the whole apply is a no-op
+/// ([`ApplyOutcome::NotApplied`]), so a batch is never resolved without its
+/// awards being recorded.
 pub async fn apply_report_result(
     pool: &crate::PgPoolHandle,
     ledger: &dyn ScoreLedgerRepository,
@@ -230,12 +244,12 @@ pub async fn apply_report_result(
     outcome: &ReportOutcome,
     roster: &Roster,
     now: f64,
-) -> Result<(), DataError> {
+) -> Result<ApplyOutcome, DataError> {
     if !now.is_finite() || now < 0. {
         return Err(DataError::Query("invalid report time".into()));
     }
     if !report_enabled(pool).await? || !ledger.score_ledger_enabled().await? {
-        return Ok(());
+        return Ok(ApplyOutcome::NotApplied);
     }
     let mut drained_points = 0f64;
     let mut resolved = false;
@@ -249,7 +263,7 @@ pub async fn apply_report_result(
                 continue;
             };
             let points = *units as f64 / UNIT_SCALE;
-            ledger
+            let inserted = ledger
                 .append_score_event(&ScoreEventInput {
                     source: ScoreEventSource::ProblemPass,
                     member_id: member_id.clone(),
@@ -257,30 +271,55 @@ pub async fn apply_report_result(
                     points,
                     ratio_snapshot: None,
                     reversal_of: None,
-                    idempotency_key: Some(format!("{desk}:{submission_id}:report:{uid}")),
+                    // Shared settle key with the manual confirm path
+                    // (problem_pass): whichever settles first books; the
+                    // second is a no-op on this key, so the two paths can
+                    // never double-credit one batch.
+                    idempotency_key: Some(format!("{submission_id}:settle:{member_id}")),
                     created_at: now,
                 })
                 .await?;
-            drained_points += points;
+            if inserted == 1 {
+                drained_points += points;
+            }
         }
         resolved = true;
     } else if matches!(outcome, ReportOutcome::NoCredit) {
         resolved = true;
     }
     if !resolved {
-        return Ok(());
+        return Ok(ApplyOutcome::NotApplied);
     }
-    let mut staging = load_staging(pool).await?;
-    if let Some(item) = staging
+    let mut snapshot = load_staging_snapshot(pool).await?;
+    if !snapshot
+        .doc
         .items
-        .iter_mut()
-        .find(|item| item.receipt_key == submission_id)
+        .iter()
+        .any(|item| item.receipt_key == submission_id)
     {
-        item.confirmed = true;
-        item.confirmed_points = drained_points;
-        save_staging(pool, &staging).await?;
+        return Ok(ApplyOutcome::Applied);
     }
-    Ok(())
+    for _attempt in 0..3 {
+        let mut doc = snapshot.doc.clone();
+        if let Some(item) = doc
+            .items
+            .iter_mut()
+            .find(|item| item.receipt_key == submission_id)
+        {
+            item.confirmed = true;
+            item.confirmed_points = drained_points;
+        }
+        if save_staging_cas(pool, &doc, snapshot.version).await? {
+            return Ok(ApplyOutcome::Applied);
+        }
+        // CAS conflict: a concurrent writer moved the version; reload and
+        // re-apply the drain (ledger rows are already idempotent on the
+        // shared settle key).
+        snapshot = load_staging_snapshot(pool).await?;
+    }
+    Err(DataError::Query(
+        "problem-pass staging write conflict".into(),
+    ))
 }
 
 #[cfg(test)]

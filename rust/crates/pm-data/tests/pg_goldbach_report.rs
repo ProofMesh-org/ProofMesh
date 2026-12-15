@@ -135,17 +135,19 @@ async fn postgres_report_contract() {
         .unwrap();
 
     // 1. Report switch off: a posted verdict changes nothing.
-    apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+    let outcome = apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
         .await
         .unwrap();
+    assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::NotApplied);
     assert_eq!(problem_pass_count(&pool).await, 0);
     assert!(!item_confirmed(&pool, "S1").await.0);
 
     // 2. Report switch on: awards land and the staged pass drains.
     set_switch(&pool, "goldbach_report_enabled", true).await;
-    apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+    let outcome = apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
         .await
         .unwrap();
+    assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::Applied);
     assert_eq!(problem_pass_count(&pool).await, 2);
     assert_eq!(problem_pass_balance(&pool, "m-a").await, 50.);
     assert_eq!(problem_pass_balance(&pool, "m-b").await, 50.);
@@ -154,13 +156,14 @@ async fn postgres_report_contract() {
     assert_eq!(points, 100.);
 
     // 3. Replay is idempotent: no second credit.
-    apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+    let outcome = apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
         .await
         .unwrap();
+    assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::Applied);
     assert_eq!(problem_pass_count(&pool).await, 2);
 
     // 4. Pending keeps the batch for a later retry.
-    apply_report_result(
+    let outcome = apply_report_result(
         &pool,
         &repo,
         "D1",
@@ -171,6 +174,7 @@ async fn postgres_report_contract() {
     )
     .await
     .unwrap();
+    assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::NotApplied);
     assert!(!item_confirmed(&pool, "S2").await.0);
     assert_eq!(problem_pass_count(&pool).await, 2);
 
