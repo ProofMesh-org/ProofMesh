@@ -65,6 +65,7 @@ use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
 #[cfg(unix)]
 use pm_host::host_sync::PublicReader;
+use pm_host::proofmesh_report::spawn_proofmesh_report_loop;
 
 /// Adapter from the composition root's `ServiceRegistry` to the router's
 /// [`ReadService`] boundary.
@@ -1784,6 +1785,14 @@ pub(crate) async fn build_with_github(
                 // #726 slice 3: task-breaker pass; the loop itself is opt-in
                 // via the `task_breaker_enabled` switch.
                 handles.push(spawn_task_breaker_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
+                // #507 transport: report staged problem passes to the
+                // mainboard receiver; the loop itself is opt-in via the
+                // `goldbach_report_enabled` switch.
+                handles.push(spawn_proofmesh_report_loop(
                     pool.clone(),
                     Duration::from_secs(300),
                     shutdown_rx.clone(),
