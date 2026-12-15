@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import proofmesh.verifier as verifier_module
+from proofmesh import local_config
 from proofmesh.admission import digest, fingerprint, normalize_tier, validate_host_url
 from proofmesh.guard import check_lean_source, check_scoped_fragment
 from proofmesh.verifier import Verifier
@@ -512,3 +513,197 @@ def test_admission_url_tier_and_digest_contracts():
     assert fingerprint({"lean_toolchain": "v4.36.0", "tier": "basic"}) == fingerprint(
         {"tier": "basic", "lean_toolchain": "v4.36.0"}
     )
+
+
+def test_extra_lean_path_dirs_windows_separator(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    raw = f'"{a}"; {b};relative;.'
+    assert local_config.extra_lean_path_dirs({"PROOFMESH_EXTRA_PATH": raw}, sep=";") == [str(a), str(b)]
+
+
+def test_extra_lean_path_dirs_dedup_and_relative(tmp_path):
+    a = tmp_path / "a"
+    a.mkdir()
+    raw = os.pathsep.join([str(a), str(a), "rel", "a/b", ""])
+    assert local_config.extra_lean_path_dirs({"PROOFMESH_EXTRA_PATH": raw}) == [str(a)]
+
+
+def test_build_lean_env_windows_adds_git_when_include_git_false(monkeypatch, tmp_path):
+    git_dir = tmp_path / "git" / "cmd"
+    git_dir.mkdir(parents=True)
+    git = git_dir / ("git.exe" if sys.platform == "win32" else "git")
+    git.write_text("")
+    if sys.platform != "win32":
+        git.chmod(0o755)
+    monkeypatch.setattr(local_config, "_is_windows", lambda: True)
+    env = local_config.build_lean_env(
+        base_env={"PATH": str(git_dir), "SYSTEMROOT": str(tmp_path / "win")})
+    assert any(os.path.normcase(entry) == os.path.normcase(str(git_dir))
+               for entry in env["PATH"].split(os.pathsep))
+
+
+def test_build_lean_env_posix_omits_git_without_include_git(monkeypatch, tmp_path):
+    git_dir = tmp_path / "git" / "cmd"
+    git_dir.mkdir(parents=True)
+    git = git_dir / ("git.exe" if sys.platform == "win32" else "git")
+    git.write_text("")
+    if sys.platform != "win32":
+        git.chmod(0o755)
+    monkeypatch.setattr(local_config, "_is_windows", lambda: False)
+    env = local_config.build_lean_env(base_env={"PATH": str(git_dir)})
+    assert all(os.path.normcase(entry) != os.path.normcase(str(git_dir))
+               for entry in env["PATH"].split(os.pathsep))
+
+
+def test_build_lean_env_extra_path_default_isolated(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    base_env = {"PATH": "", "PROOFMESH_EXTRA_PATH": str(tools)}
+    assert all(os.path.normcase(entry) != os.path.normcase(str(tools))
+               for entry in local_config.build_lean_env(base_env=base_env)["PATH"].split(os.pathsep))
+    env = local_config.build_lean_env(base_env=base_env, include_extra=True)
+    assert str(tools) in env["PATH"].split(os.pathsep)
+
+
+def test_build_lean_env_extra_path_after_lean_bin(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    lean_bin = tmp_path / "lean" / "bin"
+    lean_bin.mkdir(parents=True)
+    env = local_config.build_lean_env(
+        str(lean_bin), base_env={"PATH": "", "PROOFMESH_EXTRA_PATH": str(tools)}, include_extra=True)
+    entries = [os.path.normcase(entry) for entry in env["PATH"].split(os.pathsep)]
+    assert entries[0] == os.path.normcase(str(lean_bin))
+    assert entries.index(os.path.normcase(str(tools))) > 0
+
+
+def test_build_lean_env_missing_git_is_not_fatal(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_config, "_is_windows", lambda: True)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    env = local_config.build_lean_env(base_env={"PATH": str(empty), "SYSTEMROOT": str(tmp_path / "win")})
+    assert "PATH" in env
+
+
+@pytest.mark.parametrize("include_git", [False, True])
+@pytest.mark.parametrize("entry", [".", "relative", "absolute_cwd"])
+def test_windows_path_does_not_promote_relative_or_current_git(tmp_path, monkeypatch, include_git, entry):
+    # Exercise the native filesystem search on Windows and the Windows
+    # environment policy with native executable names on POSIX.
+    if sys.platform != "win32":
+        monkeypatch.setattr(local_config, "_is_windows", lambda: True)
+    work = tmp_path / "checkout"
+    (work / "relative").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    directory = work / "relative" if entry == "relative" else work
+    git = directory / ("git.exe" if sys.platform == "win32" else "git")
+    git.touch()
+    git.chmod(0o755)
+    search = str(work) if entry == "absolute_cwd" else entry
+    root = tmp_path / "Windows"
+    lean = tmp_path / "Lean" / "bin"
+    env = local_config.build_lean_env(
+        lean, base_env={"SYSTEMROOT": str(root), "PATH": search}, include_git=include_git)
+    assert env["PATH"].split(os.pathsep) == [str(lean), str(root / "System32"), str(root)]
+
+
+def test_windows_git_search_skips_untrusted_candidates_and_preserves_tool_order(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        monkeypatch.setattr(local_config, "_is_windows", lambda: True)
+    work, root, lean, git, extra = (tmp_path / name for name in ("work", "win", "lean", "git bin", "tools"))
+    for directory in (work, work / "relative", git, extra):
+        directory.mkdir()
+    monkeypatch.chdir(work)
+    for directory in (work, work / "relative", git):
+        candidate = directory / ("git.exe" if sys.platform == "win32" else "git")
+        candidate.touch()
+        candidate.chmod(0o755)
+    host = {"SYSTEMROOT": str(root), "PATH": os.pathsep.join(("", "relative", str(work), str(git))),
+            "PROOFMESH_EXTRA_PATH": os.pathsep.join((str(extra), str(git), str(lean), "bad\0dir"))}
+    env = local_config.build_lean_env(lean, base_env=host, include_extra=True)
+    assert env["PATH"].split(os.pathsep) == [
+        str(lean), str(root / "System32"), str(root), str(git), str(extra),
+    ]
+
+
+def test_windows_git_search_does_not_accept_directories_or_scripts(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        monkeypatch.setattr(local_config, "_is_windows", lambda: True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git.cmd").touch()
+    (bin_dir / "git.exe").mkdir()
+    (bin_dir / "git").mkdir()
+    env = local_config.build_lean_env(base_env={"PATH": str(bin_dir), "SYSTEMROOT": str(tmp_path / "win")})
+    assert str(bin_dir) not in env["PATH"].split(os.pathsep)
+
+
+def test_local_toolkit_extras_stay_out_of_leased_verification(tmp_path, monkeypatch):
+    import threading
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    monkeypatch.setenv("PROOFMESH_EXTRA_PATH", str(tools))
+    seen = []
+
+    def capture(cmd, **opts):
+        seen.append(opts["env"]["PATH"].split(os.pathsep))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def check(**opts):
+        return verifier_module.run_toolkit_guards(
+            tmp_path / "Proof.lean", module="Toy", rel_path="Toy.lean",
+            toolkit_dir=tmp_path, goldbach_repo=tmp_path, **opts)
+
+    monkeypatch.setattr(subprocess, "run", capture)
+    check()
+    assert str(tools) in seen[0]
+
+    def leased(_cmd, **opts):
+        assert "env" not in opts and not opts.get("include_extra")
+        seen.append(local_config.build_lean_env()["PATH"].split(os.pathsep))
+        return 0, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", leased)
+    with verifier_module.compile_lease(threading.Event()):
+        check()
+    assert len(seen) == 2 and str(tools) not in seen[1]
+
+
+def test_git_discovery_requires_the_native_executable_and_ignores_cwd_aliases(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(local_config, "_is_windows", lambda: True)
+    monkeypatch.setattr(local_config, "sys", SimpleNamespace(platform="win32"))
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.chdir(checkout)
+    bad, good = tmp_path / "bad", tmp_path / "good"
+    for directory, name in [(checkout, "git.exe"), (bad, "git.cmd"), (good, "git.exe")]:
+        directory.mkdir(exist_ok=True)
+        candidate = directory / name
+        candidate.touch()
+        candidate.chmod(0o755)
+    host = {
+        "PATH": os.pathsep.join((str(checkout / ".." / "checkout"), str(bad), str(good))),
+        "SYSTEMROOT": str(tmp_path / "Windows"), "PATHEXT": ".CMD;.EXE",
+    }
+    entries = local_config.build_lean_env(base_env=host)["PATH"].split(os.pathsep)
+    assert entries[-1] == str(good)
+    assert not any(Path(entry).resolve() in (checkout, bad) for entry in entries)
+
+
+def test_relative_lake_next_to_git_cannot_reintroduce_the_untrusted_parent(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tools = tmp_path / "relative"
+    tools.mkdir()
+    for name in ("lake", "git"):
+        exe = tools / (name + ".exe" if sys.platform == "win32" else name)
+        exe.touch()
+        exe.chmod(0o755)
+    host = {"PATH": "relative", "SYSTEMROOT": str(tmp_path / "Windows")}
+    assert local_config.discover_local_verifier_env(env=host, home=tmp_path)["lean_bin"] is None
+    env = local_config.build_lean_env(base_env=host, include_git=True)
+    assert str(tools) not in env["PATH"].split(os.pathsep)

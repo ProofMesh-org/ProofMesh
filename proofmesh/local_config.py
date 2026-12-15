@@ -5,7 +5,6 @@ import json
 import math
 import os
 import re
-import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -289,10 +288,10 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
             if find_lake_in_dir(pinned):
                 paths["lean_bin"] = pinned
             else:
-                lake = shutil.which("lake", path=env.get("PATH", os.defpath))
+                lake_dir = _host_tool_dir(env, find_lake_in_dir, cwd=cwd)
                 shim = home / ".elan/bin"
-                if lake:
-                    paths["lean_bin"] = Path(lake).absolute().parent
+                if lake_dir:
+                    paths["lean_bin"] = lake_dir
                 elif find_lake_in_dir(shim):
                     paths["lean_bin"] = shim
         for key, path in paths.items():
@@ -358,11 +357,52 @@ def add_l1_options(parser, *, images=True, external="unsafe-host-l1"):
     parser.add_argument("--" + external, action=argparse.BooleanOptionalAction, default=None)
 
 
-def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=False):
+def _absolute_path_dirs(value, sep=None):
+    dirs = {}
+    for raw in value.split(os.pathsep if sep is None else sep):
+        entry = raw.strip()
+        if len(entry) >= 2 and entry[0] == entry[-1] and entry[0] in "\"'":
+            entry = entry[1:-1].strip()
+        if entry and "\x00" not in entry and Path(entry).is_absolute():
+            dirs.setdefault(os.path.normcase(entry), entry)
+    return list(dirs.values())
+
+
+def extra_lean_path_dirs(host, sep=None):
+    """Only explicitly opted-in tools may use these additional directories."""
+    return _absolute_path_dirs(host.get("PROOFMESH_EXTRA_PATH", ""), sep)
+
+
+def _has_git(directory):
+    # A full filename avoids both Windows' implicit cwd lookup and PATHEXT
+    # script matches. The executable name follows the native filesystem.
+    git = directory / ("git.exe" if sys.platform == "win32" else "git")
+    return git.is_file() and os.access(git, os.X_OK)
+
+
+def _host_tool_dir(host, probe, *, cwd=None):
+    """Never promote a relative or current-directory match into the child PATH."""
+    cwd = Path.cwd() if cwd is None else cwd
+    for entry in _absolute_path_dirs(host.get("PATH", os.defpath)):
+        directory = Path(entry)
+        try:
+            if probe(directory) and not directory.samefile(cwd):
+                return directory
+        except OSError:
+            continue
+    return None
+
+
+def _is_windows():
+    return os.name == "nt"
+
+
+def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=False,
+                   include_extra=False):
     host = os.environ if base_env is None else base_env
     home = str(temp_home or tempfile.gettempdir())
     env = dict(CACHE_ENV, HOME=home)
-    if os.name == "nt":
+    if _is_windows():
         root = host.get("SYSTEMROOT") or host.get("WINDIR") or r"C:\Windows"
         system = os.path.join(root, "System32")
         dirs = [system, root]
@@ -372,14 +412,19 @@ def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=
         dirs = host.get("PROOFMESH_SAFE_PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin").split(os.pathsep)
         env.update(TMPDIR=home, LANG="C.UTF-8", LC_ALL="C.UTF-8")
     if lean_bin is None:
-        lake = shutil.which("lake", path=host.get("PATH", os.defpath))
-        if lake and str(Path(lake).absolute().parent) not in dirs:
-            lean_bin = Path(lake).absolute().parent
-    if include_git:
-        git = shutil.which("git", path=host.get("PATH", os.defpath))
-        if git:
-            dirs.append(str(Path(git).absolute().parent))
+        lean_bin = _host_tool_dir(host, find_lake_in_dir)
     if lean_bin:
         dirs.insert(0, str(lean_bin))
-    env["PATH"] = os.pathsep.join(dict.fromkeys(d for d in dirs if d))
+    # Windows Lake needs Git to resolve local project dependencies.
+    if include_git or _is_windows():
+        git_dir = _host_tool_dir(host, _has_git)
+        if git_dir:
+            dirs.append(str(git_dir))
+    if include_extra:
+        dirs.extend(extra_lean_path_dirs(host))
+    unique = {}
+    for directory in dirs:
+        if directory:
+            unique.setdefault(os.path.normcase(directory), directory)
+    env["PATH"] = os.pathsep.join(unique.values())
     return env
