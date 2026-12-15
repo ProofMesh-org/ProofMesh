@@ -22,6 +22,13 @@ async fn rust_transport_lands_whole_points_in_receiver_and_local_ledger() {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         return;
     };
+    let receiver_repo = std::env::var("PROOFMESH_E2E_RECEIVER_REPO")
+        .unwrap_or_else(|_| "G:/ProofMesh项目工作区/gw507b".into());
+    if !std::path::Path::new(&receiver_repo).is_dir() {
+        // The receiver module lives in the goldbach-web worktree; skip where it
+        // is not checked out (e.g. the ProofMesh-only CI runner).
+        return;
+    }
     let tmp = std::env::temp_dir().join(format!("pm_e2e_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     let db = tmp.join("verdicts.sqlite3");
