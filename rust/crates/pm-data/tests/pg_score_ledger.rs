@@ -60,18 +60,20 @@ async fn postgres_score_ledger_contract() {
     let t0 = 1_700_000_000.;
     // Switch defaults to off: writes are no-ops, balance stays zero.
     assert!(!repo.score_ledger_enabled().await.unwrap());
-    repo.append_score_event(&ScoreEventInput {
-        source: ScoreEventSource::Floor,
-        member_id: "Alice".into(),
-        subject: "gap-x".into(),
-        points: 2.,
-        ratio_snapshot: None,
-        reversal_of: None,
-        idempotency_key: Some("floor-a".into()),
-        created_at: t0,
-    })
-    .await
-    .unwrap();
+    let disabled = repo
+        .append_score_event(&ScoreEventInput {
+            source: ScoreEventSource::Floor,
+            member_id: "Alice".into(),
+            subject: "gap-x".into(),
+            points: 2.,
+            ratio_snapshot: None,
+            reversal_of: None,
+            idempotency_key: Some("floor-a".into()),
+            created_at: t0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled, pm_data::score_ledger::AppendOutcome::Disabled);
     assert_eq!(repo.score_balance("Alice", t0 + 100.).await.unwrap(), 0.);
 
     sqlx::query("INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)")
@@ -106,19 +108,50 @@ async fn postgres_score_ledger_contract() {
     })
     .await
     .unwrap();
-    // Idempotency: replaying floor-a adds nothing.
-    repo.append_score_event(&ScoreEventInput {
-        source: ScoreEventSource::Floor,
-        member_id: "Alice".into(),
-        subject: "gap-x".into(),
-        points: 2.,
-        ratio_snapshot: None,
-        reversal_of: None,
-        idempotency_key: Some("floor-a".into()),
-        created_at: t0,
-    })
-    .await
-    .unwrap();
+    // Idempotency: replaying floor-a adds nothing; a changed payload on the
+    // same key is a Conflict, not a silent no-op.
+    let replay = repo
+        .append_score_event(&ScoreEventInput {
+            source: ScoreEventSource::Floor,
+            member_id: "Alice".into(),
+            subject: "gap-x".into(),
+            points: 2.,
+            ratio_snapshot: None,
+            reversal_of: None,
+            idempotency_key: Some("floor-a".into()),
+            created_at: t0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(replay, pm_data::score_ledger::AppendOutcome::Replayed);
+    let conflict = repo
+        .append_score_event(&ScoreEventInput {
+            source: ScoreEventSource::Floor,
+            member_id: "Alice".into(),
+            subject: "gap-x".into(),
+            points: 5.,
+            ratio_snapshot: None,
+            reversal_of: None,
+            idempotency_key: Some("floor-a".into()),
+            created_at: t0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(conflict, pm_data::score_ledger::AppendOutcome::Conflict);
+    let missing_key = repo
+        .append_score_event(&ScoreEventInput {
+            source: ScoreEventSource::Floor,
+            member_id: "Alice".into(),
+            subject: "gap-x".into(),
+            points: 2.,
+            ratio_snapshot: None,
+            reversal_of: None,
+            idempotency_key: None,
+            created_at: t0,
+        })
+        .await
+        .expect_err("unkeyed events are rejected");
+    assert!(matches!(missing_key, pm_data::DataError::Query(_)));
     assert_eq!(repo.score_balance("Alice", t0 + 5.).await.unwrap(), 2.);
     assert_eq!(repo.score_balance("Alice", t0 + 100.).await.unwrap(), 5.);
 
@@ -155,6 +188,46 @@ async fn postgres_score_ledger_contract() {
         .await
         .expect_err("member mismatch must fail");
     assert!(matches!(err, pm_data::DataError::Query(_)));
+    assert_eq!(repo.score_balance("Alice", t0 + 100.).await.unwrap(), 3.);
+
+    // Schema-level append-only guard: UPDATE / DELETE / TRUNCATE are rejected
+    // even for a direct SQL writer, not just by this module's conventions.
+    assert!(sqlx::query(
+        "UPDATE internal_score_events SET points=999 WHERE idempotency_key='floor-a'"
+    )
+    .execute(pool.pool())
+    .await
+    .is_err());
+    assert!(
+        sqlx::query("DELETE FROM internal_score_events WHERE idempotency_key='floor-a'")
+            .execute(pool.pool())
+            .await
+            .is_err()
+    );
+    assert!(sqlx::query("TRUNCATE internal_score_events")
+        .execute(pool.pool())
+        .await
+        .is_err());
+    // A second reversal for the same original is rejected by the partial
+    // unique index.
+    assert!(sqlx::query(
+        "INSERT INTO internal_score_events (event_id,source,member_id,subject,points,reversal_of,idempotency_key,created_at)
+         VALUES ('rev2','reversal','Alice','x',-2,$1,'reversal2',1)"
+    )
+    .bind(&floor_event)
+    .execute(pool.pool())
+    .await
+    .is_err());
+    // A direct reversal row that does not negate the original is rejected by
+    // the trigger as well.
+    assert!(sqlx::query(
+        "INSERT INTO internal_score_events (event_id,source,member_id,subject,points,reversal_of,idempotency_key,created_at)
+         VALUES ('rev3','reversal','Alice','x',-999,$1,'reversal3',1)"
+    )
+    .bind(&floor_event)
+    .execute(pool.pool())
+    .await
+    .is_err());
     assert_eq!(repo.score_balance("Alice", t0 + 100.).await.unwrap(), 3.);
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
