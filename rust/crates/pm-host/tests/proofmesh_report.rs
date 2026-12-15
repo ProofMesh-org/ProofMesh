@@ -227,6 +227,65 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
     assert_eq!(advanced, 1);
     drop(rx2);
 
+    // Ledger switch off: a posted verdict is not applied and the batch is
+    // kept for a later tick (no silent loss, no reported flag, no burn).
+    setting(&pool, "internal_score_ledger", json!({"enabled": false})).await;
+    let (base_url_ledger_off, rx_ledger_off) =
+        spawn_receiver(vec![json!({"status": "posted", "awards": []})]);
+    let advanced = pm_host::proofmesh_report::report_tick(
+        &pool,
+        &ledger,
+        &client,
+        &base_url_ledger_off,
+        b"transport-test-secret",
+        101,
+        1_700_000_250.,
+    )
+    .await
+    .unwrap();
+    assert_eq!(advanced, 0);
+    let doc = staging(&pool).await;
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items[1]["reported"], json!(false));
+    assert_eq!(items[1]["report_attempts"], json!(2));
+    drop(rx_ledger_off);
+    setting(&pool, "internal_score_ledger", json!({"enabled": true})).await;
+
+    // Oversized receiver body: burned as malformed, batch kept unreported.
+    let huge = json!({"status": "posted", "padding": "x".repeat(66_560)});
+    let (base_url_huge, rx_huge) = spawn_receiver(vec![huge]);
+    let advanced = pm_host::proofmesh_report::report_tick(
+        &pool,
+        &ledger,
+        &client,
+        &base_url_huge,
+        b"transport-test-secret",
+        101,
+        1_700_000_260.,
+    )
+    .await
+    .unwrap();
+    assert_eq!(advanced, 1);
+    let doc = staging(&pool).await;
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items[1]["reported"], json!(false));
+    assert_eq!(items[1]["report_attempts"], json!(3));
+    drop(rx_huge);
+
+    // Non-loopback plaintext scheme refused: no request at all.
+    let advanced = pm_host::proofmesh_report::report_tick(
+        &pool,
+        &ledger,
+        &client,
+        "http://receiver.example",
+        b"transport-test-secret",
+        101,
+        1_700_000_270.,
+    )
+    .await
+    .unwrap();
+    assert_eq!(advanced, 0);
+
     // Switch off: no request, nothing moves.
     setting(&pool, "goldbach_report_enabled", json!({"enabled": false})).await;
     let (base_url3, rx3) = spawn_receiver(vec![json!({"status": "posted", "awards": []})]);

@@ -535,6 +535,11 @@ pub async fn confirm_problem_pass(
         }
         return Ok(0usize);
     }
+    if doc.items[index].reported {
+        // The transport path already settled this batch under the shared
+        // settle key; a manual confirm here would double-credit it.
+        return Ok(0usize);
+    }
     let splits = expand_confirmation(&doc.items[index], total_points);
     let mut appended = 0usize;
     for (member_id, points, ratio) in &splits {
@@ -629,6 +634,35 @@ pub async fn cluster_roster(
         .into_iter()
         .map(|(member_id, github_id, login)| (member_id, (github_id as u64, login)))
         .collect())
+}
+
+/// Runs `f` holding a session-level PostgreSQL advisory lock on a dedicated
+/// connection, so concurrent holders (multi-host tickers) serialize. Returns
+/// `None` when the lock is already held by another session; the caller then
+/// defers instead of racing.
+pub async fn with_session_advisory_lock<T, F, Fut>(
+    pool: &crate::PgPoolHandle,
+    key: i64,
+    f: F,
+) -> Result<Option<T>, DataError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, DataError>>,
+{
+    let mut conn = pool.pool().acquire().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(key)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !locked {
+        return Ok(None);
+    }
+    let result = f().await;
+    let _unlocked: Option<bool> = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .fetch_one(&mut *conn)
+        .await?;
+    result.map(Some)
 }
 
 /// A staged item is transportable once it carries every distributions field,
