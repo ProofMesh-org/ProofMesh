@@ -166,13 +166,22 @@ pub async fn load_staging_snapshot(
             .fetch_optional(pool.pool())
             .await?;
     Ok(match row {
-        Some((raw, version)) => StagedSnapshot {
-            doc: serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|doc| ProblemPassStaging::read(&doc))
-                .unwrap_or_else(ProblemPassStaging::empty),
-            version,
-        },
+        Some((raw, version)) => {
+            // A row that exists but will not parse is corruption, not absence:
+            // returning an empty document here would let the next capture CAS
+            // over every unresolved/confirmed item (review C4). Fail loudly
+            // and leave the bytes untouched instead.
+            let doc = serde_json::from_str::<Value>(&raw)
+                .map_err(|err| {
+                    DataError::Decode(format!("problem-pass staging row is not valid json: {err}"))
+                })
+                .and_then(|doc| {
+                    ProblemPassStaging::read(&doc).ok_or_else(|| {
+                        DataError::Decode("problem-pass staging row has an unsupported shape".into())
+                    })
+                })?;
+            StagedSnapshot { doc, version }
+        }
         // Version 0 marks "row absent"; the CAS insert creates it at 1.
         None => StagedSnapshot {
             doc: ProblemPassStaging::empty(),
@@ -318,6 +327,13 @@ pub async fn confirm_problem_pass(
 ) -> Result<usize, DataError> {
     if !total_points.is_finite() || total_points < 0. {
         return Err(DataError::Query("invalid confirmed points".into()));
+    }
+    // With the ledger off, `append_score_event` is a no-op: draining here would
+    // mark the batch confirmed for points that were never recorded, and a later
+    // retry returns 0 forever. Park the confirm instead so the batch stays
+    // retryable once the ledger is re-enabled (review C2).
+    if !repo.score_ledger_enabled().await? {
+        return Ok(0usize);
     }
     let mut snapshot = load_staging_snapshot(&repo.pool).await?;
     for _attempt in 0..3 {
