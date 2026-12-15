@@ -20,7 +20,6 @@
 //! records the drain without inventing numbers. The counterparty's
 //! submission-interface contract (S2 v2) may replace this source.
 
-use crate::score_ledger::ScoreLedgerRepository;
 use crate::DataError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +30,9 @@ pub const HOOK_SWITCH_KEY: &str = "problem_pass_hook_enabled";
 const STAGING_SCHEMA_VERSION: u64 = 1;
 const OUTBOX_KEY: &str = "goldbach_outbox";
 const ACCEPTED_STATE: &str = "REMOTE_ACCEPTED";
+/// `(source, member_id, subject, points, ratio_snapshot)` read back to verify a
+/// conflicting settle key inside the settlement transaction.
+type SettleRow = (String, String, String, f64, Option<f64>);
 
 /// One captured pass: the split weights frozen at capture instant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +66,11 @@ impl ProblemPassStaging {
     }
 
     pub fn read(value: &Value) -> Option<Self> {
+        // A complete document with an unknown schema version must not be
+        // silently read as v1 (review C4).
+        if value.get("schema_version").and_then(Value::as_u64) != Some(STAGING_SCHEMA_VERSION) {
+            return None;
+        }
         serde_json::from_value(value.clone()).ok()
     }
 
@@ -102,13 +109,20 @@ pub async fn problem_pass_hook_enabled(pool: &crate::PgPoolHandle) -> Result<boo
 /// Cluster share of each member's ledger balance; empty when the ledger
 /// holds nothing (nothing splittable — documented, never invented).
 pub fn ratio_vector(balances: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
-    let total: f64 = balances.values().sum();
+    // Only finite positive balances contribute to both numerator and
+    // denominator; a negative balance must never inflate a positive member's
+    // share above 100% (review C3).
+    let positive: Vec<(&String, f64)> = balances
+        .iter()
+        .filter(|(_, points)| points.is_finite() && **points > 0.)
+        .map(|(member, points)| (member, *points))
+        .collect();
+    let total: f64 = positive.iter().map(|(_, points)| *points).sum();
     if !total.is_finite() || total <= 0. {
         return BTreeMap::new();
     }
-    balances
-        .iter()
-        .filter(|(_, points)| points.is_finite() && **points > 0.)
+    positive
+        .into_iter()
         .map(|(member, points)| (member.clone(), points / total))
         .collect()
 }
@@ -330,72 +344,132 @@ pub async fn confirm_problem_pass(
     if !total_points.is_finite() || total_points < 0. {
         return Err(DataError::Query("invalid confirmed points".into()));
     }
-    // With the ledger off, `append_score_event` is a no-op: draining here would
-    // mark the batch confirmed for points that were never recorded, and a later
-    // retry returns 0 forever. Park the confirm instead so the batch stays
-    // retryable once the ledger is re-enabled (review C2).
-    if !repo.score_ledger_enabled().await? {
+    if !now.is_finite() || now < 0. {
+        return Err(DataError::Query("invalid problem-pass time".into()));
+    }
+    let mut tx = repo.pool.begin_read_write().await?;
+    sqlx::query(
+        "SELECT pg_catalog.set_config('search_path',pg_catalog.quote_ident(current_schema()),true)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Serialize all settlement writers of this receipt.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext($1))")
+        .bind(receipt_key)
+        .execute(&mut *tx)
+        .await?;
+    let switch: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(crate::score_ledger::SWITCH_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !switch
+        .as_deref()
+        .map(crate::score_ledger::parse_score_ledger_switch)
+        .unwrap_or(false)
+    {
+        // Ledger off: leave the staged item retryable (review C2).
         return Ok(0usize);
     }
-    let mut snapshot = load_staging_snapshot(&repo.pool).await?;
-    for _attempt in 0..3 {
-        let Some(index) = snapshot
-            .doc
-            .items
-            .iter()
-            .position(|item| item.receipt_key == receipt_key)
-        else {
-            return Err(DataError::NotFound(format!(
-                "staged problem pass {receipt_key:?} not found"
-            )));
-        };
-        if snapshot.doc.items[index].confirmed {
-            return Ok(0usize);
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT value, version FROM runtime_settings WHERE name=$1 FOR UPDATE")
+            .bind(STAGING_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((raw, version)) = row else {
+        return Err(DataError::NotFound(format!(
+            "staged problem pass {receipt_key:?} not found"
+        )));
+    };
+    let value: Value = serde_json::from_str(&raw).map_err(|err| {
+        DataError::Decode(format!("problem-pass staging row is not valid json: {err}"))
+    })?;
+    let mut doc = ProblemPassStaging::read(&value).ok_or_else(|| {
+        DataError::Decode("problem-pass staging row has an unsupported shape".into())
+    })?;
+    let Some(index) = doc
+        .items
+        .iter()
+        .position(|item| item.receipt_key == receipt_key)
+    else {
+        return Err(DataError::NotFound(format!(
+            "staged problem pass {receipt_key:?} not found"
+        )));
+    };
+    if doc.items[index].confirmed {
+        return Ok(0usize);
+    }
+    let splits = expand_confirmation(&doc.items[index], total_points);
+    let mut appended = 0usize;
+    for (member_id, points, ratio) in &splits {
+        if !points.is_finite() || *points < 0. || !ratio.is_finite() || !(0. ..=1.).contains(ratio)
+        {
+            return Err(DataError::Query("invalid problem-pass split".into()));
         }
-        let splits = expand_confirmation(&snapshot.doc.items[index], total_points);
-        let mut appended = 0usize;
-        for (member_id, points, ratio) in &splits {
-            let inserted = repo
-                .append_score_event(&crate::score_ledger::ScoreEventInput {
-                    source: crate::score_ledger::ScoreEventSource::ProblemPass,
-                    member_id: member_id.clone(),
-                    subject: receipt_key.to_string(),
-                    points: *points,
-                    ratio_snapshot: Some(*ratio),
-                    reversal_of: None,
-                    // Shared settle key with the transport path (goldbach_report):
-                    // whichever settles first books; the second is a no-op on this
-                    // key, so the two paths can never double-credit one batch.
-                    idempotency_key: Some(format!("{receipt_key}:settle:{member_id}")),
-                    created_at: now,
-                })
-                .await?;
-            match inserted {
-                crate::score_ledger::AppendOutcome::Appended => appended += 1,
-                crate::score_ledger::AppendOutcome::Replayed
-                | crate::score_ledger::AppendOutcome::AlreadyReversed => {}
-                crate::score_ledger::AppendOutcome::Conflict => {
-                    return Err(DataError::Conflict(
-                        "score ledger idempotency conflict on problem-pass settle key".into(),
-                    ))
-                }
-                crate::score_ledger::AppendOutcome::Disabled => return Ok(0usize),
+        let key = format!("{receipt_key}:settle:{member_id}");
+        let inserted = sqlx::query(
+            "INSERT INTO internal_score_events
+                (event_id, source, member_id, subject, points, ratio_snapshot,
+                 reversal_of, idempotency_key, created_at)
+             VALUES (gen_random_uuid()::text, 'problem_pass', $1, $2, $3, $4, NULL, $5, $6)
+             ON CONFLICT (idempotency_key) DO NOTHING",
+        )
+        .bind(member_id)
+        .bind(receipt_key)
+        .bind(*points)
+        .bind(*ratio)
+        .bind(&key)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            appended += 1;
+        } else {
+            let stored: Option<SettleRow> = sqlx::query_as(
+                "SELECT source, member_id, subject, points, ratio_snapshot
+                 FROM internal_score_events WHERE idempotency_key=$1",
+            )
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((source, stored_member, stored_subject, stored_points, stored_ratio)) = stored
+            else {
+                return Err(DataError::Conflict(
+                    "score ledger settle key could not be verified".into(),
+                ));
+            };
+            let identical = source == "problem_pass"
+                && stored_member == *member_id
+                && stored_subject == receipt_key
+                && stored_points == *points
+                && stored_ratio == Some(*ratio);
+            if !identical {
+                return Err(DataError::Conflict(
+                    "score ledger idempotency conflict on problem-pass settle key".into(),
+                ));
             }
         }
-        let total_appended: f64 = splits.iter().map(|(_, points, _)| *points).sum();
-        let mut doc = snapshot.doc.clone();
-        doc.items[index].confirmed = true;
-        doc.items[index].confirmed_points = total_appended;
-        if save_staging_cas(&repo.pool, &doc, snapshot.version).await? {
-            return Ok(appended);
-        }
-        // CAS conflict: reload and re-evaluate. Ledger appends are idempotent
-        // on the shared settle key, so the retry cannot double-credit.
-        snapshot = load_staging_snapshot(&repo.pool).await?;
     }
-    Err(DataError::Query(
-        "problem-pass staging write conflict".into(),
-    ))
+    let total_appended: f64 = splits.iter().map(|(_, points, _)| *points).sum();
+    doc.items[index].confirmed = true;
+    doc.items[index].confirmed_points = total_appended;
+    let payload = serde_json::to_string(&doc)
+        .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
+    let updated = sqlx::query(
+        "UPDATE runtime_settings SET value=$2, version=version+1 WHERE name=$1 AND version=$3",
+    )
+    .bind(STAGING_KEY)
+    .bind(&payload)
+    .bind(version)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(DataError::Conflict(
+            "problem-pass staging write conflict".into(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(appended)
 }
 
 #[cfg(test)]
@@ -416,6 +490,18 @@ mod tests {
         assert!(ratio_vector(&BTreeMap::new()).is_empty());
         assert!(ratio_vector(&[("a".to_string(), 0.)].into_iter().collect()).is_empty());
         assert!(ratio_vector(&[("a".to_string(), -5.)].into_iter().collect()).is_empty());
+    }
+
+    #[test]
+    fn ratio_vector_ignores_negative_balances_and_bounds_shares() {
+        let mixed: BTreeMap<String, f64> = [("a".to_string(), 10.), ("b".to_string(), -5.)]
+            .into_iter()
+            .collect();
+        let vector = ratio_vector(&mixed);
+        assert_eq!(vector.len(), 1);
+        assert_eq!(vector["a"], 1.);
+        let sum: f64 = vector.values().sum();
+        assert!(sum <= 1. + f64::EPSILON);
     }
 
     #[test]
@@ -489,5 +575,10 @@ mod tests {
         assert!(back.items[0].confirmed);
         assert_eq!(back.known_keys().into_iter().collect::<Vec<_>>(), vec!["k"]);
         assert!(ProblemPassStaging::read(&serde_json::json!({"schema_version": 99})).is_none());
+        // A complete document carrying an unknown schema version is rejected.
+        assert!(ProblemPassStaging::read(&serde_json::json!({
+            "schema_version": 2, "captured_at": 0., "items": []
+        }))
+        .is_none());
     }
 }
