@@ -13,9 +13,12 @@ async fn setting(pool: &PgPoolHandle, name: &str, v: serde_json::Value) {
 
 #[tokio::test]
 async fn rust_transport_lands_whole_points_in_receiver_and_local_ledger() {
-    let Ok(script) = std::env::var("PROOFMESH_E2E_RECEIVER_SCRIPT") else {
-        return;
-    };
+    let script = std::env::var("PROOFMESH_E2E_RECEIVER_SCRIPT").unwrap_or_else(|_| {
+        format!(
+            "{}/tests/fixtures/e2e_goldbach_receiver.py",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    });
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         return;
     };
