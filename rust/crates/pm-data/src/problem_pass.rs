@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 pub const STAGING_KEY: &str = "problem_pass_staging";
 pub const HOOK_SWITCH_KEY: &str = "problem_pass_hook_enabled";
 const STAGING_SCHEMA_VERSION: u64 = 2;
+pub const STAGING_SCHEMA_VERSION_PUB: u64 = STAGING_SCHEMA_VERSION;
 const OUTBOX_KEY: &str = "goldbach_outbox";
 const ACCEPTED_STATE: &str = "REMOTE_ACCEPTED";
 /// `(source, member_id, subject, points, ratio_snapshot)` read back to verify a
