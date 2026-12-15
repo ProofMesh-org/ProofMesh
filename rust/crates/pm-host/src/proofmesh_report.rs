@@ -52,21 +52,32 @@ fn identity_for(item: &StagedProblemPass) -> Option<BatchIdentity> {
     })
 }
 
-/// HTTPS-only per contract; loopback plaintext stays allowed for local
-/// receivers and tests, so a misconfigured scheme cannot leak signed batches
-/// over plaintext.
-fn receiver_url_allowed(base_url: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(base_url) else {
-        return false;
+/// HTTPS-only per contract. Loopback plaintext is allowed **only** for the
+/// literal-loopback test receivers, decided on the parsed IP — never on a
+/// hostname prefix (a DNS name starting with `127.` must not qualify). The
+/// origin must carry no userinfo, query, fragment or non-root path: one
+/// normalised URL is built and its exact target is what gets signed.
+fn receiver_origin(base_url: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    let loopback = match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
     };
-    match url.scheme() {
-        "https" => true,
-        "http" => {
-            matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"))
-                || url.host_str().is_some_and(|host| host.starts_with("127."))
-        }
-        _ => false,
+    let allowed_scheme = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    if !allowed_scheme
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return None;
     }
+    Some(url)
 }
 
 /// Reads the response body with a hard byte cap; a receiver streaming more
@@ -105,16 +116,37 @@ pub async fn report_tick(
     if !report_enabled(pool).await? {
         return Ok(0);
     }
-    if !receiver_url_allowed(base_url) {
+    // `goldbach_report_enabled` is the *outbound* stop switch. The ledger
+    // switch only decides whether a verdict can be applied locally, so it is
+    // checked before sending too: otherwise a batch could be accepted
+    // remotely while local state stays pending and every later tick re-sends
+    // it (review T6). Turning the ledger off therefore parks the queue instead
+    // of half-committing it.
+    if !ledger.score_ledger_enabled().await? {
         tracing::warn!(
             target: "proofmesh.report",
-            base_url,
-            "receiver URL scheme refused (https required outside loopback)"
+            "ledger switch off; report queue parked before any send"
+        );
+        return Ok(0);
+    }
+    let Some(origin) = receiver_origin(base_url) else {
+        // Never log the raw configured value: it may carry credentials.
+        tracing::warn!(
+            target: "proofmesh.report",
+            "receiver URL refused (https origin required; loopback plaintext only for literal-loopback test receivers)"
+        );
+        return Ok(0);
+    };
+    let origin = origin.to_string();
+    if secret.is_empty() {
+        tracing::warn!(
+            target: "proofmesh.report",
+            "signing secret missing or empty; report queue parked"
         );
         return Ok(0);
     }
     match with_session_advisory_lock(pool, TICK_LOCK_KEY, || {
-        report_tick_inner(pool, ledger, client, base_url, secret, signer, now)
+        report_tick_inner(pool, ledger, client, &origin, secret, signer, now)
     })
     .await?
     {
@@ -170,8 +202,18 @@ async fn report_tick_inner(
             // burn attempts on an empty batch.
             continue;
         }
-        let body =
-            serde_json::to_string(&payload).map_err(|err| DataError::Decode(err.to_string()))?;
+        let body = match serde_json::to_string(&payload) {
+            Ok(body) => body,
+            Err(err) => {
+                // Per-item failures burn that item's attempt and move on: an
+                // unserialisable batch must not abort the tick and discard the
+                // progress already made on earlier items (review T2).
+                tracing::warn!(target: "proofmesh.report", %err, "payload serialization failed");
+                item.report_attempts += 1;
+                advanced += 1;
+                continue;
+            }
+        };
         let (time_header, signature) = sign_headers(
             secret,
             "POST",
@@ -179,7 +221,7 @@ async fn report_tick_inner(
             now.max(0.) as u64,
             &body,
         );
-        let response = client
+        let response = match client
             .post(format!("{base_url}{}", DISTRIBUTIONS_PATH))
             .header("X-PM-Uid", signer.to_string())
             .header("X-PM-Time", time_header)
@@ -188,7 +230,16 @@ async fn report_tick_inner(
             .body(body)
             .send()
             .await
-            .map_err(|err| DataError::Query(err.to_string()))?;
+        {
+            Ok(response) => response,
+            Err(err) => {
+                // Transport failure: burn this attempt, keep the queue moving.
+                tracing::warn!(target: "proofmesh.report", %err, "receiver send failed");
+                item.report_attempts += 1;
+                advanced += 1;
+                continue;
+            }
+        };
         if !response.status().is_success()
             || response
                 .content_length()
@@ -207,10 +258,27 @@ async fn report_tick_inner(
                 continue;
             }
         };
-        let text = String::from_utf8(body).map_err(|err| DataError::Decode(err.to_string()))?;
-        let json: Value =
-            serde_json::from_str(&text).map_err(|err| DataError::Decode(err.to_string()))?;
-        let outcome = parse_report_response(&json)?;
+        let text = match String::from_utf8(body) {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::warn!(target: "proofmesh.report", %err, "receiver body not utf-8");
+                item.report_attempts += 1;
+                advanced += 1;
+                continue;
+            }
+        };
+        let outcome = match serde_json::from_str::<Value>(&text)
+            .map_err(|err| err.to_string())
+            .and_then(|json| parse_report_response(&json).map_err(|err| err.to_string()))
+        {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                tracing::warn!(target: "proofmesh.report", %message, "receiver verdict unparsable");
+                item.report_attempts += 1;
+                advanced += 1;
+                continue;
+            }
+        };
         match outcome {
             ReportOutcome::Posted { .. } | ReportOutcome::NoCredit => {
                 let applied = apply_report_result(
@@ -222,7 +290,23 @@ async fn report_tick_inner(
                     &roster,
                     now,
                 )
-                .await?;
+                .await;
+                let applied = match applied {
+                    Ok(applied) => applied,
+                    Err(err) => {
+                        // A ledger failure on this batch keeps it unreported for
+                        // a later retry; it must not abort the remaining items.
+                        tracing::warn!(
+                            target: "proofmesh.report",
+                            %err,
+                            receipt_key = %item.receipt_key,
+                            "verdict apply failed; batch kept for retry"
+                        );
+                        item.report_attempts += 1;
+                        advanced += 1;
+                        continue;
+                    }
+                };
                 if applied == ApplyOutcome::Applied {
                     item.reported = true;
                     advanced += 1;
@@ -283,11 +367,19 @@ pub fn spawn_proofmesh_report_loop(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let client = reqwest::Client::builder()
+        // Fail closed: `unwrap_or_default` would silently drop the timeout and
+        // the redirect refusal, i.e. send signed batches with no policy at all.
+        let Ok(client) = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
+        else {
+            tracing::error!(
+                target: "proofmesh.report",
+                "report client construction failed; loop not started"
+            );
+            return;
+        };
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -335,4 +427,31 @@ pub fn spawn_proofmesh_report_loop(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::receiver_origin;
+
+    #[test]
+    fn receiver_origin_accepts_https_and_literal_loopback() {
+        assert!(receiver_origin("https://receiver.example").is_some());
+        assert!(receiver_origin("http://127.0.0.1:8080").is_some());
+        assert!(receiver_origin("http://[::1]:8080").is_some());
+    }
+
+    #[test]
+    fn receiver_origin_refuses_credentials_paths_and_hostname_spoofing() {
+        // userinfo / non-root path / query / fragment are never a valid origin.
+        assert!(receiver_origin("https://user:pass@receiver.example").is_none());
+        assert!(receiver_origin("https://receiver.example/api").is_none());
+        assert!(receiver_origin("https://receiver.example?x=1").is_none());
+        assert!(receiver_origin("https://receiver.example#frag").is_none());
+        // A DNS name starting with "127." must NOT qualify as loopback.
+        assert!(receiver_origin("http://127.evil.example").is_none());
+        // Plaintext to a non-loopback host is refused.
+        assert!(receiver_origin("http://receiver.example").is_none());
+        // Garbage is refused.
+        assert!(receiver_origin("not a url").is_none());
+    }
 }

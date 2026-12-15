@@ -649,20 +649,31 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, DataError>>,
 {
-    let mut conn = pool.pool().acquire().await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+    // Transaction-scoped lock on a dedicated transaction, never a pooled
+    // session: the session-level variant held one pool connection while `f`
+    // borrowed from the same pool, which deadlocks a one-slot pool
+    // (PROOFMESH_RUST_PG_MAX_CONNECTIONS=1) and can strand the lock on
+    // cancellation. Commit/rollback releases it deterministically.
+    let mut guard = pool.begin_read_write().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
         .bind(key)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *guard)
         .await?;
     if !locked {
+        guard.rollback().await.ok();
         return Ok(None);
     }
     let result = f().await;
-    let _unlocked: Option<bool> = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
-        .bind(key)
-        .fetch_one(&mut *conn)
-        .await?;
-    result.map(Some)
+    match result {
+        Ok(value) => {
+            guard.commit().await?;
+            Ok(Some(value))
+        }
+        Err(err) => {
+            guard.rollback().await.ok();
+            Err(err)
+        }
+    }
 }
 
 /// A staged item is transportable once it carries every distributions field,
