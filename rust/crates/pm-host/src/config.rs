@@ -106,6 +106,11 @@ pub struct HostConfig {
     /// snapshot (`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW`). Empty keeps
     /// every discovered gap observation-only.
     pub goldbach_sync_staging_allow: Vec<String>,
+    /// #507: absolute gateway state dir holding per-task checkouts with the
+    /// lease marker (`<state>/<task>` or `<task>.<attempt>`).
+    pub goldbach_state_dir: Option<std::path::PathBuf>,
+    /// Opt-in interval of the accepted-status poller loop.
+    pub goldbach_accepted_interval: Option<Duration>,
     pub queue_poll_interval: Duration,
     pub background_tasks: bool,
     pub worker_stale_window: Duration,
@@ -419,6 +424,34 @@ impl HostConfig {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let goldbach_state_dir = match lookup("PROOFMESH_RUST_GOLDBACH_STATE_DIR") {
+            Some(raw) if !raw.trim().is_empty() => {
+                let path = std::path::PathBuf::from(raw.trim());
+                if !path.is_absolute() {
+                    return Err(format!(
+                        "PROOFMESH_RUST_GOLDBACH_STATE_DIR {raw:?} must be an absolute path"
+                    ));
+                }
+                Some(path)
+            }
+            _ => None,
+        };
+        let goldbach_accepted_interval_secs = match lookup(
+            "PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS",
+        ) {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS {raw:?}: {error}")
+                })?;
+                if !(60..=86_400).contains(&value) {
+                    return Err(format!(
+                            "PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS {raw:?} must be between 60 and 86400"
+                        ));
+                }
+                Some(value)
+            }
+            None => None,
+        };
         let queue_poll_ms = match lookup("PROOFMESH_RUST_QUEUE_POLL_MS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -596,6 +629,8 @@ impl HostConfig {
             goldbach_cli,
             goldbach_site,
             goldbach_sync_staging_allow,
+            goldbach_state_dir,
+            goldbach_accepted_interval: goldbach_accepted_interval_secs.map(Duration::from_secs),
             queue_poll_interval: Duration::from_millis(queue_poll_ms),
             background_tasks,
             worker_stale_window: Duration::from_secs(worker_stale_secs),

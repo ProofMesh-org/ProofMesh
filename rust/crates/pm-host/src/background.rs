@@ -800,6 +800,112 @@ pub fn spawn_queue_notifier_loop(
     })
 }
 
+/// Poll official `status --json` for submitted uploads and freeze the
+/// contribution snapshot when the verdict is ACCEPTED (C1/T1). One tick:
+/// reads the outbox for submit entries that are not yet frozen, resolves each
+/// task's checkout directory from the gateway state dir, runs the trusted CLI
+/// status read and records the accepted verdict in the same transaction as the
+/// freeze. Gate: `problem_pass_hook_enabled` (default off).
+#[cfg(unix)]
+pub async fn goldbach_accepted_status_once(
+    pool: &PgPoolHandle,
+    cli: &std::path::Path,
+    state_dir: &std::path::Path,
+    site: &str,
+    now: f64,
+) -> usize {
+    let mut frozen = 0usize;
+    let (outbox, jobs, hook_on) = match pm_data::goldbach_receipt::accepted_poll_inputs(pool).await
+    {
+        Ok(inputs) => inputs,
+        Err(_) => return 0,
+    };
+    if !hook_on {
+        return 0;
+    }
+    let Some(entries) = outbox["entries"].as_object() else {
+        return 0;
+    };
+    for (key, entry) in entries {
+        if entry["action"].as_str() != Some("submit") {
+            continue;
+        }
+        let Some(task) = entry["task_id"].as_str().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let job = &jobs["jobs"][task];
+        let attempt = job["attempt"].as_u64().unwrap_or(0);
+        let dir = if attempt == 0 {
+            state_dir.join(task)
+        } else {
+            state_dir.join(format!("{task}.{attempt}"))
+        };
+        if !dir.is_absolute() {
+            continue;
+        }
+        let cli = cli.to_path_buf();
+        let site_owned = site.to_string();
+        let dir_for_read = dir.clone();
+        let status = match tokio::task::spawn_blocking(move || {
+            pm_host::gateway_status::read_status_at(&cli, &dir_for_read, &site_owned)
+        })
+        .await
+        {
+            Ok(Ok(status)) => status,
+            _ => continue,
+        };
+        if status["state"].as_str() != Some("accepted")
+            || status["verdict"].as_str() != Some("ACCEPTED")
+        {
+            continue;
+        }
+        let desk = job["problem"].as_str().unwrap_or("goldbach");
+        match pm_data::goldbach_receipt::record_accepted_status(pool, key, now, &status, desk).await
+        {
+            Ok(true) => frozen += 1,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(target: "proofmesh.report", %err, key = %key, "accepted freeze rejected")
+            }
+        }
+    }
+    frozen
+}
+
+/// Opt-in background loop around [`goldbach_accepted_status_once`].
+#[cfg(unix)]
+pub fn spawn_goldbach_accepted_status_loop(
+    pool: PgPoolHandle,
+    cli: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    site: String,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let triggered = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                _ = ticker.tick() => true,
+            };
+            if !triggered || *shutdown_rx.borrow() {
+                break;
+            }
+            let frozen =
+                goldbach_accepted_status_once(&pool, &cli, &state_dir, &site, now_seconds()).await;
+            if frozen > 0 {
+                tracing::info!(target: "proofmesh.report", frozen, "accepted statuses frozen");
+            }
+        }
+        tracing::info!("background goldbach accepted status loop stopped");
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

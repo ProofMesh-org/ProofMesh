@@ -271,6 +271,8 @@ mod tests {
             goldbach_cli: None,
             goldbach_site: "https://www.goldbach.tech".to_string(),
             goldbach_sync_staging_allow: Vec::new(),
+            goldbach_state_dir: None,
+            goldbach_accepted_interval: None,
             queue_poll_interval: Duration::from_secs(1),
             background_tasks: false,
             worker_stale_window: Duration::from_secs(90),

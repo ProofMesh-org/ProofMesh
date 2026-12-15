@@ -460,3 +460,35 @@ pub async fn record_accepted_status(
     tx.commit().await?;
     Ok(true)
 }
+/// Read-only inputs for the accepted-status poller: outbox doc, jobs doc and
+/// whether the problem-pass hook switch is on.
+pub async fn accepted_poll_inputs(pool: &PgPoolHandle) -> Result<(Value, Value, bool), DataError> {
+    let mut tx = pool.begin_read_only().await?;
+    let outbox_raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(OUTBOX)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let jobs_raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(JOBS)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let hook_raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(crate::problem_pass::HOOK_SWITCH_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    let outbox = outbox_raw
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let jobs = jobs_raw
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let hook_on = hook_raw
+        .as_deref()
+        .map(crate::problem_pass::parse_problem_pass_switch)
+        .unwrap_or(false);
+    Ok((outbox, jobs, hook_on))
+}
