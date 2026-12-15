@@ -137,7 +137,7 @@ pub async fn report_tick(
         );
         return Ok(0);
     };
-    let origin = origin.to_string();
+    let origin = origin.as_str().trim_end_matches('/').to_string();
     if secret.is_empty() {
         tracing::warn!(
             target: "proofmesh.report",

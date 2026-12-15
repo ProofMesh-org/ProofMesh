@@ -173,7 +173,7 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
 
     // Tick 1: posted for sub-1, pending for sub-2.
     let (base_url, rx) = spawn_receiver(vec![
-        json!({"status": "posted", "awards": [{"uid": 101, "points": 60_000_000}, {"uid": 102, "points": 40_000_000}]}),
+        json!({"status": "posted", "awards": [{"uid": 101, "points": 60}, {"uid": 102, "points": 40}]}),
         json!({"status": "pending"}),
     ]);
     let ledger = PgRepositories::new(pool.clone());
