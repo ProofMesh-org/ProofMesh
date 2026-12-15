@@ -6,6 +6,7 @@ pub mod gateway_scan;
 pub mod gateway_status;
 #[cfg(unix)]
 pub mod host_sync;
+pub mod proofmesh_report;
 
 #[cfg(unix)]
 pub mod gateway_dispatch;

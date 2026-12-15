@@ -277,11 +277,7 @@ pub fn parse_report_switch(value: &str) -> bool {
 }
 
 pub async fn report_enabled(pool: &crate::PgPoolHandle) -> Result<bool, DataError> {
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
-            .bind(REPORT_SWITCH_KEY)
-            .fetch_optional(pool.pool())
-            .await?;
+    let row = setting_value(pool, REPORT_SWITCH_KEY).await?;
     Ok(row.as_deref().map(parse_report_switch).unwrap_or(false))
 }
 
@@ -295,6 +291,31 @@ pub enum ApplyOutcome {
     /// carries nothing to settle (`pending`); nothing was written, so callers
     /// must not treat the batch as settled.
     NotApplied,
+}
+
+pub const SIGNER_UID_KEY: &str = "proofmesh_report_signer_uid";
+pub const RECEIVER_URL_KEY: &str = "proofmesh_receiver_url";
+
+async fn setting_value(pool: &crate::PgPoolHandle, key: &str) -> Result<Option<String>, DataError> {
+    Ok(sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+        .bind(key)
+        .fetch_optional(pool.pool())
+        .await?)
+}
+
+/// The per-member signing uid configured for the transport loop.
+pub async fn signer_uid(pool: &crate::PgPoolHandle) -> Result<Option<u64>, DataError> {
+    Ok(setting_value(pool, SIGNER_UID_KEY)
+        .await?
+        .and_then(|value| value.trim().parse().ok()))
+}
+
+/// The configured receiver base URL (no trailing slash enforced here).
+pub async fn receiver_url(pool: &crate::PgPoolHandle) -> Result<Option<String>, DataError> {
+    Ok(setting_value(pool, RECEIVER_URL_KEY)
+        .await?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty()))
 }
 
 /// Apply one distributions verdict: `posted` appends one `problem_pass`
