@@ -370,7 +370,17 @@ pub async fn confirm_problem_pass(
                     created_at: now,
                 })
                 .await?;
-            appended += inserted as usize;
+            match inserted {
+                crate::score_ledger::AppendOutcome::Appended => appended += 1,
+                crate::score_ledger::AppendOutcome::Replayed
+                | crate::score_ledger::AppendOutcome::AlreadyReversed => {}
+                crate::score_ledger::AppendOutcome::Conflict => {
+                    return Err(DataError::Conflict(
+                        "score ledger idempotency conflict on problem-pass settle key".into(),
+                    ))
+                }
+                crate::score_ledger::AppendOutcome::Disabled => return Ok(0usize),
+            }
         }
         let total_appended: f64 = splits.iter().map(|(_, points, _)| *points).sum();
         let mut doc = snapshot.doc.clone();

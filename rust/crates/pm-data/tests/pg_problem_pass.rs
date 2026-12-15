@@ -229,10 +229,12 @@ async fn postgres_problem_pass_contract() {
         .unwrap();
     }
     let balance_before: f64 = repo.score_balance("m-a", t0 + 70.).await.unwrap();
-    let appended = confirm_problem_pass(&repo, "submit:L-c:ccc", 100., t0 + 70.)
+    // Same settle key with a different amount is a loud conflict now (S1
+    // review L2); previously the second booking was silently dropped.
+    let conflict = confirm_problem_pass(&repo, "submit:L-c:ccc", 100., t0 + 70.)
         .await
-        .unwrap();
-    assert_eq!(appended, 0, "settle-key dedupe must book nothing new");
+        .expect_err("reused settle key with a different amount must conflict");
+    assert!(matches!(conflict, pm_data::DataError::Conflict(_)));
     let balance_after: f64 = repo.score_balance("m-a", t0 + 80.).await.unwrap();
     assert!((balance_after - balance_before).abs() < f64::EPSILON);
 
