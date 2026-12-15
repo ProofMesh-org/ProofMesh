@@ -178,10 +178,11 @@ def test_build_lean_env_windows_adds_git_when_include_git_false(monkeypatch, tmp
     git.write_text("")
     if sys.platform != "win32":
         git.chmod(0o755)
-    monkeypatch.setattr(local_config.os, "name", "nt")
+    monkeypatch.setattr(local_config, "_is_windows", lambda: True)
     env = local_config.build_lean_env(
         base_env={"PATH": str(git_dir), "SYSTEMROOT": str(tmp_path / "win")})
-    assert str(git_dir) in env["PATH"].split(os.pathsep)
+    assert any(os.path.normcase(entry) == os.path.normcase(str(git_dir))
+               for entry in env["PATH"].split(os.pathsep))
 
 
 def test_build_lean_env_posix_omits_git_without_include_git(monkeypatch, tmp_path):
@@ -191,7 +192,7 @@ def test_build_lean_env_posix_omits_git_without_include_git(monkeypatch, tmp_pat
     git.write_text("")
     if sys.platform != "win32":
         git.chmod(0o755)
-    monkeypatch.setattr(local_config.os, "name", "posix")
+    monkeypatch.setattr(local_config, "_is_windows", lambda: False)
     env = local_config.build_lean_env(base_env={"PATH": str(git_dir)})
     assert all(os.path.normcase(entry) != os.path.normcase(str(git_dir))
                for entry in env["PATH"].split(os.pathsep))
@@ -220,7 +221,7 @@ def test_build_lean_env_extra_path_after_lean_bin(tmp_path):
 
 
 def test_build_lean_env_missing_git_is_not_fatal(monkeypatch, tmp_path):
-    monkeypatch.setattr(local_config.os, "name", "nt")
+    monkeypatch.setattr(local_config, "_is_windows", lambda: True)
     empty = tmp_path / "empty"
     empty.mkdir()
     env = local_config.build_lean_env(base_env={"PATH": str(empty), "SYSTEMROOT": str(tmp_path / "win")})

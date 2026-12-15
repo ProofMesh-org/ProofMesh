@@ -379,12 +379,21 @@ def extra_lean_path_dirs(host, sep=None):
     return dirs
 
 
+def _is_windows():
+    """Return whether the verifier host is Windows.
+
+    Kept behind a small helper so tests can exercise the Windows environment
+    branch without mutating the process-wide ``os.name`` attribute.
+    """
+    return os.name == "nt"
+
+
 def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=False,
                    include_extra=False):
     host = os.environ if base_env is None else base_env
     home = str(temp_home or tempfile.gettempdir())
     env = dict(CACHE_ENV, HOME=home)
-    if os.name == "nt":
+    if _is_windows():
         root = host.get("SYSTEMROOT") or host.get("WINDIR") or r"C:\Windows"
         system = os.path.join(root, "System32")
         dirs = [system, root]
@@ -400,7 +409,7 @@ def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=
     # `lake env lean` resolves project dependencies through git; on Windows the
     # minimal PATH built above never contains it, so verify locally only works
     # when git is discoverable from the host PATH.
-    if include_git or os.name == "nt":
+    if include_git or _is_windows():
         git = shutil.which("git", path=host.get("PATH", os.defpath))
         if git:
             dirs.append(str(Path(git).absolute().parent))
