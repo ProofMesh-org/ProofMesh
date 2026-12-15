@@ -264,6 +264,167 @@ def test_certificate_bwrap_mount_permissions(tmp_path):
     assert (scratch / "probe").read_text(encoding="utf-8") == "ok\n"
 
 
+def test_diagnostic_path_redaction_preserves_lean_header():
+    source = r"C:\Users\Alice\AppData\Local\Temp\tmpabcd\Proof.lean"
+    project = r"C:\Users\Alice\proofmesh-project"
+    diagnostic = (
+        f"{source}:2:5: error: type mismatch\n"
+        f"{project}\\lakefile.lean:1:1: info: local project\n"
+    )
+    redacted = Verifier._redact_diagnostic_paths(
+        diagnostic,
+        (
+            (source, "Proof.lean"),
+            (project, "<project>"),
+            (r"C:\Users\Alice", "<home>"),
+        ),
+    )
+    assert "Proof.lean:2:5: error: type mismatch" in redacted
+    assert "<project>\\lakefile.lean:1:1: info" in redacted
+    assert "Alice" not in redacted
+    assert "tmpabcd" not in redacted
+    assert Verifier._redact_diagnostic_paths("/tmp/Proof.lean", (("/", "<root>"),)) == "/tmp/Proof.lean"
+
+
+def test_lean_verify_redacts_worker_paths_from_all_public_fields(tmp_path, monkeypatch):
+    captured = {}
+
+    def compile_fixture(command, *, output, **_options):
+        source = str(command[-1])
+        captured["source"] = source
+        output.write(
+            (
+                f"{source}:2:5: error: type mismatch\n"
+                f"{tmp_path}/lakefile.lean:1:1: info: local project\n"
+            ).encode("utf-8")
+        )
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_fixture)
+    monkeypatch.setattr(verifier_module, "cgroup_v2_memory", lambda: None)
+    verifier = Verifier(
+        "lean",
+        project_dir=tmp_path,
+        l1_sandbox="none",
+        unsafe_host_l1=True,
+        compile_lock_path=tmp_path / "compiler.lock",
+    )
+    sig = "theorem demo : True"
+    result = verifier.verify(f"{sig} := by\n  trivial\n", sig, allow_sorry=True)
+
+    public_text = "\n".join([result.diagnostic, result.lean_error_digest, *result.errors])
+    assert captured["source"] not in public_text
+    assert str(tmp_path) not in public_text
+    assert "Proof.lean:2:5: error: type mismatch" in public_text
+    assert "<project>/lakefile.lean:1:1: info" in public_text
+    assert result.compiler_checked
+
+
+def test_redaction_handles_mixed_separators_windows_case_and_roots():
+    source = r"C:\Users\Example\Temp\Private\Proof.lean"
+    project = r"C:\Users\Example\Lean.Work"
+    text = ("c:/USERS\\example/Temp\\Private/proof.LEAN:2:4: error: bad term\n"
+            "C:/Users\\Example/Lean.Work\\lakefile.lean\n"
+            "C:/Elsewhere/foo /bin/sh \\\\host\\share\\module")
+    redacted = Verifier._redact_diagnostic_paths(
+        text, [(r"C:\Users\Example", "<home>"), (project, "<project>"), (source, "Proof.lean"),
+               ("/", "<root>"), ("C:\\", "<root>"), (r"\\host\share", "<root>")],
+    )
+    assert redacted == ("Proof.lean:2:4: error: bad term\n<project>\\lakefile.lean\n"
+                        "C:/Elsewhere/foo /bin/sh \\\\host\\share\\module")
+
+
+@pytest.fixture
+def lean_verifier(tmp_path, monkeypatch):
+    monkeypatch.setattr(verifier_module, "cgroup_v2_memory", lambda: None)
+    return Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True,
+                    compile_lock_path=tmp_path / "compiler.lock")
+
+
+def test_bwrap_redaction_preserves_source_evidence_and_audit_boundary(tmp_path, monkeypatch, lean_verifier):
+    verifier = lean_verifier
+    verifier.active_sandbox = "bwrap"
+    verifier.use_systemd_scope = False
+    sig = "theorem demo : True"
+    source = f"{sig} := by\n  trivial\n"
+
+    def compile_fixture(command, *, output, **options):
+        assert command[-1] == "/tmp/proof.lean"
+        output.write(f"{command[-1]}:{line}:5: error: type mismatch\n".encode())
+        output.write(f"project {tmp_path}, home {options['temp_home']}\n".encode())
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_fixture)
+    line = 2
+    result = verifier.verify(source, sig)
+    assert result.compiler_checked and result.execution_class == "LEAN_DIAG"
+    assert result.counts_toward_job_outcome and not result.retryable
+    assert result.diagnostic.startswith("Proof.lean:2:5: error: type mismatch")
+    assert "/tmp/" not in result.diagnostic and str(tmp_path) not in str(result.receipt())
+    line = source.count("\n") + 2  # appended audit is not evidence of a source error
+    result = verifier.verify(source, sig)
+    assert not result.compiler_checked
+
+
+@pytest.mark.parametrize("built", [True, False])
+def test_redaction_checks_direct_import_package_root_before_masking(tmp_path, monkeypatch, built, lean_verifier):
+    package = tmp_path / ".lake" / "build" / "lib" / "lean"
+    package.mkdir(parents=True)
+    if built:
+        (package / "Toy.olean").touch()
+    missing = package / "Toy" / "Missing.olean"
+
+    def compile_fixture(command, *, output, **_options):
+        output.write(f"{command[-1]}:1:0: error: object file '{missing}' of module Toy.Missing does not exist\n".encode())
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_fixture)
+    sig = "theorem demo : True"
+    result = lean_verifier.verify(f"import Toy.Missing\n{sig} := by trivial\n", sig, allowed_imports=["Toy.Missing"])
+    assert result.compiler_checked is built
+    assert result.execution_class == ("LEAN_DIAG" if built else "ENV_FAULT")
+    assert result.retryable is not built
+    assert result.counts_toward_job_outcome is built
+    assert str(tmp_path) not in str(result.receipt(provenance=True))
+    assert "<project>" in result.diagnostic
+    if not built:
+        assert result.failure_stage == "dependency_load"
+
+
+def test_redaction_precedes_compaction_and_digest(tmp_path, monkeypatch, lean_verifier):
+    project = tmp_path / "private-project-identity"
+
+    def compile_fixture(command, *, output, **_options):
+        header = f"{command[-1]}:2:5: error: "
+        detail = f"{project}/lakefile.lean"
+        output.write((header + detail + "x" * (4090 - len(header) - len(detail)) + detail + "y" * 5000).encode())
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_fixture)
+    lean_verifier.project_dir = project
+    sig = "theorem demo : True"
+    result = lean_verifier.verify(f"{sig} := by\n  trivial\n", sig)
+    assert len(result.diagnostic) == 4096
+    assert result.diagnostic.count("<project>") == 2
+    assert "<project>" in result.lean_error_digest
+    assert str(tmp_path) not in str(result.receipt())
+    assert result.compiler_checked
+
+
+def test_long_single_line_diagnostic_retains_the_source_error(monkeypatch, lean_verifier):
+    def compile_fixture(command, *, output, **_options):
+        output.write(f"{command[-1]}:2:5: error: type mismatch ".encode())
+        output.write(b"x" * (verifier_module.MAX_BENCHMARK_LOG_BYTES + 1))
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_fixture)
+    sig = "theorem demo : True"
+    result = lean_verifier.verify(f"{sig} := by\n  trivial\n", sig)
+    assert result.compiler_checked and result.execution_class == "LEAN_DIAG"
+    assert result.diagnostic.startswith("Proof.lean:2:5: error: type mismatch")
+    assert len(result.diagnostic) == 4096
+
+
 def test_admission_url_tier_and_digest_contracts():
     validate_host_url("https://host.example/api", secure_for="admission")
     validate_host_url("http://127.0.0.1:8765", secure_for="admission")

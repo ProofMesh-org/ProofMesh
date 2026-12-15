@@ -9,6 +9,7 @@ compile in ``bwrap``/``systemd-run``; that path never uses Docker.
 import hashlib
 import logging
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -1341,7 +1342,11 @@ class Verifier(VerificationChecks):
                 return [COMPILER_OUTPUT_LIMIT], False, usage
             diagnostic = ""
             if code or version_info is not None:
-                diagnostic, _ = self._read_bounded_output(output, keep_tail=True)
+                # The launcher already caps this log. Avoid a second head/tail
+                # split through a path or a long source diagnostic before masking.
+                diagnostic, truncated = self._read_bounded_output(output, limit=MAX_COMPILER_LOG_BYTES)
+                if truncated:
+                    return [COMPILER_OUTPUT_LIMIT], False, usage
             if version_info is not None:
                 match = re.search(r"^ProofMeshSelfcheckLean:([0-9A-Za-z.+-]{1,80})$", diagnostic, re.M)
                 if match:
@@ -1352,13 +1357,25 @@ class Verifier(VerificationChecks):
                 paths.add(source_path)
                 if os.name == "nt":
                     paths.add(source_path.replace("\\", "/"))
+
+            def redact(text):
+                project = Path(self.project_dir or ".").resolve()
+                return self._redact_diagnostic_paths(text, (
+                    (path, "Proof.lean"), (cmd[-1], "Proof.lean"),
+                    (home_dir, "<home>"), (tmp, "<tmp>"),
+                    (self.project_dir, "<project>"), (project, "<project>"),
+                    (self.lean_bin, "<lean-bin>"), (Path.home(), "<home>"),
+                    (tempfile.gettempdir(), "<tmp>"),
+                    *((overlay, "<overlay>") for overlay in overlays),
+                ))
+
             if code:
                 if usage.cgroup_oom_kill:
                     return ["compiler cgroup reported an OOM kill"], False, usage
                 if code in (137, -getattr(signal, "SIGKILL", 9)):
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
                 if memory_limit := lean_memory_limit_diagnostic(diagnostic, code):
-                    return [memory_limit], False, usage
+                    return [redact(memory_limit)], False, usage
                 if reported_out_of_memory(diagnostic):
                     # A container kill may not surface as 137; Lean still says so.
                     return ["compiler reported out of memory"], False, usage
@@ -1371,18 +1388,20 @@ class Verifier(VerificationChecks):
                                   and root_package_built(missing[1], direct_module))
                 if root_built and (evidence := _compile_evidence.get()) is not None:
                     evidence["missing_import_root_built"] = True
+                # Source matching and package probes require the original compiler
+                # namespace. Only compact text after removing local paths.
                 if error and not in_body and not root_built and (
-                    MISSING_OBJECT.fullmatch(error[3]) and dependency_object_failure(error, imports, in_body)
+                    missing and dependency_object_failure(error, imports, in_body)
                     or re.fullmatch(r"unknown module prefix '[^']+'", error[3])
                 ):
                     prefix = "verifier dependency missing: "
-                    message = self._compact_compiler_diagnostic(diagnostic[error.start():],
+                    message = self._compact_compiler_diagnostic(redact(diagnostic[error.start():]),
                                                                 limit=MAX_DIAGNOSTIC_CHARS - len(prefix))
                     return [prefix + message], False, usage
                 lean_error = code == 1 and self._has_source_diagnostic(
                     diagnostic, str(cmd[-1]), errors_only=True, before_line=audit_line)
                 exit_message = f"compiler process exited with code {code}"
-                message = self._compact_compiler_diagnostic(diagnostic, fallback_prefix=exit_message + "\n")
+                message = self._compact_compiler_diagnostic(redact(diagnostic), fallback_prefix=exit_message + "\n")
                 return [message or exit_message], lean_error, usage
             if not allow_sorry:
                 output.seek(0)
@@ -1400,7 +1419,7 @@ class Verifier(VerificationChecks):
                     axioms = {item.strip() for item in match[1].split(",")}
                     forbidden = axioms - STANDARD_AXIOMS
                     if forbidden:
-                        return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, usage
+                        return [redact("unapproved axioms: " + ", ".join(sorted(forbidden)))], True, usage
             elif observed is None:
                 output.seek(max(0, output.seek(0, os.SEEK_END) - 8192))
                 lines = output.read().decode(errors="replace").splitlines()
@@ -1524,6 +1543,18 @@ class Verifier(VerificationChecks):
             return
         observed.update(compiler_invoked=True, launcher_invoked=True,
                         compiler_invocation_evidence=evidence)
+
+    @staticmethod
+    def _redact_diagnostic_paths(diagnostic, replacements):
+        """Mask specific worker paths first, including mixed Windows separators."""
+        paths = dict.fromkeys((str(path).rstrip("/\\"), label) for path, label in replacements if path)
+        for raw, label in sorted(paths, key=lambda pair: len(pair[0]), reverse=True):
+            # A filesystem root, drive or UNC share would rewrite unrelated paths.
+            if not ntpath.splitdrive(raw)[1] or not (os.path.isabs(raw) or ntpath.isabs(raw)):
+                continue
+            pattern = re.escape(raw.replace("\\", "/")).replace("/", r"[\\/]")
+            diagnostic = re.sub(pattern, label, diagnostic, flags=re.IGNORECASE)
+        return diagnostic
 
     @staticmethod
     def _read_bounded_output(output, limit=None, *, keep_tail=False):
