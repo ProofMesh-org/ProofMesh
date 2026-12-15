@@ -1,0 +1,244 @@
+//! #507 S3-a: PG16 contract for the report side. The report switch stays off
+//! by default and no-ops; a `posted` verdict becomes idempotent
+//! `problem_pass` ledger events and drains the staged pass; `no_credit`
+//! resolves the batch with zero events; `pending` keeps it; unknown award
+//! UIDs are skipped (never invented); and with the ledger switch off the
+//! whole apply is a no-op so a batch is never resolved without its awards.
+
+use pm_data::{
+    goldbach_report::{apply_report_result, ReportOutcome},
+    problem_pass::load_staging,
+    PgPoolConfig, PgPoolHandle, PgRepositories,
+};
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn test_dsn() -> Option<String> {
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
+
+async fn problem_pass_count(pool: &PgPoolHandle) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM internal_score_events WHERE source='problem_pass'")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap()
+}
+
+async fn problem_pass_balance(pool: &PgPoolHandle, member_id: &str) -> f64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(points), 0)::float8 FROM internal_score_events
+         WHERE source='problem_pass' AND member_id=$1",
+    )
+    .bind(member_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap()
+}
+
+async fn item_confirmed(pool: &PgPoolHandle, receipt_key: &str) -> (bool, f64) {
+    let staging = load_staging(pool).await.unwrap();
+    staging
+        .items
+        .iter()
+        .find(|item| item.receipt_key == receipt_key)
+        .map(|item| (item.confirmed, item.confirmed_points))
+        .unwrap_or((false, -1.))
+}
+
+async fn set_switch(pool: &PgPoolHandle, name: &str, enabled: bool) {
+    sqlx::query(
+        "INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(name)
+    .bind(serde_json::json!({"enabled": enabled}).to_string())
+    .execute(pool.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn postgres_report_contract() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!("pm_report_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 8,
+        acquire_timeout: Duration::from_secs(5),
+        statement_timeout: Some(Duration::from_secs(10)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+
+    let repo = PgRepositories::new(pool.clone());
+    let roster: BTreeMap<String, (u64, String)> = [
+        ("m-a".to_string(), (101, "a".to_string())),
+        ("m-b".to_string(), (102, "b".to_string())),
+    ]
+    .into_iter()
+    .collect();
+    let now = 1_765_756_800.;
+    let posted = || ReportOutcome::Posted {
+        awards: vec![(101, 50_000_000), (102, 50_000_000)],
+    };
+
+    // Ledger on, report switch off; three staged passes awaiting verdicts.
+    set_switch(&pool, "internal_score_ledger", true).await;
+    set_switch(&pool, "goldbach_report_enabled", false).await;
+    let staging_items: Vec<serde_json::Value> = ["S1", "S2", "S3"]
+        .iter()
+        .map(|key| {
+            serde_json::json!({
+                "receipt_key": key,
+                "task_id": format!("L-{key}"),
+                "ratio_vector": {"m-a": 0.5, "m-b": 0.5},
+                "captured_at": 1,
+                "confirmed": false,
+                "confirmed_points": 0,
+            })
+        })
+        .collect();
+    sqlx::query("INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)")
+        .bind("problem_pass_staging")
+        .bind(
+            serde_json::json!({"schema_version": 1, "captured_at": 1, "items": staging_items})
+                .to_string(),
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    // 1. Report switch off: a posted verdict changes nothing.
+    apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+        .await
+        .unwrap();
+    assert_eq!(problem_pass_count(&pool).await, 0);
+    assert!(!item_confirmed(&pool, "S1").await.0);
+
+    // 2. Report switch on: awards land and the staged pass drains.
+    set_switch(&pool, "goldbach_report_enabled", true).await;
+    apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+        .await
+        .unwrap();
+    assert_eq!(problem_pass_count(&pool).await, 2);
+    assert_eq!(problem_pass_balance(&pool, "m-a").await, 50.);
+    assert_eq!(problem_pass_balance(&pool, "m-b").await, 50.);
+    let (confirmed, points) = item_confirmed(&pool, "S1").await;
+    assert!(confirmed);
+    assert_eq!(points, 100.);
+
+    // 3. Replay is idempotent: no second credit.
+    apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+        .await
+        .unwrap();
+    assert_eq!(problem_pass_count(&pool).await, 2);
+
+    // 4. Pending keeps the batch for a later retry.
+    apply_report_result(
+        &pool,
+        &repo,
+        "D1",
+        "S2",
+        &ReportOutcome::Pending,
+        &roster,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(!item_confirmed(&pool, "S2").await.0);
+    assert_eq!(problem_pass_count(&pool).await, 2);
+
+    // 5. No_credit resolves with zero events (revocation, not invention).
+    apply_report_result(
+        &pool,
+        &repo,
+        "D1",
+        "S2",
+        &ReportOutcome::NoCredit,
+        &roster,
+        now,
+    )
+    .await
+    .unwrap();
+    let (confirmed, points) = item_confirmed(&pool, "S2").await;
+    assert!(confirmed);
+    assert_eq!(points, 0.);
+    assert_eq!(problem_pass_count(&pool).await, 2);
+
+    // 6. Unknown award UIDs are skipped; an unstaged submission drains nothing.
+    apply_report_result(
+        &pool,
+        &repo,
+        "D1",
+        "S9",
+        &ReportOutcome::Posted {
+            awards: vec![(999, 5_000_000)],
+        },
+        &roster,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(problem_pass_count(&pool).await, 2);
+
+    // 7. With the ledger switch off the whole apply no-ops (no drain without
+    //    record), and flipping it back on lets the same verdict land once.
+    set_switch(&pool, "internal_score_ledger", false).await;
+    apply_report_result(
+        &pool,
+        &repo,
+        "D1",
+        "S3",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 10_000_000)],
+        },
+        &roster,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(problem_pass_count(&pool).await, 2);
+    assert!(!item_confirmed(&pool, "S3").await.0);
+    set_switch(&pool, "internal_score_ledger", true).await;
+    apply_report_result(
+        &pool,
+        &repo,
+        "D1",
+        "S3",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 10_000_000)],
+        },
+        &roster,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(problem_pass_count(&pool).await, 3);
+    assert_eq!(problem_pass_balance(&pool, "m-a").await, 60.);
+}

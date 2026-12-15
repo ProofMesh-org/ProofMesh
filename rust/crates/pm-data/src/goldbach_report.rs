@@ -1,0 +1,422 @@
+//! #507 S3-a: report-side logic toward the main site, following the #540
+//! contract shape (`docs/INTERFACE_CONTRACT.md` §「Goldbach 贡献分与到账记录」,
+//! historical commit `cd5326b`).
+//!
+//! v1 is the logic layer only: payload building (contribution units of
+//! one-millionth, non-zero shares at least one unit, per-UID ceiling), the
+//! `X-PM-Time` / `X-PM-Signature` HMAC-SHA256 signing scheme, response parsing
+//! (`pending` / `no_credit` / `posted` with per-UID awards) and applying a
+//! `posted` result into the internal ledger (idempotent per
+//! `(desk, submission_id, uid)`), draining the staged pass without inventing
+//! numbers. The HTTPS transport and the heartbeat batch land once the
+//! main-site receiver is confirmed (alignment item 3 of
+//! `tmp/507-s3-interface-plan.md`); this module never opens a socket.
+//!
+//! Amounts are authoritative on the main site: we ship weights, the main site
+//! computes awards and rejects client-specified amounts (contract). A
+//! `posted` award therefore becomes one `problem_pass` ledger event per UID;
+//! `no_credit` resolves the batch with zero events (revocation); `pending`
+//! keeps the batch for a later retry.
+
+use crate::problem_pass::{load_staging, save_staging};
+use crate::score_ledger::{ScoreEventInput, ScoreEventSource, ScoreLedgerRepository};
+use crate::DataError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub const REPORT_SWITCH_KEY: &str = "goldbach_report_enabled";
+pub const DISTRIBUTIONS_PATH: &str = "/api/internal/proofmesh/distributions";
+pub const HEARTBEAT_PATH: &str = "/api/internal/proofmesh/heartbeat";
+/// Contribution unit scale: amounts ship as integers of 1e-6 points.
+pub const UNIT_SCALE: f64 = 1_000_000.;
+const HMAC_BLOCK: usize = 64;
+
+/// One member row of a distributions payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DistributionMember {
+    pub uid: u64,
+    pub login: String,
+    /// Share of the batch in contribution units (1e-6 points).
+    pub weight: u64,
+}
+
+/// A `/api/internal/proofmesh/distributions` request body.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DistributionPayload {
+    pub desk: String,
+    pub gap: String,
+    pub submission_id: String,
+    pub run_id: u64,
+    pub version: u64,
+    /// Batch total in contribution units; equals the sum of member weights
+    /// (per-UID ceiling may exceed `total_points × 1e6` by under one unit per
+    /// member; the main site stays authoritative on final amounts).
+    pub total: u64,
+    pub members: Vec<DistributionMember>,
+}
+
+/// member_id -> (GitHub uid, login). Members missing from the roster are
+/// unbound: they contribute to the denominator in later refinements and are
+/// omitted from v1 members (never invented).
+pub type Roster = BTreeMap<String, (u64, String)>;
+
+/// The batch identity of one distributions request (contract fields).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchIdentity {
+    pub desk: String,
+    pub gap: String,
+    pub submission_id: String,
+    pub run_id: u64,
+    pub version: u64,
+}
+
+/// Build the distributions payload from a frozen share vector. Invalid or
+/// non-positive totals yield an empty member list; zero shares are dropped;
+/// positive shares round up to whole units with a floor of one.
+pub fn build_distribution_payload(
+    identity: &BatchIdentity,
+    total_points: f64,
+    shares: &BTreeMap<String, f64>,
+    roster: &Roster,
+) -> DistributionPayload {
+    let mut members: Vec<DistributionMember> = Vec::new();
+    let total: u64 = if total_points.is_finite() && total_points > 0. {
+        let total_units = (total_points * UNIT_SCALE).ceil() as u64;
+        for (member_id, share) in shares {
+            if !share.is_finite() || *share <= 0. {
+                continue;
+            }
+            let Some((uid, login)) = roster.get(member_id) else {
+                continue;
+            };
+            let units = (((*share * total_units as f64).ceil()) as u64).max(1);
+            members.push(DistributionMember {
+                uid: *uid,
+                login: login.clone(),
+                weight: units,
+            });
+        }
+        members.sort_by_key(|member| member.uid);
+        members.iter().map(|member| member.weight).sum()
+    } else {
+        0
+    };
+    DistributionPayload {
+        desk: identity.desk.clone(),
+        gap: identity.gap.clone(),
+        submission_id: identity.submission_id.clone(),
+        run_id: identity.run_id,
+        version: identity.version,
+        total,
+        members,
+    }
+}
+
+/// HMAC-SHA256 over the contract message (`method\npath\ntime\nbody`),
+/// hand-rolled on `sha2` (ipad/opad construction) to keep the dependency set
+/// closed for `--locked` builds. Known-answer tested against RFC 4231.
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let mut key_bytes: Vec<u8> = if key.len() > HMAC_BLOCK {
+        Sha256::digest(key).to_vec()
+    } else {
+        key.to_vec()
+    };
+    key_bytes.resize(HMAC_BLOCK, 0);
+    let inner_key: Vec<u8> = key_bytes.iter().map(|byte| byte ^ 0x36).collect();
+    let outer_key: Vec<u8> = key_bytes.iter().map(|byte| byte ^ 0x5c).collect();
+    let mut inner = Sha256::new();
+    inner.update(&inner_key);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(&outer_key);
+    outer.update(inner_hash);
+    outer
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `X-PM-Time` and `X-PM-Signature` header values for one request body.
+pub fn sign_headers(
+    secret: &[u8],
+    method: &str,
+    path: &str,
+    unix_time: u64,
+    body: &str,
+) -> (String, String) {
+    let message = format!("{method}\n{path}\n{unix_time}\n{body}");
+    (
+        unix_time.to_string(),
+        hmac_sha256_hex(secret, message.as_bytes()),
+    )
+}
+
+/// The main site's verdict for one distributions batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportOutcome {
+    /// Unsettled: retry later, keep the batch.
+    Pending,
+    /// Explicit revocation: resolve the batch with zero events.
+    NoCredit,
+    /// Settled: per-UID awards in contribution units.
+    Posted { awards: Vec<(u64, u64)> },
+}
+
+/// Parse a distributions response body. Anything missing, unknown or
+/// non-integer is a decode error, never a silent zero.
+pub fn parse_report_response(body: &Value) -> Result<ReportOutcome, DataError> {
+    let status = body
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DataError::Decode("missing report status".into()))?;
+    match status {
+        "pending" => Ok(ReportOutcome::Pending),
+        "no_credit" => Ok(ReportOutcome::NoCredit),
+        "posted" => {
+            let awards = body
+                .get("awards")
+                .and_then(Value::as_array)
+                .ok_or_else(|| DataError::Decode("posted without awards".into()))?;
+            let mut parsed = Vec::with_capacity(awards.len());
+            for award in awards {
+                let uid = award
+                    .get("uid")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| DataError::Decode("award without uid".into()))?;
+                let points = award
+                    .get("points")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| DataError::Decode("award without integer points".into()))?;
+                parsed.push((uid, points));
+            }
+            Ok(ReportOutcome::Posted { awards: parsed })
+        }
+        other => Err(DataError::Decode(format!("unknown report status {other}"))),
+    }
+}
+
+/// Parse the report switch document; anything missing or malformed stays off.
+pub fn parse_report_switch(value: &str) -> bool {
+    serde_json::from_str::<Value>(value)
+        .ok()
+        .and_then(|doc| doc.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+pub async fn report_enabled(pool: &crate::PgPoolHandle) -> Result<bool, DataError> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(REPORT_SWITCH_KEY)
+            .fetch_optional(pool.pool())
+            .await?;
+    Ok(row.as_deref().map(parse_report_switch).unwrap_or(false))
+}
+
+/// Apply one distributions verdict: `posted` appends one `problem_pass`
+/// event per known award UID (idempotency key `(desk, submission_id, uid)`)
+/// and drains the staged pass; `no_credit` drains with zero events; `pending`
+/// changes nothing. Requires both the report switch and the ledger switch:
+/// with the ledger off the whole apply is a no-op, so a batch is never
+/// resolved without its awards being recorded.
+pub async fn apply_report_result(
+    pool: &crate::PgPoolHandle,
+    ledger: &dyn ScoreLedgerRepository,
+    desk: &str,
+    submission_id: &str,
+    outcome: &ReportOutcome,
+    roster: &Roster,
+    now: f64,
+) -> Result<(), DataError> {
+    if !now.is_finite() || now < 0. {
+        return Err(DataError::Query("invalid report time".into()));
+    }
+    if !report_enabled(pool).await? || !ledger.score_ledger_enabled().await? {
+        return Ok(());
+    }
+    let mut drained_points = 0f64;
+    let mut resolved = false;
+    if let ReportOutcome::Posted { awards } = outcome {
+        let mut by_uid: BTreeMap<u64, String> = BTreeMap::new();
+        for (member_id, (uid, _login)) in roster {
+            by_uid.insert(*uid, member_id.clone());
+        }
+        for (uid, units) in awards {
+            let Some(member_id) = by_uid.get(uid) else {
+                continue;
+            };
+            let points = *units as f64 / UNIT_SCALE;
+            ledger
+                .append_score_event(&ScoreEventInput {
+                    source: ScoreEventSource::ProblemPass,
+                    member_id: member_id.clone(),
+                    subject: format!("{desk}:{submission_id}"),
+                    points,
+                    ratio_snapshot: None,
+                    reversal_of: None,
+                    idempotency_key: Some(format!("{desk}:{submission_id}:report:{uid}")),
+                    created_at: now,
+                })
+                .await?;
+            drained_points += points;
+        }
+        resolved = true;
+    } else if matches!(outcome, ReportOutcome::NoCredit) {
+        resolved = true;
+    }
+    if !resolved {
+        return Ok(());
+    }
+    let mut staging = load_staging(pool).await?;
+    if let Some(item) = staging
+        .items
+        .iter_mut()
+        .find(|item| item.receipt_key == submission_id)
+    {
+        item.confirmed = true;
+        item.confirmed_points = drained_points;
+        save_staging(pool, &staging).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SAMPLE_BODY: &str = "{\"desk\":\"D1\",\"gap\":\"G1\",\"submission_id\":\"S1\",\"run_id\":7,\"version\":1,\"total\":3,\"members\":[{\"uid\":101,\"login\":\"a\",\"weight\":2},{\"uid\":102,\"login\":\"b\",\"weight\":1}]}";
+
+    #[test]
+    fn hmac_matches_known_answers() {
+        // RFC 4231 cases 1 and 2, plus the signing-scheme sample; expected
+        // values generated with Python's stdlib hmac (independent impl).
+        assert_eq!(
+            hmac_sha256_hex(&[0x0b; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        let (time, signature) = sign_headers(
+            b"secret",
+            "POST",
+            DISTRIBUTIONS_PATH,
+            1_765_756_800,
+            SAMPLE_BODY,
+        );
+        assert_eq!(time, "1765756800");
+        assert_eq!(
+            signature,
+            "ffa080c209b7f114d788e1011e30a988fb67b147a626c1ae550a2da8e00657dc"
+        );
+    }
+
+    #[test]
+    fn hmac_handles_long_keys() {
+        // Keys longer than the block size are hashed first (standard HMAC).
+        let long_key = vec![0xa5; 200];
+        assert_eq!(
+            hmac_sha256_hex(&long_key, b"message"),
+            hmac_sha256_hex(Sha256::digest(long_key.clone()).as_slice(), b"message")
+        );
+    }
+
+    #[test]
+    fn payload_units_round_up_with_floor_of_one() {
+        let roster: Roster = [("m-a".to_string(), (101, "a".to_string()))]
+            .into_iter()
+            .collect();
+        let shares: BTreeMap<String, f64> = [("m-a".to_string(), 0.5), ("m-b".to_string(), 0.5)]
+            .into_iter()
+            .collect();
+        let identity = BatchIdentity {
+            desk: "D1".to_string(),
+            gap: "G1".to_string(),
+            submission_id: "S1".to_string(),
+            run_id: 7,
+            version: 1,
+        };
+        let payload = build_distribution_payload(&identity, 10.0, &shares, &roster);
+        // m-b is unbound: omitted from members, never invented.
+        assert_eq!(payload.members.len(), 1);
+        assert_eq!(payload.members[0].uid, 101);
+        assert_eq!(payload.members[0].weight, 5_000_000);
+        assert_eq!(payload.total, 5_000_000);
+
+        let tiny: BTreeMap<String, f64> = [
+            ("m-a".to_string(), 0.000_000_01),
+            ("m-b".to_string(), 0.999_999_99),
+        ]
+        .into_iter()
+        .collect();
+        let payload = build_distribution_payload(&identity, 1.0, &tiny, &roster);
+        assert_eq!(payload.members[0].weight, 1); // non-zero share: at least one unit
+        assert_eq!(payload.members[0].uid, 101);
+    }
+
+    #[test]
+    fn payload_drops_invalid_totals_and_zero_shares() {
+        let roster: Roster = BTreeMap::new();
+        let shares: BTreeMap<String, f64> =
+            [("m-a".to_string(), 0.0), ("m-b".to_string(), f64::NAN)]
+                .into_iter()
+                .collect();
+        let identity = BatchIdentity {
+            desk: "D".to_string(),
+            gap: "G".to_string(),
+            submission_id: "S".to_string(),
+            run_id: 0,
+            version: 0,
+        };
+        assert!(
+            build_distribution_payload(&identity, 10.0, &shares, &roster)
+                .members
+                .is_empty()
+        );
+        assert!(
+            build_distribution_payload(&identity, -1.0, &shares, &roster)
+                .members
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn response_parses_the_three_verdicts() {
+        assert_eq!(
+            parse_report_response(&json!({"status": "pending"})).unwrap(),
+            ReportOutcome::Pending
+        );
+        assert_eq!(
+            parse_report_response(&json!({"status": "no_credit"})).unwrap(),
+            ReportOutcome::NoCredit
+        );
+        assert_eq!(
+            parse_report_response(
+                &json!({"status": "posted", "awards": [{"uid": 101, "points": 5}]})
+            )
+            .unwrap(),
+            ReportOutcome::Posted {
+                awards: vec![(101, 5)]
+            }
+        );
+        assert!(parse_report_response(&json!({"status": "weird"})).is_err());
+        assert!(parse_report_response(&json!({"status": "posted"})).is_err());
+        assert!(
+            parse_report_response(&json!({"status": "posted", "awards": [{"points": 5}]})).is_err()
+        );
+        assert!(parse_report_response(&json!({})).is_err());
+    }
+
+    #[test]
+    fn report_switch_stays_off_by_default() {
+        assert!(!parse_report_switch("{}"));
+        assert!(!parse_report_switch("not json"));
+        assert!(!parse_report_switch("{\"enabled\": \"yes\"}"));
+        assert!(parse_report_switch("{\"enabled\": true}"));
+    }
+}
