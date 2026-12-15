@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 
 pub const STAGING_KEY: &str = "problem_pass_staging";
 pub const HOOK_SWITCH_KEY: &str = "problem_pass_hook_enabled";
-const STAGING_SCHEMA_VERSION: u64 = 1;
+const STAGING_SCHEMA_VERSION: u64 = 2;
 const OUTBOX_KEY: &str = "goldbach_outbox";
 const ACCEPTED_STATE: &str = "REMOTE_ACCEPTED";
 /// `(source, member_id, subject, points, ratio_snapshot)` read back to verify a
@@ -35,7 +35,7 @@ const ACCEPTED_STATE: &str = "REMOTE_ACCEPTED";
 type SettleRow = (String, String, String, f64, Option<f64>);
 
 /// One captured pass: the split weights frozen at capture instant.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StagedProblemPass {
     /// Idempotency anchor: the official submission_id (outbox entry idempotency
     /// key or map key in legacy v1 docs).
@@ -61,6 +61,21 @@ pub struct StagedProblemPass {
     /// list for `no_credit`; absent in older documents.
     #[serde(default)]
     pub confirmed_awards: Option<Vec<(u64, f64)>>,
+    // --- transport (S2 v2) optional payload fields; absent in v1 staging docs ---
+    #[serde(default)]
+    pub gap: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<u64>,
+    #[serde(default)]
+    pub version: Option<u64>,
+    #[serde(default)]
+    pub total_points: Option<f64>,
+    #[serde(default)]
+    pub reported: bool,
+    #[serde(default)]
+    pub report_attempts: u32,
+    #[serde(default)]
+    pub report_stuck: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,13 +156,19 @@ pub fn ratio_vector(balances: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
         .collect()
 }
 
-/// One officially accepted batch observed on the outbox.
+/// One officially accepted batch observed on the outbox, plus the optional
+/// distributions payload fields the accepted evidence carried; missing fields
+/// stay `None` and keep the item out of the transport queue (never invented).
 #[derive(Clone, Debug, Default)]
 pub struct AcceptedPass {
     /// Official submission id (never the local outbox idempotency key).
     pub receipt_key: String,
     pub task_id: String,
     pub desk: Option<String>,
+    pub gap: Option<String>,
+    pub run_id: Option<u64>,
+    pub version: Option<u64>,
+    pub total_points: Option<f64>,
 }
 
 /// Diff accepted receipts against already-staged `(desk, receipt_key)` pairs;
@@ -183,6 +204,13 @@ pub fn stage_new_passes(
             confirmed_points: 0.,
             confirmed_verdict: None,
             confirmed_awards: None,
+            gap: pass.gap.clone(),
+            run_id: pass.run_id,
+            version: pass.version,
+            total_points: pass.total_points,
+            reported: false,
+            report_attempts: 0,
+            report_stuck: false,
         });
     }
     out
@@ -357,18 +385,24 @@ pub async fn capture_problem_passes(
                 continue;
             };
             let task_id = entry["task_id"].as_str().unwrap_or_default().to_string();
-            if task_id.is_empty() {
-                continue;
-            }
-            if let Some(gap) = accepted_doc["gap"].as_str() {
-                if gap != task_id {
-                    continue;
-                }
-            }
             accepted.push(AcceptedPass {
                 receipt_key: submission_id.to_string(),
                 task_id,
                 desk: Some(desk.to_string()),
+                gap: accepted_doc["gap"]
+                    .as_str()
+                    .or_else(|| entry["gap"].as_str())
+                    .map(str::to_string),
+                run_id: entry["run_id"]
+                    .as_u64()
+                    .or_else(|| accepted_doc["run_id"].as_u64()),
+                version: entry["version"]
+                    .as_u64()
+                    .or_else(|| accepted_doc["version"].as_u64()),
+                total_points: entry["total"]
+                    .as_f64()
+                    .or_else(|| entry["score"].as_f64())
+                    .or_else(|| accepted_doc["total"].as_f64()),
             });
         }
     }
@@ -575,6 +609,42 @@ pub async fn confirm_problem_pass(
     Ok(appended)
 }
 
+/// member_id -> (github uid, login) for the cluster roster; members without a
+/// github_members row are unbound and stay out of the distributions members
+/// list (#540: unbound members remain in the denominator for later backfill).
+pub async fn cluster_roster(
+    pool: &crate::PgPoolHandle,
+    member_ids: &[String],
+) -> Result<BTreeMap<String, (u64, String)>, DataError> {
+    if member_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT member_id, github_id, login FROM github_members WHERE member_id = ANY($1)",
+    )
+    .bind(member_ids)
+    .fetch_all(pool.pool())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(member_id, github_id, login)| (member_id, (github_id as u64, login)))
+        .collect())
+}
+
+/// A staged item is transportable once it carries every distributions field,
+/// has not been reported yet, is not stuck, and has not been confirmed into
+/// the ledger already.
+pub fn reportable(item: &StagedProblemPass) -> bool {
+    !item.reported
+        && !item.report_stuck
+        && !item.confirmed
+        && item.desk.is_some()
+        && item.gap.is_some()
+        && item.run_id.is_some()
+        && item.version.is_some()
+        && item.total_points.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,8 +690,7 @@ mod tests {
                 captured_at: 10.,
                 confirmed: false,
                 confirmed_points: 0.,
-                confirmed_verdict: None,
-                confirmed_awards: None,
+                ..Default::default()
             }],
         };
         let staged = stage_new_passes(
@@ -630,17 +699,12 @@ mod tests {
                 AcceptedPass {
                     receipt_key: "old".to_string(),
                     task_id: "L-old".into(),
-                    desk: Some("D".into()),
+                    ..Default::default()
                 },
                 AcceptedPass {
                     receipt_key: "new".to_string(),
                     task_id: "L-new".into(),
-                    desk: Some("D".into()),
-                },
-                AcceptedPass {
-                    receipt_key: "new".to_string(),
-                    task_id: "L-new".into(),
-                    desk: Some("D".into()),
+                    ..Default::default()
                 },
             ],
             &balances(),
@@ -661,8 +725,7 @@ mod tests {
             captured_at: 10.,
             confirmed: false,
             confirmed_points: 0.,
-            confirmed_verdict: None,
-            confirmed_awards: None,
+            ..Default::default()
         };
         let splits = expand_confirmation(&item, 100.);
         assert_eq!(splits.len(), 2);
@@ -691,8 +754,7 @@ mod tests {
                 captured_at: 10.,
                 confirmed: true,
                 confirmed_points: 100.,
-                confirmed_verdict: None,
-                confirmed_awards: None,
+                ..Default::default()
             }],
         };
         let back = ProblemPassStaging::read(&staging.to_value()).unwrap();
@@ -705,5 +767,59 @@ mod tests {
             "schema_version": 2, "captured_at": 0., "items": []
         }))
         .is_none());
+    }
+
+    #[test]
+    fn v1_staging_docs_parse_with_transport_defaults() {
+        let doc = serde_json::json!({
+            "schema_version": 1,
+            "captured_at": 1.0,
+            "items": [{
+                "receipt_key": "r1",
+                "task_id": "t1",
+                "ratio_vector": {"m-a": 0.5, "m-b": 0.5},
+                "captured_at": 1.0,
+                "confirmed": false,
+                "confirmed_points": 0.0
+            }]
+        });
+        let staging = ProblemPassStaging::read(&doc).expect("v1 doc parses");
+        let item = &staging.items[0];
+        assert_eq!(item.desk, None);
+        assert_eq!(item.run_id, None);
+        assert!(!item.reported);
+        assert_eq!(item.report_attempts, 0);
+        assert!(!reportable(item));
+    }
+
+    #[test]
+    fn reportable_needs_every_payload_field() {
+        let mut item = StagedProblemPass {
+            receipt_key: "r1".into(),
+            task_id: "t1".into(),
+            ratio_vector: BTreeMap::new(),
+            captured_at: 1.0,
+            confirmed: false,
+            confirmed_points: 0.0,
+            confirmed_verdict: None,
+            confirmed_awards: None,
+            desk: Some("D".into()),
+            gap: Some("L-g".into()),
+            run_id: Some(7),
+            version: Some(1),
+            total_points: Some(100.0),
+            reported: false,
+            report_attempts: 0,
+            report_stuck: false,
+        };
+        assert!(reportable(&item));
+        item.run_id = None;
+        assert!(!reportable(&item));
+        item.run_id = Some(7);
+        item.reported = true;
+        assert!(!reportable(&item));
+        item.reported = false;
+        item.confirmed = true;
+        assert!(!reportable(&item));
     }
 }
