@@ -1726,16 +1726,27 @@ pub(crate) async fn build_with_github(
                 Some(pool.clone()),
             ));
             let (queue_wakeup, background) = if config.background_tasks {
-                let (wakeup_tx, _) = broadcast::channel::<()>(64);
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                let notifier_handle = spawn_queue_notifier_loop(
-                    pool.clone(),
-                    channel,
-                    config.queue_poll_interval,
-                    wakeup_tx.clone(),
-                    host_telemetry.clone(),
-                    shutdown_rx.clone(),
-                );
+                let mut handles = Vec::new();
+                // LISTEN pins a connection until shutdown. A single-slot pool
+                // must remain available for requests and timer-driven sweeps.
+                let queue_wakeup = if config.pg_max_connections > 1 {
+                    let (wakeup_tx, _) = broadcast::channel::<()>(64);
+                    handles.push(spawn_queue_notifier_loop(
+                        pool.clone(),
+                        channel,
+                        config.queue_poll_interval,
+                        wakeup_tx.clone(),
+                        host_telemetry.clone(),
+                        shutdown_rx.clone(),
+                    ));
+                    Some(wakeup_tx)
+                } else {
+                    tracing::warn!(
+                        "one PostgreSQL connection configured; using queue polling without LISTEN"
+                    );
+                    None
+                };
                 #[cfg(unix)]
                 let consumer = event_archive.map(|sink| {
                     let db = pool.clone();
@@ -1758,11 +1769,10 @@ pub(crate) async fn build_with_github(
                 let reclaimer_handle = spawn_reclaimer_loop(
                     repositories.clone(),
                     config.reclaim_interval,
-                    Some(wakeup_tx.subscribe()),
                     host_telemetry.clone(),
                     shutdown_rx.clone(),
                 );
-                let mut handles = vec![notifier_handle, reclaimer_handle];
+                handles.push(reclaimer_handle);
                 if let Some(interval) = config.patrol_interval {
                     tracing::info!(
                         interval_secs = interval.as_secs(),
@@ -1825,7 +1835,7 @@ pub(crate) async fn build_with_github(
                 }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
-                (Some(wakeup_tx), BackgroundTasks::new(shutdown_tx, handles))
+                (queue_wakeup, BackgroundTasks::new(shutdown_tx, handles))
             } else {
                 if let Some(interval) = config.patrol_interval {
                     tracing::warn!(

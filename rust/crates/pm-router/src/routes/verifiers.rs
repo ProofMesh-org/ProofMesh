@@ -234,7 +234,21 @@ async fn wait_for_queue_wakeup(
     remaining: Duration,
 ) {
     if let Some(rx) = wakeup.as_mut() {
-        let _ = tokio::time::timeout(remaining.min(Duration::from_secs(1)), rx.recv()).await;
+        let started = tokio::time::Instant::now();
+        match tokio::time::timeout(remaining.min(Duration::from_secs(1)), rx.recv()).await {
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                // A closed receiver will never block again. Fall back to timed
+                // polling for this long poll, respecting its original deadline.
+                *wakeup = None;
+                let delay = remaining.min(Duration::from_millis(250));
+                tokio::time::sleep_until(started + delay).await;
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                // The next claim reads current DB state, so one wake is enough.
+                *rx = rx.resubscribe();
+            }
+            Ok(Ok(())) | Err(_) => {}
+        }
     } else {
         tokio::time::sleep(remaining.min(Duration::from_millis(250))).await;
     }
@@ -976,6 +990,56 @@ async fn list_health_events_inner(state: AppState, request: Request) -> Result<R
         .await?;
     let wire: Vec<Value> = events.iter().map(health_event_wire_json).collect();
     Ok(json_response(&json!({ "events": wire })))
+}
+
+#[cfg(test)]
+mod wakeup_tests {
+    use super::wait_for_queue_wakeup;
+    use std::time::Duration;
+    use tokio::sync::broadcast;
+
+    #[tokio::test]
+    async fn closed_queue_receiver_uses_bounded_poll_delay() {
+        let (tx, rx) = broadcast::channel(1);
+        let mut wakeup = Some(rx);
+        drop(tx);
+        let delay = Duration::from_millis(15);
+        let start = tokio::time::Instant::now();
+        wait_for_queue_wakeup(&mut wakeup, delay).await;
+        assert!(wakeup.is_none());
+        assert!(start.elapsed() >= delay);
+    }
+
+    #[tokio::test]
+    async fn silent_listener_during_reconnect_allows_timed_claims_and_later_wakes() {
+        let (tx, rx) = broadcast::channel(1);
+        let mut wakeup = Some(rx);
+        let delay = Duration::from_millis(15);
+        let start = tokio::time::Instant::now();
+        wait_for_queue_wakeup(&mut wakeup, delay).await;
+        assert!(start.elapsed() >= delay);
+        tx.send(()).unwrap();
+        wait_for_queue_wakeup(&mut wakeup, Duration::from_secs(1)).await;
+        assert!(matches!(
+            wakeup.as_mut().unwrap().try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn lagged_receiver_coalesces_the_backlog_but_keeps_new_events() {
+        let (tx, rx) = broadcast::channel(1);
+        let mut wakeup = Some(rx);
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        wait_for_queue_wakeup(&mut wakeup, Duration::from_secs(1)).await;
+        assert!(matches!(
+            wakeup.as_mut().unwrap().try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        tx.send(()).unwrap();
+        assert!(wakeup.as_mut().unwrap().try_recv().is_ok());
+    }
 }
 
 #[cfg(test)]

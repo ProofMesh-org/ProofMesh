@@ -51,6 +51,9 @@ impl PgQueueNotifier {
     ) -> Result<Self, DataError> {
         let channel = channel.into();
         let mut listener = PgListener::connect_with(pool.pool()).await?;
+        // A short fallback timeout must never cancel a pool acquire or LISTEN.
+        // Surface disconnects to the Host, which reconnects outside the poll budget.
+        listener.eager_reconnect(false);
         listener.listen(&channel).await?;
         Ok(Self {
             pool: pool.clone(),
@@ -74,13 +77,15 @@ impl PgQueueNotifier {
         Ok(())
     }
 
-    /// Wait for the next notification or return `Ok(None)` when the fallback timeout elapses.
+    /// Returns `Ok(None)` only for a quiet interval. On error, drop this listener
+    /// and reconnect with backoff instead of reusing the disconnected session.
     pub async fn wait_for_event(&mut self) -> Result<Option<QueueEvent>, DataError> {
-        match tokio::time::timeout(self.fallback_poll, self.listener.recv()).await {
-            Ok(Ok(notification)) => Ok(Some(QueueEvent {
+        match tokio::time::timeout(self.fallback_poll, self.listener.try_recv()).await {
+            Ok(Ok(Some(notification))) => Ok(Some(QueueEvent {
                 channel: notification.channel().to_string(),
                 payload: notification.payload().to_string(),
             })),
+            Ok(Ok(None)) => Err(DataError::Unavailable("queue listener disconnected".into())),
             Ok(Err(err)) => Err(err.into()),
             Err(_) => Ok(None),
         }

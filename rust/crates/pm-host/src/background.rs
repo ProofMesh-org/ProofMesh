@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use pm_data::goldbach_sync::scan::{claim_goldbach_sync_scan, DiscoveryRepository, ScanAdmission};
-use pm_data::{LeaseReclaimer, PatrolRepository, PgPoolHandle, PgQueueNotifier};
+use pm_data::{DataError, LeaseReclaimer, PatrolRepository, PgPoolHandle, PgQueueNotifier};
 use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
-use pm_domain::{HostRuntimeMetrics, ReclaimReport};
+use pm_domain::{HostRuntimeMetrics, QueueEvent, ReclaimReport};
 #[cfg(unix)]
 use pm_host::host_sync::Reader;
 use pm_router::{now_seconds, RouterTelemetry};
@@ -144,7 +144,6 @@ impl BackgroundTasks {
 pub fn spawn_reclaimer_loop<R>(
     repo: R,
     interval: Duration,
-    mut wakeup_rx: Option<broadcast::Receiver<()>>,
     telemetry: Arc<HostTelemetry>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()>
@@ -155,29 +154,23 @@ where
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-        let mut last_sweep_at: Option<Instant> = None;
-
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            let trigger = tokio::select! {
-                _ = shutdown_rx.changed() => None,
-                _ = ticker.tick() => Some("timer"),
-                _ = wait_optional_wakeup(&mut wakeup_rx) => Some("notify"),
-            };
-            let Some(trigger) = trigger else {
-                break;
-            };
+            // Queue events (including our own "reclaimed") only wake claimers.
+            // The configured sweep cadence is independent of queue traffic.
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = ticker.tick() => {}
+            }
             if *shutdown_rx.borrow() {
                 break;
             }
-            let since_last_ms = last_sweep_at.map(|t| t.elapsed().as_secs_f64() * 1000.0);
             let sweep_started = Instant::now();
             match repo.reclaim_if_leader(now_seconds()).await {
                 Ok(report) => {
                     let elapsed_ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
-                    last_sweep_at = Some(Instant::now());
                     telemetry.record_reclaim(&report);
                     if report.total_reclaimed() > 0 {
                         tracing::info!(
@@ -191,18 +184,14 @@ where
                         );
                     }
                     if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                        let min_expected_ms = (interval.as_secs_f64() * 1000.0) * 0.4;
-                        let storm = trigger == "notify"
-                            && since_last_ms.is_some_and(|gap| gap < min_expected_ms);
                         let ev = CheckpointEvent::new("background", "pg_sre", "reclaim.sweep.done")
                             .outcome(CheckpointOutcome::Ok)
                             .elapsed_ms(elapsed_ms)
-                            .anomaly_if(storm, "reclaim_storm")
                             .anomaly_if(
                                 report.expired_verification_jobs > 0,
                                 "vjob_expired_null_result",
                             )
-                            .detail_kv("trigger", serde_json::json!(trigger))
+                            .detail_kv("trigger", serde_json::json!("timer"))
                             .detail_kv("acquired_lock", serde_json::json!(report.acquired_lock))
                             .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes))
                             .detail_kv(
@@ -236,7 +225,7 @@ where
                             .outcome(CheckpointOutcome::Error)
                             .elapsed_ms(elapsed_ms)
                             .error_code(Some(error.to_string()))
-                            .detail_kv("trigger", serde_json::json!(trigger));
+                            .detail_kv("trigger", serde_json::json!("timer"));
                         tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
                     }
                 }
@@ -676,20 +665,6 @@ pub fn spawn_task_breaker_loop(
     })
 }
 
-async fn wait_optional_wakeup(rx: &mut Option<broadcast::Receiver<()>>) {
-    match rx.as_mut() {
-        Some(receiver) => loop {
-            match receiver.recv().await {
-                Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => return,
-                Err(broadcast::error::RecvError::Closed) => {
-                    std::future::pending::<()>().await;
-                }
-            }
-        },
-        None => std::future::pending::<()>().await,
-    }
-}
-
 /// Spawns the PostgreSQL `LISTEN/NOTIFY` queue wakeup listener with bounded
 /// reconnect backoff and clean shutdown.
 pub fn spawn_queue_notifier_loop(
@@ -698,105 +673,124 @@ pub fn spawn_queue_notifier_loop(
     fallback_poll: Duration,
     wakeup_tx: broadcast::Sender<()>,
     telemetry: Arc<HostTelemetry>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut backoff = NOTIFY_RECONNECT_MIN;
+        run_queue_notifier(
+            &channel,
+            || PgQueueNotifier::connect(&pool, channel.clone(), fallback_poll),
+            wakeup_tx,
+            telemetry,
+            shutdown_rx,
+        )
+        .await;
+    })
+}
 
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            let connected = tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                res = PgQueueNotifier::connect(&pool, channel.clone(), fallback_poll) => res,
-            };
-            let mut notifier = match connected {
-                Ok(notifier) => {
+trait QueueListener: Send {
+    fn receive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<QueueEvent>, DataError>> + Send;
+}
+
+impl QueueListener for PgQueueNotifier {
+    async fn receive(&mut self) -> Result<Option<QueueEvent>, DataError> {
+        self.wait_for_event().await
+    }
+}
+
+async fn run_queue_notifier<
+    L: QueueListener,
+    F: std::future::Future<Output = Result<L, DataError>>,
+>(
+    channel: &str,
+    mut connect: impl FnMut() -> F,
+    wakeup_tx: broadcast::Sender<()>,
+    telemetry: Arc<HostTelemetry>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut backoff = NOTIFY_RECONNECT_MIN;
+    'listen: while !*shutdown_rx.borrow() {
+        let connected = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            res = connect() => res,
+        };
+        match connected {
+            Err(error) => tracing::warn!(
+                channel, error = %error, retry_ms = backoff.as_millis() as u64,
+                "queue LISTEN/NOTIFY connect failed; retrying"
+            ),
+            Ok(mut notifier) => {
+                tracing::info!(channel, "queue LISTEN/NOTIFY connected");
+                loop {
+                    let wait_started = Instant::now();
+                    let next = tokio::select! {
+                        _ = shutdown_rx.changed() => break 'listen,
+                        res = notifier.receive() => res,
+                    };
+                    let wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
+                    match next {
+                        Ok(Some(event)) => {
+                            telemetry.record_notify_event();
+                            tracing::debug!(
+                                channel = %event.channel, payload = %event.payload,
+                                "queue notification received"
+                            );
+                            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                                let prefix = event.payload.split(':').next().unwrap_or("");
+                                let ev = CheckpointEvent::new(
+                                    "background",
+                                    "pg_sre",
+                                    "notify.loop.event",
+                                )
+                                .outcome(CheckpointOutcome::Ok)
+                                .elapsed_ms(wait_ms)
+                                .detail_kv("kind", serde_json::json!("event"))
+                                .detail_kv("channel", serde_json::json!(event.channel))
+                                .detail_kv("payload_prefix", serde_json::json!(prefix));
+                                tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                            }
+                        }
+                        Ok(None) => {} // healthy, quiet fallback poll
+                        Err(error) => {
+                            tracing::warn!(
+                                channel, error = %error, retry_ms = backoff.as_millis() as u64,
+                                "queue LISTEN/NOTIFY stream interrupted; reconnecting"
+                            );
+                            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                                let ev = CheckpointEvent::new(
+                                    "background",
+                                    "pg_sre",
+                                    "notify.loop.event",
+                                )
+                                .outcome(CheckpointOutcome::Error)
+                                .elapsed_ms(wait_ms)
+                                .error_code(Some(error.to_string()))
+                                .anomaly("notify_reconnect_loop")
+                                .detail_kv("kind", serde_json::json!("err"))
+                                .detail_kv("channel", serde_json::json!(channel));
+                                tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                            }
+                            break;
+                        }
+                    }
+                    // Connecting alone does not prove the stream is healthy.
                     backoff = NOTIFY_RECONNECT_MIN;
-                    tracing::info!(channel = %notifier.channel(), "queue LISTEN/NOTIFY connected");
-                    notifier
-                }
-                Err(error) => {
-                    telemetry.record_notify_reconnect();
-                    tracing::warn!(
-                        channel = %channel,
-                        error = %error,
-                        retry_ms = backoff.as_millis() as u64,
-                        "queue LISTEN/NOTIFY connect failed; retrying"
-                    );
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                    backoff = (backoff * 2).min(NOTIFY_RECONNECT_MAX);
-                    continue;
-                }
-            };
-
-            loop {
-                if *shutdown_rx.borrow() {
-                    tracing::info!("queue LISTEN/NOTIFY listener stopped");
-                    return;
-                }
-                let wait_started = Instant::now();
-                let next = tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        tracing::info!("queue LISTEN/NOTIFY listener stopped");
-                        return;
-                    }
-                    res = notifier.wait_for_event() => res,
-                };
-                let wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
-                match next {
-                    Ok(Some(event)) => {
-                        telemetry.record_notify_event();
-                        tracing::debug!(
-                            channel = %event.channel,
-                            payload = %event.payload,
-                            "queue notification received"
-                        );
-                        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                            let prefix = event.payload.split(':').next().unwrap_or("");
-                            let ev =
-                                CheckpointEvent::new("background", "pg_sre", "notify.loop.event")
-                                    .outcome(CheckpointOutcome::Ok)
-                                    .elapsed_ms(wait_ms)
-                                    .detail_kv("kind", serde_json::json!("event"))
-                                    .detail_kv("channel", serde_json::json!(event.channel))
-                                    .detail_kv("payload_prefix", serde_json::json!(prefix));
-                            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
-                        }
-                        let _ = wakeup_tx.send(());
-                    }
-                    Ok(None) => {
-                        let _ = wakeup_tx.send(());
-                    }
-                    Err(error) => {
-                        telemetry.record_notify_reconnect();
-                        tracing::warn!(
-                            channel = %channel,
-                            error = %error,
-                            "queue LISTEN/NOTIFY stream interrupted; reconnecting"
-                        );
-                        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                            let ev =
-                                CheckpointEvent::new("background", "pg_sre", "notify.loop.event")
-                                    .outcome(CheckpointOutcome::Error)
-                                    .elapsed_ms(wait_ms)
-                                    .error_code(Some(error.to_string()))
-                                    .anomaly("notify_reconnect_loop")
-                                    .detail_kv("kind", serde_json::json!("err"))
-                                    .detail_kv("channel", serde_json::json!(channel));
-                            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
-                        }
-                        break;
-                    }
+                    let _ = wakeup_tx.send(());
                 }
             }
         }
-        tracing::info!("queue LISTEN/NOTIFY listener stopped");
-    })
+
+        // The disconnected session has been dropped. Connection failures and
+        // broken streams share one interruptible, bounded retry sequence.
+        telemetry.record_notify_reconnect();
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(NOTIFY_RECONNECT_MAX);
+    }
+    tracing::info!("queue LISTEN/NOTIFY listener stopped");
 }
 
 #[cfg(test)]
@@ -804,6 +798,126 @@ mod tests {
     use super::*;
     use pm_data::MockPatrolRepo;
     use pm_domain::patrol::{PatrolReviewState, PatrolSnapshotInput, PatrolTaskRow};
+
+    use std::collections::VecDeque;
+
+    impl QueueListener for VecDeque<Option<QueueEvent>> {
+        async fn receive(&mut self) -> Result<Option<QueueEvent>, DataError> {
+            self.pop_front()
+                .ok_or_else(|| DataError::Unavailable("disconnected".into()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_backoff_survives_relisten_and_resets_only_after_a_healthy_poll() {
+        use tokio::sync::mpsc;
+        use tokio::time::Instant;
+
+        let telemetry = Arc::new(HostTelemetry::new(Arc::new(RouterTelemetry::new()), None));
+        let counters = telemetry.clone();
+        let (attempts, mut observed) = mpsc::unbounded_channel();
+        let (wakes, mut wake_rx) = broadcast::channel(8);
+        let (shutdown, stop) = watch::channel(false);
+        let start = Instant::now();
+        let handle = tokio::spawn(async move {
+            let mut next_attempt = 0;
+            run_queue_notifier(
+                "queue",
+                || {
+                    let attempt = next_attempt;
+                    next_attempt += 1;
+                    attempts.send(Instant::now()).unwrap();
+                    std::future::ready(match attempt {
+                        0 => Err(DataError::Unavailable("connection refused".into())),
+                        7 => Ok(VecDeque::from([Some(QueueEvent {
+                            channel: "queue".into(),
+                            payload: "reclaimed".into(),
+                        })])),
+                        9 => Ok(VecDeque::from([None])),
+                        _ => Ok(VecDeque::new()),
+                    })
+                },
+                wakes,
+                counters,
+                stop,
+            )
+            .await;
+        });
+
+        let mut previous = start;
+        for (attempt, delay) in [0, 250, 500, 1000, 2000, 4000, 5000, 5000, 250, 500, 250]
+            .into_iter()
+            .enumerate()
+        {
+            let at = observed.recv().await.unwrap();
+            assert_eq!(
+                at - previous,
+                Duration::from_millis(delay),
+                "attempt {attempt}"
+            );
+            previous = at;
+            if matches!(attempt, 7 | 9) {
+                wake_rx
+                    .try_recv()
+                    .expect("one event or quiet fallback wake");
+            }
+            assert!(matches!(
+                wake_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+        }
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.queue_notify_events_total, 1);
+        assert_eq!(snapshot.queue_notify_reconnects_total, 11);
+        shutdown.send(true).unwrap();
+        handle.await.unwrap();
+        assert_eq!(Instant::now(), previous, "shutdown must interrupt backoff");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_lease_waits_for_the_configured_sweep_and_is_reclaimed_once() {
+        use pm_data::{mock::MockNodeLease, MockQueueRepo};
+
+        let repo = MockQueueRepo::new();
+        let telemetry = Arc::new(HostTelemetry::new(Arc::new(RouterTelemetry::new()), None));
+        let (shutdown, stop) = watch::channel(false);
+        let handle = spawn_reclaimer_loop(
+            repo.clone(),
+            Duration::from_secs(30),
+            telemetry.clone(),
+            stop,
+        );
+        // Let the immediate startup sweep finish before the lease expires.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(telemetry.snapshot().reclaim_leader_runs_total, 1);
+        repo.seed(|state| {
+            for (id, expires) in [("expired", 1.), ("active", now_seconds() + 3600.)] {
+                state.nodes.push(MockNodeLease {
+                    node_id: id.into(),
+                    status: "LEASED".into(),
+                    lease_expires_at: Some(expires),
+                });
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(28)).await;
+        assert_eq!(telemetry.snapshot().reclaim_leader_runs_total, 1);
+        assert!(repo.emitted_events().is_empty());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        repo.seed(|state| {
+            assert_eq!(state.nodes[0].status, "OPEN");
+            assert_eq!(state.nodes[0].lease_expires_at, None);
+            assert_eq!(state.nodes[1].status, "LEASED");
+        });
+        assert_eq!(repo.emitted_events(), ["reclaimed"]);
+        assert_eq!(telemetry.snapshot().reclaim_leader_runs_total, 2);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.reclaim_leader_runs_total, 3);
+        assert_eq!(snapshot.reclaimed_items_total, 1);
+        assert_eq!(repo.emitted_events(), ["reclaimed"]);
+        shutdown.send(true).unwrap();
+        handle.await.unwrap();
+    }
 
     fn merged_snapshot(id: &str) -> PatrolSnapshotInput {
         PatrolSnapshotInput {

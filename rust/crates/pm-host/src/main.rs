@@ -1767,7 +1767,6 @@ mod tests {
         let handle = spawn_reclaimer_loop(
             repo.clone(),
             Duration::from_millis(20),
-            None,
             telemetry.clone(),
             shutdown_rx,
         );
