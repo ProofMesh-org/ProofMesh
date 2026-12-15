@@ -358,25 +358,35 @@ def add_l1_options(parser, *, images=True, external="unsafe-host-l1"):
     parser.add_argument("--" + external, action=argparse.BooleanOptionalAction, default=None)
 
 
-def extra_lean_path_dirs(host, sep=None):
-    """Operator-provided extra tool directories, sanitized for child PATHs.
+def _absolute_path_entries(raw, sep=None):
+    """Return absolute, non-current directory entries from a PATH-like value.
 
-    Entries are stripped of surrounding whitespace and quotes; relative paths
-    and paths containing NUL bytes are ignored. Duplicates are compared with
-    ``os.path.normcase`` so Windows paths differing only by case collapse.
+    Entries are stripped of surrounding whitespace and matching quotes;
+    relative paths, current-directory lookups, and paths containing NUL bytes
+    are ignored. Duplicates are compared with ``os.path.normcase`` so Windows
+    paths differing only by case collapse.
     """
     dirs = []
-    for raw in host.get("PROOFMESH_EXTRA_PATH", "").split(os.pathsep if sep is None else sep):
+    seen = set()
+    cwd = os.path.normcase(os.path.abspath(os.getcwd()))
+    for raw in raw.split(os.pathsep if sep is None else sep):
         entry = raw.strip()
         if len(entry) >= 2 and entry[0] == entry[-1] and entry[0] in "\"'":
             entry = entry[1:-1].strip()
         if not entry or "\x00" in entry or not Path(entry).is_absolute():
             continue
-        key = os.path.normcase(entry)
-        if any(os.path.normcase(d) == key for d in dirs):
+        absolute = os.path.normpath(os.path.abspath(entry))
+        key = os.path.normcase(absolute)
+        if key == cwd or key in seen:
             continue
+        seen.add(key)
         dirs.append(entry)
     return dirs
+
+
+def extra_lean_path_dirs(host, sep=None):
+    """Operator-provided extra tool directories, sanitized for child PATHs."""
+    return _absolute_path_entries(host.get("PROOFMESH_EXTRA_PATH", ""), sep)
 
 
 def _is_windows():
@@ -386,6 +396,24 @@ def _is_windows():
     branch without mutating the process-wide ``os.name`` attribute.
     """
     return os.name == "nt"
+
+
+def _find_executable(name, dirs, pathext=None):
+    """Find an executable in explicitly trusted, absolute PATH entries."""
+    if not dirs:
+        return None
+    if os.name == "nt":
+        extensions = (pathext or os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
+        for directory in dirs:
+            for extension in extensions:
+                extension = extension.strip()
+                if not extension:
+                    continue
+                candidate = Path(directory) / (name + extension)
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate)
+        return None
+    return shutil.which(name, path=os.pathsep.join(dirs))
 
 
 def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=False,
@@ -402,17 +430,22 @@ def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=
     else:
         dirs = host.get("PROOFMESH_SAFE_PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin").split(os.pathsep)
         env.update(TMPDIR=home, LANG="C.UTF-8", LC_ALL="C.UTF-8")
+    search_dirs = _absolute_path_entries(host.get("PATH", ""))
     if lean_bin is None:
-        lake = shutil.which("lake", path=host.get("PATH", os.defpath))
+        lake = _find_executable("lake", search_dirs, env.get("PATHEXT"))
         if lake and str(Path(lake).absolute().parent) not in dirs:
             lean_bin = Path(lake).absolute().parent
     # `lake env lean` resolves project dependencies through git; on Windows the
     # minimal PATH built above never contains it, so verify locally only works
     # when git is discoverable from the host PATH.
     if include_git or _is_windows():
-        git = shutil.which("git", path=host.get("PATH", os.defpath))
+        git = _find_executable("git", search_dirs, env.get("PATHEXT"))
         if git:
-            dirs.append(str(Path(git).absolute().parent))
+            executable = Path(git)
+            if executable.is_absolute() and executable.is_file() and os.access(executable, os.X_OK):
+                git_dir = str(executable.absolute().parent)
+                if all(os.path.normcase(git_dir) != os.path.normcase(entry) for entry in dirs):
+                    dirs.append(git_dir)
     if include_extra:
         existing = {os.path.normcase(d) for d in dirs}
         for extra in extra_lean_path_dirs(host):

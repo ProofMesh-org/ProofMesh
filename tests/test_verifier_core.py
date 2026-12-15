@@ -185,6 +185,25 @@ def test_build_lean_env_windows_adds_git_when_include_git_false(monkeypatch, tmp
                for entry in env["PATH"].split(os.pathsep))
 
 
+def test_build_lean_env_windows_ignores_relative_git_lookup(monkeypatch, tmp_path):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    git_dir = tmp_path / "git" / "cmd"
+    git_dir.mkdir(parents=True)
+    for directory in (cwd, git_dir):
+        git = directory / ("git.exe" if sys.platform == "win32" else "git")
+        git.write_text("")
+        if sys.platform != "win32":
+            git.chmod(0o755)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(local_config, "_is_windows", lambda: True)
+    env = local_config.build_lean_env(
+        base_env={"PATH": f".{os.pathsep}{git_dir}", "SYSTEMROOT": str(tmp_path / "win")})
+    entries = [os.path.normcase(entry) for entry in env["PATH"].split(os.pathsep)]
+    assert os.path.normcase(str(cwd)) not in entries
+    assert os.path.normcase(str(git_dir)) in entries
+
+
 def test_build_lean_env_posix_omits_git_without_include_git(monkeypatch, tmp_path):
     git_dir = tmp_path / "git" / "cmd"
     git_dir.mkdir(parents=True)
