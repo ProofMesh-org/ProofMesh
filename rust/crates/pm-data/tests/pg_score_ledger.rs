@@ -128,13 +128,19 @@ async fn postgres_score_ledger_contract() {
     .fetch_one(pool.pool())
     .await
     .unwrap();
-    repo.append_score_reversal(&floor_event, "Alice", "duplicate credit", t0 + 20.)
-        .await
-        .unwrap();
+    assert_eq!(
+        repo.append_score_reversal(&floor_event, "Alice", "duplicate credit", t0 + 20.)
+            .await
+            .unwrap(),
+        pm_data::score_ledger::AppendOutcome::Appended
+    );
     // Reversal is idempotent on its own key.
-    repo.append_score_reversal(&floor_event, "Alice", "duplicate credit", t0 + 20.)
-        .await
-        .unwrap();
+    assert_eq!(
+        repo.append_score_reversal(&floor_event, "Alice", "duplicate credit", t0 + 20.)
+            .await
+            .unwrap(),
+        pm_data::score_ledger::AppendOutcome::AlreadyReversed
+    );
     assert_eq!(repo.score_balance("Alice", t0 + 100.).await.unwrap(), 3.);
 
     let err = repo
@@ -142,6 +148,14 @@ async fn postgres_score_ledger_contract() {
         .await
         .expect_err("missing original must fail");
     assert!(matches!(err, pm_data::DataError::NotFound(_)));
+
+    // A reversal may not target a member other than the original's owner.
+    let err = repo
+        .append_score_reversal(&floor_event, "Mallory", "x", t0 + 40.)
+        .await
+        .expect_err("member mismatch must fail");
+    assert!(matches!(err, pm_data::DataError::Query(_)));
+    assert_eq!(repo.score_balance("Alice", t0 + 100.).await.unwrap(), 3.);
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

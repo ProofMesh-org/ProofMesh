@@ -42,6 +42,18 @@ pub struct ScoreEventInput {
     pub created_at: f64,
 }
 
+/// Result of a reversal append attempt. Distinguishes the three states that
+/// previously all collapsed into a bare unit `Ok`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendOutcome {
+    /// A reversal event was appended.
+    Appended,
+    /// A reversal for the original event already exists (idempotent replay).
+    AlreadyReversed,
+    /// The ledger switch is off; nothing was written.
+    Disabled,
+}
+
 /// Parse the ledger switch document; anything missing or malformed stays off.
 pub fn parse_score_ledger_switch(value: &str) -> bool {
     serde_json::from_str::<Value>(value)
@@ -60,7 +72,7 @@ pub trait ScoreLedgerRepository: Send + Sync {
         member_id: &str,
         reason: &str,
         now: f64,
-    ) -> Result<(), DataError>;
+    ) -> Result<AppendOutcome, DataError>;
     async fn score_balance(&self, member_id: &str, as_of: f64) -> Result<f64, DataError>;
 }
 
@@ -114,20 +126,35 @@ impl ScoreLedgerRepository for crate::repo::PgRepositories {
         member_id: &str,
         reason: &str,
         now: f64,
-    ) -> Result<(), DataError> {
+    ) -> Result<AppendOutcome, DataError> {
         if !self.score_ledger_enabled().await? {
-            return Ok(());
+            return Ok(AppendOutcome::Disabled);
         }
-        let points: Option<f64> =
-            sqlx::query_scalar("SELECT points FROM internal_score_events WHERE event_id=$1")
+        let original: Option<(f64, String)> =
+            sqlx::query_as("SELECT points, member_id FROM internal_score_events WHERE event_id=$1")
                 .bind(original_event_id)
                 .fetch_optional(self.pool.pool())
                 .await?;
-        let Some(points) = points else {
+        let Some((points, original_member)) = original else {
             return Err(DataError::NotFound(format!(
                 "score event {original_event_id:?} not found"
             )));
         };
+        if original_member != member_id {
+            return Err(DataError::Query(format!(
+                "reversal member {member_id:?} does not match original event member {original_member:?}"
+            )));
+        }
+        let reversal_key = format!("reversal:{original_event_id}");
+        let existing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM internal_score_events WHERE idempotency_key=$1",
+        )
+        .bind(&reversal_key)
+        .fetch_one(self.pool.pool())
+        .await?;
+        if existing > 0 {
+            return Ok(AppendOutcome::AlreadyReversed);
+        }
         self.append_score_event(&ScoreEventInput {
             source: ScoreEventSource::Reversal,
             member_id: member_id.into(),
@@ -135,10 +162,14 @@ impl ScoreLedgerRepository for crate::repo::PgRepositories {
             points: -points,
             ratio_snapshot: None,
             reversal_of: Some(original_event_id.into()),
-            idempotency_key: Some(format!("reversal:{original_event_id}")),
+            idempotency_key: Some(reversal_key),
             created_at: now,
         })
-        .await
+        .await?;
+        // Concurrent reversals may both pass the pre-check; the ledger's
+        // idempotency key keeps the second append a no-op, so the stored
+        // state stays correct even though both report Appended.
+        Ok(AppendOutcome::Appended)
     }
 
     async fn score_balance(&self, member_id: &str, as_of: f64) -> Result<f64, DataError> {
