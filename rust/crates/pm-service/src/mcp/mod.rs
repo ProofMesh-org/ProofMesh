@@ -8,6 +8,8 @@ pub mod promotion_gate;
 mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
+mod tool_schema;
+pub use tool_schema::complete_research_catalog;
 pub mod toolkit;
 pub mod toolkit_ops;
 
@@ -2098,12 +2100,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         );
         let tools: Vec<Value> = names
             .into_iter()
-            .map(|name| {
-                json!({
-                    "name": name,
-                    "inputSchema": prover_tools::input_schema(name),
-                })
-            })
+            .map(|name| tool_schema::definition(name, session, &self.config.routing))
             .collect();
         rpc_ok(rpc_id, json!({"tools": tools}))
     }

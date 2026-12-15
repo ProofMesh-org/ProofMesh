@@ -14,7 +14,7 @@ use pm_domain::{CheckpointEvent, CheckpointOutcome, DomainError, CHECKPOINT_TARG
 use pm_service::auth::ReadRoute;
 use pm_service::mcp::{
     catalog::{RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS},
-    McpOutcome, ToolkitSearchOutcome,
+    complete_research_catalog, McpOutcome, ToolkitSearchOutcome,
 };
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -138,12 +138,12 @@ async fn add_exploration_catalog(
     let Some(upstream_tools) = upstream.pointer("/result/tools").and_then(Value::as_array) else {
         return;
     };
+    let native_count = tools.len();
     for tool in upstream_tools {
         let Some(name) = tool.get("name").and_then(Value::as_str) else {
             continue;
         };
         if (RESEARCH_TOOLS.contains(&name) || (planner && RESEARCH_PLANNER_TOOLS.contains(&name)))
-            && tool.get("inputSchema").is_some_and(Value::is_object)
             && !tools
                 .iter()
                 .any(|existing| existing.get("name") == tool.get("name"))
@@ -151,10 +151,90 @@ async fn add_exploration_catalog(
             tools.push(tool.clone());
         }
     }
+    complete_research_catalog(&mut tools[native_count..], false);
+}
+
+/// Inspect bounded JSON without losing the original bytes. Large bodies
+/// continue streaming, including the prefix already read.
+async fn inspect_json(body: Body) -> Result<(Value, Vec<u8>), Body> {
+    let mut remaining = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = remaining.next().await {
+        match chunk {
+            Ok(data) if bytes.len() + data.len() <= MAX_MCP_BODY_BYTES => {
+                bytes.extend_from_slice(&data)
+            }
+            next => {
+                let prefix = stream::iter([Ok(bytes.into()), next]);
+                return Err(Body::from_stream(prefix.chain(remaining)));
+            }
+        }
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok((value, bytes)),
+        Err(_) => Err(Body::from(bytes)),
+    }
+}
+
+/// Delegation credentials bypass native dispatch. Only an authenticated
+/// tools/list response is eligible for metadata repair. Never add tools.
+async fn proxy_research(state: AppState, request: Request) -> Response {
+    if state.fallback().is_none() {
+        return crate::fallback::proxy(State(state), request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    let (message, bytes) = match inspect_json(body).await {
+        Ok(pair) => pair,
+        Err(body) => {
+            return crate::fallback::proxy(State(state), Request::from_parts(parts, body)).await
+        }
+    };
+    let discovery = message["jsonrpc"] == "2.0"
+        && message["method"] == "tools/list"
+        && message.get("id").is_some();
+    if discovery {
+        parts.headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
+    let response =
+        crate::fallback::proxy(State(state), Request::from_parts(parts, Body::from(bytes))).await;
+    if !discovery
+        || !response.status().is_success()
+        || response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+        || (response.headers().contains_key(header::CONTENT_TYPE)
+            && check_json_content_type(response.headers()).is_err())
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let (mut reply, bytes) = match inspect_json(body).await {
+        Ok(pair) => pair,
+        Err(body) => return Response::from_parts(parts, body),
+    };
+    if reply["jsonrpc"] != "2.0"
+        || reply.get("id") != message.get("id")
+        || reply.get("error").is_some()
+    {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let Some(tools) = reply
+        .pointer_mut("/result/tools")
+        .and_then(Value::as_array_mut)
+    else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    complete_research_catalog(tools, true);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::ETAG);
+    Response::from_parts(parts, Body::from(reply.to_string()))
 }
 
 /// Only inspect successful JSON replies to the two compatibility tools.
-/// Large bodies continue streaming, including the prefix already read.
 async fn annotate_compatibility_reply(
     service: &dyn McpControlService,
     session: &pm_service::mcp::McpSession,
@@ -168,26 +248,16 @@ async fn annotate_compatibility_reply(
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    let mut remaining = body.into_data_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = remaining.next().await {
-        match chunk {
-            Ok(data) if bytes.len() + data.len() <= MAX_MCP_BODY_BYTES => {
-                bytes.extend_from_slice(&data)
-            }
-            next => {
-                let prefix = stream::iter([Ok(bytes.into()), next]);
-                return Response::from_parts(parts, Body::from_stream(prefix.chain(remaining)));
-            }
-        }
-    }
-    let Some(mut reply) = serde_json::from_slice::<Value>(&bytes).ok().filter(|v| {
-        v.get("id") == message.get("id")
-            && v.get("error").is_none()
-            && v["result"]["isError"] != true
-    }) else {
-        return Response::from_parts(parts, Body::from(bytes));
+    let (mut reply, bytes) = match inspect_json(body).await {
+        Ok(pair) => pair,
+        Err(body) => return Response::from_parts(parts, body),
     };
+    if reply.get("id") != message.get("id")
+        || reply.get("error").is_some()
+        || reply["result"]["isError"] == true
+    {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
     let Some(mut payload) = reply
         .pointer("/result/content/0/text")
         .and_then(Value::as_str)
@@ -262,7 +332,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
                     checkpoint_json = %ev.to_json_line()
                 );
             }
-            return crate::fallback::proxy(State(state), request).await;
+            return proxy_research(state, request).await;
         }
         Err(err) => {
             let mut response = ApiError::from(err).into_response();

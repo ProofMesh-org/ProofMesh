@@ -143,6 +143,10 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 
 实际可见工具由 `tools/list` 返回，受角色、任务创建策略和探索范围约束。受限研究会话还可读取 `get_decomposition_guide`，仅移交会话只列出 `list_exploration` 和 `publish_exploration`。
 
+`tools/list` 为每个工具返回非空的 `description` 和对象类型的 `inputSchema`。仅 `get_decomposition_guide`、`get_leaderboard`、`get_cluster_verifiers` 没有参数。必填键必须在同层 `properties` 中声明，所有数组（包括嵌套数组）都要用 `items` 指明元素类型。`propose_replan.child_specs` 与 `submit_exploration_candidate.child_specs` 共用子节点结构，`keep_children` 和 `shared_child_ids` 均填写字符串节点 ID。
+
+工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 及其 `research` 子模块维护。兼容服务决定可见的探索工具，Rust 保留其有效声明并补齐缺失或无效的元数据。每个属性使用单一类型。跨字段约束见工具说明，例如 `check_route_barriers` 需要路线描述或 ID，`validate_parity_promotion` 的对象 `candidate` 和文本 `candidate_json` 二选一。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service --test mcp_schema_contract`。
+
 ## 4. 计数语义
 
 - `get_task_summary` 的 `counts` 为 per-status 总数（GROUP BY status）并附 `sum(dispatch_paused)`。

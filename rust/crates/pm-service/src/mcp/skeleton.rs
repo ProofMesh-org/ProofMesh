@@ -7,8 +7,8 @@
 use pm_domain::{ChildNodeSpec, DomainError};
 use std::collections::BTreeSet;
 
-const MAX_SKELETON_BYTES: usize = 256 * 1024;
-const MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_SKELETON_BYTES: usize = 256 * 1024;
+pub(super) const MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
 const LEAN_KEYWORDS: &[&str] = &[
     "_",

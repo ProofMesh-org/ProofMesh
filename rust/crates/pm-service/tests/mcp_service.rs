@@ -3748,12 +3748,18 @@ async fn parity_mcp_tools_expose_schema_and_enforce_role_boundaries() {
     for key in [
         "route_description",
         "route_id",
+        "family_id",
         "parity_class",
         "shift_regime",
     ] {
-        assert!(barrier_schema["properties"].get(key).is_some(), "{key}");
+        assert_eq!(barrier_schema["properties"][key]["type"], "string", "{key}");
     }
-    assert_eq!(barrier_schema["anyOf"].as_array().unwrap().len(), 2);
+    assert_eq!(barrier_schema["minProperties"], 1);
+    assert!(barrier_schema.get("anyOf").is_none());
+    assert_eq!(
+        barrier_schema["properties"]["route_id"],
+        barrier_schema["properties"]["family_id"]
+    );
     assert!(
         !prover_tools
             .iter()
@@ -3778,15 +3784,16 @@ async fn parity_mcp_tools_expose_schema_and_enforce_role_boundaries() {
             .iter()
             .find(|tool| tool["name"] == "validate_parity_promotion")
             .expect("validate_parity_promotion listed for planner/admin");
-        for key in ["candidate", "candidate_json", "active_task_family_ids"] {
-            assert!(
-                validate["inputSchema"]["properties"].get(key).is_some(),
-                "{key}"
-            );
-        }
+        let schema = &validate["inputSchema"];
+        assert_eq!(schema["minProperties"], 1);
+        assert!(schema.get("anyOf").is_none());
+        let props = &schema["properties"];
+        assert_eq!(props["candidate"]["type"], "object");
+        assert_eq!(props["candidate_json"]["type"], "string");
+        assert_eq!(props["active_task_family_ids"]["items"]["type"], "string");
         assert_eq!(
-            validate["inputSchema"]["anyOf"].as_array().unwrap().len(),
-            2
+            props["candidate"]["properties"]["missing_inputs"]["items"]["required"],
+            json!(["text", "tier", "isolated"])
         );
     }
 
@@ -3835,6 +3842,18 @@ async fn parity_mcp_tools_expose_schema_and_enforce_role_boundaries() {
     assert_eq!(payload["rejection_codes"], json!([]));
     assert_eq!(payload["read_only"], true);
     assert_eq!(payload["ledger_snapshot_sha256"], PINNED_LEDGER_SHA256);
+
+    // Both JSON text spellings accepted before the schema change still work.
+    for field in ["candidate_json", "candidate"] {
+        let reply = parity_tool_call(
+            &svc,
+            &planner,
+            "validate_parity_promotion",
+            json!({(field): valid_candidate.to_string()}),
+        )
+        .await;
+        assert_eq!(tool_json(&reply), payload);
+    }
 
     // Instance credentials stay restricted to Prover tools: barrier check allowed,
     // promotion validation denied even when the member is an admin.

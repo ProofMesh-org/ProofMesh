@@ -1816,17 +1816,25 @@ mod tests {
                     .to_str()
                     .unwrap()
                     .to_owned();
-                let encoding = if token == "Bearer pmx_scoped" {
-                    "gzip"
-                } else {
-                    "identity"
-                };
-                assert_eq!(req.headers()[header::ACCEPT_ENCODING], encoding);
+                if token == "Bearer pmx_replay" {
+                    assert_eq!(req.headers()[header::ACCEPT_ENCODING], "gzip");
+                    return Response::new(req.into_body());
+                }
+                assert_eq!(req.headers()[header::ACCEPT_ENCODING], "identity");
                 let bytes = req.into_body().collect().await.unwrap().to_bytes();
                 let rpc: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(rpc["method"], "tools/list");
-                let schema = json!({"type": "object", "required": ["work_id"]});
-                let tool = |name| json!({"name": name, "inputSchema": schema});
+                if token == "Bearer pmx_denied" {
+                    return Response::new(Body::from(
+                        r#"{"jsonrpc":"2.0","id":"catalog","error":{"code":-32003,"message":"denied"}}"#,
+                    ));
+                }
+                let tool = |name| {
+                    json!({
+                        "name": name, "description": " ",
+                        "inputSchema": {"type": "object", "required": ["work_id"]}
+                    })
+                };
                 let tools = match token.as_str() {
                     "Bearer pmx_scoped" => {
                         vec![tool("list_exploration"), tool("publish_exploration")]
@@ -1842,20 +1850,37 @@ mod tests {
                             tool("resolve_exploration"),
                         ],
                         2 => vec![
-                            tool("claim_next_exploration"),
-                            tool("delegate_exploration"),
+                            // A newer host's complete schema must survive enrichment.
+                            json!({"name":"claim_next_exploration", "description":"Lease by work ID.",
+                                "inputSchema":{"type":"object","properties":{"work_id":{"type":"integer"}},
+                                               "required":["work_id"]}}),
+                            json!({"name":"delegate_exploration","inputSchema":{
+                                "type":"object","properties":{"directions":{"type":"array"}},
+                                "required":["directions"]}}),
+                            json!({"name":"submit_exploration_candidate","inputSchema":{
+                            "type":"object","required":["child_specs"],"properties":{
+                                "child_specs":{"type":"array","items":{"type":"object","properties":{
+                                    "depends_on":{"type":"array","items":{}}
+                                }}}
+                            }}}),
                             tool("upstream_only"),
                         ],
                         _ => return Response::builder().status(503).body(Body::empty()).unwrap(),
                     },
                     _ => panic!("unexpected upstream credential"),
                 };
-                Response::new(Body::from(
-                    json!({
-                        "jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": tools},
-                    })
-                    .to_string(),
-                ))
+                let body = json!({
+                    "jsonrpc": "2.0", "id": rpc["id"],
+                    "result": {"tools": tools, "_meta": {"revision": 3}},
+                })
+                .to_string();
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_ENCODING, "identity")
+                    .header(header::CONTENT_LENGTH, body.len())
+                    .header(header::ETAG, "upstream")
+                    .body(Body::from(body))
+                    .unwrap()
             }
         }
 
@@ -1923,11 +1948,34 @@ mod tests {
                     r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
                 ))
                 .unwrap();
-            let (status, _, body) = call(app, request).await;
+            let (status, headers, body) = call(app, request).await;
             assert_eq!(status, StatusCode::OK);
             let reply: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(reply["id"], "catalog");
-            reply["result"]["tools"].as_array().unwrap().clone()
+            if token == "pmx_scoped" {
+                assert_eq!(reply["result"]["_meta"]["revision"], 3);
+                assert!(!headers.contains_key(header::ETAG));
+                if let Some(len) = headers.get(header::CONTENT_LENGTH) {
+                    assert_eq!(len, body.len().to_string().as_str());
+                }
+            }
+            let tools = reply["result"]["tools"].as_array().unwrap();
+            for tool in tools {
+                assert!(
+                    tool["description"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "{tool}"
+                );
+                let input = &tool["inputSchema"];
+                for key in input["required"].as_array().unwrap() {
+                    assert!(
+                        input["properties"].get(key.as_str().unwrap()).is_some(),
+                        "{tool}"
+                    );
+                }
+            }
+            tools.clone()
         };
         let find =
             |tools: Vec<Value>, name: &str| tools.into_iter().find(|tool| tool["name"] == name);
@@ -1948,7 +1996,19 @@ mod tests {
             find(planner.clone(), "claim_next_exploration").unwrap()["inputSchema"]["required"],
             json!(["work_id"]),
         );
-        assert!(find(planner.clone(), "delegate_exploration").is_some());
+        assert_eq!(
+            find(planner.clone(), "claim_next_exploration").unwrap()["description"],
+            "Lease by work ID."
+        );
+        let delegate = find(planner.clone(), "delegate_exploration").unwrap();
+        assert_eq!(
+            delegate["inputSchema"]["properties"]["directions"]["items"]["type"],
+            "string"
+        );
+        let candidate = find(planner.clone(), "submit_exploration_candidate").unwrap();
+        let child = &candidate["inputSchema"]["properties"]["child_specs"]["items"];
+        assert_eq!(child["properties"]["depends_on"]["items"]["type"], "string");
+        assert_eq!(child["required"], json!(["node_id", "statement"]));
         assert!(find(planner, "upstream_only").is_none());
         let prover = list(app.clone(), "prover-key").await;
         assert!(find(prover.clone(), "claim_next_exploration").is_some());
@@ -1956,7 +2016,50 @@ mod tests {
 
         let scoped = list(app.clone(), "pmx_scoped").await;
         assert_eq!(scoped.len(), 2);
-        assert!(find(scoped, "list_exploration").is_some());
+        assert_eq!(
+            find(scoped.clone(), "list_exploration").unwrap()["inputSchema"]["required"],
+            json!(["work_id"])
+        );
+        let publish = find(scoped, "publish_exploration").unwrap();
+        assert_eq!(
+            publish["inputSchema"]["properties"]["category"]["enum"],
+            json!(["handoff"])
+        );
+        assert!(publish["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("category")));
+        // Scope authentication remains upstream. Only the discovery reply
+        // may be rewritten, never a tool call, error or non-JSON body.
+        for (token, raw) in [
+            (
+                "pmx_replay",
+                r#"{ "jsonrpc":"2.0", "id":1, "method":"tools/call" }"#,
+            ),
+            ("pmx_replay", "invalid JSON"),
+            (
+                "pmx_denied",
+                r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
+            ),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::from(raw))
+                .unwrap();
+            let (status, _, body) = call(app.clone(), request).await;
+            assert_eq!(status, StatusCode::OK);
+            if token == "pmx_denied" {
+                let denied: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(denied["error"]["code"], -32003);
+                assert!(denied.get("result").is_none());
+            } else {
+                assert_eq!(body, raw.as_bytes());
+            }
+        }
         let instance = list(app.clone(), "pm_inst_fixture").await;
         assert!(find(instance.clone(), "claim_node").is_some());
         assert!(find(instance, "claim_next_exploration").is_none());
