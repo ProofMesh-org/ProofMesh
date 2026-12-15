@@ -263,6 +263,151 @@ async fn prover_tool_catalog_has_native_metadata_and_role_boundaries() {
     let _ = admin;
 }
 
+fn assert_array_schemas_declare_items(value: &Value, path: &str) {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("array") {
+                assert!(
+                    map.get("items").is_some_and(Value::is_object),
+                    "{path}: array schema lacks an object items declaration"
+                );
+            }
+            for (key, child) in map {
+                assert_array_schemas_declare_items(child, &format!("{path}.{key}"));
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                assert_array_schemas_declare_items(item, &format!("{path}[{index}]"));
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn listed_tool_schema(
+    service: &McpService<MockNodeWriteRepo>,
+    session: &McpSession,
+    name: &str,
+) -> Value {
+    let list = reply(
+        service
+            .dispatch(
+                session,
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                10.0,
+            )
+            .await,
+    );
+    list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("tool {name} is not listed for this role"))["inputSchema"]
+        .clone()
+}
+
+#[tokio::test]
+async fn every_role_tool_schema_declares_array_items() {
+    let service = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    for role in ["prover", "planner", "admin"] {
+        let session = session("ada", role);
+        let list = reply(
+            service
+                .dispatch(
+                    &session,
+                    &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                    10.0,
+                )
+                .await,
+        );
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(!tools.is_empty(), "{role}: tools/list is empty");
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert_eq!(tool["inputSchema"]["type"], "object", "{name}: schema type");
+            assert_array_schemas_declare_items(&tool["inputSchema"], name);
+        }
+    }
+}
+
+#[tokio::test]
+async fn replan_schemas_declare_upstream_child_spec_items() {
+    let service = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    let propose = listed_tool_schema(&service, &session("ada", "prover"), "propose_replan").await;
+    let replan = listed_tool_schema(&service, &session("root", "planner"), "replan_node").await;
+
+    let child = &propose["properties"]["child_specs"]["items"];
+    assert_eq!(child["type"], "object");
+    assert_eq!(child["required"], json!(["node_id", "statement"]));
+    assert_eq!(child["additionalProperties"], json!(false));
+    for key in [
+        "node_id",
+        "statement",
+        "difficulty",
+        "min_tier",
+        "preferred_tier",
+        "imports",
+        "depends_on",
+        "hypothesis_changes",
+    ] {
+        assert!(
+            child["properties"].get(key).is_some(),
+            "child spec schema missing {key}"
+        );
+    }
+    assert!(child["properties"].get("planner_guidance").is_none());
+    assert_eq!(
+        child["properties"]["difficulty"]["enum"],
+        json!(["hard", "normal", "chore"])
+    );
+    assert_eq!(
+        child["properties"]["min_tier"]["enum"],
+        json!(["S", "A", "B", "C"])
+    );
+    let changes = &child["properties"]["hypothesis_changes"];
+    assert_eq!(changes["maxItems"], json!(8));
+    assert_eq!(changes["items"]["required"], json!(["kind"]));
+    assert_eq!(
+        changes["items"]["properties"]["kind"]["enum"],
+        json!(["added", "removed", "weakened"])
+    );
+
+    let keep_children = json!({
+        "type": "array",
+        "items": {"type": "string"},
+        "maxItems": 8,
+        "uniqueItems": true
+    });
+    assert_eq!(propose["properties"]["keep_children"], keep_children);
+    assert_eq!(replan["properties"]["keep_children"], keep_children);
+    assert_eq!(propose["properties"]["child_specs"]["maxItems"], json!(8));
+    let shared_items = &propose["properties"]["shared_child_ids"]["items"]["anyOf"];
+    assert_eq!(shared_items.as_array().unwrap().len(), 2);
+    assert_eq!(shared_items[0], json!({"type": "string"}));
+    assert_eq!(shared_items[1]["required"], json!(["node_id", "version"]));
+
+    let planner_child = &replan["properties"]["child_specs"]["items"];
+    assert_eq!(planner_child["required"], json!(["node_id", "statement"]));
+    for key in [
+        "planner_guidance",
+        "dispatch_paused",
+        "pause_category",
+        "pause_reason",
+    ] {
+        assert!(
+            planner_child["properties"].get(key).is_some(),
+            "planner child spec schema missing {key}"
+        );
+    }
+    assert_eq!(
+        planner_child["properties"]["planner_guidance"]["maxLength"],
+        json!(4096)
+    );
+    assert_eq!(replan["properties"]["child_specs"]["maxItems"], json!(8));
+}
+
 #[tokio::test]
 async fn native_static_tools_validate_arguments_without_python_fallback() {
     let service = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
