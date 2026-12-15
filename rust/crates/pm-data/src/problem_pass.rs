@@ -177,7 +177,9 @@ pub async fn load_staging_snapshot(
                 })
                 .and_then(|doc| {
                     ProblemPassStaging::read(&doc).ok_or_else(|| {
-                        DataError::Decode("problem-pass staging row has an unsupported shape".into())
+                        DataError::Decode(
+                            "problem-pass staging row has an unsupported shape".into(),
+                        )
                     })
                 })?;
             StagedSnapshot { doc, version }
