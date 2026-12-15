@@ -297,10 +297,12 @@ pub const SIGNER_UID_KEY: &str = "proofmesh_report_signer_uid";
 pub const RECEIVER_URL_KEY: &str = "proofmesh_receiver_url";
 
 async fn setting_value(pool: &crate::PgPoolHandle, key: &str) -> Result<Option<String>, DataError> {
-    Ok(sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
-        .bind(key)
-        .fetch_optional(pool.pool())
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(key)
+            .fetch_optional(pool.pool())
+            .await?,
+    )
 }
 
 /// The per-member signing uid configured for the transport loop.

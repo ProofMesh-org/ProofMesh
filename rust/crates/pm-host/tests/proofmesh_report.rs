@@ -60,7 +60,9 @@ fn spawn_receiver(verdicts: Vec<Value>) -> (String, mpsc::Receiver<Value>) {
             let mut header_end = None;
             let mut chunk = [0u8; 1024];
             loop {
-                let Ok(n) = stream.read(&mut chunk) else { break };
+                let Ok(n) = stream.read(&mut chunk) else {
+                    break;
+                };
                 if n == 0 {
                     break;
                 }
@@ -76,7 +78,7 @@ fn spawn_receiver(verdicts: Vec<Value>) -> (String, mpsc::Receiver<Value>) {
                                 .then(|| line.split(':').nth(1).unwrap().trim().parse().ok())?
                         })
                         .unwrap_or(0);
-                        let _ = length;
+                    let _ = length;
                     // Body length is small in tests; read what is buffered plus a drain.
                     stream
                         .set_read_timeout(Some(Duration::from_millis(200)))
@@ -125,8 +127,12 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
             .unwrap()
             .as_nanos()
     );
-    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn)).await.unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema).await.unwrap();
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(&schema))
         .await
         .unwrap();

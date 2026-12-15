@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_data::goldbach_report::{
     apply_report_result, build_distribution_payload, parse_report_response, receiver_url,
-    report_enabled, signer_uid, sign_headers, BatchIdentity, DISTRIBUTIONS_PATH, ReportOutcome,
-    Roster,
+    report_enabled, sign_headers, signer_uid, BatchIdentity, ReportOutcome, Roster,
+    DISTRIBUTIONS_PATH,
 };
 use pm_data::problem_pass::{
     cluster_roster, load_staging, reportable, save_staging, StagedProblemPass,
@@ -122,8 +122,10 @@ pub async fn report_tick(
             advanced += 1;
             continue;
         }
-        let text =
-            response.text().await.map_err(|err| DataError::Decode(err.to_string()))?;
+        let text = response
+            .text()
+            .await
+            .map_err(|err| DataError::Decode(err.to_string()))?;
         let json: Value =
             serde_json::from_str(&text).map_err(|err| DataError::Decode(err.to_string()))?;
         let outcome = parse_report_response(&json)?;
@@ -186,14 +188,22 @@ pub fn spawn_proofmesh_report_loop(
             ) else {
                 continue;
             };
-            let Some(secret) = std::env::var_os(SECRET_ENV)
-                .map(|value| value.to_string_lossy().into_owned())
+            let Some(secret) =
+                std::env::var_os(SECRET_ENV).map(|value| value.to_string_lossy().into_owned())
             else {
                 continue;
             };
             let ledger = PgRepositories::new(pool.clone());
-            match report_tick(&pool, &ledger, &client, &url, secret.as_bytes(), signer, now_seconds())
-                .await
+            match report_tick(
+                &pool,
+                &ledger,
+                &client,
+                &url,
+                secret.as_bytes(),
+                signer,
+                now_seconds(),
+            )
+            .await
             {
                 Ok(advanced) if advanced > 0 => {
                     tracing::info!(target: "proofmesh.report", advanced, "transport tick advanced items")
