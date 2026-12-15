@@ -191,10 +191,10 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 ### v3 参与者验证范围
 
-安装时选择 Verifier 后，按回车用 Docker，选 2 复用本机已有环境。两种方式均使用 `draft_verifier`，不自动获得正式验证权限。
+按[成员接入指南](MEMBER_ONBOARDING.md#verifier)选择 Verifier 后，按回车用 Docker，选 2 复用本机已有环境。两种方式均使用 `draft_verifier`，不自动获得正式验证权限。
 
 - 本机环境使用 `--only-own`，仅领取本人草稿。只注册 Verifier 的成员无法自行提交草稿。
-- 官方 Docker 镜像通过 Host 的 Lean 和 Mathlib 自检后，优先领取本人草稿，还能处理同站开放派单课题的基础草稿。其他成员提交的 `verify_draft` 源码可能在你的机器上编译。自检过期、内存不足或节点冷却时暂停派单。
+- Docker 模式使用客户端预设的 `--no-only-own`，请勿添加 `--admission`。Host 确认共享能力并接受 Lean 和 Mathlib 两项自检后，容器优先领取本人草稿，还能处理同站开放派单课题的基础草稿。其他成员提交的 `verify_draft` 源码可能在你的机器上编译。自检过期、内存不足或节点冷却时暂停派单。
 - 正式验证需管理员手动授予 `trusted_verifier` 并使用可信 Worker 接入。参与者 Compose 始终只接草稿。
 
 ### 兼任 Verifier 的成员

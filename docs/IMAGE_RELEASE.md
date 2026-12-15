@@ -5,6 +5,12 @@
 
 本文说明怎样构建和发布镜像，以及怎样把发布产物交接给 Worker 与 Host 运维。
 
+## 参与者接入
+
+使用 Client v3 的成员请按[成员接入指南](MEMBER_ONBOARDING.md#verifier)安装 Verifier，接单范围见 [v3 参与者验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。
+客户端随附的 [Compose 配置](../deploy/verifier/compose.yml)使用 `--no-only-own`。Host 确认共享能力并接受 Lean（`L1`）和 Mathlib（`L1_MATHLIB`）两项自检后，容器即可领取共享草稿。
+**请勿添加 `--admission`**，否则 v3 参与者容器无法启动。
+
 ## Client v3 参与者验证镜像
 
 [Participant v3](../.github/workflows/participant-v3.yml) 在原生 amd64 和 arm64 上复用已发布的
@@ -37,14 +43,15 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 Production 只在该文件变更进入 main 时自动发布新镜像。其他版本复用已发布镜像，继续执行双架构验收。
 手动重试也限定在默认分支，`version_tag` 必须与文件一致。两种入口均须匹配 Compose 版本，
 通过本次双架构验收且确认标签尚不存在才会发布镜像并
-验证匿名拉取，不移动 participant-v1。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
+验证匿名拉取，不移动旧版别名 `participant-v1`。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
 客户端用自带的 Compose 和 GitHub 设备授权启动，Host 无须额外提供 Compose 文件。
 
 ## 既有镜像流水线
 
 | 镜像 | 谁构建 | 触发方式 |
 | :--- | :--- | :--- |
-| `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`（参与者一键安装镜像） | [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) | 推 `verifier-image-v1-*` tag 构建候选；`participant-v1` 只在 `workflow_dispatch` 显式提升时移动 |
+| [Client v3 参与者镜像](#client-v3-参与者验证镜像) | [`.github/workflows/participant-v3.yml`](../.github/workflows/participant-v3.yml) | [DEV 测试通道](#dev-测试通道)与[正式通道](#正式通道)分别发布 |
+| `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`（旧版） | [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) | 推 `verifier-image-v1-*` tag 构建候选；`participant-v1` 只在 `workflow_dispatch` 显式提升时移动 |
 | `basic` / `heavy` 两档验证镜像 | 人工 `docker buildx build` | 手动，**不再有 CI 流水线** |
 
 basic/heavy 的组合流水线已删除：它只有手动触发入口，历史运行次数为 0，从未真正产出过这两档
@@ -119,12 +126,14 @@ docker buildx build \
 - **tag 自己定、digest 自己记**：不再有 `build_key` 命名、`heavy-merge` 清单合并和
   `verifier-image-handoff` 工件。推送后用 `docker buildx imagetools inspect <ref>` 取每架构
   digest，写进交接材料。
-- 两档的发布前提：确认目标 Host 支持该档位与准入 schema 之后再对外发布。参与者镜像的 Host
+- 两档的发布前提：确认目标 Host 支持该档位与准入 schema 之后再对外发布。旧版 `participant-v1` 的
   前提见[参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性)。
 
-## 发布参与者的一键安装镜像
+## participant-v1 发布与兼容性（Legacy）
 
-参与者镜像由 [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml)
+### 发布参与者的一键安装镜像
+
+旧版 `participant-v1` 镜像由 [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml)
 发布，分两步：
 
 1. **推版本 tag = 构建候选**。工作流只发布不可变的版本 tag（`verifier-image-v1-YYYYMMDD.N`），
@@ -134,11 +143,11 @@ docker buildx build \
 
 这样"验的是哪一版镜像"不会含糊：稳定别名永远是上一次验收通过的版本，候选在冒烟前不可能被装上。
 
-### 启用顺序
+#### 启用顺序
 
 维护者先通过正常发布流程将带 `workflow_dispatch` 的工作流交付至默认分支 `main`，在 Actions 确认手动提升入口可用，随后才能为候选打标签。仅合入 `dev` 时不得启动候选式发布。构建前会比对默认分支与候选提交的工作流文件，内容不一致时停止。提升必须填写实际测试过的索引 `expected_digest`，格式为 `sha256:` 后跟 64 个小写十六进制字符。提升的 `smoke` 作业另需仓库 secret `SMOKE_HOST_URL` 与 `SMOKE_VERIFIER_TOKEN`（目标 Host 地址与专用 verifier 成员令牌），缺任一提升即失败关闭。
 
-### 第一步：构建候选（推版本 tag）
+#### 第一步：构建候选（推版本 tag）
 
 在包含该工作流的 Engine 提交上创建一个新版本标签（每次发布唯一一个），然后推送：
 
@@ -158,7 +167,7 @@ digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引�
 `verify-anonymous` 作业接着在无凭据 runner（`permissions: {}`）上匿名读取**该版本 tag** 的索引，
 要求 `linux` 平台集合恰好是 `amd64` + `arm64`。
 
-### 第二步：提升（冒烟作业自动执行，失败阻断）
+#### 第二步：提升（冒烟作业自动执行，失败阻断）
 
 提升入口是 `workflow_dispatch`，填两个输入：
 
@@ -206,11 +215,13 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier@$digest --version
 docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --version   # 提升后核对别名
 ```
 
-参与者镜像内提供 Worker、Lean 与预编译 Mathlib。v3 复用该镜像的工具链层，替换独立 Worker，见 [成员接入](MEMBER_ONBOARDING.md)。镜像本身的 Host 前提见下一节。
+[Client v3](#client-v3-参与者验证镜像) 复用 Lean 和 Mathlib 工具链层，独立打包 Worker，使用自己的发布流程。
 
-## 参与者镜像的 Host 兼容性
+### 参与者镜像的 Host 兼容性
 
-`participant-v1` 是 dev 线的产物：镜像里烘进的是独立发布的 `worker.pyz`（`--version` 报 `0.1.0`，
+本节及下方的准入探针仅用于旧版 `participant-v1` 的兼容性排查与发布验收。v3 请按 [Host 发布前核对](MEMBER_ONBOARDING.md#host-发布前核对)检查。
+
+`participant-v1` 内置独立发布的 `worker.pyz`（`--version` 报 `0.1.0`，
 心跳带 `protocol_version: 1`）。它只适配支持 `protocol_version` 的 Host，也就是 dev / `pm-host`
 线。接不上 2.14.0 生产 Host，复现与根因见
 [ProofMesh#481](https://github.com/ProofMesh-org/ProofMesh/issues/481)。
@@ -238,7 +249,7 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 后两者在 `verifiers` 路由组启用后就是原生实现，admission 目前仍走回退。所以「`heartbeat`/`claim`
 绿、只有 `admission` 404」是纯 Rust 部署的典型形态，不是镜像的问题。
 
-### 判断对面是哪条线：看 `component`，不看 `version`
+#### 判断对面是哪条线：看 `component`，不看 `version`
 
 `/api/health` 的 `version` 随构建变化。例如 `dev@66bb00f` 返回 `2.14.0`，`v3.0.0` 返回 `3.0.0`
 （`rust/crates/pm-domain/src/lib.rs:9` 的 `HOST_VERSION` 注释就写着「aligned with proofmesh/__init__.py」）。
@@ -270,9 +281,9 @@ Rust Host 的 `/api/health` 要凭据（匿名 401，因为载荷里带成员角
 再放参与者接入。在那之前，参与者照着本文档操作会卡在心跳或认领，而 `--version` 一切正常——这正是
 #481 里「镜像能跑但接不上」的情形。
 
-### 发布前冒烟：`--version` 不算验收
+#### 发布前冒烟：`--version` 不算验收
 
-> 本节流程已由 participant-image.yml 的 `smoke` 作业机械化：`release-smoke` 封装
+> `participant-v1` 的发布前冒烟由 `participant-image.yml` 的 `smoke` 作业执行。`release-smoke` 封装
 > `--probe-host`，提升前自动执行、失败阻断（见[第二步：提升](#第二步提升冒烟作业自动执行失败阻断)）。
 > 下面的手工步骤仍适用于本地预检与不带 CI 的环境。
 
@@ -350,20 +361,20 @@ docker run --rm \
 上真跑一个 Worker，确认首轮自检被接受** → 通过后才提升 `participant-v1`。任一步失败都是阻断项：不能只跑
 `--version` 放行，也不要把已知的 Host 错配写进发布说明后继续发。
 
-## 参与者接入
+## participant-v1 手动接入（Legacy）
 
-参与者用上面发布的 `participant-v1` 镜像把自己的机器接成验证 Worker。镜像内含 Worker、Lean 与预编译 Mathlib，参与者本机只需要 Docker 和一份来自团队 Host 的 verifier 设备令牌。
+> [!WARNING]
+> 以下命令、参数和准入条件仅供维护旧版 `participant-v1` 部署时查阅。
+> `--admission` 不适用于 v3 参与者共享草稿。请按[成员接入指南](MEMBER_ONBOARDING.md#verifier)安装，并核对 [v3 参与者验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。
 
 ### 前提
 
 - **Host 版本**：`participant-v1` 只接得上支持 `protocol_version` 的 Host（dev / `pm-host` 线）。2.14.0 生产 Host 会在心跳或认领阶段报 400，详见[参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性)。接入前先向团队 Host 管理员确认版本线。
-- **令牌与 URL**：设备令牌用 `proofmesh-client login --role draft_verifier` 生成，团队 Host 的 URL 一并向管理员确认。统一脚本部署方式见 [MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)。
+- **令牌与 URL**：设备令牌用 `proofmesh-client login --role draft_verifier` 生成，团队 Host 的 URL 一并向管理员确认。
 
 ### 手动 docker run
 
-推荐的部署方式是本仓的 `deploy/verifier/compose.yml`（见
-[MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)）。不带 compose 时下面的 `docker run` 与它等价，适合
-快速验证；compose 与 `docker run` 都不能省 `--sandbox-external`。
+以下两条 `docker run` 示例使用 `participant-v1` 和旧版准入流程。使用 [v3 Compose](#参与者接入) 时请保留客户端自带的启动参数。
 
 令牌文件必须先只读挂载进容器：Worker 在容器内解析 `--token-file`，不挂载会因容器内无此文件直接退出。
 
@@ -408,7 +419,7 @@ docker run --rm --env-file <含 PROOFMESH_TOKEN 的环境文件> \
 | `--instance-file` | 单个已准入 Worker 实例的持久本地身份文件；仅在开启 `--admission` 且未传 `--worker-id` 时生效。`docker run --rm` 下须挂载到宿主机持久路径，否则容器每次重启都会丢失身份并生成新的 Worker 标识 |
 | `--tier` | 镜像档位；participant-v1 仅预编译 Mathlib，对应 `basic`（用于 L1 校验），`heavy` 仅在全量镜像有意义 |
 | `--sandbox-external` | 声明外层部署（容器）已经隔离进程。镜像内没有 bwrap，**必填**；漏了会以 `unsandboxed L1 requires --sandbox-external` 退出 |
-| `--admission` | 认领团队草稿/证书前先证明就地环境；新参与者需要 |
+| `--admission` | `participant-v1` 用此开关证明就地环境。v3 参与者容器不支持该开关 |
 | `--probe-host` | 一次性 Host 兼容性验证：发一次心跳、读一次准入策略、发一次认领（`wait_seconds=0`，不等待、不执行作业），三步结果以 JSON 打到 stdout；任一步非 2xx 即非零退出。与 `--admission`、`--once` 互斥 |
 | `--only-own` | 只认领属于本人的节点 |
 | `--max-concurrency` | 最大并发作业数 |
@@ -454,7 +465,7 @@ Host 侧对同一份测量做**精确字段匹配**。因此 Host 与 Worker 必
 
 ### 准入与信任前提
 
-在 [ProofMesh#472](https://github.com/ProofMesh-org/ProofMesh/issues/472) / [ProofMesh#452](https://github.com/ProofMesh-org/ProofMesh/issues/452) / [ProofMesh#466](https://github.com/ProofMesh-org/ProofMesh/issues/466) 的门控下，新加入的参与者 Worker 注册并心跳之后：
+在 [ProofMesh#472](https://github.com/ProofMesh-org/ProofMesh/issues/472) / [ProofMesh#452](https://github.com/ProofMesh-org/ProofMesh/issues/452) / [ProofMesh#466](https://github.com/ProofMesh-org/ProofMesh/issues/466) 的旧版规则下，`participant-v1` Worker 注册并心跳后的接单条件如下。
 
 - 带 `--admission` 证明就地环境后，可认领 **DRAFT** 档的团队草稿与 L1 作业；
 - **AUTHORITATIVE** 档作业要求 Worker 已被 Host 标记可信（`verifier_workers.trusted`，由管理员设置）且认领调用方具备 `trusted_verifier` 或管理员权限——准入通过本身不会解锁 AUTHORITATIVE；新参与者默认两者皆无，会出现「接上了但领不到活」，这不是接入失败，需团队 Host 管理员分别授予 Worker 信任与调用方权限；
@@ -476,7 +487,7 @@ docker inspect --format='{{index .RepoDigests 0}}' \
 按平台名核对 Summary 中的 manifest digest。原生构建工件 `digest-amd64` 和 `digest-arm64`
 可能指向包含构建证明的索引，因此请以最终索引里的平台清单为准。
 
-### 受限网络下的大镜像限速
+## 受限网络下的大镜像限速
 
 镜像层 blob 经 GHCR 307 重定向到 `pkg-containers.githubusercontent.com`，部分受限网络实测单流仅 ~23 KB/s（全量拉取需数十小时），`docker pull` 会长时间全层 Waiting、零 Downloading。此时：
 
@@ -599,7 +610,7 @@ pytest -q tests/test_worker_bundle.py
 | GHCR 403 / 404 | token 缺 `packages: write`，或镜像路径含大写 |
 | Worker 策略计算出的 `baseline_id` 与 `runtime.json` 不一致 | 核对 `baseline`、`probes`，以及两个文件是否来自同一次发布 |
 | heavy 镜像发布了但 Worker 只拿到 basic 授权 | Worker 上报的是 `--tier basic`，或没有通过 heavy 档的策略探针 / L2 预检 / 整题证书探针；策略里已没有按镜像或按 Worker 的白名单 |
-| 心跳或认领 400（`invalid verifier self-check measurement` / `v2.10.0 or newer worker`） | Host 与镜像版本线错配，见[参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性) |
+| `participant-v1` 心跳或认领 400（`invalid verifier self-check measurement` / `v2.10.0 or newer worker`） | Host 与镜像版本线错配，见[参与者镜像的 Host 兼容性](#参与者镜像的-host-兼容性) |
 
 ## 与工具链单一真相源的关系
 
@@ -624,8 +635,9 @@ Host（控制面）
   --url / --token-file / --tier basic|heavy / --sandbox-external
   ```
 
-- `--admission` 是布尔开关，`--tier` 接受 `basic` 或 `heavy`；容器内运行时 `--sandbox-external`
-  必填，否则 Worker 以 `unsandboxed L1 requires --sandbox-external` 拒绝启动。
+- 团队按准入策略部署的 Worker 可使用 `--admission`。该开关不适用于 [v3 参与者容器](#参与者接入)。
+- `--tier` 接受 `basic` 或 `heavy`。容器内运行时 `--sandbox-external` 必填，否则 Worker 以
+  `unsandboxed L1 requires --sandbox-external` 拒绝启动。
 - 兼容期内，Worker 仍接受旧的 `--l1-image`、`--l2-image`，策略读取器仍接受
   `images`、`image_profiles`、`worker_bindings` 等旧字段。这些值会被忽略并打印弃用提示。
 - 生成的 `worker-bundle.json` 使用 `schema: 1`，`runtime` 保存交接的元数据。

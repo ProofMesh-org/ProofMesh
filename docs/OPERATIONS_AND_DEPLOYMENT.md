@@ -313,7 +313,7 @@ sha256sum "$LAKE_PROJECT/lake-manifest.json"
 }
 ```
 
-启动 Host 和成员 Worker。私有 registry 的登录由 Worker 宿主机负责。
+以下 `--admission` 示例仅适用于按私有基线准入的团队 Worker。[v3 参与者容器](MEMBER_ONBOARDING.md#verifier)共享草稿时不使用该参数。私有 registry 的登录由 Worker 宿主机负责。
 
 ```sh
 proofmesh serve --verifier-mode remote --verifier-backend lean --verifier-admission-policy policy.json
@@ -324,7 +324,9 @@ proofmesh verifier-worker --url "$BASE" --admission
 
 ### Goldbach 团队基线与 tier 准入
 
-v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后处理共享草稿，详见[验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。升级参与者基础镜像时同步核对 pm-service 的 verifier/validation.rs 中的 Lean 工具链和 Mathlib 修订号。先部署支持共享草稿的 Host，再发布配套 Worker 和安装包。旧 Host 不会确认共享能力，Compose 会保持未就绪。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
+v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后处理共享草稿，详见[验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。下文的 `--admission` 命令仅供按 Goldbach 团队基线部署的 Worker 使用。
+
+升级参与者基础镜像时同步核对 pm-service 的 verifier/validation.rs 中的 Lean 工具链和 Mathlib 修订号。先部署支持共享草稿的 Host，再发布配套 Worker 和安装包。旧 Host 不会确认共享能力，Compose 会保持未就绪。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
 
 1. 从 Goldbach 的公开检出按提交导出干净的 `lean/` 构建上下文。启用 Goldbach 构建时，[Verifier Dockerfile](../deploy/Dockerfile.verifier) 校验 Lean 版本与 Lake 锁文件，预热 Mathlib，构建官方 `grh_show_term` 的 `GRH` 目标及 `checklemma`。需要的公开社区模块通过空格分隔的 `COMMUNITY_TARGETS` 随团队镜像预编译。Linux amd64 和 arm64 使用对应的 Lean 发布校验和。
 

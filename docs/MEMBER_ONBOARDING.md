@@ -37,7 +37,8 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
   受限网络下 GHCR 层 blob 可能被限速到无法在合理时间完成，拉取前先用 `python scripts/check_image_pull.py`
   测速，慢则配置代理或改用离线 tar 包（见 [IMAGE_RELEASE「受限网络下的大镜像限速」](IMAGE_RELEASE.md#受限网络下的大镜像限速)）。
   容器通过环境变量读取凭据。本机 Docker 管理员可以读取环境，不要分享 inspect 或 config 输出。
-  Host 接受 Lean 与 Mathlib 两项自检后，容器可接本人和其他成员的共享草稿。
+  v3 参与者 Compose 已配置 `--no-only-own`，请勿添加 `--admission`。
+  Host 确认共享能力并接受 Lean（`L1`）与 Mathlib（`L1_MATHLIB`）两项自检后，容器可按 [v3 参与者验证范围](ROLE_GUIDES.md#v3-参与者验证范围)领取草稿。
   开放派单课题的基础草稿源码可能在其他成员的机器上编译。
 - 无 Docker 时，Linux 机器需具备可用的 bwrap、systemd 用户资源限制、匹配的 Lean 与 Mathlib。
   在受信任的 Engine 检出运行 `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out dist`。
@@ -68,8 +69,9 @@ curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist
 ## Host 发布前核对
 
 启用 GitHub 设备登录，核对 start、poll、account、activate 与多角色授权。配置 verifiers 路由组，
-验证心跳和任务领取均由支持 protocol_version 的 Host 处理。未接管的登录及 admission 路由需有效上游。
-旧版 2.14.0 的自检与参与者镜像不兼容，参见[镜像兼容说明](IMAGE_RELEASE.md#参与者镜像的-host-兼容性)。
+验证心跳和任务领取均由支持 protocol_version 的 Host 处理。未接管的登录路由需有效上游。
+v3 参与者共享草稿无需访问 `/api/verifiers/admission`。另行部署准入 Worker 时，若 Host 未接管该路由，需为其配置上游。
+排查 `participant-v1` 与旧版 2.14.0 Host 的自检问题时，参见[旧版镜像兼容说明](IMAGE_RELEASE.md#参与者镜像的-host-兼容性)。
 
 客户端内置 Compose 配置，不依赖单独的静态文件路由。个人镜像由 [v3 流水线](../.github/workflows/participant-v3.yml)
 构建并验收。先合入 Engine 的 dev 分支，待已审核的 `release-tag` 变更进入默认分支 main 自动发布，确认新镜像双架构均可匿名读取，再合入 Client 主分支。
