@@ -5,7 +5,10 @@
 //! off by default.
 
 use pm_data::{
-    problem_pass::{capture_problem_passes, confirm_problem_pass, ProblemPassStaging},
+    problem_pass::{
+        capture_problem_passes, confirm_problem_pass, load_staging_snapshot, save_staging_cas,
+        ProblemPassStaging,
+    },
     PgPoolConfig, PgPoolHandle, PgRepositories, ScoreLedgerRepository,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -199,6 +202,39 @@ async fn postgres_problem_pass_contract() {
         .unwrap();
     let staged = capture_problem_passes(&pool, t0 + 60.).await.unwrap();
     assert!(staged.is_empty());
+
+    // CAS guard: a stale snapshot version is refused; the current one applies.
+    let snap = load_staging_snapshot(&pool).await.unwrap();
+    assert!(save_staging_cas(&pool, &snap.doc, snap.version)
+        .await
+        .unwrap());
+    assert!(!save_staging_cas(&pool, &snap.doc, snap.version)
+        .await
+        .unwrap());
+
+    // Shared settle key: a batch already settled under the settle key (the
+    // transport path's key) is not re-booked by a manual confirm.
+    for member_id in ["m-a", "m-b"] {
+        sqlx::query(
+            "INSERT INTO internal_score_events
+                 (event_id, source, member_id, subject, points, ratio_snapshot,
+                  reversal_of, idempotency_key, created_at)
+             VALUES (gen_random_uuid()::text, 'problem_pass', $1, 'submit:L-c:ccc',
+                     5., NULL, NULL, $2, 1)",
+        )
+        .bind(member_id)
+        .bind(format!("submit:L-c:ccc:settle:{member_id}"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+    let balance_before: f64 = repo.score_balance("m-a", t0 + 70.).await.unwrap();
+    let appended = confirm_problem_pass(&repo, "submit:L-c:ccc", 100., t0 + 70.)
+        .await
+        .unwrap();
+    assert_eq!(appended, 0, "settle-key dedupe must book nothing new");
+    let balance_after: f64 = repo.score_balance("m-a", t0 + 80.).await.unwrap();
+    assert!((balance_after - balance_before).abs() < f64::EPSILON);
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

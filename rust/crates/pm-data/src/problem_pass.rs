@@ -148,36 +148,78 @@ pub fn expand_confirmation(item: &StagedProblemPass, total_points: f64) -> Vec<(
         .collect()
 }
 
-pub async fn load_staging(pool: &crate::PgPoolHandle) -> Result<ProblemPassStaging, DataError> {
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+/// Staging document paired with the `runtime_settings.version` it was read
+/// at. Writers save back through [`save_staging_cas`] so a concurrent writer
+/// can never be silently overwritten (lost-update guard).
+#[derive(Debug, Clone)]
+pub struct StagedSnapshot {
+    pub doc: ProblemPassStaging,
+    pub version: i64,
+}
+
+pub async fn load_staging_snapshot(
+    pool: &crate::PgPoolHandle,
+) -> Result<StagedSnapshot, DataError> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT value, version FROM runtime_settings WHERE name=$1")
             .bind(STAGING_KEY)
             .fetch_optional(pool.pool())
             .await?;
-    Ok(row
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|doc| ProblemPassStaging::read(&doc))
-        .unwrap_or_else(ProblemPassStaging::empty))
+    Ok(match row {
+        Some((raw, version)) => StagedSnapshot {
+            doc: serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|doc| ProblemPassStaging::read(&doc))
+                .unwrap_or_else(ProblemPassStaging::empty),
+            version,
+        },
+        // Version 0 marks "row absent"; the CAS insert creates it at 1.
+        None => StagedSnapshot {
+            doc: ProblemPassStaging::empty(),
+            version: 0,
+        },
+    })
 }
 
-pub async fn save_staging(
+pub async fn load_staging(pool: &crate::PgPoolHandle) -> Result<ProblemPassStaging, DataError> {
+    Ok(load_staging_snapshot(pool).await?.doc)
+}
+
+/// Compare-and-swap write against the staging row's `version` column:
+/// applies only when the row still carries `expected_version` (0 = row
+/// absent, inserted at version 1). Returns `false` when a concurrent writer
+/// moved the version first; callers reload and retry instead of losing the
+/// update.
+pub async fn save_staging_cas(
     pool: &crate::PgPoolHandle,
     staging: &ProblemPassStaging,
-) -> Result<(), DataError> {
+    expected_version: i64,
+) -> Result<bool, DataError> {
     let payload = serde_json::to_string(staging)
         .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
-    let mut tx = pool.begin_read_write().await?;
-    sqlx::query(
-        "INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)
-         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, version = runtime_settings.version + 1",
-    )
-    .bind(STAGING_KEY)
-    .bind(payload)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    let applied = if expected_version <= 0 {
+        let res = sqlx::query(
+            "INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(STAGING_KEY)
+        .bind(&payload)
+        .execute(pool.pool())
+        .await?;
+        res.rows_affected() == 1
+    } else {
+        let res = sqlx::query(
+            "UPDATE runtime_settings SET value = $2, version = version + 1
+             WHERE name = $1 AND version = $3",
+        )
+        .bind(STAGING_KEY)
+        .bind(&payload)
+        .bind(expected_version)
+        .execute(pool.pool())
+        .await?;
+        res.rows_affected() == 1
+    };
+    Ok(applied)
 }
 
 async fn ledger_balances(
@@ -209,13 +251,12 @@ pub async fn capture_problem_passes(
     if !problem_pass_hook_enabled(pool).await? {
         return Ok(Vec::new());
     }
-    let previous = load_staging(pool).await?;
-    let doc: Option<String> =
+    let outbox_doc: Option<String> =
         sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
             .bind(OUTBOX_KEY)
             .fetch_optional(pool.pool())
             .await?;
-    let outbox: Value = doc
+    let outbox: Value = outbox_doc
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .unwrap_or(Value::Null);
@@ -234,27 +275,34 @@ pub async fn capture_problem_passes(
             accepted.push((receipt_key, task_id));
         }
     }
-    let new_items = stage_new_passes(
-        &previous,
-        &accepted,
-        &ledger_balances(pool, now).await?,
-        now,
-    );
+    let balances = ledger_balances(pool, now).await?;
+    let mut snapshot = load_staging_snapshot(pool).await?;
+    let mut new_items = stage_new_passes(&snapshot.doc, &accepted, &balances, now);
     if new_items.is_empty() {
         return Ok(Vec::new());
     }
-    let mut items = previous.items.clone();
-    items.extend(new_items.clone());
-    save_staging(
-        pool,
-        &ProblemPassStaging {
-            schema_version: STAGING_SCHEMA_VERSION,
-            captured_at: now,
-            items,
-        },
-    )
-    .await?;
-    Ok(new_items)
+    let mut doc = ProblemPassStaging {
+        schema_version: STAGING_SCHEMA_VERSION,
+        captured_at: now,
+        items: snapshot.doc.items.clone(),
+    };
+    doc.items.extend(new_items.clone());
+    for _ in 0..3 {
+        if save_staging_cas(pool, &doc, snapshot.version).await? {
+            return Ok(new_items);
+        }
+        // A concurrent writer moved the version: reload, re-derive what is
+        // still missing (stage_new_passes skips already-staged receipts) and
+        // retry the CAS instead of losing either update.
+        snapshot = load_staging_snapshot(pool).await?;
+        new_items = stage_new_passes(&snapshot.doc, &accepted, &balances, now);
+        doc.items = snapshot.doc.items.clone();
+        doc.items.extend(new_items.clone());
+        doc.captured_at = now;
+    }
+    Err(DataError::Query(
+        "problem-pass staging write conflict".into(),
+    ))
 }
 
 /// Confirmation drain: append `problem_pass` ledger events (total × frozen
@@ -271,40 +319,55 @@ pub async fn confirm_problem_pass(
     if !total_points.is_finite() || total_points < 0. {
         return Err(DataError::Query("invalid confirmed points".into()));
     }
-    let mut staging = load_staging(&repo.pool).await?;
-    let Some(index) = staging
-        .items
-        .iter()
-        .position(|item| item.receipt_key == receipt_key)
-    else {
-        return Err(DataError::NotFound(format!(
-            "staged problem pass {receipt_key:?} not found"
-        )));
-    };
-    if staging.items[index].confirmed {
-        return Ok(0usize);
+    let mut snapshot = load_staging_snapshot(&repo.pool).await?;
+    for _attempt in 0..3 {
+        let Some(index) = snapshot
+            .doc
+            .items
+            .iter()
+            .position(|item| item.receipt_key == receipt_key)
+        else {
+            return Err(DataError::NotFound(format!(
+                "staged problem pass {receipt_key:?} not found"
+            )));
+        };
+        if snapshot.doc.items[index].confirmed {
+            return Ok(0usize);
+        }
+        let splits = expand_confirmation(&snapshot.doc.items[index], total_points);
+        let mut appended = 0usize;
+        for (member_id, points, ratio) in &splits {
+            let inserted = repo
+                .append_score_event(&crate::score_ledger::ScoreEventInput {
+                    source: crate::score_ledger::ScoreEventSource::ProblemPass,
+                    member_id: member_id.clone(),
+                    subject: receipt_key.to_string(),
+                    points: *points,
+                    ratio_snapshot: Some(*ratio),
+                    reversal_of: None,
+                    // Shared settle key with the transport path (goldbach_report):
+                    // whichever settles first books; the second is a no-op on this
+                    // key, so the two paths can never double-credit one batch.
+                    idempotency_key: Some(format!("{receipt_key}:settle:{member_id}")),
+                    created_at: now,
+                })
+                .await?;
+            appended += inserted as usize;
+        }
+        let total_appended: f64 = splits.iter().map(|(_, points, _)| *points).sum();
+        let mut doc = snapshot.doc.clone();
+        doc.items[index].confirmed = true;
+        doc.items[index].confirmed_points = total_appended;
+        if save_staging_cas(&repo.pool, &doc, snapshot.version).await? {
+            return Ok(appended);
+        }
+        // CAS conflict: reload and re-evaluate. Ledger appends are idempotent
+        // on the shared settle key, so the retry cannot double-credit.
+        snapshot = load_staging_snapshot(&repo.pool).await?;
     }
-    let splits = expand_confirmation(&staging.items[index], total_points);
-    let mut appended = 0usize;
-    for (member_id, points, ratio) in &splits {
-        repo.append_score_event(&crate::score_ledger::ScoreEventInput {
-            source: crate::score_ledger::ScoreEventSource::ProblemPass,
-            member_id: member_id.clone(),
-            subject: receipt_key.to_string(),
-            points: *points,
-            ratio_snapshot: Some(*ratio),
-            reversal_of: None,
-            idempotency_key: Some(format!("problem_pass:{receipt_key}:{member_id}")),
-            created_at: now,
-        })
-        .await?;
-        appended += 1;
-    }
-    let total_appended: f64 = splits.iter().map(|(_, points, _)| *points).sum();
-    staging.items[index].confirmed = true;
-    staging.items[index].confirmed_points = total_appended;
-    save_staging(&repo.pool, &staging).await?;
-    Ok(appended)
+    Err(DataError::Query(
+        "problem-pass staging write conflict".into(),
+    ))
 }
 
 #[cfg(test)]
