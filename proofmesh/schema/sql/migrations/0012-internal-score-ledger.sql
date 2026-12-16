@@ -39,10 +39,10 @@ BEGIN
         EXECUTE format(
             'SELECT count(*) FROM %1$I.internal_score_events o
               WHERE o.event_id = $1 AND o.member_id = $2
-                AND o.points = -NEW.points AND o.source <> ''reversal''',
+                AND o.points = -$3 AND o.source <> ''reversal''',
             TG_TABLE_SCHEMA)
         INTO original
-        USING NEW.reversal_of, NEW.member_id;
+        USING NEW.reversal_of, NEW.member_id, NEW.points;
         IF COALESCE(original, 0) = 0 THEN
             RAISE EXCEPTION 'a reversal must negate a non-reversal original event (same member and amount)';
         END IF;
