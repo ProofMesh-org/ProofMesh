@@ -7,7 +7,7 @@ use sqlx::{
 };
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PgPoolConfig {
     pub dsn: String,
     pub schema: Option<String>,
@@ -16,6 +16,22 @@ pub struct PgPoolConfig {
     pub acquire_timeout: Duration,
     pub idle_timeout: Option<Duration>,
     pub statement_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for PgPoolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render the DSN: it may carry a password and `{:?}` is used in
+        // logs/errors around the pool handle.
+        f.debug_struct("PgPoolConfig")
+            .field("dsn", &"<redacted>")
+            .field("schema", &self.schema)
+            .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("statement_timeout", &self.statement_timeout)
+            .finish()
+    }
 }
 
 impl Default for PgPoolConfig {
@@ -159,6 +175,7 @@ fn emit_pool_init_checkpoint(config: &PgPoolConfig, mode: &str, elapsed_ms: f64,
 pub struct PgPoolHandle {
     pool: PgPool,
     config: PgPoolConfig,
+    isolated: bool,
 }
 impl PgPoolHandle {
     pub async fn connect(config: &PgPoolConfig) -> Result<Self, DataError> {
@@ -174,6 +191,7 @@ impl PgPoolHandle {
         Ok(Self {
             pool: res?,
             config: config.clone(),
+            isolated: false,
         })
     }
     /// An explicit tenant schema with no fallback to public for scheduled writes.
@@ -185,6 +203,7 @@ impl PgPoolHandle {
         Ok(Self {
             pool: pool.connect_with(opts).await?,
             config: config.clone(),
+            isolated: true,
         })
     }
     pub fn connect_lazy(config: &PgPoolConfig) -> Result<Self, DataError> {
@@ -193,6 +212,7 @@ impl PgPoolHandle {
         let handle = Self {
             pool: pool.connect_lazy_with(opts),
             config: config.clone(),
+            isolated: false,
         };
         emit_pool_init_checkpoint(
             config,
@@ -208,9 +228,19 @@ impl PgPoolHandle {
     /// pool slot while the guarded work runs.
     pub async fn dedicated_connection(&self) -> Result<sqlx::PgConnection, DataError> {
         use sqlx::Connection;
-        let mut conn = sqlx::PgConnection::connect(&self.config.dsn).await?;
+        let mut conn = tokio::time::timeout(
+            self.config.acquire_timeout,
+            sqlx::PgConnection::connect(&self.config.dsn),
+        )
+        .await
+        .map_err(|_| DataError::Query("PostgreSQL connection timed out".into()))??;
         if let Some(schema) = &self.config.schema {
-            let path = format!("\"{schema}\", public");
+            // Isolated pools must not fall back to public.
+            let path = if self.isolated {
+                format!("\"{schema}\"")
+            } else {
+                format!("\"{schema}\", public")
+            };
             let configured = sqlx::query_scalar::<_, String>(
                 "SELECT pg_catalog.set_config('search_path', $2, false)
                  FROM pg_catalog.pg_namespace

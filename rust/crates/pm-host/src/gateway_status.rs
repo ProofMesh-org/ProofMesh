@@ -348,21 +348,57 @@ fn parse_status(bytes: &[u8]) -> Result<Value, StatusError> {
     // Check shape only. Identity, known states and receipt matching belong to
     // the domain, which also handles unconfirmed observations.
     const REQUIRED: [&str; 4] = ["gap", "kind", "handle", "state"];
-    fields.retain(|name, _| REQUIRED.contains(&name.as_str()) || name == "submission_id");
+    // The accepted verdict evidence used by the score capture: verdict,
+    // points and run_id must survive normalization.
+    const KEPT: [&str; 8] = [
+        "gap",
+        "kind",
+        "handle",
+        "state",
+        "submission_id",
+        "verdict",
+        "points",
+        "run_id",
+    ];
+    fields.retain(|name, _| KEPT.contains(&name.as_str()));
     if REQUIRED.iter().any(|name| !fields.contains_key(*name)) {
         return Err(StatusError::InvalidStatus);
     }
     for (name, value) in fields {
-        // A working lease can have no receipt yet.
-        if name == "submission_id" && value.is_null() {
-            continue;
-        }
-        let text = value.as_str().ok_or(StatusError::InvalidStatus)?;
-        if (name != "submission_id" && text.is_empty())
-            || text.len() > 200
-            || text.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(StatusError::InvalidStatus);
+        match name.as_str() {
+            // A working lease can have no receipt yet.
+            "submission_id" if value.is_null() => continue,
+            "gap" | "kind" | "handle" | "state" | "submission_id" => {
+                let text = value.as_str().ok_or(StatusError::InvalidStatus)?;
+                if (name != "submission_id" && text.is_empty())
+                    || text.len() > 200
+                    || text.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(StatusError::InvalidStatus);
+                }
+            }
+            "verdict" => match value.as_str() {
+                Some("ACCEPTED") | Some("REJECTED") => {}
+                _ => return Err(StatusError::InvalidStatus),
+            },
+            "points" => {
+                if value.is_null() {
+                    continue;
+                }
+                let points = value.as_f64().ok_or(StatusError::InvalidStatus)?;
+                if !points.is_finite() || points < 0. {
+                    return Err(StatusError::InvalidStatus);
+                }
+            }
+            "run_id" => {
+                if value.is_null() {
+                    continue;
+                }
+                if value.as_u64().filter(|run| *run > 0).is_none() {
+                    return Err(StatusError::InvalidStatus);
+                }
+            }
+            _ => return Err(StatusError::InvalidStatus),
         }
     }
     Ok(doc)
@@ -551,6 +587,47 @@ mod tests {
                 assert_eq!(result, Err(StatusError::InvalidStatus));
             }
         }
+    }
+
+    #[test]
+    fn preserves_accepted_verdict_evidence_and_rejects_bad_types() {
+        let mut doc: Value = serde_json::from_str(STATUS).unwrap();
+        doc["state"] = Value::from("accepted");
+        doc["verdict"] = Value::from("ACCEPTED");
+        doc["points"] = serde_json::json!(100);
+        doc["run_id"] = serde_json::json!(42);
+        doc["diagnostic"] = Value::from("private-diagnostic");
+        let parsed = parse_status(doc.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed["verdict"], "ACCEPTED");
+        assert_eq!(parsed["points"], 100);
+        assert_eq!(parsed["run_id"], 42);
+        // Unknown fields are stripped, never leaked into the observation.
+        assert!(parsed.get("diagnostic").is_none());
+
+        for (field, bad) in [
+            ("verdict", Value::from("MAYBE")),
+            ("verdict", Value::from(false)),
+            ("points", Value::from("100")),
+            ("points", serde_json::json!(-1)),
+            ("run_id", serde_json::json!(0)),
+            ("run_id", serde_json::json!(-3)),
+            ("run_id", Value::from("42")),
+        ] {
+            let mut broken = doc.clone();
+            broken[field] = bad;
+            assert_eq!(
+                parse_status(broken.to_string().as_bytes()),
+                Err(StatusError::InvalidStatus),
+                "{field} must reject the malformed value"
+            );
+        }
+        // Null verdict/points/run_id (e.g. still working) stays acceptable.
+        let mut working: Value = serde_json::from_str(STATUS).unwrap();
+        working["state"] = Value::from("working");
+        working["verdict"] = Value::Null;
+        working["points"] = Value::Null;
+        working["run_id"] = Value::Null;
+        assert!(parse_status(working.to_string().as_bytes()).is_ok());
     }
 
     #[test]

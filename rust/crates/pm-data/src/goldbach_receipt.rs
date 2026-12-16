@@ -374,6 +374,7 @@ async fn freeze_accepted_in_tx(
         confirmed: false,
         confirmed_points: 0.,
         confirmed_verdict: None,
+        confirmed_awards: None,
         desk: Some(desk.to_owned()),
         gap: Some(gap.to_owned()),
         run_id: Some(run_id),

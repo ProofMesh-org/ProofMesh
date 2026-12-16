@@ -309,16 +309,19 @@ pub async fn ingest_floor_credits(
     if !now.is_finite() || now < 0. {
         return Err(DataError::Query("invalid floor ingest time".into()));
     }
+    let repo = crate::repo::PgRepositories::new(pool.clone());
+    if !repo.score_ledger_enabled().await? {
+        return Ok(0);
+    }
+    // A malformed or enormous counter must not spin billions of writes: cap
+    // the newly credited hours per call and refuse absurd values.
+    const MAX_FLOOR_HOURS: u64 = 100_000;
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT name, value FROM runtime_settings
          WHERE starts_with(name, 'goldbach_points:user:')",
     )
     .fetch_all(pool.pool())
     .await?;
-    let repo = crate::repo::PgRepositories::new(pool.clone());
-    if !repo.score_ledger_enabled().await? {
-        return Ok(0);
-    }
     let mut appended = 0usize;
     for (name, raw) in rows {
         let Some(uid) = name
@@ -327,6 +330,9 @@ pub async fn ingest_floor_credits(
         else {
             continue;
         };
+        if uid <= 0 {
+            continue;
+        }
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
@@ -334,7 +340,16 @@ pub async fn ingest_floor_credits(
             .get("heartbeat")
             .and_then(Value::as_f64)
             .filter(|hours| hours.is_finite() && *hours >= 0.)
-            .map(|hours| hours.floor() as u64)
+            .map(|hours| {
+                // floor() the counter but keep only sane values; a corrupt
+                // huge number is clamped instead of looping.
+                let floored = hours.floor().max(0.);
+                if floored <= u64::MAX as f64 {
+                    (floored as u64).min(MAX_FLOOR_HOURS)
+                } else {
+                    MAX_FLOOR_HOURS
+                }
+            })
             .unwrap_or(0);
         if hours == 0 {
             continue;

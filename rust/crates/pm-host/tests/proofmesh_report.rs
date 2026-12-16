@@ -91,9 +91,22 @@ fn spawn_receiver(verdicts: Vec<Value>) -> (String, mpsc::Receiver<Value>) {
             }))
             .unwrap();
             let body = verdict.to_string();
+            let status = verdict
+                .get("http_status")
+                .and_then(Value::as_u64)
+                .unwrap_or(200);
+            let reason = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                401 => "Unauthorized",
+                409 => "Conflict",
+                429 => "Too Many Requests",
+                500 => "Internal Server Error",
+                _ => "OK",
+            };
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -120,7 +133,7 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
     pm_data::ensure_migration_schema(&admin, &schema)
         .await
         .unwrap();
-    let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(&schema))
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
     pm_data::apply_schema_migrations(
@@ -272,6 +285,33 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
     assert_eq!(items[1]["report_attempts"], json!(3));
     drop(rx_huge);
 
+    // 429 rate limit: batch kept unreported and no attempt burned; the tick
+    // defers the rest and the next tick retries normally (review blocking 2).
+    setting(&pool, "internal_score_ledger", json!({"enabled": true})).await;
+    setting(&pool, "goldbach_report_enabled", json!({"enabled": true})).await;
+    let (base_url_429, rx_429) = spawn_receiver(vec![
+        json!({"status": "pending", "http_status": 429}),
+        json!({"status": "pending"}),
+    ]);
+    let advanced = pm_host::proofmesh_report::report_tick(
+        &pool,
+        &ledger,
+        &client,
+        &base_url_429,
+        b"transport-test-secret",
+        101,
+        1_700_000_275.,
+    )
+    .await
+    .unwrap();
+    assert_eq!(advanced, 0);
+    let doc = staging(&pool).await;
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items[0]["reported"], json!(true));
+    assert_eq!(items[1]["reported"], json!(false));
+    assert_eq!(items[1]["report_attempts"], json!(3));
+    drop(rx_429);
+
     // Non-loopback plaintext scheme refused: no request at all.
     let advanced = pm_host::proofmesh_report::report_tick(
         &pool,
@@ -301,6 +341,34 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
     .await
     .unwrap();
     assert_eq!(advanced, 0);
+
+    // Single-connection pool: the tick must not deadlock (review blocking 3
+    // and the earlier T4 pool-size finding).
+    let pool1 = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 1,
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .unwrap();
+    let ledger1 = PgRepositories::new(pool1.clone());
+    let (base_url_pool1, rx_pool1) = spawn_receiver(vec![json!({"status": "pending"})]);
+    let advanced = pm_host::proofmesh_report::report_tick(
+        &pool1,
+        &ledger1,
+        &client,
+        &base_url_pool1,
+        b"transport-test-secret",
+        101,
+        1_700_000_290.,
+    )
+    .await
+    .unwrap();
+    assert_eq!(advanced, 1);
+    let doc = staging(&pool).await;
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items[1]["reported"], json!(false));
+    assert_eq!(items[1]["report_attempts"], json!(4));
+    drop(rx_pool1);
 
     // Switch off: no request, nothing moves.
     setting(&pool, "goldbach_report_enabled", json!({"enabled": false})).await;

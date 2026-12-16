@@ -663,19 +663,23 @@ where
     // connection (or process exit) releases the lock.
     use sqlx::Connection;
     let mut guard = pool.dedicated_connection().await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(key)
-        .fetch_one(&mut guard)
-        .await?;
+    let locked: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext(current_schema() || chr(31) || $1::text), hashtext('proofmesh_report_tick'))",
+    )
+    .bind(key)
+    .fetch_one(&mut guard)
+    .await?;
     if !locked {
         let _ = guard.close().await;
         return Ok(None);
     }
     let result = f().await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(key)
-        .execute(&mut guard)
-        .await;
+    let _ = sqlx::query(
+        "SELECT pg_advisory_unlock(hashtext(current_schema() || chr(31) || $1::text), hashtext('proofmesh_report_tick'))",
+    )
+    .bind(key)
+    .execute(&mut guard)
+    .await;
     let _ = guard.close().await;
     result.map(Some)
 }
@@ -691,7 +695,9 @@ pub fn reportable(item: &StagedProblemPass) -> bool {
         && item.gap.is_some()
         && item.run_id.is_some()
         && item.version.is_some()
-        && item.total_points.is_some()
+        && item
+            .total_points
+            .is_some_and(|points| points.is_finite() && points > 0.)
 }
 
 #[cfg(test)]
@@ -745,14 +751,18 @@ mod tests {
         let staged = stage_new_passes(
             &previous,
             &[
+                // Same desk as the staged item: skipped as a duplicate.
                 AcceptedPass {
                     receipt_key: "old".to_string(),
                     task_id: "L-old".into(),
+                    desk: Some("D".into()),
                     ..Default::default()
                 },
+                // Different desk: a distinct batch identity, staged.
                 AcceptedPass {
                     receipt_key: "new".to_string(),
                     task_id: "L-new".into(),
+                    desk: Some("E".into()),
                     ..Default::default()
                 },
             ],
