@@ -291,6 +291,98 @@ impl ScoreLedgerRepository for crate::repo::PgRepositories {
     }
 }
 
+/// Mirror the main site's 保底分 (floor) into the internal ledger.
+///
+/// The points-service projection keeps per-UID receipts in
+/// `runtime_settings[name='goldbach_points:user:<uid>']`; its `heartbeat`
+/// counter is the number of credited heartbeat hours, each worth one floor
+/// point (`HEARTBEAT_BONUS_POINTS = 1` on the main site). This function
+/// ensures exactly N floor events exist for that UID: one event per credited
+/// hour, keyed `floor:heartbeat:<uid>:<hour>` so repeated runs are idempotent
+/// and a counter that only grows adds only the missing hours. Goes through
+/// [`ScoreLedgerRepository::append_score_event`], so it respects the
+/// `internal_score_ledger` switch (off => nothing written).
+pub async fn ingest_floor_credits(
+    pool: &crate::PgPoolHandle,
+    now: f64,
+) -> Result<usize, DataError> {
+    if !now.is_finite() || now < 0. {
+        return Err(DataError::Query("invalid floor ingest time".into()));
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, value FROM runtime_settings
+         WHERE starts_with(name, 'goldbach_points:user:')",
+    )
+    .fetch_all(pool.pool())
+    .await?;
+    let repo = crate::repo::PgRepositories::new(pool.clone());
+    if !repo.score_ledger_enabled().await? {
+        return Ok(0);
+    }
+    let mut appended = 0usize;
+    for (name, raw) in rows {
+        let Some(uid) = name
+            .strip_prefix("goldbach_points:user:")
+            .and_then(|suffix| suffix.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let hours = doc
+            .get("heartbeat")
+            .and_then(Value::as_f64)
+            .filter(|hours| hours.is_finite() && *hours >= 0.)
+            .map(|hours| hours.floor() as u64)
+            .unwrap_or(0);
+        if hours == 0 {
+            continue;
+        }
+        let member: Option<String> =
+            sqlx::query_scalar("SELECT member_id FROM github_members WHERE github_id=$1")
+                .bind(uid)
+                .fetch_optional(pool.pool())
+                .await?;
+        let Some(member_id) = member else {
+            continue;
+        };
+        let prefix = format!("floor:heartbeat:{uid}:");
+        let existing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM internal_score_events
+             WHERE source='floor' AND starts_with(idempotency_key, $1)",
+        )
+        .bind(&prefix)
+        .fetch_one(pool.pool())
+        .await?;
+        let existing = existing.max(0) as u64;
+        for hour in (existing + 1)..=hours {
+            let event = ScoreEventInput {
+                source: ScoreEventSource::Floor,
+                member_id: member_id.clone(),
+                subject: format!("goldbach-heartbeat:{uid}"),
+                points: 1.0,
+                ratio_snapshot: None,
+                reversal_of: None,
+                idempotency_key: Some(format!("{prefix}{hour}")),
+                created_at: now,
+            };
+            match repo.append_score_event(&event).await? {
+                AppendOutcome::Appended => appended += 1,
+                AppendOutcome::Disabled => return Ok(appended),
+                AppendOutcome::Replayed => {}
+                AppendOutcome::Conflict => {
+                    return Err(DataError::Conflict(
+                        "floor event idempotency conflict".into(),
+                    ))
+                }
+                AppendOutcome::AlreadyReversed => {}
+            }
+        }
+    }
+    Ok(appended)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

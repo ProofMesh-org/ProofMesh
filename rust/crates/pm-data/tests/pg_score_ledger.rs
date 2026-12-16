@@ -267,6 +267,53 @@ async fn postgres_score_ledger_contract() {
             "{label} must be rejected by the schema constraints"
         );
     }
+    // Floor (保底分) ingestion: the main-site heartbeat counter mirrors into
+    // one-point floor events, idempotently and only for newly credited hours.
+    sqlx::query(
+        "INSERT INTO github_members(github_id, login, member_id, roles, joined_at, legacy_blocked)
+         VALUES(101, 'alice', 'Alice', '[]', 0, 0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runtime_settings(name,value,version) VALUES('goldbach_points:user:101',$1,1)",
+    )
+    .bind(r#"{"heartbeat": 2}"#)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let before = repo.score_balance("Alice", t0 + 100.).await.unwrap();
+    let appended = pm_data::score_ledger::ingest_floor_credits(&pool, t0 + 100.)
+        .await
+        .unwrap();
+    assert_eq!(appended, 2);
+    assert_eq!(
+        repo.score_balance("Alice", t0 + 100.).await.unwrap(),
+        before + 2.
+    );
+    // Replay adds nothing; a growing counter adds only the missing hours.
+    assert_eq!(
+        pm_data::score_ledger::ingest_floor_credits(&pool, t0 + 101.)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query("UPDATE runtime_settings SET value=$1 WHERE name='goldbach_points:user:101'")
+        .bind(r#"{"heartbeat": 3}"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        pm_data::score_ledger::ingest_floor_credits(&pool, t0 + 102.)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        repo.score_balance("Alice", t0 + 105.).await.unwrap(),
+        before + 3.
+    );
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

@@ -911,10 +911,21 @@ pub fn spawn_goldbach_accepted_status_loop(
             if !triggered || *shutdown_rx.borrow() {
                 break;
             }
-            let frozen =
-                goldbach_accepted_status_once(&pool, &cli, &state_dir, &site, now_seconds()).await;
+            let now = now_seconds();
+            let frozen = goldbach_accepted_status_once(&pool, &cli, &state_dir, &site, now).await;
             if frozen > 0 {
                 tracing::info!(target: "proofmesh.report", frozen, "accepted statuses frozen");
+            }
+            // Mirror newly credited main-site heartbeat (保底) hours into the
+            // local ledger as floor events; the ledger switch gates the write.
+            match pm_data::score_ledger::ingest_floor_credits(&pool, now).await {
+                Ok(floor) if floor > 0 => {
+                    tracing::info!(target: "proofmesh.report", floor, "floor credits ingested")
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(target: "proofmesh.report", %err, "floor credit ingest failed")
+                }
             }
         }
         tracing::info!("background goldbach accepted status loop stopped");
