@@ -286,6 +286,22 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
     .unwrap();
     assert_eq!(advanced, 0);
 
+    // The loop entrypoint shares the same guards: an empty secret is refused
+    // before any request (review blocking 1).
+    let advanced = pm_host::proofmesh_report::report_tick_with_stop(
+        &pool,
+        &ledger,
+        &client,
+        "http://127.0.0.1:9",
+        b"",
+        101,
+        1_700_000_280.,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(advanced, 0);
+
     // Switch off: no request, nothing moves.
     setting(&pool, "goldbach_report_enabled", json!({"enabled": false})).await;
     let (base_url3, rx3) = spawn_receiver(vec![json!({"status": "posted", "awards": []})]);

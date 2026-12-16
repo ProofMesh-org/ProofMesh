@@ -7,7 +7,7 @@ use sqlx::{
 };
 use std::time::{Duration, Instant};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PgPoolConfig {
     pub dsn: String,
     pub schema: Option<String>,
@@ -156,7 +156,10 @@ fn emit_pool_init_checkpoint(config: &PgPoolConfig, mode: &str, elapsed_ms: f64,
 }
 
 #[derive(Clone, Debug)]
-pub struct PgPoolHandle(PgPool);
+pub struct PgPoolHandle {
+    pool: PgPool,
+    config: PgPoolConfig,
+}
 impl PgPoolHandle {
     pub async fn connect(config: &PgPoolConfig) -> Result<Self, DataError> {
         let started = Instant::now();
@@ -168,7 +171,10 @@ impl PgPoolHandle {
             started.elapsed().as_secs_f64() * 1000.0,
             res.is_ok(),
         );
-        Ok(Self(res?))
+        Ok(Self {
+            pool: res?,
+            config: config.clone(),
+        })
     }
     /// An explicit tenant schema with no fallback to public for scheduled writes.
     pub async fn connect_isolated(config: &PgPoolConfig) -> Result<Self, DataError> {
@@ -176,12 +182,18 @@ impl PgPoolHandle {
             return Err(DataError::Query("explicit schema required".into()));
         }
         let (pool, opts) = config.options(true)?;
-        Ok(Self(pool.connect_with(opts).await?))
+        Ok(Self {
+            pool: pool.connect_with(opts).await?,
+            config: config.clone(),
+        })
     }
     pub fn connect_lazy(config: &PgPoolConfig) -> Result<Self, DataError> {
         let started = Instant::now();
         let (pool, opts) = config.options(false)?;
-        let handle = Self(pool.connect_lazy_with(opts));
+        let handle = Self {
+            pool: pool.connect_lazy_with(opts),
+            config: config.clone(),
+        };
         emit_pool_init_checkpoint(
             config,
             "lazy",
@@ -190,6 +202,41 @@ impl PgPoolHandle {
         );
         Ok(handle)
     }
+    /// A fresh connection outside the pool, configured like the pool's
+    /// connections (schema search_path and statement timeout). Used for
+    /// session-scoped advisory locks so the holder never borrows a second
+    /// pool slot while the guarded work runs.
+    pub async fn dedicated_connection(&self) -> Result<sqlx::PgConnection, DataError> {
+        use sqlx::Connection;
+        let mut conn = sqlx::PgConnection::connect(&self.config.dsn).await?;
+        if let Some(schema) = &self.config.schema {
+            let path = format!("\"{schema}\", public");
+            let configured = sqlx::query_scalar::<_, String>(
+                "SELECT pg_catalog.set_config('search_path', $2, false)
+                 FROM pg_catalog.pg_namespace
+                 WHERE nspname = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')",
+            )
+            .bind(schema)
+            .bind(&path)
+            .fetch_optional(&mut conn)
+            .await?;
+            if configured.is_none() {
+                use sqlx::Connection;
+                let _ = conn.close().await;
+                return Err(DataError::Query(
+                    "configured PostgreSQL schema is missing or inaccessible".into(),
+                ));
+            }
+        }
+        if let Some(timeout) = self.config.statement_timeout {
+            let ms = timeout.as_nanos().div_ceil(1_000_000).to_string();
+            sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, false)")
+                .bind(ms)
+                .execute(&mut conn)
+                .await?;
+        }
+        Ok(conn)
+    }
     pub async fn health_check(&self) -> Result<(), DataError> {
         let mut tx = self.begin_read_only().await?;
         sqlx::query("SELECT 1").execute(&mut *tx).await?;
@@ -197,15 +244,15 @@ impl PgPoolHandle {
         Ok(())
     }
     pub async fn begin_read_only(&self) -> Result<Transaction<'_, Postgres>, DataError> {
-        Ok(self.0.begin_with(READ_ONLY_BEGIN).await?)
+        Ok(self.pool.begin_with(READ_ONLY_BEGIN).await?)
     }
     pub async fn begin_read_write(&self) -> Result<Transaction<'_, Postgres>, DataError> {
-        Ok(self.0.begin().await?)
+        Ok(self.pool.begin().await?)
     }
     pub fn pool(&self) -> &PgPool {
-        &self.0
+        &self.pool
     }
     pub async fn close(&self) {
-        self.0.close().await
+        self.pool.close().await
     }
 }

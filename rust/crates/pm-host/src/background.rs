@@ -830,9 +830,24 @@ pub async fn goldbach_accepted_status_once(
         if entry["action"].as_str() != Some("submit") {
             continue;
         }
+        // Already frozen: never re-run the external status CLI for a historical
+        // accepted task on every tick.
+        if entry["remote_status"].as_str() == Some("accepted") {
+            continue;
+        }
         let Some(task) = entry["task_id"].as_str().filter(|t| !t.is_empty()) else {
             continue;
         };
+        // task_id becomes a path component under state_dir: reject anything
+        // that could escape it.
+        if task == "."
+            || task == ".."
+            || task.contains('/')
+            || task.contains('\\')
+            || task.contains("..")
+        {
+            continue;
+        }
         let job = &jobs["jobs"][task];
         let attempt = job["attempt"].as_u64().unwrap_or(0);
         let dir = if attempt == 0 {

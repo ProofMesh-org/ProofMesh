@@ -113,6 +113,23 @@ pub async fn report_tick(
     signer: u64,
     now: f64,
 ) -> Result<usize, DataError> {
+    report_tick_with_stop(pool, ledger, client, base_url, secret, signer, now, None).await
+}
+
+/// Validated tick entrypoint shared by [`report_tick`] and the background loop
+/// (review blocking 1: the loop must not bypass the origin, ledger-switch and
+/// secret guards). `stop` is checked between items.
+#[allow(clippy::too_many_arguments)]
+pub async fn report_tick_with_stop(
+    pool: &PgPoolHandle,
+    ledger: &dyn ScoreLedgerRepository,
+    client: &reqwest::Client,
+    base_url: &str,
+    secret: &[u8],
+    signer: u64,
+    now: f64,
+    stop: Option<watch::Receiver<bool>>,
+) -> Result<usize, DataError> {
     if !report_enabled(pool).await? {
         return Ok(0);
     }
@@ -145,35 +162,9 @@ pub async fn report_tick(
         );
         return Ok(0);
     }
-    report_tick_stopping(pool, ledger, client, &origin, secret, signer, now, None).await
-}
-
-/// Same as [`report_tick`] but checks `stop` between items and enforces a
-/// per-tick time budget, so a long backlog cannot delay shutdown or run with
-/// an expired first-request timestamp (review T5).
-#[allow(clippy::too_many_arguments)]
-pub async fn report_tick_stopping(
-    pool: &PgPoolHandle,
-    ledger: &dyn ScoreLedgerRepository,
-    client: &reqwest::Client,
-    origin: &str,
-    secret: &[u8],
-    signer: u64,
-    now: f64,
-    stop: Option<watch::Receiver<bool>>,
-) -> Result<usize, DataError> {
     let stop = stop.map(std::sync::Mutex::new);
     match with_session_advisory_lock(pool, TICK_LOCK_KEY, || {
-        report_tick_inner(
-            pool,
-            ledger,
-            client,
-            origin,
-            secret,
-            signer,
-            now,
-            stop.as_ref(),
-        )
+        report_tick_inner(pool, client, &origin, secret, signer, now, stop.as_ref())
     })
     .await?
     {
@@ -214,7 +205,6 @@ async fn persist_item_state(
 #[allow(clippy::too_many_arguments)]
 async fn report_tick_inner(
     pool: &PgPoolHandle,
-    ledger: &dyn ScoreLedgerRepository,
     client: &reqwest::Client,
     base_url: &str,
     secret: &[u8],
@@ -306,6 +296,13 @@ async fn report_tick_inner(
                             changed = true;
                         }
                         Ok(response) => {
+                            // 429 is not a success status: check it first so the
+                            // rate-limit branch is reachable and attempts are
+                            // not burned (review blocking 2).
+                            if response.status().as_u16() == 429 {
+                                tracing::warn!(target: "proofmesh.report", "receiver rate limited; remaining items deferred");
+                                break;
+                            }
                             if !response.status().is_success()
                                 || response
                                     .content_length()
@@ -313,9 +310,6 @@ async fn report_tick_inner(
                             {
                                 attempts += 1;
                                 changed = true;
-                            } else if response.status().as_u16() == 429 {
-                                tracing::warn!(target: "proofmesh.report", "receiver rate limited; remaining items deferred");
-                                break;
                             } else {
                                 match read_body_capped(response).await {
                                     Err(err) => {
@@ -352,7 +346,6 @@ async fn report_tick_inner(
                             ReportOutcome::Posted { .. } | ReportOutcome::NoCredit => {
                                 let applied = apply_report_result(
                                     pool,
-                                    ledger,
                                     &identity.desk,
                                     &identity.submission_id,
                                     &outcome,
@@ -456,13 +449,13 @@ pub fn spawn_proofmesh_report_loop(
             ) else {
                 continue;
             };
-            let Some(secret) =
-                std::env::var_os(SECRET_ENV).map(|value| value.to_string_lossy().into_owned())
-            else {
+            // Strict UTF-8: a non-Unicode secret is refused rather than lossily
+            // converted; an empty secret is rejected by the shared guard.
+            let Ok(secret) = std::env::var(SECRET_ENV) else {
                 continue;
             };
             let ledger = PgRepositories::new(pool.clone());
-            match report_tick_stopping(
+            match report_tick_with_stop(
                 &pool,
                 &ledger,
                 &client,

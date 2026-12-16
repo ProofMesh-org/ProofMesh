@@ -349,6 +349,13 @@ async fn freeze_accepted_in_tx(
     }) {
         return Ok(false);
     }
+    // The official accepted status must carry the score to distribute; an
+    // absent/null points value must not freeze a stage with total_points=None
+    // (which would strand the pass forever).
+    let total_points = status["points"]
+        .as_f64()
+        .filter(|points| points.is_finite() && *points >= 0.)
+        .ok_or_else(|| DataError::Query("accepted status has no points".into()))?;
     let balances: Vec<(String, f64)> = sqlx::query_as(
         "SELECT member_id, SUM(points) FROM internal_score_events
           WHERE created_at <= $1 GROUP BY member_id",
@@ -366,11 +373,12 @@ async fn freeze_accepted_in_tx(
         captured_at: now,
         confirmed: false,
         confirmed_points: 0.,
+        confirmed_verdict: None,
         desk: Some(desk.to_owned()),
         gap: Some(gap.to_owned()),
         run_id: Some(run_id),
         version: Some(1),
-        total_points: status["points"].as_f64(),
+        total_points: Some(total_points),
         reported: false,
         report_attempts: 0,
         report_stuck: false,
@@ -409,6 +417,8 @@ async fn freeze_accepted_in_tx(
         "run_id": run_id,
         "desk": desk,
         "gap": gap,
+        "version": 1,
+        "total": total_points,
         "at": now,
     });
     Ok(true)

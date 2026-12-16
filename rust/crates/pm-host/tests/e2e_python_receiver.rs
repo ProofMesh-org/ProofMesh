@@ -22,8 +22,9 @@ async fn rust_transport_lands_whole_points_in_receiver_and_local_ledger() {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         return;
     };
-    let receiver_repo = std::env::var("PROOFMESH_E2E_RECEIVER_REPO")
-        .unwrap_or_else(|_| "G:/ProofMesh项目工作区/gw507b".into());
+    let Ok(receiver_repo) = std::env::var("PROOFMESH_E2E_RECEIVER_REPO") else {
+        return;
+    };
     if !std::path::Path::new(&receiver_repo).is_dir() {
         // The receiver module lives in the goldbach-web worktree; skip where it
         // is not checked out (e.g. the ProofMesh-only CI runner).
@@ -37,10 +38,7 @@ async fn rust_transport_lands_whole_points_in_receiver_and_local_ledger() {
     let _ = std::fs::remove_file(&port_file);
     let mut child = std::process::Command::new("python")
         .arg(&script)
-        .arg(
-            std::env::var("PROOFMESH_E2E_RECEIVER_REPO")
-                .unwrap_or_else(|_| "G:/ProofMesh项目工作区/gw507b".into()),
-        )
+        .arg(&receiver_repo)
         .arg(&db)
         .arg(&port_file)
         .arg("e2e-secret")
