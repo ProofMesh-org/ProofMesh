@@ -430,8 +430,14 @@ pub async fn apply_report_result(
             "staged problem pass {submission_id:?} not found"
         )));
     };
-    let frozen_members: std::collections::BTreeSet<String> =
+    let mut frozen_members: std::collections::BTreeSet<String> =
         doc.items[index].ratio_vector.keys().cloned().collect();
+    if frozen_members.is_empty() {
+        // Cold-start: the staged item has no ratio vector yet, so the frozen
+        // member set is the currently-bound roster; a later binding joins via
+        // the next amendment instead of walling this batch.
+        frozen_members = roster.keys().cloned().collect();
+    }
     let expected: BTreeMap<u64, String> = roster
         .iter()
         .filter(|(member, _)| frozen_members.contains(*member))
