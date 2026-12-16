@@ -238,6 +238,36 @@ async fn postgres_score_ledger_contract() {
         ));
     }
 
+    // PostgreSQL float8 semantics: NaN compares greater than +Infinity and
+    // NaN = NaN is TRUE, so the constraints must pin finite ranges explicitly.
+    for (label, sql) in [
+        (
+            "created_at NaN",
+            "INSERT INTO internal_score_events (event_id,source,member_id,subject,points,idempotency_key,created_at) VALUES ('x1','floor','Alice','x',1,'k-nan','NaN'::float8)",
+        ),
+        (
+            "created_at Infinity",
+            "INSERT INTO internal_score_events (event_id,source,member_id,subject,points,idempotency_key,created_at) VALUES ('x2','floor','Alice','x',1,'k-inf','Infinity'::float8)",
+        ),
+        (
+            "points Infinity",
+            "INSERT INTO internal_score_events (event_id,source,member_id,subject,points,idempotency_key,created_at) VALUES ('x3','floor','Alice','x','Infinity'::float8,'k-pinf',1)",
+        ),
+        (
+            "points NaN",
+            "INSERT INTO internal_score_events (event_id,source,member_id,subject,points,idempotency_key,created_at) VALUES ('x4','floor','Alice','x','NaN'::float8,'k-pnan',1)",
+        ),
+        (
+            "ratio NaN",
+            "INSERT INTO internal_score_events (event_id,source,member_id,subject,points,ratio_snapshot,idempotency_key,created_at) VALUES ('x5','floor','Alice','x',1,'NaN'::float8,'k-rnan',1)",
+        ),
+    ] {
+        assert!(
+            sqlx::query(sql).execute(pool.pool()).await.is_err(),
+            "{label} must be rejected by the schema constraints"
+        );
+    }
+
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
         .await

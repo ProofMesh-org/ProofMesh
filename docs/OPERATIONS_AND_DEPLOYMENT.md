@@ -647,7 +647,7 @@ sha256sum "$snapshot"
 
 ### 内部分数账本的角色隔离（#507，DBA 手动执行）
 
-应用不会自动执行角色隔离。迁移用 owner 角色运行；运行服务使用独立的运行角色。迁移完成后由 DBA 以 owner/超级用户执行 `docs/sql/507-internal-score-ledger-roles.sql`（替换 `schema` 与 `runtime` 变量），给运行角色常规表的 DML 权限，同时把 `internal_score_events` 收紧为 `SELECT, INSERT`（回收 UPDATE/DELETE/TRUNCATE）。脚本会打印可选的核验 SQL：`SELECT` 为 t，`UPDATE`/`DELETE`/`TRUNCATE` 应为 f。触发器级 append-only 仍然保留，作为第二道防线。
+应用不会自动执行角色隔离。迁移用 owner 角色运行；运行服务使用独立的运行角色。迁移完成后由 DBA 以 owner/超级用户执行 `docs/sql/507-internal-score-ledger-roles.sql`（替换 `schema`、`runtime`、`owner` 变量），给运行角色 schema USAGE 与常规表的 DML 权限，同时把 `internal_score_events` 收紧为 `SELECT, INSERT`（回收 UPDATE/DELETE/TRUNCATE），并回收运行角色对 `schema_migrations` 的写权限。脚本会打印可选的核验 SQL：`SELECT` 为 t，`UPDATE`/`DELETE`/`TRUNCATE` 应为 f。触发器级 append-only 仍然保留，作为第二道防线。
 
 ### Goldbach 积分同步（默认关闭）
 
