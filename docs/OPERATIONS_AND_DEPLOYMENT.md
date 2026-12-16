@@ -645,6 +645,10 @@ sha256sum "$snapshot"
 
 预检只读源快照。建表迁移单独提交，导入事务会在获取写锁后重新确认目标为空。核对标准输出的 JSON 报告、源文件摘要、行数、序列和业务抽样后再切换。若提交响应丢失，先运行 `--verify-only`，不要直接重复写入。Rust 导入器拒绝非空目标和未知源列，不提供 `--truncate`。旧版 `scripts/migrate_sqlite_to_pg.py` 仅保留为历史兼容入口。两版摘要算法不同，跨版本对照应核对实际业务行和下一序列值。
 
+### 内部分数账本的角色隔离（#507，DBA 手动执行）
+
+应用不会自动执行角色隔离。迁移用 owner 角色运行；运行服务使用独立的运行角色。迁移完成后由 DBA 以 owner/超级用户执行 `docs/sql/507-internal-score-ledger-roles.sql`（替换 `schema` 与 `runtime` 变量），给运行角色常规表的 DML 权限，同时把 `internal_score_events` 收紧为 `SELECT, INSERT`（回收 UPDATE/DELETE/TRUNCATE）。脚本会打印可选的核验 SQL：`SELECT` 为 t，`UPDATE`/`DELETE`/`TRUNCATE` 应为 f。触发器级 append-only 仍然保留，作为第二道防线。
+
 ### Goldbach 积分同步（默认关闭）
 
 先在 goldbach-web 配置受信的集体 GitHub UID 与独立服务密钥，确认两端时钟同步。引擎复用 PostgreSQL runtime_settings，网关与积分进程必须连接同一个 Host 库和 schema。
