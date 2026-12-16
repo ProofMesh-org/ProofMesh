@@ -229,6 +229,18 @@ async fn report_tick_inner(
         .filter(|item| reportable(item))
         .flat_map(|item| item.ratio_vector.keys().cloned())
         .collect();
+    // Cold-start fallback (#507 hard-injury 3): a brand-new ledger has no
+    // balances, so ratio vectors are empty and the first split would never be
+    // reportable. Fall back to an equal split over every bound member so the
+    // first batch can post instead of deadlocking at zero.
+    let fallback_ids: Vec<String> = pm_data::problem_pass::bound_member_ids(pool)
+        .await
+        .unwrap_or_default();
+    for id in &fallback_ids {
+        if !member_ids.contains(id) {
+            member_ids.push(id.clone());
+        }
+    }
     member_ids.sort();
     member_ids.dedup();
     if member_ids.is_empty() {
@@ -270,10 +282,17 @@ async fn report_tick_inner(
             let body_result: Result<String, String> = match frozen_body.clone() {
                 Some(frozen) => Ok(frozen),
                 None => {
+                    let shares: std::collections::BTreeMap<String, f64> =
+                        if original.ratio_vector.is_empty() && !fallback_ids.is_empty() {
+                            let n = fallback_ids.len() as f64;
+                            fallback_ids.iter().map(|id| (id.clone(), 1. / n)).collect()
+                        } else {
+                            original.ratio_vector.clone()
+                        };
                     let payload = build_distribution_payload(
                         &identity,
                         original.total_points.unwrap_or_default(),
-                        &original.ratio_vector,
+                        &shares,
                         &roster,
                     );
                     if payload.members.is_empty() {
@@ -379,7 +398,9 @@ async fn report_tick_inner(
                         }
                         if let Some(outcome) = outcome {
                             match outcome {
-                                ReportOutcome::Posted { .. } | ReportOutcome::NoCredit => {
+                                ReportOutcome::Posted { .. }
+                                | ReportOutcome::NoCredit
+                                | ReportOutcome::Reversed => {
                                     let applied = apply_report_result(
                                         pool,
                                         &identity.desk,

@@ -24,25 +24,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS internal_score_events_one_reversal
 -- Append-only guard: UPDATE/DELETE are rejected, and a reversal row must
 -- negate the original event's member and amount. The check is enforced in the
 -- database so a direct SQL writer cannot bypass the repository contract.
-CREATE OR REPLACE FUNCTION internal_score_events_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION internal_score_events_append_only() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    original BIGINT;
 BEGIN
     IF TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'internal_score_events is append-only; use a reversal event';
     END IF;
     IF NEW.source = 'reversal' THEN
-        IF NOT EXISTS (
-            SELECT 1 FROM internal_score_events o
-            WHERE o.event_id = NEW.reversal_of
-              AND o.member_id = NEW.member_id
-              AND o.points = -NEW.points
-              AND o.source <> 'reversal'
-        ) THEN
+        -- Qualify with TG_TABLE_SCHEMA so a granted account cannot point the
+        -- unqualified name at a decoy table via its own search_path (the 0009
+        -- isolation pattern).
+        EXECUTE format(
+            'SELECT count(*) FROM %1$I.internal_score_events o
+              WHERE o.event_id = $1 AND o.member_id = $2
+                AND o.points = -NEW.points AND o.source <> ''reversal''',
+            TG_TABLE_SCHEMA)
+        INTO original
+        USING NEW.reversal_of, NEW.member_id;
+        IF COALESCE(original, 0) = 0 THEN
             RAISE EXCEPTION 'a reversal must negate a non-reversal original event (same member and amount)';
         END IF;
     END IF;
     RETURN NEW;
 END $$;
-CREATE OR REPLACE FUNCTION internal_score_events_no_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION internal_score_events_no_truncate() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     RAISE EXCEPTION 'internal_score_events is append-only; TRUNCATE is not allowed';
 END $$;

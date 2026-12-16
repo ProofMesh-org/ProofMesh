@@ -631,6 +631,15 @@ pub async fn confirm_problem_pass(
 /// member_id -> (github uid, login) for the cluster roster; members without a
 /// github_members row are unbound and stay out of the distributions members
 /// list (#540: unbound members remain in the denominator for later backfill).
+/// All bound member ids (cold-start fallback source for the first split).
+pub async fn bound_member_ids(pool: &crate::PgPoolHandle) -> Result<Vec<String>, DataError> {
+    Ok(sqlx::query_scalar(
+        "SELECT member_id FROM github_members WHERE github_id IS NOT NULL ORDER BY member_id",
+    )
+    .fetch_all(pool.pool())
+    .await?)
+}
+
 pub async fn cluster_roster(
     pool: &crate::PgPoolHandle,
     member_ids: &[String],

@@ -219,6 +219,9 @@ pub enum ReportOutcome {
     NoCredit,
     /// Settled: per-UID awards in whole points (the receiver's unit).
     Posted { awards: Vec<(u64, u64)> },
+    /// The receiver reversed an earlier posted batch: terminal, drain the pass
+    /// so the uploader stops retrying instead of treating it as an error.
+    Reversed,
 }
 
 /// Parse a distributions response body. Anything missing, unknown or
@@ -264,6 +267,7 @@ pub fn parse_report_response(body: &Value) -> Result<ReportOutcome, DataError> {
             }
             Ok(ReportOutcome::Posted { awards: parsed })
         }
+        "reversed" => Ok(ReportOutcome::Reversed),
         other => Err(DataError::Decode(format!("unknown report status {other}"))),
     }
 }
@@ -621,6 +625,7 @@ pub async fn apply_report_result(
     doc.items[index].confirmed_points = awarded_points;
     doc.items[index].confirmed_verdict = Some(match outcome {
         ReportOutcome::Posted { .. } => "posted".to_owned(),
+        ReportOutcome::Reversed => "reversed".to_owned(),
         _ => "no_credit".to_owned(),
     });
     doc.items[index].confirmed_awards = Some(match outcome {
