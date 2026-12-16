@@ -377,8 +377,9 @@ fn parse_status(bytes: &[u8]) -> Result<Value, StatusError> {
                     return Err(StatusError::InvalidStatus);
                 }
             }
-            "verdict" => match value.as_str() {
-                Some("ACCEPTED") | Some("REJECTED") => {}
+            "verdict" => match value {
+                Value::Null => {}
+                Value::String(text) if text == "ACCEPTED" || text == "REJECTED" => {}
                 _ => return Err(StatusError::InvalidStatus),
             },
             "points" => {
