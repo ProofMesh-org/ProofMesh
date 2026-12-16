@@ -22,7 +22,7 @@ pub use planner::{MockPlannerRepo, MockPlannerState};
 use pm_domain::*;
 pub use queue::{
     MockCertificateJob, MockModuleBuildJob, MockNodeLease, MockQueueRepo, MockQueueState,
-    MockVerificationJob, MockWorkerSlot,
+    MockVerificationJob, MockWorkerProfile, MockWorkerSlot,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},

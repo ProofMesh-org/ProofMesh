@@ -706,6 +706,37 @@ WITH candidate AS (
                      OR EXISTS(SELECT 1 FROM pm_json_each(worker.selfcheck_state, '$.L2.environment.imports')
                                WHERE value = 'Mathlib'))
             ))
+            AND (
+                job.required_imports = '[]'
+                OR (
+                    job.kind <> 'L2'
+                    AND job.backend = 'mock'
+                    AND worker.backend = 'mock'
+                    AND pm_json_type(worker.capabilities, '$.mock_static_imports') = 'true'
+                )
+                OR (
+                    pm_json_type(job.required_imports) = 'array'
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM (SELECT pm_json_extract_jsonb(worker.capabilities, '$') AS caps) AS wc
+                        CROSS JOIN pm_json_each(job.required_imports) AS needed
+                        CROSS JOIN LATERAL (
+                            SELECT CASE
+                                WHEN strpos(needed.value, '@') > 0 THEN
+                                    CASE WHEN job.kind = 'L2' THEN 'l2_module_builds' ELSE 'module_builds' END
+                                ELSE
+                                    CASE WHEN job.kind = 'L2' THEN 'l2_modules' ELSE 'modules' END
+                            END AS field
+                        ) AS target
+                        WHERE (
+                            needed.type = 'text'
+                            AND needed.value IS NOT NULL
+                            AND jsonb_typeof(wc.caps -> target.field) = 'array'
+                            AND (wc.caps -> target.field) ? needed.value
+                        ) IS NOT TRUE
+                    )
+                )
+            )
       )
     ORDER BY CASE WHEN $14 AND preferred_member_id = $6 THEN 0 ELSE 1 END, priority DESC, created_at ASC, seq ASC
     FOR UPDATE SKIP LOCKED
@@ -888,6 +919,35 @@ WITH candidate AS (
                 pm_json_bool_int(w.selfcheck_state, '$.CERTIFICATE.ok') = 1
                 AND pm_json_num(w.selfcheck_state, '$.CERTIFICATE.due_at') > $7
             ))
+            AND (
+                c.required_imports = '[]'
+                OR (
+                    w.backend = 'mock'
+                    AND pm_json_type(w.capabilities, '$.mock_static_imports') = 'true'
+                )
+                OR (
+                    pm_json_type(c.required_imports) = 'array'
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM (SELECT pm_json_extract_jsonb(w.capabilities, '$') AS caps) AS wc
+                        CROSS JOIN pm_json_each(c.required_imports) AS needed
+                        CROSS JOIN LATERAL (
+                            SELECT CASE
+                                WHEN jsonb_typeof(wc.caps -> 'certificate_modules') = 'array' THEN
+                                    CASE WHEN strpos(needed.value, '@') > 0 THEN 'certificate_module_builds' ELSE 'certificate_modules' END
+                                ELSE
+                                    CASE WHEN strpos(needed.value, '@') > 0 THEN 'module_builds' ELSE 'modules' END
+                            END AS field
+                        ) AS target
+                        WHERE (
+                            needed.type = 'text'
+                            AND needed.value IS NOT NULL
+                            AND jsonb_typeof(wc.caps -> target.field) = 'array'
+                            AND (wc.caps -> target.field) ? needed.value
+                        ) IS NOT TRUE
+                    )
+                )
+            )
       )
       AND c.baseline_id = $1
       AND t.merged_source IS NOT NULL

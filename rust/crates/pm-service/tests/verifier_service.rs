@@ -1516,3 +1516,322 @@ async fn job_heartbeat_enforces_worker_ownership_and_metrics_render_includes_poo
     assert!(text.contains("proofmesh_rust_db_pool_connections{state=\"active\"} 1\n"));
     assert!(text.contains("proofmesh_rust_http_requests_total 11\n"));
 }
+
+#[tokio::test]
+async fn claim_verification_job_matches_worker_required_imports() {
+    use serde_json::json;
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let now = 2_000.0;
+    let main_build = format!("Main@{}", "ab".repeat(32));
+    let other_build = format!("Main@{}", "cd".repeat(32));
+
+    // Worker with standard Mathlib/Batteries only (missing Main).
+    svc.record_heartbeat(
+        &caller,
+        &heartbeat_req(
+            "w-basic-mods",
+            "2.14.0",
+            &json!({
+                "protocol_version": 2,
+                "kinds": ["L1", "AXIOMS", "L2"],
+                "modules": ["Batteries"],
+                "module_builds": [],
+                "l2_modules": ["Batteries"],
+                "l2_module_builds": []
+            })
+            .to_string(),
+        ),
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Older/basic worker that omits `modules` entirely.
+    svc.record_heartbeat(
+        &caller,
+        &heartbeat_req("w-no-mods", "2.14.0", r#"{"protocol_version":2}"#),
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Worker with Main in L1 modules & exact module_build, but NOT in L2 modules.
+    svc.record_heartbeat(
+        &caller,
+        &heartbeat_req(
+            "w-with-main",
+            "2.14.0",
+            &json!({
+                "protocol_version": 2,
+                "kinds": ["L1", "AXIOMS", "L2"],
+                "modules": ["Main", "Statements"],
+                "module_builds": [main_build],
+                "l2_modules": ["Batteries"],
+                "l2_module_builds": []
+            })
+            .to_string(),
+        ),
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Heavy L2 worker with Main in l2_modules & l2_module_builds.
+    svc.record_heartbeat(
+        &caller,
+        &heartbeat_req(
+            "w-with-l2-main",
+            "2.14.0",
+            &json!({
+                "protocol_version": 2,
+                "kinds": ["L1", "AXIOMS", "L2"],
+                "modules": ["Main"],
+                "module_builds": [],
+                "l2_modules": ["Main"],
+                "l2_module_builds": [main_build]
+            })
+            .to_string(),
+        ),
+        now,
+    )
+    .await
+    .unwrap();
+
+    repo.seed_queue(|q| {
+        q.verification_jobs.push(MockVerificationJob {
+            job_id: "job-main-high".into(),
+            kind: "L1".into(),
+            backend: "lean".into(),
+            priority: 100,
+            required_imports: vec!["Main".into()],
+            created_at: now - 10.0,
+            seq: 1,
+            ..Default::default()
+        });
+        q.verification_jobs.push(MockVerificationJob {
+            job_id: "job-pinned-ok".into(),
+            kind: "L1".into(),
+            backend: "lean".into(),
+            priority: 90,
+            required_imports: vec![main_build.clone()],
+            created_at: now - 9.0,
+            seq: 2,
+            ..Default::default()
+        });
+        q.verification_jobs.push(MockVerificationJob {
+            job_id: "job-pinned-mismatch".into(),
+            kind: "L1".into(),
+            backend: "lean".into(),
+            priority: 85,
+            required_imports: vec![other_build.clone()],
+            created_at: now - 8.0,
+            seq: 3,
+            ..Default::default()
+        });
+        q.verification_jobs.push(MockVerificationJob {
+            job_id: "job-l2-main".into(),
+            kind: "L2".into(),
+            backend: "lean".into(),
+            priority: 80,
+            required_imports: vec!["Main".into(), main_build.clone()],
+            created_at: now - 7.0,
+            seq: 4,
+            ..Default::default()
+        });
+        q.verification_jobs.push(MockVerificationJob {
+            job_id: "job-plain-1".into(),
+            kind: "L1".into(),
+            backend: "lean".into(),
+            priority: 10,
+            required_imports: vec![],
+            created_at: now - 6.0,
+            seq: 5,
+            ..Default::default()
+        });
+        q.verification_jobs.push(MockVerificationJob {
+            job_id: "job-plain-2".into(),
+            kind: "L1".into(),
+            backend: "lean".into(),
+            priority: 5,
+            required_imports: vec![],
+            created_at: now - 5.0,
+            seq: 6,
+            ..Default::default()
+        });
+    });
+
+    let claim = |worker_id: &str, kinds: Vec<&str>| ClaimJobInput {
+        worker_id: worker_id.into(),
+        backend: "lean".into(),
+        kinds: kinds.into_iter().map(str::to_owned).collect(),
+        ..Default::default()
+    };
+
+    // Worker without Main skips higher-priority Main/pinned jobs and claims plain job.
+    let c1 = svc
+        .claim_verification_job(&caller, &claim("w-basic-mods", vec!["L1"]), now)
+        .await
+        .unwrap()
+        .expect("worker without Main must still claim required_imports=[]");
+    assert_eq!(c1.job_id, "job-plain-1");
+    assert!(svc
+        .claim_verification_job(&caller, &claim("w-basic-mods", vec!["L1"]), now)
+        .await
+        .unwrap()
+        .is_some_and(|j| j.job_id == "job-plain-2"));
+
+    // Worker missing `modules` entirely cannot claim any remaining non-empty required_imports job.
+    assert!(svc
+        .claim_verification_job(&caller, &claim("w-no-mods", vec!["L1"]), now)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Worker with Main + matching module_builds claims both L1 jobs, skips mismatched digest & L2.
+    let c2 = svc
+        .claim_verification_job(&caller, &claim("w-with-main", vec!["L1"]), now)
+        .await
+        .unwrap()
+        .expect("worker with Main must claim required_imports=[Main]");
+    assert_eq!(c2.job_id, "job-main-high");
+    let c3 = svc
+        .claim_verification_job(&caller, &claim("w-with-main", vec!["L1"]), now)
+        .await
+        .unwrap()
+        .expect("worker with matching module_builds must claim pinned @sha256 import");
+    assert_eq!(c3.job_id, "job-pinned-ok");
+    // Re-seed concurrency slot via L2 claim on a fresh worker lacking l2_modules=[Main].
+    svc.record_heartbeat(
+        &caller,
+        &heartbeat_req(
+            "w-l1-only-main",
+            "2.14.0",
+            &json!({
+                "protocol_version": 2,
+                "kinds": ["L1", "AXIOMS", "L2"],
+                "modules": ["Main"],
+                "module_builds": [main_build],
+                "l2_modules": ["Batteries"],
+                "l2_module_builds": []
+            })
+            .to_string(),
+        ),
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(svc
+        .claim_verification_job(&caller, &claim("w-l1-only-main", vec!["L2"]), now)
+        .await
+        .unwrap()
+        .is_none());
+    // Mismatched @sha256 remains unclaimable even for w-l1-only-main.
+    assert!(svc
+        .claim_verification_job(&caller, &claim("w-l1-only-main", vec!["L1"]), now)
+        .await
+        .unwrap()
+        .is_none());
+
+    // L2 worker with Main in l2_modules & l2_module_builds claims the L2 job.
+    let c4 = svc
+        .claim_verification_job(&caller, &claim("w-with-l2-main", vec!["L2"]), now)
+        .await
+        .unwrap()
+        .expect("worker with l2_modules + l2_module_builds must claim L2 job");
+    assert_eq!(c4.job_id, "job-l2-main");
+}
+
+#[tokio::test]
+async fn claim_certificate_job_matches_worker_required_imports() {
+    use serde_json::json;
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("bob");
+    let now = 2_100.0;
+    let pinned = format!("Aux.Static@{}", "12".repeat(32));
+
+    for (wid, caps) in [
+        ("w-cert-empty", json!({"protocol_version": 2})),
+        (
+            "w-cert-separate-empty",
+            json!({
+                "protocol_version": 2,
+                "modules": ["Aux.Static"],
+                "module_builds": [pinned],
+                "certificate_modules": [],
+                "certificate_module_builds": []
+            }),
+        ),
+        (
+            "w-cert-ok",
+            json!({
+                "protocol_version": 2,
+                "certificate_modules": ["Aux.Static"],
+                "certificate_module_builds": [pinned]
+            }),
+        ),
+    ] {
+        svc.record_heartbeat(
+            &caller,
+            &heartbeat_req(wid, "2.14.0", &caps.to_string()),
+            now,
+        )
+        .await
+        .unwrap();
+    }
+    repo.seed_workers(|s| {
+        for wid in ["w-cert-empty", "w-cert-separate-empty", "w-cert-ok"] {
+            s.admissions.insert(
+                format!("tok-{wid}"),
+                WorkerAdmissionGrant {
+                    token_hash: format!("tok-{wid}"),
+                    member_id: "bob".into(),
+                    worker_id: wid.into(),
+                    tier: "heavy".into(),
+                    baseline_id: "base-cert".into(),
+                    expires_at: now + 600.0,
+                },
+            );
+        }
+    });
+    repo.seed_queue(|q| {
+        q.certificate_jobs.push(MockCertificateJob {
+            task_id: "task-cert-req".into(),
+            merge_version: 1,
+            source_sha256: "abc".into(),
+            baseline_id: "base-cert".into(),
+            baseline_json: "{}".into(),
+            required_imports: vec!["Aux.Static".into(), pinned.clone()],
+            status: "QUEUED".into(),
+            created_at: now - 1.0,
+            ..Default::default()
+        });
+    });
+
+    let claim_for = |wid: &str| ClaimCertificateInput {
+        worker_id: wid.into(),
+        instance_id: None,
+        baseline_id: "base-cert".into(),
+        admission_token_hash: Some(format!("tok-{wid}")),
+        ..Default::default()
+    };
+
+    assert!(svc
+        .claim_certificate_job(&caller, &claim_for("w-cert-empty"), now)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(svc
+        .claim_certificate_job(&caller, &claim_for("w-cert-separate-empty"), now)
+        .await
+        .unwrap()
+        .is_none());
+    let claimed = svc
+        .claim_certificate_job(&caller, &claim_for("w-cert-ok"), now)
+        .await
+        .unwrap()
+        .expect("worker advertising certificate_modules + builds must claim cert job");
+    assert_eq!(claimed.task_id, "task-cert-req");
+}

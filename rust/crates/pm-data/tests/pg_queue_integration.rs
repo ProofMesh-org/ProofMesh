@@ -930,6 +930,35 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
         .is_none());
     task_update.rollback().await.unwrap();
 
+    // Worker without Aux.Static (or with empty certificate_modules overriding modules)
+    // must not claim the certificate job whose required_imports = ["Aux.Static"].
+    assert!(repo
+        .claim_certificate_job(&certificate_claim)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query(
+        r#"UPDATE verifier_workers
+           SET capabilities = '{"modules":["Aux.Static"],"certificate_modules":[]}'
+           WHERE worker_id = 'worker-0'"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(repo
+        .claim_certificate_job(&certificate_claim)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query(
+        r#"UPDATE verifier_workers
+           SET capabilities = '{"certificate_modules":["Aux.Static"]}'
+           WHERE worker_id = 'worker-0'"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
     let cert = repo
         .claim_certificate_job(&certificate_claim)
         .await
@@ -1791,4 +1820,228 @@ async fn exercise_trust_tier_claim(dsn: &str, schema: &str) {
         .expect("trusted worker must claim AUTHORITATIVE-tier jobs");
     assert_eq!(auth.job_id, "vj-auth");
     pool.close().await;
+}
+
+#[tokio::test]
+async fn postgres_claim_matches_worker_required_imports() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping required_imports claim contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("pm_reqimp_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let dsn_for_task = dsn.clone();
+    let schema_for_task = schema.clone();
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task))
+                .await;
+            let pool = PgPoolHandle::connect(&PgPoolConfig {
+                max_connections: 4,
+                acquire_timeout: Duration::from_secs(10),
+                statement_timeout: Some(Duration::from_secs(15)),
+                ..PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task)
+            })
+            .await
+            .unwrap();
+            let repo = PgRepositories::new(pool.clone())
+                .with_notify_channel(queue_channel_for_schema(Some(&schema_for_task)));
+
+            let main_build = format!("Main@{}", "ab".repeat(32));
+            let wrong_build = format!("Main@{}", "cd".repeat(32));
+            for (wid, backend, caps) in [
+                ("w-no-mods", "lean", serde_json::json!({})),
+                (
+                    "w-mathlib-only",
+                    "lean",
+                    serde_json::json!({
+                        "modules": ["Batteries"],
+                        "module_builds": [],
+                        "l2_modules": ["Batteries"],
+                        "l2_module_builds": []
+                    }),
+                ),
+                (
+                    "w-l1-main",
+                    "lean",
+                    serde_json::json!({
+                        "modules": ["Main", "Statements"],
+                        "module_builds": [main_build],
+                        "l2_modules": ["Batteries"],
+                        "l2_module_builds": []
+                    }),
+                ),
+                (
+                    "w-l2-main",
+                    "lean",
+                    serde_json::json!({
+                        "modules": ["Main"],
+                        "module_builds": [],
+                        "l2_modules": ["Main"],
+                        "l2_module_builds": [main_build]
+                    }),
+                ),
+                (
+                    "w-mock-static",
+                    "mock",
+                    serde_json::json!({"mock_static_imports": true}),
+                ),
+            ] {
+                sqlx::query(
+                    "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, capabilities, last_heartbeat_at)
+                     VALUES ($1, 1, 'ada', $2, 4, $3, 100.0)",
+                )
+                .bind(wid)
+                .bind(backend)
+                .bind(caps.to_string())
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            }
+
+            for (jid, kind, backend, prio, req_imports) in [
+                ("j-main", "L1", "lean", 100, serde_json::json!(["Main"])),
+                (
+                    "j-pinned-ok",
+                    "L1",
+                    "lean",
+                    90,
+                    serde_json::json!([main_build]),
+                ),
+                (
+                    "j-pinned-bad",
+                    "L1",
+                    "lean",
+                    85,
+                    serde_json::json!([wrong_build]),
+                ),
+                (
+                    "j-l2-main",
+                    "L2",
+                    "lean",
+                    80,
+                    serde_json::json!(["Main", main_build]),
+                ),
+                ("j-plain", "L1", "lean", 10, serde_json::json!([])),
+                (
+                    "j-mock-main",
+                    "L1",
+                    "mock",
+                    50,
+                    serde_json::json!(["Main"]),
+                ),
+            ] {
+                sqlx::query(
+                    "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at, priority, required_imports)
+                     VALUES ($1, $2, $3, 'QUEUED', 'example : True := trivial', 100.0, $4, $5)",
+                )
+                .bind(jid)
+                .bind(kind)
+                .bind(backend)
+                .bind(prio)
+                .bind(req_imports.to_string())
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            }
+
+            let claim = |wid: &str, backend: &str, kind: &str| ClaimVerificationJobRequest {
+                caller_trusted: true,
+                worker_id: wid.into(),
+                worker_member_id: Some("ada".into()),
+                backend: backend.into(),
+                kinds: vec![kind.into()],
+                lease_ttl_seconds: 60.0,
+                now: 200.0,
+                ..Default::default()
+            };
+
+            // Worker lacking Main skips Main/pinned jobs and claims the plain job.
+            let c = repo
+                .claim_verification_job(&claim("w-mathlib-only", "lean", "L1"))
+                .await
+                .unwrap()
+                .expect("worker lacking Main must still claim required_imports=[]");
+            assert_eq!(c.job_id, "j-plain");
+
+            // Worker with no `modules` key cannot claim remaining non-empty required_imports.
+            assert!(repo
+                .claim_verification_job(&claim("w-no-mods", "lean", "L1"))
+                .await
+                .unwrap()
+                .is_none());
+
+            // Worker with L1 Main + build claims j-main and j-pinned-ok, skips j-pinned-bad & L2.
+            assert_eq!(
+                repo.claim_verification_job(&claim("w-l1-main", "lean", "L1"))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .job_id,
+                "j-main"
+            );
+            assert_eq!(
+                repo.claim_verification_job(&claim("w-l1-main", "lean", "L1"))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .job_id,
+                "j-pinned-ok"
+            );
+            assert!(repo
+                .claim_verification_job(&claim("w-l1-main", "lean", "L1"))
+                .await
+                .unwrap()
+                .is_none());
+            assert!(repo
+                .claim_verification_job(&claim("w-l1-main", "lean", "L2"))
+                .await
+                .unwrap()
+                .is_none());
+
+            // L2 worker with l2_modules + l2_module_builds claims j-l2-main.
+            assert_eq!(
+                repo.claim_verification_job(&claim("w-l2-main", "lean", "L2"))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .job_id,
+                "j-l2-main"
+            );
+
+            // Mock worker with mock_static_imports=true claims mock job with required_imports.
+            assert_eq!(
+                repo.claim_verification_job(&claim("w-mock-static", "mock", "L1"))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .job_id,
+                "j-mock-main"
+            );
+            pool.close().await;
+        }))
+        .await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
 }

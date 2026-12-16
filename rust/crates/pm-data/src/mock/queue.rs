@@ -200,6 +200,12 @@ pub struct MockWorkerSlot {
 }
 
 #[derive(Debug, Clone)]
+pub struct MockWorkerProfile {
+    pub backend: String,
+    pub capabilities_json: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct MockNodeLease {
     pub node_id: String,
     pub status: String,
@@ -212,6 +218,7 @@ pub struct MockQueueState {
     pub certificate_jobs: Vec<MockCertificateJob>,
     pub module_build_jobs: Vec<MockModuleBuildJob>,
     pub workers: BTreeMap<String, MockWorkerSlot>,
+    pub worker_profiles: BTreeMap<String, MockWorkerProfile>,
     pub nodes: Vec<MockNodeLease>,
     pub leader_lock_held_by_other: bool,
     pub emitted_events: Vec<String>,
@@ -257,6 +264,61 @@ impl MockQueueState {
                 worker.active_jobs = (worker.active_jobs - 1).max(0);
             }
         }
+    }
+
+    fn worker_supports_imports(
+        &self,
+        worker_id: &str,
+        backend: &str,
+        kind: &str,
+        required_imports: &[String],
+        certificate: bool,
+    ) -> bool {
+        if required_imports.is_empty() {
+            return true;
+        }
+        let Some(profile) = self.worker_profiles.get(worker_id) else {
+            return false;
+        };
+        let Ok(caps) = serde_json::from_str::<serde_json::Value>(&profile.capabilities_json) else {
+            return false;
+        };
+        let mock_static = caps
+            .get("mock_static_imports")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if certificate {
+            if profile.backend == "mock" && mock_static {
+                return true;
+            }
+        } else if kind != "L2" && backend == "mock" && profile.backend == "mock" && mock_static {
+            return true;
+        }
+        let separate_cert = certificate
+            && caps
+                .get("certificate_modules")
+                .is_some_and(serde_json::Value::is_array);
+        let (names_key, builds_key) = if separate_cert {
+            ("certificate_modules", "certificate_module_builds")
+        } else if !certificate && kind == "L2" {
+            ("l2_modules", "l2_module_builds")
+        } else {
+            ("modules", "module_builds")
+        };
+        required_imports.iter().all(|needed| {
+            let key = if needed.contains('@') {
+                builds_key
+            } else {
+                names_key
+            };
+            caps.get(key)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.as_str() == Some(needed.as_str()))
+                })
+        })
     }
 }
 
@@ -344,6 +406,13 @@ impl VerifierQueueRepository for MockQueueRepo {
                         && (!j.affinity_until.is_some_and(|until| until > req.now)
                             || j.preferred_member_id == req.worker_member_id)
                         && (j.required_replicas <= 1 || !j.replica_members.contains(&voter_id))
+                        && s.worker_supports_imports(
+                            &req.worker_id,
+                            &j.backend,
+                            &j.kind,
+                            &j.required_imports,
+                            false,
+                        )
                 })
                 .min_by(|(_, a), (_, b)| {
                     b.priority
@@ -538,7 +607,17 @@ impl VerifierQueueRepository for MockQueueRepo {
                 .certificate_jobs
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.status == "QUEUED" && c.baseline_id == req.baseline_id)
+                .filter(|(_, c)| {
+                    c.status == "QUEUED"
+                        && c.baseline_id == req.baseline_id
+                        && s.worker_supports_imports(
+                            &req.worker_id,
+                            "lean",
+                            "L1",
+                            &c.required_imports,
+                            true,
+                        )
+                })
                 .min_by(|(_, a), (_, b)| {
                     a.created_at
                         .total_cmp(&b.created_at)

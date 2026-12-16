@@ -2,7 +2,7 @@
 //! and `LeaseReclaimer` for zero-DB unit tests in `pm-service::verifier`.
 
 use crate::{
-    mock::{MockQueueRepo, MockQueueState, MockWorkerSlot},
+    mock::{MockQueueRepo, MockQueueState, MockWorkerProfile, MockWorkerSlot},
     DataError, HeartbeatResult, HeartbeatTransition, LeaseReclaimer, MetricsRepository,
     SelfcheckSnapshot, VerificationJobContext, VerifierQueueRepository, VerifierWorkerRepository,
 };
@@ -142,6 +142,24 @@ impl MockVerifierRepo {
             return Err(err);
         }
         f(&mut guard)
+    }
+
+    fn sync_worker_profile(&self, worker_id: &str) {
+        let profile = self
+            .worker_state
+            .lock()
+            .expect("mock worker lock poisoned")
+            .workers
+            .get(worker_id)
+            .map(|w| MockWorkerProfile {
+                backend: w.backend.clone(),
+                capabilities_json: w.capabilities_json.clone(),
+            });
+        if let Some(profile) = profile {
+            self.queue.seed(|q| {
+                q.worker_profiles.insert(worker_id.to_owned(), profile);
+            });
+        }
     }
 
     fn sync_worker_active_jobs(&self, record: &mut WorkerControlRecord) {
@@ -343,6 +361,13 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                     max_concurrency: req.max_concurrency,
                     active_jobs: req.active_jobs,
                     last_heartbeat_at: req.now,
+                },
+            );
+            q.worker_profiles.insert(
+                req.worker_id.clone(),
+                MockWorkerProfile {
+                    backend: record.backend.clone(),
+                    capabilities_json: record.capabilities_json.clone(),
                 },
             );
         });
@@ -584,6 +609,7 @@ impl VerifierQueueRepository for MockVerifierRepo {
         {
             return Ok(None);
         }
+        self.sync_worker_profile(&req.worker_id);
         self.queue.claim_verification_job(req).await
     }
 
@@ -611,6 +637,7 @@ impl VerifierQueueRepository for MockVerifierRepo {
         {
             return Ok(None);
         }
+        self.sync_worker_profile(&req.worker_id);
         self.queue.claim_certificate_job(req).await
     }
 
