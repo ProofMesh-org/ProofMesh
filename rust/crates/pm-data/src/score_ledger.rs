@@ -274,6 +274,11 @@ impl ScoreLedgerRepository for crate::repo::PgRepositories {
     }
 
     async fn score_balance(&self, member_id: &str, as_of: f64) -> Result<f64, DataError> {
+        // PostgreSQL orders NaN above +Infinity, so an unvalidated NaN would
+        // silently return the member's all-time balance (review: validate as_of).
+        if !as_of.is_finite() || as_of < 0. {
+            return Err(DataError::Query("invalid score balance as_of time".into()));
+        }
         let balance: f64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(points), 0) FROM internal_score_events
              WHERE member_id=$1 AND created_at<=$2",

@@ -229,6 +229,14 @@ async fn postgres_score_ledger_contract() {
     .await
     .is_err());
     assert_eq!(repo.score_balance("Alice", t0 + 100.).await.unwrap(), 3.);
+    // Invalid as_of must fail fast; a NaN comparison would otherwise be NaN > any
+    // finite timestamp in PostgreSQL and return the all-time balance.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        assert!(matches!(
+            repo.score_balance("Alice", bad).await,
+            Err(pm_data::DataError::Query(_))
+        ));
+    }
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
