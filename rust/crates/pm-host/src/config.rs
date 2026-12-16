@@ -1177,7 +1177,7 @@ mod config_tests {
             let error = config(Some(raw)).expect_err("invalid patrol interval must be rejected");
             assert!(
                 error.contains("PROOFMESH_RUST_PATROL_INTERVAL_SECS"),
-                "unexpected error: {error}"
+                "invalid patrol interval must reference PROOFMESH_RUST_PATROL_INTERVAL_SECS"
             );
         }
     }
@@ -1209,7 +1209,7 @@ mod config_tests {
                 config(Some(raw), None, None).expect_err("invalid interval must be rejected");
             assert!(
                 error.contains("PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS"),
-                "unexpected error: {error}"
+                "invalid sync interval must reference PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS"
             );
         }
         // The CLI must be an absolute path when provided; current_exe is one

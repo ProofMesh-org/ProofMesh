@@ -4889,6 +4889,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalogue_policy_preserves_caller_planner_actor_role() {
+        struct RecordingPlanner {
+            recorded: Arc<std::sync::Mutex<Vec<pm_domain::PlannerActor>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PlannerControlService for RecordingPlanner {
+            fn default_backend(&self) -> &str {
+                StubPlanner.default_backend()
+            }
+
+            async fn authenticate(
+                &self,
+                credentials: Credentials<'_>,
+                now: f64,
+            ) -> Result<AuthContext, DomainError> {
+                match credentials {
+                    Credentials::Bearer("instance-planner") => {
+                        let mut auth = context(Some("PlanInst"), "planner");
+                        auth.instance_enabled = Some(true);
+                        Ok(auth)
+                    }
+                    _ => StubPlanner.authenticate(credentials, now).await,
+                }
+            }
+
+            async fn goldbach_catalogue(
+                &self,
+            ) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
+                StubPlanner.goldbach_catalogue().await
+            }
+
+            async fn goldbach_plan(&self) -> Result<Value, DomainError> {
+                StubPlanner.goldbach_plan().await
+            }
+
+            async fn goldbach_gap(
+                &self,
+                gap: &str,
+                submit_format: Option<&str>,
+            ) -> Result<Value, DomainError> {
+                StubPlanner.goldbach_gap(gap, submit_format).await
+            }
+
+            async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
+                StubPlanner.goldbach_report(body).await
+            }
+
+            async fn goldbach_certificate(
+                &self,
+                task_id: &str,
+                download: bool,
+                viewer: &pm_domain::CertificateViewer,
+            ) -> Result<Value, DomainError> {
+                StubPlanner
+                    .goldbach_certificate(task_id, download, viewer)
+                    .await
+            }
+
+            async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+                StubPlanner.goldbach_credits(task_id).await
+            }
+
+            async fn create_task(
+                &self,
+                actor: &pm_domain::PlannerActor,
+                input: pm_domain::CreateTaskInput,
+            ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+                StubPlanner.create_task(actor, input).await
+            }
+
+            async fn update_task_policy(
+                &self,
+                actor: &pm_domain::PlannerActor,
+                input: pm_domain::UpdateTaskPolicyInput,
+            ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+                self.recorded.lock().unwrap().push(actor.clone());
+                StubPlanner.update_task_policy(actor, input).await
+            }
+
+            async fn verify_node_in_task(
+                &self,
+                task_id: &str,
+                node_id: &str,
+            ) -> Result<(), DomainError> {
+                StubPlanner.verify_node_in_task(task_id, node_id).await
+            }
+
+            async fn set_node_guidance(
+                &self,
+                actor: &pm_domain::PlannerActor,
+                node_id: &str,
+                guidance: &str,
+            ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
+                StubPlanner
+                    .set_node_guidance(actor, node_id, guidance)
+                    .await
+            }
+
+            async fn set_node_routing(
+                &self,
+                actor: &pm_domain::PlannerActor,
+                input: pm_domain::SetNodeRoutingInput,
+            ) -> Result<pm_domain::SetNodeRoutingResult, DomainError> {
+                StubPlanner.set_node_routing(actor, input).await
+            }
+
+            async fn force_release_node(
+                &self,
+                actor: &pm_domain::PlannerActor,
+                node_id: &str,
+                reason: &str,
+                now: f64,
+            ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
+                StubPlanner
+                    .force_release_node(actor, node_id, reason, now)
+                    .await
+            }
+        }
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = build_router(
+            state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(RecordingPlanner {
+                recorded: Arc::clone(&recorded),
+            }))),
+        );
+
+        for token in ["member", "instance-planner"] {
+            let (status, _, _) = call(
+                app.clone(),
+                post_json(
+                    "/api/admin/goldbach/catalogue/L-test",
+                    Some(token),
+                    json!({"catalogue_paused": true}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert!(recorded.lock().unwrap().is_empty());
+
+        for token in ["named-planner", "planner", "admin"] {
+            let (status, _, _) = call(
+                app.clone(),
+                post_json(
+                    "/api/admin/goldbach/catalogue/L-test",
+                    Some(token),
+                    json!({"catalogue_paused": true}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        let actors = recorded.lock().unwrap().clone();
+        assert_eq!(
+            actors,
+            vec![
+                pm_domain::PlannerActor {
+                    role: "planner".to_string(),
+                    member_id: Some("PlanA".to_string()),
+                },
+                pm_domain::PlannerActor {
+                    role: "planner".to_string(),
+                    member_id: None,
+                },
+                pm_domain::PlannerActor {
+                    role: "admin".to_string(),
+                    member_id: Some("Ops".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn invite_rate_limit_is_shared_across_requests_and_scoped_by_peer() {
         use axum::extract::ConnectInfo;
         use std::net::SocketAddr;

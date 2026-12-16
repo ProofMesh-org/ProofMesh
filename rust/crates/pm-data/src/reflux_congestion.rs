@@ -80,21 +80,100 @@ pub struct TaskCongestionInput {
     pub task_status: String,
     pub leaves_total: i64,
     pub leaves_verified: i64,
-    /// A gateway job or outbox entry exists for this task.
+    /// Only Goldbach gap tasks (`L-<slug>`) participate in main-site pushback.
+    pub is_goldbach_gap: bool,
+    /// A gateway submission job or submit outbox entry exists for this task.
     pub pushback_started: bool,
-    /// The main site accepted the submission.
+    /// The main site accepted or registered the current submission.
     pub received: bool,
 }
 
 impl TaskCongestionInput {
     pub fn is_congested_condition(&self) -> bool {
+        if self.task_status == "ARCHIVED" {
+            return false;
+        }
         let completed = COMPLETED_STATUSES.contains(&self.task_status.as_str());
         let all_verified = self.leaves_total > 0 && self.leaves_verified == self.leaves_total;
         if !completed {
             return all_verified;
         }
-        !self.received
+        self.is_goldbach_gap && !self.received
     }
+}
+
+/// Inspect `goldbach_gateway_jobs` and `goldbach_outbox` for one task and
+/// return `(pushback_started, received)`.
+///
+/// Only `"submit"` outbox entries represent pushback progress; `"claim"` or
+/// other actions are ignored so claiming a gap never masks missing pushback.
+/// A `"RECONCILED"` submit entry counts as received while the gateway job is
+/// in an active post-submit state (`submitted`, `checking`, `kernel_verified`,
+/// `accepted`) with a matching `submission_id` (or when no gateway job entry
+/// exists); a rejected, blocked, or re-submitting job never inherits receipt
+/// from an older reconciled submission.
+pub fn evaluate_pushback_state(task_id: &str, jobs: &Value, outbox: &Value) -> (bool, bool) {
+    let job = jobs["jobs"].get(task_id);
+    let job_state = job.and_then(|j| j["state"].as_str());
+    let job_submission_id = job
+        .and_then(|j| j["submission_id"].as_str())
+        .filter(|s| !s.is_empty());
+
+    let mut pushback_started = job_submission_id.is_some()
+        || matches!(
+            job_state,
+            Some(
+                "submitting"
+                    | "submitted"
+                    | "checking"
+                    | "kernel_verified"
+                    | "accepted"
+                    | "rejected"
+                    | "blocked"
+                    | "error"
+            )
+        );
+    let mut received = job_state == Some("accepted") && job_submission_id.is_some();
+
+    if let Some(entries) = outbox["entries"].as_object() {
+        for entry in entries.values() {
+            if entry["task_id"].as_str() != Some(task_id) {
+                continue;
+            }
+            if entry["action"].as_str() != Some("submit") {
+                continue;
+            }
+            pushback_started = true;
+            let remote_ref = entry["remote_ref"].as_str().filter(|s| !s.is_empty());
+            match entry["state"].as_str() {
+                Some("REMOTE_ACCEPTED") => {
+                    let rejected_same = job_state == Some("rejected")
+                        && (remote_ref.is_none() || remote_ref == job_submission_id);
+                    if !rejected_same {
+                        received = true;
+                    }
+                }
+                Some("RECONCILED") => {
+                    let active_job_matches = match job {
+                        None => true,
+                        Some(_) => {
+                            matches!(
+                                job_state,
+                                Some("submitted" | "checking" | "kernel_verified" | "accepted")
+                            ) && job_submission_id.is_some()
+                                && (remote_ref.is_none() || remote_ref == job_submission_id)
+                        }
+                    };
+                    if active_job_matches {
+                        received = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (pushback_started, received)
 }
 
 /// Pure stall gate: alert only once a task has been congested past the
@@ -189,38 +268,68 @@ pub async fn reflux_congestion_enabled(pool: &crate::PgPoolHandle) -> Result<boo
     Ok(row.as_deref().map(parse_reflux_switch).unwrap_or(false))
 }
 
-pub async fn load_reflux_snapshot(
+pub async fn load_reflux_snapshot_versioned(
     pool: &crate::PgPoolHandle,
-) -> Result<CongestionSnapshot, DataError> {
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+) -> Result<(CongestionSnapshot, i64), DataError> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT value, version FROM runtime_settings WHERE name=$1")
             .bind(SNAPSHOT_KEY)
             .fetch_optional(pool.pool())
             .await?;
-    Ok(row
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    let Some((raw, version)) = row else {
+        return Ok((CongestionSnapshot::empty(), 0));
+    };
+    let snapshot = serde_json::from_str::<Value>(&raw)
+        .ok()
         .and_then(|doc| CongestionSnapshot::read(&doc))
-        .unwrap_or_else(CongestionSnapshot::empty))
+        .unwrap_or_else(CongestionSnapshot::empty);
+    Ok((snapshot, version))
 }
 
-pub async fn save_reflux_snapshot(
+pub async fn load_reflux_snapshot(
     pool: &crate::PgPoolHandle,
+) -> Result<CongestionSnapshot, DataError> {
+    Ok(load_reflux_snapshot_versioned(pool).await?.0)
+}
+
+/// Persist the congestion snapshot with optimistic CAS on `runtime_settings.version`.
+/// Returns `DataError::Conflict` if another replica updated the snapshot first.
+pub async fn save_reflux_snapshot_cas(
+    pool: &crate::PgPoolHandle,
+    expected_version: i64,
     snapshot: &CongestionSnapshot,
-) -> Result<(), DataError> {
+) -> Result<i64, DataError> {
     let payload = serde_json::to_string(snapshot)
         .map_err(|_| DataError::Decode("invalid reflux congestion snapshot".into()))?;
     let mut tx = pool.begin_read_write().await?;
-    sqlx::query(
-        "INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)
-         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, version = runtime_settings.version + 1",
-    )
-    .bind(SNAPSHOT_KEY)
-    .bind(payload)
-    .execute(&mut *tx)
-    .await?;
+    let changed = if expected_version == 0 {
+        sqlx::query(
+            "INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(SNAPSHOT_KEY)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE runtime_settings
+             SET value = $2, version = version + 1
+             WHERE name = $1 AND version = $3",
+        )
+        .bind(SNAPSHOT_KEY)
+        .bind(payload)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await?
+    };
+    if changed.rows_affected() != 1 {
+        return Err(DataError::Conflict(
+            "reflux congestion snapshot changed concurrently".into(),
+        ));
+    }
     tx.commit().await?;
-    Ok(())
+    Ok(expected_version + 1)
 }
 
 /// Read-side repository boundary for `GET /api/goldbach/reflux-congestion`.
@@ -249,9 +358,9 @@ impl RefluxCongestionRepository for crate::repo::PgRepositories {
     }
 }
 
-/// One congestion pass: read tasks/leaves plus the two legacy gateway
-/// documents in a single read-only transaction, evaluate the pure rules and
-/// persist the snapshot with carried first-seen history.
+/// One congestion pass: read tasks/leaves, the previous snapshot (with version),
+/// and the two legacy gateway documents in a single read-only transaction,
+/// evaluate the pure rules, and persist the snapshot with CAS.
 pub async fn run_reflux_congestion_pass(
     pool: &crate::PgPoolHandle,
     now: f64,
@@ -260,67 +369,82 @@ pub async fn run_reflux_congestion_pass(
     if !now.is_finite() || now < 0. {
         return Err(DataError::Query("invalid congestion time".into()));
     }
-    let previous = load_reflux_snapshot(pool).await?;
     let mut tx = pool.begin_read_only().await?;
+    // Match canonical leaf definition in `repo::tasks::SUMMARIES`: a leaf is
+    // an active (`status <> 'PRUNED'`) node with no active children through
+    // either `parent_node_id` or `node_edges`.
     let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
-        "SELECT t.task_id, t.status,
-                COUNT(*) FILTER (WHERE n.status <> 'PRUNED'
-                      AND NOT EXISTS (SELECT 1 FROM nodes c WHERE c.parent_node_id = n.node_id)),
-                COUNT(*) FILTER (WHERE n.status = 'VERIFIED'
-                      AND NOT EXISTS (SELECT 1 FROM nodes c WHERE c.parent_node_id = n.node_id))
-         FROM tasks t JOIN nodes n ON n.task_id = t.task_id
+        "WITH active AS (
+             SELECT task_id, node_id, parent_node_id, status
+             FROM nodes
+             WHERE status <> 'PRUNED'
+         ), parents AS (
+             SELECT task_id, parent_node_id FROM active WHERE parent_node_id IS NOT NULL
+             UNION
+             SELECT edge.task_id, edge.parent_id FROM node_edges edge
+             JOIN active child ON child.task_id = edge.task_id AND child.node_id = edge.child_id
+         )
+         SELECT t.task_id, t.status,
+                COUNT(n.node_id) FILTER (WHERE p.parent_node_id IS NULL),
+                COUNT(n.node_id) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL)
+         FROM tasks t
+         LEFT JOIN active n ON n.task_id = t.task_id
+         LEFT JOIN parents p ON p.task_id = n.task_id AND p.parent_node_id = n.node_id
+         WHERE t.status <> 'ARCHIVED'
          GROUP BY t.task_id, t.status",
     )
     .fetch_all(&mut *tx)
     .await?;
-    let docs: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, value FROM runtime_settings WHERE name = ANY($1)")
-            .bind(&[JOBS_KEY.to_string(), OUTBOX_KEY.to_string()][..])
+    let docs: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT name, value, version FROM runtime_settings WHERE name = ANY($1)")
+            .bind(
+                &[
+                    SNAPSHOT_KEY.to_string(),
+                    JOBS_KEY.to_string(),
+                    OUTBOX_KEY.to_string(),
+                ][..],
+            )
             .fetch_all(&mut *tx)
             .await?;
     tx.commit().await?;
 
+    let (previous, expected_version) = match docs.iter().find(|(name, _, _)| name == SNAPSHOT_KEY) {
+        Some((_, raw, version)) => {
+            let snap = serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|doc| CongestionSnapshot::read(&doc))
+                .unwrap_or_else(CongestionSnapshot::empty);
+            (snap, *version)
+        }
+        None => (CongestionSnapshot::empty(), 0),
+    };
+    if previous.scanned_at > now {
+        return Err(DataError::Conflict(
+            "stale reflux congestion scan time".into(),
+        ));
+    }
+
     let jobs: Value = docs
         .iter()
-        .find(|(name, _)| name == JOBS_KEY)
-        .and_then(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+        .find(|(name, _, _)| name == JOBS_KEY)
+        .and_then(|(_, raw, _)| serde_json::from_str::<Value>(raw).ok())
         .unwrap_or(Value::Null);
     let outbox: Value = docs
         .iter()
-        .find(|(name, _)| name == OUTBOX_KEY)
-        .and_then(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+        .find(|(name, _, _)| name == OUTBOX_KEY)
+        .and_then(|(_, raw, _)| serde_json::from_str::<Value>(raw).ok())
         .unwrap_or(Value::Null);
 
     let mut congested: Vec<String> = Vec::new();
     let mut inputs: Vec<(String, TaskCongestionInput)> = Vec::new();
     for (task_id, task_status, leaves_total, leaves_verified) in &rows {
-        let job = jobs["jobs"].get(task_id.as_str());
-        let mut received = false;
-        let mut pushback_started = job.is_some();
-        if let Some(entries) = outbox["entries"].as_object() {
-            for entry in entries.values() {
-                if entry["task_id"].as_str() != Some(task_id.as_str()) {
-                    continue;
-                }
-                pushback_started = true;
-                if entry["state"].as_str() == Some("REMOTE_ACCEPTED") {
-                    received = true;
-                }
-            }
-        }
-        if !received {
-            if let Some(job) = job {
-                if job["state"].as_str() == Some("accepted")
-                    && !job["submission_id"].as_str().unwrap_or("").is_empty()
-                {
-                    received = true;
-                }
-            }
-        }
+        let is_goldbach_gap = pm_domain::is_goldbach_gap_id(task_id);
+        let (pushback_started, received) = evaluate_pushback_state(task_id, &jobs, &outbox);
         let input = TaskCongestionInput {
             task_status: task_status.clone(),
             leaves_total: *leaves_total,
             leaves_verified: *leaves_verified,
+            is_goldbach_gap,
             pushback_started,
             received,
         };
@@ -345,7 +469,7 @@ pub async fn run_reflux_congestion_pass(
         first_seen,
         records,
     };
-    save_reflux_snapshot(pool, &snapshot).await?;
+    save_reflux_snapshot_cas(pool, expected_version, &snapshot).await?;
     Ok(snapshot)
 }
 
@@ -358,6 +482,7 @@ mod tests {
             task_status: status.to_string(),
             leaves_total: total,
             leaves_verified: verified,
+            is_goldbach_gap: true,
             pushback_started: false,
             received: false,
         }
@@ -419,6 +544,87 @@ mod tests {
         case.received = true;
         assert!(!case.is_congested_condition());
         assert!(input("PREFLIGHT_PASSED", 4, 4).is_congested_condition());
+    }
+
+    #[test]
+    fn non_goldbach_and_archived_tasks_do_not_enter_pushback() {
+        let mut custom = input("MERGED", 4, 4);
+        custom.is_goldbach_gap = false;
+        assert!(!custom.is_congested_condition());
+
+        assert!(!input("ARCHIVED", 4, 4).is_congested_condition());
+    }
+
+    #[test]
+    fn pushback_state_handles_claim_reconciled_and_rejected_entries() {
+        let claim_only_outbox = serde_json::json!({
+            "entries": {
+                "claim:L-a:1": {
+                    "task_id": "L-a",
+                    "action": "claim",
+                    "state": "REMOTE_ACCEPTED"
+                }
+            }
+        });
+        let claimed_jobs = serde_json::json!({
+            "jobs": {
+                "L-a": {"state": "claimed", "submission_id": ""}
+            }
+        });
+        assert_eq!(
+            evaluate_pushback_state("L-a", &claimed_jobs, &claim_only_outbox),
+            (false, false)
+        );
+
+        let reconciled_outbox = serde_json::json!({
+            "entries": {
+                "submit:L-b:1": {
+                    "task_id": "L-b",
+                    "action": "submit",
+                    "state": "RECONCILED",
+                    "remote_ref": "sub-1"
+                }
+            }
+        });
+        let submitted_jobs = serde_json::json!({
+            "jobs": {
+                "L-b": {"state": "submitted", "submission_id": "sub-1"}
+            }
+        });
+        assert_eq!(
+            evaluate_pushback_state("L-b", &submitted_jobs, &reconciled_outbox),
+            (true, true)
+        );
+
+        let rejected_jobs = serde_json::json!({
+            "jobs": {
+                "L-b": {"state": "rejected", "submission_id": "sub-1"}
+            }
+        });
+        assert_eq!(
+            evaluate_pushback_state("L-b", &rejected_jobs, &reconciled_outbox),
+            (true, false)
+        );
+
+        let mismatched_jobs = serde_json::json!({
+            "jobs": {
+                "L-b": {"state": "submitted", "submission_id": "sub-2"}
+            }
+        });
+        assert_eq!(
+            evaluate_pushback_state("L-b", &mismatched_jobs, &reconciled_outbox),
+            (true, false)
+        );
+
+        let legacy_jobs = serde_json::json!({
+            "jobs": {
+                "L-b": {"state": "submitted", "submission_id": "sub-1"}
+            }
+        });
+        assert_eq!(
+            evaluate_pushback_state("L-b", &legacy_jobs, &Value::Null),
+            (true, false)
+        );
     }
 
     #[test]

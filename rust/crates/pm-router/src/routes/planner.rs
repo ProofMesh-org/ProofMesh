@@ -17,8 +17,8 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_domain::{
     is_goldbach_gap_id, CheckpointEvent, CheckpointOutcome, CreateTaskInput, DomainError,
-    PlannerActor, SetNodeRoutingInput, TaskPolicyMetadata, UpdateTaskPolicyInput,
-    CATALOGUE_PAUSE_TAG, CHECKPOINT_TARGET,
+    SetNodeRoutingInput, TaskPolicyMetadata, UpdateTaskPolicyInput, CATALOGUE_PAUSE_TAG,
+    CHECKPOINT_TARGET,
 };
 use pm_service::auth::AuthContext;
 use pm_service::planner::generate_entity_id;
@@ -381,7 +381,7 @@ pub async fn create_task(State(state): State<AppState>, request: Request) -> Res
     handle_create_task_inner(state, request).await
 }
 
-/// `GET /api/admin/goldbach/catalogue` -> `200 OK` (admin or Host token).
+/// `GET /api/admin/goldbach/catalogue` -> `200 OK` (planner, admin, or Host token).
 pub async fn catalogue_get(State(state): State<AppState>, request: Request) -> Response {
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
@@ -403,7 +403,7 @@ pub async fn catalogue_get(State(state): State<AppState>, request: Request) -> R
     }
 }
 
-/// `POST /api/admin/goldbach/catalogue` -> `201 Created` (admin or Host token).
+/// `POST /api/admin/goldbach/catalogue` -> `201 Created` (planner, admin, or Host token).
 pub async fn catalogue_create(State(state): State<AppState>, request: Request) -> Response {
     handle_create_task_inner(state, request).await
 }
@@ -532,7 +532,7 @@ pub async fn update_task_policy(
     }
 }
 
-/// `POST /api/admin/goldbach/catalogue/{task_id}` -> `200 OK` (admin or Host token).
+/// `POST /api/admin/goldbach/catalogue/{task_id}` -> `200 OK` (planner, admin, or Host token).
 pub async fn catalogue_policy(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
@@ -551,9 +551,10 @@ pub async fn catalogue_policy(
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    if auth.instance_enabled.is_some() || !auth.planner() {
-        return ApiError::forbidden("planner role required").into_response();
-    }
+    let actor = match auth.to_planner_actor() {
+        Ok(actor) => actor,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
     if !is_goldbach_gap_id(&task_id) {
         return ApiError::not_found("not found").into_response();
     }
@@ -610,10 +611,6 @@ pub async fn catalogue_policy(
         }
     };
 
-    let actor = PlannerActor {
-        role: "admin".to_string(),
-        member_id: auth.member_id,
-    };
     let input = UpdateTaskPolicyInput {
         task_id,
         priority,
