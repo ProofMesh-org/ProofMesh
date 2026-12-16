@@ -2550,7 +2550,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let expected_version = optional_i32(args, "version")?;
                 let submission_id = optional_str(args, "submission_id").map(str::to_string);
                 validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
-                let (input_tokens, output_tokens, _) = validate_token_usage(
+                let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
@@ -2572,6 +2572,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         release,
                         input_tokens,
                         output_tokens,
+                        total_tokens,
                         submission_id,
                         request_digest,
                         now,
@@ -2611,7 +2612,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 if let Some(ref sid) = submission_id {
                     validate_paired_submission(lease_epoch, Some(sid.as_str()), true)?;
                 }
-                let _ = validate_token_usage(
+                let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
@@ -2644,6 +2645,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                             .into(),
                         compiler_fact: sanitize_compiler_observation(args, "compiler_fact")?,
                         compiler_digest: sanitize_compiler_observation(args, "compiler_digest")?,
+                        input_tokens,
+                        output_tokens,
+                        total_tokens,
                         release,
                         submission_id,
                         request_digest,
@@ -2748,7 +2752,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     keep_child_id = Some(child.node_id.clone());
                 }
 
-                let (input_tokens, output_tokens, _) = validate_token_usage(
+                let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
@@ -2775,6 +2779,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         input_tokens,
                         output_tokens,
+                        total_tokens,
                         submission_id: Some(submission_id),
                         request_digest: Some(request_digest),
                         now,
@@ -2817,7 +2822,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("submit_refinement", args));
-                let (input_tokens, output_tokens, _) = validate_token_usage(
+                let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
@@ -2844,6 +2849,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         input_tokens,
                         output_tokens,
+                        total_tokens,
                         submission_id,
                         request_digest,
                         now,

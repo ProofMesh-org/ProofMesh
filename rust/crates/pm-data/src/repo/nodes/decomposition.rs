@@ -272,10 +272,8 @@ pub(super) async fn commit_decomposition(
         ));
     }
 
-    let total_tokens = req
-        .input_tokens
-        .max(0)
-        .saturating_add(req.output_tokens.max(0));
+    let total_tokens =
+        super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)
         .bind("DECOMPOSED")
         .bind(req.now)

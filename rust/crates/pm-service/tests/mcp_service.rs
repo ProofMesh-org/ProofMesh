@@ -589,6 +589,9 @@ async fn report_failure_compiler_observations_are_cleaned_and_bounded() {
                     "failure_class": "LOCAL_STUCK",
                     "compiler_fact": "err\u{202E}or\u{200B}put\u{0007}line",
                     "compiler_digest": "ab\u{200B}cd\u{FEFF}",
+                    "input_tokens": 10,
+                    "output_tokens": 20,
+                    "tokens_used": 55,
                     "release": true
                 }
             }}),
@@ -601,6 +604,9 @@ async fn report_failure_compiler_observations_are_cleaned_and_bounded() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].1.compiler_fact, "errorputline");
     assert_eq!(recorded[0].1.compiler_digest, "abcd");
+    assert_eq!(recorded[0].1.input_tokens, 10);
+    assert_eq!(recorded[0].1.output_tokens, 20);
+    assert_eq!(recorded[0].1.total_tokens, 55);
 
     // Oversized observations are rejected instead of being stored.
     let claimed_again = tool_json(&unwrap_reply(
@@ -757,7 +763,7 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
         ),
         ..Default::default()
     };
-    let svc = McpService::new(repo, opt_in_config);
+    let svc = McpService::new(repo.clone(), opt_in_config);
 
     // 1. Claim n_verify -> verify_draft -> submit_proof -> get_verification_job RBAC.
     let claimed = tool_json(&unwrap_reply(
@@ -892,7 +898,10 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
             "lease_epoch": skel_claim["lease_epoch"],
             "submission_id": "skel-sub-1",
             "keep_hole": "h_hard",
-            "skeleton_proof": "by\n  have h_hard : True := by sorry\n  have h_chore : True := sorry\n  exact h_hard"
+            "skeleton_proof": "by\n  have h_hard : True := by sorry\n  have h_chore : True := sorry\n  exact h_hard",
+            "input_tokens": 40,
+            "output_tokens": 15,
+            "tokens_used": 80
         }
     }});
     let skel_out = tool_json(&unwrap_reply(
@@ -902,6 +911,10 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
     assert_eq!(skel_out["children"].as_array().unwrap().len(), 2);
     assert_eq!(skel_out["kept_claim"]["status"], "LEASED");
     assert_eq!(skel_out["replayed"], false);
+    assert_eq!(
+        repo.recorded_decompositions().last().unwrap().total_tokens,
+        80
+    );
 
     let skel_replay = tool_json(&unwrap_reply(
         svc.dispatch(&ada, &skel_call, now + 6.0).await,
@@ -955,7 +968,10 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
                     "submission_id": "ref-sub-1",
                     "glue_proof": "by exact c_new",
                     "child_specs": [{"node_id": "c_new", "statement": "True"}],
-                    "shared_child_ids": ["n_shared"]
+                    "shared_child_ids": ["n_shared"],
+                    "input_tokens": 25,
+                    "output_tokens": 10,
+                    "tokens_used": 50
                 }
             }}),
             now + 9.0,
@@ -965,6 +981,10 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
     assert_eq!(ref_out["status"], "DECOMPOSED");
     assert_eq!(ref_out["children"][0]["node_id"], "c_new");
     assert_eq!(ref_out["shared_child_ids"][0], "n_shared");
+    assert_eq!(
+        repo.recorded_decompositions().last().unwrap().total_tokens,
+        50
+    );
 }
 
 #[tokio::test]

@@ -116,6 +116,8 @@ pub struct SaveCheckpointRequest {
     pub release: bool,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    #[serde(default)]
+    pub total_tokens: i64,
     pub submission_id: Option<String>,
     pub request_digest: Option<String>,
     pub now: f64,
@@ -150,6 +152,12 @@ pub struct ReportFailureRequest {
     pub recommended_action: String,
     pub compiler_fact: String,
     pub compiler_digest: String,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub total_tokens: i64,
     pub release: bool,
     pub submission_id: Option<String>,
     pub request_digest: Option<String>,
@@ -331,6 +339,8 @@ pub struct CommitVerifiedProofRequest {
     pub imports: Vec<String>,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    #[serde(default)]
+    pub total_tokens: i64,
     pub submission_id: Option<String>,
     pub request_digest: Option<String>,
     pub now: f64,
@@ -387,6 +397,8 @@ pub struct CommitDecompositionRequest {
     pub initial_activity_ttl_seconds: f64,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    #[serde(default)]
+    pub total_tokens: i64,
     pub submission_id: Option<String>,
     pub request_digest: Option<String>,
     pub now: f64,

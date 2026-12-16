@@ -590,10 +590,8 @@ pub(super) async fn save_checkpoint(
             .await?;
     }
 
-    let total_tokens = req
-        .input_tokens
-        .max(0)
-        .saturating_add(req.output_tokens.max(0));
+    let total_tokens =
+        super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     if req.release {
         sqlx::query(CLOSE_SESSION_ON_CHECKPOINT_RELEASE)
             .bind(req.now)
@@ -740,6 +738,8 @@ pub(super) async fn report_failure(
         .execute(&mut *tx)
         .await?;
 
+    let total_tokens =
+        super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     if req.release {
         sqlx::query(RELEASE_NODE_TO_OPEN)
             .bind(&req.node_id)
@@ -749,6 +749,19 @@ pub(super) async fn report_failure(
             .await?;
         sqlx::query(CLOSE_SESSION_ON_FAILURE)
             .bind(req.now)
+            .bind(req.input_tokens.max(0))
+            .bind(req.output_tokens.max(0))
+            .bind(total_tokens)
+            .bind(&req.node_id)
+            .bind(current_epoch)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query(UPDATE_SESSION_ON_FAILURE)
+            .bind(req.now)
+            .bind(req.input_tokens.max(0))
+            .bind(req.output_tokens.max(0))
+            .bind(total_tokens)
             .bind(&req.node_id)
             .bind(current_epoch)
             .execute(&mut *tx)
@@ -1183,13 +1196,24 @@ SET status = 'OPEN',
     lease_expires_at = NULL
 WHERE node_id = $1 AND lease_epoch = $2 AND version = $3";
 
+const UPDATE_SESSION_ON_FAILURE: &str = "
+UPDATE contribution_sessions
+SET last_activity_at = GREATEST(last_activity_at, $1),
+    reported_input_tokens = reported_input_tokens + $2::bigint,
+    reported_output_tokens = reported_output_tokens + $3::bigint,
+    reported_total_tokens = reported_total_tokens + $4::bigint
+WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
+
 const CLOSE_SESSION_ON_FAILURE: &str = "
 UPDATE contribution_sessions
 SET outcome = 'FAILED',
     last_activity_at = GREATEST(last_activity_at, $1),
     ended_at = $1,
-    active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $1) - started_at)
-WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
+    active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $1) - started_at),
+    reported_input_tokens = reported_input_tokens + $2::bigint,
+    reported_output_tokens = reported_output_tokens + $3::bigint,
+    reported_total_tokens = reported_total_tokens + $4::bigint
+WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
 
 const INSERT_TASK_NOTE: &str = "
 INSERT INTO task_notes(

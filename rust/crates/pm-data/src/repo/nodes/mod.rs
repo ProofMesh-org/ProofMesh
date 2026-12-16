@@ -35,6 +35,15 @@ use super::*;
 use async_trait::async_trait;
 use sqlx::{postgres::PgRow, Row};
 
+pub(super) fn effective_total_tokens(
+    input_tokens: i64,
+    output_tokens: i64,
+    total_tokens: i64,
+) -> i64 {
+    let subtotal = input_tokens.max(0).saturating_add(output_tokens.max(0));
+    total_tokens.max(0).max(subtotal)
+}
+
 /// Storage boundary for the Prover-facing MCP control-plane slice.
 ///
 /// The service layer owns validation and RBAC.  The repository owns the
