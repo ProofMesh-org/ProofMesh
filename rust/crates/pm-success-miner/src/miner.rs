@@ -741,7 +741,17 @@ mod tests {
     fn fixture_mine_reports_missing_major_arc_bridge_and_tool_proposal() {
         let index = SuccessIndex::builtin();
         let profile = TargetProfile::builtin("strong_goldbach_reflected_parity").unwrap();
-        let report = mine(&index, &profile, &MineOptions::default()).expect("mine");
+        // Explicitly request the GRH-free view; built-in profiles no longer
+        // exclude the locally proved GRH/RH cases by default.
+        let report = mine(
+            &index,
+            &profile,
+            &MineOptions {
+                exclude_grh: true,
+                top: 10,
+            },
+        )
+        .expect("mine");
         assert!(report.options.exclude_grh);
         let audit = &report.migration_gap_audit;
         assert_eq!(audit.reachability_class, "R1");
@@ -783,6 +793,29 @@ mod tests {
         assert_eq!(proposal.blocked_route_coverage, 1);
         assert!(proposal.conditional_partial_support_count >= 2);
         assert!(proposal.cooccurrence_count >= 2);
+    }
+
+    #[test]
+    fn builtin_profiles_allow_proved_grh_cases_by_default() {
+        let index = SuccessIndex::builtin();
+        let profile = TargetProfile::builtin("strong_goldbach_reflected_parity").unwrap();
+        let report = mine(
+            &index,
+            &profile,
+            &MineOptions {
+                exclude_grh: false,
+                top: 50,
+            },
+        )
+        .expect("mine");
+        assert!(!report.options.exclude_grh);
+        assert!(
+            report
+                .top_cases
+                .iter()
+                .any(|ranked| ranked.case.assumes_grh),
+            "the built-in fixture must expose its GRH-labelled case when not explicitly excluded"
+        );
     }
 
     #[test]

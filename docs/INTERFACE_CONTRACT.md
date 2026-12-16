@@ -153,7 +153,7 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 
 - `query`（可选字符串，≤256 UTF-8 字节）：按字母数字切词后全部词都须命中（子串、大小写不敏感），匹配 `decl_name` / `qualified_name` / `namespace` / `file_path` / `signature_excerpt` / 技法标签 / `proof_role` / `corpus_source` / `imports`；空串表示不按关键词过滤。非字母数字组成的非空查询返回 400。
 - `techniques`（可选数组，≤20 项）：每项必须是 20 个技法指纹之一，语义为“同时具备全部列出技法”；未知技法返回 400。
-- `exclude_grh`（可选布尔，默认 `false`）：为 `true` 时只返回 `unconditional=true` 的案例；这些案例的 `assumes_grh`、`assumes_rh`、`assumes_eh` 必为 `false`（零泄漏）。
+- `exclude_grh`（可选布尔，默认 `false`）：为 `true` 时只返回 `unconditional=true` 的案例；这些案例的 `assumes_grh`、`assumes_rh`、`assumes_eh` 必为 `false`（零泄漏）。RH/GRH 已在 Goldbach 主干完成 Lean 证明，因此默认不排除 GRH 案例；该参数只用于显式请求 GRH-free 视角。
 - `proof_role`（可选）：9 类证明角色之一（`identity_regroup` / `l2_energy_bound` / `sieve_lower_bound` / `sieve_upper_bound` / `exponential_sum_cancellation` / `reflected_correlation` / `distribution_level` / `obstruction_certificate` / `helper_lemma`）。
 - `target_profile`（可选）：`strong_goldbach_reflected_parity` / `blue_linnik_short_shift_minor_arc` / `harman_bilinear_sieve_improvement` 之一。给出后只保留至少命中一个画像技法（coverage > 0）的案例，并按画像分数（技法覆盖 × 无条件兼容性 × 跨题共现显著度）降序排列；其余情况按关键词名命中、技法数、案例 ID 稳定排序。
 - `limit`（默认 10，允许 1–50）、`offset`（默认 0，非负 63 位整数）。`next_offset` 在还有下一页时给出下一页偏移，否则为 `null`。

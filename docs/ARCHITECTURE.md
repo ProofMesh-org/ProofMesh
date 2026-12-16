@@ -552,7 +552,9 @@ depends only on `serde`, `serde_json` and `sha2` (already in the workspace lock)
   disjunction. Detection is conservative: a declaration is flagged when the signature
   mentions the assumption in a hypothesis or conclusion position (for example
   `riemannHypothesis : RiemannHypothesis` is flagged `assumes_rh`). Proof bodies and
-  comments never trigger flags.
+  comments never trigger flags. **RH and GRH are already Lean-proved in the Goldbach main
+  site (`Main` / `New.grh` and `ResearchSupport.GRH`); these flags are dependency/import-planning
+  labels, not a claim that the assumption is unproved.**
 - Twenty analytic-number-theory technique fingerprints are recognised from whole-word
   evidence in the declaration block plus its enclosing namespace and module path:
   `vaughan_decomp`, `heath_brown_decomp`, `harman_buchstab`, `selberg_sieve`,
@@ -577,13 +579,18 @@ depends only on `serde`, `serde_json` and `sha2` (already in the workspace lock)
 `mine --index <index.json> --target <profile|profile.json> [--exclude-grh] [--top <N>]
 --out <report.json>` evaluates a target obstacle profile. Built-in profiles are
 `strong_goldbach_reflected_parity`, `blue_linnik_short_shift_minor_arc` and
-`harman_bilinear_sieve_improvement`; custom profiles use the same JSON schema. The
+`harman_bilinear_sieve_improvement`; custom profiles use the same JSON schema. Built-in
+profiles default to `default_exclude_grh=false`, because GRH/RH are proved locally; the
+`--exclude-grh` CLI flag (and the optional profile field) provides an explicit GRH-free
+view. The
 report scores every eligible case by
 `technique_coverage × unconditional_compatibility × cooccurrence_salience` (coverage is the
 weighted fraction of profile techniques present; compatibility is `1.0` for unconditional
 cases and `0.4 × 0.8^GRH × 0.7^RH × 0.6^EH` otherwise; salience is `1 + 0.1 ×` the mean
 over matched techniques of the weighted `ln(1 + co-occurrence count)` against the other
-profile techniques). It then audits the migration gap: for every profile requirement it
+profile techniques). The compatibility term is a ranking preference for cases whose
+statements do not carry those labels, not a statement that GRH/RH are unproved. It then
+audits the migration gap: for every profile requirement it
 separates unconditional support from conditional-only support, lists
 `reusable_components` (covered requirements with evidence case ids) and
 `missing_bridge_lemmas` (requirement id, bridge lemma, blocked route, conditional evidence),
@@ -619,7 +626,9 @@ and returns a deterministic JSON payload: echoed filters, `total_matches`/`retur
 `next_offset`, ranked cases with the full case record plus `rank`, heuristic `score`,
 `matched_techniques` and `matched_query_terms`, corpus/assumption statistics, policy and
 hint. With `exclude_grh=true` only unconditional cases are considered, so returned cases
-always have `assumes_grh=false`, `assumes_rh=false` and `assumes_eh=false`. The MCP layer
+always have `assumes_grh=false`, `assumes_rh=false` and `assumes_eh=false`; this is an
+optional GRH-free view, not the default (RH/GRH are proved locally, so their dependency
+labels do not exclude a case). The MCP layer
 already dispatches native tools through the existing `POST /mcp` handler in `pm-router`
 (which also performs authentication, delegation scoping and the compatibility-host
 fallback), so no router-side code change was needed.

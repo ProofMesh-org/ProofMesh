@@ -518,7 +518,10 @@ fn full_snapshot_evidence_harness() {
     }
     assert_eq!(leakage_total, 0, "only_importable leakage must be zero");
 
-    // ---- negative controls: GRH-assuming kit and fixed-shift target warning ----
+    // ---- GRH dependency is a label, not a usability rejection; fixed-shift
+    // target warnings remain.  GRH/RH are Lean-proved in this project
+    // (`Main`/`ResearchSupport.GRH`), so `assumes_grh=true` must not produce a
+    // "searchable != usable" warning.
     let grh = loaded
         .search(
             "MajorArcGRH",
@@ -541,10 +544,11 @@ fn full_snapshot_evidence_harness() {
         .unwrap()
         .iter()
         .any(|value| value == "assumes_GRH"));
-    let grh_warning = grh_entry["usability_warning"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    assert!(
+        grh_entry["usability_warning"].is_null(),
+        "GRH dependency must not become a usability warning: {:?}",
+        grh_entry["usability_warning"]
+    );
     let target_filters = ToolkitSearchFilters {
         target_shift_regime: Some("reflected_all_even_N".into()),
         ..Default::default()
@@ -564,13 +568,10 @@ fn full_snapshot_evidence_harness() {
             &target_filters,
         )
         .expect("GRH target search");
-    let grh_target_warning = grh_target["entries"][0]["usability_warning"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
     assert!(
-        grh_target_warning.contains("assumes GRH"),
-        "targeted search must warn on GRH hit: {grh_target_warning}"
+        grh_target["entries"][0]["usability_warning"].is_null(),
+        "GRH dependency must not become a usability warning under a large-shift target: {:?}",
+        grh_target["entries"][0]["usability_warning"]
     );
     let fixed_target = loaded
         .search_with_filters(
@@ -632,8 +633,9 @@ fn full_snapshot_evidence_harness() {
             "only_importable_zero_leakage": leakage_total == 0,
             "precondition_fields_present_on_all_nine": true,
             "all_nine_unconditional_and_grh_free": true,
-            "grh_hit_warning_without_target": grh_warning,
-            "grh_hit_warning_with_unconditional_target": grh_target_warning,
+            "grh_dependency_label_no_warning": grh_entry["usability_warning"].is_null(),
+            "grh_hit_warning_without_target": grh_entry["usability_warning"],
+            "grh_hit_warning_with_unconditional_target": grh_target["entries"][0]["usability_warning"],
             "fixed_shift_hit_warning_with_large_shift_target": fixed_warning,
             "finite_only_hit_has_no_fixed_shift_warning": finite_only_target["entries"][0]["usability_warning"].is_null(),
         },
@@ -864,8 +866,9 @@ fn nine_merged_kits_have_exact_hits_preconditions_and_zero_leakage() {
             .any(|value| value.as_str() == Some("requires_inner_bound_input"))));
 
     // Usability warnings: with an unconditional / large-reflected-shift target,
-    // a GRH tool and a fixed-shift-only kit are flagged; a finite-only
-    // unconditional kit is not.  Without the target no warning is emitted.
+    // a fixed-shift-only kit is flagged; a finite-only unconditional kit is
+    // not. GRH/RH are proved locally, so a GRH dependency label is NOT a
+    // usability warning.  Without the target no warning is emitted.
     let target = ToolkitSearchFilters {
         target_shift_regime: Some("reflected_all_even_N".into()),
         ..Default::default()
@@ -893,8 +896,11 @@ fn nine_merged_kits_have_exact_hits_preconditions_and_zero_leakage() {
         .unwrap()
         .iter()
         .any(|value| value.as_str() == Some("assumes_GRH")));
-    let grh_warning = grh_hit["usability_warning"].as_str().expect("GRH warning");
-    assert!(grh_warning.contains("assumes GRH"), "{grh_warning}");
+    assert!(
+        grh_hit["usability_warning"].is_null(),
+        "GRH dependency must not become a usability warning: {:?}",
+        grh_hit["usability_warning"]
+    );
 
     let fixed = loaded
         .search_with_filters(

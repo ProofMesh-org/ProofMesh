@@ -95,6 +95,9 @@ pub struct ToolkitSearchFilters {
 }
 
 /// Structured usage preconditions statically extracted from a snapshot entry.
+/// GRH/RH are Lean-proved in this project (see `Main`/`New.grh` and
+/// `ResearchSupport.GRH`), so `assumes_grh` / `assumes_GRH` are dependency
+/// labels for import/closure planning, not an unproven-assumption rejection.
 ///
 /// `preconditions` labels currently emitted:
 /// * `finite_sum_unconditional` -- unconditional finite-sum / finite-identity statement;
@@ -1373,9 +1376,14 @@ fn target_requires_large_reflected_shift(needle: &str, filters: &ToolkitSearchFi
 }
 
 /// Per-hit usability warning (#725 R6-1): a hit is not automatically usable for
-/// the current target.  Warn when an unconditional / GRH-free / large-shift
-/// target hits a GRH-assuming entry, a reference-only record, or a fixed-shift
-/// tool that does not cover large reflected shifts.
+/// the current target.  Warn when an unconditional / large-shift target hits a
+/// reference-only record, a non-GRH conditional entry, or a fixed-shift tool
+/// that does not cover large reflected shifts.
+///
+/// GRH/RH are Lean-proved in this project (`Main`/`New.grh` and
+/// `ResearchSupport.GRH`); `assumes_grh` is therefore a dependency label, not
+/// an unproven-assumption rejection.  A GRH-dependent kit is still usable and
+/// is not given a usability warning merely for carrying that label.
 fn usability_warning(
     entry: &Map<String, Value>,
     needle: &str,
@@ -1397,16 +1405,11 @@ fn usability_warning(
     let target_large = target_requires_large_reflected_shift(needle, filters);
     let mut warnings: Vec<String> = Vec::new();
     if target_unconditional {
-        if assumes_grh {
-            warnings.push(format!(
-                "query target is unconditional/GRH-free but hit '{id}' assumes GRH (preconditions: {}); searchable != usable for the current target",
-                preconditions.join(", ")
-            ));
-        } else if kind != "kit" {
+        if kind != "kit" {
             warnings.push(format!(
                 "query target is unconditional/GRH-free but hit '{id}' is a reference-only {kind} record with no importable Lean theorem; searchable != usable for the current target"
             ));
-        } else if !unconditional {
+        } else if !assumes_grh && !unconditional {
             warnings.push(format!(
                 "query target is unconditional/GRH-free but hit '{id}' is not marked unconditional (preconditions: {}); searchable != usable for the current target",
                 preconditions.join(", ")

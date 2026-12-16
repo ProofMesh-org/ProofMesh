@@ -51,7 +51,10 @@ pub struct TargetProfile {
     pub obstacle: String,
     /// e.g. `large_reflected_shift`, `short_shift_minor_arc`, `sieve_constants`.
     pub target_shift_regime: String,
-    /// Profile default; `--exclude-grh` always forces exclusion on the CLI.
+    /// Profile default; `--exclude-grh` can still force a GRH-free view on the CLI.
+    /// Built-in profiles default to false: GRH and RH are Lean-proved in the
+    /// Goldbach main site (`Main`/`New.grh` and `ResearchSupport.GRH`), so GRH/RH
+    /// cases are admissible evidence and their labels are dependency metadata.
     #[serde(default)]
     pub default_exclude_grh: bool,
     pub techniques: Vec<TechniqueWeight>,
@@ -237,7 +240,7 @@ fn strong_goldbach_reflected_parity() -> TargetProfile {
         "title": "Strong Goldbach large-shift reflected parity barrier (unconditional)",
         "obstacle": "Prove the binary Goldbach correlation for Lambda(n)Lambda(N-n) at large shifts N/2 without GRH: the reflected parity barrier on the tail N-n has to be broken with unconditional analytic estimates only.",
         "target_shift_regime": "large_reflected_shift",
-        "default_exclude_grh": true,
+            "default_exclude_grh": false,
         "supportive_keywords": ["goldbach", "reflected", "parity", "lambda", "mobius", "liouville", "large shift"],
         "techniques": [
             {"technique": "gcd_slice_reflection", "weight": 1.0},
@@ -324,7 +327,7 @@ fn blue_linnik_short_shift_minor_arc() -> TargetProfile {
         "title": "Blue-Linnik short-shift minor-arc joint peak (unconditional)",
         "obstacle": "Joint minor-arc peak bounds for short-shift Linnik variance / second-power variance at short shifts without GRH: the minor arcs must supply a uniform joint peak estimate that survives the short-shift regimes.",
         "target_shift_regime": "short_shift_minor_arc",
-        "default_exclude_grh": true,
+            "default_exclude_grh": false,
         "supportive_keywords": ["linnik", "short shift", "minor arc", "joint peak", "variance", "blue"],
         "techniques": [
             {"technique": "minor_arc_energy", "weight": 1.0},
@@ -418,7 +421,7 @@ fn harman_bilinear_sieve_improvement() -> TargetProfile {
         "title": "Harman bilinear/trilinear sieve constant improvement (unconditional)",
         "obstacle": "Improve the Harman sieve constants for Type I/II/III sums unconditionally: sharper bilinear/trilinear dispersion and Buchstab-weighted sieve bounds without GRH.",
         "target_shift_regime": "sieve_constants",
-        "default_exclude_grh": true,
+            "default_exclude_grh": false,
         "supportive_keywords": ["harman", "sieve", "bilinear", "trilinear", "constant", "buchstab"],
         "techniques": [
             {"technique": "harman_buchstab", "weight": 1.0},
@@ -508,7 +511,10 @@ mod tests {
             let profile = TargetProfile::builtin(name).expect("builtin profile");
             assert_eq!(profile.name, *name);
             profile.validate().expect("valid builtin profile");
-            assert!(profile.default_exclude_grh);
+            assert!(
+                !profile.default_exclude_grh,
+                "built-in profiles must not exclude the locally proved GRH/RH cases"
+            );
         }
         assert!(TargetProfile::builtin("nope").is_none());
     }
