@@ -57,6 +57,10 @@ pub struct StagedProblemPass {
     /// against the recorded ledger rows instead).
     #[serde(default)]
     pub confirmed_verdict: Option<String>,
+    /// Per-UID awards recorded when the batch settled (`posted`) or an empty
+    /// list for `no_credit`; absent in older documents.
+    #[serde(default)]
+    pub confirmed_awards: Option<Vec<(u64, f64)>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,6 +182,7 @@ pub fn stage_new_passes(
             confirmed: false,
             confirmed_points: 0.,
             confirmed_verdict: None,
+            confirmed_awards: None,
         });
     }
     out
@@ -616,6 +621,7 @@ mod tests {
                 confirmed: false,
                 confirmed_points: 0.,
                 confirmed_verdict: None,
+                confirmed_awards: None,
             }],
         };
         let staged = stage_new_passes(
@@ -656,6 +662,7 @@ mod tests {
             confirmed: false,
             confirmed_points: 0.,
             confirmed_verdict: None,
+            confirmed_awards: None,
         };
         let splits = expand_confirmation(&item, 100.);
         assert_eq!(splits.len(), 2);
@@ -685,6 +692,7 @@ mod tests {
                 confirmed: true,
                 confirmed_points: 100.,
                 confirmed_verdict: None,
+                confirmed_awards: None,
             }],
         };
         let back = ProblemPassStaging::read(&staging.to_value()).unwrap();

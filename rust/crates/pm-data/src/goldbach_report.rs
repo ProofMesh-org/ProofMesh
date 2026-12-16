@@ -3,11 +3,11 @@
 //! historical commit `cd5326b`).
 //!
 //! v1 is the logic layer only: payload building (contribution units of
-//! one-millionth, non-zero shares at least one unit, per-UID ceiling), the
+//! one-millionth, non-zero shares at least one unit, conserved total), the
 //! `X-PM-Time` / `X-PM-Signature` HMAC-SHA256 signing scheme, response parsing
 //! (`pending` / `no_credit` / `posted` with per-UID awards) and applying a
 //! `posted` result into the internal ledger (idempotent per
-//! `(desk, submission_id, uid)`), draining the staged pass without inventing
+//! `(desk, submission_id, member)`), draining the staged pass without inventing
 //! numbers. The HTTPS transport and the heartbeat batch land once the
 //! main-site receiver is confirmed (alignment item 3 of
 //! `tmp/507-s3-interface-plan.md`); this module never opens a socket.
@@ -78,7 +78,8 @@ pub struct BatchIdentity {
 
 /// Build the distributions payload from a frozen share vector. Invalid or
 /// non-positive totals yield an empty member list; zero shares are dropped;
-/// positive shares round up to whole units with a floor of one.
+/// positive shares round to whole units with a floor of one, then the weights
+/// are trimmed so `sum(weight) <= total` (conservation).
 pub fn build_distribution_payload(
     identity: &BatchIdentity,
     total_points: f64,
@@ -92,48 +93,68 @@ pub fn build_distribution_payload(
         // unbound members' shares keep their weight reserved here even though
         // they have no uid row in `members` (review A2). Round, do not ceil:
         // 0.07 * 1e7 is 700000.0000000001 in f64 and must stay 700000.
+        // `i64::MAX as f64` is exactly 2^63, safely below u64::MAX (whose f64
+        // rounding to 2^64 would wrap `as u64`); totals at/above are refused.
         let scaled = (total_points * UNIT_SCALE).round();
-        if scaled.is_finite() && scaled >= 0. && scaled <= u64::MAX as f64 {
+        if scaled.is_finite() && scaled >= 0. && scaled <= i64::MAX as f64 {
             let total_units = scaled as u64;
-            total = total_units;
+            let mut candidates: Vec<DistributionMember> = Vec::new();
+            let mut shares_valid = true;
             for (member_id, share) in shares {
-                if !share.is_finite() || *share <= 0. {
+                if !share.is_finite() || *share < 0. || *share > 1.0 {
+                    shares_valid = false;
+                    break;
+                }
+                if *share == 0. {
                     continue;
                 }
                 let Some((uid, login)) = roster.get(member_id) else {
                     continue;
                 };
                 let exact = *share * total_units as f64;
-                if !exact.is_finite() {
-                    continue;
+                if !exact.is_finite() || exact < 0. {
+                    shares_valid = false;
+                    break;
                 }
                 let units = (exact.round() as u64).max(1);
-                members.push(DistributionMember {
+                candidates.push(DistributionMember {
                     uid: *uid,
                     login: login.clone(),
                     weight: units,
                 });
             }
-            // Conservation: the per-member floor of one must never push the
-            // weight sum past the denominator (review blocking 2). If it does,
-            // trim the largest weights until `sum(weight) <= total`.
-            let mut weight_sum: u64 = members.iter().map(|member| member.weight).sum();
-            while weight_sum > total_units {
-                let Some(largest) = members
-                    .iter_mut()
-                    .filter(|member| member.weight > 1)
-                    .max_by_key(|member| member.weight)
-                else {
-                    // Not even one unit per member fits the denominator: fall
-                    // back to an empty allocation instead of violating the
-                    // conservation invariant.
-                    members.clear();
-                    break;
-                };
-                largest.weight -= 1;
-                weight_sum -= 1;
+            // Conservation: `sum(weight) <= total`. The `max(1)` floor can push
+            // the sum past the denominator; trim the largest weights in bulk so
+            // a corrupt (non-normalized) input can never cause a huge loop.
+            let mut kept = shares_valid;
+            if kept {
+                let weight_sum: u128 = candidates.iter().map(|m| m.weight as u128).sum();
+                let total_u = total_units as u128;
+                if weight_sum > total_u {
+                    let mut excess = weight_sum - total_u;
+                    let mut order: Vec<usize> = (0..candidates.len()).collect();
+                    order.sort_by(|a, b| candidates[*b].weight.cmp(&candidates[*a].weight));
+                    for idx in order {
+                        if excess == 0 {
+                            break;
+                        }
+                        let take = ((candidates[idx].weight - 1) as u128).min(excess);
+                        candidates[idx].weight -= take as u64;
+                        excess -= take;
+                    }
+                    if excess > 0 {
+                        // Not even one unit per member fits the denominator.
+                        kept = false;
+                    }
+                }
             }
-            members.sort_by_key(|member| member.uid);
+            if kept {
+                candidates.sort_by_key(|member| member.uid);
+                if !candidates.is_empty() {
+                    total = total_units;
+                    members = candidates;
+                }
+            }
         }
     }
     DistributionPayload {
@@ -209,7 +230,21 @@ pub fn parse_report_response(body: &Value) -> Result<ReportOutcome, DataError> {
         .ok_or_else(|| DataError::Decode("missing report status".into()))?;
     match status {
         "pending" => Ok(ReportOutcome::Pending),
-        "no_credit" => Ok(ReportOutcome::NoCredit),
+        "no_credit" => {
+            // Contract: a revocation must carry an explicit empty awards list
+            // (or none); a no_credit response naming awards is invalid.
+            if let Some(awards) = body.get("awards") {
+                match awards {
+                    Value::Array(items) if items.is_empty() => {}
+                    _ => {
+                        return Err(DataError::Decode(
+                            "no_credit response carries awards".into(),
+                        ))
+                    }
+                }
+            }
+            Ok(ReportOutcome::NoCredit)
+        }
         "posted" => {
             let awards = body
                 .get("awards")
@@ -270,6 +305,7 @@ pub enum ApplyOutcome {
 /// ledger switch: with the ledger off the whole apply is a no-op
 /// ([`ApplyOutcome::NotApplied`]), so a batch is never resolved without its
 /// awards being recorded.
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_report_result(
     pool: &crate::PgPoolHandle,
     desk: &str,
@@ -278,6 +314,9 @@ pub async fn apply_report_result(
     roster: &Roster,
     now: f64,
 ) -> Result<ApplyOutcome, DataError> {
+    if desk.is_empty() {
+        return Err(DataError::Query("invalid batch desk".into()));
+    }
     if !now.is_finite() || now < 0. {
         return Err(DataError::Query("invalid report time".into()));
     }
@@ -288,18 +327,22 @@ pub async fn apply_report_result(
         return Ok(ApplyOutcome::NotApplied);
     }
     // One transaction for validation, ledger append and staging drain, under
-    // the same receipt advisory lock as confirm_problem_pass: the manual and
-    // report paths serialize on (schema, submission_id) and cannot mix (A5).
+    // the same `(schema, desk, submission_id)` receipt advisory lock as
+    // confirm_problem_pass: the manual and report paths serialize on the
+    // batch identity and cannot mix (A5).
     let mut tx = pool.begin_read_write().await?;
     sqlx::query(
         "SELECT pg_catalog.set_config('search_path',pg_catalog.quote_ident(current_schema()),true)",
     )
     .execute(&mut *tx)
     .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext($1))")
-        .bind(submission_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext(current_schema() || chr(31) || $1), hashtext($2))",
+    )
+    .bind(desk)
+    .bind(submission_id)
+    .execute(&mut *tx)
+    .await?;
     let report_switch: Option<String> =
         sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
             .bind(REPORT_SWITCH_KEY)
@@ -340,7 +383,7 @@ pub async fn apply_report_result(
     let Some(index) = doc
         .items
         .iter()
-        .position(|item| item.receipt_key == submission_id)
+        .position(|item| item.receipt_key == submission_id && item.desk.as_deref() == Some(desk))
     else {
         return Err(DataError::NotFound(format!(
             "staged problem pass {submission_id:?} not found"
@@ -356,6 +399,9 @@ pub async fn apply_report_result(
     let already_confirmed = doc.items[index].confirmed;
     let previously_confirmed_points = doc.items[index].confirmed_points;
     let previously_verdict = doc.items[index].confirmed_verdict.clone();
+    let previously_awards = doc.items[index].confirmed_awards.clone();
+    let subject = format!("{desk}:{submission_id}");
+    let settle_key = |member: &str| format!("{desk}:{submission_id}:settle:{member}");
     let mut awarded_points = 0f64;
     if let ReportOutcome::Posted { awards } = outcome {
         let mut seen = std::collections::BTreeSet::new();
@@ -363,22 +409,9 @@ pub async fn apply_report_result(
             if !seen.insert(*uid) {
                 return Err(DataError::Decode("duplicate award uid".into()));
             }
-            if !expected.contains_key(uid) {
-                return Err(DataError::Query(
-                    "distribution response names a UID that was not requested".into(),
-                ));
-            }
             awarded_points += *units as f64;
         }
-        if seen.len() != expected.len() {
-            return Err(DataError::Query(
-                "distribution response omits a requested member UID".into(),
-            ));
-        }
         if already_confirmed {
-            // Replay: compare the incoming per-UID awards against the recorded
-            // ledger rows and the winning verdict — any divergence is a loud
-            // conflict, never a silent overwrite (review blocking 1).
             if matches!(previously_verdict.as_deref(), Some("no_credit")) {
                 return Err(DataError::Conflict(
                     "a no_credit batch cannot be replayed as posted".into(),
@@ -389,30 +422,76 @@ pub async fn apply_report_result(
                     "confirmed report batch replayed with different awards".into(),
                 ));
             }
-            for (uid, units) in awards {
-                let Some(member_id) = expected.get(uid) else {
-                    continue;
-                };
-                let key = format!("{submission_id}:settle:{member_id}");
-                let stored: Option<(String, f64)> = sqlx::query_as(
-                    "SELECT source, points FROM internal_score_events WHERE idempotency_key=$1",
-                )
-                .bind(&key)
-                .fetch_optional(&mut *tx)
-                .await?;
-                let Some((source, stored_points)) = stored else {
-                    return Err(DataError::Conflict(
-                        "confirmed batch is missing a recorded member award".into(),
-                    ));
-                };
-                if source != "problem_pass" || (stored_points - *units as f64).abs() > 1e-9 {
+            // The batch identity is `(desk, submission_id)`; compare against
+            // the per-UID awards recorded at settlement time so a later roster
+            // binding cannot make an identical replay look different.
+            if let Some(stored) = &previously_awards {
+                let stored_map: BTreeMap<u64, f64> = stored.iter().cloned().collect();
+                let incoming: BTreeMap<u64, f64> = awards
+                    .iter()
+                    .map(|(uid, units)| (*uid, *units as f64))
+                    .collect();
+                if stored_map.len() != incoming.len() || stored_map != incoming {
                     return Err(DataError::Conflict(
                         "confirmed report batch replayed with different per-member awards".into(),
                     ));
                 }
+            } else {
+                // Legacy staging documents carry no confirmed_awards: compare
+                // against the recorded ledger rows (including the desk subject).
+                let stored_uids: std::collections::BTreeSet<u64> =
+                    expected.keys().copied().collect();
+                if !seen.is_subset(&stored_uids) || seen.len() != stored_uids.len() {
+                    return Err(DataError::Conflict(
+                        "confirmed report batch replayed with a different member set".into(),
+                    ));
+                }
+                for (uid, units) in awards {
+                    let Some(member_id) = expected.get(uid) else {
+                        return Err(DataError::Conflict(
+                            "confirmed batch is missing a recorded member award".into(),
+                        ));
+                    };
+                    let key = settle_key(member_id);
+                    let stored: Option<(String, String, f64)> = sqlx::query_as(
+                        "SELECT source, subject, points FROM internal_score_events
+                         WHERE idempotency_key=$1",
+                    )
+                    .bind(&key)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let Some((source, stored_subject, stored_points)) = stored else {
+                        return Err(DataError::Conflict(
+                            "confirmed batch is missing a recorded member award".into(),
+                        ));
+                    };
+                    if source != "problem_pass"
+                        || stored_subject != subject
+                        || (stored_points - *units as f64).abs() > 1e-9
+                    {
+                        return Err(DataError::Conflict(
+                            "confirmed report batch replayed with different per-member awards"
+                                .into(),
+                        ));
+                    }
+                }
             }
             tx.commit().await?;
             return Ok(ApplyOutcome::Applied);
+        }
+        // First settlement: validate the complete UID set against the frozen
+        // members that are currently bound to a GitHub UID.
+        for (uid, _) in awards {
+            if !expected.contains_key(uid) {
+                return Err(DataError::Query(
+                    "distribution response names a UID that was not requested".into(),
+                ));
+            }
+        }
+        if seen.len() != expected.len() {
+            return Err(DataError::Query(
+                "distribution response omits a requested member UID".into(),
+            ));
         }
         for (uid, units) in awards {
             let Some(member_id) = expected.get(uid) else {
@@ -422,7 +501,7 @@ pub async fn apply_report_result(
             if !points.is_finite() || points < 0. {
                 return Err(DataError::Query("invalid report award".into()));
             }
-            let key = format!("{submission_id}:settle:{member_id}");
+            let key = settle_key(member_id);
             let inserted = sqlx::query(
                 "INSERT INTO internal_score_events
                     (event_id, source, member_id, subject, points, ratio_snapshot,
@@ -431,7 +510,7 @@ pub async fn apply_report_result(
                  ON CONFLICT (idempotency_key) DO NOTHING",
             )
             .bind(member_id)
-            .bind(format!("{desk}:{submission_id}"))
+            .bind(&subject)
             .bind(points)
             .bind(&key)
             .bind(now)
@@ -455,7 +534,7 @@ pub async fn apply_report_result(
             };
             let identical = source == "problem_pass"
                 && stored_member == *member_id
-                && stored_subject == format!("{desk}:{submission_id}")
+                && stored_subject == subject
                 && stored_points == points
                 && stored_ratio.is_none();
             if !identical {
@@ -475,10 +554,18 @@ pub async fn apply_report_result(
                 "a credited batch cannot be replayed as no_credit".into(),
             ));
         }
-        // Older documents carry no confirmed_verdict: verify no ledger rows
-        // were recorded for this batch's members instead.
-        for member_id in expected.values() {
-            let key = format!("{submission_id}:settle:{member_id}");
+        if let Some(stored) = &previously_awards {
+            if !stored.is_empty() {
+                return Err(DataError::Conflict(
+                    "a batch with recorded awards cannot be replayed as no_credit".into(),
+                ));
+            }
+        }
+        // Legacy documents carry neither confirmed_verdict nor confirmed_awards:
+        // verify no ledger rows exist for ANY frozen member (not only those
+        // that happen to be bound in the current roster).
+        for member_id in &frozen_members {
+            let key = settle_key(member_id);
             let exists: Option<i32> =
                 sqlx::query_scalar("SELECT 1 FROM internal_score_events WHERE idempotency_key=$1")
                     .bind(&key)
@@ -498,6 +585,13 @@ pub async fn apply_report_result(
     doc.items[index].confirmed_verdict = Some(match outcome {
         ReportOutcome::Posted { .. } => "posted".to_owned(),
         _ => "no_credit".to_owned(),
+    });
+    doc.items[index].confirmed_awards = Some(match outcome {
+        ReportOutcome::Posted { awards } => awards
+            .iter()
+            .map(|(uid, units)| (*uid, *units as f64))
+            .collect(),
+        _ => Vec::new(),
     });
     let payload = serde_json::to_string(&doc)
         .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
@@ -620,6 +714,70 @@ mod tests {
         let payload = build_distribution_payload(&identity, 1.0, &tiny, &roster);
         assert_eq!(payload.members[0].weight, 1); // non-zero share: at least one unit
         assert_eq!(payload.members[0].uid, 101);
+    }
+
+    #[test]
+    fn payload_refuses_overflow_and_trims_conservatively() {
+        let roster: Roster = [
+            ("m-a".to_string(), (101, "a".to_string())),
+            ("m-b".to_string(), (102, "b".to_string())),
+        ]
+        .into_iter()
+        .collect();
+        let identity = BatchIdentity {
+            desk: "D".into(),
+            gap: "G".into(),
+            submission_id: "S".into(),
+            run_id: 1,
+            version: 1,
+        };
+        let half: BTreeMap<String, f64> = [("m-a".to_string(), 0.5), ("m-b".to_string(), 0.5)]
+            .into_iter()
+            .collect();
+        // 2^64 units cannot be represented as u64: must be refused, never wrap.
+        let huge_points = (u64::MAX as f64) / UNIT_SCALE;
+        let huge = build_distribution_payload(&identity, huge_points, &half, &roster);
+        assert!(huge.members.is_empty());
+        assert_eq!(huge.total, 0);
+        // A non-normalized share (> 1.0) invalidates the allocation.
+        let bad: BTreeMap<String, f64> = [("m-a".to_string(), 1.5)].into_iter().collect();
+        assert!(build_distribution_payload(&identity, 10.0, &bad, &roster)
+            .members
+            .is_empty());
+        // One micro-point = 1 unit, two positive members at floor 1 exceed the
+        // denominator: refuse instead of violating conservation.
+        let two: BTreeMap<String, f64> = [("m-a".to_string(), 0.4), ("m-b".to_string(), 0.6)]
+            .into_iter()
+            .collect();
+        let tiny = build_distribution_payload(&identity, 0.000_001, &two, &roster);
+        assert_eq!(tiny.total, 0);
+        assert!(tiny.members.is_empty());
+        // Valid split: sum(weight) <= total.
+        let ok = build_distribution_payload(&identity, 10.0, &half, &roster);
+        let sum: u64 = ok.members.iter().map(|m| m.weight).sum();
+        assert!(sum <= ok.total);
+        // Shares summing above 1.0 are trimmed down to the denominator without
+        // a huge loop.
+        let over: BTreeMap<String, f64> = [("m-a".to_string(), 0.9), ("m-b".to_string(), 0.9)]
+            .into_iter()
+            .collect();
+        let trimmed = build_distribution_payload(&identity, 10.0, &over, &roster);
+        let sum: u64 = trimmed.members.iter().map(|m| m.weight).sum();
+        assert!(sum <= trimmed.total);
+        assert_eq!(trimmed.total, 10_000_000);
+    }
+
+    #[test]
+    fn no_credit_with_awards_is_rejected() {
+        assert_eq!(
+            parse_report_response(&json!({"status": "no_credit", "awards": []})).unwrap(),
+            ReportOutcome::NoCredit
+        );
+        assert!(parse_report_response(
+            &json!({"status": "no_credit", "awards": [{"uid": 101, "points": 5}]})
+        )
+        .is_err());
+        assert!(parse_report_response(&json!({"status": "no_credit", "awards": "x"})).is_err());
     }
 
     #[test]

@@ -116,6 +116,7 @@ async fn postgres_report_contract() {
             serde_json::json!({
                 "receipt_key": key,
                 "task_id": format!("L-{key}"),
+                "desk": "D1",
                 "ratio_vector": {"m-a": 0.5, "m-b": 0.5},
                 "captured_at": 1,
                 "confirmed": false,
@@ -285,4 +286,61 @@ async fn postgres_report_contract() {
         pm_data::DataError::Conflict(_)
     ));
     assert_eq!(problem_pass_count(&pool).await, 4);
+
+    // 10. Roster drift after settlement: a member bound after the first
+    //     settlement must not make an identical replay look different.
+    let raw: String =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name='problem_pass_staging'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    doc["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "receipt_key": "S4", "task_id": "L-S4", "desk": "D1",
+            "ratio_vector": {"m-a": 0.5, "m-c": 0.5}, "captured_at": 1,
+            "confirmed": false, "confirmed_points": 0,
+        }));
+    sqlx::query("UPDATE runtime_settings SET value=$1 WHERE name='problem_pass_staging'")
+        .bind(doc.to_string())
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let roster_without_c: BTreeMap<String, (u64, String)> =
+        [("m-a".to_string(), (101, "a".to_string()))]
+            .into_iter()
+            .collect();
+    let first_settle = apply_report_result(
+        &pool,
+        "D1",
+        "S4",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 50)],
+        },
+        &roster_without_c,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first_settle,
+        pm_data::goldbach_report::ApplyOutcome::Applied
+    );
+    let mut roster_with_c = roster_without_c.clone();
+    roster_with_c.insert("m-c".to_string(), (103, "c".to_string()));
+    let replay = apply_report_result(
+        &pool,
+        "D1",
+        "S4",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 50)],
+        },
+        &roster_with_c,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(replay, pm_data::goldbach_report::ApplyOutcome::Applied);
 }
