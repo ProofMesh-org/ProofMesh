@@ -25,7 +25,13 @@ pub(crate) fn resolve<'a>(visible: &'a str, targets: &[&'a str]) -> Option<Vec<S
                 "namespace" | "section" | "end" if first != word => return None,
                 "open" if stack.is_empty() => return None,
                 "mutual" | "export" | "protected" => return None,
-                "private" if !line.starts_with("private abbrev ") => return None,
+                "private"
+                    if !line.starts_with("private abbrev proofMeshRootFrozenContract")
+                        && !line.starts_with("private abbrev proofMeshFrozenType") =>
+                {
+                    return None
+                }
+                w if w.starts_with("proofMeshExecutorExpectedType") => return None,
                 "instance"
                     if stack.iter().all(|f| f.namespace)
                         || ![
@@ -102,6 +108,9 @@ mod tests {
     fn never_guess_unbalanced_or_ambiguous_targets() {
         for invalid in [
             "namespace A\ndef False : Prop := True\nend A\nopen A\ntheorem goal : False := by trivial",
+            "private abbrev False : Prop := True\ntheorem goal : False := by trivial",
+            "section\nprivate abbrev False : Prop := True\ntheorem goal : False := by trivial\nend",
+            "def proofMeshExecutorExpectedType_0 : Prop := True\ntheorem goal : True := by trivial",
             "end\ntheorem goal : True := by trivial",
             "section\ntheorem goal : True := by trivial",
             "namespace Other\ntheorem goal : True := by trivial\nend Other",

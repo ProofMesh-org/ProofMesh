@@ -1670,7 +1670,8 @@ impl AccountAdminRepository for PgRepositories {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| DataError::NotFound("not found".into()))?;
-                if roles.is_none() {
+                let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
+                if removed {
                     sqlx::query(
                         "UPDATE oauth_tokens SET revoked_at=$2
                          WHERE member_id=$1 AND revoked_at IS NULL",
@@ -1688,7 +1689,7 @@ impl AccountAdminRepository for PgRepositories {
                     .execute(&mut *tx)
                     .await?;
                 }
-                if roles.is_none() {
+                if removed {
                     // Bare and member-prefixed agents need not have an instance.
                     sqlx::query(
                         "WITH locked AS (
@@ -1740,7 +1741,7 @@ impl AccountAdminRepository for PgRepositories {
                 .execute(&mut *tx)
                 .await?;
                 Some((
-                    if roles.is_some() { "roles" } else { "remove" },
+                    if removed { "remove" } else { "roles" },
                     Some(uid),
                     Some(member),
                 ))

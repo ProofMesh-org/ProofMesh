@@ -301,6 +301,8 @@ fn strip_cfg_test_items(code: &str) -> String {
                     }
                     // Skip the single item governed by #[cfg(test)] (up to matching '}' or ';').
                     let mut depth = 0usize;
+                    let mut bracket_depth = 0usize;
+                    let mut paren_depth = 0usize;
                     let mut saw_brace = false;
                     while j < len {
                         match bytes[j] {
@@ -318,7 +320,27 @@ fn strip_cfg_test_items(code: &str) -> String {
                                     }
                                 }
                             }
-                            b';' if depth == 0 && !saw_brace => {
+                            b'[' => {
+                                bracket_depth += 1;
+                                j += 1;
+                            }
+                            b']' => {
+                                bracket_depth = bracket_depth.saturating_sub(1);
+                                j += 1;
+                            }
+                            b'(' => {
+                                paren_depth += 1;
+                                j += 1;
+                            }
+                            b')' => {
+                                paren_depth = paren_depth.saturating_sub(1);
+                                j += 1;
+                            }
+                            b';' if depth == 0
+                                && bracket_depth == 0
+                                && paren_depth == 0
+                                && !saw_brace =>
+                            {
                                 j += 1;
                                 break;
                             }

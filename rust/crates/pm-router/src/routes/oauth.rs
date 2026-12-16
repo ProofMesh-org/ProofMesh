@@ -20,7 +20,11 @@ const LIMIT: usize = 16 * 1024;
 fn loopback_host_origin(req: &Request) -> Option<String> {
     let raw = req.headers().get(header::HOST)?.to_str().ok()?.trim();
     let (host, port) = if let Some(rest) = raw.strip_prefix("[::1]") {
-        ("[::1]", rest.strip_prefix(':'))
+        if rest.is_empty() {
+            ("[::1]", None)
+        } else {
+            ("[::1]", Some(rest.strip_prefix(':')?))
+        }
     } else if let Some((h, p)) = raw.split_once(':') {
         (h, Some(p))
     } else {
@@ -488,9 +492,20 @@ mod origin_tests {
             Some("http://127.0.0.1:18080")
         );
         assert_eq!(
+            loopback_host_origin(&req_with_host("[::1]")).as_deref(),
+            Some("http://[::1]")
+        );
+        assert_eq!(
             loopback_host_origin(&req_with_host("[::1]:8000")).as_deref(),
             Some("http://[::1]:8000")
         );
+        assert_eq!(
+            loopback_host_origin(&req_with_host("[::1].evil.example")),
+            None
+        );
+        assert_eq!(loopback_host_origin(&req_with_host("[::1]garbage")), None);
+        assert_eq!(loopback_host_origin(&req_with_host("[::1]:")), None);
+        assert_eq!(loopback_host_origin(&req_with_host("[::1]:0")), None);
         assert_eq!(
             loopback_host_origin(&req_with_host("localhost:8080")).as_deref(),
             Some("http://localhost:8080")
