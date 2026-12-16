@@ -107,6 +107,7 @@ pub(crate) fn execute(
         cancelled,
         expected_version,
         Audit::Strict(&[probe.declaration]),
+        &[],
         None,
         None,
     )
@@ -117,12 +118,14 @@ pub(crate) enum Audit<'a> {
     Template,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_targets(
     probe: &LeanProbe<'_>,
     limits: Limits,
     cancelled: &AtomicBool,
     expected_version: Option<&str>,
     audit: Audit<'_>,
+    frozen_checks: &[(&str, String)],
     lake: Option<&Path>,
     lean_path: Option<&OsStr>,
 ) -> ProbeOutcome {
@@ -157,6 +160,17 @@ pub(crate) fn execute_targets(
     if matches!(audit, Audit::Template) {
         source.push_str("#check \"ProofMeshBenchmarkLeanStarted\"\n");
     }
+    if !frozen_checks.is_empty() {
+        source.push_str("section\nset_option linter.unusedVariables false\n");
+        for (target, type_expr) in frozen_checks {
+            source.push_str("example : ");
+            source.push_str(type_expr);
+            source.push_str(" := ");
+            source.push_str(target);
+            source.push('\n');
+        }
+        source.push_str("end\n");
+    }
     source.push_str(version_command);
     let memory = probe.memory_mb.to_string();
     let threads = probe.threads.to_string();
@@ -175,6 +189,7 @@ pub(crate) fn execute_targets(
         command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
     }
     command.extend(args);
+    let started = std::time::Instant::now();
     let output = match run_with_path(
         lake.unwrap_or(probe.lean),
         &command,
@@ -190,12 +205,42 @@ pub(crate) fn execute_targets(
     let diagnostic = String::from_utf8_lossy(&output.diagnostic).into_owned();
     // A different or unmeasured compiler cannot produce a definitive Lean
     // verdict for a pinned workspace, even if its process exits with code 1.
-    let version_matches = expected_version.is_none_or(|expected| {
-        let mut measurements = diagnostic
-            .lines()
-            .filter_map(|line| line.strip_prefix("ProofMeshSelfcheckLean:"));
-        measurements.next() == Some(expected) && measurements.next().is_none()
-    });
+    let mut version_measurements = diagnostic
+        .lines()
+        .filter_map(|line| line.strip_prefix("ProofMeshSelfcheckLean:"));
+    let first_version = version_measurements.next();
+    let duplicate_version = version_measurements.next().is_some();
+    let version_matches = expected_version
+        .is_none_or(|expected| first_version == Some(expected) && !duplicate_version);
+    let verify_version_cli = |expected: &str| -> bool {
+        let mut ver_cmd = Vec::new();
+        if lake.is_some() {
+            ver_cmd.extend([OsStr::new("env"), probe.lean.as_os_str()]);
+        }
+        ver_cmd.push(OsStr::new("--version"));
+        let Some(remaining) = limits.timeout.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        let ver_limits = Limits {
+            timeout: remaining.min(std::time::Duration::from_secs(10)),
+            output_bytes: 4096,
+            ..limits
+        };
+        let Ok(out) = run_with_path(
+            lake.unwrap_or(probe.lean),
+            &ver_cmd,
+            probe.directory,
+            b"",
+            ver_limits,
+            cancelled,
+            lean_path,
+        ) else {
+            return false;
+        };
+        matches!(out.termination, Termination::Exited(s) if s.success())
+            && String::from_utf8_lossy(&out.diagnostic)
+                .starts_with(&format!("Lean (version {expected},"))
+    };
     let wrong_compiler = || {
         fail(
             ExecutionClass::EnvFault,
@@ -233,7 +278,11 @@ pub(crate) fn execute_targets(
             }
             let class = if status.code() == Some(1) && has_source_error(&diagnostic) {
                 if !version_matches {
-                    return wrong_compiler();
+                    let verified_on_header_abort =
+                        first_version.is_none() && expected_version.is_some_and(verify_version_cli);
+                    if !verified_on_header_abort {
+                        return wrong_compiler();
+                    }
                 }
                 ExecutionClass::LeanDiag
             } else {
@@ -275,10 +324,10 @@ pub(crate) fn execute_targets(
                     )
                 };
             }
-            if diagnostic
-                .lines()
-                .any(|line| line.contains("declaration uses 'sorry'"))
-            {
+            if diagnostic.lines().any(|line| {
+                line.contains("declaration uses 'sorry'")
+                    || line.contains("declaration uses `sorry`")
+            }) {
                 return fail(ExecutionClass::LeanDiag, diagnostic);
             }
             let mut lines = diagnostic

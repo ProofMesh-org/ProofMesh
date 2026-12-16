@@ -307,6 +307,27 @@ else:
         let r=v.verify(&Module{source,signatures:&["theorem goal : True"],..m},&stop);
         assert!(r.ok,"{r:?}");assert_eq!(old(source,"theorem goal : True"),"1 1 1 OK");
     }
+    // Frozen-signature shadowing via ProofMesh.Node_* namespace or high-priority local instance must be rejected.
+    for (sig, source) in [
+        (
+            "theorem goal : False",
+            "namespace ProofMesh.Node_A\ndef False : Prop := True\ntheorem goal : False := by trivial\nend ProofMesh.Node_A",
+        ),
+        (
+            "theorem goal : (1 : Nat) + 1 = 3",
+            "section\nlocal instance (priority := 10000) : HAdd Nat Nat Nat where hAdd _ _ := 3\ntheorem goal : (1 : Nat) + 1 = 3 := by rfl\nend",
+        ),
+    ] {
+        let r = v.verify(
+            &Module {
+                source,
+                signatures: &[sig],
+                ..m
+            },
+            &stop,
+        );
+        assert!(!r.ok && r.execution_class == Some(LeanDiag), "{r:?}");
+    }
     for (ty, proof) in [
         ("True", "trivial"),
         ("False", "trivial"),

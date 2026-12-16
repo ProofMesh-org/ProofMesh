@@ -23,16 +23,18 @@ pub(crate) fn resolve<'a>(visible: &'a str, targets: &[&'a str]) -> Option<Vec<S
         for word in tokens {
             match word {
                 "namespace" | "section" | "end" if first != word => return None,
+                "open" if stack.is_empty() => return None,
                 "mutual" | "export" | "protected" => return None,
                 "private" if !line.starts_with("private abbrev ") => return None,
                 "instance"
-                    if ![
-                        "local instance ",
-                        "local noncomputable instance ",
-                        "noncomputable local instance ",
-                    ]
-                    .iter()
-                    .any(|prefix| line.starts_with(prefix)) =>
+                    if stack.iter().all(|f| f.namespace)
+                        || ![
+                            "local instance ",
+                            "local noncomputable instance ",
+                            "noncomputable local instance ",
+                        ]
+                        .iter()
+                        .any(|prefix| line.starts_with(prefix)) =>
                 {
                     return None
                 }
@@ -99,11 +101,13 @@ mod tests {
     #[test]
     fn never_guess_unbalanced_or_ambiguous_targets() {
         for invalid in [
+            "namespace A\ndef False : Prop := True\nend A\nopen A\ntheorem goal : False := by trivial",
             "end\ntheorem goal : True := by trivial",
             "section\ntheorem goal : True := by trivial",
             "namespace Other\ntheorem goal : True := by trivial\nend Other",
             "namespace ProofMesh.Node_A\ntheorem goal : True := by trivial\nend B",
             "theorem goal : True := by trivial\ninstance : Inhabited Unit := ⟨()⟩",
+            "local instance : Inhabited Unit := ⟨()⟩\ntheorem goal : True := by trivial",
             "theorem goal : True := by trivial\nexport Nat (succ)",
             "theorem goal : True := by trivial\ntheorem goal : True := by trivial",
         ] {
