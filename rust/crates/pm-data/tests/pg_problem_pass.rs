@@ -85,17 +85,18 @@ async fn postgres_problem_pass_contract() {
                 "entries": {
                     "submit:L-a:aaa": {
                         "task_id": "L-a",
-                        "state": "REMOTE_ACCEPTED", "remote_status": "accepted",
-                        "idempotency_key": "submit:L-a:aaa"
+                        "state": "RECONCILED",
+                        "desk": "D1",
+                        "idempotency_key": "submit:L-a:aaa",
+                        "accepted": {"verdict": "ACCEPTED", "submission_id": "sub:L-a", "run_id": 11, "desk": "D1", "gap": "L-a"}
                     },
                     "submit:L-c:ccc": {
                         "task_id": "L-c",
-                        "state": "REMOTE_ACCEPTED", "remote_status": "accepted"
+                        "state": "RECONCILED",
+                        "desk": "D1",
+                        "accepted": {"verdict": "ACCEPTED", "submission_id": "sub:L-c", "run_id": 12, "desk": "D1", "gap": "L-c"}
                     },
-                    "submit:L-b:bbb": {
-                        "task_id": "L-b",
-                        "state": "PENDING"
-                    }
+                    "submit:L-b:bbb": {"task_id": "L-b", "state": "PENDING"}
                 },
                 "stats": {}
             })
@@ -126,8 +127,9 @@ async fn postgres_problem_pass_contract() {
     // vector; the pending entry stays out.
     let staged = capture_problem_passes(&pool, t0 + 10.).await.unwrap();
     assert_eq!(staged.len(), 2);
-    assert_eq!(staged[0].receipt_key, "submit:L-a:aaa");
-    assert_eq!(staged[1].receipt_key, "submit:L-c:ccc");
+    assert_eq!(staged[0].receipt_key, "sub:L-a");
+    assert_eq!(staged[1].receipt_key, "sub:L-c");
+    assert_eq!(staged[0].desk.as_deref(), Some("D1"));
     assert!((staged[0].ratio_vector["m-a"] - 0.6).abs() < f64::EPSILON);
     assert!((staged[0].ratio_vector["m-b"] - 0.4).abs() < f64::EPSILON);
     // Second capture: nothing new.
@@ -136,7 +138,7 @@ async fn postgres_problem_pass_contract() {
 
     // Confirmation drains total × ratio into the ledger, once.
     let repo = PgRepositories::new(pool.clone());
-    let appended = confirm_problem_pass(&repo, "submit:L-a:aaa", 100., t0 + 30.)
+    let appended = confirm_problem_pass(&repo, "D1", "sub:L-a", 100., t0 + 30.)
         .await
         .unwrap();
     assert_eq!(appended, 2);
@@ -145,12 +147,17 @@ async fn postgres_problem_pass_contract() {
     assert!((balance_a - 120.).abs() < f64::EPSILON);
     assert!((balance_b - 80.).abs() < f64::EPSILON);
     // Re-confirm is a no-op (staging flag + idempotency keys).
-    let appended = confirm_problem_pass(&repo, "submit:L-a:aaa", 100., t0 + 40.)
+    let appended = confirm_problem_pass(&repo, "D1", "sub:L-a", 100., t0 + 40.)
         .await
         .unwrap();
     assert_eq!(appended, 0);
+    // A different total on an already confirmed batch is a loud conflict.
+    let replay_conflict = confirm_problem_pass(&repo, "D1", "sub:L-a", 90., t0 + 41.)
+        .await
+        .expect_err("different total on a confirmed batch must conflict");
+    assert!(matches!(replay_conflict, pm_data::DataError::Conflict(_)));
     // Unknown receipt key fails closed.
-    let err = confirm_problem_pass(&repo, "nope", 10., t0 + 40.)
+    let err = confirm_problem_pass(&repo, "D1", "nope", 10., t0 + 40.)
         .await
         .unwrap_err();
     assert!(matches!(err, pm_data::DataError::NotFound(_)));
@@ -166,7 +173,7 @@ async fn postgres_problem_pass_contract() {
     let drained = staging
         .items
         .iter()
-        .find(|item| item.receipt_key == "submit:L-a:aaa")
+        .find(|item| item.receipt_key == "sub:L-a")
         .unwrap();
     assert!(drained.confirmed);
     assert!((drained.confirmed_points - 100.).abs() < f64::EPSILON);
@@ -182,9 +189,9 @@ async fn postgres_problem_pass_contract() {
         serde_json::json!({
             "schema_version": 1,
             "entries": {
-                "submit:L-a:aaa": {"task_id": "L-a", "state": "REMOTE_ACCEPTED", "remote_status": "accepted", "idempotency_key": "submit:L-a:aaa"},
-                "submit:L-c:ccc": {"task_id": "L-c", "state": "REMOTE_ACCEPTED", "remote_status": "accepted"},
-                "submit:L-d:ddd": {"task_id": "L-d", "state": "REMOTE_ACCEPTED", "remote_status": "accepted", "idempotency_key": "submit:L-d:ddd"}
+                "submit:L-a:aaa": {"task_id": "L-a", "state": "RECONCILED", "desk": "D1", "idempotency_key": "submit:L-a:aaa", "accepted": {"verdict": "ACCEPTED", "submission_id": "sub:L-a", "run_id": 11, "desk": "D1", "gap": "L-a"}},
+                "submit:L-c:ccc": {"task_id": "L-c", "state": "RECONCILED", "desk": "D1", "accepted": {"verdict": "ACCEPTED", "submission_id": "sub:L-c", "run_id": 12, "desk": "D1", "gap": "L-c"}},
+                "submit:L-d:ddd": {"task_id": "L-d", "state": "RECONCILED", "desk": "D1", "accepted": {"verdict": "ACCEPTED", "submission_id": "sub:L-d", "run_id": 14, "desk": "D1", "gap": "L-d"}}
             },
             "stats": {}
         })
@@ -195,7 +202,7 @@ async fn postgres_problem_pass_contract() {
     .unwrap();
     let staged = capture_problem_passes(&pool, t0 + 50.).await.unwrap();
     assert_eq!(staged.len(), 1);
-    assert_eq!(staged[0].receipt_key, "submit:L-d:ddd");
+    assert_eq!(staged[0].receipt_key, "sub:L-d");
     sqlx::query("UPDATE runtime_settings SET value='{\"enabled\":false}' WHERE name='problem_pass_hook_enabled'")
         .execute(pool.pool())
         .await
@@ -223,7 +230,7 @@ async fn postgres_problem_pass_contract() {
                      5., NULL, NULL, $2, 1)",
         )
         .bind(member_id)
-        .bind(format!("submit:L-c:ccc:settle:{member_id}"))
+        .bind(format!("D1:sub:L-c:settle:{member_id}"))
         .execute(pool.pool())
         .await
         .unwrap();
@@ -231,7 +238,7 @@ async fn postgres_problem_pass_contract() {
     let balance_before: f64 = repo.score_balance("m-a", t0 + 70.).await.unwrap();
     // Same settle key with a different amount is a loud conflict now (S1
     // review L2); previously the second booking was silently dropped.
-    let conflict = confirm_problem_pass(&repo, "submit:L-c:ccc", 100., t0 + 70.)
+    let conflict = confirm_problem_pass(&repo, "D1", "sub:L-c", 100., t0 + 70.)
         .await
         .expect_err("reused settle key with a different amount must conflict");
     assert!(matches!(conflict, pm_data::DataError::Conflict(_)));
@@ -255,7 +262,9 @@ async fn postgres_problem_pass_contract() {
             "entries": {
                 "submit:reg:1": {"task_id": "L-r1", "state": "REMOTE_ACCEPTED", "idempotency_key": "submit:reg:1"},
                 "submit:ker:2": {"task_id": "L-k2", "state": "REMOTE_ACCEPTED", "remote_status": "kernel_verified"},
-                "submit:rej:3": {"task_id": "L-j3", "state": "REMOTE_ACCEPTED", "remote_status": "rejected"}
+                "submit:rej:3": {"task_id": "L-j3", "state": "REMOTE_ACCEPTED", "remote_status": "rejected"},
+                "submit:rec:4": {"task_id": "L-r4", "state": "RECONCILED", "desk": "D1", "accepted": {"verdict": "REJECTED", "submission_id": "sub:r4", "run_id": 41, "desk": "D1", "gap": "L-r4"}},
+                "submit:rec:5": {"task_id": "L-r5", "state": "RECONCILED", "accepted": {"verdict": "ACCEPTED", "submission_id": "sub:r5", "run_id": 42, "gap": "L-r5"}}
             },
             "stats": {}
         })
@@ -269,6 +278,32 @@ async fn postgres_problem_pass_contract() {
         staged.is_empty(),
         "unaccepted evidence must not stage: {staged:?}"
     );
+
+    // Duplicate receipt_key in one scan: only one staged item (dedupe by
+    // (desk, submission_id)); two entries resolving to the same batch must not
+    // leave a permanently unconfirmed copy behind.
+    sqlx::query(
+        "INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind("goldbach_outbox")
+    .bind(
+        serde_json::json!({
+            "schema_version": 1,
+            "entries": {
+                "submit:dup:1": {"task_id": "L-dup", "state": "RECONCILED", "desk": "D1", "accepted": {"verdict": "ACCEPTED", "submission_id": "sub:dup", "run_id": 51, "desk": "D1", "gap": "L-dup"}},
+                "submit:dup:2": {"task_id": "L-dup", "state": "RECONCILED", "desk": "D1", "accepted": {"verdict": "ACCEPTED", "submission_id": "sub:dup", "run_id": 51, "desk": "D1", "gap": "L-dup"}}
+            },
+            "stats": {}
+        })
+        .to_string(),
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let staged = capture_problem_passes(&pool, t0 + 92.).await.unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].receipt_key, "sub:dup");
 
     // A corrupt outbox document is an error, not an empty outbox.
     sqlx::query("UPDATE runtime_settings SET value='not-json' WHERE name='goldbach_outbox'")

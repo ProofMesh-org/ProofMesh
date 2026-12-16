@@ -37,9 +37,14 @@ type SettleRow = (String, String, String, f64, Option<f64>);
 /// One captured pass: the split weights frozen at capture instant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StagedProblemPass {
-    /// Idempotency anchor (outbox entry idempotency key or map key).
+    /// Idempotency anchor: the official submission_id (outbox entry idempotency
+    /// key or map key in legacy v1 docs).
     pub receipt_key: String,
     pub task_id: String,
+    /// Desk scope of the batch identity `(desk, submission_id)` (#507 A5).
+    /// Absent in legacy staging documents.
+    #[serde(default)]
+    pub desk: Option<String>,
     /// member -> share of the cluster at capture instant.
     pub ratio_vector: BTreeMap<String, f64>,
     pub captured_at: f64,
@@ -127,27 +132,49 @@ pub fn ratio_vector(balances: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
         .collect()
 }
 
-/// Diff accepted receipts against already-staged keys; newly accepted ones
-/// become staged items carrying the frozen ratio vector.
+/// One officially accepted batch observed on the outbox.
+#[derive(Clone, Debug, Default)]
+pub struct AcceptedPass {
+    /// Official submission id (never the local outbox idempotency key).
+    pub receipt_key: String,
+    pub task_id: String,
+    pub desk: Option<String>,
+}
+
+/// Diff accepted receipts against already-staged `(desk, receipt_key)` pairs;
+/// newly accepted ones become staged items carrying the frozen ratio vector.
+/// Duplicates inside one input batch are collapsed (the first wins), so a
+/// single upsert can never stage the same batch identity twice.
 pub fn stage_new_passes(
     previous: &ProblemPassStaging,
-    accepted: &[(String, String)],
+    accepted: &[AcceptedPass],
     ratios: &BTreeMap<String, f64>,
     now: f64,
 ) -> Vec<StagedProblemPass> {
-    let known = previous.known_keys();
-    accepted
+    let mut known: std::collections::BTreeSet<(Option<String>, String)> = previous
+        .items
         .iter()
-        .filter(|(key, _)| !known.contains(key))
-        .map(|(key, task_id)| StagedProblemPass {
-            receipt_key: key.clone(),
-            task_id: task_id.clone(),
+        .map(|item| (item.desk.clone(), item.receipt_key.clone()))
+        .collect();
+    let mut out = Vec::new();
+    for pass in accepted {
+        if pass.receipt_key.is_empty() {
+            continue;
+        }
+        if !known.insert((pass.desk.clone(), pass.receipt_key.clone())) {
+            continue;
+        }
+        out.push(StagedProblemPass {
+            receipt_key: pass.receipt_key.clone(),
+            task_id: pass.task_id.clone(),
+            desk: pass.desk.clone(),
             ratio_vector: ratio_vector(ratios),
             captured_at: now,
             confirmed: false,
             confirmed_points: 0.,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 /// Expand a confirmed total over the frozen ratio vector: one
@@ -286,29 +313,52 @@ pub async fn capture_problem_passes(
         Some(raw) => serde_json::from_str::<Value>(raw)
             .map_err(|_| DataError::Query("invalid goldbach outbox document".into()))?,
     };
-    let mut accepted: Vec<(String, String)> = Vec::new();
+    let mut accepted: Vec<AcceptedPass> = Vec::new();
     if let Some(entries) = outbox["entries"].as_object() {
-        for (key, entry) in entries {
-            // Only the official ACCEPTED verdict freezes a pass; upload
-            // registration (`REMOTE_ACCEPTED`) alone never does (review C1).
-            if entry["state"].as_str() != Some(ACCEPTED_STATE)
-                || entry["remote_status"].as_str() != Some("accepted")
-            {
+        for (_key, entry) in entries {
+            // The normal reconciliation path persists `RECONCILED`; a submit
+            // that is still inside the same transaction may briefly read
+            // `REMOTE_ACCEPTED`. Both states are eligible, but only with the
+            // official ACCEPTED evidence attached (review C1).
+            let state = entry["state"].as_str();
+            if !matches!(state, Some(ACCEPTED_STATE) | Some("RECONCILED")) {
                 continue;
             }
-            let receipt_key = entry["accepted"]["submission_id"]
+            let accepted_doc = &entry["accepted"];
+            if accepted_doc["verdict"].as_str() != Some("ACCEPTED") {
+                continue;
+            }
+            let Some(submission_id) = accepted_doc["submission_id"]
                 .as_str()
                 .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    entry["idempotency_key"]
-                        .as_str()
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| key.clone());
+            else {
+                continue;
+            };
+            let Some(run_id) = accepted_doc["run_id"].as_u64().filter(|value| *value > 0) else {
+                continue;
+            };
+            let _ = run_id;
+            let Some(desk) = entry["desk"]
+                .as_str()
+                .or_else(|| accepted_doc["desk"].as_str())
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
             let task_id = entry["task_id"].as_str().unwrap_or_default().to_string();
-            accepted.push((receipt_key, task_id));
+            if task_id.is_empty() {
+                continue;
+            }
+            if let Some(gap) = accepted_doc["gap"].as_str() {
+                if gap != task_id {
+                    continue;
+                }
+            }
+            accepted.push(AcceptedPass {
+                receipt_key: submission_id.to_string(),
+                task_id,
+                desk: Some(desk.to_string()),
+            });
         }
     }
     let balances = ledger_balances(pool, now).await?;
@@ -353,10 +403,14 @@ pub async fn capture_problem_passes(
 /// number of ledger events appended for this receipt.
 pub async fn confirm_problem_pass(
     repo: &crate::repo::PgRepositories,
+    desk: &str,
     receipt_key: &str,
     total_points: f64,
     now: f64,
 ) -> Result<usize, DataError> {
+    if desk.is_empty() {
+        return Err(DataError::Query("invalid batch desk".into()));
+    }
     if !total_points.is_finite() || total_points < 0. {
         return Err(DataError::Query("invalid confirmed points".into()));
     }
@@ -369,11 +423,15 @@ pub async fn confirm_problem_pass(
     )
     .execute(&mut *tx)
     .await?;
-    // Serialize all settlement writers of this receipt.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext($1))")
-        .bind(receipt_key)
-        .execute(&mut *tx)
-        .await?;
+    // Serialize all settlement writers of this `(desk, submission_id)` batch
+    // within this schema (the manual and the report path share this lock).
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext(current_schema() || chr(31) || $1), hashtext($2))",
+    )
+    .bind(desk)
+    .bind(receipt_key)
+    .execute(&mut *tx)
+    .await?;
     let switch: Option<String> =
         sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
             .bind(crate::score_ledger::SWITCH_KEY)
@@ -406,13 +464,30 @@ pub async fn confirm_problem_pass(
     let Some(index) = doc
         .items
         .iter()
-        .position(|item| item.receipt_key == receipt_key)
+        .position(|item| item.receipt_key == receipt_key && item.desk.as_deref() == Some(desk))
     else {
         return Err(DataError::NotFound(format!(
             "staged problem pass {receipt_key:?} not found"
         )));
     };
+    let ratio_sum: f64 = doc.items[index].ratio_vector.values().copied().sum();
+    let ratios_valid = doc.items[index]
+        .ratio_vector
+        .values()
+        .all(|ratio| ratio.is_finite() && *ratio >= 0.);
+    if !ratios_valid || !ratio_sum.is_finite() || ratio_sum > 1.0 + 1e-9 {
+        return Err(DataError::Query(
+            "problem-pass ratio vector exceeds 100%".into(),
+        ));
+    }
     if doc.items[index].confirmed {
+        // A replay of the same confirmation is a no-op; a different total on
+        // an already confirmed batch is a loud conflict.
+        if (doc.items[index].confirmed_points - total_points).abs() > 1e-6 {
+            return Err(DataError::Conflict(
+                "confirmed problem pass replayed with a different total".into(),
+            ));
+        }
         return Ok(0usize);
     }
     let splits = expand_confirmation(&doc.items[index], total_points);
@@ -422,7 +497,7 @@ pub async fn confirm_problem_pass(
         {
             return Err(DataError::Query("invalid problem-pass split".into()));
         }
-        let key = format!("{receipt_key}:settle:{member_id}");
+        let key = format!("{desk}:{receipt_key}:settle:{member_id}");
         let inserted = sqlx::query(
             "INSERT INTO internal_score_events
                 (event_id, source, member_id, subject, points, ratio_snapshot,
@@ -528,6 +603,7 @@ mod tests {
             items: vec![StagedProblemPass {
                 receipt_key: "old".into(),
                 task_id: "L-old".into(),
+                desk: Some("D".into()),
                 ratio_vector: balances(),
                 captured_at: 10.,
                 confirmed: false,
@@ -537,8 +613,21 @@ mod tests {
         let staged = stage_new_passes(
             &previous,
             &[
-                ("old".to_string(), "L-old".into()),
-                ("new".to_string(), "L-new".into()),
+                AcceptedPass {
+                    receipt_key: "old".to_string(),
+                    task_id: "L-old".into(),
+                    desk: Some("D".into()),
+                },
+                AcceptedPass {
+                    receipt_key: "new".to_string(),
+                    task_id: "L-new".into(),
+                    desk: Some("D".into()),
+                },
+                AcceptedPass {
+                    receipt_key: "new".to_string(),
+                    task_id: "L-new".into(),
+                    desk: Some("D".into()),
+                },
             ],
             &balances(),
             100.,
@@ -553,6 +642,7 @@ mod tests {
         let item = StagedProblemPass {
             receipt_key: "k".into(),
             task_id: "L-t".into(),
+            desk: Some("D".into()),
             ratio_vector: ratio_vector(&balances()),
             captured_at: 10.,
             confirmed: false,
@@ -580,6 +670,7 @@ mod tests {
             items: vec![StagedProblemPass {
                 receipt_key: "k".into(),
                 task_id: "L-t".into(),
+                desk: Some("D".into()),
                 ratio_vector: ratio_vector(&balances()),
                 captured_at: 10.,
                 confirmed: true,
