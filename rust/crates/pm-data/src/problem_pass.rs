@@ -281,20 +281,31 @@ pub async fn capture_problem_passes(
             .bind(OUTBOX_KEY)
             .fetch_optional(pool.pool())
             .await?;
-    let outbox: Value = outbox_doc
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .unwrap_or(Value::Null);
+    let outbox: Value = match outbox_doc.as_deref() {
+        None => Value::Null,
+        Some(raw) => serde_json::from_str::<Value>(raw)
+            .map_err(|_| DataError::Query("invalid goldbach outbox document".into()))?,
+    };
     let mut accepted: Vec<(String, String)> = Vec::new();
     if let Some(entries) = outbox["entries"].as_object() {
         for (key, entry) in entries {
-            if entry["state"].as_str() != Some(ACCEPTED_STATE) {
+            // Only the official ACCEPTED verdict freezes a pass; upload
+            // registration (`REMOTE_ACCEPTED`) alone never does (review C1).
+            if entry["state"].as_str() != Some(ACCEPTED_STATE)
+                || entry["remote_status"].as_str() != Some("accepted")
+            {
                 continue;
             }
-            let receipt_key = entry["idempotency_key"]
+            let receipt_key = entry["accepted"]["submission_id"]
                 .as_str()
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
+                .or_else(|| {
+                    entry["idempotency_key"]
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                })
                 .unwrap_or_else(|| key.clone());
             let task_id = entry["task_id"].as_str().unwrap_or_default().to_string();
             accepted.push((receipt_key, task_id));
@@ -321,6 +332,11 @@ pub async fn capture_problem_passes(
         // retry the CAS instead of losing either update.
         snapshot = load_staging_snapshot(pool).await?;
         new_items = stage_new_passes(&snapshot.doc, &accepted, &balances, now);
+        if new_items.is_empty() {
+            // A concurrent writer already staged every accepted receipt: no
+            // write is needed (avoids bumping the version for nothing).
+            return Ok(Vec::new());
+        }
         doc.items = snapshot.doc.items.clone();
         doc.items.extend(new_items.clone());
         doc.captured_at = now;

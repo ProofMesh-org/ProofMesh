@@ -85,12 +85,12 @@ async fn postgres_problem_pass_contract() {
                 "entries": {
                     "submit:L-a:aaa": {
                         "task_id": "L-a",
-                        "state": "REMOTE_ACCEPTED",
+                        "state": "REMOTE_ACCEPTED", "remote_status": "accepted",
                         "idempotency_key": "submit:L-a:aaa"
                     },
                     "submit:L-c:ccc": {
                         "task_id": "L-c",
-                        "state": "REMOTE_ACCEPTED"
+                        "state": "REMOTE_ACCEPTED", "remote_status": "accepted"
                     },
                     "submit:L-b:bbb": {
                         "task_id": "L-b",
@@ -182,9 +182,9 @@ async fn postgres_problem_pass_contract() {
         serde_json::json!({
             "schema_version": 1,
             "entries": {
-                "submit:L-a:aaa": {"task_id": "L-a", "state": "REMOTE_ACCEPTED", "idempotency_key": "submit:L-a:aaa"},
-                "submit:L-c:ccc": {"task_id": "L-c", "state": "REMOTE_ACCEPTED"},
-                "submit:L-d:ddd": {"task_id": "L-d", "state": "REMOTE_ACCEPTED", "idempotency_key": "submit:L-d:ddd"}
+                "submit:L-a:aaa": {"task_id": "L-a", "state": "REMOTE_ACCEPTED", "remote_status": "accepted", "idempotency_key": "submit:L-a:aaa"},
+                "submit:L-c:ccc": {"task_id": "L-c", "state": "REMOTE_ACCEPTED", "remote_status": "accepted"},
+                "submit:L-d:ddd": {"task_id": "L-d", "state": "REMOTE_ACCEPTED", "remote_status": "accepted", "idempotency_key": "submit:L-d:ddd"}
             },
             "stats": {}
         })
@@ -237,6 +237,48 @@ async fn postgres_problem_pass_contract() {
     assert!(matches!(conflict, pm_data::DataError::Conflict(_)));
     let balance_after: f64 = repo.score_balance("m-a", t0 + 80.).await.unwrap();
     assert!((balance_after - balance_before).abs() < f64::EPSILON);
+
+    // C1 negatives: upload registration alone, kernel_verified and rejected
+    // entries never freeze a pass even when the hook is on.
+    sqlx::query("UPDATE runtime_settings SET value='{\"enabled\":true}' WHERE name='problem_pass_hook_enabled'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind("goldbach_outbox")
+    .bind(
+        serde_json::json!({
+            "schema_version": 1,
+            "entries": {
+                "submit:reg:1": {"task_id": "L-r1", "state": "REMOTE_ACCEPTED", "idempotency_key": "submit:reg:1"},
+                "submit:ker:2": {"task_id": "L-k2", "state": "REMOTE_ACCEPTED", "remote_status": "kernel_verified"},
+                "submit:rej:3": {"task_id": "L-j3", "state": "REMOTE_ACCEPTED", "remote_status": "rejected"}
+            },
+            "stats": {}
+        })
+        .to_string(),
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let staged = capture_problem_passes(&pool, t0 + 90.).await.unwrap();
+    assert!(
+        staged.is_empty(),
+        "unaccepted evidence must not stage: {staged:?}"
+    );
+
+    // A corrupt outbox document is an error, not an empty outbox.
+    sqlx::query("UPDATE runtime_settings SET value='not-json' WHERE name='goldbach_outbox'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        capture_problem_passes(&pool, t0 + 91.).await,
+        Err(pm_data::DataError::Query(_))
+    ));
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
