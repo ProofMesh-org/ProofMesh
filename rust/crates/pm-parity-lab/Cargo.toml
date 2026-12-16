@@ -1,0 +1,17 @@
+[package]
+name = "pm-parity-lab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "pm_parity_lab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pm-parity-lab"
+path = "src/main.rs"
+
+[dependencies]
+pm-barrier-ledger.workspace = true

@@ -251,10 +251,15 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
     .await
     .unwrap();
 
-    // Outsider Eve is blocked inside the FOR UPDATE transaction
+    let prover = PlannerActor {
+        role: "prover".into(),
+        member_id: Some("Charlie".into()),
+    };
+
+    // Prover is blocked inside the FOR UPDATE transaction, while any planner can manage tasks
     assert!(matches!(
         repo.update_task_policy(&UpdateTaskPolicyDbParams {
-            actor: eve.clone(),
+            actor: prover.clone(),
             task_id: "L-goldbach-pg-1".into(),
             priority: Some(99),
             tags: None,
@@ -268,6 +273,21 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .unwrap_err(),
         DomainError::Forbidden(_)
     ));
+    let eve_updated = repo
+        .update_task_policy(&UpdateTaskPolicyDbParams {
+            actor: eve.clone(),
+            task_id: "L-goldbach-pg-1".into(),
+            priority: Some(50),
+            tags: None,
+            expected_tags: None,
+            catalogue_paused: None,
+            co_planners: None,
+            dispatch_enabled: None,
+            owner_planner: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(eve_updated.priority, 50);
 
     let updated = repo
         .update_task_policy(&UpdateTaskPolicyDbParams {
@@ -393,7 +413,7 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         tx.commit().await.unwrap();
     }
     let bob = PlannerActor {
-        role: "planner".into(),
+        role: "prover".into(),
         member_id: Some("Bob".into()),
     };
     assert_revoked(&pool, repo.set_node_guidance(&bob, "root_pg_1", "stale")).await;
@@ -478,19 +498,14 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .unwrap();
         tx.commit().await.unwrap();
     }
-    assert_revoked(
-        &pool,
-        repo.reject_replan_proposal(&bob, "prop_pg_1", "Bob", "stale", 3024.0),
-    )
-    .await;
     assert!(matches!(
-        repo.reject_replan_proposal(&eve, "prop_pg_1", "Eve", "hijack", 3025.0)
+        repo.reject_replan_proposal(&prover, "prop_pg_1", "Charlie", "hijack", 3025.0)
             .await
             .unwrap_err(),
         DomainError::Forbidden(_)
     ));
     let rej = repo
-        .reject_replan_proposal(&alice, "prop_pg_1", "Alice", "Disposition: false", 3030.0)
+        .reject_replan_proposal(&eve, "prop_pg_1", "Eve", "Disposition: false", 3030.0)
         .await
         .unwrap();
     assert_eq!(rej.status, "REJECTED");

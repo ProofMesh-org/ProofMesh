@@ -58,6 +58,25 @@ pub enum ReadRoute {
     Leaderboard,
     /// Cross-task dispatch queue (`GET /api/dispatch/queue`, #416 E).
     DispatchQueue,
+    /// Result patrol queue and digest (`GET /api/patrol/candidates`,
+    /// `GET /api/patrol/digest`, #642). Any authenticated role reads, the
+    /// same retired dispatch convention as [`ReadRoute::DispatchQueue`];
+    /// the write routes (`/api/patrol/candidates/review`, `/api/patrol/run`)
+    /// gate planner/admin themselves on top of this read authorization.
+    PatrolQueue,
+    /// Goldbach sync health (`GET /api/goldbach/sync-health`, #726). Any
+    /// authenticated role reads the discovery snapshot, mirroring the patrol
+    /// read convention; the route never mutates state.
+    SyncHealth,
+    /// Goldbach reflux congestion takeover list (`GET /api/goldbach/reflux-congestion`,
+    /// #726). Any authenticated role reads the congestion snapshot, mirroring
+    /// the sync-health convention; the route never mutates state.
+    RefluxCongestion,
+    /// Goldbach task breaker snapshot and paused population
+    /// (`GET /api/goldbach/task-breaker`, #726). Any authenticated role
+    /// reads it, mirroring the sync-health convention; the route never
+    /// mutates state.
+    TaskBreaker,
     Metrics,
 }
 
@@ -150,7 +169,13 @@ impl AuthContext {
         if self.verifier_only()
             && matches!(
                 route,
-                ReadRoute::Tasks | ReadRoute::Runtime | ReadRoute::ToolkitSearch
+                ReadRoute::Tasks
+                    | ReadRoute::Runtime
+                    | ReadRoute::ToolkitSearch
+                    | ReadRoute::PatrolQueue
+                    | ReadRoute::SyncHealth
+                    | ReadRoute::RefluxCongestion
+                    | ReadRoute::TaskBreaker
             )
         {
             return Err(DomainError::Forbidden(

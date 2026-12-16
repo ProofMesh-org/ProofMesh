@@ -8,7 +8,7 @@ use pm_data::{
     AuthRepository, ClusterRepository, DataError, McpReadRepository, NodeWriteRepository,
     PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository,
 };
-use pm_domain::{NoticeFeedQuery, TaskListFilter};
+use pm_domain::{ListFailureHistoryQuery, NoticeFeedQuery, TaskListFilter};
 use sqlx::Row;
 use std::{
     env,
@@ -236,6 +236,7 @@ async fn exercise(config: PgPoolConfig) {
         repo.get_task("t").await,
         Err(DataError::Decode(_))
     ));
+    check_failure_pages(&pool, &repo).await;
     pool.close().await;
 
     // Opening the connection shares the 100 ms acquire budget, which a loaded host can exceed.
@@ -379,6 +380,19 @@ async fn read_every_hot_path(repo: &PgRepositories) {
         1
     );
     assert_eq!(repo.task_failure_history("t", 100.).await.unwrap().len(), 2);
+    let page = repo
+        .list_failure_history(
+            &ListFailureHistoryQuery {
+                task_id: "t".into(),
+                limit: 2,
+                ..Default::default()
+            },
+            100.,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 3); // Two rows and the lookahead.
+    assert_eq!(page.failures.len(), 2);
     assert!(repo.get_task("t").await.unwrap().is_some());
     let nodes = repo.list_task_nodes("t", 100.).await.unwrap();
     assert_eq!(nodes.len(), 6);
@@ -795,4 +809,78 @@ async fn check_note_pages(pool: &PgPoolHandle, repo: &PgRepositories) {
         Some("t")
     );
     assert_eq!(repo.note_node_task("absent").await.unwrap(), None);
+}
+
+async fn check_failure_pages(pool: &PgPoolHandle, repo: &PgRepositories) {
+    // The existing fixture includes closed and leased nodes. Add repeated strategies,
+    // two retained versions of a pruned node and a newer row from another task.
+    for statement in [
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('other','Other','True','[]','lean')",
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+         VALUES ('other','foreignNode','OPEN','True','[]')",
+        "UPDATE nodes SET version = 2 WHERE node_id = 'pruned'",
+        "INSERT INTO negative_cache(id,node_id,version,failure_class,strategy_fingerprint,
+             tried_approach,lean_error_digest,verifiable_fact,recommended_action,
+             model_family,compiler_fact,compiler_digest,count_counterexample)
+         SELECT id,node_id,version,class,fp,'try','','','','','','','{}'
+         FROM (VALUES (7,'pruned',1,'LOCAL_STUCK','a%_b'), (8,'pruned',1,'LOCAL_STUCK','a%_b'),
+              (9,'pruned',2,'LOCAL_STUCK','aXXb'), (10,'pruned',1,'TACTIC_TIMEOUT','a%_b'),
+              (11,'foreignNode',1,'LOCAL_STUCK','a%_b')) AS f(id,node_id,version,class,fp)",
+    ] {
+        sqlx::query(statement).execute(pool.pool()).await.unwrap();
+    }
+    let mut query = ListFailureHistoryQuery {
+        task_id: "t".into(),
+        limit: 2,
+        ..Default::default()
+    };
+    let page = repo.list_failure_history(&query, 100.).await.unwrap();
+    let ids = |page: &pm_domain::FailureHistoryPage| {
+        page.entries
+            .iter()
+            .map(|entry| entry.record.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&page), [10, 9, 8]);
+    assert_eq!(page.entries[0].current_version, 2);
+    assert_eq!(page.entries[0].record.version, 1);
+    assert_eq!(
+        page.failures,
+        repo.task_failure_history("t", 100.).await.unwrap()
+    );
+    query.node_id = Some("pruned".into());
+    query.version = Some(1);
+    query.strategy_fingerprint = Some("a%_b".into());
+    query.failure_class = Some("LOCAL_STUCK".into());
+    let page = repo.list_failure_history(&query, 100.).await.unwrap();
+    assert_eq!(ids(&page), [8, 7]);
+    query.before_id = Some(8);
+    assert_eq!(
+        ids(&repo.list_failure_history(&query, 100.).await.unwrap()),
+        [7]
+    );
+    query.version = Some(i64::MAX);
+    assert!(repo
+        .list_failure_history(&query, 100.)
+        .await
+        .unwrap()
+        .entries
+        .is_empty());
+    query.node_id = Some("foreignNode".into());
+    assert!(matches!(
+        repo.list_failure_history(&query, 100.).await,
+        Err(DataError::Conflict(_))
+    ));
+    query.node_id = Some("missing".into());
+    assert!(matches!(
+        repo.list_failure_history(&query, 100.).await,
+        Err(DataError::NotFound(_))
+    ));
+    query.task_id = "absent".into();
+    query.node_id = None;
+    assert!(matches!(
+        repo.list_failure_history(&query, 100.).await,
+        Err(DataError::NotFound(_))
+    ));
 }

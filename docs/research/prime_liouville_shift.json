@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "goldbach-prime-liouville-shift-v1",
+  "statement": "For even N, test the signed mean (sum_{3<=p<N, p prime} log(p) lambda(N-p))/(sum_{3<=p<N, p prime} log(p)) against the matched-mass control nu_+(p)=1+lambda(p) on odd 3<=p<N.",
+  "mode": "prime_liouville_shift",
+  "even_n": [1000, 10000, 100000, 1000000],
+  "target_task": "L-goldbach-blue-linnik-short-two-power-variance",
+  "target_node": "short2_simultaneous_peaks",
+  "node_version": 1,
+  "deduction": "No deduction from this shifted Liouville statistic to the frozen simultaneous-peak integral is known. It is an exploratory signed-input discriminator only. A proposed inequality must supply an explicit implication to the 19/10*N*|D|^2 bound before promotion.",
+  "required_saving": "The frozen node requires an unconditional minor-arc integral <= 1.9 N |D|^2, uniformly for all sufficiently large even N, with both positive-part peak factors and the exact A,C thresholds retained.",
+  "missing_inputs": [
+    "A theorem relating this signed shift statistic to the simultaneous-peak integral with explicit constants",
+    "Uniform asymptotic or effective error control for all sufficiently large even N",
+    "Lean-checked implication to the frozen node and verified analytic input"
+  ],
+  "proof_status": "numerical"
+}

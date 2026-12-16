@@ -1,5 +1,6 @@
 //! Model routing snapshot aligned with proofmesh/model_tiers.py.
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 const SOURCES: &[&str] = &[
     "FrontierMath v2 Tiers 1-3 (Epoch AI, 2026-11-27)",
@@ -93,18 +94,25 @@ pub struct TierConfig {
 }
 
 impl TierConfig {
-    pub(super) fn rules(&self, member: Option<&str>) -> TierRules {
+    pub(super) fn rules(&self, member: Option<&str>) -> Cow<'_, TierRules> {
+        let Some(personal) = member.and_then(|m| self.member_tier_overrides.get(m)) else {
+            return Cow::Borrowed(&self.tier_overrides);
+        };
         let mut rules = self.tier_overrides.clone();
-        if let Some(personal) = member.and_then(|m| self.member_tier_overrides.get(m)) {
-            for (key, value) in personal {
-                if let Some((_, v)) = rules.iter_mut().find(|(k, _)| k == key) {
-                    v.clone_from(value)
-                } else {
-                    rules.push((key.clone(), value.clone()))
-                }
+        for (key, value) in personal {
+            if let Some((_, v)) = rules.iter_mut().find(|(k, _)| k == key) {
+                v.clone_from(value)
+            } else {
+                rules.push((key.clone(), value.clone()))
             }
         }
-        rules
+        Cow::Owned(rules)
+    }
+
+    pub(crate) fn tier_for(&self, model: &str, member: Option<&str>) -> String {
+        classification(&canonical_model_name(model), &self.rules(member))
+            .0
+            .to_owned()
     }
 }
 

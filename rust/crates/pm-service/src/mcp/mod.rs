@@ -4,12 +4,17 @@
 pub mod catalog;
 pub mod planner_tools;
 pub use planner_tools::{PlannerToolsBackend, RepositoryPlannerTools};
+pub mod promotion_gate;
 mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
+mod tool_schema;
+pub use tool_schema::complete_research_catalog;
 pub mod toolkit;
+pub mod toolkit_ops;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
+use crate::live::ModelTierCatalog;
 use crate::mcp::catalog::{
     is_admin_tool, is_known_tool, is_planner_tool, is_prover_tool, is_scoped_research_tool,
     tools_for_role, ExplorationDiscovery, McpRoutingPolicy, McpToolRoute, DECOMPOSITION_GUIDANCE,
@@ -20,7 +25,7 @@ use crate::mcp::signatures::{
     DEFAULT_RESULTS, MAX_QUERY_BYTES,
 };
 use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
-use crate::mcp::toolkit::ToolkitCatalog;
+use crate::mcp::toolkit::{ToolkitCatalog, ToolkitSearchFilters};
 use crate::workbench::{
     failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly, ImportEvidence,
     ImportReadiness,
@@ -34,10 +39,70 @@ use pm_domain::{
     ReportPresenceRequest, SaveCheckpointRequest, SearchVerifiedLemmasQuery,
     TaskFailureClassRecord, TaskOverviewBundle, TaskSolvability, TaskSummaryRecord, HOST_VERSION,
 };
+pub use pm_success_miner::SuccessIndex as SuccessCaseIndex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+
+/// Environment variable that points `search_success_cases` at a full corpus index
+/// built by `pm-success-miner index`.  Without it the curated built-in fixture is served.
+pub const SUCCESS_CASE_INDEX_ENV: &str = "PM_SUCCESS_CORPUS_INDEX";
+
+/// Read-only success-case corpus served by the `search_success_cases` MCP tool.
+///
+/// The index is loaded once when [`McpConfig`] is constructed: from
+/// `PM_SUCCESS_CORPUS_INDEX` when set (falling back to the built-in fixture with a
+/// warning when that file cannot be loaded), otherwise from the built-in fixture.
+#[derive(Debug, Clone)]
+pub struct SuccessCaseCorpus {
+    pub index: Arc<pm_success_miner::SuccessIndex>,
+    /// `builtin_fixture` or `env:PM_SUCCESS_CORPUS_INDEX`.
+    pub source: String,
+    pub warning: Option<String>,
+}
+
+impl SuccessCaseCorpus {
+    pub fn builtin() -> Self {
+        Self {
+            index: Arc::new(pm_success_miner::SuccessIndex::builtin()),
+            source: "builtin_fixture".to_string(),
+            warning: None,
+        }
+    }
+
+    pub fn from_path(path: &std::path::Path) -> Result<Self, String> {
+        let index = pm_success_miner::SuccessIndex::from_path(path)?;
+        Ok(Self {
+            index: Arc::new(index),
+            source: format!("env:{SUCCESS_CASE_INDEX_ENV}"),
+            warning: None,
+        })
+    }
+
+    pub fn from_env_or_builtin() -> Self {
+        match std::env::var(SUCCESS_CASE_INDEX_ENV) {
+            Ok(value) if !value.trim().is_empty() => {
+                match Self::from_path(std::path::Path::new(value.trim())) {
+                    Ok(corpus) => corpus,
+                    Err(_) => {
+                        let mut corpus = Self::builtin();
+                        corpus.warning = Some(format!(
+                            "{SUCCESS_CASE_INDEX_ENV} could not be loaded; serving the built-in fixture index"
+                        ));
+                        corpus
+                    }
+                }
+            }
+            _ => Self::builtin(),
+        }
+    }
+
+    /// Canonical JSON of the built-in fixture index (used by tests and docs).
+    pub fn builtin_index_json() -> String {
+        pm_success_miner::SuccessIndex::builtin().to_canonical_json()
+    }
+}
 
 /// Authenticated MCP session context derived from `AuthContext` + optional delegation scope.
 #[derive(Debug, Clone, Default)]
@@ -73,7 +138,7 @@ impl McpSession {
     }
 
     fn can_create_tasks(&self) -> bool {
-        self.discovery_role() != "planner"
+        matches!(self.discovery_role(), "planner" | "admin")
             || self.auth.member_id.is_none()
             || self.planner_can_create_tasks
     }
@@ -85,6 +150,14 @@ impl McpSession {
                 .primary_role
                 .as_deref()
                 .is_some_and(|r| VERIFIER_ROLES.contains(&r))
+    }
+
+    /// Instance sessions receive and acknowledge separately from their parent member.
+    pub fn notice_recipient(&self) -> Option<&str> {
+        self.auth
+            .agent_id
+            .as_deref()
+            .or(self.auth.member_id.as_deref())
     }
 
     pub fn is_instance(&self) -> bool {
@@ -129,6 +202,9 @@ pub enum ToolkitSearchOutcome {
     RequiresUpstream,
 }
 
+/// Default countdown-free lease TTL for Planner/Admin sessions (30 days).
+pub const PLANNER_DEFAULT_LEASE_TTL_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
+
 /// Configuration knobs for Phase 3 MCP proof state machine.
 #[derive(Clone)]
 pub struct McpConfig {
@@ -136,8 +212,10 @@ pub struct McpConfig {
     pub initial_activity_ttl_seconds: f64,
     pub max_active_leases_per_member: Option<i64>,
     pub routing: McpRoutingPolicy,
+    pub model_tiers: ModelTierCatalog,
     pub signature_index: Arc<SignatureIndex>,
     pub toolkit_catalog: Arc<ToolkitCatalog>,
+    pub success_cases: Arc<SuccessCaseCorpus>,
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
     pub forward_scoped_toolkit: bool,
@@ -168,8 +246,10 @@ impl Default for McpConfig {
             initial_activity_ttl_seconds: 600.0,
             max_active_leases_per_member: None,
             routing: McpRoutingPolicy::default(),
+            model_tiers: ModelTierCatalog::default(),
             signature_index: Arc::new(SignatureIndex::empty()),
             toolkit_catalog: Arc::new(ToolkitCatalog::empty_unavailable()),
+            success_cases: Arc::new(SuccessCaseCorpus::from_env_or_builtin()),
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
             forward_scoped_toolkit: false,
@@ -186,6 +266,21 @@ impl McpConfig {
 
     pub fn with_toolkit_catalog(mut self, catalog: Arc<ToolkitCatalog>) -> Self {
         self.toolkit_catalog = catalog;
+        self
+    }
+
+    /// Use an explicit success-case index instead of the environment/built-in resolution.
+    pub fn with_success_case_index(mut self, index: Arc<pm_success_miner::SuccessIndex>) -> Self {
+        self.success_cases = Arc::new(SuccessCaseCorpus {
+            index,
+            source: "explicit".to_string(),
+            warning: None,
+        });
+        self
+    }
+
+    pub fn with_success_cases(mut self, corpus: Arc<SuccessCaseCorpus>) -> Self {
+        self.success_cases = corpus;
         self
     }
 
@@ -332,6 +427,24 @@ fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, DomainError> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(DomainError::BadRequest(format!("{key} must be a boolean"))),
+    }
+}
+
+fn optional_positive_f64(args: &Value, key: &str) -> Result<Option<f64>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    DomainError::BadRequest(format!("{key} must be a positive finite number"))
+                })?;
+            Ok(Some(v))
+        }
+        Some(_) => Err(DomainError::BadRequest(format!(
+            "{key} must be a positive finite number"
+        ))),
     }
 }
 
@@ -2072,12 +2185,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         );
         let tools: Vec<Value> = names
             .into_iter()
-            .map(|name| {
-                json!({
-                    "name": name,
-                    "inputSchema": prover_tools::input_schema(name),
-                })
-            })
+            .map(|name| tool_schema::definition(name, session, &self.config.routing))
             .collect();
         rpc_ok(rpc_id, json!({"tools": tools}))
     }
@@ -2153,7 +2261,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if tool_name == "create_task" && !session.can_create_tasks() {
             return rpc_error(rpc_id, -32003, "planner task creation disabled by host");
         }
-        if tool_name == "review_replan_proposal" && !session.allow_agent_approve_replan {
+        if tool_name == "review_replan_proposal"
+            && !session.allow_agent_approve_replan
+            && !matches!(primary_role, "planner" | "admin")
+        {
             return rpc_error(
                 rpc_id,
                 -32003,
@@ -2237,13 +2348,37 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .member_id
                     .clone()
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+                let is_planner = session.auth.planner() && !session.is_instance();
+                let force_takeover = optional_bool(args, "force_takeover")?.unwrap_or(false);
+                if force_takeover && !is_planner {
+                    return Err(NativeToolError::Domain(DomainError::Forbidden(
+                        "planner role required for force_takeover".into(),
+                    )));
+                }
+                let custom_ttl = optional_positive_f64(args, "lease_ttl_seconds")?;
+                let lease_ttl_seconds = if is_planner {
+                    custom_ttl.unwrap_or(PLANNER_DEFAULT_LEASE_TTL_SECONDS)
+                } else {
+                    self.config.default_lease_ttl_seconds
+                };
+                let initial_activity_ttl_seconds = if is_planner {
+                    lease_ttl_seconds
+                } else {
+                    self.config.initial_activity_ttl_seconds
+                };
+                let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+                let allowed_tiers = self
+                    .config
+                    .model_tiers
+                    .eligible_minima(&session.auth, model)?;
                 let lease = self
                     .repo
                     .claim_node(&ClaimNodeRequest {
                         node_id: node_id.to_string(),
                         agent_id,
                         member_key,
-                        model_id: optional_str(args, "model_id").unwrap_or("unknown").into(),
+                        model_id: model.into(),
+                        allowed_tiers,
                         model_family: optional_str(args, "model_family")
                             .unwrap_or("unknown")
                             .into(),
@@ -2251,9 +2386,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         harness_version: optional_str(args, "harness_version")
                             .unwrap_or("unknown")
                             .into(),
-                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                        initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
+                        lease_ttl_seconds,
+                        initial_activity_ttl_seconds,
                         now,
+                        force_takeover,
+                        planner_override: is_planner,
                     })
                     .await
                     .map_err(DataError::into_domain)?;
@@ -2281,13 +2418,19 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         None => task_ids = Some(vec![task_id.to_string()]),
                     }
                 }
+                let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+                let allowed_tiers = self
+                    .config
+                    .model_tiers
+                    .eligible_minima(&session.auth, model)?;
                 let lease = self
                     .repo
                     .claim_next_node(&ClaimNextNodeRequest {
                         task_ids,
                         agent_id,
                         member_key,
-                        model_id: optional_str(args, "model_id").unwrap_or("unknown").into(),
+                        model_id: model.into(),
+                        allowed_tiers,
                         model_family: optional_str(args, "model_family")
                             .unwrap_or("unknown")
                             .into(),
@@ -2295,7 +2438,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         harness_version: optional_str(args, "harness_version")
                             .unwrap_or("unknown")
                             .into(),
-                        allowed_tiers: Vec::new(),
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         now,
@@ -2323,14 +2465,22 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let node_id = required_str(args, "node_id")?;
                 let agent_id = resolve_agent_id(session, args)?;
                 let lease_epoch = optional_i32(args, "lease_epoch")?;
+                let is_planner = session.auth.planner() && !session.is_instance();
+                let custom_ttl = optional_positive_f64(args, "lease_ttl_seconds")?;
+                let lease_ttl_seconds = if is_planner {
+                    custom_ttl.unwrap_or(PLANNER_DEFAULT_LEASE_TTL_SECONDS)
+                } else {
+                    self.config.default_lease_ttl_seconds
+                };
                 let status = self
                     .repo
                     .renew_lease(&RenewLeaseRequest {
                         node_id: node_id.to_string(),
                         agent_id,
                         lease_epoch,
-                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                        lease_ttl_seconds,
                         now,
+                        planner_override: is_planner,
                     })
                     .await
                     .map_err(DataError::into_domain)?;
@@ -2887,6 +3037,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 ToolkitSearchOutcome::Local(result) => Ok(result),
                 ToolkitSearchOutcome::RequiresUpstream => Err(NativeToolError::RequiresUpstream),
             },
+            "check_route_barriers" => Ok(self.check_route_barriers_tool(args)?),
+            "validate_parity_promotion" => Ok(self.validate_parity_promotion_tool(args)?),
             "search_verified_lemmas" => self
                 .search_verified_lemmas(args)
                 .await
@@ -2900,10 +3052,14 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     /// Cross-task verified lemma & `tool-kit` discovery (`search_verified_lemmas`).
     pub async fn search_verified_lemmas(&self, args: &Value) -> Result<Value, DomainError> {
         const VERIFIED_LEMMAS_POLICY: &str = "Cluster-verified Lean lemmas returned here passed \
-            L1 verification in their source tasks. Reuse as inspiration, adapt into helpers or \
-            shared_prelude, or import the source module once MERGED and listed in allowed_imports.";
+            L1 verification in their source tasks. Peer-authored statements and proof snippets are \
+            delimited as UNTRUSTED_PEER_DATA. Reuse as inspiration, adapt into helpers or \
+            shared_prelude, or import the source module once MERGED/GOLDBACH_PROVED and listed in \
+            allowed_imports.";
         const MAX_VERIFIED_LEMMA_RESULTS: i64 = 20;
+        const STATEMENT_SNIPPET_MAX_BYTES: usize = 2048;
         const PROOF_SNIPPET_MAX_BYTES: usize = 1024;
+        const MAX_VERIFIED_LEMMA_RESPONSE_BYTES: usize = 32 * 1024;
 
         reject_embedded_credentials(args)?;
         let query = required_str(args, "query")?.trim();
@@ -2939,6 +3095,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             task_id,
             tag: tag.clone(),
             only_merged,
+            include_proof,
             limit,
         };
         let candidates = self
@@ -2972,7 +3129,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 continue;
             }
             let is_toolkit = item.tags.iter().any(|t| t.eq_ignore_ascii_case("tool-kit"));
-            let is_merged = item.task_status == "MERGED";
+            let is_merged = matches!(item.task_status.as_str(), "MERGED" | "GOLDBACH_PROVED");
             let stmt_hits = tokens
                 .iter()
                 .filter(|tok| {
@@ -2992,35 +3149,224 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         });
 
         let total_matches = scored.len();
-        let results: Vec<Value> = scored
-            .into_iter()
-            .take(limit)
-            .map(|(_, _, _, _, item)| {
-                let mut obj = Map::new();
-                obj.insert("task_id".into(), json!(item.task_id));
-                obj.insert("module_name".into(), json!(item.module_name));
-                obj.insert("task_status".into(), json!(item.task_status));
-                obj.insert("tags".into(), json!(item.tags));
-                obj.insert("node_id".into(), json!(item.node_id));
-                obj.insert("is_root".into(), json!(item.is_root));
-                obj.insert("statement".into(), json!(item.statement));
-                obj.insert("imports".into(), json!(item.imports));
-                obj.insert("contributor".into(), json!(item.contributor));
-                if include_proof {
-                    let snippet = truncate_utf8_bytes(&item.verified_body, PROOF_SNIPPET_MAX_BYTES);
-                    obj.insert("proof_snippet".into(), json!(snippet));
-                }
-                Value::Object(obj)
-            })
-            .collect();
+        let nonce = generate_untrusted_nonce();
+        let mut entries: Vec<Value> = Vec::new();
+        for (_, _, _, _, item) in scored.into_iter().take(limit) {
+            let stmt_truncated = item.statement.len() > STATEMENT_SNIPPET_MAX_BYTES;
+            let stmt_clipped = truncate_utf8_bytes(&item.statement, STATEMENT_SNIPPET_MAX_BYTES);
+            let mut obj = Map::new();
+            obj.insert("task_id".into(), json!(item.task_id));
+            obj.insert("module_name".into(), json!(item.module_name));
+            obj.insert("task_status".into(), json!(item.task_status));
+            obj.insert("tags".into(), json!(item.tags));
+            obj.insert("node_id".into(), json!(item.node_id));
+            obj.insert("is_root".into(), json!(item.is_root));
+            obj.insert(
+                "statement".into(),
+                json!(spotlight_untrusted(&stmt_clipped, &nonce)),
+            );
+            if stmt_truncated {
+                obj.insert("statement_truncated".into(), json!(true));
+            }
+            obj.insert("imports".into(), json!(item.imports));
+            obj.insert("contributor".into(), json!(item.contributor));
+            if include_proof {
+                let snippet = truncate_utf8_bytes(&item.verified_body, PROOF_SNIPPET_MAX_BYTES);
+                obj.insert(
+                    "proof_snippet".into(),
+                    json!(spotlight_untrusted(&snippet, &nonce)),
+                );
+            }
+            entries.push(Value::Object(obj));
+        }
 
-        Ok(json!({
-            "query": query,
-            "policy": VERIFIED_LEMMAS_POLICY,
-            "total_matches": total_matches,
-            "returned": results.len(),
-            "results": results,
-        }))
+        let build_payload = |results: &[Value], truncated_by_budget: bool| -> Value {
+            let mut payload = json!({
+                "query": query,
+                "policy": VERIFIED_LEMMAS_POLICY,
+                "peer_policy": PEER_POLICY,
+                "total_matches": total_matches,
+                "returned": results.len(),
+                "results": results,
+            });
+            if truncated_by_budget {
+                payload["truncated_by_budget"] = json!(true);
+            }
+            payload
+        };
+
+        let mut results: Vec<Value> = Vec::new();
+        let mut truncated_by_budget = false;
+        let total_candidates = entries.len();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let is_last_candidate = index + 1 == total_candidates;
+            results.push(entry);
+            // Every accepted response must fit when measured as the full serialized
+            // payload (including envelope fields). Before the final candidate, reserve
+            // room for the `truncated_by_budget` marker in case a later entry does not fit.
+            let serialized = build_payload(&results, !is_last_candidate).to_string();
+            let fits = serialized.len() <= MAX_VERIFIED_LEMMA_RESPONSE_BYTES;
+            if !fits {
+                results.pop();
+                truncated_by_budget = true;
+                break;
+            }
+        }
+        Ok(build_payload(&results, truncated_by_budget))
+    }
+
+    /// Read-only route barrier check (`check_route_barriers`), available to all
+    /// authenticated roles.  Uses the shared exact-ID / whole-token /
+    /// parity-shift-scoped failure-ledger matcher and never mutates state.
+    pub fn check_route_barriers_tool(&self, args: &Value) -> Result<Value, DomainError> {
+        const MAX_ROUTE_DESCRIPTION_BYTES: usize = 4096;
+        reject_embedded_credentials(args)?;
+        let route_description = optional_nonempty_str(args, "route_description")?;
+        let route_id = match optional_nonempty_str(args, "route_id")? {
+            Some(value) => Some(value),
+            None => optional_nonempty_str(args, "family_id")?,
+        };
+        let parity_class = optional_nonempty_str(args, "parity_class")?;
+        let shift_regime = optional_nonempty_str(args, "shift_regime")?;
+        if route_description.is_none() && route_id.is_none() {
+            return Err(DomainError::BadRequest(
+                "route_description or route_id is required".into(),
+            ));
+        }
+        if let Some(description) = route_description {
+            if description.len() > MAX_ROUTE_DESCRIPTION_BYTES {
+                return Err(DomainError::BadRequest(format!(
+                    "route_description must be 1 to {MAX_ROUTE_DESCRIPTION_BYTES} UTF-8 bytes"
+                )));
+            }
+        }
+        if let Some(route_id) = route_id {
+            if !promotion_gate::is_valid_identifier(route_id) {
+                return Err(DomainError::BadRequest("invalid route_id".into()));
+            }
+        }
+        if let Some(parity_class) = parity_class {
+            if !promotion_gate::is_valid_parity_class(parity_class) {
+                return Err(DomainError::BadRequest("invalid parity_class".into()));
+            }
+        }
+        if let Some(shift_regime) = shift_regime {
+            if !promotion_gate::is_valid_shift_regime(shift_regime) {
+                return Err(DomainError::BadRequest("invalid shift_regime".into()));
+            }
+        }
+        let mut query = promotion_gate::RouteBarrierQuery::new(route_description.unwrap_or(""));
+        query.family_id = route_id.map(str::to_string);
+        query.parity_class = parity_class.map(str::to_string);
+        query.shift_regime = shift_regime.map(str::to_string);
+        let report = promotion_gate::check_route_barriers_default(&query);
+        Ok(report.to_json())
+    }
+
+    /// Read-only promotion validation (`validate_parity_promotion`, Planner/Admin
+    /// only).  Runs `parse_promotion_candidate` + `evaluate_promotion_candidate`
+    /// against the shared ledger; R2 hollow reductions and InsufficientEvidence
+    /// return `promoted: false` with machine-readable rejection codes.  This
+    /// tool never promotes, registers, or writes anything.
+    pub fn validate_parity_promotion_tool(&self, args: &Value) -> Result<Value, DomainError> {
+        const MAX_CANDIDATE_BYTES: usize = 64 * 1024;
+        reject_embedded_credentials(args)?;
+        let raw = match (args.get("candidate"), args.get("candidate_json")) {
+            (Some(Value::String(text)), None) => {
+                if text.trim().is_empty() {
+                    return Err(DomainError::BadRequest(
+                        "candidate must be a non-empty JSON string".into(),
+                    ));
+                }
+                text.clone()
+            }
+            (Some(Value::Object(_)), None) => args
+                .get("candidate")
+                .map(Value::to_string)
+                .unwrap_or_default(),
+            (Some(Value::Null), Some(Value::String(text))) | (None, Some(Value::String(text))) => {
+                if text.trim().is_empty() {
+                    return Err(DomainError::BadRequest(
+                        "candidate_json must be a non-empty JSON string".into(),
+                    ));
+                }
+                text.clone()
+            }
+            (None, None) => {
+                return Err(DomainError::BadRequest("candidate is required".into()));
+            }
+            _ => {
+                return Err(DomainError::BadRequest(
+                    "provide exactly one of candidate (JSON object or string) or candidate_json (string)"
+                        .into(),
+                ));
+            }
+        };
+        if raw.len() > MAX_CANDIDATE_BYTES {
+            return Err(DomainError::BadRequest(format!(
+                "candidate must be 1 to {MAX_CANDIDATE_BYTES} UTF-8 bytes"
+            )));
+        }
+        let active_ids = optional_str_list(args, "active_task_family_ids")?;
+        if active_ids.len() > 256 {
+            return Err(DomainError::BadRequest(
+                "active_task_family_ids supports at most 256 ids".into(),
+            ));
+        }
+        let mut active = BTreeSet::new();
+        for id in active_ids {
+            if !promotion_gate::is_valid_identifier(&id) {
+                return Err(DomainError::BadRequest(
+                    "invalid active_task_family_ids entry".into(),
+                ));
+            }
+            active.insert(id);
+        }
+        let ledger = promotion_gate::default_failure_ledger();
+        let outcome = match promotion_gate::parse_promotion_candidate(&raw) {
+            Err(reasons) => json!({
+                "promoted": false,
+                "allowed": false,
+                "candidate_id": Value::Null,
+                "family_id": Value::Null,
+                "tier": promotion_gate::ReachabilityTier::InsufficientEvidence.as_str(),
+                "rejection_codes": reasons.clone(),
+                "blocked_reasons": reasons,
+                "barrier_hits": [],
+                "uniformity_warning": Value::Null,
+                "candidate_parsed": false,
+                "read_only": true,
+                "ledger_pinned_commit": ledger.pinned_commit.clone(),
+                "ledger_snapshot_sha256": promotion_gate::LEDGER_SNAPSHOT_SHA256,
+            }),
+            Ok(candidate) => {
+                let decision =
+                    promotion_gate::evaluate_promotion_candidate(&candidate, &active, ledger);
+                let promoted = decision.allowed
+                    && decision.tier != promotion_gate::ReachabilityTier::InsufficientEvidence;
+                let barrier_hits: Vec<Value> = decision
+                    .barrier_hits
+                    .iter()
+                    .map(promotion_gate::BarrierHit::to_json)
+                    .collect();
+                json!({
+                    "promoted": promoted,
+                    "allowed": decision.allowed,
+                    "candidate_id": decision.candidate_id,
+                    "family_id": decision.family_id,
+                    "tier": decision.tier.as_str(),
+                    "rejection_codes": decision.blocked_reasons.clone(),
+                    "blocked_reasons": decision.blocked_reasons,
+                    "barrier_hits": barrier_hits,
+                    "uniformity_warning": decision.uniformity_warning,
+                    "candidate_parsed": true,
+                    "read_only": true,
+                    "ledger_pinned_commit": ledger.pinned_commit.clone(),
+                    "ledger_snapshot_sha256": promotion_gate::LEDGER_SNAPSHOT_SHA256,
+                })
+            }
+        };
+        Ok(outcome)
     }
 
     /// Toolkit catalog search shared by the `search_toolkit_catalog` MCP tool
@@ -3038,10 +3384,20 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .transpose()?;
         let kind = optional_nonempty_str(args, "kind")?;
         let stage = optional_nonempty_str(args, "stage")?;
+        let filters = ToolkitSearchFilters {
+            family_id: optional_nonempty_str(args, "family_id")?.map(str::to_string),
+            parity_class: optional_nonempty_str(args, "parity_class")?.map(str::to_string),
+            shift_regime: optional_nonempty_str(args, "shift_regime")?.map(str::to_string),
+            representation_kind: optional_nonempty_str(args, "representation_kind")?
+                .map(str::to_string),
+            target_shift_regime: optional_nonempty_str(args, "target_shift_regime")?
+                .map(str::to_string),
+        };
         let only_importable = optional_bool(args, "only_importable")?.unwrap_or(false);
         let limit = optional_i64(args, "limit")?.unwrap_or(DEFAULT_RESULTS);
         let offset = optional_i64(args, "offset")?.unwrap_or(0);
         ToolkitCatalog::validate_search(query, kind, stage, limit, offset)?;
+        filters.validate()?;
         if self.config.routing.route("search_toolkit_catalog") == McpToolRoute::FallbackPython {
             return Ok(ToolkitSearchOutcome::RequiresUpstream);
         }
@@ -3099,7 +3455,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             };
         self.config
             .toolkit_catalog
-            .search(
+            .search_with_filters(
                 query,
                 task_id,
                 task_scope.as_ref(),
@@ -3110,6 +3466,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 only_importable,
                 limit,
                 offset,
+                &filters,
             )
             .map(ToolkitSearchOutcome::Local)
     }

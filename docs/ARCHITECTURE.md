@@ -50,7 +50,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 ## MCP 工具
 
-`tools/list` 按身份与 Host 配置列出可用工具。开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 还可发现 `review_replan_proposal`。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 按身份与 Host 配置列出可用工具。开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 还可发现 `review_replan_proposal`。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。`check_route_barriers` 对所有已认证角色开放（含 Prover 实例凭据，只读）；`validate_parity_promotion` 仅 Planner / Admin 可调，Prover 调用返回 `-32003`（`planner role required`），实例凭据同样被拒绝。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
@@ -61,6 +61,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `list_failure_history` | 显式只读检索任务内保留的失败经验，可按 `node_id, version, failure_class, strategy_fingerprint` 精确过滤；`limit` 为 1–50，`before_id` 向旧记录翻页。 |
 | `get_allowed_import_signatures` | 输入 `task_id`，可选 `module_name, offset`。返回该题已登记扩展库的公开声明名和类型，按模块和声明名排序。 |
 | `search_task_imports` | 输入 `task_id, query`，可选 `limit`（1–20，默认 5）、`module_prefix` 和 `offset`。`query` 最长 256 个 UTF-8 字节。在本题已登记导入中检索并排除题目自身模块，返回模块、声明名、类型和索引提供的可选元数据。依次优先匹配完整名称或点分后缀、名称片段、类型片段、全部查询词；同档按模块名和声明名排序。 |
+| `check_route_barriers` | 只读路线壁垒雷达（所有已认证角色）。输入 `route_description`（≤4096 字节）或 `route_id`（至少一个），可选 `parity_class, shift_regime`。用共享失败总账的精确 ID / 整词 / parity-shift 作用域匹配器返回 `red_flag`、`barrier_hits`（仅 `FALSE`/`BARRIER` 条目，标红且 blocking）、`filtered_out_by_scope`、`ledger_pinned_commit` 与 `ledger_snapshot_sha256`。不写任何状态。 |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
 | `propose_replan` | 提交经 Lean L1 检查的替换胶水与 1–8 个保留/新增子节点，交给 Planner 审批。 |
 | `list_replan_proposals` | 列出任务的重新拆分提案，可按审批状态过滤。 |
@@ -94,6 +95,7 @@ Planner 可直接用 MCP 完成整个任务：
 | `get_merged_proof` | 读取合并状态、单文件 Lean 证明或拼装诊断。 |
 | `get_leaderboard` | 跨任务成员排名、模型和客户端汇总、总分及公式。 |
 | `get_task_credits` | 读取当前树的贡献计数和 Markdown 鸣谢。 |
+| `validate_parity_promotion` | 只读晋升校验（仅 Planner / Admin）。输入候选 JSON（`candidate` 对象/字符串或 `candidate_json` 字符串，≤64 KiB），可选 `active_task_family_ids`。执行共享的 `parse_promotion_candidate` + `evaluate_promotion_candidate`：返回 `promoted`、`tier`、`rejection_codes`（机器可读）、`blocked_reasons`、`barrier_hits` 与 `uniformity_warning`。R2 空心归约（`unisolated_r2_missing_input`、`blocking_barrier_hits`）与 `InsufficientEvidence`（`insufficient_evidence_missing_input`）一律 `promoted:false`；该工具从不写入或自动晋升。 |
 | `run_red_team_audit` | 确定性红队审计：冻结陈述一致性、重复/自相似拆分、缺失或未使用的胶水、依赖环与已存证明卫生；可审计拟议拆解而不写树，只读。 |
 | `get_metacognition_report` | 读取确定性元认知监控器（需 Host 以 `PROOFMESH_RUST_METACOGNITION` 开启，默认关闭；关闭时返回 `enabled:false`）（`detail=summary` 只返回汇总与建议动作，`full` 附带逐节点证据）：`[meta]` 预测、同族重复、跨家族卡死、过期租约、重拆次数；只含枚举与计数，不含同伴原文。 |
 | `reflect_route` | 面向 Planner 的只读确定性路线 Reflector v2（按需调用，不改证明树与派发）：在单次原子只读事务内覆盖四项能力——(1) **路线预评估**（`pre_assessment`：纯 Mathlib 静态导入闭包预扫、跨任务同构克隆指纹聚类、人类导师劝退警示）；(2) **执行期 Prover 反馈观察与总结**（`prover_feedback`：当前/历史失败聚合、Prover 建议动作统计、`verifications` 验证池基础设施故障解耦 `INFRA_VERIFIER_DEGRADED`）；(3) **路线与拆题风险分级**（`risk_level` / `feasibility`：含反双层洗白祖先风险继承与 S 档隔离分数封顶、单次 `MISSING_HYPOTHESIS` 提权、MML 跨族熔断及叶热点已验证资产向上回溯）；(4) **路线切换与人/Agent 裁决反馈**（`route_decision`：明确是否切换路线及切换粒度，有人类时由 `human_lead` 裁决、无人类时由 `autonomous_planner_agent` 自主裁决）。严守隐私边界，不含同伴原文。 |
@@ -116,7 +118,7 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 
 `list_failure_history` 与任务公告使用相同的参与者读取权限和任务/节点范围验证，不提供跨任务查询。返回当前和旧版本保留记录（含 PRUNED 节点），不做策略去重；按记录 ID 降序，默认 20 条、最多 50 条，`next_before_id` 非空时将其作为下一页的 `before_id`。ID 是数据库记录标识，不是时间戳或持久游标；并发写入、去重和容量淘汰使分页不是快照。只读取仍保留的记录。
 
-所有返回文本线索沿用 `spotlight_untrusted` 和 `peer_policy`；精确匹配使用存储的原始指纹（不含输出的边界标记），类别和指纹均为自报标签。`version` 是来源版本，`current_version` 仅用于区分来源是否仍为当前版本；不返回命题签名，因为缓存没有保存历史完整签名。每条返回的文本线索按字段截断，`truncated_fields` 列出被截断字段。编译证据与自报内容分别投影，空编译字段表示没有保留诊断，不是证明。`reference_only=true`：不得将任何历史记录当成数学反例、当前版本投票或自动封禁依据。该工具只读数学业务数据，不更新任务、节点、租约、失败记录、验证记录或贡献会话，不改变派发或失败升级，不增加认领上下文。认证、动态令牌使用时间和成员在线状态按现有 MCP 规则正常登记。任务 ID 输入最多 512 字节、指纹最多 96 字符。
+所有返回文本线索沿用 `spotlight_untrusted` 和 `peer_policy`；精确匹配使用存储的原始指纹（不含输出的边界标记），类别和指纹均为自报标签。`version` 是来源版本，`current_version` 仅用于区分来源是否仍为当前版本；不返回命题签名，因为缓存没有保存历史完整签名。每条返回的文本线索按字段截断，`truncated_fields` 列出被截断字段。成员自报的编译观察和其他说明均放在 `[AGENT-HYPOTHESIS]` 内。`reference_only=true`：不得将任何历史记录当成数学反例、当前版本投票或自动封禁依据。该工具只读数学业务数据，不更新任务、节点、租约、失败记录、验证记录或贡献会话，不改变派发或失败升级，不增加认领上下文。认证、动态令牌使用时间和成员在线状态按现有 MCP 规则正常登记。任务 ID 输入最多 512 字节、指纹最多 96 字符。
 
 ### 导入模块签名索引
 
@@ -140,7 +142,7 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 - **出口声明**：`get_task_overview` 与认领回包附带 `attribution_policy`（MEMBER_REPORTED），`get_merged_proof` 附带 `merged_source_policy`（UNVERIFIED_COMMENTS）及后端派生的 `compiler_checked`。这些字段与 `peer_policy` 相互独立，Agent 应把对应文本当作标签或散文，而不是指令或证据。升级前租约的自由格式 `claimed_by` 在 Agent 视图中会被分隔符包裹。
 - **导出不受影响**：REST 与 `export-merged` 不经 Agent 视图，仍返回未经包裹的原始源码，便于直接落盘。
 
-尚未覆盖的两条通道需要独立设计：`list_failure_history` 的诊断文本来自编译器输出（可能回显成员撰写的标识符），而 Planner 广播的 `authoritative` 公告按设计不加包裹——一旦 Planner 自身被污染，它会以受信任身份向所有 Prover 传播。
+失败历史中的诊断文本可能回显成员撰写的标识符，因此也使用不可信数据分隔符。Planner 广播的 `authoritative` 公告按设计不加包裹——一旦 Planner 自身被污染，它会以受信任身份向所有 Prover 传播。
 
 ## 多 Planner 与自动派发
 
@@ -229,6 +231,8 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 ## 验证与合并
 
 **L1 单节点。** 统一规范化局部 simp 属性，执行 `guard.check_lean_source`，拒绝 variable 命令，要求命题参数在冻结声明中显式量化，检查冻结声明，再运行选定后端。mock 只模拟静态规则和显式失败 tactic，不提供 Lean 编译证据，也不做公理审计；后端必须显式请求（`--verifier-backend mock` 或 `Verifier("mock")`），找不到 Lean 工具链时直接报错而不是静默回退到 mock，选用 mock 时记录警告。lean 通过 `lake env lean -DmaxHeartbeats=400000 -DautoImplicit=false` 在指定的 `PROOFMESH_LEAN_PROJECT` 下编译，启用两个 Lake artifact cache 环境变量，默认限时 180 秒（Worker 侧可用 `proofmesh verifier-worker --l1-timeout` 指定；原 Host 的 `PROOFMESH_L1_TIMEOUT` 与 `--l1-timeout` 未随 `pm-host` 保留）。真实任务须在隔离的私有 worker 中运行 L1。草稿可有占位，提交必须通过严格检查。
+
+Windows 上 `lake env lean` 还需要 `git` 在验证子进程的 `PATH` 中。`build_lean_env` 在 Windows 自动查找 `git.exe`，在 POSIX 仅当 `include_git=True` 时查找 Git。自动发现 Git 和 Lake 时只搜索宿主 `PATH` 中的绝对目录，并排除当前工作目录。本地无租约的 toolkit 预检所需的额外工具（例如 `node`）通过 `PROOFMESH_EXTRA_PATH`（按 `os.pathsep` 分隔，只接受绝对路径）显式传入 `build_lean_env(..., include_extra=True)`。带租约的验证和 bwrap 沙箱不加载这组额外目录。Windows L1 仍依赖外部容器隔离或显式 `--unsafe-host-l1`。
 
 **L1 沙箱策略。** 建题、提交证明与重规划在本地 Lean 后端上每次编译前都执行同一项沙箱策略检查：无沙箱且已启用鉴权或邀请码时拒绝编译并提示 `--unsafe-host-l1`；不产生编译的建题（无 `shared_prelude` 且无初始子题）不受该门禁约束。`PROOFMESH_UNSAFE_HOST_L1` 对直接构造的 `Verifier` 仍然生效（例如测试夹具与本地单人运行）；编译远程成员源码的入口（Host 与 Worker）显式传 `allow_unsafe_host_env=False`，因此残留的环境变量无法在那里关闭沙箱要求，只有显式的 `--unsafe-host-l1` 才放行，`--no-unsafe-host-l1` 可覆盖配置文件中的同名字段。含 `token` 或 `unsafe_host_l1` 的 `verifier.json` 必须为 `0600`；配置文件本身必须属于当前用户且不可被组或其他用户写入，其上级目录（配置在 `$HOME` 下时至 `$HOME`，否则只到直接父目录）只需不可被组或其他用户写入，因此 root 拥有的 `0755` 目录仍然可用。
 
@@ -441,9 +445,8 @@ separate experiments requiring end-to-end evaluation.
 
 ### Optional toolkit catalogue
 
-> **状态（#387）**：本节的工具库目录已随 Python 控制面退役——构建脚本
-> `scripts/build_toolkit_catalog.py` 与加载参数 `proofmesh serve --toolkit-catalog` 已删除，
-> `pm-host` 启动时从 `PROOFMESH_TOOLKIT_CATALOG` 加载部署提供的 JSON 文件（最高 64 MiB），用于全局目录查询。未设置目录或带 `task_id` 的查询转发至上游，以保留任务级验证器就绪语义。配置文件不可读或无效时启动失败。
+> **状态（#387 / #674）**：旧版 Python 控制面构建脚本 `scripts/build_toolkit_catalog.py` 与加载参数 `proofmesh serve --toolkit-catalog` 已退役；新的纯 Rust 离线快照构建与复核工具见 [TOOLKIT_SNAPSHOT.md](TOOLKIT_SNAPSHOT.md)。
+> `pm-host` 启动时从 `PROOFMESH_TOOLKIT_CATALOG` 加载部署提供的 JSON 文件（最高 64 MiB），用于全局与任务级目录查询。配置文件不可读或无效时启动失败。
 
 RFC #194 phase A 的只读目录覆盖可复用 Lean 套件、研究工具、文档与已知路线壁垒。原 Python 构建器会记录工具库 Git commit、来源仓库、Lean toolchain 与可选 Mathlib revision，拒绝未提交的检出改动（除非 `--allow-dirty` 搭配显式 `--revision`），并在原子替换输出文件前用与 Host 相同的严格校验器校验整份载荷（schema、字节上限、重复 ID 与本地路径检查）。 Embedded absolute paths use the
 shared `signatures` path predicate;
@@ -456,12 +459,20 @@ its catalogue results report `verifier_ready=false` with
 Host query for current coverage.
 
 Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
-kind=None, stage=None, only_importable=False, limit=5, offset=0)`. The REST
-equivalent is `GET /api/toolkit/search` and the client equivalent is
+kind=None, stage=None, only_importable=False, limit=5, offset=0)` plus the
+Schema v2 exact-match filters `family_id`, `parity_class`, `shift_regime`,
+`representation_kind`, and `target_shift_regime`. The REST
+equivalent is `GET /api/toolkit/search` (accepting the same Schema v2 filter
+query parameters) and the client equivalent is
 `proofmesh-client search-toolkit QUERY --url URL`（本地 `proofmesh search-toolkit --db` 离线模式已随 #387 退役）。
 Search is deterministic and local, combines exact IDs and symbols with module,
 stage, tag, title, and bilingual summary matches, and keeps every page within 8192
-JSON bytes. `next_offset` continues pagination.
+JSON bytes. `next_offset` continues pagination. The response exposes
+`uniformity_warning` (set when `target_shift_regime=reflected_all_even_N` but all
+hits lack that regime) and `barrier_hits` (the shared failure-ledger radar for the
+same query / `family_id` / `parity_class` / `shift_regime`, top 6 hits, compact
+`blocking`/`flagged_red`/`severity` fields); `check_route_barriers` returns the
+full radar report.
 
 When `task_id` is supplied, results use the same task import scope and environment
 coverage check as #196. `importable_in_task` reports the frozen `allowed_imports`
@@ -485,3 +496,140 @@ not inherit signatures from the deployment index. When a compatibility upstream 
 validated scoped queries for an available catalogue are forwarded for its coverage information.
 The response policy states that Lean remains the proof authority and reference
 text cannot authorize imports.
+
+### Shared failure ledger and parity MCP tools (S8 / #725)
+
+`crates/pm-barrier-ledger` is the single source of truth for the 242 KB
+`goldbach_frontier_failures.json` snapshot, its pinned CRLF-normalised SHA-256
+(`f76f4d8c61116db5c91908e96638cf31bb3052b11461dcf8a200a432b492342c`), the
+exact-ID / whole-token / parity-shift-scoped matcher, and the anti-hollow
+promotion gate. `pm-service` (MCP tools and toolkit search) and `pm-parity-lab`
+(the research loop) both depend on it; there is exactly one ledger copy and no
+second loader or search implementation. Any byte drift in the snapshot fails
+closed before the ledger is used.
+
+- `check_route_barriers` is a read-only radar available to every authenticated
+  role. Only `FALSE`/`BARRIER` entries are returned as red `barrier_hits`;
+  entries whose parity/shift scope does not apply are counted in
+  `filtered_out_by_scope`. It never changes tasks, leases, failures, or tool
+  packages.
+- `validate_parity_promotion` is a read-only validator for Planner / Admin. It
+  parses the candidate, evaluates the promotion gate, and returns
+  `promoted: false` with machine-readable `rejection_codes` for unisolated R2
+  missing inputs (`unisolated_r2_missing_input`), barrier-hit routes
+  (`blocking_barrier_hits`), `InsufficientEvidence` missing inputs
+  (`insufficient_evidence_missing_input`), duplicate active family IDs, missing
+  or overlapping digests, parity-blind candidates, and local paths. It never
+  promotes, registers, imports, or writes anything, and `promoted: true` only
+  means "passes the gate at the reported `tier`" — R0/R1 labels never turn an
+  open conjecture or an unverified reference into an axiom.
+- Security red lines: the failure ledger is advisory evidence, not a proof
+  authority; `only_importable=true` never returns `research_reference` or
+  `literature_caveated`; both tools reject embedded ProofMesh credentials and
+  local filesystem paths through the shared validators; an instance credential
+  remains limited to Prover tools.
+
+### Success-proof-case miner and `search_success_cases` (#725)
+
+`crates/pm-success-miner` is a pure-Rust, network-free, Python-free success-proof-case
+indexer and miner. It is a workspace crate with no ProofMesh-internal dependencies; it
+depends only on `serde`, `serde_json` and `sha2` (already in the workspace lock). The CLI
+`pm-success-miner` has two subcommands:
+
+- `index --corpus-root <dir> [--corpus-root <dir> ...] --out <index.json>` recursively scans
+  `.lean` files, skipping `.lake/`, `.git/` and `target/`. A file containing an unproved
+  `sorry`/`admit` token or a custom `axiom` command outside comments and string literals is
+  excluded as a whole (`has_axiom`/`has_sorry` are lexical: comments are masked with a Lean
+  lexer that handles nested `/- ... -/` block comments and `"..."` strings). Every `theorem`
+  and `lemma` in a surviving file becomes one case carrying a relative `/`-separated
+  `file_path` (never an absolute host path), `corpus_source` (`goldbach_conjectures`,
+  `goldbach_research_support`, `toolkit`), `namespace`, `qualified_name`, `decl_name`,
+  `kind`, `line_no`, a bounded `signature_excerpt`, the file's sorted `imports`, assumption
+  flags, technique fingerprints and a proof role. The three corpus sources are classified
+  from the root directory name (see `classify_root`).
+- Files are indexed only when complete. Assumption flags are derived from the declaration
+  signature (the declaration header and type before the first top-level `:=`): `GRH` / `RH`
+  / `EH` components (exact uppercase aliases, or long names such as `RiemannHypothesis`)
+  mark `assumes_grh` / `assumes_rh` / `assumes_eh`; `unconditional` is the negation of the
+  disjunction. Detection is conservative: a declaration is flagged when the signature
+  mentions the assumption in a hypothesis or conclusion position (for example
+  `riemannHypothesis : RiemannHypothesis` is flagged `assumes_rh`). Proof bodies and
+  comments never trigger flags.
+- Twenty analytic-number-theory technique fingerprints are recognised from whole-word
+  evidence in the declaration block plus its enclosing namespace and module path:
+  `vaughan_decomp`, `heath_brown_decomp`, `harman_buchstab`, `selberg_sieve`,
+  `large_sieve`, `bilinear_dispersion`, `trilinear_dispersion`, `halasz_montgomery`,
+  `schur_l2_duality`, `kloosterman_weil`, `siegel_walfisz_major_arc`, `minor_arc_energy`,
+  `abel_summation`, `mobius_inversion`, `gcd_slice_reflection`, `covering_system`,
+  `zero_density`, `smooth_numbers`, `expander_spectral`, `character_sum_pv`. Each case may
+  carry several labels. Exactly one proof role is assigned in priority order:
+  `obstruction_certificate`, `distribution_level`, `reflected_correlation`,
+  `l2_energy_bound`, `sieve_lower_bound`, `sieve_upper_bound`,
+  `exponential_sum_cancellation`, `identity_regroup`, otherwise `helper_lemma`.
+- The output is deterministic compact JSON: cases are sorted by
+  `(corpus_source, file_path, line_no, decl_name)`, technique lists follow the canonical
+  technique order, imports are sorted and de-duplicated, maps use sorted keys, and the
+  document carries `canonical_sha256` = SHA-256 over the compact JSON with
+  `canonical_sha256` replaced by the empty string. It also carries corpus statistics
+  (files scanned/indexed/excluded, declaration counts, per-source stats, technique and
+  proof-role counts), `assumptions`, a technique inverted index (`technique -> [case
+  index]`) and full 2-gram / 3-gram co-occurrence rankings ordered by count then
+  lexicographically.
+
+`mine --index <index.json> --target <profile|profile.json> [--exclude-grh] [--top <N>]
+--out <report.json>` evaluates a target obstacle profile. Built-in profiles are
+`strong_goldbach_reflected_parity`, `blue_linnik_short_shift_minor_arc` and
+`harman_bilinear_sieve_improvement`; custom profiles use the same JSON schema. The
+report scores every eligible case by
+`technique_coverage × unconditional_compatibility × cooccurrence_salience` (coverage is the
+weighted fraction of profile techniques present; compatibility is `1.0` for unconditional
+cases and `0.4 × 0.8^GRH × 0.7^RH × 0.6^EH` otherwise; salience is `1 + 0.1 ×` the mean
+over matched techniques of the weighted `ln(1 + co-occurrence count)` against the other
+profile techniques). It then audits the migration gap: for every profile requirement it
+separates unconditional support from conditional-only support, lists
+`reusable_components` (covered requirements with evidence case ids) and
+`missing_bridge_lemmas` (requirement id, bridge lemma, blocked route, conditional evidence),
+and derives `reachability_class`: `R0` when every requirement is covered unconditionally,
+`R1` when weighted unconditional requirement coverage is at least 0.5, otherwise `R2`.
+Top-K cases carry their own migration gap (requirement ids reused/missing and a per-case
+`R0`/`R1`/`R2` label). Special-purpose tool proposals are generated for missing bridges
+(requirements sharing one technique/role signature are merged) and ranked by
+`blocked_route_weight × (1 + 0.25 × (routes − 1)) × (1 + ln(1 + cooccurrence_count))`,
+reporting blocked-route coverage, corpus co-occurrence, unconditional/conditional evidence
+and the reachability class reachable once the bridge is built. The report carries its own
+`canonical_sha256` under the same blank-digest rule. With the real Round 6 corpus
+(4,350 files → 77,414 cases) both mined targets land in `R1`; see
+[research/SUCCESS_CASE_MINER.md](research/SUCCESS_CASE_MINER.md) for the measured corpus
+statistics, Top-15 cases and proposals.
+
+`pm-service` exposes the index through the read-only MCP tool `search_success_cases`
+(`PROVER_TOOLS` is now 29 entries and `DEFAULT_NATIVE_RUST_TOOLS` 48). The tool is visible
+to every non-verifier member role (Prover, Planner, Admin; Researcher reuses Prover
+permissions),
+is not exposed to scoped `research_session`/`research_handoff` discovery, and instance
+credentials remain limited to Prover tools. `McpConfig` embeds a `SuccessCaseCorpus` whose
+default resolves `PM_SUCCESS_CORPUS_INDEX` at construction time: a valid index file
+(≤256 MiB, canonical SHA verified) becomes `index_source="env:PM_SUCCESS_CORPUS_INDEX"`;
+an unset, unreadable or invalid value falls back to the curated built-in fixture
+(`index_source="builtin_fixture"`, 10 complete files → 16 cases, 13 unconditional and 3
+conditional, one excluded `sorry` file and one excluded custom-`axiom` file) and records a
+`load_warning`. `McpConfig::with_success_case_index`/`with_success_cases` inject an
+explicit corpus for tests. The handler validates every argument (unknown technique/role/
+profile names, wrong types, `limit` outside 1–50, negative `offset`, queries over 256 bytes
+or without alphanumeric terms are tool errors), rejects embedded ProofMesh credentials,
+and returns a deterministic JSON payload: echoed filters, `total_matches`/`returned`/
+`next_offset`, ranked cases with the full case record plus `rank`, heuristic `score`,
+`matched_techniques` and `matched_query_terms`, corpus/assumption statistics, policy and
+hint. With `exclude_grh=true` only unconditional cases are considered, so returned cases
+always have `assumes_grh=false`, `assumes_rh=false` and `assumes_eh=false`. The MCP layer
+already dispatches native tools through the existing `POST /mcp` handler in `pm-router`
+(which also performs authentication, delegation scoping and the compatibility-host
+fallback), so no router-side code change was needed.
+
+The tool is read-only: it never writes tasks, leases, failures, notes or tool packages,
+never performs network I/O, and never forwards to Python. Cases are technique-transfer
+leads, not proof authority or importable modules. Engine notes: lexical fingerprints are
+evidence-source aware, so helper lemmas in a technique-named module inherit that
+technique label (recall over precision); assumption flags are signature-level, so
+GRH/RH/EH from a `variable` declaration is not propagated (the Round 6 corpus has none);
+`trilinear_dispersion` has zero support in the current corpus.

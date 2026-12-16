@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -26,6 +27,11 @@ def test_participant_publish_channel_and_permissions():
     workflow = yaml.load((root / ".github/workflows/participant-v3.yml").read_text(), Loader=yaml.BaseLoader)
     assert workflow["on"]["workflow_dispatch"]["inputs"]["version_tag"]["required"] == "true"
     assert workflow["permissions"] == {"contents": "read"}
+    client = next(step for step in workflow["jobs"]["test"]["steps"]
+                  if step.get("with", {}).get("repository") == "ProofMesh-org/proofmesh-client")
+    pins = json.loads((root / "deploy/production/release.json").read_text())
+    assert client["with"]["ref"] == pins["client"]
+    assert client["with"]["persist-credentials"] == "false"
     publish = workflow["jobs"]["publish"]
     assert publish["needs"] == ["test", "release-request"]
     assert publish["if"] == "needs.release-request.outputs.tag != ''"

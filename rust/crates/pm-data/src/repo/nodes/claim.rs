@@ -43,25 +43,35 @@ pub(super) async fn claim_node(
     let depends_raw: String = row.try_get("depends_on")?;
     let depends_on = decode_json_vec(&depends_raw)?;
 
-    if !schedule_permits_task(&policy, &task_id) {
+    if !req.planner_override && !schedule_permits_task(&policy, &task_id) {
         return Err(DataError::Conflict(format!(
             "dispatch is restricted by schedule mode '{}'",
             policy.mode
         )));
     }
-    if task_status != "ACTIVE" || dispatch_enabled == 0 || task_tags.iter().any(|t| t == PAUSED_TAG)
+    if task_status != "ACTIVE"
+        || (!req.planner_override
+            && (dispatch_enabled == 0 || task_tags.iter().any(|t| t == PAUSED_TAG)))
     {
         return Err(DataError::Conflict(
             "task dispatch is disabled or paused".into(),
         ));
     }
-    if dispatch_paused != 0 {
+    if !req.planner_override && dispatch_paused != 0 {
         return Err(DataError::Conflict("node dispatch is paused".into()));
+    }
+
+    if !req.permits_minimum(row.try_get("min_tier")?) {
+        return Err(DataError::Conflict(
+            "model does not meet node minimum tier".into(),
+        ));
     }
 
     let expired_lease =
         node_status == "LEASED" && lease_expires_at.is_some_and(|exp| exp <= req.now);
-    if node_status != "OPEN" && !expired_lease {
+    let active_takeover =
+        req.force_takeover && req.planner_override && node_status == "LEASED" && !expired_lease;
+    if node_status != "OPEN" && !expired_lease && !active_takeover {
         return Err(DataError::Conflict(format!(
             "node {} is not claimable (status={})",
             req.node_id, node_status
@@ -97,10 +107,25 @@ pub(super) async fn claim_node(
             .bind(lease_epoch)
             .execute(&mut *tx)
             .await?;
+    } else if active_takeover {
+        sqlx::query(FORCE_RELEASE_ACTIVE_SESSION_FOR_NODE)
+            .bind(req.now)
+            .bind(&req.node_id)
+            .bind(lease_epoch)
+            .execute(&mut *tx)
+            .await?;
     }
 
-    let next_expiry = capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds);
-    let init_deadline = (req.now + req.initial_activity_ttl_seconds).min(next_expiry);
+    let next_expiry = if req.planner_override {
+        req.now + req.lease_ttl_seconds
+    } else {
+        capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds)
+    };
+    let init_deadline = if req.planner_override {
+        next_expiry
+    } else {
+        (req.now + req.initial_activity_ttl_seconds).min(next_expiry)
+    };
 
     let updated = sqlx::query(CAS_CLAIM_NODE)
         .bind(&req.agent_id)
@@ -280,9 +305,15 @@ pub(super) async fn renew_lease(
     let task_id: String = existing.try_get("task_id")?;
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
-    let mut next_expiry = capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds);
-    if let Some(init_dl) = initial_deadline {
-        next_expiry = next_expiry.min(init_dl);
+    let mut next_expiry = if req.planner_override {
+        req.now + req.lease_ttl_seconds
+    } else {
+        capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds)
+    };
+    if !req.planner_override {
+        if let Some(init_dl) = initial_deadline {
+            next_expiry = next_expiry.min(init_dl);
+        }
     }
 
     let updated = sqlx::query(CAS_RENEW_LEASE)
@@ -942,7 +973,7 @@ pub(super) async fn lock_nodes_ascending(
 
 const LOCK_NODE_WITH_TASK: &str = "
 SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,
-       n.lease_expires_at, n.depends_on,
+       n.lease_expires_at, n.depends_on, n.min_tier,
        t.status AS task_status, t.dispatch_enabled, t.tags AS task_tags
 FROM nodes n
 JOIN tasks t USING(task_id)
@@ -970,6 +1001,13 @@ WHERE n.node_id IS NULL OR n.status NOT IN ('VERIFIED', 'DECOMPOSED')";
 const EXPIRE_ACTIVE_SESSION_FOR_NODE: &str = "
 UPDATE contribution_sessions
 SET outcome = 'EXPIRED',
+    ended_at = $1,
+    active_seconds = GREATEST(0.0, last_activity_at - started_at)
+WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
+
+const FORCE_RELEASE_ACTIVE_SESSION_FOR_NODE: &str = "
+UPDATE contribution_sessions
+SET outcome = 'FORCE_RELEASED',
     ended_at = $1,
     active_seconds = GREATEST(0.0, last_activity_at - started_at)
 WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";

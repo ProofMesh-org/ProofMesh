@@ -203,6 +203,7 @@ pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
 #[derive(Clone)]
 pub struct PlannerWriteService<R> {
     repo: R,
+    #[allow(dead_code)]
     planner_can_create_tasks: bool,
 }
 
@@ -235,23 +236,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             return Err(DomainError::Forbidden("planner role required".into()));
         }
         let mut owner_planner = input.owner_planner.clone();
-        if actor.role == "planner" {
+        if actor.role == "planner" && owner_planner.is_none() {
             if let Some(member) = actor.member_id.as_deref() {
-                if !planner_permission(&self.repo, self.planner_can_create_tasks)
-                    .await?
-                    .value
-                {
-                    return Err(DomainError::Forbidden(
-                        "planner task creation disabled by host".into(),
-                    ));
-                }
-                if let Some(requested_owner) = owner_planner.as_deref() {
-                    if requested_owner != member {
-                        return Err(DomainError::Forbidden(
-                            "task belongs to another planner".into(),
-                        ));
-                    }
-                }
                 owner_planner = Some(member.to_string());
             }
         }
@@ -779,10 +765,28 @@ mod tests {
             .unwrap();
         assert_eq!(created.owner_planner.as_deref(), Some("Alice"));
 
-        // Co-planner Bob cannot change membership
+        // Co-planner Bob has full mathematical task management authority (including membership)
+        let pol_co = svc
+            .update_task_policy(
+                &bob,
+                UpdateTaskPolicyInput {
+                    task_id: "L-goldbach-1".into(),
+                    co_planners: Some(vec!["Bob".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol_co.co_planners, vec!["Bob"]);
+
+        // Prover cannot manage task policy
+        let prover_actor = PlannerActor {
+            role: "prover".into(),
+            member_id: Some("Charlie".into()),
+        };
         assert!(matches!(
             svc.update_task_policy(
-                &bob,
+                &prover_actor,
                 UpdateTaskPolicyInput {
                     task_id: "L-goldbach-1".into(),
                     co_planners: Some(vec![]),
@@ -858,7 +862,7 @@ mod tests {
         assert_eq!(r2.min_tier.as_deref(), Some("A"));
         assert_eq!(r2.preferred_tier.as_deref(), Some("S"));
 
-        // Cross-task reject_replan_proposal by outsider is Forbidden
+        // Prover reject_replan_proposal is Forbidden, while any planner can adjudicate proposals
         repo.seed(|s| {
             s.proposals.insert(
                 "prop_1".into(),
@@ -875,7 +879,7 @@ mod tests {
         });
         assert!(matches!(
             svc.reject_replan_proposal(
-                &outsider,
+                &prover_actor,
                 RejectReplanProposalInput {
                     proposal_id: "prop_1".into(),
                     review_note: "unauthorized".into(),
@@ -889,10 +893,10 @@ mod tests {
             DomainError::Forbidden(_)
         ));
 
-        // Authorized planner Alice rejects proposal
+        // Authorized planner (including cross-task planner Eve) can reject proposals
         let rej = svc
             .reject_replan_proposal(
-                &alice,
+                &outsider,
                 RejectReplanProposalInput {
                     proposal_id: "prop_1".into(),
                     review_note: "lemma 2 is false".into(),

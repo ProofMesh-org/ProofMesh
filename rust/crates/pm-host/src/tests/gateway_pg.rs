@@ -66,7 +66,8 @@ async fn check_gateway(config: HostConfig, fixture_config: PgPoolConfig) {
     let report = format!("{base}/api/admin/goldbach/report");
     for (token, status) in [
         ("gateway-admin", StatusCode::OK),
-        ("gateway-owner", StatusCode::FORBIDDEN),
+        ("gateway-owner", StatusCode::OK),
+        ("gateway-reader", StatusCode::FORBIDDEN),
     ] {
         let response = client
             .post(&report)

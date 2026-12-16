@@ -81,25 +81,32 @@ impl McpProverRepository for PgRepositories {
         let value = match operation {
             "list_global_notices" => {
                 let after = args.get("after_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let rows = sqlx::query("SELECT id, body, level, action, task_id, starts_at, expires_at, deadline FROM global_notices WHERE id > $1 AND audience='agent' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2) ORDER BY id ASC LIMIT 100")
-                    .bind(after).bind(now).fetch_all(&mut *tx).await?;
-                let mut notices = Vec::with_capacity(rows.len());
-                for row in rows {
-                    notices.push(serde_json::json!({
-                        "id": row.try_get::<i64, _>("id")?, "body": row.try_get::<String, _>("body")?,
-                        "level": row.try_get::<String, _>("level")?, "action": row.try_get::<String, _>("action")?,
-                        "task_id": row.try_get::<Option<String>, _>("task_id")?, "starts_at": row.try_get::<f64, _>("starts_at")?,
-                        "expires_at": row.try_get::<Option<f64>, _>("expires_at")?, "deadline": row.try_get::<Option<f64>, _>("deadline")?
-                    }));
-                }
-                serde_json::json!({"notices": notices, "next_cursor": notices.last().and_then(|n| n.get("id")).cloned().unwrap_or(serde_json::json!(after))})
+                let query = NoticeFeedQuery {
+                    audience: "agent".into(),
+                    after_id: after,
+                    latest: false,
+                    public_only: false,
+                    unread_only: args
+                        .get("unread")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    member: (!actor.is_empty()).then(|| actor.to_owned()),
+                };
+                let (rows, schedule) = cluster::notice_page(&mut tx, now, &query).await?;
+                let cursor = rows.last().map_or(after, |row| row.id);
+                let notices: Vec<_> = rows.iter().map(|n| serde_json::json!({
+                    "id": n.id, "body": n.body, "level": n.level, "action": n.action,
+                    "task_id": n.task_id, "starts_at": n.starts_at, "expires_at": n.expires_at,
+                    "deadline": n.deadline
+                })).collect();
+                serde_json::json!({"notices": notices, "next_cursor": cursor, "schedule": schedule})
             }
             "acknowledge_global_notice" => {
                 let id = args
                     .get("notice_id")
                     .and_then(|v| v.as_i64())
                     .ok_or_else(|| DataError::Query("notice_id must be an integer".into()))?;
-                let result = sqlx::query("UPDATE global_receipts SET acknowledged_at=$1 WHERE notice_id=$2 AND member=$3")
+                let result = sqlx::query("UPDATE global_receipts SET acknowledged_at=COALESCE(acknowledged_at,$1) WHERE notice_id=$2 AND member=$3")
                     .bind(now).bind(id).bind(actor).execute(&mut *tx).await?;
                 if result.rows_affected() == 0 {
                     return Err(DataError::Conflict(
@@ -346,9 +353,15 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
 
 /// Read-only repository boundary for Phase 4 MCP read tools (`get_task_overview`,
 /// `get_allowed_import_signatures`, `search_task_imports`, `search_toolkit_catalog`,
-/// `search_verified_lemmas`).
+/// `search_verified_lemmas`, `list_failure_history`).
 #[async_trait]
 pub trait McpReadRepository: Send + Sync {
+    async fn list_failure_history(
+        &self,
+        query: &ListFailureHistoryQuery,
+        now: f64,
+    ) -> Result<FailureHistoryPage, DataError>;
+
     /// Fetch frozen import scope for a single task (read-only).
     async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError>;
 
@@ -510,6 +523,14 @@ impl NodeWriteRepository for PgRepositories {
 
 #[async_trait]
 impl McpReadRepository for PgRepositories {
+    async fn list_failure_history(
+        &self,
+        query: &ListFailureHistoryQuery,
+        now: f64,
+    ) -> Result<FailureHistoryPage, DataError> {
+        overview::list_failure_history(self, query, now).await
+    }
+
     async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError> {
         overview::get_task_scope(self, task_id).await
     }

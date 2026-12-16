@@ -52,6 +52,8 @@ def request(url, path, token=None, body=None):
 
 
 def exercise(url, token, db, proxy, author):
+    from proofmesh import broadcasts
+
     def rpc(method, **params):
         message = dict(jsonrpc="2.0", id=1, method=method, params=params)
         if proxy is None:
@@ -82,8 +84,20 @@ def exercise(url, token, db, proxy, author):
                    ('formal','L1','lean','example : True := by trivial',?,999,'AUTHORITATIVE',NULL)""",
                      (time.time(), time.time()))
     print("Host accepted L1 and L1_MATHLIB", flush=True)
-    rpc("initialize")
-    tools = {tool["name"] for tool in rpc("tools/list")["tools"]}
+    # A reconnecting Agent can acknowledge its first delivery without polling.
+    with db.transaction() as conn:
+        notice = broadcasts.publish(conn, "host", "maintenance", "Maintenance notice")
+    for method in ("initialize", "tools/list"):
+        feed = rpc(method)["_meta"]["proofmesh/broadcasts"]
+        assert [row["id"] for row in feed["notices"]] == [notice["id"]]
+        assert "request_key" not in feed["notices"][0]
+    assert call("acknowledge_global_notice", notice_id=notice["id"]) == {"acknowledged": notice["id"]}
+    assert not call("list_global_notices", unread=True)["notices"]
+    history = call("list_global_notices", unread=False)
+    assert [row["id"] for row in history["notices"]] == [notice["id"]]
+    catalog = rpc("tools/list")
+    assert "proofmesh/broadcasts" not in catalog.get("_meta", {})
+    tools = {tool["name"] for tool in catalog["tools"]}
     assert {"claim_next_node", "verify_draft", "get_verification_job", "save_checkpoint"} <= tools
     print("MCP initialized via", "client.pyz stdio" if proxy else "HTTP", flush=True)
     claim = call("claim_next_node", agent_id=author, model_id="gpt-6.2-sol",
@@ -157,7 +171,9 @@ def exercise_registration(origin, db, service):
     join(web, "basic", ["trusted_verifier"], expected=403)
     join(web, "basic", ["planner"], expected=403)
     join(web, "basic", ["planner"], ordinary["code"], 403)
-    assert join(web, "basic", ["verifier"], advanced["code"]) == ["draft_verifier"]
+    # A first-time member gets both low-tier roles without consuming the planner invite.
+    initial = join(web, "basic", ["verifier"], advanced["code"])
+    assert set(initial) == {"draft_verifier", "prover"}
     join(other, "BASIC", ["planner"], advanced["code"], 409)
     join(web, "changed", ["prover"], expected=409)
     assert set(join(web, "basic", ["prover"])) == {"draft_verifier", "prover"}

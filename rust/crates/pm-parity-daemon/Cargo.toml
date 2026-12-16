@@ -1,0 +1,21 @@
+[package]
+name = "pm-parity-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "pm_parity_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pm-parity-daemon"
+path = "src/main.rs"
+
+[dependencies]
+pm-barrier-ledger.workspace = true
+pm-parity-lab = { path = "../pm-parity-lab" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

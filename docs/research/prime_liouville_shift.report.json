@@ -1,0 +1,69 @@
+{
+  "candidate_id": "goldbach-prime-liouville-shift-v1",
+  "candidate_sha256": "b6c946404723b18240bb377032768e28a029a279655195323b859c6a76a9584d",
+  "deduction": "No deduction from this shifted Liouville statistic to the frozen simultaneous-peak integral is known. It is an exploratory signed-input discriminator only. A proposed inequality must supply an explicit implication to the 19/10*N*|D|^2 bound before promotion.",
+  "method": "exact integer Liouville sieve; log-weighted primes; matched-mass 1+lambda control",
+  "missing_inputs": [
+    "A theorem relating this signed shift statistic to the simultaneous-peak integral with explicit constants",
+    "Uniform asymptotic or effective error control for all sufficiently large even N",
+    "Lean-checked implication to the frozen node and verified analytic input"
+  ],
+  "node_version": 1,
+  "proof_status": "numerical",
+  "quantifiers_tested": "only listed finite even N; no uniform or asymptotic inference",
+  "required_saving": "The frozen node requires an unconditional minor-arc integral <= 1.9 N |D|^2, uniformly for all sufficiently large even N, with both positive-part peak factors and the exact A,C thresholds retained.",
+  "rows": [
+    {
+      "N": 1000,
+      "control_support_count": 232,
+      "normalization": "both signed sums divided by their own total weight on odd 3<=p<N",
+      "nu_plus_mass": 464.0,
+      "nu_plus_scale_to_prime_mass": 2.0593795645247823,
+      "nu_plus_signed_mean": 0.008620689655172414,
+      "prime_count": 167,
+      "prime_log_mass": 955.552117939499,
+      "prime_signed_mean": -0.10886370943036587,
+      "separation": -0.11748439908553829
+    },
+    {
+      "N": 10000,
+      "control_support_count": 2429,
+      "normalization": "both signed sums divided by their own total weight on odd 3<=p<N",
+      "nu_plus_mass": 4858.0,
+      "nu_plus_scale_to_prime_mass": 2.036907828731252,
+      "nu_plus_signed_mean": -0.08357348703170028,
+      "prime_count": 1228,
+      "prime_log_mass": 9895.298231976421,
+      "prime_signed_mean": 0.022062482083249527,
+      "separation": 0.10563596911494981
+    },
+    {
+      "N": 100000,
+      "control_support_count": 24811,
+      "normalization": "both signed sums divided by their own total weight on odd 3<=p<N",
+      "nu_plus_mass": 49622.0,
+      "nu_plus_scale_to_prime_mass": 2.0088810632669376,
+      "nu_plus_signed_mean": -0.009390995929224941,
+      "prime_count": 9591,
+      "prime_log_mass": 99684.69612143197,
+      "prime_signed_mean": -0.004817107842088563,
+      "separation": 0.004573888087136378
+    },
+    {
+      "N": 1000000,
+      "control_support_count": 249541,
+      "normalization": "both signed sums divided by their own total weight on odd 3<=p<N",
+      "nu_plus_mass": 499082.0,
+      "nu_plus_scale_to_prime_mass": 2.0006401390522037,
+      "nu_plus_signed_mean": -0.0032259227942502433,
+      "prime_count": 78497,
+      "prime_log_mass": 998483.4818784519,
+      "prime_signed_mean": -0.003215052814866741,
+      "separation": 1.0869979383502405e-05
+    }
+  ],
+  "schema_version": 1,
+  "statement": "For even N, test the signed mean (sum_{3<=p<N, p prime} log(p) lambda(N-p))/(sum_{3<=p<N, p prime} log(p)) against the matched-mass control nu_+(p)=1+lambda(p) on odd 3<=p<N.",
+  "target_node": "short2_simultaneous_peaks",
+  "target_task": "L-goldbach-blue-linnik-short-two-power-variance"
+}

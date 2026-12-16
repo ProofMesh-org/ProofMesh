@@ -23,6 +23,7 @@ fn test_dsn() -> Option<String> {
 
 fn candidate(task_id: &str, status_class: &str) -> PatrolCandidateRecord {
     PatrolCandidateRecord {
+        has_merged_source: false,
         task_id: task_id.into(),
         node_id: String::new(),
         status_class: status_class.into(),

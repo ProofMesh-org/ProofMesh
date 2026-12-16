@@ -149,6 +149,8 @@ local run cannot collide with a deployed instance.
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | Public dashboard; `false` makes `/api/runtime`, `/api/cluster/live`, `/api/models/tiers` and `/api/site-notices` require credentials. `/api/health` always requires credentials |
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | Reported by `/api/runtime`; enables GitHub sign-in and makes static tokens optional |
 | `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | Enforce the legacy-login allow-list for static and database tokens; GitHub sessions are exempt |
+| `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | Sweep expired leases on a timer. Queue notifications only wake waiting claim requests. |
+| `PROOFMESH_RUST_QUEUE_POLL_MS` | `1000` | Fallback wake interval while LISTEN is active. With a single pool connection the Host skips LISTEN and uses timed claim polling. |
 | `PROOFMESH_RUST_PG_SCHEMA` / `PROOFMESH_RUST_PG_MAX_CONNECTIONS` / `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | — / `8` / — | PostgreSQL pool tuning; `0` keeps the server default statement timeout |
 | `PROOFMESH_RUST_METACOGNITION` / `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | Reported by `/api/runtime` |
 

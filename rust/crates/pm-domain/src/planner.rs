@@ -139,28 +139,14 @@ pub struct NodeOwnershipRecord {
 /// Mirror `service.py::assert_can_manage_task`.
 pub fn check_can_manage_task(
     actor: &PlannerActor,
-    owner_planner: Option<&str>,
-    co_planners: &[String],
-    change_members: bool,
+    _owner_planner: Option<&str>,
+    _co_planners: &[String],
+    _change_members: bool,
 ) -> Result<(), DomainError> {
-    if actor.role == "admin" || (actor.role == "planner" && actor.member_id.is_none()) {
+    if matches!(actor.role.as_str(), "admin" | "planner") {
         return Ok(());
     }
-    if actor.role == "planner" {
-        if let Some(member) = actor.member_id.as_deref() {
-            if owner_planner == Some(member) {
-                return Ok(());
-            }
-            if !change_members
-                && (owner_planner.is_none() || co_planners.iter().any(|co| co == member))
-            {
-                return Ok(());
-            }
-        }
-    }
-    Err(DomainError::Forbidden(
-        "task belongs to another planner".into(),
-    ))
+    Err(DomainError::Forbidden("planner role required".into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -480,7 +466,7 @@ pub fn is_goldbach_gap_id(task_id: &str) -> bool {
         })
 }
 
-/// Deduplicate and normalize task tags, applying optional admin-only `catalogue_paused`.
+/// Deduplicate and normalize task tags, applying optional planner/admin `catalogue_paused`.
 pub fn compute_updated_task_tags(
     actor_role: &str,
     task_id: &str,
@@ -490,9 +476,9 @@ pub fn compute_updated_task_tags(
 ) -> Result<Vec<String>, DomainError> {
     let mut paused = current_tags.iter().any(|t| t == CATALOGUE_PAUSE_TAG);
     if let Some(flag) = catalogue_paused {
-        if actor_role != "admin" {
+        if !matches!(actor_role, "planner" | "admin") {
             return Err(DomainError::Forbidden(
-                "catalogue policy requires an admin".into(),
+                "catalogue policy requires a planner or admin".into(),
             ));
         }
         if !is_goldbach_gap_id(task_id) {
@@ -545,17 +531,25 @@ mod tests {
             member_id: Some("bob".into()),
         };
         assert!(check_can_manage_task(&co, Some("alice"), &["bob".into()], false).is_ok());
-        assert!(matches!(
-            check_can_manage_task(&co, Some("alice"), &["bob".into()], true),
-            Err(DomainError::Forbidden(_))
-        ));
+        assert!(check_can_manage_task(&co, Some("alice"), &["bob".into()], true).is_ok());
 
-        let outsider = PlannerActor {
+        let other_planner = PlannerActor {
             role: "planner".into(),
             member_id: Some("eve".into()),
         };
+        assert!(
+            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], false).is_ok()
+        );
+        assert!(
+            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], true).is_ok()
+        );
+
+        let prover = PlannerActor {
+            role: "prover".into(),
+            member_id: Some("charlie".into()),
+        };
         assert!(matches!(
-            check_can_manage_task(&outsider, Some("alice"), &["bob".into()], false),
+            check_can_manage_task(&prover, Some("alice"), &["bob".into()], false),
             Err(DomainError::Forbidden(_))
         ));
     }

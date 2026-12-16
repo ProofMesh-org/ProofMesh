@@ -37,6 +37,25 @@ pub struct ClaimNodeRequest {
     pub lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     pub now: f64,
+    /// Planner/Admin override: atomically take over an active lease in the same transaction.
+    #[serde(default)]
+    pub force_takeover: bool,
+    /// Planner/Admin privilege: bypass dispatch pause/schedule gates, schedule expiry caps,
+    /// and the short initial-activity reclaim deadline.
+    #[serde(default)]
+    pub planner_override: bool,
+    /// Minimum tiers allowed for a targeted claim. An empty list preserves
+    /// legacy repository callers; native Prover requests always supply a list.
+    #[serde(default)]
+    pub allowed_tiers: Vec<String>,
+}
+
+impl ClaimNodeRequest {
+    pub fn permits_minimum(&self, minimum: Option<&str>) -> bool {
+        self.planner_override
+            || self.allowed_tiers.is_empty()
+            || minimum.is_none_or(|m| self.allowed_tiers.iter().any(|tier| tier == m))
+    }
 }
 
 /// Request to claim the next ranked eligible open node via `FOR UPDATE SKIP LOCKED`.
@@ -64,6 +83,9 @@ pub struct RenewLeaseRequest {
     pub lease_epoch: Option<i32>,
     pub lease_ttl_seconds: f64,
     pub now: f64,
+    /// Planner/Admin privilege: bypass schedule expiry caps and initial-activity clamping.
+    #[serde(default)]
+    pub planner_override: bool,
 }
 
 /// Projection returned by `renew_lease` and `get_lease_status`.
@@ -416,6 +438,7 @@ pub struct SearchVerifiedLemmasQuery {
     pub task_id: Option<String>,
     pub tag: Option<String>,
     pub only_merged: bool,
+    pub include_proof: bool,
     pub limit: usize,
 }
 
@@ -521,7 +544,7 @@ pub struct OverviewProposalRecord {
     pub seq: i64,
 }
 
-/// Current-version negative_cache row used by `get_task_overview`.
+/// Retained negative_cache row. Overview reads restrict this to the current version.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverviewNegativeCacheRecord {
     pub id: i64,
@@ -538,6 +561,32 @@ pub struct OverviewNegativeCacheRecord {
     pub compiler_fact: String,
     pub compiler_digest: String,
     pub count_counterexample: Option<String>,
+}
+
+/// Exact filters for a descending page of retained failure evidence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListFailureHistoryQuery {
+    pub task_id: String,
+    pub node_id: Option<String>,
+    pub version: Option<i64>,
+    pub failure_class: Option<String>,
+    pub strategy_fingerprint: Option<String>,
+    pub before_id: Option<i64>,
+    pub limit: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureHistoryEntry {
+    pub record: OverviewNegativeCacheRecord,
+    pub current_version: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureHistoryPage {
+    /// At most limit + 1 rows, including a lookahead for the next page.
+    pub entries: Vec<FailureHistoryEntry>,
+    /// Existing Rust summary for open nodes, independent of historical pagination.
+    pub failures: Vec<crate::TaskFailureClassRecord>,
 }
 
 /// Read-only task overview bundle returned by `McpReadRepository::get_task_overview_bundle`.

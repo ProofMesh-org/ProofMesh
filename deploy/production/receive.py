@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -11,13 +12,16 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 BASE = Path("/opt/proofmesh/production")
 PUBLIC = "https://proofmesh.goldbach.tech"
+SMOKE_TOKEN = Path("/etc/proofmesh-smoke/prover.token")
 SHA = re.compile("[a-f0-9]{40}")
 MAX_RELEASE_BYTES = 512 * 1024**2
 RESERVE_BYTES = 4 * 1024**3
+CLIENT_FILES = ("client-bundle.json", "client.pyz", "client.pyz.sha256", "install.sh", "install.ps1")
 
 
 def require_space(directory, additional=0):
@@ -50,7 +54,7 @@ def unpack(stream, dest):
             if not item.isfile() or item.size < 0 or remaining < 0:
                 raise ValueError("invalid release entry or size")
             if name.parts[0] not in {"web", "client", "worker"} and str(name) not in {
-                "bin/pm-host", "release.json", "manifest.json"
+                "bin/pm-host", "bin/pm-host.sha256", "release.json", "manifest.json"
             }:
                 raise ValueError("unexpected release entry")
             require_space(dest, item.size)
@@ -127,11 +131,72 @@ def switch(link, target):
     os.replace(pending, link)
 
 
-def fetch(url):
-    with urlopen(url, timeout=5) as response:
+def fetch(url, *, timeout=5):
+    with urlopen(url, timeout=timeout) as response:
         if response.url != url:
             raise ValueError("unexpected redirect")
         return response.read()
+
+
+def check_github(origin):
+    # /api/github/join can answer even when the browser login service is missing.
+    registration = json.loads(fetch(origin + "/api/github/join"))
+    session = json.loads(fetch(origin + "/auth/github/session"))
+    if (not isinstance(registration, dict) or not isinstance(registration.get("open_registration"), bool)
+            or session != {"login": None, "bound": False}):
+        raise RuntimeError("unexpected GitHub registration or anonymous session")
+
+    # Inspect the redirect without following it or logging the temporary state.
+    host = urlsplit(origin)
+    connection = http.client.HTTPSConnection if host.scheme == "https" else http.client.HTTPConnection
+    client = connection(host.netloc, timeout=5)
+    try:
+        client.request("GET", "/auth/github/callback")
+        with client.getresponse() as response:
+            response.read()
+            if response.status != 403:
+                raise RuntimeError("GitHub callback did not reject missing state")
+        client.request("GET", "/auth/github/start")
+        with client.getresponse() as response:
+            location = urlsplit(response.getheader("Location", ""))
+            params = parse_qs(location.query)
+            cookie = response.getheader("Set-Cookie", "").split(";", 1)[0]
+            if (response.status != 302 or location.scheme != "https" or location.netloc != "github.com"
+                    or location.path != "/login/oauth/authorize"
+                    or params.get("redirect_uri") != [PUBLIC + "/auth/github/callback"]
+                    or not params.get("client_id") or not params.get("state")
+                    or cookie != "__Host-proofmesh_state=" + params["state"][0]
+                    or params.get("code_challenge_method") != ["S256"] or not params.get("code_challenge")):
+                raise RuntimeError("invalid GitHub authorization redirect")
+    finally:
+        client.close()
+
+
+def check_client_files(prefix, directory):
+    for name in CLIENT_FILES:
+        route = prefix + "/" + name
+        expected = (directory / name).read_bytes()
+        if not prefix and name in ("install.sh", "install.ps1"):
+            # The compatibility Host renders the request origin into the v2 templates.
+            expected = expected.replace(b"__ORIGIN__", PUBLIC.encode())
+        if fetch(PUBLIC + route) != expected:
+            raise RuntimeError(f"production content mismatch at {route}")
+
+
+def check_legacy_client():
+    # v2 upgrade --url replaces the active profile in place, including its MCP entrypoint.
+    legacy = BASE / "legacy-client"
+    if not read(legacy / "client-bundle.json")["client_version"].startswith("2."):
+        raise RuntimeError("expected the v2 profile update channel")
+    check_client_files("", legacy)
+
+
+def check_smoke_identity():
+    # A missing file or a non-traversable parent must stop the release before restart.
+    if not SMOKE_TOKEN.is_file() or not SMOKE_TOKEN.stat().st_size or SMOKE_TOKEN.stat().st_mode & 0o077:
+        raise RuntimeError("missing or insecure production smoke token")
+    subprocess.run(["runuser", "-u", "proofmesh-smoke", "--", "/usr/bin/test", "-r", SMOKE_TOKEN],
+                   cwd="/", check=True)
 
 
 def check_mcp(target):
@@ -142,7 +207,7 @@ def check_mcp(target):
     proxy = subprocess.run(
         ["runuser", "-u", "proofmesh-smoke", "--", "/usr/bin/python3", "-I",
          target / "client/client.pyz", "mcp", "--url", PUBLIC + "/mcp",
-         "--token-file", "/etc/proofmesh/production-smoke.token"],
+         "--token-file", SMOKE_TOKEN],
         cwd="/", env={"PATH": "/usr/bin:/usr/sbin"}, text=True, capture_output=True,
         input="".join(json.dumps(message) + "\n" for message in messages), timeout=30, check=True,
     )
@@ -151,6 +216,16 @@ def check_mcp(target):
     tools = {tool["name"] for tool in results.get(2, {}).get("tools", [])}
     if 1 not in results or not {"claim_next_node", "verify_draft", "get_verification_job"} <= tools:
         raise RuntimeError("public MCP did not expose the participant contract")
+
+
+def check_cluster(origin):
+    url = origin + "/api/cluster/live?public=1"
+    try:
+        body = fetch(url, timeout=30)
+    except TimeoutError:
+        # A cold snapshot can exceed the short deadline used for static files.
+        body = fetch(url, timeout=30)
+    json.loads(body)
 
 
 def verify(component, target):
@@ -165,16 +240,17 @@ def verify(component, target):
             runtime = json.loads(fetch(origin + "/api/runtime"))
             if runtime["version"] != read(target / "release.json")["version"]:
                 raise RuntimeError("wrong runtime version")
-            json.loads(fetch(origin + "/api/cluster/live?public=1"))
-        # Device registration capability, without creating accounts or leases.
-        json.loads(fetch(PUBLIC + "/api/github/join"))
+            check_cluster(origin)
+            if runtime.get("github_login") is not True:
+                raise RuntimeError("GitHub login not advertised")
+        check_legacy_client()
         check_mcp(target)
+        check_github(PUBLIC)
     else:
-        for route, file in [("/", "web/index.html"), ("/client-bundle.json", "client/client-bundle.json"),
-                            ("/install.sh", "client/install.sh"), ("/install.ps1", "client/install.ps1"),
-                            ("/client.pyz", "client/client.pyz")]:
-            if fetch(PUBLIC + route) != (target / file).read_bytes():
-                raise RuntimeError(f"production content mismatch at {route}")
+        if fetch(PUBLIC + "/") != (target / "web/index.html").read_bytes():
+            raise RuntimeError("production content mismatch at /")
+        check_client_files("/client/v3", target / "client")
+        check_legacy_client()
 
 
 def activate(component, target):
@@ -192,7 +268,7 @@ def activate(component, target):
             try:
                 verify(component, target)
                 return
-            except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
                 if attempt == 9:
                     raise
                 time.sleep(2)
@@ -261,6 +337,7 @@ def receive(command, stream):
                 raise RuntimeError("different files for existing release")
         # A failed schema check or incomplete backup must not leave a new release.
         if current != sha:
+            check_smoke_identity()
             preflight(stage)
             require_space(target.parent)
         if not target.exists():

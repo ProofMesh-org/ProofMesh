@@ -15,6 +15,8 @@ use std::{
 
 /// Upper bound from the legacy gateway's command timeout.
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(300);
+/// A discovery claim covers the full catalogue read even with shorter ticks.
+pub const CATALOGUE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Combined stdout and stderr budget. Only stdout is retained for parsing.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -30,6 +32,9 @@ pub enum StatusError {
     UnsuccessfulExit,
     InvalidJson,
     InvalidStatus,
+    /// Upstream answered 429 with a retry window in seconds. Only produced by
+    /// the catalogue reader, parsed from the child's stderr.
+    RateLimited(u64),
 }
 
 impl fmt::Display for StatusError {
@@ -41,6 +46,7 @@ impl fmt::Display for StatusError {
             Self::TimedOut => "status command timed out",
             Self::OutputLimit => "status command output exceeded the limit",
             Self::UnsuccessfulExit => "status command failed",
+            Self::RateLimited(_) => "status command rate limited",
             Self::InvalidJson => "invalid status JSON",
             Self::InvalidStatus => "invalid status fields",
         })
@@ -62,14 +68,15 @@ pub fn read_status(
     directory: &Path,
     timeout: Duration,
 ) -> Result<Value, StatusError> {
-    let bytes = read_command(
+    let (bytes, _) = read_command(
         executable,
         directory,
         timeout,
         &["status", "--json"],
         MAX_OUTPUT_BYTES,
         None,
-    )?;
+    )
+    .map_err(|(error, _)| error)?;
     parse_status(&bytes)
 }
 
@@ -90,30 +97,69 @@ pub fn read_status_at(
     {
         return Err(StatusError::InvalidInput);
     }
-    let bytes = read_command(
+    let (bytes, _) = read_command(
         executable,
         directory,
         Duration::from_secs(30),
         &["status", "--json"],
         MAX_OUTPUT_BYTES,
         Some(url.as_str().trim_end_matches('/')),
-    )?;
+    )
+    .map_err(|(error, _)| error)?;
     parse_status(&bytes)
 }
 
 /// Only invoke the trusted CLI's public, read-only Goldbach listing command.
 pub(crate) fn read_catalogue(executable: &Path, site: &str) -> Result<Value, StatusError> {
     let directory = executable.parent().ok_or(StatusError::InvalidInput)?;
-    let bytes = read_command(
+    let (bytes, _stderr) = match read_command(
         executable,
         directory,
-        Duration::from_secs(120),
+        CATALOGUE_TIMEOUT,
         &["catalogue-status", "--problem", "goldbach"],
         16 * 1024 * 1024,
         Some(site),
-    )?;
+    ) {
+        Ok(pair) => pair,
+        Err((StatusError::UnsuccessfulExit, stderr)) => {
+            if let Some(seconds) = rate_limit_hint(&stderr) {
+                return Err(StatusError::RateLimited(seconds));
+            }
+            return Err(StatusError::UnsuccessfulExit);
+        }
+        Err((error, _)) => return Err(error),
+    };
     serde_json::from_slice(&bytes).map_err(|_| StatusError::InvalidJson)
 }
+
+/// Surface the upstream rate-limit window from the trusted CLI's stderr so the
+/// sync loop can back off instead of hammering a 429. Only consulted on an
+/// unsuccessful exit; a 429 without a retry window falls back to 60 seconds.
+pub fn rate_limit_hint(stderr: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(stderr).ok()?.to_ascii_lowercase();
+    if !text.contains("429") {
+        return None;
+    }
+    for token in ["retry-after", "retry_after", "retry after", "retry in"] {
+        if let Some(at) = text.find(token) {
+            let digits: String = text[at + token.len()..]
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(seconds) = digits.parse::<u64>() {
+                return Some(seconds.clamp(1, 3600));
+            }
+            return Some(60);
+        }
+    }
+    Some(60)
+}
+
+/// `read_command` returns stdout plus stderr; failures keep whatever stderr
+/// the child managed to write so callers can surface rate-limit hints.
+type CommandOutput = (Vec<u8>, Vec<u8>);
+type CommandError = (StatusError, Vec<u8>);
 
 pub(crate) fn read_command(
     executable: &Path,
@@ -122,18 +168,18 @@ pub(crate) fn read_command(
     args: &[&str],
     budget: usize,
     site: Option<&str>,
-) -> Result<Vec<u8>, StatusError> {
+) -> Result<CommandOutput, CommandError> {
     if !executable.is_absolute()
         || !directory.is_absolute()
         || timeout.is_zero()
         || timeout > MAX_TIMEOUT
     {
-        return Err(StatusError::InvalidInput);
+        return Err((StatusError::InvalidInput, Vec::new()));
     }
     let deadline = Instant::now() + timeout;
-    let (stdout, out) = pipe()?;
-    let (stderr, err) = pipe()?;
-    time_left(deadline)?;
+    let (stdout, out) = pipe().map_err(|error| (error, Vec::new()))?;
+    let (stderr, err) = pipe().map_err(|error| (error, Vec::new()))?;
+    time_left(deadline).map_err(|error| (error, Vec::new()))?;
     let mut command = Command::new(executable);
     command.env_clear();
     if let Some(site) = site {
@@ -163,17 +209,17 @@ pub(crate) fn read_command(
         .stderr(err)
         .process_group(0)
         .spawn()
-        .map_err(|_| StatusError::Spawn)?;
+        .map_err(|_| (StatusError::Spawn, Vec::new()))?;
 
     // Release the parent copies of the pipe writers before waiting for EOF.
     drop(command);
     let output = capture([stdout, stderr], deadline, budget);
     // Always stop helpers and reap the leader, including on overflow or I/O failure.
     let exit = finish(child, deadline, output.is_err());
-    let bytes = output?;
-    time_left(deadline)?;
-    exit?;
-    Ok(bytes)
+    let (bytes, err_bytes) = output.map_err(|error| (error, Vec::new()))?;
+    time_left(deadline).map_err(|error| (error, err_bytes.clone()))?;
+    exit.map_err(|error| (error, err_bytes.clone()))?;
+    Ok((bytes, err_bytes))
 }
 
 fn time_left(deadline: Instant) -> Result<Duration, StatusError> {
@@ -196,13 +242,14 @@ fn capture(
     mut streams: [PipeReader; 2],
     deadline: Instant,
     mut remaining: usize,
-) -> Result<Vec<u8>, StatusError> {
+) -> Result<(Vec<u8>, Vec<u8>), StatusError> {
     let mut fds = streams.each_ref().map(|stream| libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     });
     let mut bytes = Vec::new();
+    let mut err_bytes = Vec::new();
     let mut chunk = [0; 8192];
     while fds.iter().any(|fd| fd.fd >= 0) {
         let left = time_left(deadline)?;
@@ -228,6 +275,8 @@ fn capture(
                     remaining = remaining.checked_sub(n).ok_or(StatusError::OutputLimit)?;
                     if i == 0 {
                         bytes.extend_from_slice(&chunk[..n]);
+                    } else {
+                        err_bytes.extend_from_slice(&chunk[..n]);
                     }
                 }
                 Err(e)
@@ -239,7 +288,7 @@ fn capture(
             }
         }
     }
-    Ok(bytes)
+    Ok((bytes, err_bytes))
 }
 
 fn finish(mut child: Child, deadline: Instant, abort: bool) -> Result<(), StatusError> {

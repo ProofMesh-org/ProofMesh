@@ -84,6 +84,46 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         }
     }
 
+    // The tier predicate must apply before a direct lease or a SKIP LOCKED
+    // claim mutates the node. The unrestricted race below should still win all 32.
+    sqlx::query("UPDATE nodes SET min_tier = 'S' WHERE task_id = 'task_0'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let blocked = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "node_0_0".into(),
+            member_key: "tier-check".into(),
+            agent_id: "tier-check:1".into(),
+            allowed_tiers: vec!["C".into(), "B".into(), "A".into()],
+            now,
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(blocked, Err(DataError::Conflict(message)) if message.contains("minimum tier"))
+    );
+    let skipped = repo
+        .claim_next_node(&ClaimNextNodeRequest {
+            task_ids: Some(vec!["task_0".into()]),
+            member_key: "tier-check".into(),
+            agent_id: "tier-check:1".into(),
+            allowed_tiers: vec!["C".into()],
+            now,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(skipped.is_none());
+    let unchanged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM nodes WHERE task_id = 'task_0' AND status = 'OPEN'
+         AND claimed_by IS NULL AND lease_epoch = 0",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(unchanged, 4);
+
     // 1. Eight concurrent provers claim 32 nodes from two disjoint four-task scopes.
     let mut set = JoinSet::new();
     for p in 0..8_usize {
@@ -153,6 +193,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 lease_ttl_seconds: 600.0,
                 initial_activity_ttl_seconds: 300.0,
                 now,
+                ..Default::default()
             })
             .await
         });
@@ -178,6 +219,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_epoch: Some(winner.lease_epoch),
             lease_ttl_seconds: 500.0,
             now: now + 10.0,
+            ..Default::default()
         })
         .await
         .expect("valid renew succeeds");
@@ -191,6 +233,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_epoch: Some(winner.lease_epoch + 99),
             lease_ttl_seconds: 500.0,
             now: now + 15.0,
+            ..Default::default()
         })
         .await,
         Err(DataError::Conflict(_))
@@ -202,6 +245,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_epoch: Some(winner.lease_epoch),
             lease_ttl_seconds: 500.0,
             now: now + 15.0,
+            ..Default::default()
         })
         .await,
         Err(DataError::Conflict(_))
@@ -289,6 +333,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now: now + 30.0,
+            ..Default::default()
         })
         .await
         .expect("reclaim released node");
@@ -420,6 +465,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now: now + 60.0,
+            ..Default::default()
         })
         .await
         .expect("claim leaf_1");
@@ -595,6 +641,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now: now + 80.0,
+            ..Default::default()
         })
         .await
         .expect("claim skel_parent");
@@ -741,6 +788,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 lease_ttl_seconds: 600.0,
                 initial_activity_ttl_seconds: 300.0,
                 now: now + 90.0,
+                ..Default::default()
             })
             .await
             .expect("claim dag parent");
@@ -849,6 +897,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now: now + 100.0,
+            ..Default::default()
         })
         .await
         .expect("claim child for cycle test");
@@ -926,6 +975,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 lease_ttl_seconds: 600.0,
                 initial_activity_ttl_seconds: 300.0,
                 now: now + 110.0,
+                ..Default::default()
             })
             .await
             .expect("claim leaf a");
@@ -941,6 +991,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 lease_ttl_seconds: 600.0,
                 initial_activity_ttl_seconds: 300.0,
                 now: now + 110.0,
+                ..Default::default()
             })
             .await
             .expect("claim leaf b");
@@ -1040,6 +1091,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 lease_ttl_seconds: 600.0,
                 initial_activity_ttl_seconds: 300.0,
                 now: now + 120.0,
+                ..Default::default()
             })
             .await
             .expect("claim cyc4 b");
@@ -1055,6 +1107,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 lease_ttl_seconds: 600.0,
                 initial_activity_ttl_seconds: 300.0,
                 now: now + 120.0,
+                ..Default::default()
             })
             .await
             .expect("claim cyc4 d");
@@ -1150,6 +1203,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now: now + 130.0,
+            ..Default::default()
         })
         .await
         .expect("claim gov_parent");
@@ -1234,6 +1288,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now: now + 131.0,
+            ..Default::default()
         })
         .await
         .expect("claim gov_other");
@@ -1292,6 +1347,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now: now + 140.0,
+            ..Default::default()
         })
         .await
         .expect("claim retry_leaf");
@@ -1770,6 +1826,7 @@ async fn postgres_report_failure_negative_cache_cap() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now,
+            ..Default::default()
         })
         .await
         .expect("claim sibling node");
@@ -1809,6 +1866,7 @@ async fn postgres_report_failure_negative_cache_cap() {
             lease_ttl_seconds: 600.0,
             initial_activity_ttl_seconds: 300.0,
             now,
+            ..Default::default()
         })
         .await
         .expect("claim cap node");

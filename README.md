@@ -26,6 +26,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | [成员接入指南](docs/MEMBER_ONBOARDING.md) | 团队邀请、独立客户端与设备接入 |
 | [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
 | [红队审计](docs/RED_TEAM.md) | 确定性只读审查：冻结陈述一致性、拆题形状、依赖环、胶水覆盖与证明卫生 |
+| [Goldbach 奇偶研究测试台](docs/research/PARITY_HARNESS.md) | 可复现的素数与 Liouville 对照、Blue Linnik 叶子门槛记录、研究结果检索导出 |
 | [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`PROOFMESH_RUST_METACOGNITION=1`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
 | [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
 | [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界与 Phase 1–4、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |

@@ -89,6 +89,7 @@ fn upsert_one(
             current.status_class = candidate.status_class.clone();
             current.statement = candidate.statement.clone();
             current.merged_source = candidate.merged_source.clone();
+            current.has_merged_source = candidate.has_merged_source;
             current.merge_version = candidate.merge_version;
             current.depends_on = candidate.depends_on.clone();
             current.last_seen_at = current.last_seen_at.max(now);
@@ -180,6 +181,7 @@ mod tests {
             status_class: status_class.into(),
             statement: format!("stmt-{task_id}"),
             merged_source: None,
+            has_merged_source: false,
             merge_version: None,
             depends_on: Vec::new(),
             first_seen_at: 0.0,

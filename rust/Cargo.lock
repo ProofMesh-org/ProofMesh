@@ -31,15 +31,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
-name = "arbitrary"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
-dependencies = [
- "derive_arbitrary",
-]
-
-[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -292,17 +283,6 @@ dependencies = [
  "const-oid",
  "pem-rfc7468",
  "zeroize",
-]
-
-[[package]]
-name = "derive_arbitrary"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -1002,6 +982,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1145,8 +1137,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "pm-barrier-ledger"
+version = "3.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "pm-bench"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "pm-data"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "pm-domain",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "pm-domain"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "pm-executor"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "libc",
  "pm-domain",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "pm-host"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1214,8 +1214,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-parity-daemon"
+version = "3.1.0"
+dependencies = [
+ "pm-barrier-ledger",
+ "pm-parity-lab",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "pm-parity-lab"
+version = "3.1.0"
+dependencies = [
+ "pm-barrier-ledger",
+]
+
+[[package]]
 name = "pm-router"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1233,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "pm-schema-bundle"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "pm-domain",
  "serde",
@@ -1243,15 +1261,18 @@ dependencies = [
 
 [[package]]
 name = "pm-service"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "getrandom 0.2.17",
  "hex",
  "hmac",
+ "pm-barrier-ledger",
  "pm-data",
  "pm-domain",
+ "pm-parity-lab",
+ "pm-success-miner",
  "pm-worker",
  "regex-automata",
  "reqwest",
@@ -1265,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "pm-sqlite-import"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -1279,8 +1300,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-success-miner"
+version = "3.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "pm-tools"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -1301,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "pm-worker"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -2379,6 +2409,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "typed-path"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2882,14 +2918,15 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "4.6.1"
+version = "9.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caa8cd6af31c3b31c6631b8f483848b91589021b28fffe50adada48d4f4d2ed1"
+checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
 dependencies = [
- "arbitrary",
  "crc32fast",
  "indexmap",
  "memchr",
+ "nix",
+ "typed-path",
 ]
 
 [[package]]

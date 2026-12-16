@@ -1,0 +1,253 @@
+{
+  "candidate_id": "goldbach-reflection_mobius-v02",
+  "candidate_sha256": "eb3de9b8af44764e13f4cc71a9bb9e48a909b3c5baa7568f95fc7aeedd663498",
+  "deduction": "No proven implication from this finite statistic to the frozen simultaneous-peak integral.",
+  "missing_inputs": [
+    "Uniform analytic estimate with constants",
+    "Lean-checked implication to the frozen node"
+  ],
+  "probe_type": "reflection_mobius",
+  "proof_status": "numerical",
+  "required_saving": "Unconditional minor-arc integral <= 1.9 N |D|^2 for all sufficiently large even N.",
+  "residue_mod_6_groups": {
+    "0": {
+      "count": 3,
+      "mean": -0.015073150329228653,
+      "variance": 0.0001653936717333146
+    },
+    "2": {
+      "count": 1,
+      "mean": -0.008278868911219863,
+      "variance": 0.0
+    },
+    "4": {
+      "count": 4,
+      "mean": 0.003315451620256495,
+      "variance": 0.00011922898641861376
+    }
+  },
+  "rough_control_verdict": "negative_finding",
+  "roughness_exp": [
+    0.15,
+    0.25
+  ],
+  "rows": [
+    {
+      "N": 10000,
+      "detail": {
+        "prime_variance": 0.9995132468843263,
+        "residue_mod_6": 4,
+        "shift": 0
+      },
+      "global_nu_plus_mass": 4858.0,
+      "global_nu_plus_mean": -0.08357348703170028,
+      "prime_mass": 9895.298231976421,
+      "prime_mean": 0.022062482083249527,
+      "rough_controls": {
+        "0.15": {
+          "difference": 0.09349105351182095,
+          "mass": 3136.0,
+          "mean": -0.07142857142857142,
+          "z": 3
+        },
+        "0.25": {
+          "difference": 0.09260190117038646,
+          "mass": 1928.0,
+          "mean": -0.07053941908713693,
+          "z": 10
+        }
+      }
+    },
+    {
+      "N": 10002,
+      "detail": {
+        "prime_variance": 0.9988939460816932,
+        "residue_mod_6": 0,
+        "shift": 0
+      },
+      "global_nu_plus_mass": 4860.0,
+      "global_nu_plus_mean": -0.0024691358024691358,
+      "prime_mass": 9895.298231976421,
+      "prime_mean": -0.033257388927976875,
+      "rough_controls": {
+        "0.15": {
+          "difference": 0.029840125412367288,
+          "mass": 3138.0,
+          "mean": -0.06309751434034416,
+          "z": 3
+        },
+        "0.25": {
+          "difference": 0.019592352004665615,
+          "mass": 1930.0,
+          "mean": -0.05284974093264249,
+          "z": 10
+        }
+      }
+    },
+    {
+      "N": 100000,
+      "detail": {
+        "prime_variance": 0.9999767954720377,
+        "residue_mod_6": 4,
+        "shift": 0
+      },
+      "global_nu_plus_mass": 49622.0,
+      "global_nu_plus_mean": -0.009390995929224941,
+      "prime_mass": 99684.69612143197,
+      "prime_mean": -0.004817107842088563,
+      "rough_controls": {
+        "0.15": {
+          "difference": 0.001302653564681907,
+          "mass": 25818.0,
+          "mean": -0.00611976140677047,
+          "z": 5
+        },
+        "0.25": {
+          "difference": -0.003928895686270774,
+          "mass": 15762.0,
+          "mean": -0.0008882121558177896,
+          "z": 17
+        }
+      }
+    },
+    {
+      "N": 100002,
+      "detail": {
+        "prime_variance": 0.9999677373708696,
+        "residue_mod_6": 0,
+        "shift": 0
+      },
+      "global_nu_plus_mass": 49624.0,
+      "global_nu_plus_mean": -0.020554570369176205,
+      "prime_mass": 99684.69612143197,
+      "prime_mean": -0.005680020169887067,
+      "rough_controls": {
+        "0.15": {
+          "difference": 0.024374201363807742,
+          "mass": 25820.0,
+          "mean": -0.03005422153369481,
+          "z": 5
+        },
+        "0.25": {
+          "difference": 0.027437604497033374,
+          "mass": 15762.0,
+          "mean": -0.03311762466692044,
+          "z": 17
+        }
+      }
+    },
+    {
+      "N": 500000,
+      "detail": {
+        "prime_variance": 0.9999314603295508,
+        "residue_mod_6": 2,
+        "shift": 0
+      },
+      "global_nu_plus_mass": 249152.0,
+      "global_nu_plus_mean": -0.0014127921911122527,
+      "prime_mass": 499317.4266394541,
+      "prime_mean": -0.008278868911219863,
+      "rough_controls": {
+        "0.15": {
+          "difference": -0.009568221011789328,
+          "mass": 111684.0,
+          "mean": 0.001289352100569464,
+          "z": 7
+        },
+        "0.25": {
+          "difference": -0.006205018282331394,
+          "mass": 74258.0,
+          "mean": -0.00207385062888847,
+          "z": 26
+        }
+      }
+    },
+    {
+      "N": 500002,
+      "detail": {
+        "prime_variance": 0.9999994093847789,
+        "residue_mod_6": 4,
+        "shift": 0
+      },
+      "global_nu_plus_mass": 249154.0,
+      "global_nu_plus_mean": -0.003620250929144224,
+      "prime_mass": 499317.4266394541,
+      "prime_mean": -0.0007685149452682428,
+      "rough_controls": {
+        "0.15": {
+          "difference": -0.0013415603232991157,
+          "mass": 111684.0,
+          "mean": 0.0005730453780308728,
+          "z": 7
+        },
+        "0.25": {
+          "difference": -0.001926639322439726,
+          "mass": 74258.0,
+          "mean": 0.0011581243771714832,
+          "z": 26
+        }
+      }
+    },
+    {
+      "N": 999996,
+      "detail": {
+        "prime_variance": 0.9999605359496945,
+        "residue_mod_6": 0,
+        "shift": 0
+      },
+      "global_nu_plus_mass": 499080.0,
+      "global_nu_plus_mean": -0.000633165023643504,
+      "prime_mass": 998483.4818784519,
+      "prime_mean": -0.00628204188982202,
+      "rough_controls": {
+        "0.15": {
+          "difference": -0.004157465249497734,
+          "mass": 224986.0,
+          "mean": -0.0021245766403242866,
+          "z": 7
+        },
+        "0.25": {
+          "difference": -0.004824589401330123,
+          "mass": 138598.0,
+          "mean": -0.0014574524884918975,
+          "z": 31
+        }
+      }
+    },
+    {
+      "N": 1000000,
+      "detail": {
+        "prime_variance": 0.9999896634353976,
+        "residue_mod_6": 4,
+        "shift": 0
+      },
+      "global_nu_plus_mass": 499082.0,
+      "global_nu_plus_mean": -0.0032259227942502433,
+      "prime_mass": 998483.4818784519,
+      "prime_mean": -0.003215052814866741,
+      "rough_controls": {
+        "0.15": {
+          "difference": -0.0031261591849842583,
+          "mass": 224988.0,
+          "mean": -8.889362988248262e-05,
+          "z": 7
+        },
+        "0.25": {
+          "difference": -0.006822556422370348,
+          "mass": 138600.0,
+          "mean": 0.0036075036075036075,
+          "z": 31
+        }
+      }
+    }
+  ],
+  "schema_version": 2,
+  "scoring_rule": "requires roughness 0.15 and 0.25; last three decade bins have same-sign difference >5*sqrt(1/prime_count_floor+1/rough_count), counts>=100, loglog slope>-0.1; finite triage only",
+  "statement": "Finite reflection_mobius diagnostic against prime, global 1+lambda, and rough even-Omega composite controls.",
+  "target_node": "short2_simultaneous_peaks",
+  "target_task": "L-goldbach-blue-linnik-short-two-power-variance",
+  "trend_loglog_slope": {
+    "0.15": -6.829723416978594,
+    "0.25": -5.713928688931006
+  }
+}

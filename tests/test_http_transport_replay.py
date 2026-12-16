@@ -33,3 +33,117 @@ def test_disconnect_after_send_limits_replay(method, body, attempts):
     assert pooled.request.call_count == 1
     pooled.close.assert_called_once()
     assert fresh.request.call_count == attempts - 1
+
+
+def test_https_pool_keys_keep_the_exact_tls_context_alive():
+    import ssl
+    from proofmesh.http_transport import KeepAliveHTTPSHandler
+
+    pool = Mock()
+    pool.acquire.return_value = None
+    handler = KeepAliveHTTPSHandler(pool=pool)
+    first = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    second = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    for context in (first, first, second):
+        request = Request('https://fixture.invalid/jobs')
+        request.timeout = 1
+        connection = Mock()
+        connection.getresponse.side_effect = RemoteDisconnected('no reply')
+        with pytest.raises(URLError):
+            handler.do_open(Mock(return_value=connection), request, context=context)
+    keys = [entry.args[0] for entry in pool.acquire.call_args_list]
+    assert keys[0] == keys[1] and keys[0] != keys[2]
+    assert keys[0][-1] is first and keys[2][-1] is second
+
+
+def proxy_response(raw):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.response import addinfourl
+    from proofmesh.http_transport import _ProxyGzipHandler
+
+    headers = Message()
+    headers["Content-Encoding"] = "gzip"
+    headers["Content-Length"] = str(len(raw))
+    response = addinfourl(BytesIO(raw), headers, 'http://fixture.invalid/', 200)
+    return _ProxyGzipHandler().http_response(None, response), response
+
+
+def test_proxy_gzip_line_iteration_uses_one_buffer_across_members():
+    import gzip
+
+    prefix = b'a' * 50000
+    raw = gzip.compress(b"head\n" + prefix) + gzip.compress(b"b\n\nlast")
+    decoded, source = proxy_response(raw)
+    with decoded:
+        assert decoded.read(2) == b"he"
+        assert decoded.readline(0) == b""
+        assert decoded.readline() == b"ad\n"
+        assert decoded.readline(3) == b"aaa"
+        assert list(decoded) == [prefix[3:] + b"b\n", b"\n", b"last"]
+        assert decoded.readlines() == []
+        assert decoded.read() == b""
+        assert decoded.getcode() == 200
+        assert decoded.geturl() == 'http://fixture.invalid/'
+        assert "content-length" not in decoded.headers
+        assert "content-encoding" not in decoded.headers
+    assert decoded.closed and source.closed
+
+
+def test_proxy_gzip_iteration_reports_truncated_member_and_closes_source():
+    import gzip
+    from http.client import IncompleteRead
+
+    decoded, source = proxy_response(gzip.compress(b"complete\npartial")[:-4])
+    with decoded, pytest.raises(IncompleteRead):
+        list(decoded)
+    assert source.closed
+
+
+def test_stale_probe_keeps_idle_socket_when_select_cannot_address_it(monkeypatch):
+    import select
+    import socket
+    from types import SimpleNamespace
+    from proofmesh.http_transport import _socket_is_stale
+
+    if not hasattr(select, "poll"):
+        pytest.skip("poll not available")
+    left, right = socket.socketpair()
+    with left, right:
+        monkeypatch.setattr(select, "select", Mock(side_effect=ValueError("descriptor out of range")))
+        conn = SimpleNamespace(sock=left)
+        assert not _socket_is_stale(conn)
+        right.sendall(b'x')
+        assert _socket_is_stale(conn)
+        assert left.recv(1) == b'x'
+        right.close()
+        assert _socket_is_stale(conn)
+
+
+def test_socket_probe_without_poll_uses_nonblocking_select(monkeypatch):
+    import select
+    import socket
+    from types import SimpleNamespace
+    from proofmesh.http_transport import _socket_is_stale
+
+    monkeypatch.delattr(select, "poll", raising=False)
+    left, right = socket.socketpair()
+    with left, right:
+        conn = SimpleNamespace(sock=left)
+        assert not _socket_is_stale(conn)
+        right.sendall(b"data")
+        assert _socket_is_stale(conn)
+        assert left.recv(4) == b"data"
+    assert _socket_is_stale(conn)
+
+
+def test_proxy_gzip_context_close_discards_a_partially_read_response():
+    import gzip
+
+    decoded, source = proxy_response(gzip.compress(b"line\n" * 50000))
+    with decoded:
+        assert decoded.readline() == b"line\n"
+        assert not source.closed
+    assert source.closed
+    with pytest.raises(ValueError):
+        decoded.read(1)

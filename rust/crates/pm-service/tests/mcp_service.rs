@@ -42,35 +42,42 @@ fn tool_json(reply: &Value) -> Value {
 
 #[test]
 fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
-    assert_eq!(PROVER_TOOLS.len(), 27);
-    assert_eq!(PLANNER_TOOLS.len(), 21);
+    assert_eq!(PROVER_TOOLS.len(), 29);
+    assert!(PROVER_TOOLS.contains(&"search_success_cases"));
+    assert_eq!(PLANNER_TOOLS.len(), 22);
     assert_eq!(RESEARCH_TOOLS.len(), 10);
     assert_eq!(RESEARCH_PLANNER_TOOLS.len(), 5);
     assert_eq!(SCOPED_RESEARCH_TOOLS.len(), 8);
     assert_eq!(ADMIN_TOOLS.len(), 2);
 
     let prover = tools_for_role("prover", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(prover.len(), 27);
+    assert_eq!(prover.len(), 29);
+    assert!(prover.contains(&"search_success_cases"));
     assert!(prover.contains(&"search_verified_lemmas"));
+    assert!(prover.contains(&"check_route_barriers"));
+    assert!(!prover.contains(&"validate_parity_promotion"));
     assert!(!prover.contains(&"create_task"));
     assert!(!prover.contains(&"publish_global_notice"));
 
-    // Planner without allow_agent_approve_replan hides review_replan_proposal.
+    // Planner always has full mathematical & proposal adjudication tools regardless of flags.
     let planner = tools_for_role("planner", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(planner.len(), 27 + 21 - 1);
-    assert!(!planner.contains(&"review_replan_proposal"));
+    assert_eq!(planner.len(), 29 + 22);
+    assert!(planner.contains(&"review_replan_proposal"));
     assert!(planner.contains(&"create_task"));
+    assert!(planner.contains(&"check_route_barriers"));
+    assert!(planner.contains(&"validate_parity_promotion"));
 
-    // Planner with can_create_tasks=false hides create_task.
-    let planner_no_create = tools_for_role("planner", true, ExplorationDiscovery::Enabled, false);
-    assert!(!planner_no_create.contains(&"create_task"));
-    assert!(planner_no_create.contains(&"review_replan_proposal"));
-    assert!(planner_no_create.contains(&"delegate_exploration"));
+    // Planner keeps create_task and review_replan_proposal even when legacy flags are false.
+    let planner_all = tools_for_role("planner", true, ExplorationDiscovery::Enabled, false);
+    assert!(planner_all.contains(&"create_task"));
+    assert!(planner_all.contains(&"review_replan_proposal"));
+    assert!(planner_all.contains(&"delegate_exploration"));
 
     // Admin sees prover + planner + admin tools.
     let admin = tools_for_role("admin", true, ExplorationDiscovery::Disabled, true);
-    assert_eq!(admin.len(), 27 + 21 + 2);
+    assert_eq!(admin.len(), 29 + 22 + 2);
     assert!(admin.contains(&"publish_global_notice"));
+    assert!(admin.contains(&"validate_parity_promotion"));
 
     // Research session sees SCOPED_TOOLS (8) + get_decomposition_guide = 9.
     let scoped = tools_for_role(
@@ -126,7 +133,8 @@ fn cold_domains_always_route_to_python_fallback() {
         default_policy.route("submit_refinement"),
         McpToolRoute::FallbackPython
     );
-    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 45);
+    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 48);
+    assert!(DEFAULT_NATIVE_RUST_TOOLS.contains(&"search_success_cases"));
 }
 
 #[tokio::test]
@@ -2762,6 +2770,16 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
                 ..Default::default()
             },
         );
+        s.tasks.insert(
+            "L-goldbach-proved-kloosterman".into(),
+            MockProofTask {
+                task_id: "L-goldbach-proved-kloosterman".into(),
+                module_name: "Conjectures.Goldbach.ProvedKloosterman".into(),
+                status: "GOLDBACH_PROVED".into(),
+                tags: vec!["goldbach".into()],
+                ..Default::default()
+            },
+        );
         s.nodes.insert(
             "tool_weil_root".into(),
             MockProofNode {
@@ -2773,6 +2791,20 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
                 status: "VERIFIED".into(),
                 contributor: Some("alice".into()),
                 verified_body: Some("by exact stepanov_bombieri_bound".into()),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "gp_weil_root".into(),
+            MockProofNode {
+                node_id: "gp_weil_root".into(),
+                task_id: "L-goldbach-proved-kloosterman".into(),
+                parent_node_id: None,
+                statement: "∀ p : ℕ, kloostermanBound p ≤ 3 * Real.sqrt p".into(),
+                imports: vec!["Mathlib".into()],
+                status: "VERIFIED".into(),
+                contributor: Some("carol".into()),
+                verified_body: Some("by exact goldbach_proved_bound".into()),
                 ..Default::default()
             },
         );
@@ -2820,7 +2852,8 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
     let prover = McpSession::from_auth(auth_for("ada", "prover"));
     let now = 1_000.0;
 
-    // Cross-task search ranks tool-kit + MERGED root first, ignores OPEN & ARCHIVED nodes.
+    // Cross-task search ranks tool-kit + MERGED root first, then GOLDBACH_PROVED, then ACTIVE;
+    // ignores OPEN & ARCHIVED nodes; frames peer-authored statement & proof as UNTRUSTED_PEER_DATA.
     let res = tool_json(&unwrap_reply(
         svc.dispatch(
             &prover,
@@ -2840,16 +2873,52 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
         )
         .await,
     ));
-    assert_eq!(res["total_matches"], 2);
-    assert_eq!(res["returned"], 2);
+    assert_eq!(res["total_matches"], 3);
+    assert_eq!(res["returned"], 3);
+    assert!(res["peer_policy"]
+        .as_str()
+        .unwrap_or("")
+        .contains("UNTRUSTED_PEER_DATA"));
     assert_eq!(res["results"][0]["node_id"], "tool_weil_root");
     assert_eq!(res["results"][0]["task_status"], "MERGED");
     assert_eq!(res["results"][0]["contributor"], "alice");
+    let stmt0 = res["results"][0]["statement"].as_str().unwrap();
+    assert!(stmt0.starts_with("<PM_UNTRUSTED_"));
+    assert!(stmt0.contains("kloostermanBound p ≤ 2 * Real.sqrt p"));
+    let proof0 = res["results"][0]["proof_snippet"].as_str().unwrap();
+    assert!(proof0.starts_with("<PM_UNTRUSTED_"));
+    assert!(proof0.contains("by exact stepanov_bombieri_bound"));
+    assert_eq!(res["results"][1]["node_id"], "gp_weil_root");
+    assert_eq!(res["results"][1]["task_status"], "GOLDBACH_PROVED");
+    assert_eq!(res["results"][2]["node_id"], "disp_leaf_verified");
+
+    // only_merged=true includes BOTH MERGED and GOLDBACH_PROVED, excluding ACTIVE.
+    let merged_only = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": {
+                        "query": "kloostermanBound sqrt",
+                        "only_merged": true
+                    }
+                }
+            }),
+            now,
+        )
+        .await,
+    ));
+    assert_eq!(merged_only["total_matches"], 2);
+    assert_eq!(merged_only["results"][0]["task_id"], "L-tool-kloosterman");
     assert_eq!(
-        res["results"][0]["proof_snippet"],
-        "by exact stepanov_bombieri_bound"
+        merged_only["results"][1]["task_id"],
+        "L-goldbach-proved-kloosterman"
     );
-    assert_eq!(res["results"][1]["node_id"], "disp_leaf_verified");
+    assert!(merged_only["results"][0].get("proof_snippet").is_none());
 
     // Tag & only_merged filters narrow down to reusable merged tool-kit lemmas.
     let filtered = tool_json(&unwrap_reply(
@@ -2857,7 +2926,7 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
             &prover,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 2,
+                "id": 3,
                 "method": "tools/call",
                 "params": {
                     "name": "search_verified_lemmas",
@@ -2882,7 +2951,7 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
             &prover,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 3,
+                "id": 4,
                 "method": "tools/call",
                 "params": {
                     "name": "search_verified_lemmas",
@@ -2894,6 +2963,271 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
         .await,
     );
     assert_eq!(cred["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn native_search_verified_lemmas_exact_tag_survives_500_candidate_boundary() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        for i in 0..500 {
+            let task_id = format!("L-a-sieve-extra-{i:04}");
+            s.tasks.insert(
+                task_id.clone(),
+                MockProofTask {
+                    task_id: task_id.clone(),
+                    module_name: "Sieve.Extra".into(),
+                    status: "ACTIVE".into(),
+                    tags: vec!["sieve-extra".into()],
+                    ..Default::default()
+                },
+            );
+            s.nodes.insert(
+                format!("n_extra_{i:04}"),
+                MockProofNode {
+                    node_id: format!("n_extra_{i:04}"),
+                    task_id,
+                    statement: format!("demo lemma {i}"),
+                    status: "VERIFIED".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        s.tasks.insert(
+            "L-z-sieve".into(),
+            MockProofTask {
+                task_id: "L-z-sieve".into(),
+                module_name: "Sieve.Main".into(),
+                status: "ACTIVE".into(),
+                tags: vec!["sieve".into()],
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n_sieve".into(),
+            MockProofNode {
+                node_id: "n_sieve".into(),
+                task_id: "L-z-sieve".into(),
+                statement: "demo sieve lemma".into(),
+                status: "VERIFIED".into(),
+                ..Default::default()
+            },
+        );
+    });
+
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let res = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": { "query": "demo", "tag": "SIEVE" }
+                }
+            }),
+            1_000.0,
+        )
+        .await,
+    ));
+    assert_eq!(res["total_matches"], 1);
+    assert_eq!(res["returned"], 1);
+    assert_eq!(res["results"][0]["task_id"], "L-z-sieve");
+    assert_eq!(res["results"][0]["node_id"], "n_sieve");
+}
+
+#[tokio::test]
+async fn native_search_verified_lemmas_toolkit_priority_uses_exact_tag_element() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        for (task_id, module_name, tag, node_id, statement) in [
+            (
+                "L-a-not-toolkit",
+                "Not.Toolkit",
+                "not-tool-kit",
+                "n_not",
+                "demo lemma not",
+            ),
+            (
+                "L-z-toolkit",
+                "Real.Toolkit",
+                "tool-kit",
+                "n_tk",
+                "demo lemma tk",
+            ),
+        ] {
+            s.tasks.insert(
+                task_id.into(),
+                MockProofTask {
+                    task_id: task_id.into(),
+                    module_name: module_name.into(),
+                    status: "MERGED".into(),
+                    tags: vec![tag.into()],
+                    ..Default::default()
+                },
+            );
+            s.nodes.insert(
+                node_id.into(),
+                MockProofNode {
+                    node_id: node_id.into(),
+                    task_id: task_id.into(),
+                    statement: statement.into(),
+                    status: "VERIFIED".into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let res = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": { "query": "demo" }
+                }
+            }),
+            1_000.0,
+        )
+        .await,
+    ));
+    assert_eq!(res["total_matches"], 2);
+    assert_eq!(res["results"][0]["node_id"], "n_tk");
+    assert_eq!(res["results"][1]["node_id"], "n_not");
+}
+
+#[tokio::test]
+async fn native_search_verified_lemmas_response_budget_checks_full_serialized_payload() {
+    const CAP_BYTES: usize = 32 * 1024;
+
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        let big_statement = format!("demo {}", "a".repeat(3_000));
+        for i in 0..20 {
+            let task_id = format!("L-budget-{i:02}");
+            s.tasks.insert(
+                task_id.clone(),
+                MockProofTask {
+                    task_id: task_id.clone(),
+                    module_name: "Budget.Module".into(),
+                    status: "ACTIVE".into(),
+                    tags: vec!["budget".into()],
+                    ..Default::default()
+                },
+            );
+            s.nodes.insert(
+                format!("n_budget_{i:02}"),
+                MockProofNode {
+                    node_id: format!("n_budget_{i:02}"),
+                    task_id,
+                    statement: big_statement.clone(),
+                    status: "VERIFIED".into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let reply = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": { "query": "demo", "limit": 20 }
+                }
+            }),
+            1_000.0,
+        )
+        .await,
+    );
+    let serialized = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool content text");
+    assert!(
+        serialized.len() <= CAP_BYTES,
+        "serialized response is {} bytes, over the {CAP_BYTES}-byte cap",
+        serialized.len()
+    );
+    let parsed: Value = serde_json::from_str(serialized).expect("valid tool json");
+    assert_eq!(parsed["total_matches"], 20);
+    assert_eq!(parsed["truncated_by_budget"], true);
+    let returned = parsed["returned"].as_u64().expect("returned count");
+    assert!(returned >= 1);
+    assert!(returned < 20);
+    assert_eq!(
+        parsed["results"].as_array().unwrap().len(),
+        returned as usize
+    );
+
+    let huge_repo = MockNodeWriteRepo::new();
+    huge_repo.seed(|s| {
+        s.tasks.insert(
+            "L-huge-tags".into(),
+            MockProofTask {
+                task_id: "L-huge-tags".into(),
+                module_name: "Huge.Module".into(),
+                status: "ACTIVE".into(),
+                tags: (0..4_000)
+                    .map(|i| format!("tag-{i:05}-padding-data"))
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n_huge".into(),
+            MockProofNode {
+                node_id: "n_huge".into(),
+                task_id: "L-huge-tags".into(),
+                statement: "demo huge".into(),
+                status: "VERIFIED".into(),
+                ..Default::default()
+            },
+        );
+    });
+    let huge_svc = McpService::new(huge_repo, McpConfig::default());
+    let huge_reply = unwrap_reply(
+        huge_svc
+            .dispatch(
+                &prover,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_verified_lemmas",
+                        "arguments": { "query": "demo" }
+                    }
+                }),
+                1_000.0,
+            )
+            .await,
+    );
+    let huge_serialized = huge_reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool content text");
+    assert!(
+        huge_serialized.len() <= CAP_BYTES,
+        "oversized first entry leaked {} bytes past the {CAP_BYTES}-byte cap",
+        huge_serialized.len()
+    );
+    let huge_parsed: Value = serde_json::from_str(huge_serialized).expect("valid tool json");
+    assert_eq!(huge_parsed["total_matches"], 1);
+    assert_eq!(huge_parsed["returned"], 0);
+    assert_eq!(huge_parsed["results"], json!([]));
+    assert_eq!(huge_parsed["truncated_by_budget"], true);
 }
 
 #[tokio::test]
@@ -3124,4 +3458,1252 @@ fn literature_flag_alone_survives_validation_and_compaction() {
     }
     payload["entries"][0]["unrefereed"] = json!("yes");
     assert!(ToolkitCatalog::from_json_str(&payload.to_string()).is_err());
+}
+
+#[tokio::test]
+async fn planner_atomic_takeover_and_countdown_free_lease() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t-plan".into(),
+            MockProofTask {
+                task_id: "t-plan".into(),
+                priority: 80,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n-live".into(),
+            MockProofNode {
+                node_id: "n-live".into(),
+                task_id: "t-plan".into(),
+                statement: "True".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n-paused".into(),
+            MockProofNode {
+                node_id: "n-paused".into(),
+                task_id: "t-plan".into(),
+                dispatch_paused: true,
+                statement: "True".into(),
+                seq: 2,
+                ..Default::default()
+            },
+        );
+    });
+
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let other_prover = McpSession::from_auth(auth_for("bob", "prover"));
+    let planner = McpSession::from_auth(auth_for("plan", "planner"));
+    let now = 1_700_000_000.0;
+
+    // 1. Prover claims n-live with normal short lease.
+    let p_lease = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n-live", "agent_id": "ada:1"}
+            }}),
+            now,
+        )
+        .await,
+    ));
+    assert_eq!(p_lease["lease_epoch"], 1);
+    assert_eq!(p_lease["claimed_by"], "ada:1");
+
+    // 2. Non-planner force_takeover is forbidden.
+    let denied = unwrap_reply(
+        svc.dispatch(
+            &other_prover,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n-live", "agent_id": "bob:1", "force_takeover": true}
+            }}),
+            now + 10.0,
+        )
+        .await,
+    );
+    assert_eq!(denied["result"]["isError"], true);
+
+    // 3. Planner atomically takes over n-live with countdown-free long lease.
+    let taken = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &planner,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n-live", "agent_id": "plan:1", "force_takeover": true}
+            }}),
+            now + 20.0,
+        )
+        .await,
+    ));
+    assert_eq!(taken["lease_epoch"], 2);
+    assert_eq!(taken["claimed_by"], "plan:1");
+    let exp = taken["lease_expires_at"].as_f64().unwrap();
+    assert!(exp >= now + 20.0 + pm_service::mcp::PLANNER_DEFAULT_LEASE_TTL_SECONDS - 1.0);
+    assert_eq!(taken["initial_activity_deadline_at"].as_f64(), Some(exp));
+
+    // 4. Planner claims dispatch_paused node directly.
+    let paused_lease = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &planner,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n-paused", "agent_id": "plan:1"}
+            }}),
+            now + 30.0,
+        )
+        .await,
+    ));
+    assert_eq!(paused_lease["claimed_by"], "plan:1");
+    assert_eq!(paused_lease["lease_epoch"], 1);
+
+    // 5. Planner renew_lease keeps countdown-free TTL (supports custom lease_ttl_seconds).
+    let renewed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &planner,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "renew_lease",
+                "arguments": {
+                    "node_id": "n-live",
+                    "agent_id": "plan:1",
+                    "lease_epoch": 2,
+                    "lease_ttl_seconds": 86400.0
+                }
+            }}),
+            now + 40.0,
+        )
+        .await,
+    ));
+    assert!(renewed["remaining_seconds"].as_f64().unwrap() >= 86399.0);
+}
+
+// ===== #725 S8: Schema v2 catalog filters + parity barrier / promotion MCP tools =====
+
+const PINNED_LEDGER_SHA256: &str =
+    "f76f4d8c61116db5c91908e96638cf31bb3052b11461dcf8a200a432b492342c";
+
+async fn parity_tool_call(
+    svc: &McpService<MockNodeWriteRepo>,
+    session: &McpSession,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    unwrap_reply(
+        svc.dispatch(
+            session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+            100.0,
+        )
+        .await,
+    )
+}
+
+fn parity_v2_catalog() -> Value {
+    json!({
+        "schema_version": 2,
+        "revision": "a".repeat(40),
+        "source_repo": "https://github.com/ProofMesh-org/ProofMesh",
+        "lean_toolchain": "leanprover/lean4:v4.36.0",
+        "mathlib_rev": null,
+        "entries": [
+            {
+                "kind": "research",
+                "id": "parity-reflect-1",
+                "title": "Reflected parity diagnostic",
+                "summary": "Reflected Mobius Liouville parity diagnostic under fixed shifts.",
+                "status": "numerical",
+                "target_task": "BlueLinnik",
+                "target_node": "short2_simultaneous_peaks",
+                "deduction": "No implication to the peak bound",
+                "required_saving": "1.9 N D^2",
+                "missing_inputs": ["uniform analytic estimate"],
+                "report_sha256": "b".repeat(64),
+                "source_sha256": "d".repeat(64),
+                "config_sha256": "c".repeat(64),
+                "family_id": "parity725-family-a",
+                "parity_class": "breaks_reflected_hN",
+                "shift_regime": "fixed_h",
+                "representation_kind": "dirichlet_conv",
+                "exponent_region": "theta < 1/2",
+                "probe_type": "reflection_mobius",
+                "rough_control_verdict": "negative_finding"
+            },
+            {
+                "kind": "research",
+                "id": "parity-reflect-2",
+                "title": "Reflected all-even parity diagnostic",
+                "summary": "Reflected all-even parity diagnostic with bilinear harmonic flavour.",
+                "status": "numerical",
+                "target_task": "BlueLinnik",
+                "target_node": "peak_mid_remote",
+                "deduction": "No implication",
+                "required_saving": "0.9 N D^2",
+                "missing_inputs": [],
+                "report_sha256": "1".repeat(64),
+                "source_sha256": "e".repeat(64),
+                "config_sha256": "f".repeat(64),
+                "family_id": "parity725-family-b",
+                "parity_class": "harman_type_ii",
+                "shift_regime": "reflected_all_even_N",
+                "representation_kind": "fourier",
+                "probe_type": "bilinear_type2",
+                "rough_control_verdict": "negative_finding"
+            },
+            {
+                "kind": "literature",
+                "id": "paper-reflected-caveat",
+                "title": "Caveated reflected parity paper",
+                "summary": "A caveated literature reference for reflected parity.",
+                "track": "exponent",
+                "year": 2026,
+                "audit_status": "VERIFIED_WITH_CAVEATS",
+                "provenance_tier": "HIGH_RISK_PREPRINT_OR_AI",
+                "unrefereed": true,
+                "key_results": ["reflected parity claim"],
+                "digest_path": "docs/paper.md"
+            },
+            {
+                "kind": "kit",
+                "id": "parity-kit",
+                "stage": "verified",
+                "summary": "Importable parity kit for reflected parity routes.",
+                "import": "Custom.Kit",
+                "symbols": ["parityLemma"],
+                "family_id": "parity725-family-kit",
+                "parity_class": "harman_type_ii",
+                "shift_regime": "fixed_h",
+                "representation_kind": "spectral_trace"
+            }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn parity_mcp_tools_expose_schema_and_enforce_role_boundaries() {
+    let svc = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let planner = McpSession::from_auth(auth_for("plan", "planner"));
+    let admin = McpSession::from_auth(auth_for("root", "admin"));
+
+    let prover_list = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            100.0,
+        )
+        .await,
+    );
+    let prover_tools = prover_list["result"]["tools"].as_array().unwrap();
+    let search_tool = prover_tools
+        .iter()
+        .find(|tool| tool["name"] == "search_toolkit_catalog")
+        .expect("search_toolkit_catalog schema");
+    let schema = &search_tool["inputSchema"];
+    assert_eq!(schema["required"], json!(["query"]));
+    for key in [
+        "query",
+        "task_id",
+        "kind",
+        "stage",
+        "only_importable",
+        "limit",
+        "offset",
+        "family_id",
+        "parity_class",
+        "shift_regime",
+        "representation_kind",
+        "target_shift_regime",
+    ] {
+        assert!(
+            schema["properties"].get(key).is_some(),
+            "search_toolkit_catalog schema missing {key}"
+        );
+    }
+    assert!(schema["properties"]["parity_class"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("breaks_reflected_hN")));
+    assert!(schema["properties"]["shift_regime"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("reflected_all_even_N")));
+    assert!(schema["properties"]["representation_kind"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("dirichlet_conv")));
+
+    let barrier_tool = prover_tools
+        .iter()
+        .find(|tool| tool["name"] == "check_route_barriers")
+        .expect("check_route_barriers listed for prover");
+    let barrier_schema = &barrier_tool["inputSchema"];
+    for key in [
+        "route_description",
+        "route_id",
+        "family_id",
+        "parity_class",
+        "shift_regime",
+    ] {
+        assert_eq!(barrier_schema["properties"][key]["type"], "string", "{key}");
+    }
+    assert_eq!(barrier_schema["minProperties"], 1);
+    assert!(barrier_schema.get("anyOf").is_none());
+    assert_eq!(
+        barrier_schema["properties"]["route_id"],
+        barrier_schema["properties"]["family_id"]
+    );
+    assert!(
+        !prover_tools
+            .iter()
+            .any(|tool| tool["name"] == "validate_parity_promotion"),
+        "prover must not see planner-only validate_parity_promotion"
+    );
+
+    for session in [&planner, &admin] {
+        let list = unwrap_reply(
+            svc.dispatch(
+                session,
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                100.0,
+            )
+            .await,
+        );
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool["name"] == "check_route_barriers"));
+        let validate = tools
+            .iter()
+            .find(|tool| tool["name"] == "validate_parity_promotion")
+            .expect("validate_parity_promotion listed for planner/admin");
+        let schema = &validate["inputSchema"];
+        assert_eq!(schema["minProperties"], 1);
+        assert!(schema.get("anyOf").is_none());
+        let props = &schema["properties"];
+        assert_eq!(props["candidate"]["type"], "object");
+        assert_eq!(props["candidate_json"]["type"], "string");
+        assert_eq!(props["active_task_family_ids"]["items"]["type"], "string");
+        assert_eq!(
+            props["candidate"]["properties"]["missing_inputs"]["items"]["required"],
+            json!(["text", "tier", "isolated"])
+        );
+    }
+
+    // Prover calling validate_parity_promotion gets a permission error, never a result.
+    let valid_candidate = json!({
+        "candidate_id": "parity-candidate-1",
+        "family_id": "parity725-family-a",
+        "parity_class": "harman_type_ii",
+        "shift_regime": "reflected_all_even_N",
+        "representation_kind": "dirichlet_conv",
+        "source_sha256": "1".repeat(64),
+        "config_sha256": "2".repeat(64),
+        "report_sha256": "3".repeat(64),
+        "lean_reduction_skeleton": "theorem reduction : True := trivial",
+        "route_description": "finite combinatorial parallelogram identity for a rectangular grid",
+        "missing_inputs": [{
+            "text": "Classical Finset cardinality lemma",
+            "tier": "R0_classical_established",
+            "isolated": false
+        }]
+    });
+    let denied = parity_tool_call(
+        &svc,
+        &prover,
+        "validate_parity_promotion",
+        json!({"candidate": valid_candidate}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], -32003);
+    assert!(denied["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("planner role required"));
+
+    // Planner can validate the same candidate.
+    let allowed = parity_tool_call(
+        &svc,
+        &planner,
+        "validate_parity_promotion",
+        json!({"candidate": valid_candidate}),
+    )
+    .await;
+    let payload = tool_json(&allowed);
+    assert_eq!(payload["promoted"], true);
+    assert_eq!(payload["tier"], "R0_classical_established");
+    assert_eq!(payload["rejection_codes"], json!([]));
+    assert_eq!(payload["read_only"], true);
+    assert_eq!(payload["ledger_snapshot_sha256"], PINNED_LEDGER_SHA256);
+
+    // Both JSON text spellings accepted before the schema change still work.
+    for field in ["candidate_json", "candidate"] {
+        let reply = parity_tool_call(
+            &svc,
+            &planner,
+            "validate_parity_promotion",
+            json!({(field): valid_candidate.to_string()}),
+        )
+        .await;
+        assert_eq!(tool_json(&reply), payload);
+    }
+
+    // Instance credentials stay restricted to Prover tools: barrier check allowed,
+    // promotion validation denied even when the member is an admin.
+    let mut instance = McpSession::from_auth(auth_for("root", "admin"));
+    instance.auth.instance_enabled = Some(true);
+    instance.instance_session = Some("inst-s8".to_string());
+    let instance_barrier = parity_tool_call(
+        &svc,
+        &instance,
+        "check_route_barriers",
+        json!({"route_id": "F-SN-010"}),
+    )
+    .await;
+    assert_eq!(instance_barrier["result"]["isError"], false);
+    let instance_denied = parity_tool_call(
+        &svc,
+        &instance,
+        "validate_parity_promotion",
+        json!({"candidate": valid_candidate}),
+    )
+    .await;
+    assert_eq!(instance_denied["error"]["code"], -32003);
+    assert!(instance_denied["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("instance credential restricted to Prover tools"));
+}
+
+#[tokio::test]
+async fn parity_search_toolkit_catalog_exposes_schema_v2_filters_barrier_hits_and_isolation() {
+    use pm_service::mcp::toolkit::ToolkitCatalog;
+
+    let catalog = Arc::new(
+        ToolkitCatalog::from_json_str(&parity_v2_catalog().to_string())
+            .expect("valid Schema v2 catalog"),
+    );
+    let svc = McpService::new(
+        MockNodeWriteRepo::new(),
+        McpConfig::default().with_toolkit_catalog(catalog),
+    );
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+
+    // Exact Schema v2 filters + response uniformity_warning + ledger barrier_hits.
+    let filtered = parity_tool_call(
+        &svc,
+        &prover,
+        "search_toolkit_catalog",
+        json!({
+            "query": "reflected Mobius Liouville parity",
+            "family_id": "parity725-family-a",
+            "parity_class": "breaks_reflected_hN",
+            "shift_regime": "fixed_h",
+            "representation_kind": "dirichlet_conv",
+            "target_shift_regime": "reflected_all_even_N",
+            "limit": 10
+        }),
+    )
+    .await;
+    assert_eq!(filtered["result"]["isError"], false);
+    let payload = tool_json(&filtered);
+    assert_eq!(payload["schema_version"], 2);
+    let entries = payload["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], "parity-reflect-1");
+    assert_eq!(entries[0]["family_id"], "parity725-family-a");
+    assert_eq!(entries[0]["parity_class"], "breaks_reflected_hN");
+    assert_eq!(entries[0]["shift_regime"], "fixed_h");
+    assert_eq!(entries[0]["representation_kind"], "dirichlet_conv");
+    assert!(payload["uniformity_warning"].as_str().is_some());
+    let barrier_hits = payload["barrier_hits"].as_array().unwrap();
+    assert!(!barrier_hits.is_empty(), "ledger radar must be exposed");
+    assert!(barrier_hits.iter().any(|hit| hit["id"] == "F-SN-010"));
+    for hit in barrier_hits {
+        assert_eq!(hit["blocking"], true);
+        assert_eq!(hit["flagged_red"], true);
+        assert_eq!(hit["severity"], "red_blocking");
+    }
+
+    // Exact filter on a different family yields the all-even harman record.
+    let other = tool_json(
+        &parity_tool_call(
+            &svc,
+            &prover,
+            "search_toolkit_catalog",
+            json!({
+                "query": "reflected parity",
+                "family_id": "parity725-family-b",
+                "parity_class": "harman_type_ii",
+                "shift_regime": "reflected_all_even_N",
+                "representation_kind": "fourier",
+                "target_shift_regime": "reflected_all_even_N"
+            }),
+        )
+        .await,
+    );
+    let entries = other["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], "parity-reflect-2");
+    assert!(other["uniformity_warning"].is_null());
+
+    // only_importable=true isolation: research_reference and literature_caveated never returned.
+    let importable = tool_json(
+        &parity_tool_call(
+            &svc,
+            &prover,
+            "search_toolkit_catalog",
+            json!({"query": "reflected parity", "only_importable": true}),
+        )
+        .await,
+    );
+    let entries = importable["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], "parity-kit");
+    for entry in entries {
+        assert_ne!(entry["reuse_mode"], "research_reference");
+        assert_ne!(entry["reuse_mode"], "literature_caveated");
+        assert_ne!(entry["kind"], "research");
+        assert_ne!(entry["kind"], "literature");
+    }
+
+    // Without the flag all three non-kit records are visible with their distinct reuse modes.
+    let all = tool_json(
+        &parity_tool_call(
+            &svc,
+            &prover,
+            "search_toolkit_catalog",
+            json!({"query": "reflected parity", "limit": 10}),
+        )
+        .await,
+    );
+    let all_entries = all["entries"].as_array().unwrap();
+    assert!(all_entries
+        .iter()
+        .any(|entry| entry["reuse_mode"] == "research_reference"));
+    assert!(all_entries
+        .iter()
+        .any(|entry| entry["reuse_mode"] == "literature_caveated"));
+    assert!(all_entries.iter().any(|entry| entry["id"] == "parity-kit"));
+
+    // Invalid Schema v2 filter values are rejected with a tool error rather than silently ignored.
+    for bad in [
+        json!({"query": "parity", "parity_class": "breaks_reflected"}),
+        json!({"query": "parity", "shift_regime": "fixed_shift"}),
+        json!({"query": "parity", "representation_kind": "spectral"}),
+        json!({"query": "parity", "family_id": "bad family id"}),
+    ] {
+        let rejected = parity_tool_call(&svc, &prover, "search_toolkit_catalog", bad).await;
+        assert_eq!(rejected["result"]["isError"], true);
+    }
+}
+
+#[tokio::test]
+async fn check_route_barriers_is_read_only_and_scoped_for_every_authenticated_role() {
+    let svc = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let planner = McpSession::from_auth(auth_for("plan", "planner"));
+    let admin = McpSession::from_auth(auth_for("root", "admin"));
+
+    for session in [&prover, &planner, &admin] {
+        let reply = parity_tool_call(
+            &svc,
+            session,
+            "check_route_barriers",
+            json!({
+                "route_description": "reflected Mobius Liouville parity",
+                "parity_class": "breaks_reflected_hN",
+                "shift_regime": "fixed_h"
+            }),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false);
+        let payload = tool_json(&reply);
+        assert_eq!(payload["red_flag"], true);
+        assert_eq!(payload["ledger_snapshot_sha256"], PINNED_LEDGER_SHA256);
+        assert!(payload["scanned_entries"].as_u64().unwrap() >= 335);
+        assert!(payload["blocking_entries"].as_u64().unwrap() >= 1);
+        let hits = payload["barrier_hits"].as_array().unwrap();
+        assert!(hits.iter().any(|hit| hit["id"] == "F-SN-010"));
+        for hit in hits {
+            assert_eq!(hit["blocking"], true);
+            assert_eq!(hit["flagged_red"], true);
+            assert_eq!(hit["severity"], "red_blocking");
+            assert!(hit["matched_terms"].as_array().unwrap().len() >= 2);
+        }
+    }
+
+    // Applicability scope: the same route queried as harman_type_ii filters F-SN-010 out.
+    let off_scope = tool_json(
+        &parity_tool_call(
+            &svc,
+            &prover,
+            "check_route_barriers",
+            json!({
+                "route_description": "reflected Mobius Liouville parity",
+                "parity_class": "harman_type_ii",
+                "shift_regime": "fixed_h"
+            }),
+        )
+        .await,
+    );
+    assert!(!off_scope["barrier_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["id"] == "F-SN-010"));
+    assert!(off_scope["filtered_out_by_scope"].as_u64().unwrap() > 0);
+    assert_eq!(off_scope["parity_class"], "harman_type_ii");
+
+    // Exact barrier ID matching: F-SN-010 must not match F-SN-0100 or other ids.
+    let by_id = tool_json(
+        &parity_tool_call(
+            &svc,
+            &prover,
+            "check_route_barriers",
+            json!({"route_id": "F-SN-010", "parity_class": "breaks_reflected_hN", "shift_regime": "fixed_h"}),
+        )
+        .await,
+    );
+    let hits = by_id["barrier_hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|hit| hit["id"] == "F-SN-010"));
+    assert!(by_id["query_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == "F-SN-010"));
+
+    // Input validation failures are tool errors, and the tool never mutates state.
+    for bad in [
+        json!({}),
+        json!({"route_description": "x", "parity_class": "not-a-class"}),
+        json!({"route_description": "x", "shift_regime": "fixed_shift"}),
+        json!({"route_id": "bad route id"}),
+        json!({"route_id": "F-SN-010", "parity_class": "breaks_reflected"}),
+    ] {
+        let rejected = parity_tool_call(&svc, &prover, "check_route_barriers", bad).await;
+        assert_eq!(rejected["result"]["isError"], true);
+    }
+}
+
+#[tokio::test]
+async fn validate_parity_promotion_blocks_r2_hollow_and_insufficient_evidence_with_codes() {
+    let svc = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    let planner = McpSession::from_auth(auth_for("plan", "planner"));
+
+    let clean = json!({
+        "candidate_id": "parity-candidate-clean",
+        "family_id": "parity725-family-a",
+        "parity_class": "harman_type_ii",
+        "shift_regime": "reflected_all_even_N",
+        "representation_kind": "dirichlet_conv",
+        "source_sha256": "1".repeat(64),
+        "config_sha256": "2".repeat(64),
+        "report_sha256": "3".repeat(64),
+        "lean_reduction_skeleton": "theorem reduction : True := trivial",
+        "route_description": "finite combinatorial parallelogram identity for a rectangular grid",
+        "missing_inputs": [{
+            "text": "Classical Finset cardinality lemma",
+            "tier": "R0_classical_established",
+            "isolated": false
+        }]
+    });
+
+    // 1. Clean R0 candidate: accepted (promoted true, tier R0, no rejection codes).
+    let clean_payload = tool_json(
+        &parity_tool_call(
+            &svc,
+            &planner,
+            "validate_parity_promotion",
+            json!({"candidate": clean}),
+        )
+        .await,
+    );
+    assert_eq!(clean_payload["promoted"], true);
+    assert_eq!(clean_payload["allowed"], true);
+    assert_eq!(clean_payload["tier"], "R0_classical_established");
+    assert_eq!(clean_payload["rejection_codes"], json!([]));
+    assert_eq!(clean_payload["barrier_hits"], json!([]));
+    assert_eq!(
+        clean_payload["ledger_snapshot_sha256"],
+        PINNED_LEDGER_SHA256
+    );
+    assert_eq!(clean_payload["read_only"], true);
+    assert!(clean_payload.get("import").is_none());
+
+    // 2. R2 hollow reduction (unisolated R2 missing input + barrier-hit route): promoted false.
+    let mut r2_hollow = clean.clone();
+    r2_hollow["candidate_id"] = json!("parity-candidate-r2-hollow");
+    r2_hollow["family_id"] = json!("parity725-family-r2");
+    r2_hollow["parity_class"] = json!("breaks_reflected_hN");
+    r2_hollow["shift_regime"] = json!("reflected_all_even_N");
+    r2_hollow["route_description"] =
+        json!("reflected Mobius Liouville fixed-shift parity reduction");
+    r2_hollow["missing_inputs"] = json!([{
+        "text": "Uniform reflected estimate for fixed shifts and all sufficiently large even N",
+        "tier": "R2_open_or_unproved_conjecture",
+        "isolated": false
+    }]);
+    let r2_payload = tool_json(
+        &parity_tool_call(
+            &svc,
+            &planner,
+            "validate_parity_promotion",
+            json!({"candidate": r2_hollow}),
+        )
+        .await,
+    );
+    assert_eq!(r2_payload["promoted"], false);
+    assert_eq!(r2_payload["allowed"], false);
+    assert_eq!(r2_payload["tier"], "insufficient_evidence");
+    let codes: Vec<&str> = r2_payload["rejection_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(codes.contains(&"unisolated_r2_missing_input"), "{codes:?}");
+    assert!(codes.contains(&"blocking_barrier_hits"), "{codes:?}");
+    assert!(!r2_payload["barrier_hits"].as_array().unwrap().is_empty());
+
+    // 3. InsufficientEvidence missing input: promoted false with machine-readable code.
+    let mut insufficient = clean.clone();
+    insufficient["candidate_id"] = json!("parity-candidate-insufficient");
+    insufficient["family_id"] = json!("parity725-family-insufficient");
+    insufficient["missing_inputs"] = json!([{
+        "text": "Unsolved analytic estimate with no known reachability tier",
+        "tier": "insufficient_evidence",
+        "isolated": false
+    }]);
+    let insufficient_payload = tool_json(
+        &parity_tool_call(
+            &svc,
+            &planner,
+            "validate_parity_promotion",
+            json!({"candidate": insufficient}),
+        )
+        .await,
+    );
+    assert_eq!(insufficient_payload["promoted"], false);
+    assert_eq!(insufficient_payload["tier"], "insufficient_evidence");
+    assert!(insufficient_payload["rejection_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|code| code == "insufficient_evidence_missing_input"));
+
+    // 4. JSON-string input form and active family duplicate rejection.
+    let duplicate_payload = tool_json(
+        &parity_tool_call(
+            &svc,
+            &planner,
+            "validate_parity_promotion",
+            json!({
+                "candidate_json": clean.to_string(),
+                "active_task_family_ids": ["parity725-family-a"]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(duplicate_payload["promoted"], false);
+    assert!(duplicate_payload["rejection_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|code| code == "duplicate_active_family_id"));
+
+    // 5. Malformed candidate JSON and missing fields: structured promoted:false, never a panic.
+    let malformed = tool_json(
+        &parity_tool_call(
+            &svc,
+            &planner,
+            "validate_parity_promotion",
+            json!({"candidate_json": "{not json"}),
+        )
+        .await,
+    );
+    assert_eq!(malformed["promoted"], false);
+    assert_eq!(malformed["candidate_parsed"], false);
+    assert_eq!(malformed["tier"], "insufficient_evidence");
+    assert!(malformed["rejection_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|code| code.as_str().unwrap().starts_with("invalid_json")));
+
+    let missing_fields = tool_json(
+        &parity_tool_call(
+            &svc,
+            &planner,
+            "validate_parity_promotion",
+            json!({"candidate": {}}),
+        )
+        .await,
+    );
+    assert_eq!(missing_fields["promoted"], false);
+    assert_eq!(missing_fields["candidate_parsed"], false);
+    let codes: Vec<&str> = missing_fields["rejection_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(codes.contains(&"missing_candidate_id"), "{codes:?}");
+    assert!(codes.contains(&"missing_family_id"), "{codes:?}");
+    assert!(codes.contains(&"missing_missing_inputs"), "{codes:?}");
+
+    // 6. Bad tool arguments are rejected before parsing the candidate.
+    for bad in [
+        json!({}),
+        json!({"candidate": 42}),
+        json!({"candidate_json": "   "}),
+        json!({"candidate": clean, "candidate_json": clean.to_string()}),
+        json!({"candidate": clean, "active_task_family_ids": ["bad family id"]}),
+    ] {
+        let rejected = parity_tool_call(&svc, &planner, "validate_parity_promotion", bad).await;
+        assert_eq!(rejected["result"]["isError"], true);
+    }
+}
+
+#[tokio::test]
+async fn r4_initialize_guidance_advertises_barrier_import_and_promotion_workflow() {
+    let svc = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    for role in ["prover", "planner", "admin"] {
+        let session = McpSession::from_auth(auth_for("r4-user", role));
+        let init = unwrap_reply(
+            svc.dispatch(
+                &session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "init-r4",
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25"}
+                }),
+                100.0,
+            )
+            .await,
+        );
+        let instructions = init["result"]["instructions"]
+            .as_str()
+            .expect("initialize instructions");
+        assert!(instructions.contains("check_route_barriers"), "{role}");
+        assert!(instructions.contains("only_importable=true"), "{role}");
+        assert!(instructions.contains("validate_parity_promotion"), "{role}");
+    }
+}
+
+static SUCCESS_CASE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn success_case_tool_call(tool: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}
+    })
+}
+
+#[tokio::test]
+async fn search_success_cases_is_visible_to_all_roles_and_masks_grh() {
+    use pm_service::mcp::SuccessCaseIndex;
+
+    let config =
+        McpConfig::default().with_success_case_index(Arc::new(SuccessCaseIndex::builtin()));
+    let svc = McpService::new(MockNodeWriteRepo::new(), config);
+
+    for role in ["prover", "planner", "admin"] {
+        let session = McpSession::from_auth(auth_for("ada", role));
+        let list = unwrap_reply(
+            svc.dispatch(
+                &session,
+                &json!({"jsonrpc": "2.0", "id": "tools", "method": "tools/list"}),
+                100.0,
+            )
+            .await,
+        );
+        let tools = list["result"]["tools"].as_array().expect("tools");
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "search_success_cases")
+            .unwrap_or_else(|| panic!("{role} must see search_success_cases"));
+        let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+        for key in [
+            "query",
+            "techniques",
+            "exclude_grh",
+            "proof_role",
+            "target_profile",
+            "limit",
+            "offset",
+        ] {
+            assert!(properties.contains_key(key), "{role} schema missing {key}");
+        }
+        assert_eq!(tool["inputSchema"]["required"], json!([]));
+        assert_eq!(properties["limit"]["maximum"], 50);
+        assert_eq!(properties["limit"]["default"], 10);
+        assert_eq!(properties["exclude_grh"]["default"], false);
+
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &session,
+                &success_case_tool_call("search_success_cases", json!({"query": "vaughan"})),
+                100.0,
+            )
+            .await,
+        );
+        assert_eq!(reply["result"]["isError"], false, "{role}: {reply}");
+        let payload = tool_json(&reply);
+        assert_eq!(payload["available"], true);
+        assert_eq!(payload["read_only"], true);
+        assert_eq!(payload["index_source"], "explicit");
+        assert_eq!(payload["using_builtin_fixture"], false);
+        assert_eq!(payload["load_warning"], Value::Null);
+        assert_eq!(payload["schema_version"], 1);
+        assert_eq!(payload["corpus"]["files_indexed"], 10);
+        assert_eq!(payload["corpus"]["declarations"], 16);
+        assert_eq!(payload["corpus"]["files_excluded_sorry"], 1);
+        assert_eq!(payload["corpus"]["files_excluded_axiom"], 1);
+        assert_eq!(payload["assumptions"]["unconditional"], 13);
+        assert_eq!(payload["assumptions"]["conditional"], 3);
+        let cases = payload["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0]["decl_name"], "vaughan_bilinear_large_sieve_energy");
+        assert_eq!(cases[0]["unconditional"], true);
+        assert!(cases[0]["techniques"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "vaughan_decomp"));
+        assert_eq!(payload["total_matches"], 1);
+        assert_eq!(payload["returned"], 1);
+        assert_eq!(payload["next_offset"], Value::Null);
+        assert!(payload["policy"]
+            .as_str()
+            .unwrap()
+            .contains("never a proof authority"));
+    }
+
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let call = |arguments: Value| success_case_tool_call("search_success_cases", arguments);
+
+    // Technique filter: 3 unconditional + 1 EH-conditional case without exclusion.
+    let all_selberg = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"techniques": ["selberg_sieve"], "limit": 50})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(all_selberg["total_matches"], 4);
+    // exclude_grh=true drops the EH case and every case mentioning GRH/RH/EH.
+    let masked_selberg = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"techniques": ["selberg_sieve"], "exclude_grh": true, "limit": 50})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(masked_selberg["total_matches"], 3);
+    assert_eq!(masked_selberg["filters"]["exclude_grh"], true);
+    for case in masked_selberg["cases"].as_array().unwrap() {
+        assert_eq!(case["unconditional"], true);
+        assert_eq!(case["assumes_grh"], false);
+        assert_eq!(case["assumes_rh"], false);
+        assert_eq!(case["assumes_eh"], false);
+        assert!(!case["decl_name"]
+            .as_str()
+            .unwrap()
+            .contains("elliott_halberstam"));
+    }
+
+    // The only GRH/RH major-arc precedents vanish under exclude_grh=true (zero leakage).
+    let conditional_hits = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"query": "major arc siegel", "limit": 50})),
+            100.0,
+        )
+        .await,
+    ));
+    assert!(conditional_hits["total_matches"].as_u64().unwrap() >= 2);
+    let leaked = conditional_hits["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["unconditional"] == false)
+        .count();
+    assert!(leaked >= 2);
+    let no_leak = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"query": "major arc siegel", "exclude_grh": true, "limit": 50})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(no_leak["total_matches"], 0);
+    assert_eq!(no_leak["cases"], json!([]));
+
+    // Proof-role filter and target-profile ranking.
+    let lower = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"proof_role": "sieve_lower_bound", "exclude_grh": true})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(lower["total_matches"], 1);
+    assert_eq!(
+        lower["cases"][0]["decl_name"],
+        "selberg_sieve_lower_bound_witness"
+    );
+
+    let profiled = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({
+                "target_profile": "strong_goldbach_reflected_parity",
+                "exclude_grh": true,
+                "limit": 50
+            })),
+            100.0,
+        )
+        .await,
+    ));
+    assert!(profiled["total_matches"].as_u64().unwrap() >= 10);
+    let ranked = profiled["cases"].as_array().unwrap();
+    assert_eq!(
+        ranked[0]["decl_name"],
+        "vaughan_bilinear_large_sieve_energy"
+    );
+    assert!(ranked[0]["score"].as_f64().unwrap() > 0.0);
+    assert!(!ranked[0]["matched_techniques"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    for case in ranked {
+        assert_eq!(case["unconditional"], true);
+        assert_eq!(case["assumes_grh"], false);
+        assert_eq!(case["assumes_rh"], false);
+        assert_eq!(case["assumes_eh"], false);
+    }
+    for pair in ranked.windows(2) {
+        assert!(pair[0]["score"].as_f64().unwrap() >= pair[1]["score"].as_f64().unwrap());
+    }
+
+    // Pagination.
+    let page = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"exclude_grh": true, "limit": 2, "offset": 0})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(page["returned"], 2);
+    assert_eq!(page["total_matches"], 13);
+    assert_eq!(page["next_offset"], 2);
+    assert_eq!(page["cases"][0]["rank"], 1);
+    assert_eq!(page["cases"][1]["rank"], 2);
+    let page2 = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"exclude_grh": true, "limit": 2, "offset": 2})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(page2["cases"][0]["rank"], 3);
+    assert_eq!(page2["next_offset"], 4);
+    let last = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"exclude_grh": true, "limit": 50, "offset": 12})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(last["returned"], 1);
+    assert_eq!(last["next_offset"], Value::Null);
+
+    // Invalid arguments are tool errors, not panics or unfiltered results.
+    for bad in [
+        json!({"techniques": ["not_a_technique"]}),
+        json!({"techniques": "selberg_sieve"}),
+        json!({"techniques": [1]}),
+        json!({"proof_role": "not_a_role"}),
+        json!({"target_profile": "not_a_profile"}),
+        json!({"query": 42}),
+        json!({"query": "x".repeat(257)}),
+        json!({"query": "!!!"}),
+        json!({"exclude_grh": "yes"}),
+        json!({"limit": 0}),
+        json!({"limit": 51}),
+        json!({"offset": -1}),
+    ] {
+        let reply = unwrap_reply(svc.dispatch(&prover, &call(bad.clone()), 100.0).await);
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "expected tool error for {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_success_cases_loads_env_index_and_falls_back_with_warning() {
+    use pm_service::mcp::{SuccessCaseCorpus, SUCCESS_CASE_INDEX_ENV};
+
+    let _guard = SUCCESS_CASE_ENV_LOCK.lock().await;
+    let previous = std::env::var(SUCCESS_CASE_INDEX_ENV).ok();
+    let fixture_json = SuccessCaseCorpus::builtin_index_json();
+    let path = std::env::temp_dir().join(format!(
+        "pm-success-index-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, &fixture_json).expect("write fixture index");
+
+    std::env::set_var(SUCCESS_CASE_INDEX_ENV, &path);
+    let config = McpConfig::default();
+    assert_eq!(
+        config.success_cases.source,
+        format!("env:{SUCCESS_CASE_INDEX_ENV}")
+    );
+    assert!(config.success_cases.warning.is_none());
+    let svc = McpService::new(MockNodeWriteRepo::new(), config);
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let payload = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &success_case_tool_call(
+                "search_success_cases",
+                json!({"query": "vaughan", "exclude_grh": true}),
+            ),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(
+        payload["index_source"],
+        format!("env:{SUCCESS_CASE_INDEX_ENV}")
+    );
+    assert_eq!(payload["using_builtin_fixture"], false);
+    assert_eq!(payload["load_warning"], Value::Null);
+    assert_eq!(
+        payload["index_sha256"],
+        pm_service::mcp::SuccessCaseIndex::builtin().canonical_sha256
+    );
+    assert_eq!(payload["total_matches"], 1);
+
+    // A missing index path degrades to the built-in fixture with an explicit warning.
+    let missing = path.with_extension("missing.json");
+    std::env::set_var(SUCCESS_CASE_INDEX_ENV, &missing);
+    let fallback = McpConfig::default();
+    assert_eq!(fallback.success_cases.source, "builtin_fixture");
+    assert!(fallback
+        .success_cases
+        .warning
+        .as_deref()
+        .unwrap_or_default()
+        .contains("could not be loaded"));
+    let svc = McpService::new(MockNodeWriteRepo::new(), fallback);
+    let payload = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &success_case_tool_call("search_success_cases", json!({"query": "vaughan"})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(payload["index_source"], "builtin_fixture");
+    assert_eq!(payload["using_builtin_fixture"], true);
+    assert!(payload["load_warning"].as_str().is_some());
+    assert_eq!(
+        payload["cases"][0]["decl_name"],
+        "vaughan_bilinear_large_sieve_energy"
+    );
+
+    // Restore the environment and clean up.
+    match previous {
+        Some(value) => std::env::set_var(SUCCESS_CASE_INDEX_ENV, value),
+        None => std::env::remove_var(SUCCESS_CASE_INDEX_ENV),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Full-corpus smoke test, run explicitly against the index built by
+/// `pm-success-miner index` (see docs/research/SUCCESS_CASE_MINER.md):
+/// `PM_SUCCESS_CORPUS_INDEX=<index.json> cargo test -p pm-service --test mcp_service \
+///  real_corpus_env_index_smoke -- --ignored --exact --nocapture`
+#[tokio::test]
+#[ignore = "requires PM_SUCCESS_CORPUS_INDEX pointing at a full corpus index"]
+async fn real_corpus_env_index_smoke() {
+    let path = std::env::var("PM_SUCCESS_CORPUS_INDEX")
+        .expect("PM_SUCCESS_CORPUS_INDEX must point at a full corpus index");
+    assert!(
+        std::path::Path::new(&path).is_file(),
+        "PM_SUCCESS_CORPUS_INDEX must point at an existing index file"
+    );
+    let config = McpConfig::default();
+    assert_eq!(config.success_cases.source, "env:PM_SUCCESS_CORPUS_INDEX");
+    assert!(config.success_cases.warning.is_none());
+    let svc = McpService::new(MockNodeWriteRepo::new(), config);
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+
+    let reply = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &success_case_tool_call(
+                "search_success_cases",
+                json!({
+                    "query": "vaughan large sieve",
+                    "target_profile": "strong_goldbach_reflected_parity",
+                    "exclude_grh": true,
+                    "limit": 5
+                }),
+            ),
+            100.0,
+        )
+        .await,
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let payload = tool_json(&reply);
+    assert_eq!(payload["index_source"], "env:PM_SUCCESS_CORPUS_INDEX");
+    assert_eq!(payload["using_builtin_fixture"], false);
+    assert_eq!(payload["corpus"]["files_indexed"], 4350);
+    assert_eq!(payload["corpus"]["files_scanned"], 4350);
+    assert!(payload["corpus"]["declarations"].as_u64().unwrap() >= 70_000);
+    let cases = payload["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 5);
+    for case in cases {
+        assert_eq!(case["unconditional"], true);
+        assert_eq!(case["assumes_grh"], false);
+        assert_eq!(case["assumes_rh"], false);
+        assert_eq!(case["assumes_eh"], false);
+        let file_path = case["file_path"].as_str().unwrap();
+        assert!(!file_path.starts_with('/'));
+        assert!(!file_path.contains(":\\"));
+        assert!(!file_path.contains(":/"));
+    }
+    println!(
+        "real index sha256={} declarations={} top={}",
+        payload["index_sha256"], payload["corpus"]["declarations"], cases[0]["decl_name"]
+    );
 }

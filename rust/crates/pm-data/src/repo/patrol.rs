@@ -57,11 +57,13 @@ const PATROL_NODES: &str = "SELECT node_id, task_id, statement, status, parent_n
      COALESCE(verified_body, '') ~ '[^[:space:]]' AS has_verified_body,
      COALESCE(glue_proof, '') ~ '[^[:space:]]' AS has_glue_proof
      FROM nodes ORDER BY seq";
-const PATROL_SELECT_ONE: &str = "SELECT task_id, node_id, status_class, statement, merged_source, \
+const PATROL_SELECT_ONE: &str = "SELECT task_id, node_id, status_class, statement, \
+     (merged_source IS NOT NULL AND merged_source <> '') AS has_merged_source, \
      merge_version, depends_on, first_seen_at, last_seen_at, seen_count, status_history, \
      review_state, review_note, reviewed_at \
      FROM patrol_candidates WHERE task_id = $1 AND node_id = $2 FOR UPDATE";
-const PATROL_SELECT_ALL: &str = "SELECT task_id, node_id, status_class, statement, merged_source, \
+const PATROL_SELECT_ALL: &str = "SELECT task_id, node_id, status_class, statement, \
+     (merged_source IS NOT NULL AND merged_source <> '') AS has_merged_source, \
      merge_version, depends_on, first_seen_at, last_seen_at, seen_count, status_history, \
      review_state, review_note, reviewed_at \
      FROM patrol_candidates ORDER BY status_class, task_id, node_id";
@@ -98,7 +100,8 @@ impl DecodeRow for PatrolCandidateRecord {
             node_id: row.try_get("node_id")?,
             status_class: row.try_get("status_class")?,
             statement: row.try_get("statement")?,
-            merged_source: row.try_get("merged_source")?,
+            merged_source: None, // raw source stays in the controlled task routes
+            has_merged_source: row.try_get("has_merged_source")?,
             merge_version: row.try_get("merge_version")?,
             depends_on: parse_depends_on(&depends_on)?,
             first_seen_at: row.try_get("first_seen_at")?,

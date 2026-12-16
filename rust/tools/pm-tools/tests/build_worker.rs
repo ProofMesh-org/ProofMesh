@@ -475,10 +475,10 @@ fn archive_contains_exactly_the_reachable_worker_modules() {
     assert_eq!(report["modules"], json!(modules));
     let mut zip = zip::ZipArchive::new(fs::File::open(out.join("worker.pyz")).unwrap()).unwrap();
     assert_eq!(zip.len(), modules.len() + 1);
-    assert_eq!(zip.by_index(0).unwrap().name(), "__main__.py");
+    assert_eq!(zip.by_index(0).unwrap().name().unwrap(), "__main__.py");
     for (i, name) in modules.iter().enumerate() {
         assert_eq!(
-            zip.by_index(i + 1).unwrap().name(),
+            zip.by_index(i + 1).unwrap().name().unwrap(),
             format!("proofmesh/{name}.py")
         );
     }

@@ -13,6 +13,7 @@ use pm_domain::{ClusterLiveRaw, DomainError, HealthStatus, RuntimeInfo, Schedule
 use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use tiers::{tier_catalog_payload, TierConfig};
 
 /// Optional sections of the live dashboard. The default wire view includes both.
@@ -25,12 +26,19 @@ pub enum LiveSections {
     },
 }
 
+/// The HTTP and MCP readers share the host's rules and redaction inputs.
+#[derive(Clone, Default)]
+pub struct ModelTierCatalog {
+    tiers: Arc<TierConfig>,
+    secrets: Arc<[String]>,
+}
+
 pub struct LiveService<R, S> {
     pub(crate) evidence: std::sync::Arc<dyn crate::workbench::ImportEvidence>,
     repo: R,
     system: DefaultHostService<S>,
-    tiers: TierConfig,
-    secrets: Vec<String>,
+    tiers: Arc<TierConfig>,
+    secrets: Arc<[String]>,
     public_dashboard: bool,
     pub worker_stale_seconds: f64,
     tier_summary: Value,
@@ -50,8 +58,8 @@ impl<R, S> LiveService<R, S> {
             repo,
             system: DefaultHostService::new(system),
             tier_summary: tiers::summary(&tiers.tier_overrides),
-            tiers,
-            secrets,
+            tiers: Arc::new(tiers),
+            secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
             worker_stale_seconds: 90.0,
         }
@@ -73,15 +81,58 @@ impl<R, S> LiveService<R, S> {
         model_id: Option<&str>,
     ) -> Result<Value, DomainError> {
         self.authorize(auth, ReadRoute::ModelTiers)?;
+        self.model_tier_catalog().query(auth, model_id)
+    }
+
+    pub fn model_tier_catalog(&self) -> ModelTierCatalog {
+        ModelTierCatalog {
+            tiers: self.tiers.clone(),
+            secrets: self.secrets.clone(),
+        }
+    }
+}
+
+impl ModelTierCatalog {
+    /// A nonempty list is essential: the repository interprets an empty
+    /// list as unrestricted. U and C share the minimum rank.
+    pub(crate) fn eligible_minima(
+        &self,
+        auth: &AuthContext,
+        model_id: &str,
+    ) -> Result<Vec<String>, DomainError> {
+        let model = self.checked_model(model_id)?;
+        let tier = self.tiers.tier_for(
+            &model,
+            auth.member_id.as_deref().filter(|_| auth.authenticated()),
+        );
+        Ok(["C", "B", "A", "S"]
+            .into_iter()
+            .filter(|minimum| tiers::tier_rank(minimum) <= tiers::tier_rank(&tier))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn checked_model(&self, id: &str) -> Result<String, DomainError> {
+        let normalized = tiers::normalize_model_id(id)?;
+        if scrub(id, &self.secrets) != id {
+            return Err(DomainError::BadRequest("invalid model_id".into()));
+        }
+        Ok(normalized)
+    }
+
+    // Each transport authorizes the caller separately. Prover instances may
+    // use the MCP tool even though they cannot access dashboard routes.
+    pub(crate) fn query(
+        &self,
+        auth: &AuthContext,
+        model_id: Option<&str>,
+    ) -> Result<Value, DomainError> {
         let rules = self
             .tiers
             .rules(auth.member_id.as_deref().filter(|_| auth.authenticated()));
         let mut value = tier_catalog_payload(&rules);
         if let Some(id) = model_id {
-            let normalized = tiers::normalize_model_id(id)?;
-            if scrub(id, &self.secrets) != id {
-                return Err(DomainError::BadRequest("invalid model_id".into()));
-            }
+            let normalized = self.checked_model(id)?;
             value["classification"] = tiers::classify_model(&normalized, &rules);
         }
         redact(&mut value, &self.secrets);

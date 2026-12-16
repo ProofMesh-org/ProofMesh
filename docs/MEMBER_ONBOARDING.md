@@ -18,6 +18,12 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 `POST /api/github/join` 要求有效 GitHub 网页会话或短期设备授权，按成员 ID 和所选角色加入或追加权限。
 当 `PROOFMESH_ORIGIN` 指向主站或预发站时默认开放普通注册，其他站点默认需要邀请。
 可用 `PROOFMESH_OPEN_REGISTRATION=0` 关闭，或设置为 `1` 主动开放。
+
+开放注册时，首次选择任一普通身份即可同时获得 `prover` 和 `draft_verifier`，无需邀请码。
+例如，只选择 Verifier 的新成员也可以用同一个成员账号接入 Prover。安装器只配置这次选中的组件。
+已绑定成员再次登录不会自动恢复管理员移除的权限。申请 Planner 仍需高级邀请。
+注册需要完成 GitHub 授权。Host 按来源 IP 限制加入请求，并在 `github_audit` 中记录绑定和授权变更。
+
 私有站点关闭普通注册时，请先在个人中心使用对应邀请码加入。
 匿名兑换接口仍要求邀请码。高级码只在实际新增 Planner 时扣减次数（私有站点按兑换授权计次）。
 公开注册不会授予管理员或可信验证权限。旧 Host 继续使用原邀请流程。

@@ -9,6 +9,7 @@ compile in ``bwrap``/``systemd-run``; that path never uses Docker.
 import hashlib
 import logging
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -42,6 +43,9 @@ from .verifier_contract import (DECLARATION_NAME, EXECUTION_CLASSES, FAILURE_ORI
 BENCHMARK_SCOPE = "ProofMeshBenchmarkCandidate"
 BENCHMARK_CONTRACT = "ProofMeshBenchmarkContract"
 MAX_BENCHMARK_LOG_BYTES = 1024 * 1024
+# Per invocation. Keep additional room for normal Lake build and dependency output.
+MAX_COMPILER_LOG_BYTES = 8 * 1024 * 1024
+COMPILER_OUTPUT_LIMIT = "compiler diagnostic resource limit exceeded or output incomplete"
 LEAN_START_MARKER = "ProofMeshBenchmarkLeanStarted"
 _overlay_paths = ContextVar("lean_overlay_paths", default=())
 _overlay_image = ContextVar("lean_overlay_image", default=None)
@@ -77,6 +81,19 @@ _worker_lease = ContextVar("worker_compile_lease", default=None)
 
 class VerificationCancelled(subprocess.SubprocessError):
     """The Host revoked the worker's compile lease."""
+
+
+def verification_process_error(exc):
+    """Stable receipt text. Exceptions can contain the entire argv and local paths."""
+    if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+        return "compiler timeout expired"
+    if isinstance(exc, VerificationCancelled):
+        return "verification lease revoked"
+    if isinstance(exc, ConnectionError):
+        return "verification transport error"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return "Toolkit preflight did not complete"
+    return "compiler failed to launch or complete"
 
 
 @contextmanager
@@ -377,12 +394,17 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
     if project_dir:
         command += _bwrap_mount(Path(project_dir).resolve())
     options = list(lean_options or [f"--threads={cpus}", *LEAN_OPTIONS])
-    if overlays or overlay_build is not None:
+    if overlay_build is not None or (source_path is not None and overlays):
         mounts, lean = _bwrap_overlay_command(source_path, overlays, overlay_build, lean_options=options)
         command += mounts
     else:
         if source_path is not None:
             command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
+        else:
+            # The certificate shell payload uses these same absolute paths
+            # in LEAN_PATH. Only the export scratch tree is writable.
+            for path in overlays:
+                command += _bwrap_mount(Path(path).resolve())
         lean = list(lake_args or ("lean", *options, "/tmp/proof.lean"))
     # Writable scratch trees (the certificate export work root) must be bound
     # before ``--remount-ro /``: bwrap creates the mount point on the still
@@ -418,7 +440,8 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
     cmd = [sys.executable, str(script), str(source_path), "--repo", str(goldbach_repo),
            "--module", module, "--rel-path", rel_path, "--community-imports", ",".join(community_imports)]
     if _worker_lease.get() is None:
-        return subprocess.run(cmd, env=build_lean_env(), capture_output=True, text=True, timeout=timeout, check=True)
+        return subprocess.run(cmd, env=build_lean_env(include_extra=True), capture_output=True,
+                              text=True, timeout=timeout, check=True)
     with tempfile.TemporaryFile() as output:
         code, _ = run_compiler(cmd, output=output, cwd=None, local=False, timeout=timeout)
         output.seek(0)
@@ -580,6 +603,21 @@ def _available_pipe_reader(pipe):
     return read
 
 
+def _run_with_log_limit(cmd, **options):
+    """Do not consume an artifact when the compiler log was incomplete."""
+    truncated = False
+
+    def mark_truncated():
+        nonlocal truncated
+        truncated = True
+
+    result = run_compiler(cmd, max_output_bytes=MAX_COMPILER_LOG_BYTES,
+                          on_truncate=mark_truncated, **options)
+    if truncated:
+        raise OSError(COMPILER_OUTPUT_LIMIT)
+    return result
+
+
 def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None, include_git=False,
                  lean_path=(), on_invoke=None, max_output_bytes=None, on_truncate=None, deadline=None):
     env = build_lean_env(lean_bin, temp_home=temp_home, include_git=include_git)
@@ -595,6 +633,14 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
             raise VerificationCancelled("verification lease revoked")
         if lease_deadline is not None:
             deadline = lease_deadline if deadline is None else min(deadline, lease_deadline)
+
+    # Probes can propagate TimeoutExpired before any receipt is built. Never
+    # attach paths or the sandbox argv, even when the lease is already over.
+    def check_deadline(limit):
+        if limit is not None and time.monotonic() >= limit:
+            raise subprocess.TimeoutExpired("compiler", timeout)
+
+    check_deadline(deadline)
     if Path(cmd[0]).name == "systemd-run":
         env = _scope_env(env)
     if os.name == "nt":
@@ -615,8 +661,9 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
     def keep_chunk(chunk):
         nonlocal written
         keep = chunk[:max(0, max_output_bytes - written)]
-        output.write(keep)
-        written += len(keep)
+        if keep:
+            output.write(keep)
+            written += len(keep)
         if len(keep) < len(chunk) and on_truncate is not None:
             on_truncate()
 
@@ -626,8 +673,7 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
         if job is not None:
             launch = [sys.executable, "-I", "-S", "-c", _WINDOWS_COMPILER_GATE, *cmd]
             options["stdin"] = subprocess.PIPE
-        if deadline is not None and time.monotonic() >= deadline:
-            raise subprocess.TimeoutExpired(cmd, timeout)
+        check_deadline(deadline)
         process = subprocess.Popen(launch, **options)
     except BaseException:
         if job is not None:
@@ -720,8 +766,7 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                     reap()
                     drain_remaining()
                     return process.returncode, peak
-                if time.monotonic() >= process_deadline:
-                    raise subprocess.TimeoutExpired(cmd, timeout)
+                check_deadline(process_deadline)
                 if not chunk:
                     time.sleep(0.02)
         except BaseException:
@@ -875,7 +920,7 @@ class Verifier(VerificationChecks):
         with self.compile_lock.slot(), self.workspace_lock.read():
             yield
 
-    def certificate_export(self, payload, *, root, log, timeout=None):
+    def certificate_export(self, payload, *, root, log, timeout=None, overlays=()):
         """Run a Goldbach certificate pipeline inside this Worker's compile domain.
 
         Certificate export used to call ``run_compiler`` directly: it bypassed the
@@ -898,13 +943,13 @@ class Verifier(VerificationChecks):
                     None, lean_bin=self.lean_bin, project_dir=self.project_dir,
                     memory=limits["memory"], pids_limit=self.l1_pids_limit, cpus=limits["cpus"],
                     timeout=inner_timeout, kill_after=kill_after, use_systemd_scope=self.use_systemd_scope,
-                    lake_args=argv, writable=(root,))
+                    lake_args=argv, overlays=overlays, writable=(root,))
             else:
                 # In-place deployment: the container is the sandbox, and the browser
                 # of the export runs exactly like an L1 compile would.
                 command = ["lake", "env", *argv]
-            code, _ = run_compiler(command, output=log, cwd=self.project_dir, timeout=outer_timeout,
-                                   local=True, lean_bin=self.lean_bin)
+            code, _ = _run_with_log_limit(command, output=log, cwd=self.project_dir, timeout=outer_timeout,
+                                        local=True, lean_bin=self.lean_bin)
         return code
 
     def build_module(self, module, image, baseline):
@@ -923,8 +968,8 @@ class Verifier(VerificationChecks):
         with self.compile_lock.slot(), self.workspace_lock.write(), self._compile_slots:
             command = ["lake", "build", f"+{module}:olean"]
             with tempfile.TemporaryFile() as log:
-                code, _ = run_compiler(command, output=log, cwd=self.project_dir,
-                                       timeout=self.l2_timeout, local=True, lean_bin=self.lean_bin)
+                code, _ = _run_with_log_limit(command, output=log, cwd=self.project_dir,
+                                              timeout=self.l2_timeout, local=True, lean_bin=self.lean_bin)
                 if code:
                     log.seek(0)
                     err_text = log.read(2048).decode(errors="replace") or "module build failed"
@@ -1010,10 +1055,8 @@ class Verifier(VerificationChecks):
                         else:
                             errors, compiled, usage = run_compile(source, l2, allow_sorry)
                         resource_limits.update(cgroup_evidence)
-                except subprocess.CalledProcessError as exc:
-                    errors.append("Toolkit preflight did not complete: " + (exc.stderr or exc.stdout or str(exc))[:4096])
-                except (OSError, subprocess.TimeoutExpired, VerificationCancelled) as exc:
-                    errors.append(str(exc))
+                except (OSError, subprocess.SubprocessError) as exc:
+                    errors.append(verification_process_error(exc))
         fact = ""
         if compiled:
             fact = ("Lean rejected the generated source" if errors else
@@ -1182,11 +1225,10 @@ class Verifier(VerificationChecks):
             'theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide\n'
             '#eval IO.println ("ProofMeshSelfcheckLean:" ++ Lean.versionString)\n'
         )
-        timeout = 20
-        if personal:
-            # Allow cold disk reads in both participant modes. The configured
-            # compile limit and the sandbox resource limits still apply.
-            timeout = 180 if "Mathlib" in imports else 60
+        # Cold Mathlib imports can exceed the lightweight probe budget on any
+        # Worker. _compile also enforces the configured L1/L2 deadline.
+        mathlib = any(item == "Mathlib" or item.startswith("Mathlib.") for item in imports)
+        timeout = 180 if mathlib else (60 if personal else 20)
         info = {}
         with self.workspace_reader(), self._compile_slots, lean_overlays((), image_id):
             errors, compiled, _ = self._compile(source, l2, False, "proofMeshSelfcheck", version_info=info,
@@ -1263,9 +1305,11 @@ class Verifier(VerificationChecks):
                                           timeout=outer_timeout, local=True,
                                           lean_bin=self.lean_bin, temp_home=home_dir, lean_path=overlays,
                                           **({"deadline": deadline} if deadline is not None else {}),
-                                          **({"include_git": True, "on_invoke": lambda argv: observed.update(command=argv, launcher_invoked=True, compiler_invoked=None),
-                                              "max_output_bytes": MAX_BENCHMARK_LOG_BYTES,
-                                              "on_truncate": _mark_truncated}
+                                          max_output_bytes=(MAX_BENCHMARK_LOG_BYTES if observed is not None
+                                                            else MAX_COMPILER_LOG_BYTES),
+                                          on_truncate=_mark_truncated,
+                                          **({"include_git": True, "on_invoke": lambda argv: observed.update(
+                                              command=argv, launcher_invoked=True, compiler_invoked=None)}
                                              if observed is not None else {}))
                 compile_ms = round((time.monotonic() - run_start) * 1000)
             except OSError as exc:
@@ -1311,9 +1355,16 @@ class Verifier(VerificationChecks):
                     errors.append("launcher exited without observable Lean execution")
                     checked = False
                 return errors, checked, usage
+            # Even an exit-0 prefix can omit a later placeholder or audit failure.
+            if stream_truncated:
+                return [COMPILER_OUTPUT_LIMIT], False, usage
             diagnostic = ""
             if code or version_info is not None:
-                diagnostic, _ = self._read_bounded_output(output, keep_tail=True)
+                # The launcher already caps this log. Avoid a second head/tail
+                # split through a path or a long source diagnostic before masking.
+                diagnostic, truncated = self._read_bounded_output(output, limit=MAX_COMPILER_LOG_BYTES)
+                if truncated:
+                    return [COMPILER_OUTPUT_LIMIT], False, usage
             if version_info is not None:
                 match = re.search(r"^ProofMeshSelfcheckLean:([0-9A-Za-z.+-]{1,80})$", diagnostic, re.M)
                 if match:
@@ -1324,13 +1375,25 @@ class Verifier(VerificationChecks):
                 paths.add(source_path)
                 if os.name == "nt":
                     paths.add(source_path.replace("\\", "/"))
+
+            def redact(text):
+                project = Path(self.project_dir or ".").resolve()
+                return self._redact_diagnostic_paths(text, (
+                    (path, "Proof.lean"), (cmd[-1], "Proof.lean"),
+                    (home_dir, "<home>"), (tmp, "<tmp>"),
+                    (self.project_dir, "<project>"), (project, "<project>"),
+                    (self.lean_bin, "<lean-bin>"), (Path.home(), "<home>"),
+                    (tempfile.gettempdir(), "<tmp>"),
+                    *((overlay, "<overlay>") for overlay in overlays),
+                ))
+
             if code:
                 if usage.cgroup_oom_kill:
                     return ["compiler cgroup reported an OOM kill"], False, usage
                 if code in (137, -getattr(signal, "SIGKILL", 9)):
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
                 if memory_limit := lean_memory_limit_diagnostic(diagnostic, code):
-                    return [memory_limit], False, usage
+                    return [redact(memory_limit)], False, usage
                 if reported_out_of_memory(diagnostic):
                     # A container kill may not surface as 137; Lean still says so.
                     return ["compiler reported out of memory"], False, usage
@@ -1343,18 +1406,20 @@ class Verifier(VerificationChecks):
                                   and root_package_built(missing[1], direct_module))
                 if root_built and (evidence := _compile_evidence.get()) is not None:
                     evidence["missing_import_root_built"] = True
+                # Source matching and package probes require the original compiler
+                # namespace. Only compact text after removing local paths.
                 if error and not in_body and not root_built and (
-                    MISSING_OBJECT.fullmatch(error[3]) and dependency_object_failure(error, imports, in_body)
+                    missing and dependency_object_failure(error, imports, in_body)
                     or re.fullmatch(r"unknown module prefix '[^']+'", error[3])
                 ):
                     prefix = "verifier dependency missing: "
-                    message = self._compact_compiler_diagnostic(diagnostic[error.start():],
+                    message = self._compact_compiler_diagnostic(redact(diagnostic[error.start():]),
                                                                 limit=MAX_DIAGNOSTIC_CHARS - len(prefix))
                     return [prefix + message], False, usage
                 lean_error = code == 1 and self._has_source_diagnostic(
                     diagnostic, str(cmd[-1]), errors_only=True, before_line=audit_line)
                 exit_message = f"compiler process exited with code {code}"
-                message = self._compact_compiler_diagnostic(diagnostic, fallback_prefix=exit_message + "\n")
+                message = self._compact_compiler_diagnostic(redact(diagnostic), fallback_prefix=exit_message + "\n")
                 return [message or exit_message], lean_error, usage
             if not allow_sorry:
                 output.seek(0)
@@ -1372,7 +1437,7 @@ class Verifier(VerificationChecks):
                     axioms = {item.strip() for item in match[1].split(",")}
                     forbidden = axioms - STANDARD_AXIOMS
                     if forbidden:
-                        return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, usage
+                        return [redact("unapproved axioms: " + ", ".join(sorted(forbidden)))], True, usage
             elif observed is None:
                 output.seek(max(0, output.seek(0, os.SEEK_END) - 8192))
                 lines = output.read().decode(errors="replace").splitlines()
@@ -1402,9 +1467,9 @@ class Verifier(VerificationChecks):
             command = ["lake", "env", "lean", *lean_options, "-R", str(source), "-o", str(olean),
                        str(module_source)]
             local, lean_path = True, tuple(dependencies)
-        with self.workspace_reader(), tempfile.TemporaryFile() as diagnostic:
-            code, _ = run_compiler(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
-                                   local=local, lean_bin=self.lean_bin, lean_path=lean_path)
+        with self.workspace_reader(), self._compile_slots, tempfile.TemporaryFile() as diagnostic:
+            code, _ = _run_with_log_limit(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
+                                          local=local, lean_bin=self.lean_bin, lean_path=lean_path)
             if code:
                 message, _ = self._read_bounded_output(diagnostic, keep_tail=True)
                 message = self._compact_compiler_diagnostic(message)
@@ -1496,6 +1561,18 @@ class Verifier(VerificationChecks):
             return
         observed.update(compiler_invoked=True, launcher_invoked=True,
                         compiler_invocation_evidence=evidence)
+
+    @staticmethod
+    def _redact_diagnostic_paths(diagnostic, replacements):
+        """Mask specific worker paths first, including mixed Windows separators."""
+        paths = dict.fromkeys((str(path).rstrip("/\\"), label) for path, label in replacements if path)
+        for raw, label in sorted(paths, key=lambda pair: len(pair[0]), reverse=True):
+            # A filesystem root, drive or UNC share would rewrite unrelated paths.
+            if not ntpath.splitdrive(raw)[1] or not (os.path.isabs(raw) or ntpath.isabs(raw)):
+                continue
+            pattern = re.escape(raw.replace("\\", "/")).replace("/", r"[\\/]")
+            diagnostic = re.sub(pattern, label, diagnostic, flags=re.IGNORECASE)
+        return diagnostic
 
     @staticmethod
     def _read_bounded_output(output, limit=None, *, keep_tail=False):

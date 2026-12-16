@@ -153,6 +153,33 @@ async fn ledger(pool: &PgPoolHandle) -> Vec<(i32, String, String, f64)> {
     .unwrap()
 }
 
+async fn checkpoint_receipt(pool: &PgPoolHandle) -> String {
+    sqlx::query_scalar(
+        "SELECT result_json FROM submission_receipts
+         WHERE operation = 'save_checkpoint' AND submission_id = 'before-upgrade'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap()
+}
+
+fn check_replay(saved: &Value, replay: &Value) {
+    let mut expected = saved.clone();
+    expected["replayed"] = json!(true);
+    // The released v3.0.0 Host decodes the stored JSON into an f64 on replay.
+    // Its decoder can round by one representable step. Check the original
+    // database receipt byte-for-byte and compare every other field exactly.
+    let original = saved["saved_at"].as_f64().unwrap();
+    let returned = replay["saved_at"].as_f64().unwrap();
+    let steps = original.to_bits().abs_diff(returned.to_bits());
+    assert!(
+        steps <= 1,
+        "checkpoint time changed: {original} to {returned}"
+    );
+    expected["saved_at"] = replay["saved_at"].clone();
+    assert_eq!(replay, &expected);
+}
+
 async fn exercise(drill: Drill) {
     let old_path = env::var_os("PM_V3_HOST").expect("set PM_V3_HOST to the v3.0.0 pm-host binary");
     let old = Path::new(&old_path);
@@ -189,6 +216,8 @@ async fn exercise(drill: Drill) {
     checkpoint["checkpoint"] = json!("trivial");
     let saved = host.call(&drill, "save_checkpoint", &checkpoint).await;
     assert_eq!(saved["replayed"], false);
+    let receipt = checkpoint_receipt(&pool).await;
+    assert_eq!(serde_json::from_str::<Value>(&receipt).unwrap(), saved);
     drop(host);
 
     drill.migrate(current);
@@ -198,8 +227,8 @@ async fn exercise(drill: Drill) {
     let host = drill.start(current).await;
     host.check_task_and_renew(&drill, &lease).await;
     let replay = host.call(&drill, "save_checkpoint", &checkpoint).await;
-    assert_eq!(replay["replayed"], true);
-    assert_eq!(replay["saved_at"], saved["saved_at"]);
+    assert_eq!(checkpoint_receipt(&pool).await, receipt);
+    check_replay(&saved, &replay);
     let mut submission = lease.clone();
     submission["submission_id"] = json!("during-upgrade");
     submission["proof_body"] = json!("trivial");
@@ -219,8 +248,8 @@ async fn exercise(drill: Drill) {
     assert_eq!(polled, job);
     assert_eq!(host.call(&drill, "submit_proof", &submission).await, job);
     let replay = host.call(&drill, "save_checkpoint", &checkpoint).await;
-    assert_eq!(replay["replayed"], true);
-    assert_eq!(replay["saved_at"], saved["saved_at"]);
+    assert_eq!(checkpoint_receipt(&pool).await, receipt);
+    check_replay(&saved, &replay);
     checkpoint["submission_id"] = json!("after-rollback");
     checkpoint["checkpoint"] = json!("exact True.intro");
     assert_eq!(

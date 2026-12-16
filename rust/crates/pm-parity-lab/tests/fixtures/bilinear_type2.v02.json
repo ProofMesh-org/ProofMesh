@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "id": "goldbach-bilinear_type2-v02",
+  "statement": "Finite bilinear_type2 diagnostic against prime, global 1+lambda, and rough even-Omega composite controls.",
+  "mode": "probe",
+  "even_n": [
+    10000,
+    100000,
+    500000,
+    1000000
+  ],
+  "roughness_exp": [
+    0.15,
+    0.25
+  ],
+  "target_task": "L-goldbach-blue-linnik-short-two-power-variance",
+  "target_node": "short2_simultaneous_peaks",
+  "node_version": 1,
+  "deduction": "No proven implication from this finite statistic to the frozen simultaneous-peak integral.",
+  "required_saving": "Unconditional minor-arc integral <= 1.9 N |D|^2 for all sufficiently large even N.",
+  "missing_inputs": [
+    "Uniform analytic estimate with constants",
+    "Lean-checked implication to the frozen node"
+  ],
+  "proof_status": "numerical",
+  "probe_type": "bilinear_type2",
+  "alpha": "mod3",
+  "beta": "liouville",
+  "m_exp": 0.35
+}

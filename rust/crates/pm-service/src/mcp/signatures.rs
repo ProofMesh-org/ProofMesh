@@ -112,63 +112,10 @@ fn is_valid_revision(rev: &str) -> bool {
 }
 
 /// Detect embedded local filesystem paths while ignoring mathematical fractions like `/2`.
+/// Delegates to the shared `pm-barrier-ledger` implementation so the promotion
+/// gate and catalog validators cannot drift.
 pub fn contains_local_path(value: &str) -> bool {
-    if value.contains("file://") {
-        return true;
-    }
-    let bytes = value.as_bytes();
-    let len = bytes.len();
-    for i in 0..len {
-        let at_boundary = i == 0
-            || bytes[i - 1].is_ascii_whitespace()
-            || matches!(bytes[i - 1], b'(' | b'"' | b'\'' | b'=');
-        if !at_boundary {
-            continue;
-        }
-        // Windows drive path: `C:\...` or `C:/...`
-        if i + 2 < len
-            && bytes[i].is_ascii_alphabetic()
-            && bytes[i + 1] == b':'
-            && matches!(bytes[i + 2], b'\\' | b'/')
-            && i + 3 < len
-            && !bytes[i + 3].is_ascii_whitespace()
-        {
-            return true;
-        }
-        // UNC path: `\\host\share`
-        if i + 2 < len
-            && bytes[i] == b'\\'
-            && bytes[i + 1] == b'\\'
-            && !bytes[i + 2].is_ascii_whitespace()
-        {
-            let rest = &value[i + 2..];
-            let token = rest.split(char::is_whitespace).next().unwrap_or("");
-            if token.contains('\\') {
-                return true;
-            }
-        }
-        // POSIX absolute path: `/dir/...` (not `//` rational division) or `/file.ext`
-        if bytes[i] == b'/'
-            && i + 1 < len
-            && !bytes[i + 1].is_ascii_whitespace()
-            && bytes[i + 1] != b'/'
-        {
-            let rest = &value[i + 1..];
-            let token = rest.split(char::is_whitespace).next().unwrap_or("");
-            if let Some((first_seg, _)) = token.split_once('/') {
-                if !first_seg.is_empty() {
-                    return true;
-                }
-            }
-            if [".lean", ".json", ".md", ".toml", ".txt", ".yaml", ".yml"]
-                .iter()
-                .any(|ext| token.ends_with(ext))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    pm_barrier_ledger::contains_local_path(value)
 }
 
 fn minimal_signature(row: &SignatureDecl) -> Value {

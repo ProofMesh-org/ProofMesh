@@ -1244,21 +1244,28 @@ mod tests {
         let svc = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
 
         let started = svc.begin_oauth_flow("/", 500.0).await.unwrap();
+        // Reconstruct what the browser returns from an independent copy of
+        // the fixture. This also checks the state and PKCE verifier lengths.
+        let browser = FixedSecrets::new();
+        let callback_state = browser.token_urlsafe(32).unwrap();
+        let expected_verifier = browser.token_urlsafe(48).unwrap();
+        assert_eq!(started.state, callback_state);
         // State mismatch rejected
         assert!(matches!(
-            svc.consume_oauth_flow(&started.state, "wrong", "code123", 510.0)
+            svc.consume_oauth_flow(&callback_state, "wrong", "code123", 510.0)
                 .await
                 .unwrap_err(),
             DomainError::Forbidden(_)
         ));
         // Single-use consume succeeds once, second attempt fails
-        let (verifier, _) = svc
-            .consume_oauth_flow(&started.state, &started.state, "code123", 510.0)
+        let (verifier, next) = svc
+            .consume_oauth_flow(&callback_state, &started.state, "code123", 510.0)
             .await
             .unwrap();
-        assert!(!verifier.is_empty());
+        assert_eq!(verifier, expected_verifier);
+        assert_eq!(next, "/");
         assert!(matches!(
-            svc.consume_oauth_flow(&started.state, &started.state, "code123", 511.0)
+            svc.consume_oauth_flow(&callback_state, &started.state, "code123", 511.0)
                 .await
                 .unwrap_err(),
             DomainError::Forbidden(_)

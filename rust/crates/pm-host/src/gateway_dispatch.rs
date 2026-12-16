@@ -51,6 +51,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
         None,
     )
     .ok()
+    .map(|(bytes, _stderr)| bytes)
 }
 
 fn verify(dir: &Path, p: &PreparedSource) -> Option<Value> {

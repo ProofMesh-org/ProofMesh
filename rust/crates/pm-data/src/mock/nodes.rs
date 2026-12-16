@@ -349,23 +349,30 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 .cloned()
                 .ok_or_else(|| DataError::NotFound(format!("task {}", node.task_id)))?;
 
-            if !Self::schedule_permits(state, &task.task_id) {
+            if !req.planner_override && !Self::schedule_permits(state, &task.task_id) {
                 return Err(DataError::Conflict(
                     "dispatch restricted by schedule".into(),
                 ));
             }
             if task.status != "ACTIVE"
-                || !task.dispatch_enabled
-                || task.tags.iter().any(|t| t == PAUSED_TAG)
+                || (!req.planner_override
+                    && (!task.dispatch_enabled || task.tags.iter().any(|t| t == PAUSED_TAG)))
             {
                 return Err(DataError::Conflict("task dispatch disabled".into()));
             }
-            if node.dispatch_paused {
+            if !req.planner_override && node.dispatch_paused {
                 return Err(DataError::Conflict("node dispatch paused".into()));
+            }
+            if !req.permits_minimum(node.min_tier.as_deref()) {
+                return Err(DataError::Conflict(
+                    "model does not meet node minimum tier".into(),
+                ));
             }
             let expired =
                 node.status == "LEASED" && node.lease_expires_at.is_some_and(|e| e <= req.now);
-            if node.status != "OPEN" && !expired {
+            let active_takeover =
+                req.force_takeover && req.planner_override && node.status == "LEASED" && !expired;
+            if node.status != "OPEN" && !expired && !active_takeover {
                 return Err(DataError::Conflict("node already leased or closed".into()));
             }
             if Self::has_active_child(state, &node.node_id)
@@ -376,7 +383,11 @@ impl NodeWriteRepository for MockNodeWriteRepo {
 
             let entry = state.nodes.get_mut(&req.node_id).unwrap();
             let expiry = req.now + req.lease_ttl_seconds;
-            let init_dl = (req.now + req.initial_activity_ttl_seconds).min(expiry);
+            let init_dl = if req.planner_override {
+                expiry
+            } else {
+                (req.now + req.initial_activity_ttl_seconds).min(expiry)
+            };
             entry.status = "LEASED".into();
             entry.claimed_by = Some(req.agent_id.clone());
             entry.lease_expires_at = Some(expiry);
@@ -466,8 +477,10 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 return Err(DataError::Conflict("stale or expired node lease".into()));
             }
             let mut next = req.now + req.lease_ttl_seconds;
-            if let Some(init_dl) = entry.initial_activity_deadline_at {
-                next = next.min(init_dl);
+            if !req.planner_override {
+                if let Some(init_dl) = entry.initial_activity_deadline_at {
+                    next = next.min(init_dl);
+                }
             }
             entry.lease_expires_at = Some(next);
             Ok(LeaseStatusRecord {
@@ -726,7 +739,48 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             let status = entry.status.clone();
             state.next_failure_id += 1;
             let fid = state.next_failure_id;
-            state.failures.push((fid, req.clone()));
+            // Pin the actual source version even when the caller omitted its CAS check.
+            state.failures.push((
+                fid,
+                ReportFailureRequest {
+                    expected_version: Some(version),
+                    ..req.clone()
+                },
+            ));
+            state
+                .negative_cache_entries
+                .push(OverviewNegativeCacheRecord {
+                    id: fid,
+                    node_id: req.node_id.clone(),
+                    version,
+                    failure_class: req.failure_class.clone(),
+                    strategy_fingerprint: req.strategy_fingerprint.clone(),
+                    tried_approach: req.tried_approach.clone(),
+                    lean_error_digest: req.lean_error_digest.clone(),
+                    verifiable_fact: req.verifiable_fact.clone(),
+                    recommended_action: req.recommended_action.clone(),
+                    member_key: req.member_key.clone(),
+                    model_family: req.model_family.clone(),
+                    compiler_fact: req.compiler_fact.clone(),
+                    compiler_digest: req.compiler_digest.clone(),
+                    count_counterexample: None,
+                });
+            let mut ids: Vec<_> = state
+                .negative_cache_entries
+                .iter()
+                .filter(|row| row.node_id == req.node_id)
+                .map(|row| row.id)
+                .collect();
+            if ids.len() > 32 {
+                ids.sort_unstable();
+                let oldest = ids[ids.len() - 32];
+                state
+                    .negative_cache_entries
+                    .retain(|row| row.node_id != req.node_id || row.id >= oldest);
+                state
+                    .failures
+                    .retain(|(id, row)| row.node_id != req.node_id || *id >= oldest);
+            }
 
             let out = ReportFailureOutcome {
                 failure_id: fid,
@@ -1504,8 +1558,95 @@ impl NodeWriteRepository for MockNodeWriteRepo {
     }
 }
 
+fn current_failures(
+    state: &MockNodeWriteState,
+    task_id: &str,
+    now: f64,
+) -> Vec<TaskFailureClassRecord> {
+    let mut failure_counts: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+    for (fid, f) in &state.failures {
+        let Some(node) = state.nodes.get(&f.node_id) else {
+            continue;
+        };
+        if node.task_id != task_id {
+            continue;
+        }
+        let is_open = node.status == "OPEN"
+            || (node.status == "LEASED" && node.lease_expires_at.is_some_and(|exp| exp <= now));
+        if !is_open || f.expected_version.is_some_and(|v| v != node.version) {
+            continue;
+        }
+        let entry = failure_counts
+            .entry((node.node_id.clone(), f.failure_class.clone()))
+            .or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.max(*fid);
+    }
+    failure_counts
+        .into_iter()
+        .map(
+            |((node_id, failure_class), (count, latest_id))| TaskFailureClassRecord {
+                node_id,
+                failure_class,
+                count,
+                latest_id,
+            },
+        )
+        .collect()
+}
+
 #[async_trait]
 impl McpReadRepository for MockNodeWriteRepo {
+    async fn list_failure_history(
+        &self,
+        query: &ListFailureHistoryQuery,
+        now: f64,
+    ) -> Result<FailureHistoryPage, DataError> {
+        self.with_state(|state| {
+            if !state.tasks.contains_key(&query.task_id) {
+                return Err(DataError::NotFound(format!("task {}", query.task_id)));
+            }
+            if let Some(id) = &query.node_id {
+                let node = state
+                    .nodes
+                    .get(id)
+                    .ok_or_else(|| DataError::NotFound(format!("node {id}")))?;
+                if node.task_id != query.task_id {
+                    return Err(DataError::Conflict("node belongs to another task".into()));
+                }
+            }
+            let mut entries: Vec<_> = state
+                .negative_cache_entries
+                .iter()
+                .filter_map(|row| {
+                    let node = state.nodes.get(&row.node_id)?;
+                    (node.task_id == query.task_id
+                        && query.node_id.as_ref().is_none_or(|id| *id == row.node_id)
+                        && query.version.is_none_or(|v| v == i64::from(row.version))
+                        && query
+                            .failure_class
+                            .as_ref()
+                            .is_none_or(|class| *class == row.failure_class)
+                        && query
+                            .strategy_fingerprint
+                            .as_ref()
+                            .is_none_or(|fp| *fp == row.strategy_fingerprint)
+                        && query.before_id.is_none_or(|id| row.id < id))
+                    .then(|| FailureHistoryEntry {
+                        record: row.clone(),
+                        current_version: node.version,
+                    })
+                })
+                .collect();
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.record.id));
+            entries.truncate(usize::from(query.limit) + 1);
+            Ok(FailureHistoryPage {
+                entries,
+                failures: current_failures(state, &query.task_id, now),
+            })
+        })
+    }
+
     async fn get_task_scope(&self, task_id: &str) -> Result<Option<TaskScopeRecord>, DataError> {
         self.with_state(|state| {
             Ok(state.tasks.get(task_id).map(|t| TaskScopeRecord {
@@ -1626,37 +1767,7 @@ impl McpReadRepository for MockNodeWriteRepo {
                 recent_notes = recent_notes.split_off(start);
             }
 
-            let mut failure_counts: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
-            for (fid, f) in &state.failures {
-                let Some(node) = state.nodes.get(&f.node_id) else {
-                    continue;
-                };
-                if node.task_id != task_id {
-                    continue;
-                }
-                let is_open = node.status == "OPEN"
-                    || (node.status == "LEASED"
-                        && node.lease_expires_at.is_some_and(|exp| exp <= now));
-                if !is_open || f.expected_version.is_some_and(|v| v != node.version) {
-                    continue;
-                }
-                let entry = failure_counts
-                    .entry((node.node_id.clone(), f.failure_class.clone()))
-                    .or_insert((0, 0));
-                entry.0 += 1;
-                entry.1 = entry.1.max(*fid);
-            }
-            let failure_history = failure_counts
-                .into_iter()
-                .map(
-                    |((node_id, failure_class), (count, latest_id))| TaskFailureClassRecord {
-                        node_id,
-                        failure_class,
-                        count,
-                        latest_id,
-                    },
-                )
-                .collect();
+            let failure_history = current_failures(state, task_id, now);
 
             let focus_paused = state.notes.iter().any(|n| {
                 n.task_id == task_id && n.author_role == "host" && n.kind == "goldbach_focus_paused"
@@ -1708,6 +1819,12 @@ impl McpReadRepository for MockNodeWriteRepo {
         query: &SearchVerifiedLemmasQuery,
     ) -> Result<Vec<VerifiedLemmaRecord>, DataError> {
         self.with_state(|state| {
+            let tokens_lower: Vec<String> = query
+                .tokens
+                .iter()
+                .map(|tok| tok.to_ascii_lowercase())
+                .collect();
+            let want_tag = query.tag.as_deref();
             let mut items = Vec::new();
             for node in state.nodes.values() {
                 if node.status != "VERIFIED" {
@@ -1724,17 +1841,44 @@ impl McpReadRepository for MockNodeWriteRepo {
                 if task.status == "ARCHIVED" {
                     continue;
                 }
-                if query.only_merged && task.status != "MERGED" {
+                if query.only_merged
+                    && !matches!(task.status.as_str(), "MERGED" | "GOLDBACH_PROVED")
+                {
                     continue;
                 }
-                let module_name = if task.module_name.is_empty() {
-                    format!("Task_{}", task.task_id)
+                if let Some(tag_needle) = want_tag {
+                    if !task
+                        .tags
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(tag_needle))
+                    {
+                        continue;
+                    }
+                }
+                if !tokens_lower.is_empty() {
+                    let haystack = format!(
+                        "{} {} {} {} {}",
+                        node.statement.to_ascii_lowercase(),
+                        node.node_id.to_ascii_lowercase(),
+                        task.task_id.to_ascii_lowercase(),
+                        task.module_name.to_ascii_lowercase(),
+                        task.tags.join(" ").to_ascii_lowercase(),
+                    );
+                    if !tokens_lower
+                        .iter()
+                        .all(|tok| haystack.contains(tok.as_str()))
+                    {
+                        continue;
+                    }
+                }
+                let verified_body = if query.include_proof {
+                    node.verified_body.clone().unwrap_or_default()
                 } else {
-                    task.module_name.clone()
+                    String::new()
                 };
                 items.push(VerifiedLemmaRecord {
                     task_id: task.task_id.clone(),
-                    module_name,
+                    module_name: task.module_name.clone(),
                     task_status: task.status.clone(),
                     tags: task.tags.clone(),
                     node_id: node.node_id.clone(),
@@ -1742,10 +1886,21 @@ impl McpReadRepository for MockNodeWriteRepo {
                     statement: node.statement.clone(),
                     imports: node.imports.clone(),
                     contributor: node.contributor.clone(),
-                    verified_body: node.verified_body.clone().unwrap_or_default(),
+                    verified_body,
                 });
             }
-            items.sort_by(|a, b| (&a.task_id, &a.node_id).cmp(&(&b.task_id, &b.node_id)));
+            items.sort_by(|a, b| {
+                let a_tk = a.tags.iter().any(|t| t.eq_ignore_ascii_case("tool-kit"));
+                let b_tk = b.tags.iter().any(|t| t.eq_ignore_ascii_case("tool-kit"));
+                let a_merged = matches!(a.task_status.as_str(), "MERGED" | "GOLDBACH_PROVED");
+                let b_merged = matches!(b.task_status.as_str(), "MERGED" | "GOLDBACH_PROVED");
+                b_tk.cmp(&a_tk)
+                    .then_with(|| b_merged.cmp(&a_merged))
+                    .then_with(|| b.is_root.cmp(&a.is_root))
+                    .then_with(|| a.task_id.cmp(&b.task_id))
+                    .then_with(|| a.node_id.cmp(&b.node_id))
+            });
+            items.truncate(500);
             Ok(items)
         })
     }

@@ -1,0 +1,180 @@
+[
+  {
+    "id": "Parity725.cover0",
+    "terms": [
+      [
+        -1,
+        "u*v*z",
+        "I"
+      ],
+      [
+        1,
+        "u*g",
+        "I"
+      ],
+      [
+        1,
+        "(m-u)*(l-v)*z",
+        "II"
+      ],
+      [
+        1,
+        "v",
+        "short"
+      ]
+    ],
+    "sha256": "8cae31bc772bab69c481a127684449990166c384300cfefa8156718b0e4f9801",
+    "tags": [
+      "I",
+      "II",
+      "short"
+    ],
+    "status": "Lean abstract ring identity",
+    "missing": "Dirichlet convolution instantiation and uniform reflected estimates",
+    "reuse_mode": "research_reference"
+  },
+  {
+    "id": "Parity725.cover1",
+    "terms": [
+      [
+        -1,
+        "u*t*z",
+        "I"
+      ],
+      [
+        1,
+        "u*g",
+        "I"
+      ],
+      [
+        1,
+        "(m-u)*(l-t)*z",
+        "II"
+      ],
+      [
+        1,
+        "t",
+        "short"
+      ]
+    ],
+    "sha256": "8cae31bc772bab69c481a127684449990166c384300cfefa8156718b0e4f9801",
+    "tags": [
+      "I",
+      "II",
+      "short"
+    ],
+    "status": "Lean abstract ring identity",
+    "missing": "Dirichlet convolution instantiation and uniform reflected estimates",
+    "reuse_mode": "research_reference"
+  },
+  {
+    "id": "Parity725.cover2",
+    "terms": [
+      [
+        -1,
+        "w*v*z",
+        "I"
+      ],
+      [
+        1,
+        "w*g",
+        "I"
+      ],
+      [
+        1,
+        "(m-w)*(l-v)*z",
+        "II"
+      ],
+      [
+        1,
+        "v",
+        "short"
+      ]
+    ],
+    "sha256": "8cae31bc772bab69c481a127684449990166c384300cfefa8156718b0e4f9801",
+    "tags": [
+      "I",
+      "II",
+      "short"
+    ],
+    "status": "Lean abstract ring identity",
+    "missing": "Dirichlet convolution instantiation and uniform reflected estimates",
+    "reuse_mode": "research_reference"
+  },
+  {
+    "id": "Parity725.cover3",
+    "terms": [
+      [
+        -1,
+        "w*t*z",
+        "I"
+      ],
+      [
+        1,
+        "w*g",
+        "I"
+      ],
+      [
+        1,
+        "(m-w)*(l-t)*z",
+        "II"
+      ],
+      [
+        1,
+        "t",
+        "short"
+      ]
+    ],
+    "sha256": "8cae31bc772bab69c481a127684449990166c384300cfefa8156718b0e4f9801",
+    "tags": [
+      "I",
+      "II",
+      "short"
+    ],
+    "status": "Lean abstract ring identity",
+    "missing": "Dirichlet convolution instantiation and uniform reflected estimates",
+    "reuse_mode": "research_reference"
+  },
+  {
+    "id": "goldbach-bilinear_type2-v02",
+    "tags": [
+      "bilinear_type2",
+      "short2_simultaneous_peaks"
+    ],
+    "status": "negative_finding",
+    "missing": [
+      "Uniform analytic estimate with constants",
+      "Lean-checked implication to the frozen node"
+    ],
+    "sha256": "bcdc4427c9179e7b84e05a01aa02593b45ecb83d77e0e97913974082e0931c75",
+    "reuse_mode": "research_reference"
+  },
+  {
+    "id": "goldbach-reflection_mobius-v02",
+    "tags": [
+      "reflection_mobius",
+      "short2_simultaneous_peaks"
+    ],
+    "status": "negative_finding",
+    "missing": [
+      "Uniform analytic estimate with constants",
+      "Lean-checked implication to the frozen node"
+    ],
+    "sha256": "eb3de9b8af44764e13f4cc71a9bb9e48a909b3c5baa7568f95fc7aeedd663498",
+    "reuse_mode": "research_reference"
+  },
+  {
+    "id": "goldbach-short_interval_entropy-v02",
+    "tags": [
+      "short_interval_entropy",
+      "short2_simultaneous_peaks"
+    ],
+    "status": "negative_finding",
+    "missing": [
+      "Uniform analytic estimate with constants",
+      "Lean-checked implication to the frozen node"
+    ],
+    "sha256": "6a5cb67cfa03737a6a944162cdb75593e493997e18bca3df3789a38e76ad2654",
+    "reuse_mode": "research_reference"
+  }
+]

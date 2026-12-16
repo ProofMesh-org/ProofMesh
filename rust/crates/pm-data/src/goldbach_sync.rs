@@ -3,6 +3,7 @@ pub mod catalogue;
 pub mod catalogue_cache;
 pub mod import;
 pub mod priority;
+pub mod scan;
 use crate::DataError;
 use pm_domain::goldbach_sync::{Progress, Source, Update};
 use sqlx::{Postgres, Transaction};

@@ -1,0 +1,209 @@
+{
+  "candidate_id": "goldbach-short_interval_entropy-v02",
+  "candidate_sha256": "6a5cb67cfa03737a6a944162cdb75593e493997e18bca3df3789a38e76ad2654",
+  "deduction": "No proven implication from this finite statistic to the frozen simultaneous-peak integral.",
+  "missing_inputs": [
+    "Uniform analytic estimate with constants",
+    "Lean-checked implication to the frozen node"
+  ],
+  "probe_type": "short_interval_entropy",
+  "proof_status": "numerical",
+  "required_saving": "Unconditional minor-arc integral <= 1.9 N |D|^2 for all sufficiently large even N.",
+  "residue_mod_6_groups": {},
+  "rough_control_verdict": "negative_finding",
+  "roughness_exp": [
+    0.15,
+    0.25
+  ],
+  "rows": [
+    {
+      "N": 10000,
+      "detail": {
+        "effective_windows": [
+          [
+            2500,
+            6596
+          ],
+          [
+            6596,
+            9096
+          ],
+          [
+            9096,
+            9997
+          ]
+        ],
+        "metric": "empirical mutual information in bits of lambda(k+1),lambda(k+offset)",
+        "offset": 2,
+        "window": 4096,
+        "window_starts": [
+          2500,
+          5000,
+          5901
+        ]
+      },
+      "global_nu_plus_mass": 3664.0,
+      "global_nu_plus_mean": 9.218172563481807e-06,
+      "prime_mass": 7462.388626177011,
+      "prime_mean": 0.001540016052037841,
+      "rough_controls": {
+        "0.15": {
+          "difference": 0.0014689864735788175,
+          "mass": 2390.0,
+          "mean": 7.102957845902353e-05,
+          "z": 3
+        },
+        "0.25": {
+          "difference": 0.0015292966124649636,
+          "mass": 1526.0,
+          "mean": 1.071943957287741e-05,
+          "z": 10
+        }
+      }
+    },
+    {
+      "N": 100000,
+      "detail": {
+        "effective_windows": [
+          [
+            25000,
+            29096
+          ],
+          [
+            50000,
+            54096
+          ],
+          [
+            95901,
+            99997
+          ]
+        ],
+        "metric": "empirical mutual information in bits of lambda(k+1),lambda(k+offset)",
+        "offset": 2,
+        "window": 4096,
+        "window_starts": [
+          25000,
+          50000,
+          95901
+        ]
+      },
+      "global_nu_plus_mass": 6198.0,
+      "global_nu_plus_mean": 8.414511378178986e-05,
+      "prime_mass": 12176.517093179718,
+      "prime_mean": 0.00207692175738821,
+      "rough_controls": {
+        "0.15": {
+          "difference": 0.0020476550050879446,
+          "mass": 3220.0,
+          "mean": 2.92667523002655e-05,
+          "z": 5
+        },
+        "0.25": {
+          "difference": 0.0018946219249111546,
+          "mass": 2018.0,
+          "mean": 0.00018229983247705552,
+          "z": 17
+        }
+      }
+    },
+    {
+      "N": 500000,
+      "detail": {
+        "effective_windows": [
+          [
+            125000,
+            129096
+          ],
+          [
+            250000,
+            254096
+          ],
+          [
+            495901,
+            499997
+          ]
+        ],
+        "metric": "empirical mutual information in bits of lambda(k+1),lambda(k+offset)",
+        "offset": 2,
+        "window": 4096,
+        "window_starts": [
+          125000,
+          250000,
+          495901
+        ]
+      },
+      "global_nu_plus_mass": 6228.0,
+      "global_nu_plus_mean": 6.930795606278819e-06,
+      "prime_mass": 12247.146281674846,
+      "prime_mean": 0.0016813376215776797,
+      "rough_controls": {
+        "0.15": {
+          "difference": 0.0013149862779028281,
+          "mass": 2776.0,
+          "mean": 0.0003663513436748516,
+          "z": 7
+        },
+        "0.25": {
+          "difference": 0.0015121393797783572,
+          "mass": 1850.0,
+          "mean": 0.0001691982417993225,
+          "z": 26
+        }
+      }
+    },
+    {
+      "N": 1000000,
+      "detail": {
+        "effective_windows": [
+          [
+            250000,
+            254096
+          ],
+          [
+            500000,
+            504096
+          ],
+          [
+            995901,
+            999997
+          ]
+        ],
+        "metric": "empirical mutual information in bits of lambda(k+1),lambda(k+offset)",
+        "offset": 2,
+        "window": 4096,
+        "window_starts": [
+          250000,
+          500000,
+          995901
+        ]
+      },
+      "global_nu_plus_mass": 6026.0,
+      "global_nu_plus_mean": 1.3571936269132084e-05,
+      "prime_mass": 12175.272212341355,
+      "prime_mean": 0.0014980092416471379,
+      "rough_controls": {
+        "0.15": {
+          "difference": 0.001345068047658736,
+          "mass": 2790.0,
+          "mean": 0.00015294119398840192,
+          "z": 7
+        },
+        "0.25": {
+          "difference": 0.0010853505151521368,
+          "mass": 1766.0,
+          "mean": 0.0004126587264950011,
+          "z": 31
+        }
+      }
+    }
+  ],
+  "schema_version": 2,
+  "scoring_rule": "requires roughness 0.15 and 0.25; last three decade bins have same-sign difference >5*sqrt(1/prime_count_floor+1/rough_count), counts>=100, loglog slope>-0.1; finite triage only",
+  "statement": "Finite short_interval_entropy diagnostic against prime, global 1+lambda, and rough even-Omega composite controls.",
+  "target_node": "short2_simultaneous_peaks",
+  "target_task": "L-goldbach-blue-linnik-short-two-power-variance",
+  "trend_loglog_slope": {
+    "0.15": -0.3419727138408843,
+    "0.25": -0.6200491870625889
+  }
+}

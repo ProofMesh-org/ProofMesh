@@ -136,6 +136,71 @@ pub trait ReadService: Send + Sync {
             "dispatch queue service is not wired".into(),
         ))
     }
+
+    /// Result patrol queue for `GET /api/patrol/candidates` (#642).
+    async fn patrol_queue(
+        &self,
+        _auth: &AuthContext,
+        _query: &pm_service::patrol::PatrolQueueQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "patrol queue service is not wired".into(),
+        ))
+    }
+
+    /// Result patrol digest for `GET /api/patrol/digest` (#642).
+    async fn patrol_digest(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "patrol digest service is not wired".into(),
+        ))
+    }
+
+    /// Human review conclusion for `POST /api/patrol/candidates/review`
+    /// (#642). The planner/admin gate is enforced by the route handler.
+    async fn patrol_review(
+        &self,
+        _input: &pm_service::patrol::PatrolReviewInput,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "patrol review service is not wired".into(),
+        ))
+    }
+
+    /// Manual patrol pass for `POST /api/patrol/run` (#642). The
+    /// planner/admin gate is enforced by the route handler.
+    async fn patrol_run(&self, _now: f64) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "patrol run service is not wired".into(),
+        ))
+    }
+
+    /// Goldbach sync health snapshot for `GET /api/goldbach/sync-health`
+    /// (#726). Read-only: the discovery loop writes the snapshot, this only
+    /// reads it back with rolling-window local counters.
+    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "goldbach sync health service is not wired".into(),
+        ))
+    }
+
+    /// Goldbach reflux congestion takeover list for
+    /// `GET /api/goldbach/reflux-congestion` (#726). Read-only: the congestion
+    /// loop writes the snapshot, this only reads it back.
+    async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "goldbach reflux congestion service is not wired".into(),
+        ))
+    }
+
+    /// Goldbach task-breaker snapshot and paused population for
+    /// `GET /api/goldbach/task-breaker` (#726). Read-only: the breaker loop
+    /// writes the snapshot, this only reads it back.
+    async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "goldbach task breaker service is not wired".into(),
+        ))
+    }
 }
 
 /// Prometheus metrics exposition boundary consumed by `GET /metrics`.

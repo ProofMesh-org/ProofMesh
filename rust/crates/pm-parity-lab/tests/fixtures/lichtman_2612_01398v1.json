@@ -1,0 +1,57 @@
+{
+  "id": "lichtman_2612_01398v1",
+  "paper": "Lichtman 2612.01398v1",
+  "target_domain": "FunctionFieldLargeShift",
+  "source_domain": {
+    "function_field": "F_q[T]",
+    "characteristic_condition": "q > (600 e p)^2",
+    "shift_condition": "0 != h, deg h < n"
+  },
+  "representations": [
+    {
+      "rep": "spectral_trace",
+      "name": "sheaf trace formula",
+      "controls": ["max_entry_size"],
+      "tool_mapping": "spectral_trace_kit",
+      "error_exponent_tenths": 80,
+      "log_power": 2
+    },
+    {
+      "rep": "bilinear_matrix",
+      "name": "bilinear matrix completion",
+      "controls": ["total_multiplicity"],
+      "tool_mapping": "bilinear_matrix_kit",
+      "error_exponent_tenths": 90,
+      "log_power": 3
+    }
+  ],
+  "equivalence_edges": [
+    {
+      "from": "spectral_trace",
+      "to": "bilinear_matrix",
+      "transform": "Poincare duality and orthogonality of trace kernels",
+      "strict_equivalence_verified": true
+    }
+  ],
+  "complementary_control_pairs": [["max_entry_size", "total_multiplicity"]],
+  "joint_error_bound": {
+    "exponent_tenths": 60,
+    "log_power": 1
+  },
+  "parity_sensitive": true,
+  "parity_class": "breaks_fixed_shift",
+  "integer_missing_theorems": [
+    {
+      "id": "positive_char_derivative_fiber",
+      "statement": "positive characteristic derivative fiber: d/dT s(T)^p = 0"
+    },
+    {
+      "id": "pellet_formula",
+      "statement": "Pellet formula for Newton polygon slopes"
+    },
+    {
+      "id": "frobenius_deligne_etale_cohomology",
+      "statement": "Frobenius/Deligne/etale cohomology weight bounds"
+    }
+  ]
+}

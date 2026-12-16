@@ -1,6 +1,6 @@
 //! Read-only catalogue projections over the task repository.
 use crate::auth::{AuthContext, ReadRoute};
-use crate::live::tiers::{classify_model, TierConfig};
+use crate::live::tiers::TierConfig;
 use pm_data::{ClusterRepository, DataError, TaskRepository};
 use pm_domain::{
     DomainError, MissingPrerequisite, ModuleSolvability, NodeSummaryRecord,
@@ -359,6 +359,7 @@ pub(crate) fn summary(
     }
 }
 
+#[derive(Clone)]
 pub struct WorkbenchService<R> {
     pub(crate) evidence: Arc<dyn ImportEvidence>,
     repo: R,
@@ -558,8 +559,9 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             .schedule_policy(now)
             .await
             .map_err(DataError::into_domain)?;
-        let caller = classify_model(&query.model_id, &self.tiers.tier_overrides);
-        let caller_tier = caller["tier"].as_str().unwrap_or("U").to_string();
+        let caller_tier = self
+            .tiers
+            .tier_for(&query.model_id, auth.member_id.as_deref());
         let skeleton_caller = matches!(caller_tier.as_str(), "C" | "U");
         let tasks = self
             .repo

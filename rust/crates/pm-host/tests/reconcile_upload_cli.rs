@@ -35,7 +35,15 @@ fn run_cli(
     error: Option<&str>,
 ) {
     let mut command = host_command();
-    command.env_clear().arg("--reconcile-upload");
+    command.env_clear();
+    // Windows: getaddrinfo needs the OS env (SYSTEMROOT) to resolve hosts;
+    // env_clear() strips it and the child then fails name resolution.
+    // Re-add only the non-secret OS variable so the no-credential intent holds.
+    #[cfg(windows)]
+    if let Some(sysroot) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", sysroot);
+    }
+    command.arg("--reconcile-upload");
     if apply {
         command.arg("--apply");
     }

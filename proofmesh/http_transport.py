@@ -37,6 +37,11 @@ def _socket_is_stale(conn):
     if sock is None:
         return True
     try:
+        # poll has no FD_SETSIZE ceiling. Windows still uses socket select.
+        if hasattr(select, "poll"):
+            probe = select.poll()
+            probe.register(sock, select.POLLIN | select.POLLPRI)
+            return bool(probe.poll(0))
         readable, _, errored = select.select([sock], [], [sock], 0.0)
         return bool(readable or errored)
     except (OSError, ValueError):
@@ -297,7 +302,10 @@ class _PooledRawStream(io.RawIOBase):
         self._released = True
         response = self._response
         conn = self._conn
-        if completed and response.version >= 11 and not response.will_close and response.isclosed():
+        if self._pool is None:
+            # urllib owns proxied sockets. There is no pooled connection to return.
+            _close_quietly(response)
+        elif completed and response.version >= 11 and not response.will_close and response.isclosed():
             self._pool.release(self._key, conn)
         else:
             try:
@@ -361,7 +369,7 @@ class _PooledRawStream(io.RawIOBase):
                 self._body_done = True
                 continue
             self._buf.extend(self._decoder.feed(raw, want))
-            if self._response.isclosed():
+            if self._pool is not None and self._response.isclosed():
                 self._body_done = True
         if self._decoder.complete:
             self._finish_connection(completed=True)
@@ -383,18 +391,18 @@ class _PooledRawStream(io.RawIOBase):
 class _KeepAliveResponse:
     """urllib-compatible HTTP response wrapper backed by _PooledRawStream."""
 
-    def __init__(self, response, conn, pool, key, url):
+    def __init__(self, response, url, *, conn=None, pool=None, key=None):
         gunzip = _is_gzip_encoded(response.headers)
         self._raw = _PooledRawStream(response, conn, pool, key, gunzip=gunzip)
         self._reader = io.BufferedReader(self._raw)
         self.headers = _strip_gzip_headers(response.headers) if gunzip else response.headers
-        self.status = response.status
-        self.code = response.status
-        self.reason = response.reason
-        self.msg = response.reason
+        self.status = getattr(response, "status", getattr(response, "code", None))
+        self.code = self.status
+        self.reason = getattr(response, "reason", getattr(response, "msg", ""))
+        self.msg = self.reason
         self.url = url
-        self.version = response.version
-        if response.isclosed():
+        self.version = getattr(response, "version", None)
+        if pool is not None and response.isclosed():
             # Responses with no body (e.g. 204/304/HEAD) are already complete on arrival.
             self._raw._mark_bodyless()
 
@@ -471,7 +479,8 @@ class _KeepAliveMixin:
             return super().do_open(http_class, req, **http_conn_args)
 
         context = http_conn_args.get("context")
-        pool_key = (self._scheme, host, id(context) if context is not None else 0)
+        # Keep the context alive for as long as its idle connections exist.
+        pool_key = (self._scheme, host, context)
         body = req.data
         retryable_body = body is None or isinstance(body, (bytes, bytearray, memoryview))
         timeout = req.timeout if req.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT else socket.getdefaulttimeout()
@@ -504,7 +513,7 @@ class _KeepAliveMixin:
             except Exception:
                 _close_quietly(conn)
                 raise
-            return _KeepAliveResponse(response, conn, self._pool, pool_key, req.get_full_url())
+            return _KeepAliveResponse(response, req.get_full_url(), conn=conn, pool=self._pool, key=pool_key)
 
 
 class KeepAliveHTTPHandler(_KeepAliveMixin, urllib.request.HTTPHandler):
@@ -525,84 +534,14 @@ class KeepAliveHTTPSHandler(_KeepAliveMixin, urllib.request.HTTPSHandler):
             self._pool = pool
 
 
-class _ProxyGzipResponse:
-    """Fallback gzip decoder for responses routed through an explicit HTTP proxy."""
-
-    def __init__(self, response):
-        self._response = response
-        self._decoder = _GzipDecoder()
-        self._buf = bytearray()
-        self._body_done = False
-        self._done = False
-        self.headers = _strip_gzip_headers(response.headers)
-        self.status = getattr(response, "status", getattr(response, "code", None))
-        self.code = self.status
-        self.reason = getattr(response, "reason", getattr(response, "msg", ""))
-        self.msg = self.reason
-        self.url = response.geturl()
-
-    def info(self):
-        return self.headers
-
-    def geturl(self):
-        return self.url
-
-    def getcode(self):
-        return self.code
-
-    def _fill(self, target):
-        """Decode until the buffer holds ``target`` bytes, or the whole body when None."""
-        while not self._done:
-            if target is not None:
-                if len(self._buf) >= target:
-                    return
-                budget = target - len(self._buf)
-            else:
-                budget = None
-            if self._decoder.has_pending:
-                self._buf.extend(self._decoder.feed(b"", budget))
-                continue
-            if self._body_done:
-                self._buf.extend(self._decoder.finish())
-                self._done = True
-                continue
-            raw = _read_http_body_chunk(self._response, _GZIP_CHUNK)
-            if not raw:
-                self._body_done = True
-                continue
-            self._buf.extend(self._decoder.feed(raw, budget))
-
-    def read(self, amt=None):
-        if amt is None or amt < 0:
-            self._fill(None)
-            out = bytes(self._buf)
-            self._buf.clear()
-            return out
-        self._fill(amt)
-        out = bytes(self._buf[:amt])
-        del self._buf[:amt]
-        return out
-
-    @property
-    def closed(self):
-        return getattr(self._response, "closed", False)
-
-    def close(self):
-        self._response.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-
-
 class _ProxyGzipHandler(urllib.request.BaseHandler):
     handler_order = 900  # Run before HTTPErrorProcessor (1000) so error bodies are decoded too.
 
     def http_response(self, request, response):
         if not isinstance(response, _KeepAliveResponse) and _is_gzip_encoded(response.headers):
-            return _ProxyGzipResponse(response)
+            # Use one decoder and BufferedReader for read(), readline() and
+            # iteration, including HTTP error bodies. urllib retains the proxy.
+            return _KeepAliveResponse(response, response.geturl())
         return response
 
     https_response = http_response

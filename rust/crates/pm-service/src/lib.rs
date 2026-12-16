@@ -29,7 +29,10 @@ pub use account::{
 pub use auth::AuthService;
 pub use live::LiveService;
 pub use mcp::McpService;
-pub use patrol::{run_result_patrol, PatrolRunReport, PatrolStatusUpgrade};
+pub use patrol::{
+    run_result_patrol, PatrolQueueQuery, PatrolReviewInput, PatrolRunReport, PatrolService,
+    PatrolStatusUpgrade, PATROL_STATUS_CLASSES,
+};
 pub use planner::{AdminSettingsService, PlannerWriteService, RuntimeSettingsService};
 pub use verifier::VerifierService;
 pub use workbench::WorkbenchService;
@@ -39,6 +42,18 @@ pub struct ServiceRegistry<R, S> {
     pub auth: AuthService<R>,
     pub live: LiveService<R, S>,
     pub workbench: WorkbenchService<R>,
+    /// #642 patrol queue/digest slice. `None` when the host did not wire a
+    /// patrol repository (mock registries); the router answers 503 then.
+    pub patrol: Option<patrol::PatrolService>,
+    /// #726 Goldbach sync-health slice. `None` when the host did not wire a
+    /// sync-health repository (mock registries); the router answers 503 then.
+    pub sync_health: Option<std::sync::Arc<dyn pm_data::GoldbachSyncHealthRepository>>,
+    /// #726 Goldbach reflux congestion slice. `None` when the host did not
+    /// wire a reflux repository (mock registries); the router answers 503 then.
+    pub reflux_congestion: Option<std::sync::Arc<dyn pm_data::RefluxCongestionRepository>>,
+    /// #726 Goldbach task-breaker slice. `None` when the host did not wire
+    /// a breaker repository (mock registries); the router answers 503 then.
+    pub task_breaker: Option<std::sync::Arc<dyn pm_data::TaskBreakerRepository>>,
 }
 impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceRegistry<R, S> {
     pub fn with_import_evidence(
@@ -47,6 +62,47 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
     ) -> Self {
         self.workbench.evidence = evidence.clone();
         self.live.evidence = evidence;
+        self
+    }
+
+    /// Wires the #642 patrol slice. Kept separate from [`Self::new`] because
+    /// `PatrolRepository` is an independent trait from the registry's base
+    /// repository bounds.
+    pub fn with_patrol(mut self, repo: std::sync::Arc<dyn pm_data::PatrolRepository>) -> Self {
+        self.patrol = Some(patrol::PatrolService::new(repo));
+        self
+    }
+
+    /// Wires the #726 Goldbach sync-health slice. Kept separate from
+    /// [`Self::new`] because `GoldbachSyncHealthRepository` is an independent
+    /// trait from the registry's base repository bounds.
+    pub fn with_sync_health(
+        mut self,
+        repo: std::sync::Arc<dyn pm_data::GoldbachSyncHealthRepository>,
+    ) -> Self {
+        self.sync_health = Some(repo);
+        self
+    }
+
+    /// Wires the #726 Goldbach reflux congestion slice. Kept separate from
+    /// [`Self::new`] because `RefluxCongestionRepository` is an independent
+    /// trait from the registry's base repository bounds.
+    pub fn with_reflux_congestion(
+        mut self,
+        repo: std::sync::Arc<dyn pm_data::RefluxCongestionRepository>,
+    ) -> Self {
+        self.reflux_congestion = Some(repo);
+        self
+    }
+
+    /// Wires the #726 Goldbach task-breaker slice. Kept separate from
+    /// [`Self::new`] because `TaskBreakerRepository` is an independent trait
+    /// from the registry's base repository bounds.
+    pub fn with_task_breaker(
+        mut self,
+        repo: std::sync::Arc<dyn pm_data::TaskBreakerRepository>,
+    ) -> Self {
+        self.task_breaker = Some(repo);
         self
     }
 
@@ -61,6 +117,10 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
             auth: AuthService::new(repo.clone(), credentials),
             live,
             workbench: WorkbenchService::new(repo, tiers),
+            patrol: None,
+            sync_health: None,
+            reflux_congestion: None,
+            task_breaker: None,
         }
     }
 }

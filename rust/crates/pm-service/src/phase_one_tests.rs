@@ -425,6 +425,67 @@ fn routing_uses_exact_then_ordered_globs_with_member_privacy() {
         .contains(&json!("personal")));
 }
 #[tokio::test]
+async fn dispatch_and_private_live_use_the_callers_tier_without_sharing_exceptions() {
+    let db = repo();
+    let model = "gpt-6.3-astra";
+    db.seed(|s| {
+        for name in ["Ada", "Bo"] {
+            s.presence.push(MemberPresenceRecord {
+                member_key: name.into(),
+                roles: vec!["prover".into()],
+                last_seen_at: 99.,
+                model_id: model.into(),
+                ..Default::default()
+            });
+        }
+    });
+    let registry = ServiceRegistry::new(
+        db.clone(),
+        db,
+        config(),
+        TierConfig {
+            tier_overrides: vec![("gpt-*".into(), "A".into())],
+            member_tier_overrides: [("Ada".into(), vec![(model.into(), "S".into())])].into(),
+        },
+    );
+    let query = dispatch::DispatchQuery::parse(None, None, None, Some(model), None).unwrap();
+    for (name, expected) in [("Ada", "S"), ("Bo", "A")] {
+        let auth = member("prover", name);
+        let queue = registry
+            .workbench
+            .dispatch_queue(&auth, 100., &query, "lean")
+            .await
+            .unwrap();
+        assert_eq!(queue["caller_tier"], expected);
+        assert_eq!(
+            queue["caller_tier"],
+            registry.live.model_tiers_for(&auth, Some(model)).unwrap()["classification"]["tier"]
+        );
+    }
+    for (caller, public, ada_tier) in [
+        (member("prover", "Ada"), false, "S"),
+        (member("admin", "ops"), false, "S"),
+        (member("prover", "Bo"), false, "A"),
+        (member("prover", "Ada"), true, "A"),
+        (AuthContext::default(), true, "A"),
+    ] {
+        let snapshot = registry
+            .live
+            .cluster_live(&caller, 100., public, None, 10.)
+            .await
+            .unwrap();
+        let rows = snapshot.payload["online"]["provers"]["members"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["member"], "Ada");
+        assert_eq!(rows[0]["model_tier"], ada_tier);
+        assert_eq!(rows[1]["member"], "Bo");
+        assert_eq!(rows[1]["model_tier"], "A");
+    }
+}
+
+#[tokio::test]
 async fn notice_feeds_apply_route_audience_privacy_and_time() {
     let db = repo();
     db.seed(|s| {

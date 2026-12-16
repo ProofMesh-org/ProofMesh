@@ -1,64 +1,15 @@
 //! Native Prover read paths, broadcasts, and replan proposals.
 //!
 //! This module deliberately contains the MCP-shaped validation and response
-//! assembly.  SQL and transaction boundaries stay behind `McpProverRepository`.
+//! assembly.  SQL and transaction boundaries stay in pm-data.
 
 use super::{McpService, McpSession, NativeToolError};
-use crate::live::tiers::tier_catalog_payload;
 use pm_data::{McpProverRepository, NodeWriteRepository};
 use serde_json::{json, Value};
 
-const GUIDE: &str = crate::mcp::catalog::DECOMPOSITION_GUIDANCE;
+mod history;
 
-pub(crate) fn input_schema(name: &str) -> Value {
-    let properties = match name {
-        "get_model_tiers" => json!({"model_id":{"type":"string"}}),
-        "list_failure_history" => {
-            json!({"task_id":{"type":"string"},"node_id":{"type":"string"},"version":{"type":"integer"},"failure_class":{"type":"string"},"strategy_fingerprint":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"before_id":{"type":"integer"}})
-        }
-        "list_global_notices" => {
-            json!({"after_id":{"type":"integer","minimum":0},"unread":{"type":"boolean"}})
-        }
-        "acknowledge_global_notice" | "revoke_global_notice" => {
-            json!({"notice_id":{"type":"integer","minimum":1}})
-        }
-        "publish_global_notice" => {
-            json!({"request_key":{"type":"string","minLength":1,"maxLength":128},"body":{"type":"string","minLength":1,"maxLength":4096},"audience":{"type":"string","enum":["human","agent"]},"level":{"type":"string","enum":["info","warning","critical"]},"public":{"type":"boolean"},"action":{"type":"string","enum":["inform","normal","pause","focus"]},"task_id":{"type":"string"},"starts_at":{"type":"number"},"expires_at":{"type":"number"},"deadline":{"type":"number"}})
-        }
-        "propose_replan" => {
-            json!({"target_node_id":{"type":"string"},"glue_proof":{"type":"string"},"rationale":{"type":"string"},"child_specs":{"type":"array"},"keep_children":{"type":"array"},"shared_child_ids":{"type":"array"},"glue_helpers":{"type":"string"},"model_id":{"type":"string"},"model_family":{"type":"string"},"harness":{"type":"string"}})
-        }
-        "list_replan_proposals" => {
-            json!({"task_id":{"type":"string"},"status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]}})
-        }
-        "review_replan_proposal" => {
-            json!({"proposal_id":{"type":"string"},"decision":{"type":"string","enum":["approve","reject"]},"review_note":{"type":"string"},"small_case":{"type":"string"},"counterexample":{"type":"string"}})
-        }
-        "replan_node" => {
-            json!({"node_id":{"type":"string","minLength":1},"new_statement":{"type":"string"},"child_specs":{"type":"array","maxItems":8},"glue_proof":{"type":"string"},"proof_body":{"type":"string"},"keep_children":{"type":"array","items":{"type":"string"}}})
-        }
-        "review_count_counterexample" => {
-            json!({"node_id":{"type":"string","minLength":1},"failure_id":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["confirm","dismiss"]},"review_note":{"type":"string","minLength":1,"maxLength":2048}})
-        }
-        _ => json!({}),
-    };
-    let mut schema = json!({"type":"object","properties":properties});
-    let required = match name {
-        "list_failure_history" => json!(["task_id"]),
-        "acknowledge_global_notice" | "revoke_global_notice" => json!(["notice_id"]),
-        "publish_global_notice" => json!(["request_key", "body"]),
-        "propose_replan" => json!(["target_node_id", "glue_proof", "rationale"]),
-        "list_replan_proposals" => json!(["task_id"]),
-        "review_replan_proposal" => json!(["proposal_id", "decision"]),
-        "replan_node" => json!(["node_id"]),
-        "review_count_counterexample" => {
-            json!(["node_id", "failure_id", "decision", "review_note"])
-        }
-        _ => json!([]),
-    };
-    schema["required"] = required;
-    schema
-}
+const GUIDE: &str = crate::mcp::catalog::DECOMPOSITION_GUIDANCE;
 
 pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
     service: &McpService<R>,
@@ -76,51 +27,44 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
     let result = match name {
         "get_decomposition_guide" => Some(json!({"format":"markdown","markdown":GUIDE})),
         "get_model_tiers" => {
-            let mut payload = tier_catalog_payload(&[]);
-            if let Some(model_id) = args.get("model_id").and_then(Value::as_str) {
-                let normalized = crate::live::tiers::normalize_model_id(model_id)?;
-                payload["classification"] = crate::live::tiers::classify_model(&normalized, &[]);
-            } else if args.get("model_id").is_some() {
-                return Err(
-                    pm_domain::DomainError::BadRequest("model_id must be a string".into()).into(),
-                );
-            }
-            Some(payload)
+            let model_id = args
+                .get("model_id")
+                .map(|id| {
+                    id.as_str().ok_or_else(|| {
+                        pm_domain::DomainError::BadRequest("model_id must be a string".into())
+                    })
+                })
+                .transpose()?;
+            Some(service.config.model_tiers.query(&session.auth, model_id)?)
         }
-        "list_failure_history" => {
-            let task_id = required(args, "task_id")?;
-            validate_bounded(args, "limit", 1, 50)?;
-            let bundle = service
-                .repo
-                .get_task_overview_bundle(task_id, now)
-                .await
-                .map_err(pm_data::DataError::into_domain)?
-                .ok_or_else(|| pm_domain::DomainError::NotFound(format!("task {task_id}")))?;
-            let mut failures: Vec<Value> = bundle
-                .failure_history
-                .into_iter()
-                .map(|r| json!(r))
-                .collect();
-            if let Some(node_id) = args.get("node_id").and_then(Value::as_str) {
-                failures.retain(|v| v.get("node_id").and_then(Value::as_str) == Some(node_id));
+        "list_failure_history" => Some(history::list(service, session, args, now).await?),
+        "list_global_notices" | "acknowledge_global_notice" => {
+            let recipient = session.notice_recipient();
+            if name == "acknowledge_global_notice" && recipient.is_none() {
+                return Err(pm_domain::DomainError::Forbidden(
+                    "a member identity is required".into(),
+                )
+                .into());
             }
-            if let Some(class) = args.get("failure_class").and_then(Value::as_str) {
-                if !crate::mcp::catalog::FAILURE_CLASSES.contains(&class) {
-                    return Err(
-                        pm_domain::DomainError::BadRequest("unknown failure_class".into()).into(),
-                    );
+            if name == "list_global_notices" {
+                if args
+                    .get("after_id")
+                    .is_some_and(|v| v.as_i64().is_none_or(|id| id < 0))
+                {
+                    return Err((-32602, "invalid cursor".into()).into());
                 }
-                failures.retain(|v| v.get("failure_class").and_then(Value::as_str) == Some(class));
+                if args.get("unread").is_some_and(|v| !v.is_boolean()) {
+                    return Err((-32602, "unread must be boolean".into()).into());
+                }
             }
-            Some(json!({"task_id":task_id,"failures":failures,"next_cursor":null}))
+            Some(
+                service
+                    .repo
+                    .prover_notice_call(name, recipient.unwrap_or_default(), args, now)
+                    .await
+                    .map_err(pm_data::DataError::into_domain)?,
+            )
         }
-        "list_global_notices" | "acknowledge_global_notice" => Some(
-            service
-                .repo
-                .prover_notice_call(name, actor, args, now)
-                .await
-                .map_err(pm_data::DataError::into_domain)?,
-        ),
         "publish_global_notice" | "revoke_global_notice" => Some(
             service
                 .repo
@@ -135,26 +79,113 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                 .await
                 .map_err(pm_data::DataError::into_domain)?,
         ),
+        "search_success_cases" => Some(search_success_cases(service, args)?),
         _ => None,
     };
     Ok(result)
 }
 
-fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, NativeToolError> {
-    match args.get(key) {
-        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value),
-        _ => Err(pm_domain::DomainError::BadRequest(format!("{key} is required")).into()),
-    }
-}
+/// Read-only success-proof-case search (`search_success_cases`).
+///
+/// The indexed corpus is static Rust data loaded by `pm-service`; this tool never
+/// writes tasks, leases, failures, notes, or tool packages.
+fn search_success_cases<R>(
+    service: &McpService<R>,
+    args: &Value,
+) -> Result<Value, pm_domain::DomainError> {
+    use pm_domain::DomainError;
 
-fn validate_bounded(args: &Value, key: &str, min: i64, max: i64) -> Result<(), NativeToolError> {
-    if let Some(value) = args.get(key) {
-        if value.as_i64().is_none_or(|n| !(min..=max).contains(&n)) {
-            return Err(pm_domain::DomainError::BadRequest(format!(
-                "{key} must be an integer from {min} to {max}"
-            ))
-            .into());
+    super::reject_embedded_credentials(args)?;
+    let query = match args.get("query") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err(DomainError::BadRequest("query must be a string".into())),
+    };
+    let techniques = match args.get("techniques") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out: Vec<String> = Vec::new();
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(DomainError::BadRequest(
+                        "techniques must be an array of strings".into(),
+                    ));
+                };
+                if !out.iter().any(|existing| existing == name) {
+                    out.push(name.to_string());
+                }
+            }
+            out
         }
+        Some(_) => {
+            return Err(DomainError::BadRequest(
+                "techniques must be an array of strings".into(),
+            ))
+        }
+    };
+    let exclude_grh = super::optional_bool(args, "exclude_grh")?.unwrap_or(false);
+    let proof_role = super::optional_nonempty_str(args, "proof_role")?.map(str::to_string);
+    let target_profile = super::optional_nonempty_str(args, "target_profile")?.map(str::to_string);
+    let limit_raw = super::optional_i64(args, "limit")?
+        .unwrap_or(pm_success_miner::SEARCH_LIMIT_DEFAULT as i64);
+    if !(1..=pm_success_miner::SEARCH_LIMIT_MAX as i64).contains(&limit_raw) {
+        return Err(DomainError::BadRequest(format!(
+            "limit must be an integer from 1 to {}",
+            pm_success_miner::SEARCH_LIMIT_MAX
+        )));
     }
-    Ok(())
+    let offset_raw = super::optional_i64(args, "offset")?.unwrap_or(0);
+    if offset_raw < 0 {
+        return Err(DomainError::BadRequest(
+            "offset must be a nonnegative 63-bit integer".into(),
+        ));
+    }
+    let request = pm_success_miner::SearchRequest {
+        query,
+        techniques,
+        exclude_grh,
+        proof_role,
+        target_profile,
+        limit: limit_raw as usize,
+        offset: offset_raw as usize,
+    };
+    let corpus = &service.config.success_cases;
+    let response = corpus
+        .index
+        .search(&request)
+        .map_err(DomainError::BadRequest)?;
+    let mut payload = serde_json::to_value(&response)
+        .map_err(|e| DomainError::Internal(format!("encode success case search: {e}")))?;
+    let corpus_stats = serde_json::to_value(&corpus.index.corpus)
+        .map_err(|e| DomainError::Internal(format!("encode corpus stats: {e}")))?;
+    let assumptions = serde_json::to_value(&corpus.index.assumptions)
+        .map_err(|e| DomainError::Internal(format!("encode assumption stats: {e}")))?;
+    let obj = payload
+        .as_object_mut()
+        .ok_or_else(|| DomainError::Internal("success case payload is not an object".into()))?;
+    obj.insert("available".into(), json!(true));
+    obj.insert("read_only".into(), json!(true));
+    obj.insert("index_source".into(), json!(corpus.source));
+    obj.insert(
+        "using_builtin_fixture".into(),
+        json!(corpus.source == "builtin_fixture"),
+    );
+    obj.insert("load_warning".into(), json!(corpus.warning));
+    obj.insert("index_sha256".into(), json!(corpus.index.canonical_sha256));
+    obj.insert("schema_version".into(), json!(corpus.index.schema_version));
+    obj.insert("generator".into(), json!(corpus.index.generator));
+    obj.insert(
+        "generator_version".into(),
+        json!(corpus.index.generator_version),
+    );
+    obj.insert("corpus".into(), corpus_stats);
+    obj.insert("assumptions".into(), assumptions);
+    obj.insert("policy".into(), json!(pm_success_miner::SEARCH_POLICY));
+    let hint = if corpus.source == "builtin_fixture" {
+        "Built-in curated fixture index. Set PM_SUCCESS_CORPUS_INDEX to a full index built with `pm-success-miner index` to search the complete corpus."
+    } else {
+        "Index loaded from PM_SUCCESS_CORPUS_INDEX. Cases are static reference evidence; verify any transfer in Lean before use."
+    };
+    obj.insert("hint".into(), json!(hint));
+    Ok(payload)
 }

@@ -92,6 +92,10 @@ pub struct PatrolCandidateRecord {
     pub status_class: String,
     pub statement: String,
     pub merged_source: Option<String>,
+    /// Whether the row carries a merged proof source. The raw source never
+    /// leaves the controlled task routes (#687 review: patrol responses must
+    /// not leak private proof source), so reads only carry this flag.
+    pub has_merged_source: bool,
     pub merge_version: Option<i32>,
     pub depends_on: Vec<String>,
     pub first_seen_at: f64,

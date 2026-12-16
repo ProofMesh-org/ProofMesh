@@ -1,0 +1,60 @@
+{
+  "review_source": "round2 review #729 blocking 2",
+  "cases": [
+    {
+      "id": "insufficient_evidence_missing_input",
+      "candidate": {
+        "candidate_id": "parity-candidate-json",
+        "family_id": "parity725-family-json",
+        "parity_class": "harman_type_ii",
+        "shift_regime": "reflected_all_even_N",
+        "representation_kind": "dirichlet_conv",
+        "source_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "config_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "report_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "lean_reduction_skeleton": "theorem reduction : True := trivial",
+        "route_description": "finite combinatorial parallelogram identity for a rectangular grid",
+        "missing_inputs": [
+          {
+            "text": "Uniform reflected estimate for fixed shifts and all sufficiently large even N",
+            "tier": "InsufficientEvidence",
+            "isolated": false
+          }
+        ]
+      },
+      "original_behavior": {
+        "allowed": true,
+        "tier": "R0_classical_established"
+      },
+      "expected": {
+        "allowed": false,
+        "tier": "insufficient_evidence",
+        "blocked_reason_contains": "insufficient_evidence_missing_input"
+      },
+      "hit_basis": "ReachabilityTier::InsufficientEvidence fell through the missing-input match without a blocking reason",
+      "missing_theorem": "Uniform reflected estimate for fixed shifts and all sufficiently large even N"
+    }
+  ],
+  "parse_error_cases": [
+    {
+      "id": "missing_source_digest",
+      "remove_field": "source_sha256",
+      "expected_reason_contains": "missing_source_sha256"
+    },
+    {
+      "id": "empty_missing_input_text",
+      "mutate": {"missing_inputs": [{"text": "", "tier": "R0_classical_established", "isolated": false}]},
+      "expected_reason_contains": "empty_missing_inputs[0].text"
+    },
+    {
+      "id": "unknown_tier_enum",
+      "mutate": {"missing_inputs": [{"text": "estimate", "tier": "R9", "isolated": false}]},
+      "expected_reason_contains": "unknown_missing_inputs[0].tier"
+    },
+    {
+      "id": "contradictory_isolation",
+      "mutate": {"missing_inputs": [{"text": "estimate", "tier": "R1_known_local_reduction", "isolated": true}]},
+      "expected_reason_contains": "contradictory_missing_inputs[0].isolation"
+    }
+  ]
+}

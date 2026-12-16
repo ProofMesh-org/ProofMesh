@@ -12,8 +12,12 @@ pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod oauth;
+pub mod patrol;
 pub mod planner;
+pub mod reflux;
 pub mod runtime;
+pub mod sync;
+pub mod task_breaker;
 pub mod tasks;
 pub mod verifiers;
 
@@ -25,6 +29,39 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
 use crate::extract::etag_matches_headers;
+
+/// A notice read must not fail or stall an already committed MCP or Worker reply.
+async fn pending_broadcasts(
+    state: &crate::AppState,
+    recipient: Option<&str>,
+    now: f64,
+) -> Option<Value> {
+    let feed = state.service().worker_broadcasts(recipient, now);
+    let feed = match tokio::time::timeout(std::time::Duration::from_millis(100), feed).await {
+        Ok(Ok(Some(feed))) => feed,
+        Ok(Ok(None)) => return None,
+        Err(_) => {
+            tracing::warn!("agent broadcast time budget elapsed");
+            return None;
+        }
+        Ok(Err(error)) => {
+            let error = crate::error::ApiError::from(error);
+            tracing::warn!(
+                error_code = error.code(),
+                status = %error.status(),
+                "agent broadcasts unavailable after committed reply"
+            );
+            return None;
+        }
+    };
+    let has_notices = feed["notices"]
+        .as_array()
+        .is_some_and(|notices| !notices.is_empty());
+    let has_schedule = feed["schedule"]["generation"]
+        .as_i64()
+        .is_some_and(|generation| generation != 0);
+    (has_notices || has_schedule).then_some(feed)
+}
 
 /// Complete public endpoint directory, mirrored from `proofmesh/server.py`.
 ///
@@ -40,6 +77,13 @@ pub fn endpoint_directory() -> &'static Value {
             "leaderboard": "/api/leaderboard",
             "tasks": "/api/tasks",
             "dispatch_queue": "/api/dispatch/queue",
+            "patrol_candidates": "/api/patrol/candidates",
+            "patrol_digest": "/api/patrol/digest",
+            "patrol_review": "/api/patrol/candidates/review",
+            "patrol_run": "/api/patrol/run",
+            "sync_health": "/api/goldbach/sync-health",
+            "reflux_congestion": "/api/goldbach/reflux-congestion",
+            "task_breaker": "/api/goldbach/task-breaker",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",

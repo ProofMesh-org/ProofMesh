@@ -1,5 +1,5 @@
 //! One timer tick for existing Host tasks. No lease acquisition or upload API.
-use crate::gateway_status::read_catalogue;
+use crate::gateway_status::{read_catalogue, StatusError};
 use async_trait::async_trait;
 use pm_data::{
     goldbach_sync::{catalogue::Scan, priority::Batch, Checkpoint},
@@ -71,7 +71,20 @@ impl Reader for PublicReader {
         tokio::task::spawn_blocking(move || read_catalogue(&cli, &site))
             .await
             .map_err(|_| ReadError::Unavailable)?
-            .map_err(|_| ReadError::Unavailable)
+            .map_err(|error| {
+                // Keep the upstream retry window instead of flattening a 429
+                // into Unavailable, so the sync loop can honor the backoff.
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|t| t.as_secs_f64())
+                    .unwrap_or(0.);
+                match error {
+                    StatusError::RateLimited(seconds) => {
+                        ReadError::RateLimited(now + seconds as f64)
+                    }
+                    _ => ReadError::Unavailable,
+                }
+            })
     }
     async fn detail(&self, id: &str) -> Result<Value, ReadError> {
         let mut url = self.endpoint.clone();

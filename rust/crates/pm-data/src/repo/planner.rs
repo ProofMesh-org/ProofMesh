@@ -653,6 +653,8 @@ impl PlannerWriteRepository for PgRepositories {
             current.priority = priority;
         }
         if params.tags.is_some() || params.catalogue_paused.is_some() {
+            let resuming = params.catalogue_paused == Some(false)
+                && current.tags.iter().any(|tag| tag == CATALOGUE_PAUSE_TAG);
             current.tags = compute_updated_task_tags(
                 &params.actor.role,
                 &params.task_id,
@@ -660,6 +662,11 @@ impl PlannerWriteRepository for PgRepositories {
                 params.tags.as_deref(),
                 params.catalogue_paused,
             )?;
+            if resuming {
+                crate::task_breaker::acknowledge_task_failures(&mut tx, &params.task_id)
+                    .await
+                    .map_err(DataError::into_domain)?;
+            }
         }
         if let Some(co) = &params.co_planners {
             current.co_planners = co.clone();

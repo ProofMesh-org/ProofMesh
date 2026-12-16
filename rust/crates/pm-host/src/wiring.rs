@@ -55,12 +55,16 @@ use pm_service::{
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
+#[cfg(unix)]
+use crate::background::spawn_goldbach_sync_scan_loop;
 use crate::background::{
-    spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop, BackgroundTasks,
-    HostTelemetry,
+    spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop,
+    spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks, HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
+#[cfg(unix)]
+use pm_host::host_sync::PublicReader;
 
 /// Adapter from the composition root's `ServiceRegistry` to the router's
 /// [`ReadService`] boundary.
@@ -72,28 +76,56 @@ pub struct RegistryService<R, S> {
     health_extras: HealthExtras,
 }
 
-/// Anonymous public snapshot cache mirroring Python's `public_live_cache_seconds`.
+/// One anonymous public view. Concurrent readers share a single in-progress load.
 pub(crate) struct SnapshotCache {
     ttl: Duration,
-    slot: tokio::sync::Mutex<Option<(std::time::Instant, LiveSnapshot)>>,
+    slot: std::sync::Mutex<Arc<tokio::sync::OnceCell<SnapshotLoad>>>,
+}
+
+struct SnapshotLoad {
+    completed: std::time::Instant,
+    value: Result<LiveSnapshot, DomainError>,
 }
 
 impl SnapshotCache {
     pub(crate) fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            slot: tokio::sync::Mutex::new(None),
+            slot: Default::default(),
         }
     }
 
-    pub(crate) async fn cached(&self) -> Option<LiveSnapshot> {
-        let guard = self.slot.lock().await;
-        let (stored_at, snapshot) = guard.as_ref()?;
-        (stored_at.elapsed() < self.ttl).then(|| snapshot.clone())
-    }
-
-    pub(crate) async fn store(&self, snapshot: LiveSnapshot) {
-        *self.slot.lock().await = Some((std::time::Instant::now(), snapshot));
+    /// The generation pointer is only held while picking the cell. An old
+    /// reader cannot publish into a newer generation, even if it resumes late.
+    /// A cancelled initializer leaves the cell available for another waiter.
+    pub(crate) async fn get_or_load(
+        &self,
+        load: impl std::future::Future<Output = Result<LiveSnapshot, DomainError>>,
+    ) -> Result<(LiveSnapshot, bool), DomainError> {
+        if self.ttl.is_zero() {
+            return load.await.map(|snapshot| (snapshot, false));
+        }
+        let cell = {
+            let mut slot = self.slot.lock().expect("live cache");
+            if slot.get().is_some_and(|cached| {
+                cached.value.is_err() || cached.completed.elapsed() >= self.ttl
+            }) {
+                *slot = Arc::default();
+            }
+            Arc::clone(&slot)
+        };
+        let mut hit = true;
+        let cached = cell
+            .get_or_init(|| async {
+                hit = false;
+                let value = load.await;
+                SnapshotLoad {
+                    completed: std::time::Instant::now(),
+                    value,
+                }
+            })
+            .await;
+        cached.value.clone().map(|snapshot| (snapshot, hit))
     }
 }
 
@@ -108,6 +140,57 @@ impl<R, S> RegistryService<R, S> {
             public_live_cache: std::array::from_fn(|_| SnapshotCache::new(public_live_cache_ttl)),
             health_extras,
         }
+    }
+
+    /// #642 patrol slice; fail-closed when the host did not wire a patrol
+    /// repository (mock registries without patrol candidates).
+    fn patrol_service(&self) -> Result<&pm_service::patrol::PatrolService, DomainError> {
+        self.registry
+            .patrol
+            .as_ref()
+            .ok_or_else(|| DomainError::ServiceUnavailable("patrol service is not wired".into()))
+    }
+
+    /// #726 sync-health slice; fail-closed when the host did not wire a
+    /// sync-health repository (mock registries without a Goldbach pool).
+    fn sync_health_service(
+        &self,
+    ) -> Result<&dyn pm_data::GoldbachSyncHealthRepository, DomainError> {
+        self.registry
+            .sync_health
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::ServiceUnavailable("goldbach sync health service is not wired".into())
+            })
+            .map(std::sync::Arc::as_ref)
+    }
+
+    /// #726 reflux congestion slice; fail-closed when the host did not wire a
+    /// reflux repository (mock registries without a Goldbach pool).
+    fn reflux_congestion_service(
+        &self,
+    ) -> Result<&dyn pm_data::RefluxCongestionRepository, DomainError> {
+        self.registry
+            .reflux_congestion
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::ServiceUnavailable(
+                    "goldbach reflux congestion service is not wired".into(),
+                )
+            })
+            .map(std::sync::Arc::as_ref)
+    }
+
+    /// #726 task-breaker slice; fail-closed when the host did not wire a
+    /// breaker repository (mock registries without a Goldbach pool).
+    fn task_breaker_service(&self) -> Result<&dyn pm_data::TaskBreakerRepository, DomainError> {
+        self.registry
+            .task_breaker
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::ServiceUnavailable("goldbach task breaker service is not wired".into())
+            })
+            .map(std::sync::Arc::as_ref)
     }
 }
 
@@ -183,7 +266,17 @@ where
         online_window_seconds: f64,
         sections: pm_service::live::LiveSections,
     ) -> Result<LiveSnapshot, DomainError> {
-        let cacheable = public && !auth.authenticated();
+        let load = self.registry.live.cluster_live_sections(
+            auth,
+            now,
+            public,
+            host_started_at,
+            online_window_seconds,
+            sections,
+        );
+        if !public || auth.authenticated() {
+            return load.await;
+        }
         // Anonymous variants must never share a validator or a cached body.
         let index = match sections {
             pm_service::live::LiveSections::Online => 4,
@@ -194,61 +287,21 @@ where
         };
         let cache = &self.public_live_cache[index];
         let started = std::time::Instant::now();
-        if cacheable {
-            if let Some(snapshot) = cache.cached().await {
-                if tracing::enabled!(
-                    target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                    tracing::Level::INFO
-                ) {
-                    let ev = pm_domain::checkpoint::CheckpointEvent::new(
-                        "host",
-                        "pg_sre",
-                        "cache.live.lookup",
-                    )
+        let (snapshot, hit) = cache.get_or_load(load).await?;
+        if tracing::enabled!(
+            target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+            tracing::Level::INFO
+        ) {
+            let ev =
+                pm_domain::checkpoint::CheckpointEvent::new("host", "pg_sre", "cache.live.lookup")
                     .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
                     .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-                    .detail_kv("hit", serde_json::json!(true))
+                    .detail_kv("hit", serde_json::json!(hit))
                     .detail_kv("ttl_secs", serde_json::json!(cache.ttl.as_secs_f64()));
-                    tracing::info!(
-                        target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                        checkpoint_json = %ev.to_json_line()
-                    );
-                }
-                return Ok(snapshot);
-            }
-        }
-        let snapshot = self
-            .registry
-            .live
-            .cluster_live_sections(
-                auth,
-                now,
-                public,
-                host_started_at,
-                online_window_seconds,
-                sections,
-            )
-            .await?;
-        if cacheable {
-            cache.store(snapshot.clone()).await;
-            if tracing::enabled!(
+            tracing::info!(
                 target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                tracing::Level::INFO
-            ) {
-                let ev = pm_domain::checkpoint::CheckpointEvent::new(
-                    "host",
-                    "pg_sre",
-                    "cache.live.lookup",
-                )
-                .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
-                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-                .detail_kv("hit", serde_json::json!(false))
-                .detail_kv("ttl_secs", serde_json::json!(cache.ttl.as_secs_f64()));
-                tracing::info!(
-                    target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                    checkpoint_json = %ev.to_json_line()
-                );
-            }
+                checkpoint_json = %ev.to_json_line()
+            );
         }
         Ok(snapshot)
     }
@@ -337,6 +390,54 @@ where
             .workbench
             .dispatch_queue(auth, now, query, &backend)
             .await
+    }
+
+    async fn patrol_queue(
+        &self,
+        auth: &AuthContext,
+        query: &pm_service::patrol::PatrolQueueQuery,
+    ) -> Result<Value, DomainError> {
+        self.patrol_service()?.patrol_queue(auth, query).await
+    }
+
+    async fn patrol_digest(&self, auth: &AuthContext) -> Result<Value, DomainError> {
+        self.patrol_service()?.patrol_digest(auth).await
+    }
+
+    async fn patrol_review(
+        &self,
+        input: &pm_service::patrol::PatrolReviewInput,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        self.patrol_service()?.patrol_review(input, now).await
+    }
+
+    async fn patrol_run(&self, now: f64) -> Result<Value, DomainError> {
+        self.patrol_service()?.patrol_run(now).await
+    }
+
+    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        // The route handler already authorized ReadRoute::SyncHealth.
+        self.sync_health_service()?
+            .goldbach_sync_health(pm_router::now_seconds())
+            .await
+            .map_err(pm_data::DataError::into_domain)
+    }
+
+    async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        // The route handler already authorized ReadRoute::RefluxCongestion.
+        self.reflux_congestion_service()?
+            .reflux_congestion(pm_router::now_seconds())
+            .await
+            .map_err(pm_data::DataError::into_domain)
+    }
+
+    async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        // The route handler already authorized ReadRoute::TaskBreaker.
+        self.task_breaker_service()?
+            .task_breaker(pm_router::now_seconds())
+            .await
+            .map_err(pm_data::DataError::into_domain)
     }
 }
 
@@ -926,6 +1027,34 @@ impl ReadService for UnwiredReadService {
         _now: f64,
         _query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn patrol_queue(
+        &self,
+        _auth: &AuthContext,
+        _query: &pm_service::patrol::PatrolQueueQuery,
+    ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn patrol_digest(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn patrol_review(
+        &self,
+        _input: &pm_service::patrol::PatrolReviewInput,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn patrol_run(&self, _now: f64) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
         Err(unwired())
     }
 }
@@ -1576,15 +1705,21 @@ pub(crate) async fn build_with_github(
                     .unwrap_or_else(|| "prover".into());
                 static_identities.push((role, member.roles.clone(), member.member_id.clone()));
             }
-            let registry = Arc::new(ServiceRegistry::new(
-                repositories.clone(),
-                system,
-                tokens.clone(),
-                TierConfig {
-                    tier_overrides: config.tier_overrides.clone(),
-                    member_tier_overrides: config.member_tier_overrides.clone(),
-                },
-            ));
+            let registry = Arc::new(
+                ServiceRegistry::new(
+                    repositories.clone(),
+                    system,
+                    tokens.clone(),
+                    TierConfig {
+                        tier_overrides: config.tier_overrides.clone(),
+                        member_tier_overrides: config.member_tier_overrides.clone(),
+                    },
+                )
+                .with_patrol(Arc::new(repositories.clone()))
+                .with_sync_health(Arc::new(repositories.clone()))
+                .with_reflux_congestion(Arc::new(repositories.clone()))
+                .with_task_breaker(Arc::new(repositories.clone())),
+            );
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
                 registry.clone(),
                 config.public_live_cache,
@@ -1600,16 +1735,27 @@ pub(crate) async fn build_with_github(
                 Some(pool.clone()),
             ));
             let (queue_wakeup, background) = if config.background_tasks {
-                let (wakeup_tx, _) = broadcast::channel::<()>(64);
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                let notifier_handle = spawn_queue_notifier_loop(
-                    pool.clone(),
-                    channel,
-                    config.queue_poll_interval,
-                    wakeup_tx.clone(),
-                    host_telemetry.clone(),
-                    shutdown_rx.clone(),
-                );
+                let mut handles = Vec::new();
+                // LISTEN pins a connection until shutdown. A single-slot pool
+                // must remain available for requests and timer-driven sweeps.
+                let queue_wakeup = if config.pg_max_connections > 1 {
+                    let (wakeup_tx, _) = broadcast::channel::<()>(64);
+                    handles.push(spawn_queue_notifier_loop(
+                        pool.clone(),
+                        channel,
+                        config.queue_poll_interval,
+                        wakeup_tx.clone(),
+                        host_telemetry.clone(),
+                        shutdown_rx.clone(),
+                    ));
+                    Some(wakeup_tx)
+                } else {
+                    tracing::warn!(
+                        "one PostgreSQL connection configured; using queue polling without LISTEN"
+                    );
+                    None
+                };
                 #[cfg(unix)]
                 let consumer = event_archive.map(|sink| {
                     let db = pool.clone();
@@ -1632,11 +1778,10 @@ pub(crate) async fn build_with_github(
                 let reclaimer_handle = spawn_reclaimer_loop(
                     repositories.clone(),
                     config.reclaim_interval,
-                    Some(wakeup_tx.subscribe()),
                     host_telemetry.clone(),
                     shutdown_rx.clone(),
                 );
-                let mut handles = vec![notifier_handle, reclaimer_handle];
+                handles.push(reclaimer_handle);
                 if let Some(interval) = config.patrol_interval {
                     tracing::info!(
                         interval_secs = interval.as_secs(),
@@ -1645,15 +1790,88 @@ pub(crate) async fn build_with_github(
                     handles.push(spawn_patrol_loop(
                         repositories.clone(),
                         interval,
-                        shutdown_rx,
+                        shutdown_rx.clone(),
                     ));
+                }
+                // #726 slice 2: reflux congestion pass; the loop itself is
+                // opt-in via the `reflux_congestion_enabled` switch.
+                handles.push(spawn_reflux_congestion_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
+                // #726 slice 3: task-breaker pass; the loop itself is opt-in
+                // via the `task_breaker_enabled` switch.
+                handles.push(spawn_task_breaker_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
+                #[cfg(unix)]
+                if let Some(interval) = config.goldbach_sync_interval {
+                    match &config.goldbach_cli {
+                        Some(cli) => match PublicReader::new(cli.clone(), &config.goldbach_site) {
+                            Ok(reader) => {
+                                tracing::info!(
+                                    interval_secs = interval.as_secs(),
+                                    "background goldbach gap discovery loop enabled (#726)"
+                                );
+                                handles.push(spawn_goldbach_sync_scan_loop(
+                                    pool.clone(),
+                                    reader,
+                                    interval,
+                                    config.goldbach_sync_staging_allow.clone(),
+                                    shutdown_rx.clone(),
+                                ));
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "PROOFMESH_RUST_GOLDBACH_CLI is not a usable trusted CLI \
+                                     (absolute existing file, see docs/GOLDBACH_SYNC_RECOVERY.md); \
+                                     goldbach gap discovery loop not started"
+                                );
+                            }
+                        },
+                        None => {
+                            tracing::warn!(
+                                interval_secs = interval.as_secs(),
+                                "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS is set but \
+                                 PROOFMESH_RUST_GOLDBACH_CLI is missing; goldbach gap discovery \
+                                 loop not started"
+                            );
+                        }
+                    }
                 }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
-                (Some(wakeup_tx), BackgroundTasks::new(shutdown_tx, handles))
+                (queue_wakeup, BackgroundTasks::new(shutdown_tx, handles))
             } else {
+                if let Some(interval) = config.patrol_interval {
+                    tracing::warn!(
+                        interval_secs = interval.as_secs(),
+                        "PROOFMESH_RUST_PATROL_INTERVAL_SECS is set but background tasks are \
+                         disabled (PROOFMESH_RUST_BACKGROUND_TASKS); result patrol loop not started"
+                    );
+                }
+                #[cfg(unix)]
+                if let Some(interval) = config.goldbach_sync_interval {
+                    tracing::warn!(
+                        interval_secs = interval.as_secs(),
+                        "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS is set but background tasks \
+                         are disabled (PROOFMESH_RUST_BACKGROUND_TASKS); goldbach gap discovery \
+                         loop not started"
+                    );
+                }
                 (None, BackgroundTasks::empty())
             };
+            #[cfg(not(unix))]
+            if config.goldbach_sync_interval.is_some() {
+                tracing::warn!(
+                    "goldbach gap discovery requires a Unix host (the trusted-CLI reader is a \
+                     Unix adapter); PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS has no effect \
+                     on this platform"
+                );
+            }
 
             let policy = HealthPolicyConfig {
                 worker_stale_seconds: config.worker_stale_window.as_secs_f64(),
@@ -1684,10 +1902,11 @@ pub(crate) async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let mcp_config = mcp_config.with_planner_tools(Arc::new(RepositoryPlannerTools::new(
-                repositories.clone(),
-                &config.backend,
-            )));
+            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(
+                RepositoryPlannerTools::new(repositories.clone(), &config.backend)
+                    .with_workbench(registry.workbench.clone()),
+            ));
+            mcp_config.model_tiers = registry.live.model_tier_catalog();
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),

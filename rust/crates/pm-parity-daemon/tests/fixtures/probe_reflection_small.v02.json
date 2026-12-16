@@ -1,0 +1,27 @@
+{
+  "schema_version": 2,
+  "id": "goldbach-reflection-campaign-small",
+  "statement": "Small finite reflection_mobius control used by the unattended-campaign resilience tests.",
+  "mode": "probe",
+  "even_n": [
+    10000,
+    10002,
+    10004,
+    10006
+  ],
+  "roughness_exp": [
+    0.15,
+    0.25
+  ],
+  "target_task": "L-goldbach-blue-linnik-short-two-power-variance",
+  "target_node": "short2_simultaneous_peaks",
+  "node_version": 1,
+  "deduction": "No proven implication from this finite statistic to the frozen simultaneous-peak integral.",
+  "required_saving": "Unconditional minor-arc integral <= 1.9 N |D|^2 for all sufficiently large even N.",
+  "missing_inputs": [
+    "Uniform analytic estimate with constants",
+    "Lean-checked implication to the frozen node"
+  ],
+  "proof_status": "numerical",
+  "probe_type": "reflection_mobius"
+}
