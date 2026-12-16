@@ -452,6 +452,62 @@ impl VerifierWorkerRepository for MockVerifierRepo {
         Ok(found)
     }
 
+    async fn record_worker_outcome_atomic(
+        &self,
+        update: &RecordWorkerOutcome,
+        policy: &HealthPolicyConfig,
+    ) -> Result<WorkerControlRecord, DataError> {
+        let mut updated = update.clone();
+        if update.execution_class == Some(ExecutionClass::EnvFault) {
+            let decision = self.with_workers(|state| {
+                let Some(worker) = state.workers.get(&update.worker_id) else {
+                    return Ok(None);
+                };
+                let next_streak = worker.env_streak + 1;
+                if next_streak < policy.env_streak {
+                    return Ok(None);
+                }
+                let shift = worker.cooldown_level.clamp(0, 16) as u32;
+                let multiplier = 1_i64.checked_shl(shift).unwrap_or(i64::MAX);
+                let duration = policy
+                    .cooldown_min_seconds
+                    .saturating_mul(multiplier)
+                    .clamp(policy.cooldown_min_seconds, policy.cooldown_max_seconds);
+                let until = update.now + duration as f64;
+                let next_level = worker.cooldown_level.saturating_add(1);
+                let reason = "ENV_FAULT_STREAK".to_string();
+                let payload = serde_json::json!({
+                    "worker_id": worker.worker_id,
+                    "at": update.now,
+                    "event": "WORKER_AUTO_COOLDOWN",
+                    "reason": reason,
+                    "cooldown_until": until,
+                    "previous_cooldown_until": worker.cooldown_until,
+                    "cooldown_level": next_level,
+                    "env_streak": next_streak,
+                });
+                Ok(Some((
+                    until,
+                    reason,
+                    next_level,
+                    NewHealthEvent {
+                        worker_id: worker.worker_id.clone(),
+                        at: update.now,
+                        event: "WORKER_AUTO_COOLDOWN".into(),
+                        payload_json: payload.to_string(),
+                    },
+                )))
+            })?;
+            if let Some((until, reason, level, event)) = decision {
+                updated.auto_cooldown_until = Some(until);
+                updated.auto_cooldown_reason = Some(reason);
+                updated.auto_cooldown_level = Some(level);
+                updated.health_event = Some(event);
+            }
+        }
+        self.record_worker_outcome(&updated).await
+    }
+
     async fn record_worker_outcome(
         &self,
         update: &RecordWorkerOutcome,

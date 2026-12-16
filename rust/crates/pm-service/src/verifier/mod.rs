@@ -14,10 +14,7 @@ pub use certificate::decode_certificate_artifact;
 
 use crate::verifier::{
     classification::classify_verify_result,
-    health::{
-        aggregate_pool_metrics, compute_worker_health_status, evaluate_env_fault_cooldown,
-        is_worker_dispatch_healthy,
-    },
+    health::{aggregate_pool_metrics, compute_worker_health_status, is_worker_dispatch_healthy},
     validation::{
         effective_worker_kinds, eligible_memory_tiers, validate_capabilities, validate_capacity,
         validate_claim_filters, validate_cooldown_params, validate_lease_ttl,
@@ -604,41 +601,49 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .await
             .map_err(DataError::into_domain)?;
 
-        let auto_cd = if classified.execution_class == Some(ExecutionClass::EnvFault) {
-            evaluate_env_fault_cooldown(&worker, &self.policy, now)
-        } else {
-            None
-        };
+        let worker_id_for_log = worker.worker_id.clone();
+        let prev_cooldown_level = worker.cooldown_level;
 
-        if let Some(ref decision) = auto_cd {
+        let updated_worker = self
+            .repo
+            .record_worker_outcome_atomic(
+                &RecordWorkerOutcome {
+                    worker_id: worker.worker_id.clone(),
+                    now,
+                    ok: classified.effective_ok,
+                    execution_class: classified.execution_class,
+                    duration_ms: input.report.duration_ms,
+                    auto_cooldown_until: None,
+                    auto_cooldown_reason: None,
+                    auto_cooldown_level: None,
+                    health_event: None,
+                },
+                &self.policy,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                // Job and attempt are already committed. Never reject a durable completion.
+                tracing::warn!(worker_id=%worker_id_for_log, %error, "worker health update failed after completion");
+                worker
+            });
+
+        let auto_cd_triggered = classified.execution_class == Some(ExecutionClass::EnvFault)
+            && updated_worker.cooldown_level > prev_cooldown_level
+            && updated_worker.cooldown_until.is_some_and(|u| u > now);
+        let auto_cd_level = auto_cd_triggered.then_some(updated_worker.cooldown_level);
+        let auto_cd_reason = auto_cd_triggered
+            .then(|| updated_worker.cooldown_reason.clone())
+            .flatten();
+
+        if auto_cd_triggered {
             tracing::warn!(
-                worker_id = %worker.worker_id,
-                cooldown_until = decision.until,
-                cooldown_level = decision.level,
-                reason = %decision.reason,
+                worker_id = %worker_id_for_log,
+                cooldown_until = updated_worker.cooldown_until.unwrap_or(now),
+                cooldown_level = updated_worker.cooldown_level,
+                reason = %auto_cd_reason.as_deref().unwrap_or("ENV_FAULT_STREAK"),
                 "verifier auto-cooldown triggered"
             );
         }
-
-        let auto_cd_triggered = auto_cd.is_some();
-        let auto_cd_level = auto_cd.as_ref().map(|d| d.level);
-        let auto_cd_reason = auto_cd.as_ref().map(|d| d.reason.clone());
-        let worker_id_for_log = worker.worker_id.clone();
-
-        self.repo
-            .record_worker_outcome(&RecordWorkerOutcome {
-                worker_id: worker.worker_id,
-                now,
-                ok: classified.effective_ok,
-                execution_class: classified.execution_class,
-                duration_ms: input.report.duration_ms,
-                auto_cooldown_until: auto_cd.as_ref().map(|d| d.until),
-                auto_cooldown_reason: auto_cd.as_ref().map(|d| d.reason.clone()),
-                auto_cooldown_level: auto_cd.as_ref().map(|d| d.level),
-                health_event: auto_cd.map(|d| d.event),
-            })
-            .await
-            .map_err(DataError::into_domain)?;
 
         if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
             let after_state = match terminal_status {

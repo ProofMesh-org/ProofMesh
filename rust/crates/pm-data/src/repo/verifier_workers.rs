@@ -128,6 +128,15 @@ pub trait VerifierWorkerRepository: Send + Sync {
         update: &RecordWorkerOutcome,
     ) -> Result<WorkerControlRecord, DataError>;
 
+    async fn record_worker_outcome_atomic(
+        &self,
+        update: &RecordWorkerOutcome,
+        policy: &HealthPolicyConfig,
+    ) -> Result<WorkerControlRecord, DataError> {
+        let _ = policy;
+        self.record_worker_outcome(update).await
+    }
+
     async fn apply_cooldown(
         &self,
         cmd: &ApplyCooldownCommand,
@@ -138,6 +147,134 @@ pub trait VerifierWorkerRepository: Send + Sync {
         after_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<WorkerHealthEventRecord>, DataError>;
+}
+
+impl PgRepositories {
+    async fn record_worker_outcome_inner(
+        &self,
+        update: &RecordWorkerOutcome,
+        policy: Option<&HealthPolicyConfig>,
+    ) -> Result<WorkerControlRecord, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let locked = sqlx::query(
+            "SELECT env_streak, cooldown_level, cooldown_until
+             FROM verifier_workers
+             WHERE worker_id = $1
+             FOR UPDATE",
+        )
+        .bind(&update.worker_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DataError::NotFound(format!("worker {}", update.worker_id)))?;
+
+        let lean_diag = i32::from(update.execution_class == Some(ExecutionClass::LeanDiag));
+        let env_fault = i32::from(update.execution_class == Some(ExecutionClass::EnvFault));
+        let resource = i32::from(update.execution_class == Some(ExecutionClass::ResourceLimit));
+        let transport = i32::from(update.execution_class == Some(ExecutionClass::Transport));
+        let normal = update.ok || update.execution_class == Some(ExecutionClass::LeanDiag);
+
+        sqlx::query(UPDATE_WORKER_OUTCOME)
+            .bind(i32::from(update.ok))
+            .bind(lean_diag)
+            .bind(env_fault)
+            .bind(resource)
+            .bind(transport)
+            .bind(update.duration_ms.max(0))
+            .bind(update.now)
+            .bind(env_fault)
+            .bind(&update.worker_id)
+            .execute(&mut *tx)
+            .await?;
+
+        if normal {
+            // A completion from an earlier claim cannot lift an active cooldown.
+            sqlx::query(RESET_EXPIRED_COOLDOWN_ON_HEALTHY_COMPLETION)
+                .bind(update.now)
+                .bind(&update.worker_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let computed_auto = if env_fault != 0 {
+            if let Some(policy) = policy {
+                let current_streak: i32 = locked.try_get("env_streak")?;
+                let next_streak = current_streak + 1;
+                if next_streak >= policy.env_streak {
+                    let current_level: i32 = locked.try_get("cooldown_level")?;
+                    let prev_until: Option<f64> = locked.try_get("cooldown_until")?;
+                    let shift = current_level.clamp(0, 16) as u32;
+                    let multiplier = 1_i64.checked_shl(shift).unwrap_or(i64::MAX);
+                    let duration = policy
+                        .cooldown_min_seconds
+                        .saturating_mul(multiplier)
+                        .clamp(policy.cooldown_min_seconds, policy.cooldown_max_seconds);
+                    let until = update.now + duration as f64;
+                    let next_level = current_level.saturating_add(1);
+                    let reason = "ENV_FAULT_STREAK".to_string();
+                    let payload = serde_json::json!({
+                        "worker_id": update.worker_id,
+                        "at": update.now,
+                        "event": "WORKER_AUTO_COOLDOWN",
+                        "reason": reason,
+                        "cooldown_until": until,
+                        "previous_cooldown_until": prev_until,
+                        "cooldown_level": next_level,
+                        "env_streak": next_streak,
+                    });
+                    Some((
+                        until,
+                        reason,
+                        next_level,
+                        NewHealthEvent {
+                            worker_id: update.worker_id.clone(),
+                            at: update.now,
+                            event: "WORKER_AUTO_COOLDOWN".into(),
+                            payload_json: payload.to_string(),
+                        },
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (cd_until, cd_reason, cd_level, cd_event) = if let Some((u, r, l, ev)) = computed_auto {
+            (Some(u), Some(r), Some(l), Some(ev))
+        } else {
+            (
+                update.auto_cooldown_until,
+                update.auto_cooldown_reason.clone(),
+                update.auto_cooldown_level,
+                update.health_event.clone(),
+            )
+        };
+
+        if let Some(until) = cd_until {
+            let reason = cd_reason.as_deref().unwrap_or("ENV_FAULT_STREAK");
+            let level = cd_level.unwrap_or(1);
+            sqlx::query(APPLY_AUTO_COOLDOWN)
+                .bind(until)
+                .bind(reason)
+                .bind(level)
+                .bind(&update.worker_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        if let Some(ref event) = cd_event {
+            insert_health_event(&mut tx, event).await?;
+        }
+
+        let record = fetch_worker_control(&mut tx, &update.worker_id)
+            .await?
+            .ok_or_else(|| DataError::NotFound(format!("worker {}", update.worker_id)))?;
+        tx.commit().await?;
+        Ok(record)
+    }
 }
 
 fn decode_worker_control(row: &PgRow) -> Result<WorkerControlRecord, DataError> {
@@ -433,62 +570,15 @@ impl VerifierWorkerRepository for PgRepositories {
         &self,
         update: &RecordWorkerOutcome,
     ) -> Result<WorkerControlRecord, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        let lean_diag = i32::from(update.execution_class == Some(ExecutionClass::LeanDiag));
-        let env_fault = i32::from(update.execution_class == Some(ExecutionClass::EnvFault));
-        let resource = i32::from(update.execution_class == Some(ExecutionClass::ResourceLimit));
-        let transport = i32::from(update.execution_class == Some(ExecutionClass::Transport));
-        let normal = update.ok || update.execution_class == Some(ExecutionClass::LeanDiag);
+        self.record_worker_outcome_inner(update, None).await
+    }
 
-        let result = sqlx::query(UPDATE_WORKER_OUTCOME)
-            .bind(i32::from(update.ok))
-            .bind(lean_diag)
-            .bind(env_fault)
-            .bind(resource)
-            .bind(transport)
-            .bind(update.duration_ms.max(0))
-            .bind(update.now)
-            .bind(env_fault)
-            .bind(&update.worker_id)
-            .execute(&mut *tx)
-            .await?;
-        if result.rows_affected() == 0 {
-            return Err(DataError::NotFound(format!("worker {}", update.worker_id)));
-        }
-
-        if normal {
-            // A completion from an earlier claim cannot lift an active cooldown.
-            sqlx::query(RESET_EXPIRED_COOLDOWN_ON_HEALTHY_COMPLETION)
-                .bind(update.now)
-                .bind(&update.worker_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-
-        if let Some(until) = update.auto_cooldown_until {
-            let reason = update
-                .auto_cooldown_reason
-                .as_deref()
-                .unwrap_or("ENV_FAULT_STREAK");
-            let level = update.auto_cooldown_level.unwrap_or(1);
-            sqlx::query(APPLY_AUTO_COOLDOWN)
-                .bind(until)
-                .bind(reason)
-                .bind(level)
-                .bind(&update.worker_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-
-        if let Some(ref event) = update.health_event {
-            insert_health_event(&mut tx, event).await?;
-        }
-
-        let record = fetch_worker_control(&mut tx, &update.worker_id)
-            .await?
-            .ok_or_else(|| DataError::NotFound(format!("worker {}", update.worker_id)))?;
-        tx.commit().await?;
-        Ok(record)
+    async fn record_worker_outcome_atomic(
+        &self,
+        update: &RecordWorkerOutcome,
+        policy: &HealthPolicyConfig,
+    ) -> Result<WorkerControlRecord, DataError> {
+        self.record_worker_outcome_inner(update, Some(policy)).await
     }
 
     async fn apply_cooldown(

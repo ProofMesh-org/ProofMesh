@@ -1012,6 +1012,22 @@ async fn nested_oom_does_not_retry_below_the_maximum_tier_without_escalation() {
         assert!(outcome.confirmed_oom);
         repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, expected));
     }
+
+    // One non-voting OOM report cannot decide a quorum job.
+    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    repo.seed_queue(|q| q.verification_jobs[0].required_replicas = 2);
+    input.report.ok = false;
+    input.report.resource_limits = Some(serde_json::Map::from_iter([(
+        "compile_cgroup_oom_kill".into(),
+        serde_json::json!(1),
+    )]));
+    let outcome = svc
+        .complete_verification_job(&caller, &input, 101.0)
+        .await
+        .unwrap();
+    assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+    assert!(outcome.confirmed_oom);
+    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "QUEUED"));
 }
 
 #[tokio::test]
