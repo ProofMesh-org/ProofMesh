@@ -2,6 +2,10 @@
 
 本文汇总 Host 实时大屏、两档自由组合邀请码、L1 沙箱安全边界、分布式验证池、客户端热升级、团队部署以及 Goldbach 协作边界。日常证明与调度工作流见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)，角色上手见[五分钟角色指南](ROLE_GUIDES.md)。
 
+> [!WARNING]
+> 本文保留的 `proofmesh serve`、`proofmesh verifier-worker` 等 `proofmesh` CLI 示例属于历史 Python Engine `2.14.0`（清理前提交 [`d5cd8cf`](https://github.com/ProofMesh-org/ProofMesh/tree/d5cd8cf6d7ba554a85d2e77cdfd0425d8bea4862)）的兼容部署。当前发行版的 `pyproject.toml` 不再安装该入口，不能直接执行这些命令。
+> 当前 Host 部署请使用 [pm-host 服务配置](../deploy/pm-host.service.example)；v3 新成员及 Verifier 使用[成员接入](MEMBER_ONBOARDING.md)。历史准入部署须单独核对兼容服务、数据库与 Worker 版本。
+
 ## 查询流量与限流
 
 Rust Host 默认使用 `PROOFMESH_TRAFFIC_MODE=observe`。先在 staging 观察一个覆盖峰值和空闲的周期，
@@ -313,7 +317,7 @@ sha256sum "$LAKE_PROJECT/lake-manifest.json"
 }
 ```
 
-以下 `--admission` 示例仅适用于按私有基线准入的团队 Worker。[v3 参与者容器](MEMBER_ONBOARDING.md#verifier)共享草稿时不使用该参数。私有 registry 的登录由 Worker 宿主机负责。
+以下 `proofmesh serve` / `proofmesh verifier-worker --admission` 是上述历史 Python Engine `2.14.0` 的私有基线准入示例，需要该兼容版本提供 Host 准入路由。[v3 参与者容器](MEMBER_ONBOARDING.md#verifier)共享草稿时不使用该参数。私有 registry 的登录由 Worker 宿主机负责。
 
 ```sh
 proofmesh serve --verifier-mode remote --verifier-backend lean --verifier-admission-policy policy.json
@@ -324,7 +328,7 @@ proofmesh verifier-worker --url "$BASE" --admission
 
 ### Goldbach 团队基线与 tier 准入
 
-v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后处理共享草稿，详见[验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。下文的 `--admission` 命令仅供按 Goldbach 团队基线部署的 Worker 使用。
+v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后处理共享草稿，详见[验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。下文保留历史 Python Engine `2.14.0` 的 `proofmesh` CLI 与 Goldbach 团队基线准入流程；需要对应兼容 Host 和 Worker，不适用于当前 v3 安装包。
 
 升级参与者基础镜像时同步核对 pm-service 的 verifier/validation.rs 中的 Lean 工具链和 Mathlib 修订号。先部署支持共享草稿的 Host，再发布配套 Worker 和安装包。旧 Host 不会确认共享能力，Compose 会保持未就绪。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
 
