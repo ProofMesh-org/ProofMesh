@@ -155,3 +155,18 @@ def test_log_cap_includes_exact_boundary_but_rejects_next_byte(tmp_path, monkeyp
         with pytest.raises(OSError, match="resource limit"):
             run(8193)
         assert log.tell() == 8192
+
+
+def test_selfcheck_lean_version_regex_handles_windows_crlf(tmp_path, monkeypatch):
+    verifier = verifier_module.Verifier("lean", project_dir=tmp_path, l1_sandbox="none",
+                                        unsafe_host_l1=True, compile_lock_path=tmp_path / "crlf.lock")
+
+    def fake_run(cmd, *, output, **kwargs):
+        output.write(b"ProofMeshSelfcheckLean:4.36.0\r\n'proofMeshSelfcheck' does not depend on any axioms\r\n")
+        return 0, 1.0
+
+    monkeypatch.setattr(verifier_module, "run_compiler", fake_run)
+    errors, compiled, version = verifier.check_environment(imports=("Lean",), personal=True)
+    assert errors == []
+    assert compiled is True
+    assert version == "4.36.0"
