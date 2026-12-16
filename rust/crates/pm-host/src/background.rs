@@ -813,6 +813,7 @@ pub async fn goldbach_accepted_status_once(
     state_dir: &std::path::Path,
     site: &str,
     now: f64,
+    shutdown: Option<&watch::Receiver<bool>>,
 ) -> usize {
     let mut frozen = 0usize;
     let (outbox, jobs, hook_on) = match pm_data::goldbach_receipt::accepted_poll_inputs(pool).await
@@ -827,6 +828,13 @@ pub async fn goldbach_accepted_status_once(
         return 0;
     };
     for (key, entry) in entries {
+        // Honour a stop request between entries: a large backlog must not hold
+        // the runtime past a shutdown signal mid-tick.
+        if let Some(rx) = shutdown {
+            if *rx.borrow() {
+                break;
+            }
+        }
         if entry["action"].as_str() != Some("submit") {
             continue;
         }
@@ -857,6 +865,15 @@ pub async fn goldbach_accepted_status_once(
         };
         if !dir.is_absolute() {
             continue;
+        }
+        // A symlink under state_dir could point outside it; when the target
+        // exists, require its canonical path to stay under state_dir.
+        if let (Ok(canonical_state), Ok(canonical_dir)) =
+            (state_dir.canonicalize(), dir.canonicalize())
+        {
+            if !canonical_dir.starts_with(&canonical_state) {
+                continue;
+            }
         }
         let cli = cli.to_path_buf();
         let site_owned = site.to_string();
@@ -912,7 +929,15 @@ pub fn spawn_goldbach_accepted_status_loop(
                 break;
             }
             let now = now_seconds();
-            let frozen = goldbach_accepted_status_once(&pool, &cli, &state_dir, &site, now).await;
+            let frozen = goldbach_accepted_status_once(
+                &pool,
+                &cli,
+                &state_dir,
+                &site,
+                now,
+                Some(&shutdown_rx),
+            )
+            .await;
             if frozen > 0 {
                 tracing::info!(target: "proofmesh.report", frozen, "accepted statuses frozen");
             }
