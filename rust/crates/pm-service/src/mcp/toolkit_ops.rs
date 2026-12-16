@@ -3,7 +3,7 @@
 //! working tree or executes repository scripts) and validates snapshots in-process via
 //! [`ToolkitCatalog::from_json_str`].
 
-use crate::mcp::toolkit::ToolkitCatalog;
+use crate::mcp::toolkit::{attach_usage_preconditions, ToolkitCatalog};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -284,6 +284,8 @@ fn kit_entry(row: &Map<String, Value>) -> Result<Value, String> {
         let deduped = dedup_string_list(val, "symbols")?;
         item.insert("symbols".into(), json!(deduped));
     }
+    // #725 R6-1: attach structured usage preconditions at snapshot-build time.
+    attach_usage_preconditions(&mut item);
     Ok(Value::Object(item))
 }
 

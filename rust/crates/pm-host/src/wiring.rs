@@ -58,8 +58,9 @@ use tokio::sync::{broadcast, watch};
 #[cfg(unix)]
 use crate::background::spawn_goldbach_sync_scan_loop;
 use crate::background::{
-    spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop,
-    spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks, HostTelemetry,
+    spawn_goldbach_auto_import_loop, spawn_patrol_loop, spawn_queue_notifier_loop,
+    spawn_reclaimer_loop, spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks,
+    HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
@@ -72,7 +73,7 @@ pub struct RegistryService<R, S> {
     registry: Arc<ServiceRegistry<R, S>>,
     /// Short-lived cache for the anonymous public snapshot; the Python host
     /// serves the same snapshot for `public_live_cache_seconds`.
-    public_live_cache: SnapshotCache,
+    public_live_cache: [SnapshotCache; 5],
     health_extras: HealthExtras,
 }
 
@@ -137,7 +138,7 @@ impl<R, S> RegistryService<R, S> {
     ) -> Self {
         Self {
             registry,
-            public_live_cache: SnapshotCache::new(public_live_cache_ttl),
+            public_live_cache: std::array::from_fn(|_| SnapshotCache::new(public_live_cache_ttl)),
             health_extras,
         }
     }
@@ -264,19 +265,30 @@ where
         public: bool,
         host_started_at: Option<f64>,
         online_window_seconds: f64,
+        sections: pm_service::live::LiveSections,
     ) -> Result<LiveSnapshot, DomainError> {
-        let load = self.registry.live.cluster_live(
+        let load = self.registry.live.cluster_live_sections(
             auth,
             now,
             public,
             host_started_at,
             online_window_seconds,
+            sections,
         );
         if !public || auth.authenticated() {
             return load.await;
         }
+        // Anonymous variants must never share a validator or a cached body.
+        let index = match sections {
+            pm_service::live::LiveSections::Online => 4,
+            pm_service::live::LiveSections::Dashboard {
+                tasks_summary,
+                leaderboards,
+            } => usize::from(tasks_summary) + 2 * usize::from(leaderboards),
+        };
+        let cache = &self.public_live_cache[index];
         let started = std::time::Instant::now();
-        let (snapshot, hit) = self.public_live_cache.get_or_load(load).await?;
+        let (snapshot, hit) = cache.get_or_load(load).await?;
         if tracing::enabled!(
             target: pm_domain::checkpoint::CHECKPOINT_TARGET,
             tracing::Level::INFO
@@ -286,10 +298,7 @@ where
                     .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
                     .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
                     .detail_kv("hit", serde_json::json!(hit))
-                    .detail_kv(
-                        "ttl_secs",
-                        serde_json::json!(self.public_live_cache.ttl.as_secs_f64()),
-                    );
+                    .detail_kv("ttl_secs", serde_json::json!(cache.ttl.as_secs_f64()));
             tracing::info!(
                 target: pm_domain::checkpoint::CHECKPOINT_TARGET,
                 checkpoint_json = %ev.to_json_line()
@@ -952,6 +961,7 @@ impl ReadService for UnwiredReadService {
         _public: bool,
         _host_started_at: Option<f64>,
         _online_window_seconds: f64,
+        _sections: pm_service::live::LiveSections,
     ) -> Result<LiveSnapshot, DomainError> {
         Err(unwired())
     }
@@ -1726,16 +1736,27 @@ pub(crate) async fn build_with_github(
                 Some(pool.clone()),
             ));
             let (queue_wakeup, background) = if config.background_tasks {
-                let (wakeup_tx, _) = broadcast::channel::<()>(64);
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                let notifier_handle = spawn_queue_notifier_loop(
-                    pool.clone(),
-                    channel,
-                    config.queue_poll_interval,
-                    wakeup_tx.clone(),
-                    host_telemetry.clone(),
-                    shutdown_rx.clone(),
-                );
+                let mut handles = Vec::new();
+                // LISTEN pins a connection until shutdown. A single-slot pool
+                // must remain available for requests and timer-driven sweeps.
+                let queue_wakeup = if config.pg_max_connections > 1 {
+                    let (wakeup_tx, _) = broadcast::channel::<()>(64);
+                    handles.push(spawn_queue_notifier_loop(
+                        pool.clone(),
+                        channel,
+                        config.queue_poll_interval,
+                        wakeup_tx.clone(),
+                        host_telemetry.clone(),
+                        shutdown_rx.clone(),
+                    ));
+                    Some(wakeup_tx)
+                } else {
+                    tracing::warn!(
+                        "one PostgreSQL connection configured; using queue polling without LISTEN"
+                    );
+                    None
+                };
                 #[cfg(unix)]
                 let consumer = event_archive.map(|sink| {
                     let db = pool.clone();
@@ -1758,11 +1779,10 @@ pub(crate) async fn build_with_github(
                 let reclaimer_handle = spawn_reclaimer_loop(
                     repositories.clone(),
                     config.reclaim_interval,
-                    Some(wakeup_tx.subscribe()),
                     host_telemetry.clone(),
                     shutdown_rx.clone(),
                 );
-                let mut handles = vec![notifier_handle, reclaimer_handle];
+                handles.push(reclaimer_handle);
                 if let Some(interval) = config.patrol_interval {
                     tracing::info!(
                         interval_secs = interval.as_secs(),
@@ -1788,6 +1808,36 @@ pub(crate) async fn build_with_github(
                     Duration::from_secs(300),
                     shutdown_rx.clone(),
                 ));
+                // #726 slice 4: read-only full gaps snapshot auto import. The
+                // loop itself is opt-in via `goldbach_auto_import_enabled`;
+                // this mount only refreshes discovery health when it runs.
+                match (
+                    config.goldbach_auto_import_interval,
+                    config.goldbach_gaps_file.clone(),
+                ) {
+                    (Some(interval), Some(gaps_file)) => {
+                        tracing::info!(
+                            interval_secs = interval.as_secs(),
+                            "background goldbach auto import loop enabled (#726 slice 4)"
+                        );
+                        handles.push(spawn_goldbach_auto_import_loop(
+                            pool.clone(),
+                            gaps_file,
+                            config.goldbach_gaps_revision.clone(),
+                            config.goldbach_auto_import_policy.clone(),
+                            interval,
+                            shutdown_rx.clone(),
+                        ));
+                    }
+                    (None, None) => {}
+                    _ => {
+                        tracing::warn!(
+                            "goldbach auto import loop requires both \
+                             PROOFMESH_RUST_GOLDBACH_GAPS_FILE and \
+                             PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS; loop not started"
+                        );
+                    }
+                }
                 #[cfg(unix)]
                 if let Some(interval) = config.goldbach_sync_interval {
                     match &config.goldbach_cli {
@@ -1825,7 +1875,7 @@ pub(crate) async fn build_with_github(
                 }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
-                (Some(wakeup_tx), BackgroundTasks::new(shutdown_tx, handles))
+                (queue_wakeup, BackgroundTasks::new(shutdown_tx, handles))
             } else {
                 if let Some(interval) = config.patrol_interval {
                     tracing::warn!(

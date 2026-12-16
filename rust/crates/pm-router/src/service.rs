@@ -54,6 +54,7 @@ pub trait ReadService: Send + Sync {
         public: bool,
         host_started_at: Option<f64>,
         online_window_seconds: f64,
+        sections: pm_service::live::LiveSections,
     ) -> Result<LiveSnapshot, DomainError>;
 
     /// Cross-task leaderboard for `GET /api/leaderboard` (#416 E).

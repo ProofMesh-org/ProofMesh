@@ -421,27 +421,30 @@ impl ClusterRepository for MockRepo {
     ) -> Result<ClusterLiveRaw, DataError> {
         self.read(|s| s.snapshot(now, online_window_seconds))
     }
-    async fn live_projection(
+    async fn live_projection_with_details(
         &self,
         now: f64,
         online_window_seconds: f64,
         private: bool,
+        task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         self.read(|s| {
             let mut raw = s.snapshot(now, online_window_seconds);
             raw.capacity = s.capacity.clone();
             raw.contributions = s.contributions.clone();
             raw.telemetry = s.telemetry.clone();
-            for task in &raw.tasks {
-                let nodes = s.nodes(&task.task_id, now);
-                if private {
-                    let failures = s.failures(&nodes);
-                    if !failures.is_empty() {
-                        raw.task_failures.insert(task.task_id.clone(), failures);
+            if task_details {
+                for task in &raw.tasks {
+                    let nodes = s.nodes(&task.task_id, now);
+                    if private {
+                        let failures = s.failures(&nodes);
+                        if !failures.is_empty() {
+                            raw.task_failures.insert(task.task_id.clone(), failures);
+                        }
                     }
-                }
-                if task.open_nodes > 0 {
-                    raw.task_nodes.insert(task.task_id.clone(), nodes);
+                    if task.open_nodes > 0 {
+                        raw.task_nodes.insert(task.task_id.clone(), nodes);
+                    }
                 }
             }
             if !private {

@@ -12,7 +12,9 @@
 # to https://{$PROOFMESH_DOMAIN}{uri} here so browser sessions and __Host- cookies
 # stay on the canonical OAuth origin configured in PROOFMESH_ORIGIN.
 {$PROOFMESH_DOMAIN} {
-    @polling path /api/cluster/live /api/verifiers
+    # Optional response-byte accounting. Set PROOFMESH_TRAFFIC_LOG first.
+    # import traffic.caddy
+    @polling path /api/cluster/live /api/verifiers /api/tasks /api/tasks/* /api/dispatch/queue /api/leaderboard
     encode @polling zstd gzip
     # Engine and Web listen on loopback in this same-host example.
     # Keep the public origin intact when forwarding browser and OAuth requests.

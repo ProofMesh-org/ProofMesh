@@ -211,7 +211,7 @@ elif sig=='axioms':
  print(int(r.ok),int(r.guard_ok),int(r.compiler_checked),r.execution_class or 'OK')
 elif sig:
  r=v.verify(s,sig.removeprefix("draft:"),allowed_imports=("Fixture",),allow_sorry=sig.startswith("draft:"))
- print(int(r.ok),int(r.guard_ok),int(r.compiler_checked),r.execution_class or 'OK',re.sub(r'\S+/Proof\.lean:', '<stdin>:', r.lean_error_digest))
+ print(int(r.ok),int(r.guard_ok),int(r.compiler_checked),r.execution_class or 'OK',re.sub(r'(?<!\S)Proof\.lean:(?=\d+:\d+:)', '<stdin>:', r.lean_error_digest))
 else:
  r=v.verify_module(s,declarations=('one','two'),allowed_imports=())
  print(r['status'],int(r['compiler_checked']))"#]).arg(&bin).arg(dir).args([source,sig]).output().unwrap();

@@ -1,14 +1,13 @@
-# VaughanHeathBrownKitCore — pinned reference record (NOT REUSE_VERIFIED)
+# VaughanHeathBrownKitCore — REUSE_VERIFIED (toolkit main@cf8654a)
 
-- Status: **NOT_REUSE_VERIFIED** — research reference only; not an importable theorem archive in this repository.
-- Intended module: `GoldbachCircleToolkit.VaughanHeathBrownKitCore`
-- Intended destination: the dedicated Lean toolkit repository (`goldbach-grh-circle-toolkit`); this ProofMesh PR intentionally carries **no** `lean/`, `docs/catalog.d/`, or `docs/attribution.d/` deliverables.
+- Status: **REUSE_VERIFIED** — merged in `goldbach-proofs-resources/goldbach-grh-circle-toolkit` `main@cf8654a` via PR [#777](https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit/pull/777) (merge commit `a480ff67ef8a6d210ed0222decedc6a059b896da`); ProofMesh intentionally carries **no** Lean copy.
+- Verified module: `GoldbachCircleToolkit.VaughanHeathBrownKitCore` (importable from the toolkit repository).
 - Pinned toolchain: `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`)
 - Pinned Mathlib revision: `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`
 - Proof source SHA-256 (LF-normalised, archived outside this PR): `269dae53e3c672b2196ebbeefacb2a338ac22ec6be477aa0df6adf0344bb9e27`
 - Consumer demo SHA-256 (LF-normalised, archived outside this PR): `da163f754efb3ea3542bb192f821771760d35bdc68171db5f00c010b9b55b12f`
 
-## Why REUSE_VERIFIED is withdrawn
+## Round 2 history — why REUSE_VERIFIED was withdrawn (superseded by Round 4)
 
 `ProofMesh-org/ProofMesh` has no Lean/Lake project, no Mathlib manifest, no `docs/catalog.d/`, no `docs/attribution.d/`, and no Lean CI job. The toolkit module was therefore never compiled, indexed, or imported by this repository's CI. The former PR-local `lean/` and catalog/attribution shards were removed in this round; they belong in the dedicated toolkit repository, not in ProofMesh.
 
@@ -82,7 +81,7 @@ lake env lean <consumer-demo.lean>
 
 ## Round 3 update — formal toolkit submission
 
-The four shards now exist in the dedicated toolkit repository as PR [#777](https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit/pull/777), base `main`, branch `feat/vaughan-heath-brown-kit-core`, head commit `9067df58c6d73d09d0800768c9995256c8761a4d`:
+The four shards were submitted in the dedicated toolkit repository as PR [#777](https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit/pull/777), base `main`, branch `feat/vaughan-heath-brown-kit-core`, head commit `9067df58c6d73d09d0800768c9995256c8761a4d`; it has since been **merged** at `a480ff67ef8a6d210ed0222decedc6a059b896da` and is part of `main@cf8654a`:
 
 - `lean/GoldbachCircleToolkit/VaughanHeathBrownKitCore.lean`
 - `lean/Examples/VaughanHeathBrownKitCoreDemo.lean`
@@ -93,6 +92,13 @@ Round 3 upgrades the module beyond the Round 2 archive: it now uses minimal prec
 
 Toolkit-local verification (PR #777): `main_guard.py` PASS; `audit_statements.py file <module> <demo> --fail-on high` exit 0; `check_tool_catalog.py` PASS; `check_links.py` PASS; `check_tier1_imports.py` PASS; `olean_budget.py check` PASS (module 0.77 MiB / 512 MiB cap, demo 0.03 MiB); 910 toolkit unit tests OK (1 skipped); remote `main-guard` SUCCESS and `pr-auto-gate` SUCCESS. A toolkit catalog index built from that checkout contains exactly one shard hit: `id=VaughanHeathBrownKitCore`, `import=GoldbachCircleToolkit.VaughanHeathBrownKitCore`. A temporary Schema v2 snapshot built from the toolkit checkout (1177 entries) was searched through pm-service `ToolkitCatalog::search`: exact hit `VaughanHeathBrownKitCore` both with `only_importable=false` and `only_importable=true`, 0 barrier hits, assertions ok; evidence log is `scratch/dsh_725_round3_results/m2_pm_service_search.log` (not committed).
 
-This ProofMesh PR still carries no Lean module and does not claim `REUSE_VERIFIED` from ProofMesh CI; the importable theorem archive is now the toolkit repository's PR #777. ProofMesh's `#732` remains a pinned reference/methodology record; consumer reuse is validated through the toolkit repository's catalog/CI and, once merged, its catalog snapshot. No cross-repository write or merge was performed beyond opening PR #777.
+This ProofMesh PR still carries no Lean module; the importable theorem archive is the toolkit repository's merged `VaughanHeathBrownKitCore`. ProofMesh's `#732` is now a pinned reference/methodology record, and reuse is verified against the merged toolkit artifact and its Schema v2 snapshot.
 
 The earlier missing-stage list records the pre-submission state at Round 2; with PR #777 those stages are addressed in the toolkit repository rather than in ProofMesh.
+
+## Round 4 — merged-artifact REUSE_VERIFIED (current)
+
+- Toolkit `main@cf8654ab20f1d8a3180a2a84d544f8990fc24f5f`: PR #777 merged at `a480ff67ef8a6d210ed0222decedc6a059b896da`; the module and demo are in the merged tree, with minimal imports (`VonMangoldt`, `Divisors`, `Tactic`), no global `@[simp]`, and the Type I/II double-sum theorems.
+- Sibling merged kits at the same baseline: `LargeSieveDispersionKitCore` (PR #780, merge `3565d1f7fdff99dd9381c9bf1176b5cde9756c31`) and `ReflectedCorrelationKitCore` (PR #781, merge `cf8654ab20f1d8a3180a2a84d544f8990fc24f5f`).
+- Schema v2 snapshot built from cf8654a has 1179 entries (552 kit / 413 barrier / 214 literature). `ToolkitCatalog::search` exact hits 3/3 for the three kits with `only_importable=true`, all `kind=kit`, `reuse_mode=reference_or_request_import`; broad isolation scans returned zero `research_reference` / `literature_caveated` / `barrier_warning` rows. Evidence: `scratch/dsh_725_round4_results/r4_toolkit_snapshot_cf8654a.json` and `r4_pm_service_search.log`.
+- `#print axioms` for the module and demo contains only `[propext, Classical.choice, Quot.sound]`; toolkit `main-guard` and `pr-auto-gate` were SUCCESS on PR #777. ProofMesh CI verifies this record and the end-to-end catalog/initialize tests through `pm-service/tests`; it does not recompile the Lean module (no Lean copy lives here).

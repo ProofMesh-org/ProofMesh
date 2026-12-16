@@ -14,6 +14,7 @@ hmac.workspace = true
 pm-barrier-ledger.workspace = true
 pm-domain.workspace = true
 pm-data.workspace = true
+pm-success-miner.workspace = true
 regex-automata = "0.4"
 reqwest.workspace = true
 serde.workspace = true

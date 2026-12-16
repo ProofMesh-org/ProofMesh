@@ -63,9 +63,10 @@ python -m pytest -q
 的用例在缺少工具链时会跳过。
 
 - 调整 MCP 参数、节点状态或证明格式时，同步更新相关测试和[接口契约](docs/INTERFACE_CONTRACT.md)。
-- 测试角色工具目录时，基于 `proofmesh.rpc` 的契约集合校验，避免硬编码工具总数。
-- 工具 JSON Schema 遵循 OpenAI / Moonshot 兼容子集。每个 property 显式声明单一 `type`，
-  禁止使用类型数组，`enum` 与 `type` 一致。新增或修改 schema 时同步更新 `tests/test_tool_schemas.py`。
+- 测试角色工具目录时，将 `tools/list` 的响应与 `rust/crates/pm-service/src/mcp/catalog.rs` 中的工具集合比对，避免硬编码工具总数。
+- 工具 JSON Schema 遵循 OpenAI / Moonshot / Gemini 兼容子集。每个属性显式声明单一 `type`，
+  `enum` 与 `type` 一致，数组须声明带类型的 `items`，`required` 只引用同层属性。新增或修改工具时同步更新
+  `rust/crates/pm-service/tests/mcp_schema_contract.rs`。
 
 ## Windows 兼容性
 

@@ -8,6 +8,8 @@ pub mod promotion_gate;
 mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
+mod tool_schema;
+pub use tool_schema::complete_research_catalog;
 pub mod toolkit;
 pub mod toolkit_ops;
 
@@ -37,10 +39,70 @@ use pm_domain::{
     ReportPresenceRequest, SaveCheckpointRequest, SearchVerifiedLemmasQuery,
     TaskFailureClassRecord, TaskOverviewBundle, TaskSolvability, TaskSummaryRecord, HOST_VERSION,
 };
+pub use pm_success_miner::SuccessIndex as SuccessCaseIndex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+
+/// Environment variable that points `search_success_cases` at a full corpus index
+/// built by `pm-success-miner index`.  Without it the curated built-in fixture is served.
+pub const SUCCESS_CASE_INDEX_ENV: &str = "PM_SUCCESS_CORPUS_INDEX";
+
+/// Read-only success-case corpus served by the `search_success_cases` MCP tool.
+///
+/// The index is loaded once when [`McpConfig`] is constructed: from
+/// `PM_SUCCESS_CORPUS_INDEX` when set (falling back to the built-in fixture with a
+/// warning when that file cannot be loaded), otherwise from the built-in fixture.
+#[derive(Debug, Clone)]
+pub struct SuccessCaseCorpus {
+    pub index: Arc<pm_success_miner::SuccessIndex>,
+    /// `builtin_fixture` or `env:PM_SUCCESS_CORPUS_INDEX`.
+    pub source: String,
+    pub warning: Option<String>,
+}
+
+impl SuccessCaseCorpus {
+    pub fn builtin() -> Self {
+        Self {
+            index: Arc::new(pm_success_miner::SuccessIndex::builtin()),
+            source: "builtin_fixture".to_string(),
+            warning: None,
+        }
+    }
+
+    pub fn from_path(path: &std::path::Path) -> Result<Self, String> {
+        let index = pm_success_miner::SuccessIndex::from_path(path)?;
+        Ok(Self {
+            index: Arc::new(index),
+            source: format!("env:{SUCCESS_CASE_INDEX_ENV}"),
+            warning: None,
+        })
+    }
+
+    pub fn from_env_or_builtin() -> Self {
+        match std::env::var(SUCCESS_CASE_INDEX_ENV) {
+            Ok(value) if !value.trim().is_empty() => {
+                match Self::from_path(std::path::Path::new(value.trim())) {
+                    Ok(corpus) => corpus,
+                    Err(_) => {
+                        let mut corpus = Self::builtin();
+                        corpus.warning = Some(format!(
+                            "{SUCCESS_CASE_INDEX_ENV} could not be loaded; serving the built-in fixture index"
+                        ));
+                        corpus
+                    }
+                }
+            }
+            _ => Self::builtin(),
+        }
+    }
+
+    /// Canonical JSON of the built-in fixture index (used by tests and docs).
+    pub fn builtin_index_json() -> String {
+        pm_success_miner::SuccessIndex::builtin().to_canonical_json()
+    }
+}
 
 /// Authenticated MCP session context derived from `AuthContext` + optional delegation scope.
 #[derive(Debug, Clone, Default)]
@@ -88,6 +150,14 @@ impl McpSession {
                 .primary_role
                 .as_deref()
                 .is_some_and(|r| VERIFIER_ROLES.contains(&r))
+    }
+
+    /// Instance sessions receive and acknowledge separately from their parent member.
+    pub fn notice_recipient(&self) -> Option<&str> {
+        self.auth
+            .agent_id
+            .as_deref()
+            .or(self.auth.member_id.as_deref())
     }
 
     pub fn is_instance(&self) -> bool {
@@ -145,6 +215,7 @@ pub struct McpConfig {
     pub model_tiers: ModelTierCatalog,
     pub signature_index: Arc<SignatureIndex>,
     pub toolkit_catalog: Arc<ToolkitCatalog>,
+    pub success_cases: Arc<SuccessCaseCorpus>,
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
     pub forward_scoped_toolkit: bool,
@@ -178,6 +249,7 @@ impl Default for McpConfig {
             model_tiers: ModelTierCatalog::default(),
             signature_index: Arc::new(SignatureIndex::empty()),
             toolkit_catalog: Arc::new(ToolkitCatalog::empty_unavailable()),
+            success_cases: Arc::new(SuccessCaseCorpus::from_env_or_builtin()),
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
             forward_scoped_toolkit: false,
@@ -194,6 +266,21 @@ impl McpConfig {
 
     pub fn with_toolkit_catalog(mut self, catalog: Arc<ToolkitCatalog>) -> Self {
         self.toolkit_catalog = catalog;
+        self
+    }
+
+    /// Use an explicit success-case index instead of the environment/built-in resolution.
+    pub fn with_success_case_index(mut self, index: Arc<pm_success_miner::SuccessIndex>) -> Self {
+        self.success_cases = Arc::new(SuccessCaseCorpus {
+            index,
+            source: "explicit".to_string(),
+            warning: None,
+        });
+        self
+    }
+
+    pub fn with_success_cases(mut self, corpus: Arc<SuccessCaseCorpus>) -> Self {
+        self.success_cases = corpus;
         self
     }
 
@@ -2098,12 +2185,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         );
         let tools: Vec<Value> = names
             .into_iter()
-            .map(|name| {
-                json!({
-                    "name": name,
-                    "inputSchema": prover_tools::input_schema(name),
-                })
-            })
+            .map(|name| tool_schema::definition(name, session, &self.config.routing))
             .collect();
         rpc_ok(rpc_id, json!({"tools": tools}))
     }
@@ -2468,7 +2550,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let expected_version = optional_i32(args, "version")?;
                 let submission_id = optional_str(args, "submission_id").map(str::to_string);
                 validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
-                let (input_tokens, output_tokens, _) = validate_token_usage(
+                let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
@@ -2490,6 +2572,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         release,
                         input_tokens,
                         output_tokens,
+                        total_tokens,
                         submission_id,
                         request_digest,
                         now,
@@ -2529,7 +2612,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 if let Some(ref sid) = submission_id {
                     validate_paired_submission(lease_epoch, Some(sid.as_str()), true)?;
                 }
-                let _ = validate_token_usage(
+                let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
@@ -2562,6 +2645,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                             .into(),
                         compiler_fact: sanitize_compiler_observation(args, "compiler_fact")?,
                         compiler_digest: sanitize_compiler_observation(args, "compiler_digest")?,
+                        input_tokens,
+                        output_tokens,
+                        total_tokens,
                         release,
                         submission_id,
                         request_digest,
@@ -2666,7 +2752,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     keep_child_id = Some(child.node_id.clone());
                 }
 
-                let (input_tokens, output_tokens, _) = validate_token_usage(
+                let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
@@ -2693,6 +2779,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         input_tokens,
                         output_tokens,
+                        total_tokens,
                         submission_id: Some(submission_id),
                         request_digest: Some(request_digest),
                         now,
@@ -2735,7 +2822,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("submit_refinement", args));
-                let (input_tokens, output_tokens, _) = validate_token_usage(
+                let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
@@ -2762,6 +2849,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         input_tokens,
                         output_tokens,
+                        total_tokens,
                         submission_id,
                         request_digest,
                         now,

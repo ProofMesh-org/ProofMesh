@@ -5,7 +5,7 @@ use super::{
 };
 use pm_data::PgPoolConfig;
 use pm_service::auth::sha256_bearer;
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, RequestBuilder, Url};
 use serde_json::{json, Value};
 
 async fn expect(r: RequestBuilder, status: u16) -> Value {
@@ -66,21 +66,34 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     .execute(pool.pool())
     .await
     .unwrap();
-    let c = Client::new();
+    // Keep synthetic session headers on the loopback listener, including in CI
+    // environments with a proxy configured. Only the path varies per request.
+    let base = Url::parse(&url).unwrap();
+    assert_eq!(base.host_str(), Some("127.0.0.1"));
+    let endpoint = |path: &str| {
+        let mut target = base.clone();
+        target.set_path(path);
+        target
+    };
+    let c = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
     let post = |path: &str, v: Value| {
-        c.post(format!("{url}{path}"))
+        c.post(endpoint(path))
             .header("content-type", "application/json")
             .body(v.to_string())
     };
-    let account = "/auth/github/account";
-    let get = || c.get(format!("{url}{account}")).header("cookie", &cookie);
+    const PROFILE_PATH: &str = "/auth/github/account";
+    let get = || c.get(endpoint(PROFILE_PATH)).header("cookie", &cookie);
     assert_eq!(
         expect(get(), 200).await,
         json!({"login":"octo","bound":false})
     );
     let join = || {
         post(
-            account,
+            PROFILE_PATH,
             json!({"code":"fixture-code","member_id":"Ada","roles":null}),
         )
         .header("cookie", &cookie)
@@ -95,7 +108,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     expect(join().header("origin", origin).bearer_auth("invalid"), 403).await;
     expect(
         post(
-            account,
+            PROFILE_PATH,
             json!({"code":"fixture-code","member_id":"Ada","roles":["admin"]}),
         )
         .bearer_auth(&web),
@@ -110,14 +123,14 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         expect(get(), 200).await,
         json!({"login":"octo","bound":true})
     );
-    let snapshot = || post(account, json!({})).bearer_auth(&web);
+    let snapshot = || post(PROFILE_PATH, json!({})).bearer_auth(&web);
     assert_eq!(expect(snapshot(), 200).await, bound);
     for invalid in [
         json!([]),
         json!({"revoke_device":true}),
         json!({"revoke_device":1,"extra":1}),
     ] {
-        expect(post(account, invalid).bearer_auth(&web), 400).await;
+        expect(post(PROFILE_PATH, invalid).bearer_auth(&web), 400).await;
     }
     let activate = |token: &str| {
         post(
@@ -126,7 +139,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         )
         .bearer_auth(token)
     };
-    let agents = |token: &str| c.get(format!("{url}/api/me/agents")).bearer_auth(token);
+    let agents = |token: &str| c.get(endpoint("/api/me/agents")).bearer_auth(token);
     let first = expect(activate("pm_setup_one"), 201).await;
     let old = first["token"].as_str().unwrap();
     expect(agents(old), 200).await;
@@ -148,7 +161,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     expect(attach(new), 201).await;
     assert_eq!(attached().await.unwrap(), 1);
     assert_eq!(expect(snapshot(), 200).await["devices"], devices);
-    let revoke = || post(account, json!({"revoke_device":devices[0]["id"]}));
+    let revoke = || post(PROFILE_PATH, json!({"revoke_device":devices[0]["id"]}));
     expect(revoke().bearer_auth(&admin), 404).await;
     expect(
         revoke()
@@ -171,7 +184,8 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     expect(revoke().bearer_auth(&web), 404).await;
     let manage = |v| post("/api/admin/github", v).bearer_auth(&admin);
     expect(post("/api/admin/github", json!({})).bearer_auth(&web), 403).await;
-    let legacy = || post(account, json!({"token":"worker-fixture"})).bearer_auth("pm_setup_legacy");
+    let legacy =
+        || post(PROFILE_PATH, json!({"token":"worker-fixture"})).bearer_auth("pm_setup_legacy");
     assert_eq!(expect(legacy(), 200).await["pending"], "Alice");
     let view = expect(manage(json!({})), 200).await;
     assert!(view["requests"][0].get("credential_hash").is_none());

@@ -15,7 +15,7 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposi
     as leads, never Lean axioms. Establish the mathematical route, test boundaries and \
     counterexamples, require strict Lean checks, and record difficulty and routing.";
 
-/// 28 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 29 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PROVER_TOOLS: &[&str] = &[
     "get_decomposition_guide",
     "list_global_notices",
@@ -29,6 +29,7 @@ pub const PROVER_TOOLS: &[&str] = &[
     "get_allowed_import_signatures",
     "search_task_imports",
     "search_toolkit_catalog",
+    "search_success_cases",
     "check_route_barriers",
     "search_verified_lemmas",
     "list_failure_history",
@@ -134,7 +135,7 @@ pub const COLD_FALLBACK_TOOLS: &[&str] = &[
     "resolve_exploration",
 ];
 
-/// 19 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
+/// 48 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
 /// executed by Rust `McpService`.
 ///
 /// NOTE: `submit_skeleton` and `submit_refinement` intentionally remain routed to
@@ -170,6 +171,7 @@ pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "get_allowed_import_signatures",
     "search_task_imports",
     "search_toolkit_catalog",
+    "search_success_cases",
     "check_route_barriers",
     "validate_parity_promotion",
     "search_verified_lemmas",

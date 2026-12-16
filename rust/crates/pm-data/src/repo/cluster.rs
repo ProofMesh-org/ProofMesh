@@ -17,11 +17,29 @@ pub trait ClusterRepository: Send + Sync {
         now: f64,
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError>;
+    async fn online_projection(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.live_projection_with_details(now, online_window_seconds, false, false)
+            .await
+    }
     async fn live_projection(
         &self,
         now: f64,
         online_window_seconds: f64,
         private: bool,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.live_projection_with_details(now, online_window_seconds, private, true)
+            .await
+    }
+    async fn live_projection_with_details(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        private: bool,
+        task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError>;
 
     /// Dispatch queue projection (#416 E): tasks eligible for dispatch under
@@ -72,32 +90,14 @@ impl ClusterRepository for PgRepositories {
         now: f64,
         query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let state = policy(&mut tx, now).await?;
-        let sql = if query.latest {
-            NOTICE_FEED_DESC
+        let mut tx = if query.audience == "agent"
+            && query.member.as_deref().is_some_and(|id| !id.is_empty())
+        {
+            self.pool.begin_read_write().await?
         } else {
-            NOTICE_FEED_ASC
+            self.pool.begin_read_only().await?
         };
-        let limit: i64 = if query.unread_only && query.latest {
-            8
-        } else {
-            100
-        };
-        let value = list(
-            &mut tx,
-            sqlx::query(sql)
-                .bind(query.after_id)
-                .bind(&query.audience)
-                .bind(state.generation)
-                .bind(&state.mode)
-                .bind(now)
-                .bind(query.public_only)
-                .bind(query.unread_only)
-                .bind(&query.member)
-                .bind(limit),
-        )
-        .await?;
+        let (value, _) = notice_page(&mut tx, now, query).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -111,11 +111,23 @@ impl ClusterRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
-    async fn live_projection(
+    async fn online_projection(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let mut raw = presence(&mut tx, now, online_window_seconds).await?;
+        raw.capacity.host = super::capacity::host(&mut tx).await?;
+        tx.commit().await?;
+        Ok(raw)
+    }
+    async fn live_projection_with_details(
         &self,
         now: f64,
         online_window_seconds: f64,
         private: bool,
+        task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let mut value = snapshot(&mut tx, now, online_window_seconds).await?;
@@ -125,8 +137,10 @@ impl ClusterRepository for PgRepositories {
         }
         value.capacity = super::capacity::fetch(&mut tx, now, private).await?;
         value.contributions = super::contribution::load(&mut tx).await?;
-        (value.task_nodes, value.task_failures) =
-            tasks::live_details(&mut tx, now, &value.tasks, private).await?;
+        if task_details {
+            (value.task_nodes, value.task_failures) =
+                tasks::live_details(&mut tx, now, &value.tasks, private).await?;
+        }
         tx.commit().await?;
         Ok(value)
     }
@@ -190,7 +204,75 @@ async fn policy(db: &mut PgConnection, now: f64) -> Result<SchedulePolicyRecord,
     let latest = optional(db, sqlx::query(LATEST_GENERATION).bind(now)).await?;
     Ok(schedule(latest.as_ref(), now))
 }
+
+/// Only record notices that this authenticated recipient actually receives.
+/// The initial delivery and any later acknowledgement survive retries.
+pub(super) async fn notice_page(
+    db: &mut PgConnection,
+    now: f64,
+    query: &NoticeFeedQuery,
+) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
+    let state = policy(db, now).await?;
+    let sql = if query.latest {
+        NOTICE_FEED_DESC
+    } else {
+        NOTICE_FEED_ASC
+    };
+    let limit: i64 = if query.unread_only && query.latest {
+        8
+    } else {
+        100
+    };
+    let entries: Vec<SiteNoticeRecord> = list(
+        &mut *db,
+        sqlx::query(sql)
+            .bind(query.after_id)
+            .bind(&query.audience)
+            .bind(state.generation)
+            .bind(&state.mode)
+            .bind(now)
+            .bind(query.public_only)
+            .bind(query.unread_only)
+            .bind(&query.member)
+            .bind(limit),
+    )
+    .await?;
+    if query.audience == "agent" && !entries.is_empty() {
+        if let Some(member) = query.member.as_deref().filter(|id| !id.is_empty()) {
+            let ids: Vec<i64> = entries.iter().map(|n| n.id).collect();
+            sqlx::query(
+                "INSERT INTO global_receipts (notice_id, member, delivered_at)
+                 SELECT id, $2, $3 FROM unnest($1::bigint[]) AS notices(id)
+                 ORDER BY id ON CONFLICT (notice_id, member) DO NOTHING",
+            )
+            .bind(ids)
+            .bind(member)
+            .bind(now)
+            .execute(&mut *db)
+            .await?;
+        }
+    }
+    Ok((entries, state))
+}
+
 async fn snapshot(
+    db: &mut PgConnection,
+    now: f64,
+    window: f64,
+) -> Result<ClusterLiveRaw, DataError> {
+    Ok(ClusterLiveRaw {
+        usage: usage(db, now).await?,
+        maintenance: maintenance(db).await?,
+        schedule: policy(db, now).await?,
+        tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
+        totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
+        recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
+        recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
+        ..presence(db, now, window).await?
+    })
+}
+
+async fn presence(
     db: &mut PgConnection,
     now: f64,
     window: f64,
@@ -201,16 +283,9 @@ async fn snapshot(
         .await?;
     Ok(ClusterLiveRaw {
         researchers,
-        usage: usage(db, now).await?,
-        maintenance: maintenance(db).await?,
-        schedule: policy(db, now).await?,
-        tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
-        totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
         presence: list(db, sqlx::query(PRESENCE).bind(now - window)).await?,
         active_leases: list(db, sqlx::query(ACTIVE_LEASES).bind(now)).await?,
         verifiers: list(db, sqlx::query(VERIFIERS)).await?,
-        recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
-        recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
         ..Default::default()
     })
 }

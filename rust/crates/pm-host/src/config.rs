@@ -50,7 +50,7 @@ pub struct HealthExtras {
 }
 
 /// Host configuration resolved from the environment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostConfig {
     pub bind: SocketAddr,
     pub database_url: Option<String>,
@@ -106,6 +106,16 @@ pub struct HostConfig {
     /// snapshot (`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW`). Empty keeps
     /// every discovered gap observation-only.
     pub goldbach_sync_staging_allow: Vec<String>,
+    /// #726 slice 4: absolute path of the read-only main-site gaps snapshot
+    /// (`research/gaps.json`). None leaves the auto-import loop unspawned.
+    pub goldbach_gaps_file: Option<std::path::PathBuf>,
+    /// Revision label (main-site commit SHA) recorded with the snapshot.
+    pub goldbach_gaps_revision: Option<String>,
+    /// Opt-in interval of the auto-import loop
+    /// (`PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS`).
+    pub goldbach_auto_import_interval: Option<Duration>,
+    /// Selector policy for automatic task staging from the full snapshot.
+    pub goldbach_auto_import_policy: pm_data::goldbach_sync::autofill::ImportPolicy,
     pub queue_poll_interval: Duration,
     pub background_tasks: bool,
     pub worker_stale_window: Duration,
@@ -387,7 +397,7 @@ impl HostConfig {
                 })?;
                 if !(60..=86_400).contains(&value) {
                     return Err(format!(
-                        "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS {raw:?} must be \\
+                        "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS {raw:?} must be \
                              between 60 and 86400"
                     ));
                 }
@@ -419,6 +429,89 @@ impl HostConfig {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let goldbach_gaps_file = match lookup("PROOFMESH_RUST_GOLDBACH_GAPS_FILE") {
+            Some(raw) if !raw.trim().is_empty() => {
+                let path = std::path::PathBuf::from(raw.trim());
+                if !path.is_absolute() {
+                    return Err(format!(
+                        "PROOFMESH_RUST_GOLDBACH_GAPS_FILE {raw:?} must be an absolute path"
+                    ));
+                }
+                Some(path)
+            }
+            _ => None,
+        };
+        let goldbach_gaps_revision = lookup("PROOFMESH_RUST_GOLDBACH_GAPS_REVISION")
+            .map(|raw| raw.trim().to_string())
+            .filter(|rev| !rev.is_empty() && rev.len() <= 128);
+        let goldbach_auto_import_interval_secs =
+            match lookup("PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS") {
+                Some(raw) => {
+                    let value = raw.trim().parse::<u64>().map_err(|error| {
+                        format!(
+                            "invalid PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS {raw:?}: {error}"
+                        )
+                    })?;
+                    if !(60..=86_400).contains(&value) {
+                        return Err(format!(
+                            "PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS {raw:?} must be \
+                             between 60 and 86400"
+                        ));
+                    }
+                    Some(value)
+                }
+                None => None,
+            };
+        let csv_list = |key: &str| {
+            lookup(key)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|item| item.trim().to_string())
+                        .filter(|item| !item.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let goldbach_auto_import_programs = csv_list("PROOFMESH_RUST_GOLDBACH_IMPORT_PROGRAMS");
+        let goldbach_auto_import_tracks = csv_list("PROOFMESH_RUST_GOLDBACH_IMPORT_TRACKS");
+        let goldbach_auto_import_min_points =
+            match lookup("PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS") {
+                Some(raw) => {
+                    let value = raw.trim().parse::<f64>().map_err(|error| {
+                        format!(
+                            "invalid PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS {raw:?}: {error}"
+                        )
+                    })?;
+                    if !value.is_finite() || value < 0. {
+                        return Err(format!(
+                            "PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS {raw:?} must be a \
+                             finite non-negative number"
+                        ));
+                    }
+                    value
+                }
+                None => 0.,
+            };
+        let goldbach_auto_import_max = match lookup("PROOFMESH_RUST_GOLDBACH_IMPORT_MAX") {
+            Some(raw) => {
+                let value = raw.trim().parse::<usize>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_GOLDBACH_IMPORT_MAX {raw:?}: {error}")
+                })?;
+                if !(1..=200).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_GOLDBACH_IMPORT_MAX {raw:?} must be between 1 and 200"
+                    ));
+                }
+                value
+            }
+            None => 25,
+        };
+        let goldbach_auto_import_policy = pm_data::goldbach_sync::autofill::ImportPolicy {
+            programs: goldbach_auto_import_programs,
+            tracks: goldbach_auto_import_tracks,
+            min_points_base: goldbach_auto_import_min_points,
+            max_per_tick: goldbach_auto_import_max,
+        };
         let queue_poll_ms = match lookup("PROOFMESH_RUST_QUEUE_POLL_MS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -596,6 +689,11 @@ impl HostConfig {
             goldbach_cli,
             goldbach_site,
             goldbach_sync_staging_allow,
+            goldbach_gaps_file,
+            goldbach_gaps_revision,
+            goldbach_auto_import_interval: goldbach_auto_import_interval_secs
+                .map(Duration::from_secs),
+            goldbach_auto_import_policy,
             queue_poll_interval: Duration::from_millis(queue_poll_ms),
             background_tasks,
             worker_stale_window: Duration::from_secs(worker_stale_secs),
@@ -1177,7 +1275,7 @@ mod config_tests {
             let error = config(Some(raw)).expect_err("invalid patrol interval must be rejected");
             assert!(
                 error.contains("PROOFMESH_RUST_PATROL_INTERVAL_SECS"),
-                "unexpected error: {error}"
+                "invalid patrol interval must reference PROOFMESH_RUST_PATROL_INTERVAL_SECS"
             );
         }
     }
@@ -1209,7 +1307,7 @@ mod config_tests {
                 config(Some(raw), None, None).expect_err("invalid interval must be rejected");
             assert!(
                 error.contains("PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS"),
-                "unexpected error: {error}"
+                "invalid sync interval must reference PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS"
             );
         }
         // The CLI must be an absolute path when provided; current_exe is one

@@ -1,4 +1,5 @@
 //! Persist the scheduler checkpoint on the caller's business transaction.
+pub mod autofill;
 pub mod catalogue;
 pub mod catalogue_cache;
 pub mod import;

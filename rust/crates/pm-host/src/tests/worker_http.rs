@@ -852,3 +852,85 @@ theorem goal : Nat.Prime 2 := Nat.prime_two','theorem goal : Nat.Prime 2','["Mat
     }
     pool.close().await;
 }
+
+#[tokio::test]
+async fn queue_notifications_do_not_bypass_reclaim_interval() {
+    with_schema(check_queue_isolation).await;
+}
+
+async fn check_queue_isolation(mut config: HostConfig, fixture: PgPoolConfig) {
+    use std::time::Duration;
+
+    let pool = migrated_pool(fixture).await;
+    let channel = pm_data::queue_channel_for_schema(config.pg_schema.as_deref());
+    config.routes.insert(pm_router::RouteGroup::Metrics);
+    config.member_tokens = crate::config::parse_member_tokens("Ops:metrics-fixture:admin").unwrap();
+    config.background_tasks = true;
+    config.reclaim_interval = Duration::from_secs(120);
+    config.queue_poll_interval = Duration::from_millis(50);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    for slots in [1, 2, 3] {
+        config.pg_max_connections = slots;
+        let host = super::build_host_runtime(
+            &config,
+            #[cfg(unix)]
+            None,
+        )
+        .await
+        .unwrap();
+        let url = spawn(host.router).await;
+        let metrics = || async {
+            let response = client
+                .get(format!("{url}/metrics"))
+                .bearer_auth("metrics-fixture")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            response.text().await.unwrap()
+        };
+        let leader = "proofmesh_rust_reclaim_runs_total{outcome=\"leader\"} 1";
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let before = metrics().await;
+                if before.lines().any(|line| line == leader) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timer-driven reclaim must leave the pool available");
+        // Allow several fallback polls and actual notifications to reach the Host.
+        let mut received = false;
+        for _ in 0..8 {
+            sqlx::query("SELECT pg_notify($1,'reclaimed')")
+                .bind(&channel)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let text = metrics().await;
+            assert!(
+                text.lines().any(|line| line == leader),
+                "queue event triggered a sweep"
+            );
+            let notifications = text
+                .lines()
+                .find_map(|line| line.strip_prefix("proofmesh_rust_queue_notify_events_total "))
+                .expect("notification counter")
+                .parse::<u64>()
+                .unwrap();
+            received |= notifications > 0;
+        }
+        assert_eq!(received, slots > 1);
+        tokio::time::timeout(Duration::from_secs(5), host.background.shutdown())
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+}

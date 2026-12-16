@@ -182,6 +182,25 @@ async fn postgres_goldbach_sync_scan_contract() {
     assert_eq!(health3["scanned_at"], json!(first_scan_at + 100.));
     assert_eq!(health3["missing_total"], json!(1));
 
+    // Out-of-order direct writes must preserve the active deadline as well.
+    for started in [
+        first_scan_at + 125.,
+        first_scan_at + 150.,
+        first_scan_at + 200.,
+    ] {
+        let stale = run_goldbach_sync_scan(&pool, &json!({"gaps":[]}), started, &allow).await;
+        assert!(matches!(stale, Err(DataError::Conflict(_))));
+        record_goldbach_sync_error(&pool, "late", 0., started)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        repo.goldbach_sync_health(first_scan_at + 150.)
+            .await
+            .unwrap(),
+        health3
+    );
+
     // 5. An unknown snapshot version is rejected, not silently merged.
     sqlx::query(
         "UPDATE runtime_settings SET value='{\"schema_version\":99}' WHERE name='goldbach_sync_health'",

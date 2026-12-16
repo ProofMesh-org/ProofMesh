@@ -7,12 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use pm_data::goldbach_sync::scan::{
-    goldbach_sync_health_retry_after, record_goldbach_sync_error, run_goldbach_sync_scan,
-};
-use pm_data::{LeaseReclaimer, PatrolRepository, PgPoolHandle, PgQueueNotifier};
+use pm_data::goldbach_sync::scan::{claim_goldbach_sync_scan, DiscoveryRepository, ScanAdmission};
+use pm_data::{DataError, LeaseReclaimer, PatrolRepository, PgPoolHandle, PgQueueNotifier};
 use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
-use pm_domain::{HostRuntimeMetrics, ReclaimReport};
+use pm_domain::{HostRuntimeMetrics, QueueEvent, ReclaimReport};
 #[cfg(unix)]
 use pm_host::host_sync::Reader;
 use pm_router::{now_seconds, RouterTelemetry};
@@ -146,7 +144,6 @@ impl BackgroundTasks {
 pub fn spawn_reclaimer_loop<R>(
     repo: R,
     interval: Duration,
-    mut wakeup_rx: Option<broadcast::Receiver<()>>,
     telemetry: Arc<HostTelemetry>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()>
@@ -157,29 +154,23 @@ where
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-        let mut last_sweep_at: Option<Instant> = None;
-
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            let trigger = tokio::select! {
-                _ = shutdown_rx.changed() => None,
-                _ = ticker.tick() => Some("timer"),
-                _ = wait_optional_wakeup(&mut wakeup_rx) => Some("notify"),
-            };
-            let Some(trigger) = trigger else {
-                break;
-            };
+            // Queue events (including our own "reclaimed") only wake claimers.
+            // The configured sweep cadence is independent of queue traffic.
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = ticker.tick() => {}
+            }
             if *shutdown_rx.borrow() {
                 break;
             }
-            let since_last_ms = last_sweep_at.map(|t| t.elapsed().as_secs_f64() * 1000.0);
             let sweep_started = Instant::now();
             match repo.reclaim_if_leader(now_seconds()).await {
                 Ok(report) => {
                     let elapsed_ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
-                    last_sweep_at = Some(Instant::now());
                     telemetry.record_reclaim(&report);
                     if report.total_reclaimed() > 0 {
                         tracing::info!(
@@ -193,18 +184,14 @@ where
                         );
                     }
                     if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                        let min_expected_ms = (interval.as_secs_f64() * 1000.0) * 0.4;
-                        let storm = trigger == "notify"
-                            && since_last_ms.is_some_and(|gap| gap < min_expected_ms);
                         let ev = CheckpointEvent::new("background", "pg_sre", "reclaim.sweep.done")
                             .outcome(CheckpointOutcome::Ok)
                             .elapsed_ms(elapsed_ms)
-                            .anomaly_if(storm, "reclaim_storm")
                             .anomaly_if(
                                 report.expired_verification_jobs > 0,
                                 "vjob_expired_null_result",
                             )
-                            .detail_kv("trigger", serde_json::json!(trigger))
+                            .detail_kv("trigger", serde_json::json!("timer"))
                             .detail_kv("acquired_lock", serde_json::json!(report.acquired_lock))
                             .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes))
                             .detail_kv(
@@ -238,7 +225,7 @@ where
                             .outcome(CheckpointOutcome::Error)
                             .elapsed_ms(elapsed_ms)
                             .error_code(Some(error.to_string()))
-                            .detail_kv("trigger", serde_json::json!(trigger));
+                            .detail_kv("trigger", serde_json::json!("timer"));
                         tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
                     }
                 }
@@ -338,7 +325,7 @@ where
 
 /// Spawns the opt-in background Goldbach gap-discovery loop (#726 slice 1).
 ///
-/// Every tick performs exactly one incremental `catalogue-status` read and
+/// Each eligible tick claims one incremental `catalogue-status` read and
 /// diffs it against local tasks; the discovered-missing list and the health
 /// snapshot are persisted under `goldbach_sync_health`. The loop never fetches
 /// per-gap details and never writes business rows: task creation stays on the
@@ -365,10 +352,9 @@ where
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        // Honor the upstream retry window across restarts: seed the in-memory
-        // backoff from the persisted health snapshot so a crash loop cannot
-        // hammer the catalogue before the window elapses.
-        let mut retry_after = goldbach_sync_health_retry_after(&pool).await;
+        let repo = pm_data::PgRepositories::new(pool);
+        // Also retain a local 429 if storage fails after the upstream read.
+        let mut retry_after = 0.;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -381,46 +367,67 @@ where
             if !triggered || *shutdown_rx.borrow() {
                 break;
             }
+            let now = now_seconds();
+            // Schedule from the actual start, so timer jitter cannot put the
+            // next tick just before our own persisted cadence deadline.
+            ticker.reset();
             retry_after =
-                goldbach_sync_scan_once(&pool, &reader, now_seconds(), retry_after, &allow).await;
+                goldbach_sync_scan_once(&repo, &reader, now, retry_after, interval, &allow).await;
         }
         tracing::info!("background goldbach gap discovery stopped");
     })
 }
 
-/// One discovery tick with the backoff closed loop: while `now < retry_after`
-/// the scan is skipped and recorded as deferred; otherwise the catalogue is
-/// read and the new backoff is returned. Platform-neutral on purpose so tests
-/// can drive the loop body directly.
+/// Read shared backoff and claim the scan on every tick, including the first
+/// tick after restart. A missing or invalid storage response is not permission
+/// to contact the catalogue.
 #[cfg(unix)]
-pub async fn goldbach_sync_scan_once<R: Reader + Sync>(
-    pool: &PgPoolHandle,
-    reader: &R,
+pub async fn goldbach_sync_scan_once(
+    repo: &impl DiscoveryRepository,
+    reader: &impl Reader,
     now: f64,
-    retry_after: f64,
+    local_retry_after: f64,
+    interval: Duration,
     allow: &[String],
 ) -> f64 {
-    if retry_after.is_finite() && now < retry_after {
-        tracing::info!(
-            retry_after,
-            "goldbach gap discovery deferred by upstream backoff"
-        );
-        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-            let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.deferred")
-                .outcome(CheckpointOutcome::Ok)
-                .detail_kv("retry_after", serde_json::json!(retry_after));
-            tracing::info!(
-                target: CHECKPOINT_TARGET,
-                checkpoint_json = %ev.to_json_line()
-            );
+    let claim = match claim_goldbach_sync_scan(
+        repo,
+        now,
+        local_retry_after,
+        interval,
+        pm_host::gateway_status::CATALOGUE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(ScanAdmission::Ready(claim)) => claim,
+        Err(error) => {
+            tracing::warn!(error = %error, "goldbach discovery claim failed; skipping tick");
+            return local_retry_after;
         }
-        return retry_after;
-    }
+        Ok(ScanAdmission::Deferred { until, retry_after }) => {
+            tracing::info!(
+                until,
+                retry_after,
+                "goldbach gap discovery deferred by shared scan deadline"
+            );
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.deferred")
+                    .outcome(CheckpointOutcome::Ok)
+                    .detail_kv("until", serde_json::json!(until))
+                    .detail_kv("retry_after", serde_json::json!(retry_after));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            return retry_after;
+        }
+    };
     let started = Instant::now();
     let outcome = reader.catalogue().await;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    match outcome {
-        Ok(catalogue) => match run_goldbach_sync_scan(pool, &catalogue, now, allow).await {
+    let (err_code, retry_after) = match outcome {
+        Ok(catalogue) => match claim.complete(repo, &catalogue, allow).await {
             Ok(report) => {
                 tracing::info!(
                     open_gaps = report.open_gaps,
@@ -448,57 +455,38 @@ pub async fn goldbach_sync_scan_once<R: Reader + Sync>(
                         checkpoint_json = %ev.to_json_line()
                     );
                 }
-                0.
+                return 0.;
             }
             Err(error) => {
                 tracing::warn!(error = %error, "goldbach gap discovery scan failed");
-                let _ = record_goldbach_sync_error(pool, &error.to_string(), 0., now).await;
-                if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                    let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
-                        .outcome(CheckpointOutcome::Error)
-                        .elapsed_ms(elapsed_ms)
-                        .error_code(Some(error.to_string()));
-                    tracing::info!(
-                        target: CHECKPOINT_TARGET,
-                        checkpoint_json = %ev.to_json_line()
-                    );
-                }
-                0.
+                (error.to_string(), 0.)
             }
         },
         Err(ReadError::RateLimited(until)) if until.is_finite() && until > now => {
             tracing::warn!(retry_after = until, "goldbach catalogue rate limited");
-            let _ = record_goldbach_sync_error(pool, "rate_limited", until, now).await;
-            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
-                    .outcome(CheckpointOutcome::Error)
-                    .elapsed_ms(elapsed_ms)
-                    .error_code(Some("rate_limited".to_string()))
-                    .detail_kv("retry_after", serde_json::json!(until));
-                tracing::info!(
-                    target: CHECKPOINT_TARGET,
-                    checkpoint_json = %ev.to_json_line()
-                );
-            }
-            until
+            ("rate_limited".to_string(), until)
         }
         Err(error) => {
             tracing::warn!(error = ?error, "goldbach catalogue read failed");
-            let err_code = format!("{error:?}");
-            let _ = record_goldbach_sync_error(pool, &err_code, 0., now).await;
-            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
-                    .outcome(CheckpointOutcome::Error)
-                    .elapsed_ms(elapsed_ms)
-                    .error_code(Some(err_code));
-                tracing::info!(
-                    target: CHECKPOINT_TARGET,
-                    checkpoint_json = %ev.to_json_line()
-                );
-            }
-            0.
+            (format!("{error:?}"), 0.)
         }
+    };
+    let until = claim
+        .fail(repo, &err_code, retry_after)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "could not persist goldbach discovery failure");
+            retry_after
+        });
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+            .outcome(CheckpointOutcome::Error)
+            .elapsed_ms(elapsed_ms)
+            .error_code(Some(err_code))
+            .detail_kv("retry_after", serde_json::json!(until));
+        tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
     }
+    until
 }
 
 /// #726 slice 2: periodic reflux congestion pass. Opt-in through the
@@ -677,20 +665,6 @@ pub fn spawn_task_breaker_loop(
     })
 }
 
-async fn wait_optional_wakeup(rx: &mut Option<broadcast::Receiver<()>>) {
-    match rx.as_mut() {
-        Some(receiver) => loop {
-            match receiver.recv().await {
-                Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => return,
-                Err(broadcast::error::RecvError::Closed) => {
-                    std::future::pending::<()>().await;
-                }
-            }
-        },
-        None => std::future::pending::<()>().await,
-    }
-}
-
 /// Spawns the PostgreSQL `LISTEN/NOTIFY` queue wakeup listener with bounded
 /// reconnect backoff and clean shutdown.
 pub fn spawn_queue_notifier_loop(
@@ -699,105 +673,274 @@ pub fn spawn_queue_notifier_loop(
     fallback_poll: Duration,
     wakeup_tx: broadcast::Sender<()>,
     telemetry: Arc<HostTelemetry>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        run_queue_notifier(
+            &channel,
+            || PgQueueNotifier::connect(&pool, channel.clone(), fallback_poll),
+            wakeup_tx,
+            telemetry,
+            shutdown_rx,
+        )
+        .await;
+    })
+}
+
+trait QueueListener: Send {
+    fn receive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<QueueEvent>, DataError>> + Send;
+}
+
+impl QueueListener for PgQueueNotifier {
+    async fn receive(&mut self) -> Result<Option<QueueEvent>, DataError> {
+        self.wait_for_event().await
+    }
+}
+
+async fn run_queue_notifier<
+    L: QueueListener,
+    F: std::future::Future<Output = Result<L, DataError>>,
+>(
+    channel: &str,
+    mut connect: impl FnMut() -> F,
+    wakeup_tx: broadcast::Sender<()>,
+    telemetry: Arc<HostTelemetry>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut backoff = NOTIFY_RECONNECT_MIN;
+    'listen: while !*shutdown_rx.borrow() {
+        let connected = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            res = connect() => res,
+        };
+        match connected {
+            Err(error) => tracing::warn!(
+                channel, error = %error, retry_ms = backoff.as_millis() as u64,
+                "queue LISTEN/NOTIFY connect failed; retrying"
+            ),
+            Ok(mut notifier) => {
+                tracing::info!(channel, "queue LISTEN/NOTIFY connected");
+                loop {
+                    let wait_started = Instant::now();
+                    let next = tokio::select! {
+                        _ = shutdown_rx.changed() => break 'listen,
+                        res = notifier.receive() => res,
+                    };
+                    let wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
+                    match next {
+                        Ok(Some(event)) => {
+                            telemetry.record_notify_event();
+                            tracing::debug!(
+                                channel = %event.channel, payload = %event.payload,
+                                "queue notification received"
+                            );
+                            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                                let prefix = event.payload.split(':').next().unwrap_or("");
+                                let ev = CheckpointEvent::new(
+                                    "background",
+                                    "pg_sre",
+                                    "notify.loop.event",
+                                )
+                                .outcome(CheckpointOutcome::Ok)
+                                .elapsed_ms(wait_ms)
+                                .detail_kv("kind", serde_json::json!("event"))
+                                .detail_kv("channel", serde_json::json!(event.channel))
+                                .detail_kv("payload_prefix", serde_json::json!(prefix));
+                                tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                            }
+                        }
+                        Ok(None) => {} // healthy, quiet fallback poll
+                        Err(error) => {
+                            tracing::warn!(
+                                channel, error = %error, retry_ms = backoff.as_millis() as u64,
+                                "queue LISTEN/NOTIFY stream interrupted; reconnecting"
+                            );
+                            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                                let ev = CheckpointEvent::new(
+                                    "background",
+                                    "pg_sre",
+                                    "notify.loop.event",
+                                )
+                                .outcome(CheckpointOutcome::Error)
+                                .elapsed_ms(wait_ms)
+                                .error_code(Some(error.to_string()))
+                                .anomaly("notify_reconnect_loop")
+                                .detail_kv("kind", serde_json::json!("err"))
+                                .detail_kv("channel", serde_json::json!(channel));
+                                tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                            }
+                            break;
+                        }
+                    }
+                    // Connecting alone does not prove the stream is healthy.
+                    backoff = NOTIFY_RECONNECT_MIN;
+                    let _ = wakeup_tx.send(());
+                }
+            }
+        }
+
+        // The disconnected session has been dropped. Connection failures and
+        // broken streams share one interruptible, bounded retry sequence.
+        telemetry.record_notify_reconnect();
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(NOTIFY_RECONNECT_MAX);
+    }
+    tracing::info!("queue LISTEN/NOTIFY listener stopped");
+}
+
+/// #726 slice 4: full-snapshot auto import loop.
+///
+/// Reads the operator-provided read-only main-site `gaps.json` snapshot on
+/// each tick, refreshes the discovery health snapshot (the listing carries no
+/// `proved` flag: every gap there is open), and — only when the
+/// `goldbach_auto_import_enabled` runtime switch is on — stages tasks matching
+/// the configured program/track/priority selectors. Platform-neutral: plain
+/// file read + database, no trusted CLI.
+pub fn spawn_goldbach_auto_import_loop(
+    pool: PgPoolHandle,
+    gaps_file: std::path::PathBuf,
+    revision: Option<String>,
+    policy: pm_data::goldbach_sync::autofill::ImportPolicy,
+    interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut backoff = NOTIFY_RECONNECT_MIN;
-
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            let connected = tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                res = PgQueueNotifier::connect(&pool, channel.clone(), fallback_poll) => res,
+            let triggered = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                _ = ticker.tick() => true,
             };
-            let mut notifier = match connected {
-                Ok(notifier) => {
-                    backoff = NOTIFY_RECONNECT_MIN;
-                    tracing::info!(channel = %notifier.channel(), "queue LISTEN/NOTIFY connected");
-                    notifier
-                }
-                Err(error) => {
-                    telemetry.record_notify_reconnect();
-                    tracing::warn!(
-                        channel = %channel,
-                        error = %error,
-                        retry_ms = backoff.as_millis() as u64,
-                        "queue LISTEN/NOTIFY connect failed; retrying"
-                    );
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                    backoff = (backoff * 2).min(NOTIFY_RECONNECT_MAX);
-                    continue;
-                }
-            };
-
-            loop {
-                if *shutdown_rx.borrow() {
-                    tracing::info!("queue LISTEN/NOTIFY listener stopped");
-                    return;
-                }
-                let wait_started = Instant::now();
-                let next = tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        tracing::info!("queue LISTEN/NOTIFY listener stopped");
-                        return;
-                    }
-                    res = notifier.wait_for_event() => res,
-                };
-                let wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
-                match next {
-                    Ok(Some(event)) => {
-                        telemetry.record_notify_event();
-                        tracing::debug!(
-                            channel = %event.channel,
-                            payload = %event.payload,
-                            "queue notification received"
-                        );
-                        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                            let prefix = event.payload.split(':').next().unwrap_or("");
-                            let ev =
-                                CheckpointEvent::new("background", "pg_sre", "notify.loop.event")
-                                    .outcome(CheckpointOutcome::Ok)
-                                    .elapsed_ms(wait_ms)
-                                    .detail_kv("kind", serde_json::json!("event"))
-                                    .detail_kv("channel", serde_json::json!(event.channel))
-                                    .detail_kv("payload_prefix", serde_json::json!(prefix));
-                            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
-                        }
-                        let _ = wakeup_tx.send(());
-                    }
-                    Ok(None) => {
-                        let _ = wakeup_tx.send(());
-                    }
-                    Err(error) => {
-                        telemetry.record_notify_reconnect();
-                        tracing::warn!(
-                            channel = %channel,
-                            error = %error,
-                            "queue LISTEN/NOTIFY stream interrupted; reconnecting"
-                        );
-                        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                            let ev =
-                                CheckpointEvent::new("background", "pg_sre", "notify.loop.event")
-                                    .outcome(CheckpointOutcome::Error)
-                                    .elapsed_ms(wait_ms)
-                                    .error_code(Some(error.to_string()))
-                                    .anomaly("notify_reconnect_loop")
-                                    .detail_kv("kind", serde_json::json!("err"))
-                                    .detail_kv("channel", serde_json::json!(channel));
-                            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
-                        }
-                        break;
-                    }
-                }
+            if !triggered || *shutdown_rx.borrow() {
+                break;
             }
+            let now = now_seconds();
+            goldbach_auto_import_once(&pool, &gaps_file, revision.as_deref(), &policy, now).await;
         }
-        tracing::info!("queue LISTEN/NOTIFY listener stopped");
+        tracing::info!("background goldbach auto import stopped");
     })
+}
+
+/// Size cap for the read-only gaps snapshot (the published file is ~3.3 MiB).
+const MAX_GAPS_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+async fn save_auto_import_state(pool: &PgPoolHandle, state: &serde_json::Value) {
+    pm_data::goldbach_sync::autofill::save_auto_import_state(pool, state).await;
+}
+
+/// One auto-import tick. Exposed so tests can drive the body directly.
+pub async fn goldbach_auto_import_once(
+    pool: &PgPoolHandle,
+    gaps_file: &std::path::Path,
+    revision: Option<&str>,
+    policy: &pm_data::goldbach_sync::autofill::ImportPolicy,
+    now: f64,
+) {
+    use pm_data::goldbach_sync::autofill::{
+        goldbach_auto_import_enabled, run_goldbach_auto_import,
+    };
+    // File I/O and JSON parsing run on the blocking pool: the snapshot can be
+    // up to 32 MiB and must not stall a Tokio worker thread.
+    let path_for_read = gaps_file.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let meta = std::fs::metadata(&path_for_read).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() > MAX_GAPS_FILE_BYTES {
+            return Err("gaps snapshot is not a bounded regular file".into());
+        }
+        let bytes = std::fs::read(&path_for_read).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|error| format!("gaps snapshot read task failed: {error}"))
+    .and_then(|result| result);
+    let doc = match read {
+        Ok(doc) => doc,
+        Err(error) => {
+            tracing::warn!(error = %error, "goldbach gaps snapshot read failed");
+            save_auto_import_state(
+                pool,
+                &serde_json::json!({"last_run_at": now, "last_error": error, "created_count": 0}),
+            )
+            .await;
+            return;
+        }
+    };
+    // Validate the snapshot before touching the discovery health table: a
+    // truncated/corrupt document ({}) must record an error instead of
+    // overwriting `goldbach_sync_health` with open_gaps = 0.
+    let Some(raw_rows) = doc["gaps"].as_array() else {
+        let error = "gaps snapshot has no `gaps` array";
+        tracing::warn!(error, "goldbach gaps snapshot invalid");
+        save_auto_import_state(
+            pool,
+            &serde_json::json!({"last_run_at": now, "last_error": error, "created_count": 0}),
+        )
+        .await;
+        return;
+    };
+    // Refresh the discovery health snapshot from the same document, keeping
+    // each row's own `proved` flag.
+    let rows: Vec<serde_json::Value> = raw_rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "id": row["id"],
+                "proved": row["proved"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect();
+    let synth = serde_json::json!({"catalogue_revision": revision, "gaps": rows});
+    if let Err(error) =
+        pm_data::goldbach_sync::scan::run_goldbach_sync_scan(pool, &synth, now, &[]).await
+    {
+        tracing::warn!(error = %error, "goldbach gaps snapshot health refresh failed");
+    }
+    let enabled = goldbach_auto_import_enabled(pool).await.unwrap_or(false);
+    if !enabled {
+        save_auto_import_state(
+            pool,
+            &serde_json::json!({"last_run_at": now, "enabled": false, "created_count": 0, "last_error": null}),
+        )
+        .await;
+        return;
+    }
+    match run_goldbach_auto_import(pool, &doc, now, policy).await {
+        Ok(report) => {
+            tracing::info!(
+                created = report.created.len(),
+                eligible = report.eligible,
+                capped = report.capped,
+                "goldbach auto import pass completed"
+            );
+            save_auto_import_state(
+                pool,
+                &serde_json::json!({
+                    "last_run_at": now, "enabled": true, "last_error": null,
+                    "created_count": report.created.len(), "created": report.created,
+                    "eligible": report.eligible, "skipped_existing": report.skipped_existing,
+                    "skipped_invalid": report.skipped_invalid, "capped": report.capped,
+                }),
+            )
+            .await;
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "goldbach auto import pass failed");
+            save_auto_import_state(
+                pool,
+                &serde_json::json!({"last_run_at": now, "enabled": true, "created_count": 0, "last_error": error.to_string()}),
+            )
+            .await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -805,6 +948,126 @@ mod tests {
     use super::*;
     use pm_data::MockPatrolRepo;
     use pm_domain::patrol::{PatrolReviewState, PatrolSnapshotInput, PatrolTaskRow};
+
+    use std::collections::VecDeque;
+
+    impl QueueListener for VecDeque<Option<QueueEvent>> {
+        async fn receive(&mut self) -> Result<Option<QueueEvent>, DataError> {
+            self.pop_front()
+                .ok_or_else(|| DataError::Unavailable("disconnected".into()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_backoff_survives_relisten_and_resets_only_after_a_healthy_poll() {
+        use tokio::sync::mpsc;
+        use tokio::time::Instant;
+
+        let telemetry = Arc::new(HostTelemetry::new(Arc::new(RouterTelemetry::new()), None));
+        let counters = telemetry.clone();
+        let (attempts, mut observed) = mpsc::unbounded_channel();
+        let (wakes, mut wake_rx) = broadcast::channel(8);
+        let (shutdown, stop) = watch::channel(false);
+        let start = Instant::now();
+        let handle = tokio::spawn(async move {
+            let mut next_attempt = 0;
+            run_queue_notifier(
+                "queue",
+                || {
+                    let attempt = next_attempt;
+                    next_attempt += 1;
+                    attempts.send(Instant::now()).unwrap();
+                    std::future::ready(match attempt {
+                        0 => Err(DataError::Unavailable("connection refused".into())),
+                        7 => Ok(VecDeque::from([Some(QueueEvent {
+                            channel: "queue".into(),
+                            payload: "reclaimed".into(),
+                        })])),
+                        9 => Ok(VecDeque::from([None])),
+                        _ => Ok(VecDeque::new()),
+                    })
+                },
+                wakes,
+                counters,
+                stop,
+            )
+            .await;
+        });
+
+        let mut previous = start;
+        for (attempt, delay) in [0, 250, 500, 1000, 2000, 4000, 5000, 5000, 250, 500, 250]
+            .into_iter()
+            .enumerate()
+        {
+            let at = observed.recv().await.unwrap();
+            assert_eq!(
+                at - previous,
+                Duration::from_millis(delay),
+                "attempt {attempt}"
+            );
+            previous = at;
+            if matches!(attempt, 7 | 9) {
+                wake_rx
+                    .try_recv()
+                    .expect("one event or quiet fallback wake");
+            }
+            assert!(matches!(
+                wake_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+        }
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.queue_notify_events_total, 1);
+        assert_eq!(snapshot.queue_notify_reconnects_total, 11);
+        shutdown.send(true).unwrap();
+        handle.await.unwrap();
+        assert_eq!(Instant::now(), previous, "shutdown must interrupt backoff");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_lease_waits_for_the_configured_sweep_and_is_reclaimed_once() {
+        use pm_data::{mock::MockNodeLease, MockQueueRepo};
+
+        let repo = MockQueueRepo::new();
+        let telemetry = Arc::new(HostTelemetry::new(Arc::new(RouterTelemetry::new()), None));
+        let (shutdown, stop) = watch::channel(false);
+        let handle = spawn_reclaimer_loop(
+            repo.clone(),
+            Duration::from_secs(30),
+            telemetry.clone(),
+            stop,
+        );
+        // Let the immediate startup sweep finish before the lease expires.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(telemetry.snapshot().reclaim_leader_runs_total, 1);
+        repo.seed(|state| {
+            for (id, expires) in [("expired", 1.), ("active", now_seconds() + 3600.)] {
+                state.nodes.push(MockNodeLease {
+                    node_id: id.into(),
+                    status: "LEASED".into(),
+                    lease_expires_at: Some(expires),
+                });
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(28)).await;
+        assert_eq!(telemetry.snapshot().reclaim_leader_runs_total, 1);
+        assert!(repo.emitted_events().is_empty());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        repo.seed(|state| {
+            assert_eq!(state.nodes[0].status, "OPEN");
+            assert_eq!(state.nodes[0].lease_expires_at, None);
+            assert_eq!(state.nodes[1].status, "LEASED");
+        });
+        assert_eq!(repo.emitted_events(), ["reclaimed"]);
+        assert_eq!(telemetry.snapshot().reclaim_leader_runs_total, 2);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.reclaim_leader_runs_total, 3);
+        assert_eq!(snapshot.reclaimed_items_total, 1);
+        assert_eq!(repo.emitted_events(), ["reclaimed"]);
+        shutdown.send(true).unwrap();
+        handle.await.unwrap();
+    }
 
     fn merged_snapshot(id: &str) -> PatrolSnapshotInput {
         PatrolSnapshotInput {

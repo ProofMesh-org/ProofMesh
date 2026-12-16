@@ -40,7 +40,7 @@ from .presets import WORKER_PRESETS, apply_preset, preset_names, render_command,
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, AdmissionProbeError, Verifier, VerifyResult,
                        _sandbox_timeouts, admission_probe, apply_execution_class, compile_lease, lean_overlays,
-                       local_toolchain)
+                       local_toolchain, verification_process_error)
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
 from .verifier_inventory import inventory_environment_id, local_environment_id, local_inventory, project_inventory
 from .verifier_modules import (BUILD_REF, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, inventory_pages)
@@ -1226,7 +1226,11 @@ class VerifierWorker:
             confirmed = job.get("_environment_confirmed")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             backend = "docker" if job["kind"] == "L2" else self.verifier.backend
-            result = VerifyResult.failure(backend, str(exc))
+            if isinstance(exc, ValueError):
+                result = VerifyResult.failure(backend, str(exc))
+            else:
+                # Setup and overlay launches can fail before Verifier._check.
+                result = apply_execution_class(VerifyResult.failure(backend, verification_process_error(exc)))
         if memory is not None:
             result.resource_limits = dict(result.resource_limits or {}, memory_pressure=memory.evidence(sample_memory()))
         payload = result.receipt(provenance=job.get("supports_failure_provenance", False))

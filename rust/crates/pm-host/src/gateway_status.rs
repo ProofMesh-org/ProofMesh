@@ -15,6 +15,8 @@ use std::{
 
 /// Upper bound from the legacy gateway's command timeout.
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(300);
+/// A discovery claim covers the full catalogue read even with shorter ticks.
+pub const CATALOGUE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Combined stdout and stderr budget. Only stdout is retained for parsing.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -113,7 +115,7 @@ pub(crate) fn read_catalogue(executable: &Path, site: &str) -> Result<Value, Sta
     let (bytes, _stderr) = match read_command(
         executable,
         directory,
-        Duration::from_secs(120),
+        CATALOGUE_TIMEOUT,
         &["catalogue-status", "--problem", "goldbach"],
         16 * 1024 * 1024,
         Some(site),

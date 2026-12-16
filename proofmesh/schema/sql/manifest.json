@@ -136,6 +136,12 @@
       "name": "mcp-oauth",
       "sql": "migrations/0011-mcp-oauth.sql",
       "checksum": "696e32cc8bf383e6e8c66fc52e86e872750019016dfbd9c6ba7276c3360ba3b4"
+    },
+    {
+      "version": 12,
+      "name": "internal-score-ledger",
+      "sql": "migrations/0012-internal-score-ledger.sql",
+      "checksum": "72b21f34e31109b1931c7a4e2d41ee7db9b12e39dd524d3bd451bc158adf06f8"
     }
   ]
 }

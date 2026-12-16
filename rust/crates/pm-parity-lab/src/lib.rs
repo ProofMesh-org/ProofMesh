@@ -4,7 +4,10 @@
 //! probes, calibration/split controls, and strict provenance digests.  It has
 //! no Python, network, database, or Host coupling.
 
+pub mod anti_cheat;
+pub mod benchmarks_v11;
 pub mod calibration;
+pub mod cegis_v12;
 pub mod dual_rep;
 pub mod harman_opt;
 pub mod ineq_tracker;

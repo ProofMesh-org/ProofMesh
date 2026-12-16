@@ -156,6 +156,7 @@ pub struct MockNodeWriteState {
     pub prover_instances: BTreeMap<String, bool>,
     pub schedule: SchedulePolicyRecord,
     pub receipts: BTreeMap<SubmissionReceiptKey, (String, String)>,
+    pub decompositions: Vec<CommitDecompositionRequest>,
     pub notes: Vec<TaskNoteRecord>,
     pub presence: BTreeMap<String, ReportPresenceRequest>,
     pub failures: Vec<(i64, ReportFailureRequest)>,
@@ -195,6 +196,11 @@ impl MockNodeWriteRepo {
     pub fn recorded_failures(&self) -> Vec<(i64, ReportFailureRequest)> {
         let guard = self.state.lock().expect("mock node write lock poisoned");
         guard.failures.clone()
+    }
+
+    pub fn recorded_decompositions(&self) -> Vec<CommitDecompositionRequest> {
+        let guard = self.state.lock().expect("mock node write lock poisoned");
+        guard.decompositions.clone()
     }
 
     fn with_state<T>(
@@ -1462,6 +1468,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 }
             }
 
+            state.decompositions.push(req.clone());
             let mut child_outcomes = Vec::with_capacity(req.children.len());
             let next_seq_base = state.nodes.values().map(|n| n.seq).max().unwrap_or(0);
             for (idx, child) in req.children.iter().enumerate() {

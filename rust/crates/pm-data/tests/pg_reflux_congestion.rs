@@ -5,8 +5,11 @@
 //! the persisted snapshot.
 
 use pm_data::{
-    reflux_congestion::{run_reflux_congestion_pass, CongestionStage, SNAPSHOT_KEY},
-    PgPoolConfig, PgPoolHandle, PgRepositories, RefluxCongestionRepository,
+    reflux_congestion::{
+        load_reflux_snapshot_versioned, run_reflux_congestion_pass, save_reflux_snapshot_cas,
+        CongestionStage, SNAPSHOT_KEY,
+    },
+    DataError, PgPoolConfig, PgPoolHandle, PgRepositories, RefluxCongestionRepository,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -178,6 +181,187 @@ async fn postgres_reflux_congestion_contract() {
     let payload = repo.reflux_congestion(t0 + 350.).await.unwrap();
     assert_eq!(payload["records"].as_array().unwrap().len(), 2);
     assert_eq!(payload["scanned_age_seconds"].as_f64(), Some(50.));
+
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn postgres_reflux_congestion_canonical_leaves_reconciled_and_cas() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!(
+        "pm_reflux_edge_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 8,
+        acquire_timeout: Duration::from_secs(5),
+        statement_timeout: Some(Duration::from_secs(10)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+
+    for (task_id, status) in [
+        ("L-pruned", "ACTIVE"),
+        ("L-shared", "ACTIVE"),
+        ("L-reconciled", "MERGED"),
+        ("L-claimed", "MERGED"),
+        ("L-archived", "ARCHIVED"),
+        ("T-custom", "MERGED"),
+    ] {
+        sqlx::query(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status)
+             VALUES($1,'M','stmt','[]','lean',$2)",
+        )
+        .bind(task_id)
+        .bind(status)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+
+    // L-pruned: parent is VERIFIED and its only child is PRUNED -> canonical leaf, AwaitingMerge.
+    for (node_id, task_id, parent_id, status) in [
+        ("n-p-root", "L-pruned", None, "VERIFIED"),
+        ("n-p-dead", "L-pruned", Some("n-p-root"), "PRUNED"),
+        // L-shared: two OPEN parents share one VERIFIED child via primary + node_edges -> AwaitingMerge.
+        ("n-s-p1", "L-shared", None, "OPEN"),
+        ("n-s-p2", "L-shared", None, "OPEN"),
+        ("n-s-leaf", "L-shared", Some("n-s-p1"), "VERIFIED"),
+        ("n-r-1", "L-reconciled", None, "VERIFIED"),
+        ("n-cl-1", "L-claimed", None, "VERIFIED"),
+        ("n-ar-1", "L-archived", None, "VERIFIED"),
+        ("n-cu-1", "T-custom", None, "VERIFIED"),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports,status)
+             VALUES($1,$2,$3,'stmt','[]',$4)",
+        )
+        .bind(node_id)
+        .bind(task_id)
+        .bind(parent_id)
+        .bind(status)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO node_edges(task_id,parent_id,child_id) VALUES('L-shared','n-s-p2','n-s-leaf')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)")
+        .bind("goldbach_outbox")
+        .bind(
+            serde_json::json!({
+                "schema_version": 1,
+                "entries": {
+                    "submit:L-reconciled:1": {
+                        "task_id": "L-reconciled",
+                        "action": "submit",
+                        "state": "RECONCILED",
+                        "remote_ref": "sub-r1"
+                    },
+                    "claim:L-claimed:1": {
+                        "task_id": "L-claimed",
+                        "action": "claim",
+                        "state": "REMOTE_ACCEPTED"
+                    }
+                },
+                "stats": {}
+            })
+            .to_string(),
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)")
+        .bind("goldbach_gateway_jobs")
+        .bind(
+            serde_json::json!({
+                "jobs": {
+                    "L-reconciled": {"state": "submitted", "submission_id": "sub-r1"},
+                    "L-claimed": {"state": "claimed", "submission_id": ""}
+                }
+            })
+            .to_string(),
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    let t0 = 1_700_001_000.;
+    let snap1 = run_reflux_congestion_pass(&pool, t0, 100.).await.unwrap();
+    assert_eq!(
+        snap1.first_seen.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "L-claimed".to_string(),
+            "L-pruned".to_string(),
+            "L-shared".to_string(),
+        ]
+    );
+
+    let snap2 = run_reflux_congestion_pass(&pool, t0 + 150., 100.)
+        .await
+        .unwrap();
+    assert_eq!(snap2.records.len(), 3);
+    let claimed = snap2
+        .records
+        .iter()
+        .find(|r| r.task_id == "L-claimed")
+        .expect("L-claimed awaiting pushback");
+    assert_eq!(claimed.stage, CongestionStage::AwaitingPushback);
+    assert_eq!(claimed.recommended_action, "dispatch-goldbach");
+    for id in ["L-pruned", "L-shared"] {
+        let rec = snap2
+            .records
+            .iter()
+            .find(|r| r.task_id == id)
+            .expect("canonical leaf awaiting merge");
+        assert_eq!(rec.stage, CongestionStage::AwaitingMerge);
+        assert_eq!(rec.recommended_action, "planner-audit");
+    }
+
+    // Backwards scan timestamp is rejected without rewinding persisted state.
+    let err = run_reflux_congestion_pass(&pool, t0 + 50., 100.)
+        .await
+        .expect_err("stale timestamp must conflict");
+    assert!(matches!(err, DataError::Conflict(_)));
+
+    // Stale CAS write is rejected without overwriting the latest snapshot.
+    let (latest, version) = load_reflux_snapshot_versioned(&pool).await.unwrap();
+    assert_eq!(version, 2);
+    let stale_err = save_reflux_snapshot_cas(&pool, version - 1, &latest)
+        .await
+        .expect_err("stale CAS version must conflict");
+    assert!(matches!(stale_err, DataError::Conflict(_)));
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

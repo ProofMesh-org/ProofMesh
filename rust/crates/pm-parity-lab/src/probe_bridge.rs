@@ -35,7 +35,7 @@ use crate::provenance::{engine_source_sha256, text_sha256, validate_candidate_id
 use crate::sha256::{is_sha256_hex, sha256_hex};
 use crate::sieve::{dirichlet_character, floor_pow_rational, Deadline, Tables, MAX_SUPPORTED_N};
 use crate::{DataSplit, LabError, LabResult};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Frozen search split: two scales, each covering residues 0, 2 and 4 mod 6.
@@ -55,6 +55,22 @@ pub const CALIBRATION_INJECTED_SIGNAL: f64 = 0.25;
 pub const SELECTION_RULE: &str = "frozen before holdout: exclude parity_blind and zero-support candidates; rank eligible candidates by mean normalized_advantage over the six search rows (N in {10000,10002,10004,100000,100002,100004}, residues 0,2,4 mod 6 at both scales), then search_pass_count, then search_mean_difference, then candidate id lexicographically; the rank-1 candidate is the winner and its config_sha256 is frozen before any holdout table is built";
 pub const THRESHOLD_RULE: &str = "row threshold = 5*sqrt(1/candidate_atom_count + 1/control_atom_count), where atoms with zero weight are excluded from counts and masses; normalized_advantage = signed_difference/threshold; pass = signed_difference > threshold; means are 0.0 when mass is zero with support_nonzero=false";
 pub const HOLDOUT_VERDICT_RULE: &str = "candidate_positive iff every one of the nine frozen holdout rows has signed_difference > threshold and every endpoint-stripped difference (r=1 and r=N-3 removed) is positive; otherwise no_holdout_improvement when the holdout mean difference is <= 0 or <= the frozen search mean difference, else negative_finding; parity_blind kernels are reported as parity_blind and are never eligible for selection";
+/// Character-support alignment policy for reflection kernels (#725 R6-1).
+///
+/// For a character reflection kernel `chi_q(N + shift - k)` the candidate
+/// weight and the matched rough control are both restricted to the atoms
+/// `k` (with reflected argument `r = N + shift - k`) that lie in the
+/// character support on *both* sides: `gcd(k, q) = 1` and `gcd(r, q) = 1`.
+/// Before this rule the rough control excluded every multiple of `q` whenever
+/// `z = floor(N^delta) >= q`, while the candidate still counted them, so the
+/// control mean carried a deterministic `-chi_q(N + shift)/(q - 1)` bias
+/// (the documented mod-5 `+0.25/-0.25` artifact).  With the aligned support
+/// the candidate and the control see exactly the same residue classes modulo
+/// `q`; both means share the restricted-character average
+/// `-chi_q(N + shift)/(q - 2)` (or `0` when `q | N + shift`) and the
+/// candidate-minus-control contrast is an O(N^-1/2) fluctuation.  The
+/// per-row audit is reported as `modulus_support_symmetry_ok`.
+pub const CHARACTER_SUPPORT_POLICY: &str = "for ReflectionKernel::Character(q) the candidate weight and the matched rough control are both restricted to atoms k with gcd(k, q) = 1 and gcd(N + shift - k, q) = 1; candidate and control character supports modulo q are identical by construction and modulus_support_symmetry_ok audits that the effective support class sets coincide (vacuously true for non-character kernels)";
 
 /// Numeric semantics of the operator-grammar weight labels used by the bridge.
 ///
@@ -587,6 +603,98 @@ fn reflection_sign(tables: &Tables, kernel: ReflectionKernel, r: u32) -> f64 {
     }
 }
 
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
+}
+
+/// Modulus of a character reflection kernel; `None` for every other kernel.
+fn character_support_modulus(kernel: Kernel) -> Option<u32> {
+    match kernel {
+        Kernel::Reflection {
+            kernel: ReflectionKernel::Character(modulus),
+            ..
+        } => Some(modulus),
+        _ => None,
+    }
+}
+
+/// Aligned character support predicate: the weight argument `k` and the
+/// reflected argument `r = N + shift - k` must both be units modulo `q`.
+fn in_character_support(k: u32, r: u32, modulus: u32) -> bool {
+    gcd_u32(k, modulus) == 1 && gcd_u32(r, modulus) == 1
+}
+
+/// Per-row audit of the effective character supports modulo `q`.
+///
+/// The bitsets record which residue classes `k mod q` actually contribute a
+/// non-zero candidate weight / control weight.  `modulus_support_symmetry_ok`
+/// is true when the candidate and control class supports are identical and
+/// non-empty.  Non-character kernels carry no modulus and report `true`.
+#[derive(Clone, Debug, Default)]
+struct CharacterSupportAudit {
+    modulus: Option<u32>,
+    candidate_classes: u16,
+    control_classes: u16,
+}
+
+impl CharacterSupportAudit {
+    fn new(modulus: Option<u32>) -> Self {
+        Self {
+            modulus,
+            candidate_classes: 0,
+            control_classes: 0,
+        }
+    }
+
+    fn record(&mut self, k: u32, candidate_weight: f64, control_weight: f64) {
+        let Some(modulus) = self.modulus else {
+            return;
+        };
+        let class = k % modulus;
+        assert!(
+            class < 16,
+            "character modulus residue class exceeds audit bitset"
+        );
+        if candidate_weight > 0.0 {
+            self.candidate_classes |= 1u16 << class;
+        }
+        if control_weight > 0.0 {
+            self.control_classes |= 1u16 << class;
+        }
+    }
+
+    fn symmetry_ok(&self) -> bool {
+        match self.modulus {
+            None => true,
+            Some(_) => {
+                self.candidate_classes == self.control_classes && self.candidate_classes != 0
+            }
+        }
+    }
+
+    fn classes(mask: u16, modulus: Option<u32>) -> Vec<u32> {
+        let Some(modulus) = modulus else {
+            return Vec::new();
+        };
+        (0..modulus)
+            .filter(|class| mask & (1u16 << class) != 0)
+            .collect()
+    }
+
+    fn candidate_class_list(&self) -> Vec<u32> {
+        Self::classes(self.candidate_classes, self.modulus)
+    }
+
+    fn control_class_list(&self) -> Vec<u32> {
+        Self::classes(self.control_classes, self.modulus)
+    }
+}
+
 fn mean_of(values: &[f64]) -> f64 {
     if values.is_empty() {
         0.0
@@ -661,7 +769,13 @@ impl Accumulator {
         }
     }
 
-    fn into_row(self, n: u32, split: DataSplit, spec: &NumericCandidateSpec) -> CandidateRow {
+    fn into_row(
+        self,
+        n: u32,
+        split: DataSplit,
+        spec: &NumericCandidateSpec,
+        support: &CharacterSupportAudit,
+    ) -> CandidateRow {
         let candidate_mean = ratio(self.candidate_signed, self.candidate_mass);
         let control_mean = ratio(self.control_signed, self.control_mass);
         let signed_difference = candidate_mean - control_mean;
@@ -706,6 +820,10 @@ impl Accumulator {
             stripped_control_mean,
             stripped_difference: stripped_candidate_mean - stripped_control_mean,
             injected_signal: spec.injected_signal,
+            modulus_support_symmetry_ok: support.symmetry_ok(),
+            character_modulus: support.modulus,
+            candidate_character_support: support.candidate_class_list(),
+            control_character_support: support.control_class_list(),
         }
     }
 }
@@ -741,6 +859,15 @@ pub struct CandidateRow {
     pub stripped_control_mean: f64,
     pub stripped_difference: f64,
     pub injected_signal: f64,
+    /// Whether candidate and matched-control character supports modulo the
+    /// kernel's conductor are strictly aligned (true for non-character kernels).
+    pub modulus_support_symmetry_ok: bool,
+    /// Conductor `q` of a `Character(q)` reflection kernel; `None` otherwise.
+    pub character_modulus: Option<u32>,
+    /// Residue classes `k mod q` carrying a non-zero candidate weight.
+    pub candidate_character_support: Vec<u32>,
+    /// Residue classes `k mod q` carrying a non-zero control weight.
+    pub control_character_support: Vec<u32>,
 }
 
 impl CandidateRow {
@@ -752,7 +879,7 @@ impl CandidateRow {
     }
 
     pub fn to_json(&self) -> Json {
-        Json::object(vec![
+        let mut fields = vec![
             ("candidate_id", Json::String(self.candidate_id.clone())),
             ("config_sha256", Json::String(self.config_sha256.clone())),
             ("split", Json::String(self.split_label().to_string())),
@@ -807,7 +934,33 @@ impl CandidateRow {
                 ]),
             ),
             ("injected_signal", Json::Float(self.injected_signal)),
-        ])
+            (
+                "modulus_support_symmetry_ok",
+                Json::Bool(self.modulus_support_symmetry_ok),
+            ),
+            (
+                "candidate_character_support",
+                Json::Array(
+                    self.candidate_character_support
+                        .iter()
+                        .map(|class| Json::Int(i64::from(*class)))
+                        .collect(),
+                ),
+            ),
+            (
+                "control_character_support",
+                Json::Array(
+                    self.control_character_support
+                        .iter()
+                        .map(|class| Json::Int(i64::from(*class)))
+                        .collect(),
+                ),
+            ),
+        ];
+        if let Some(modulus) = self.character_modulus {
+            fields.push(("character_modulus", Json::Int(i64::from(modulus))));
+        }
+        Json::object(fields)
     }
 }
 
@@ -819,6 +972,69 @@ pub fn evaluate_candidate_row(
     split: DataSplit,
     deadline: &Deadline,
 ) -> LabResult<CandidateRow> {
+    evaluate_row_modes(tables, spec, n, split, deadline, &[false])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| LabError::Invalid("sign-mode evaluation returned no row".into()))
+}
+
+/// Evaluate the Liouville-reversal control of one candidate at one `N`.
+///
+/// The control repeats the full scan with every kernel sign negated
+/// (`sign_rev = -sign`), keeping the candidate weight, the rough control and
+/// `injected_signal` unchanged.  For production candidates (`injected_signal =
+/// 0.0`) candidate and control means both negate, so the reversed signed
+/// difference is exactly the negative of the normal signed difference; a
+/// one-sided bias would break that identity.
+pub fn evaluate_liouville_reversal_row(
+    tables: &Tables,
+    spec: &NumericCandidateSpec,
+    n: u32,
+    split: DataSplit,
+    deadline: &Deadline,
+) -> LabResult<CandidateRow> {
+    evaluate_row_modes(tables, spec, n, split, deadline, &[true])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| LabError::Invalid("sign-mode evaluation returned no row".into()))
+}
+
+/// Evaluate the normal row and the Liouville-reversal row in a single scan of
+/// the sieve tables.  The two accumulators see identical weights and kernel
+/// signs of opposite orientation, so the result is bit-identical to running
+/// [`evaluate_candidate_row`] and [`evaluate_liouville_reversal_row`]
+/// separately while touching every table entry only once.
+pub fn evaluate_candidate_row_with_reversal(
+    tables: &Tables,
+    spec: &NumericCandidateSpec,
+    n: u32,
+    split: DataSplit,
+    deadline: &Deadline,
+) -> LabResult<(CandidateRow, CandidateRow)> {
+    let rows = evaluate_row_modes(tables, spec, n, split, deadline, &[false, true])?;
+    match rows.as_slice() {
+        [normal, reversal] => Ok((normal.clone(), reversal.clone())),
+        _ => Err(LabError::Invalid(
+            "paired evaluation must return exactly two rows".into(),
+        )),
+    }
+}
+
+/// Kernel-sign mode for [`evaluate_row_modes`]: `false` is the production
+/// orientation, `true` negates every kernel sign (Liouville reversal).
+fn evaluate_row_modes(
+    tables: &Tables,
+    spec: &NumericCandidateSpec,
+    n: u32,
+    split: DataSplit,
+    deadline: &Deadline,
+    modes: &[bool],
+) -> LabResult<Vec<CandidateRow>> {
+    if modes.is_empty() {
+        return Err(LabError::Invalid(
+            "sign-mode evaluation requires at least one mode".into(),
+        ));
+    }
     spec.validate()?;
     if n < 100 || !n.is_multiple_of(2) {
         return Err(LabError::Invalid(format!(
@@ -834,7 +1050,9 @@ pub fn evaluate_candidate_row(
         )));
     }
     let z = spec.control.threshold_z(n);
-    let mut accumulator = Accumulator::default();
+    let mut accumulators: Vec<Accumulator> = modes.iter().map(|_| Accumulator::default()).collect();
+    let character_modulus = character_support_modulus(spec.kernel);
+    let mut support_audit = CharacterSupportAudit::new(character_modulus);
     match spec.kernel {
         Kernel::Reflection { kernel, .. } => {
             let mut ticks = 0usize;
@@ -852,13 +1070,25 @@ pub fn evaluate_candidate_row(
                 let endpoint = r == 1 || r == n - 3;
                 let candidate_weight = spec.weight.weight(tables, k);
                 let control_weight = spec.control.weight(tables, k, z);
-                accumulator.add(
-                    candidate_weight,
-                    control_weight,
-                    sign,
-                    endpoint,
-                    spec.injected_signal,
-                );
+                if let Some(modulus) = character_modulus {
+                    // #725 R6-1: align the character support of the
+                    // candidate and its matched rough control.  Atoms with
+                    // q | k or q | r are outside the character support on
+                    // both sides and must not enter either mean.
+                    if !in_character_support(k, r, modulus) {
+                        continue;
+                    }
+                }
+                support_audit.record(k, candidate_weight, control_weight);
+                for (accumulator, reversed) in accumulators.iter_mut().zip(modes) {
+                    accumulator.add(
+                        candidate_weight,
+                        control_weight,
+                        if *reversed { -sign } else { sign },
+                        endpoint,
+                        spec.injected_signal,
+                    );
+                }
             }
         }
         Kernel::SmallFactorPseudo { cutoff } => {
@@ -880,13 +1110,15 @@ pub fn evaluate_candidate_row(
                 let endpoint = reflected == 1 || reflected == i64::from(n) - 3;
                 let candidate_weight = spec.weight.weight(tables, k);
                 let control_weight = spec.control.weight(tables, k, z);
-                accumulator.add(
-                    candidate_weight,
-                    control_weight,
-                    sign,
-                    endpoint,
-                    spec.injected_signal,
-                );
+                for (accumulator, reversed) in accumulators.iter_mut().zip(modes) {
+                    accumulator.add(
+                        candidate_weight,
+                        control_weight,
+                        if *reversed { -sign } else { sign },
+                        endpoint,
+                        spec.injected_signal,
+                    );
+                }
             }
         }
         Kernel::Bilinear {
@@ -937,18 +1169,23 @@ pub fn evaluate_candidate_row(
                     let endpoint = r == 1 || r == n - 3;
                     let candidate_weight = spec.weight.weight(tables, r);
                     let control_weight = spec.control.weight(tables, r, z);
-                    accumulator.add(
-                        candidate_weight,
-                        control_weight,
-                        sign,
-                        endpoint,
-                        spec.injected_signal,
-                    );
+                    for (accumulator, reversed) in accumulators.iter_mut().zip(modes) {
+                        accumulator.add(
+                            candidate_weight,
+                            control_weight,
+                            if *reversed { -sign } else { sign },
+                            endpoint,
+                            spec.injected_signal,
+                        );
+                    }
                 }
             }
         }
     }
-    Ok(accumulator.into_row(n, split, spec))
+    Ok(accumulators
+        .into_iter()
+        .map(|accumulator| accumulator.into_row(n, split, spec, &support_audit))
+        .collect())
 }
 
 fn evaluate_rows(
@@ -1897,6 +2134,1534 @@ pub fn write_experiment_artifacts(
     ))
 }
 
+/// Deterministic canonical view used by the v1.2 reports: removes the recorded
+/// digest and real timings, rounds floats to nine decimals so cross-platform
+/// `ln` last-ulp differences cannot change the bytes.
+pub fn canonical_report_view(raw: &Json) -> Json {
+    let mut copy = raw.clone();
+    if copy.as_object().is_some() {
+        copy.remove_key("canonical_sha256");
+        copy.remove_key("timings");
+    }
+    round_floats(&copy)
+}
+
+/// SHA-256 of the exact bytes of a canonical report file (compact sorted keys
+/// plus a trailing newline).
+pub fn canonical_report_sha256(canonical: &Json) -> String {
+    sha256_hex((canonical.to_compact_sorted_string() + "\n").as_bytes())
+}
+
+/// Deterministic text artifacts for a v1.2 report (raw JSON, canonical JSON,
+/// raw row JSONL and SHA-256 manifest).
+#[derive(Clone, Debug)]
+pub struct JsonArtifacts {
+    pub raw_json: String,
+    pub canonical_json: String,
+    pub rows_jsonl: String,
+    pub hashes_txt: String,
+    pub canonical_sha256: String,
+}
+
+/// Render and write the four v1.2 artifacts into `out_dir`.
+///
+/// `canonical` must be the deterministic view of `raw` produced by
+/// [`canonical_report_view`]; `raw` must carry the matching `canonical_sha256`
+/// field.  Any mismatch fails closed before a single file is written.
+pub fn write_json_artifacts(
+    raw: &Json,
+    canonical: &Json,
+    rows_jsonl: &str,
+    out_dir: &Path,
+    prefix: &str,
+) -> LabResult<(JsonArtifacts, Vec<std::path::PathBuf>)> {
+    if prefix.is_empty()
+        || !prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(LabError::Invalid(
+            "artifact prefix must be non-empty ASCII alphanumeric, '_' or '-'".into(),
+        ));
+    }
+    let recorded = raw
+        .get("canonical_sha256")
+        .and_then(Json::as_str)
+        .ok_or_else(|| LabError::Invalid("raw report lacks canonical_sha256".into()))?;
+    if !is_sha256_hex(recorded) {
+        return Err(LabError::Invalid(
+            "raw report canonical_sha256 is not 64 lowercase hex characters".into(),
+        ));
+    }
+    let canonical_text = canonical.to_compact_sorted_string() + "\n";
+    let canonical_sha256 = sha256_hex(canonical_text.as_bytes());
+    if canonical_sha256 != recorded {
+        return Err(LabError::Invalid(
+            "raw report canonical_sha256 does not match its canonical view".into(),
+        ));
+    }
+    let raw_json = raw.to_pretty_sorted_string() + "\n";
+    let raw_sha256 = sha256_hex(raw_json.as_bytes());
+    let rows_sha256 = sha256_hex(rows_jsonl.as_bytes());
+    let hashes_txt = format!(
+        "# SHA-256 of the exact file bytes (newline-terminated)\n{raw_sha256}  {prefix}_raw.json\n{canonical_sha256}  {prefix}_canonical.json\n{rows_sha256}  {prefix}_rows.jsonl\ncanonical_sha256={canonical_sha256}\n"
+    );
+    let artifacts = JsonArtifacts {
+        raw_json: raw_json.clone(),
+        canonical_json: canonical_text.clone(),
+        rows_jsonl: rows_jsonl.to_string(),
+        hashes_txt: hashes_txt.clone(),
+        canonical_sha256,
+    };
+    std::fs::create_dir_all(out_dir)?;
+    let raw_path = out_dir.join(format!("{prefix}_raw.json"));
+    let canonical_path = out_dir.join(format!("{prefix}_canonical.json"));
+    let rows_path = out_dir.join(format!("{prefix}_rows.jsonl"));
+    let hashes_path = out_dir.join(format!("{prefix}_hashes.txt"));
+    std::fs::write(&raw_path, &raw_json)?;
+    std::fs::write(&canonical_path, &canonical_text)?;
+    std::fs::write(&rows_path, rows_jsonl)?;
+    std::fs::write(&hashes_path, &hashes_txt)?;
+    Ok((
+        artifacts,
+        vec![raw_path, canonical_path, rows_path, hashes_path],
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Experiment C (#725 Round 5): dynamic-grammar candidate grid, frozen
+// six-point holdout with Liouville-reversal / endpoint / small-prime controls
+// and one large-scale champion check.
+// ---------------------------------------------------------------------------
+
+/// Experiment C engine version.  1.2.1 (#725 R6-1) aligns the candidate and
+/// rough-control character supports modulo the reflection kernel conductor.
+pub const EXPERIMENT_C_ENGINE_VERSION: &str = "1.2.1";
+/// Stage 1 search split (mod 6 fully covered, two scales).
+pub const EXPERIMENT_C_SEARCH_N: [u32; 6] = [10_000, 10_002, 10_004, 100_000, 100_002, 100_004];
+/// Stage 2 blind holdout split (mod 6 fully covered, two scales).
+pub const EXPERIMENT_C_HOLDOUT_N: [u32; 6] = [
+    5_000_000, 5_000_002, 5_000_004, 10_000_000, 10_000_002, 10_000_004,
+];
+/// The single large-scale check for the Top-1 champion.
+pub const EXPERIMENT_C_LARGE_N: u32 = 50_000_000;
+pub const EXPERIMENT_C_TOP_K: usize = 10;
+pub const EXPERIMENT_C_MIN_UNIQUE_CANDIDATES: usize = 500;
+pub const EXPERIMENT_C_GRAMMAR_MAPPING: &str = "kernels are read off the six v1.1 dynamic constructors: DirichletTwist(modulus in {3,4,5,8}, char_index in {0,1}) yields Character(modulus) reflection kernels with shift 2*char_index (8); TrilinearSlice denominator triples {(2,2,2),(2,3,2),(2,2,3)} yield Liouville/Mobius reflection kernels (parity of u_den+v_den chooses the kernel and parity of w_den chooses shift 0 or 2; 3); BilinearSlice exponents u_exp over 16 reduced fractions in [1/4,1/2] crossed with v selectors {1/2,2/3,3/4} yield bilinear kernels alpha/beta in {(mod3,liouville),(liouville,liouville),(liouville,one)} with m_exp = u_exp (48); RamanujanWeight(modulus in {3,5,7,11}) yields the small-prime decoy cutoffs (4). SmoothWeight degrees 1..=4 select the four weight profiles and the threshold grid {3/20,1/4,1/8} (from the TruncMuPower/Ramanujan parameter domains) selects the rough control, giving 12 weight/control templates. The candidate grid is the 12 x 63 product (756 raw structures), deduplicated by the (weight, control, kernel, injected_signal) structure key and identified by a structure SHA-256";
+pub const EXPERIMENT_C_SELECTION_RULE: &str = "frozen before holdout: one slot of Top-K is reserved for the best small-prime (parity-blind) decoy; among eligible non-parity-blind candidates with nonzero support on all six search rows, rank-1 is champion and rank-2 is runner-up; the best eligible candidates from families not yet represented are then added as cross-family representatives; the remaining eligible slots are filled by search rank; the decoy is appended last; all selected config_sha256 are frozen (FrozenHoldout) before any holdout table exists";
+pub const EXPERIMENT_C_HOLDOUT_VERDICT_RULE: &str = "candidate_positive iff the candidate is not parity-blind, every one of the six frozen holdout rows clears the threshold, its endpoint-stripped difference is positive and its Liouville-reversed difference is negative (all controls pass); the parity-blind decoy is always reported as parity_blind; otherwise no_holdout_improvement when the holdout mean difference is <= 0 or <= the frozen search mean difference, else negative_finding; large_scale_confirmed additionally requires the champion's single large-N row to pass the same controls";
+
+/// Configuration of one Experiment C run.  `full(seed)` is the specification
+/// used by the CLI; the fields are public so tests can run a reduced grid
+/// without weakening any assertion about the full-scale run.
+#[derive(Clone, Debug)]
+pub struct ExperimentCConfig {
+    pub seed: u64,
+    pub search_n: Vec<u32>,
+    pub holdout_n: Vec<u32>,
+    pub large_n: Option<u32>,
+    pub top_k: usize,
+    pub min_unique_candidates: usize,
+}
+
+impl ExperimentCConfig {
+    pub fn full(seed: u64) -> Self {
+        Self {
+            seed,
+            search_n: EXPERIMENT_C_SEARCH_N.to_vec(),
+            holdout_n: EXPERIMENT_C_HOLDOUT_N.to_vec(),
+            large_n: Some(EXPERIMENT_C_LARGE_N),
+            top_k: EXPERIMENT_C_TOP_K,
+            min_unique_candidates: EXPERIMENT_C_MIN_UNIQUE_CANDIDATES,
+        }
+    }
+
+    pub fn validate(&self) -> LabResult<()> {
+        if self.search_n.is_empty() || self.holdout_n.is_empty() {
+            return Err(LabError::Invalid(
+                "Experiment C requires non-empty search and holdout sample lists".into(),
+            ));
+        }
+        for (label, samples) in [("search", &self.search_n), ("holdout", &self.holdout_n)] {
+            for &n in samples {
+                if n < 100 || !n.is_multiple_of(2) || n > MAX_SUPPORTED_N {
+                    return Err(LabError::Invalid(format!(
+                        "Experiment C {label} sample N={n} must be even, >= 100 and <= {MAX_SUPPORTED_N}"
+                    )));
+                }
+            }
+        }
+        if let Some(large_n) = self.large_n {
+            if large_n < 100 || !large_n.is_multiple_of(2) || large_n > MAX_SUPPORTED_N {
+                return Err(LabError::Invalid(format!(
+                    "Experiment C large-N sample {large_n} must be even, >= 100 and <= {MAX_SUPPORTED_N}"
+                )));
+            }
+        }
+        if self.top_k < 2 {
+            return Err(LabError::Invalid(
+                "Experiment C requires Top-K >= 2 (champion + runner-up)".into(),
+            ));
+        }
+        if self.top_k > 64 {
+            return Err(LabError::Invalid(
+                "Experiment C Top-K is capped at 64".into(),
+            ));
+        }
+        if self.min_unique_candidates == 0 {
+            return Err(LabError::Invalid(
+                "Experiment C min_unique_candidates must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("seed", Json::String(self.seed.to_string())),
+            (
+                "search_n",
+                Json::Array(
+                    self.search_n
+                        .iter()
+                        .map(|n| Json::Int(i64::from(*n)))
+                        .collect(),
+                ),
+            ),
+            (
+                "holdout_n",
+                Json::Array(
+                    self.holdout_n
+                        .iter()
+                        .map(|n| Json::Int(i64::from(*n)))
+                        .collect(),
+                ),
+            ),
+            (
+                "large_n",
+                self.large_n
+                    .map(|n| Json::Int(i64::from(n)))
+                    .unwrap_or(Json::Null),
+            ),
+            ("top_k", Json::Int(self.top_k as i64)),
+            (
+                "min_unique_candidates",
+                Json::Int(self.min_unique_candidates as i64),
+            ),
+        ])
+    }
+}
+
+/// One grammar-derived numeric kernel with its constructor provenance.
+struct GrammarKernel {
+    kernel: Kernel,
+    family: &'static str,
+    origin_operator_kind: &'static str,
+    origin_parameters: Json,
+}
+
+fn grammar_kernels() -> Vec<GrammarKernel> {
+    let mut kernels = Vec::new();
+    // DirichletTwist -> character reflection kernels.
+    for modulus in [3u32, 4, 5, 8] {
+        for char_index in [0u32, 1] {
+            let shift = (2 * char_index) as i32;
+            kernels.push(GrammarKernel {
+                kernel: Kernel::Reflection {
+                    kernel: ReflectionKernel::Character(modulus),
+                    shift,
+                },
+                family: "reflection_character",
+                origin_operator_kind: "DirichletTwist",
+                origin_parameters: Json::object(vec![
+                    ("modulus", Json::Int(i64::from(modulus))),
+                    ("char_index", Json::Int(i64::from(char_index))),
+                    ("twist_shift", Json::Int(i64::from(shift))),
+                ]),
+            });
+        }
+    }
+    // TrilinearSlice -> Liouville/Mobius reflection kernels.
+    for (u_den, v_den, w_den) in [(2u32, 2u32, 2u32), (2, 3, 2), (2, 2, 3)] {
+        let reflection = if (u_den + v_den) % 2 == 0 {
+            ReflectionKernel::Liouville
+        } else {
+            ReflectionKernel::Mobius
+        };
+        let shift = if w_den % 2 == 0 { 0 } else { 2 };
+        let family = match reflection {
+            ReflectionKernel::Liouville => "reflection_liouville",
+            ReflectionKernel::Mobius => "reflection_mobius",
+            ReflectionKernel::Character(_) => "reflection_character",
+        };
+        kernels.push(GrammarKernel {
+            kernel: Kernel::Reflection {
+                kernel: reflection,
+                shift,
+            },
+            family,
+            origin_operator_kind: "TrilinearSlice",
+            origin_parameters: Json::object(vec![
+                ("u_den", Json::Int(i64::from(u_den))),
+                ("v_den", Json::Int(i64::from(v_den))),
+                ("w_den", Json::Int(i64::from(w_den))),
+                ("shift", Json::Int(i64::from(shift))),
+            ]),
+        });
+    }
+    // BilinearSlice -> bilinear kernels with 16 reduced m-exp fractions.
+    let fractions: [(u32, u32); 16] = [
+        (1, 4),
+        (2, 7),
+        (3, 10),
+        (5, 16),
+        (1, 3),
+        (5, 14),
+        (3, 8),
+        (2, 5),
+        (5, 12),
+        (7, 16),
+        (4, 9),
+        (3, 7),
+        (7, 15),
+        (11, 23),
+        (9, 20),
+        (1, 2),
+    ];
+    let selectors: [(u32, u32, BilinearAlpha, BilinearBeta, &'static str); 3] = [
+        (
+            1,
+            2,
+            BilinearAlpha::Mod3,
+            BilinearBeta::Liouville,
+            "bilinear_mod3_liouville",
+        ),
+        (
+            2,
+            3,
+            BilinearAlpha::Liouville,
+            BilinearBeta::Liouville,
+            "bilinear_liouville_liouville",
+        ),
+        (
+            3,
+            4,
+            BilinearAlpha::Liouville,
+            BilinearBeta::One,
+            "bilinear_liouville_one",
+        ),
+    ];
+    for (num, den) in fractions {
+        for (v_num, v_den, alpha, beta, family) in selectors {
+            kernels.push(GrammarKernel {
+                kernel: Kernel::Bilinear {
+                    shift: 0,
+                    m_exp_num: num,
+                    m_exp_den: den,
+                    alpha,
+                    beta,
+                },
+                family,
+                origin_operator_kind: "BilinearSlice",
+                origin_parameters: Json::object(vec![
+                    ("u_exp", Json::String(format!("{num}/{den}"))),
+                    ("v_exp", Json::String(format!("{v_num}/{v_den}"))),
+                ]),
+            });
+        }
+    }
+    // RamanujanWeight -> small-prime decoy cutoffs.
+    for cutoff in [3u32, 5, 7, 11] {
+        kernels.push(GrammarKernel {
+            kernel: Kernel::SmallFactorPseudo { cutoff },
+            family: "small_prime_pseudo",
+            origin_operator_kind: "RamanujanWeight",
+            origin_parameters: Json::object(vec![
+                ("modulus", Json::Int(i64::from(cutoff))),
+                ("cutoff", Json::Int(i64::from(cutoff))),
+            ]),
+        });
+    }
+    kernels
+}
+
+struct WeightControlTemplate {
+    weight: WeightProfile,
+    control: ControlProfile,
+    label: String,
+}
+
+fn weight_control_templates() -> Vec<WeightControlTemplate> {
+    // SmoothWeight degrees 1..=4 select the four weight profiles.
+    let weights = [
+        WeightProfile::PrimeLog,
+        WeightProfile::PrimeLogPlusComposite,
+        WeightProfile::LiouvilleComposite,
+        WeightProfile::OddUnit,
+    ];
+    // Threshold grid read off the TruncMuPower/Ramanujan parameter domains.
+    let thresholds = [(3u32, 20u32), (1, 4), (1, 8)];
+    let mut templates = Vec::new();
+    for (weight_index, weight) in weights.iter().enumerate() {
+        for (num, den) in thresholds {
+            let control = match weight {
+                WeightProfile::OddUnit => ControlProfile::RoughOddUnit {
+                    delta_num: num,
+                    delta_den: den,
+                },
+                _ => ControlProfile::RoughLiouvilleComposite {
+                    delta_num: num,
+                    delta_den: den,
+                },
+            };
+            templates.push(WeightControlTemplate {
+                weight: *weight,
+                control,
+                label: format!(
+                    "smooth_weight(degree={}) x threshold={num}/{den}",
+                    weight_index + 1
+                ),
+            });
+        }
+    }
+    templates
+}
+
+/// Metadata of one Experiment C candidate (the numeric spec itself is a
+/// [`NumericCandidateSpec`]).
+#[derive(Clone, Debug)]
+pub struct ExperimentCCandidateMeta {
+    pub candidate_id: String,
+    pub family: String,
+    pub origin_operator_kind: String,
+    pub origin_parameters: Json,
+    pub weight_control_template: String,
+    pub structure_sha256: String,
+}
+
+/// Deduplicated Experiment C candidate pool.
+#[derive(Clone, Debug)]
+pub struct ExperimentCCandidateSet {
+    pub raw_generated: usize,
+    pub unique: usize,
+    pub duplicates: usize,
+    pub kernel_count: usize,
+    pub weight_control_template_count: usize,
+    pub families: Vec<(String, usize)>,
+    pub specs: Vec<NumericCandidateSpec>,
+    pub metas: Vec<ExperimentCCandidateMeta>,
+}
+
+/// Generate the Experiment C candidate grid from the six dynamic constructors
+/// and deduplicate by structure.  The function is deterministic.
+pub fn generate_experiment_c_candidates() -> LabResult<ExperimentCCandidateSet> {
+    let kernels = grammar_kernels();
+    let templates = weight_control_templates();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut specs: Vec<NumericCandidateSpec> = Vec::new();
+    let mut metas: Vec<ExperimentCCandidateMeta> = Vec::new();
+    let mut family_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut raw_generated = 0usize;
+    let mut duplicates = 0usize;
+    for template in &templates {
+        for kernel in &kernels {
+            raw_generated += 1;
+            let structure = Json::object(vec![
+                (
+                    "weight",
+                    Json::String(template.weight.operator_label().to_string()),
+                ),
+                ("control", template.control.to_json()),
+                ("kernel", kernel.kernel.to_json()),
+                ("injected_signal", Json::Float(0.0)),
+            ]);
+            let structure_key = structure.to_compact_sorted_string();
+            let structure_sha256 = sha256_hex(structure_key.as_bytes());
+            if !seen.insert(structure_sha256.clone()) {
+                duplicates += 1;
+                continue;
+            }
+            let candidate_id = format!("expc-{}", &structure_sha256[..16]);
+            let spec = NumericCandidateSpec::new(
+                &candidate_id,
+                template.weight,
+                template.control,
+                kernel.kernel,
+            );
+            spec.validate()?;
+            *family_counts.entry(kernel.family.to_string()).or_insert(0) += 1;
+            metas.push(ExperimentCCandidateMeta {
+                candidate_id,
+                family: kernel.family.to_string(),
+                origin_operator_kind: kernel.origin_operator_kind.to_string(),
+                origin_parameters: kernel.origin_parameters.clone(),
+                weight_control_template: template.label.clone(),
+                structure_sha256,
+            });
+            specs.push(spec);
+        }
+    }
+    let unique = specs.len();
+    if unique != metas.len() {
+        return Err(LabError::Invalid(
+            "Experiment C candidate metadata drifted from the spec list".into(),
+        ));
+    }
+    Ok(ExperimentCCandidateSet {
+        raw_generated,
+        unique,
+        duplicates,
+        kernel_count: kernels.len(),
+        weight_control_template_count: templates.len(),
+        families: family_counts.into_iter().collect(),
+        specs,
+        metas,
+    })
+}
+
+fn experiment_c_compare_scores(
+    scores: &[CandidateScore],
+    specs: &[NumericCandidateSpec],
+    left: usize,
+    right: usize,
+) -> std::cmp::Ordering {
+    scores[right]
+        .search_score
+        .total_cmp(&scores[left].search_score)
+        .then_with(|| {
+            scores[right]
+                .search_pass_count
+                .cmp(&scores[left].search_pass_count)
+        })
+        .then_with(|| {
+            scores[right]
+                .search_mean_difference
+                .total_cmp(&scores[left].search_mean_difference)
+        })
+        .then_with(|| specs[left].id.cmp(&specs[right].id))
+}
+
+fn experiment_c_row_with_controls(
+    normal: &CandidateRow,
+    reversal: &CandidateRow,
+    role: &str,
+) -> Json {
+    let controls_pass = normal.passes_threshold
+        && normal.stripped_difference > 0.0
+        && reversal.signed_difference < 0.0
+        && normal.support_nonzero;
+    let mut row = normal.to_json();
+    row.set("role", Json::String(role.to_string()));
+    row.set(
+        "liouville_reversal_signed_difference",
+        Json::Float(reversal.signed_difference),
+    );
+    row.set(
+        "liouville_reversal_candidate_mean",
+        Json::Float(reversal.candidate_mean),
+    );
+    row.set(
+        "liouville_reversal_control_mean",
+        Json::Float(reversal.control_mean),
+    );
+    row.set(
+        "liouville_reversal_negative",
+        Json::Bool(reversal.signed_difference < 0.0),
+    );
+    row.set("all_controls_pass", Json::Bool(controls_pass));
+    row
+}
+
+/// Raw JSON plus the exact JSONL row bytes produced by one Experiment C run.
+#[derive(Clone, Debug)]
+pub struct ExperimentCArtifacts {
+    pub raw: Json,
+    pub rows_jsonl: String,
+}
+
+fn string_array(values: &[String]) -> Json {
+    Json::Array(
+        values
+            .iter()
+            .map(|value| Json::String(value.clone()))
+            .collect(),
+    )
+}
+
+fn int_array(values: &[u32]) -> Json {
+    Json::Array(
+        values
+            .iter()
+            .map(|value| Json::Int(i64::from(*value)))
+            .collect(),
+    )
+}
+
+fn family_frequencies(families: &[(String, usize)]) -> Json {
+    Json::Array(
+        families
+            .iter()
+            .map(|(family, count)| {
+                Json::object(vec![
+                    ("family", Json::String(family.clone())),
+                    ("candidates", Json::Int(*count as i64)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// Run the real Experiment C: generate the dynamic-grammar candidate grid,
+/// score every candidate on the six search points, freeze the Top-K
+/// `config_sha256` digests, then evaluate the blind holdout points with full
+/// controls and the single large-scale champion check.
+pub fn run_experiment_c(
+    config: &ExperimentCConfig,
+    deadline: &Deadline,
+) -> LabResult<ExperimentCArtifacts> {
+    config.validate()?;
+    let overall_start = std::time::Instant::now();
+
+    // ---- CEGIS v1.2 + six-representation audit ----
+    let cegis_start = std::time::Instant::now();
+    let cegis = crate::cegis_v12::run_cegis_v12(config.seed)?;
+    let dual_limit = cegis.high_priority_candidates.len().min(8);
+    let dual_audits = if dual_limit == 0 {
+        Vec::new()
+    } else {
+        crate::dual_rep::evaluate_cegis_high_priority(&cegis, dual_limit)?
+    };
+    let cegis_digests = crate::cegis_v12::barrier_breaking_digest(&cegis)?;
+    let mut cegis_json = crate::cegis_v12::cegis_summary_json(&cegis);
+    cegis_json.set(
+        "barrier_breaking_fingerprint_digests",
+        string_array(&cegis_digests),
+    );
+    cegis_json.set(
+        "high_priority_dual_rep_audit",
+        Json::Array(dual_audits.iter().map(|audit| audit.to_json()).collect()),
+    );
+    cegis_json.set(
+        "dual_rep_pairing_count",
+        Json::Int(crate::dual_rep::CEGIS_REPRESENTATION_PAIR_COUNT as i64),
+    );
+    cegis_json.set("dual_rep_note", Json::String(
+        "every high-priority CEGIS candidate is scored under all 15 unordered pairs of the six representations; the integer strong Goldbach migration audit forces the R2 circuit breaker and reports the exact three missing theorems".to_string(),
+    ));
+    let cegis_ms = cegis_start.elapsed().as_secs_f64() * 1000.0;
+
+    // ---- candidate generation ----
+    let generation_start = std::time::Instant::now();
+    let candidate_set = generate_experiment_c_candidates()?;
+    if candidate_set.unique < config.min_unique_candidates {
+        return Err(LabError::Invalid(format!(
+            "Experiment C generated {} unique candidates, below the required minimum {}",
+            candidate_set.unique, config.min_unique_candidates
+        )));
+    }
+    let specs = &candidate_set.specs;
+    let metas = &candidate_set.metas;
+    let candidate_generation_ms = generation_start.elapsed().as_secs_f64() * 1000.0;
+
+    // ---- Stage 1: search split, every candidate scored and ranked ----
+    let stage1_start = std::time::Instant::now();
+    let search_limit = config
+        .search_n
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_add(max_positive_shift(specs));
+    if search_limit > MAX_SUPPORTED_N {
+        return Err(LabError::Invalid(format!(
+            "Experiment C search sieve limit {search_limit} exceeds {MAX_SUPPORTED_N}"
+        )));
+    }
+    let mut search_rows: Vec<Vec<CandidateRow>> = Vec::with_capacity(specs.len());
+    let mut scores: Vec<CandidateScore> = Vec::with_capacity(specs.len());
+    {
+        let search_tables = Tables::build(search_limit, deadline)?;
+        for spec in specs {
+            let rows = evaluate_rows(
+                &search_tables,
+                spec,
+                &config.search_n,
+                DataSplit::Explore,
+                deadline,
+            )?;
+            scores.push(score_search(&rows, spec.parity_blind()));
+            search_rows.push(rows);
+        }
+    }
+    let stage1_ms = stage1_start.elapsed().as_secs_f64() * 1000.0;
+    let mut ranked_eligible: Vec<usize> = (0..specs.len())
+        .filter(|&index| scores[index].eligible)
+        .collect();
+    ranked_eligible
+        .sort_by(|&left, &right| experiment_c_compare_scores(&scores, specs, left, right));
+    if ranked_eligible.len() < 2 {
+        return Err(LabError::Invalid(
+            "Experiment C needs at least two eligible candidates for champion and runner-up".into(),
+        ));
+    }
+    for (rank, &index) in ranked_eligible.iter().enumerate() {
+        scores[index].rank = rank + 1;
+    }
+    let mut ineligible: Vec<usize> = (0..specs.len())
+        .filter(|&index| !scores[index].eligible)
+        .collect();
+    ineligible.sort_by(|&left, &right| experiment_c_compare_scores(&scores, specs, left, right));
+    let ordered: Vec<usize> = ranked_eligible
+        .iter()
+        .copied()
+        .chain(ineligible.iter().copied())
+        .collect();
+
+    // ---- Top-K selection (frozen before any holdout table exists) ----
+    let mut pseudo_indices: Vec<usize> = (0..specs.len())
+        .filter(|&index| specs[index].parity_blind())
+        .collect();
+    pseudo_indices
+        .sort_by(|&left, &right| experiment_c_compare_scores(&scores, specs, left, right));
+    let decoy_index = pseudo_indices.first().copied();
+    let eligible_slots = config
+        .top_k
+        .saturating_sub(usize::from(decoy_index.is_some()));
+    if eligible_slots == 0 {
+        return Err(LabError::Invalid(
+            "Experiment C Top-K leaves no slot for eligible candidates".into(),
+        ));
+    }
+    let mut selected: Vec<(usize, String)> = Vec::new();
+    let mut selected_families: BTreeSet<String> = BTreeSet::new();
+    for (slot, role) in [(0usize, "champion"), (1usize, "runner_up")] {
+        if slot < eligible_slots {
+            if let Some(&index) = ranked_eligible.get(slot) {
+                selected.push((index, role.to_string()));
+                selected_families.insert(metas[index].family.clone());
+            }
+        }
+    }
+    for &index in ranked_eligible.iter().skip(2) {
+        if selected.len() >= eligible_slots {
+            break;
+        }
+        let family = &metas[index].family;
+        if !selected_families.contains(family) {
+            selected.push((index, format!("cross_family_{family}")));
+            selected_families.insert(family.clone());
+        }
+    }
+    for &index in &ranked_eligible {
+        if selected.len() >= eligible_slots {
+            break;
+        }
+        if !selected.iter().any(|(existing, _)| *existing == index) {
+            selected.push((index, "rank_fill".to_string()));
+        }
+    }
+    if let Some(index) = decoy_index {
+        if selected.len() < config.top_k {
+            selected.push((index, "small_prime_decoy".to_string()));
+        }
+    }
+    let selected_configs: Vec<String> = selected
+        .iter()
+        .map(|&(index, _)| specs[index].config_sha256())
+        .collect();
+    let mut manifest = String::new();
+    for digest in &selected_configs {
+        manifest.push_str(digest);
+        manifest.push('\n');
+    }
+    let frozen = FrozenHoldout::from_manifest(&manifest)?;
+    for digest in &selected_configs {
+        validate_split_config(DataSplit::Holdout, digest, Some(&frozen))?;
+    }
+    let selected_specs: Vec<NumericCandidateSpec> = selected
+        .iter()
+        .map(|&(index, _)| specs[index].clone())
+        .collect();
+
+    // ---- Stage 2: blind holdout with Liouville-reversal + endpoint + small-prime controls ----
+    let stage2_start = std::time::Instant::now();
+    let holdout_limit = config
+        .holdout_n
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_add(max_positive_shift(&selected_specs));
+    if holdout_limit > MAX_SUPPORTED_N {
+        return Err(LabError::Invalid(format!(
+            "Experiment C holdout sieve limit {holdout_limit} exceeds {MAX_SUPPORTED_N}"
+        )));
+    }
+    let mut holdout_entries: Vec<Json> = Vec::new();
+    let mut holdout_jsonl_rows: Vec<Json> = Vec::new();
+    let mut holdout_support_diagnostics: Vec<Json> = Vec::new();
+    let mut small_prime_control_json = Json::object(vec![("available", Json::Bool(false))]);
+    let mut total_holdout_rows = 0usize;
+    let mut total_holdout_pass_rows = 0usize;
+    let mut total_holdout_controls_rows = 0usize;
+    let mut positive_candidates: Vec<String> = Vec::new();
+    {
+        let holdout_tables = Tables::build(holdout_limit, deadline)?;
+        for (slot, &(index, ref role)) in selected.iter().enumerate() {
+            let spec = &specs[index];
+            let search_mean = scores[index].search_mean_difference;
+            let search_pass_count = scores[index].search_pass_count;
+            let mut rows_json: Vec<Json> = Vec::new();
+            let mut differences: Vec<f64> = Vec::new();
+            let mut stripped_differences: Vec<f64> = Vec::new();
+            let mut reversal_differences: Vec<f64> = Vec::new();
+            let mut pass_count = 0usize;
+            let mut controls_count = 0usize;
+            let mut all_stripped_positive = true;
+            let mut all_reversal_negative = true;
+            let mut all_support = true;
+            for &n in &config.holdout_n {
+                let (normal, reversal) = evaluate_candidate_row_with_reversal(
+                    &holdout_tables,
+                    spec,
+                    n,
+                    DataSplit::Holdout,
+                    deadline,
+                )?;
+                let row =
+                    experiment_c_row_with_controls(&normal, &reversal, &format!("holdout_{role}"));
+                if normal.passes_threshold {
+                    pass_count += 1;
+                }
+                if normal.passes_threshold
+                    && normal.stripped_difference > 0.0
+                    && reversal.signed_difference < 0.0
+                    && normal.support_nonzero
+                {
+                    controls_count += 1;
+                }
+                all_stripped_positive &= normal.stripped_difference > 0.0;
+                all_reversal_negative &= reversal.signed_difference < 0.0;
+                all_support &= normal.support_nonzero;
+                differences.push(normal.signed_difference);
+                stripped_differences.push(normal.stripped_difference);
+                reversal_differences.push(reversal.signed_difference);
+                rows_json.push(row.clone());
+                holdout_jsonl_rows.push(row);
+            }
+            let row_count = config.holdout_n.len();
+            let all_controls_pass = controls_count == row_count && row_count > 0;
+            let mean_difference = mean_of(&differences);
+            let stripped_mean = mean_of(&stripped_differences);
+            let reversal_mean = mean_of(&reversal_differences);
+            let verdict = if spec.parity_blind() {
+                "parity_blind"
+            } else if all_controls_pass {
+                "candidate_positive"
+            } else if mean_difference <= 0.0 || mean_difference <= search_mean {
+                "no_holdout_improvement"
+            } else {
+                "negative_finding"
+            };
+            let verdict_reason = format!(
+                "holdout mean difference {mean_difference:.12} vs frozen search mean {search_mean:.12}; threshold pass rows {pass_count}/{row_count}, all-controls rows {controls_count}/{row_count} (endpoint-stripped mean {stripped_mean:.12}, all stripped positive {all_stripped_positive}, Liouville-reversal mean {reversal_mean:.12}, all reversal negative {all_reversal_negative}, all support nonzero {all_support})"
+            );
+            if verdict == "candidate_positive" {
+                positive_candidates.push(spec.id.clone());
+            }
+            total_holdout_rows += row_count;
+            total_holdout_pass_rows += pass_count;
+            total_holdout_controls_rows += controls_count;
+            // #725 R6-1: character-support alignment audit for this candidate.
+            let symmetric_rows = rows_json
+                .iter()
+                .filter(|row| {
+                    row.get("modulus_support_symmetry_ok")
+                        .and_then(Json::as_bool)
+                        == Some(true)
+                })
+                .count();
+            let symmetry_ok = symmetric_rows == row_count && row_count > 0;
+            let character_modulus = character_support_modulus(spec.kernel);
+            let row_support = rows_json
+                .iter()
+                .map(|row| {
+                    Json::object(vec![
+                        ("N", row.get("N").cloned().unwrap_or(Json::Null)),
+                        (
+                            "character_modulus",
+                            row.get("character_modulus").cloned().unwrap_or(Json::Null),
+                        ),
+                        (
+                            "candidate_character_support",
+                            row.get("candidate_character_support")
+                                .cloned()
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "control_character_support",
+                            row.get("control_character_support")
+                                .cloned()
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "modulus_support_symmetry_ok",
+                            Json::Bool(
+                                row.get("modulus_support_symmetry_ok")
+                                    .and_then(Json::as_bool)
+                                    == Some(true),
+                            ),
+                        ),
+                    ])
+                })
+                .collect::<Vec<_>>();
+            holdout_support_diagnostics.push(Json::object(vec![
+                ("slot", Json::Int(slot as i64 + 1)),
+                ("id", Json::String(spec.id.clone())),
+                ("family", Json::String(metas[index].family.clone())),
+                (
+                    "character_modulus",
+                    character_modulus
+                        .map(|modulus| Json::Int(i64::from(modulus)))
+                        .unwrap_or(Json::Null),
+                ),
+                ("rows", Json::Int(row_count as i64)),
+                ("symmetric_rows", Json::Int(symmetric_rows as i64)),
+                ("modulus_support_symmetry_ok", Json::Bool(symmetry_ok)),
+                ("row_support", Json::Array(row_support)),
+            ]));
+            let mut entry = Json::object(vec![
+                ("slot", Json::Int(slot as i64 + 1)),
+                ("role", Json::String(role.to_string())),
+                ("id", Json::String(spec.id.clone())),
+                ("family", Json::String(metas[index].family.clone())),
+                (
+                    "config_sha256",
+                    Json::String(selected_configs[slot].clone()),
+                ),
+                ("parity_blind", Json::Bool(spec.parity_blind())),
+                ("verdict", Json::String(verdict.to_string())),
+                ("verdict_reason", Json::String(verdict_reason)),
+                ("search_mean_difference", Json::Float(search_mean)),
+                ("search_pass_count", Json::Int(search_pass_count as i64)),
+                ("search_score", Json::Float(scores[index].search_score)),
+                ("holdout_mean_difference", Json::Float(mean_difference)),
+                ("holdout_pass_count", Json::Int(pass_count as i64)),
+                (
+                    "endpoint_stripped_mean_difference",
+                    Json::Float(stripped_mean),
+                ),
+                (
+                    "all_endpoint_stripped_positive",
+                    Json::Bool(all_stripped_positive),
+                ),
+                (
+                    "liouville_reversal_mean_difference",
+                    Json::Float(reversal_mean),
+                ),
+                (
+                    "all_liouville_reversal_negative",
+                    Json::Bool(all_reversal_negative),
+                ),
+                ("all_controls_pass", Json::Bool(all_controls_pass)),
+                ("modulus_support_symmetry_ok", Json::Bool(symmetry_ok)),
+                ("rows", Json::Array(rows_json.clone())),
+            ]);
+            if role.as_str() == "small_prime_decoy" {
+                small_prime_control_json = Json::object(vec![
+                    ("available", Json::Bool(true)),
+                    ("id", Json::String(spec.id.clone())),
+                    (
+                        "config_sha256",
+                        Json::String(selected_configs[slot].clone()),
+                    ),
+                    ("verdict", Json::String("parity_blind".to_string())),
+                    ("mean_difference", Json::Float(mean_difference)),
+                    ("pass_count", Json::Int(pass_count as i64)),
+                    ("rows", Json::Array(rows_json.clone())),
+                ]);
+                entry.set("small_prime_control", Json::Bool(true));
+            }
+            holdout_entries.push(entry);
+        }
+        // Fallback: a fixed small-prime control if the selected pool had no
+        // parity-blind decoy.
+        if small_prime_control_json
+            .get("available")
+            .and_then(Json::as_bool)
+            != Some(true)
+        {
+            let control = default_small_prime_control();
+            let rows = evaluate_rows(
+                &holdout_tables,
+                &control,
+                &config.holdout_n,
+                DataSplit::Holdout,
+                deadline,
+            )?;
+            let mean_difference = mean_of(
+                &rows
+                    .iter()
+                    .map(|row| row.signed_difference)
+                    .collect::<Vec<_>>(),
+            );
+            let pass_count = rows.iter().filter(|row| row.passes_threshold).count();
+            small_prime_control_json = Json::object(vec![
+                ("available", Json::Bool(true)),
+                ("id", Json::String(control.id.clone())),
+                ("config_sha256", Json::String(control.config_sha256())),
+                ("verdict", Json::String("parity_blind".to_string())),
+                ("mean_difference", Json::Float(mean_difference)),
+                ("pass_count", Json::Int(pass_count as i64)),
+                ("rows", row_list_json(&rows)),
+            ]);
+        }
+    }
+    let stage2_ms = stage2_start.elapsed().as_secs_f64() * 1000.0;
+
+    // ---- single large-scale champion check ----
+    let large_start = std::time::Instant::now();
+    let mut large_scale_all_controls = false;
+    let mut large_scale_evaluated = false;
+    let mut large_scale_limit = 0u32;
+    let mut large_scale_symmetry_ok = true;
+    let mut large_scale_character = false;
+    let mut large_scale_json = Json::object(vec![("evaluated", Json::Bool(false))]);
+    if let (Some(large_n), Some(&(champion_index, _))) = (config.large_n, selected.first()) {
+        let spec = &specs[champion_index];
+        let limit = large_n.saturating_add(max_positive_shift(std::slice::from_ref(spec)));
+        if limit > MAX_SUPPORTED_N {
+            return Err(LabError::Invalid(format!(
+                "Experiment C large-scale sieve limit {limit} exceeds {MAX_SUPPORTED_N}"
+            )));
+        }
+        large_scale_limit = limit;
+        let large_tables = Tables::build(limit, deadline)?;
+        let (normal, reversal) = evaluate_candidate_row_with_reversal(
+            &large_tables,
+            spec,
+            large_n,
+            DataSplit::Holdout,
+            deadline,
+        )?;
+        let row = experiment_c_row_with_controls(&normal, &reversal, "holdout_large_scale");
+        let controls_pass = normal.passes_threshold
+            && normal.stripped_difference > 0.0
+            && reversal.signed_difference < 0.0
+            && normal.support_nonzero;
+        large_scale_evaluated = true;
+        large_scale_all_controls = controls_pass;
+        large_scale_symmetry_ok = normal.modulus_support_symmetry_ok;
+        large_scale_character = normal.character_modulus.is_some();
+        let verdict = if spec.parity_blind() {
+            "parity_blind"
+        } else if controls_pass {
+            "candidate_positive"
+        } else if normal.signed_difference <= 0.0 {
+            "no_holdout_improvement"
+        } else {
+            "negative_finding"
+        };
+        large_scale_json = Json::object(vec![
+            ("evaluated", Json::Bool(true)),
+            ("id", Json::String(spec.id.clone())),
+            ("role", Json::String("champion".to_string())),
+            ("config_sha256", Json::String(spec.config_sha256())),
+            ("N", Json::Int(i64::from(large_n))),
+            ("residue_mod_6", Json::Int(i64::from(large_n % 6))),
+            ("verdict", Json::String(verdict.to_string())),
+            ("all_controls_pass", Json::Bool(controls_pass)),
+            (
+                "modulus_support_symmetry_ok",
+                Json::Bool(normal.modulus_support_symmetry_ok),
+            ),
+            ("signed_difference", Json::Float(normal.signed_difference)),
+            (
+                "endpoint_stripped_difference",
+                Json::Float(normal.stripped_difference),
+            ),
+            (
+                "liouville_reversal_signed_difference",
+                Json::Float(reversal.signed_difference),
+            ),
+            ("row", row.clone()),
+        ]);
+        holdout_jsonl_rows.push(row);
+    }
+    let large_ms = large_start.elapsed().as_secs_f64() * 1000.0;
+
+    // ---- assemble raw JSON ----
+    let champion_index = selected[0].0;
+    let champion_config = &selected_configs[0];
+    let large_scale_confirmed = positive_candidates.contains(&specs[champion_index].id)
+        && large_scale_evaluated
+        && large_scale_all_controls;
+    let selection_role = |index: usize| -> String {
+        selected
+            .iter()
+            .find(|(selected_index, _)| *selected_index == index)
+            .map(|(_, role)| role.to_string())
+            .unwrap_or_default()
+    };
+    let selected_bools: BTreeSet<usize> = selected.iter().map(|(index, _)| *index).collect();
+    let ranking_json = Json::Array(
+        ordered
+            .iter()
+            .map(|&index| {
+                let spec = &specs[index];
+                let score = &scores[index];
+                Json::object(vec![
+                    ("id", Json::String(spec.id.clone())),
+                    ("config_sha256", Json::String(spec.config_sha256())),
+                    ("family", Json::String(metas[index].family.clone())),
+                    ("rank", Json::Int(score.rank as i64)),
+                    ("eligible", Json::Bool(score.eligible)),
+                    ("parity_blind", Json::Bool(spec.parity_blind())),
+                    ("search_score", Json::Float(score.search_score)),
+                    (
+                        "search_mean_difference",
+                        Json::Float(score.search_mean_difference),
+                    ),
+                    (
+                        "search_pass_count",
+                        Json::Int(score.search_pass_count as i64),
+                    ),
+                    (
+                        "search_sign_consistent",
+                        Json::Bool(score.search_sign_consistent),
+                    ),
+                    (
+                        "selected_for_holdout",
+                        Json::Bool(selected_bools.contains(&index)),
+                    ),
+                    ("holdout_role", Json::String(selection_role(index))),
+                ])
+            })
+            .collect(),
+    );
+    let search_candidates_json = Json::Array(
+        ordered
+            .iter()
+            .map(|&index| {
+                let spec = &specs[index];
+                let meta = &metas[index];
+                let score = &scores[index];
+                Json::object(vec![
+                    ("id", Json::String(spec.id.clone())),
+                    ("config_sha256", Json::String(spec.config_sha256())),
+                    ("family", Json::String(meta.family.clone())),
+                    (
+                        "origin_operator_kind",
+                        Json::String(meta.origin_operator_kind.clone()),
+                    ),
+                    ("origin_parameters", meta.origin_parameters.clone()),
+                    (
+                        "weight_control_template",
+                        Json::String(meta.weight_control_template.clone()),
+                    ),
+                    (
+                        "weight",
+                        Json::String(spec.weight.operator_label().to_string()),
+                    ),
+                    ("control", spec.control.to_json()),
+                    ("kernel", spec.kernel.to_json()),
+                    ("parity_blind", Json::Bool(spec.parity_blind())),
+                    ("injected_signal", Json::Float(spec.injected_signal)),
+                    ("eligible", Json::Bool(score.eligible)),
+                    ("rank", Json::Int(score.rank as i64)),
+                    ("search_score", Json::Float(score.search_score)),
+                    (
+                        "search_mean_difference",
+                        Json::Float(score.search_mean_difference),
+                    ),
+                    (
+                        "search_pass_count",
+                        Json::Int(score.search_pass_count as i64),
+                    ),
+                    (
+                        "search_sign_consistent",
+                        Json::Bool(score.search_sign_consistent),
+                    ),
+                    ("rows", row_list_json(&search_rows[index])),
+                ])
+            })
+            .collect(),
+    );
+    let frozen_entries_json = Json::Array(
+        selected
+            .iter()
+            .enumerate()
+            .map(|(slot, &(index, ref role))| {
+                let spec = &specs[index];
+                Json::object(vec![
+                    ("slot", Json::Int(slot as i64 + 1)),
+                    ("role", Json::String(role.to_string())),
+                    ("id", Json::String(spec.id.clone())),
+                    ("family", Json::String(metas[index].family.clone())),
+                    (
+                        "config_sha256",
+                        Json::String(selected_configs[slot].clone()),
+                    ),
+                    ("parity_blind", Json::Bool(spec.parity_blind())),
+                ])
+            })
+            .collect(),
+    );
+    let search_json = Json::object(vec![
+        ("samples", int_array(&config.search_n)),
+        (
+            "scales",
+            Json::Array(
+                config
+                    .search_n
+                    .iter()
+                    .copied()
+                    .max()
+                    .map(|n| vec![Json::Int(i64::from(n))])
+                    .unwrap_or_default(),
+            ),
+        ),
+        ("residue_coverage", residue_counts(&config.search_n)),
+        ("candidate_count", Json::Int(specs.len() as i64)),
+        ("eligible_count", Json::Int(ranked_eligible.len() as i64)),
+        (
+            "selection_rule",
+            Json::String(EXPERIMENT_C_SELECTION_RULE.to_string()),
+        ),
+        ("threshold_rule", Json::String(THRESHOLD_RULE.to_string())),
+        ("ranking", ranking_json),
+        ("candidates", search_candidates_json),
+        (
+            "winner",
+            Json::object(vec![
+                ("id", Json::String(specs[champion_index].id.clone())),
+                ("config_sha256", Json::String(champion_config.clone())),
+                ("selection_rank", Json::Int(1)),
+                ("family", Json::String(metas[champion_index].family.clone())),
+                (
+                    "search_score",
+                    Json::Float(scores[champion_index].search_score),
+                ),
+                (
+                    "search_mean_difference",
+                    Json::Float(scores[champion_index].search_mean_difference),
+                ),
+                (
+                    "search_pass_count",
+                    Json::Int(scores[champion_index].search_pass_count as i64),
+                ),
+                (
+                    "frozen_config_sha256",
+                    Json::String(champion_config.clone()),
+                ),
+            ]),
+        ),
+        ("mod6_strata", mod6_strata(&search_rows[champion_index])),
+    ]);
+    let frozen_json = Json::object(vec![
+        ("top_k_requested", Json::Int(config.top_k as i64)),
+        ("top_k_selected", Json::Int(selected.len() as i64)),
+        ("frozen_before_holdout", Json::Bool(true)),
+        ("holdout_used_for_tuning", Json::Bool(false)),
+        ("entries", frozen_entries_json),
+        ("frozen_config_sha256", string_array(&selected_configs)),
+        (
+            "frozen_manifest_sha256",
+            Json::String(sha256_hex(manifest.as_bytes())),
+        ),
+    ]);
+    // ---- character-support diagnostics (#725 R6-1) ----
+    let mut rows_checked = 0usize;
+    let mut rows_symmetric = 0usize;
+    let mut character_rows_checked = 0usize;
+    let mut character_rows_symmetric = 0usize;
+    for row in search_rows.iter().flatten() {
+        rows_checked += 1;
+        if row.modulus_support_symmetry_ok {
+            rows_symmetric += 1;
+        }
+        if row.character_modulus.is_some() {
+            character_rows_checked += 1;
+            if row.modulus_support_symmetry_ok {
+                character_rows_symmetric += 1;
+            }
+        }
+    }
+    for entry in &holdout_entries {
+        if let Some(rows) = entry.get("rows").and_then(Json::as_array) {
+            for row in rows {
+                rows_checked += 1;
+                let ok = row
+                    .get("modulus_support_symmetry_ok")
+                    .and_then(Json::as_bool)
+                    == Some(true);
+                if ok {
+                    rows_symmetric += 1;
+                }
+                if row
+                    .get("character_modulus")
+                    .and_then(Json::as_i64)
+                    .is_some()
+                {
+                    character_rows_checked += 1;
+                    if ok {
+                        character_rows_symmetric += 1;
+                    }
+                }
+            }
+        }
+    }
+    if large_scale_evaluated {
+        rows_checked += 1;
+        if large_scale_symmetry_ok {
+            rows_symmetric += 1;
+        }
+        if large_scale_character {
+            character_rows_checked += 1;
+            if large_scale_symmetry_ok {
+                character_rows_symmetric += 1;
+            }
+        }
+    }
+    let diagnostics_json = Json::object(vec![
+        (
+            "modulus_support_symmetry_ok",
+            Json::Bool(rows_checked == rows_symmetric),
+        ),
+        (
+            "character_support_policy",
+            Json::String(CHARACTER_SUPPORT_POLICY.to_string()),
+        ),
+        ("rows_checked", Json::Int(rows_checked as i64)),
+        ("rows_symmetric", Json::Int(rows_symmetric as i64)),
+        (
+            "character_rows_checked",
+            Json::Int(character_rows_checked as i64),
+        ),
+        (
+            "character_rows_symmetric",
+            Json::Int(character_rows_symmetric as i64),
+        ),
+        (
+            "holdout_candidates",
+            Json::Array(holdout_support_diagnostics),
+        ),
+    ]);
+    let holdout_json = Json::object(vec![
+        ("samples", int_array(&config.holdout_n)),
+        (
+            "scales",
+            Json::Array(
+                config
+                    .holdout_n
+                    .iter()
+                    .copied()
+                    .max()
+                    .map(|n| vec![Json::Int(i64::from(n))])
+                    .unwrap_or_default(),
+            ),
+        ),
+        ("residue_coverage", residue_counts(&config.holdout_n)),
+        ("holdout_used_for_tuning", Json::Bool(false)),
+        ("frozen_before_holdout", Json::Bool(true)),
+        ("threshold_rule", Json::String(THRESHOLD_RULE.to_string())),
+        (
+            "holdout_verdict_rule",
+            Json::String(EXPERIMENT_C_HOLDOUT_VERDICT_RULE.to_string()),
+        ),
+        ("top_k", Json::Array(holdout_entries)),
+        ("small_prime_control", small_prime_control_json),
+        ("diagnostics", diagnostics_json.clone()),
+        (
+            "control_note",
+            Json::String(
+                "every holdout row carries the frozen threshold test, endpoint stripping (r = 1 and r = N-3 removed) and a full Liouville-reversal rescan (kernel sign negated); the parity-blind small-prime decoy is never eligible for a positive verdict"
+                    .to_string(),
+            ),
+        ),
+        (
+            "positive_candidates",
+            string_array(&positive_candidates),
+        ),
+    ]);
+    let funnel_json = Json::object(vec![
+        (
+            "candidates_generated_raw",
+            Json::Int(candidate_set.raw_generated as i64),
+        ),
+        ("candidates_unique", Json::Int(candidate_set.unique as i64)),
+        (
+            "candidates_eligible",
+            Json::Int(ranked_eligible.len() as i64),
+        ),
+        ("candidates_scored_stage1", Json::Int(specs.len() as i64)),
+        (
+            "search_rows_evaluated",
+            Json::Int((specs.len() * config.search_n.len()) as i64),
+        ),
+        ("top_k_frozen", Json::Int(selected.len() as i64)),
+        (
+            "holdout_rows_evaluated",
+            Json::Int(total_holdout_rows as i64),
+        ),
+        (
+            "holdout_rows_passing_threshold",
+            Json::Int(total_holdout_pass_rows as i64),
+        ),
+        (
+            "holdout_rows_all_controls_pass",
+            Json::Int(total_holdout_controls_rows as i64),
+        ),
+        (
+            "holdout_positive_candidates",
+            Json::Int(positive_candidates.len() as i64),
+        ),
+        ("large_scale_evaluated", Json::Bool(large_scale_evaluated)),
+        (
+            "large_scale_all_controls_pass",
+            Json::Bool(large_scale_all_controls),
+        ),
+        ("large_scale_confirmed", Json::Bool(large_scale_confirmed)),
+        (
+            "min_unique_candidates",
+            Json::Int(config.min_unique_candidates as i64),
+        ),
+    ]);
+    let generation_json = Json::object(vec![
+        (
+            "raw_generated",
+            Json::Int(candidate_set.raw_generated as i64),
+        ),
+        ("unique", Json::Int(candidate_set.unique as i64)),
+        ("duplicates", Json::Int(candidate_set.duplicates as i64)),
+        ("kernels", Json::Int(candidate_set.kernel_count as i64)),
+        (
+            "weight_control_templates",
+            Json::Int(candidate_set.weight_control_template_count as i64),
+        ),
+        (
+            "families",
+            family_frequencies(&candidate_set.families),
+        ),
+        (
+            "grammar_mapping",
+            Json::String(EXPERIMENT_C_GRAMMAR_MAPPING.to_string()),
+        ),
+        (
+            "dedup_rule",
+            Json::String(
+                "deduplicate by SHA-256 of the compact sorted (weight, control, kernel, injected_signal) structure key; the candidate id is expc-<first 16 hex>"
+                    .to_string(),
+            ),
+        ),
+    ]);
+    let timings_json = Json::object(vec![
+        ("cegis_ms", Json::Float(cegis_ms)),
+        (
+            "candidate_generation_ms",
+            Json::Float(candidate_generation_ms),
+        ),
+        ("stage1_search_ms", Json::Float(stage1_ms)),
+        ("stage2_holdout_ms", Json::Float(stage2_ms)),
+        ("large_scale_ms", Json::Float(large_ms)),
+        (
+            "total_ms",
+            Json::Float(overall_start.elapsed().as_secs_f64() * 1000.0),
+        ),
+        ("search_sieve_limit", Json::Int(i64::from(search_limit))),
+        ("holdout_sieve_limit", Json::Int(i64::from(holdout_limit))),
+        (
+            "large_scale_sieve_limit",
+            Json::Int(i64::from(large_scale_limit)),
+        ),
+        ("candidates_scored_detail", Json::Int(specs.len() as i64)),
+    ]);
+    let mut raw = Json::object(vec![
+        ("schema_version", Json::Int(1)),
+        (
+            "schema",
+            Json::String("pm-parity-lab-experiment-c".to_string()),
+        ),
+        (
+            "experiment",
+            Json::String("C_large_scale_cegis_parity_sieve".to_string()),
+        ),
+        (
+            "engine_version",
+            Json::String(EXPERIMENT_C_ENGINE_VERSION.to_string()),
+        ),
+        (
+            "engine_source_sha256",
+            Json::String(engine_source_sha256()),
+        ),
+        ("seed", Json::String(config.seed.to_string())),
+        ("status", Json::String("complete".to_string())),
+        ("calibration_mode", Json::Bool(false)),
+        ("experiment_c_config", config.to_json()),
+        (
+            "selection_rule",
+            Json::String(EXPERIMENT_C_SELECTION_RULE.to_string()),
+        ),
+        ("threshold_rule", Json::String(THRESHOLD_RULE.to_string())),
+        (
+            "holdout_verdict_rule",
+            Json::String(EXPERIMENT_C_HOLDOUT_VERDICT_RULE.to_string()),
+        ),
+        (
+            "raw_number_policy",
+            Json::String(
+                "every numeric field is a finite real produced by the scans above; zero-mass means are reported as 0.0 with explicit support flags; no not_evaluated placeholders"
+                    .to_string(),
+            ),
+        ),
+        ("candidate_generation", generation_json),
+        ("diagnostics", diagnostics_json),
+        ("cegis", cegis_json),
+        ("funnel", funnel_json),
+        ("search", search_json),
+        ("frozen", frozen_json),
+        ("holdout", holdout_json),
+        ("large_scale", large_scale_json),
+        ("timings", timings_json),
+    ]);
+    let canonical = canonical_report_view(&raw);
+    let canonical_sha256 = canonical_report_sha256(&canonical);
+    raw.set("canonical_sha256", Json::String(canonical_sha256));
+
+    // ---- deterministic JSONL rows ----
+    let mut rows_jsonl = String::new();
+    for &index in &ordered {
+        for row in &search_rows[index] {
+            let mut value = row.to_json();
+            value.set("role", Json::String("search_candidate".to_string()));
+            rows_jsonl.push_str(&value.to_compact_sorted_string());
+            rows_jsonl.push('\n');
+        }
+    }
+    for row in &holdout_jsonl_rows {
+        rows_jsonl.push_str(&row.to_compact_sorted_string());
+        rows_jsonl.push('\n');
+    }
+    Ok(ExperimentCArtifacts { raw, rows_jsonl })
+}
+
+/// Write the Experiment C artifacts (`<prefix>_raw.json`,
+/// `<prefix>_canonical.json`, `<prefix>_rows.jsonl`, `<prefix>_hashes.txt`).
+pub fn write_experiment_c_artifacts(
+    outcome: &ExperimentCArtifacts,
+    out_dir: &Path,
+    prefix: &str,
+) -> LabResult<(JsonArtifacts, Vec<std::path::PathBuf>)> {
+    let canonical = canonical_report_view(&outcome.raw);
+    write_json_artifacts(
+        &outcome.raw,
+        &canonical,
+        &outcome.rows_jsonl,
+        out_dir,
+        prefix,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2159,5 +3924,122 @@ mod tests {
         tampered.set("value", Json::Float(123.0));
         assert!(experiment_artifacts(&tampered, "experiment_b_bridged").is_err());
         assert!(experiment_artifacts(&raw, "bad prefix").is_err());
+    }
+
+    #[test]
+    fn experiment_c_candidate_grid_is_deterministic_and_large_enough() {
+        let set = generate_experiment_c_candidates().unwrap();
+        assert_eq!(set.raw_generated, 756);
+        assert_eq!(set.unique, 756);
+        assert_eq!(set.duplicates, 0);
+        assert!(set.unique >= EXPERIMENT_C_MIN_UNIQUE_CANDIDATES);
+        assert_eq!(set.kernel_count, 63);
+        assert_eq!(set.weight_control_template_count, 12);
+        assert_eq!(
+            set.families.iter().map(|(_, count)| *count).sum::<usize>(),
+            set.unique
+        );
+        assert_eq!(set.specs.len(), set.unique);
+        assert_eq!(set.metas.len(), set.unique);
+        let ids: BTreeSet<&str> = set.specs.iter().map(|spec| spec.id.as_str()).collect();
+        assert_eq!(ids.len(), set.unique);
+        let configs: BTreeSet<String> = set.specs.iter().map(|spec| spec.config_sha256()).collect();
+        assert_eq!(configs.len(), set.unique);
+        for (spec, meta) in set.specs.iter().zip(set.metas.iter()) {
+            spec.validate().unwrap();
+            assert_eq!(spec.id, meta.candidate_id);
+            assert_eq!(spec.id.len(), "expc-".len() + 16);
+            assert!(!meta.family.is_empty());
+            assert!(!meta.origin_operator_kind.is_empty());
+        }
+        // 4 small-prime decoy kernels x 12 weight/control templates.
+        assert_eq!(
+            set.specs.iter().filter(|spec| spec.parity_blind()).count(),
+            48
+        );
+        // Families partition the grid.
+        let mut by_family = BTreeMap::new();
+        for meta in &set.metas {
+            *by_family.entry(meta.family.clone()).or_insert(0usize) += 1;
+        }
+        assert_eq!(by_family.len(), 7);
+        for (family, count) in &by_family {
+            assert!(set
+                .families
+                .iter()
+                .any(|(name, value)| name == family && value == count));
+        }
+        let again = generate_experiment_c_candidates().unwrap();
+        assert_eq!(again.unique, set.unique);
+        assert_eq!(
+            again
+                .specs
+                .iter()
+                .map(|spec| spec.id.clone())
+                .collect::<Vec<_>>(),
+            set.specs
+                .iter()
+                .map(|spec| spec.id.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn liouville_reversal_row_negates_production_difference_and_reveals_injection() {
+        let tables = Tables::build(200_006, &Deadline::none()).unwrap();
+        let spec = default_candidates()[0].clone();
+        let (normal, reversal) = evaluate_candidate_row_with_reversal(
+            &tables,
+            &spec,
+            200_000,
+            DataSplit::Holdout,
+            &Deadline::none(),
+        )
+        .unwrap();
+        assert!((normal.signed_difference + reversal.signed_difference).abs() < 1e-12);
+        assert!((normal.candidate_mean + reversal.candidate_mean).abs() < 1e-12);
+        assert!((normal.control_mean + reversal.control_mean).abs() < 1e-12);
+        assert_eq!(normal.candidate_count, reversal.candidate_count);
+        assert_eq!(normal.control_count, reversal.control_count);
+        assert_eq!(normal.stripped_difference, -reversal.stripped_difference);
+        // Pair mode is bit-identical to the separate scans.
+        let separate_normal = evaluate_candidate_row(
+            &tables,
+            &spec,
+            200_000,
+            DataSplit::Holdout,
+            &Deadline::none(),
+        )
+        .unwrap();
+        let separate_reversal = evaluate_liouville_reversal_row(
+            &tables,
+            &spec,
+            200_000,
+            DataSplit::Holdout,
+            &Deadline::none(),
+        )
+        .unwrap();
+        assert_eq!(normal.to_json(), separate_normal.to_json());
+        assert_eq!(reversal.to_json(), separate_reversal.to_json());
+        // An injected bias breaks the sign symmetry by exactly 2*bias.
+        let injected = spec.clone().with_injected_signal(0.20);
+        let (normal, reversal) = evaluate_candidate_row_with_reversal(
+            &tables,
+            &injected,
+            200_000,
+            DataSplit::Holdout,
+            &Deadline::none(),
+        )
+        .unwrap();
+        assert!((normal.signed_difference + reversal.signed_difference - 0.40).abs() < 1e-9);
+        // Zero-atom / invalid inputs stay fail-closed.
+        let empty = evaluate_candidate_row_with_reversal(
+            &tables,
+            &spec,
+            101,
+            DataSplit::Holdout,
+            &Deadline::none(),
+        );
+        assert!(empty.is_err());
     }
 }

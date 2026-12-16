@@ -1,0 +1,19 @@
+[package]
+name = "pm-success-miner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "pm_success_miner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pm-success-miner"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

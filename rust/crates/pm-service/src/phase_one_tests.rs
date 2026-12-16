@@ -677,6 +677,50 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
     for field in ["hardware", "verifiers", "recent_notes", "private-slot"] {
         assert!(!board.to_string().contains(field));
     }
+    let badge = svc
+        .cluster_live_sections(
+            &AuthContext::default(),
+            100.,
+            true,
+            Some(80.),
+            10.,
+            crate::live::LiveSections::Online,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        badge.payload,
+        json!({"online":{"window_seconds":10.0,"total_nodes":snapshot.payload["online"]["total_nodes"]}})
+    );
+    for tasks_summary in [true, false] {
+        for leaderboards in [true, false] {
+            let sections = crate::live::LiveSections::Dashboard {
+                tasks_summary,
+                leaderboards,
+            };
+            let slim = svc
+                .cluster_live_sections(
+                    &AuthContext::default(),
+                    100.,
+                    true,
+                    Some(80.),
+                    10.,
+                    sections,
+                )
+                .await
+                .unwrap();
+            let mut expected = snapshot.payload.clone();
+            let fields = expected.as_object_mut().unwrap();
+            if !tasks_summary {
+                fields.remove("tasks_summary");
+            }
+            if !leaderboards {
+                fields.remove("leaderboards");
+            }
+            assert_eq!(slim.payload, expected);
+            assert_eq!(slim.etag == snapshot.etag, tasks_summary && leaderboards);
+        }
+    }
     let p = &snapshot.payload;
     assert_eq!(p["maintenance"], true);
     assert_eq!(p["schedule"]["mode"], "focus");

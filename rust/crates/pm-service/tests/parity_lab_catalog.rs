@@ -97,3 +97,111 @@ fn exported_catalog_loads_searches_with_matching_metadata_and_excludes_research_
         .expect("only_importable search");
     assert!(importable["entries"].as_array().unwrap().is_empty());
 }
+
+const R4_KITS_FIXTURE: &str = include_str!("fixtures/r4_merged_toolkit_kits.v2.json");
+
+#[test]
+fn r4_merged_toolkit_kits_exact_schema_v2_metadata_and_import_isolation() {
+    let loaded = ToolkitCatalog::from_json_str(R4_KITS_FIXTURE)
+        .expect("ToolkitCatalog accepts cf8654a three-kit v2 fixture");
+    assert_eq!(loaded.schema_version, 2);
+    assert_eq!(
+        loaded.revision.as_deref(),
+        Some("cf8654ab20f1d8a3180a2a84d544f8990fc24f5f")
+    );
+    let expected = [
+        (
+            "VaughanHeathBrownKitCore",
+            "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+            "verify",
+            15usize,
+        ),
+        (
+            "LargeSieveDispersionKitCore",
+            "GoldbachCircleToolkit.LargeSieveDispersionKitCore",
+            "harmonic",
+            12usize,
+        ),
+        (
+            "ReflectedCorrelationKitCore",
+            "GoldbachCircleToolkit.ReflectedCorrelationKitCore",
+            "explicit-bounds",
+            33usize,
+        ),
+    ];
+    for (id, module, stage, symbols) in expected {
+        let result = loaded
+            .search(
+                id,
+                None,
+                None,
+                &SignatureIndex::default(),
+                None,
+                None,
+                None,
+                true,
+                10,
+                0,
+            )
+            .expect("exact search");
+        let entries = result["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), 1, "exact hit for {id}");
+        let entry = &entries[0];
+        assert_eq!(entry["id"], id);
+        assert_eq!(entry["kind"], "kit");
+        assert_eq!(entry["import"], module);
+        assert_eq!(entry["stage"], stage);
+        assert_eq!(entry["reuse_mode"], "reference_or_request_import");
+        assert_eq!(
+            entry["symbols"].as_array().map(Vec::len),
+            Some(symbols),
+            "symbol count for {id}"
+        );
+        assert!(entry["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with(&format!("{id}.lean"))));
+    }
+
+    // A broad parity query sees literature/barrier entries when import filtering is off,
+    // but only_importable=true returns kits only and never research/literature/warning rows.
+    let all = loaded
+        .search(
+            "parity",
+            None,
+            None,
+            &SignatureIndex::default(),
+            None,
+            None,
+            None,
+            false,
+            20,
+            0,
+        )
+        .expect("broad search");
+    let all_entries = all["entries"].as_array().expect("entries");
+    assert!(
+        all_entries.iter().any(|entry| entry["kind"] != "kit"),
+        "fixture must exercise non-kit exclusion"
+    );
+    let importable = loaded
+        .search(
+            "parity",
+            None,
+            None,
+            &SignatureIndex::default(),
+            None,
+            None,
+            None,
+            true,
+            20,
+            0,
+        )
+        .expect("broad importable search");
+    for entry in importable["entries"].as_array().expect("entries") {
+        assert_eq!(entry["kind"], "kit");
+        assert!(matches!(
+            entry["reuse_mode"].as_str(),
+            Some("reference_or_request_import") | Some("direct_import")
+        ));
+    }
+}

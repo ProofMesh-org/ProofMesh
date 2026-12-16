@@ -1,0 +1,263 @@
+{
+  "schema_version": 2,
+  "revision": "737ed3e15f600440ed43614d4f14a17a5c1504f1",
+  "source_repo": "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+  "entries": [
+    {
+      "id": "HeathBrownIdentityKitCore",
+      "import": "GoldbachCircleToolkit.HeathBrownIdentityKitCore",
+      "imports": [
+        "Mathlib.NumberTheory.ArithmeticFunction.VonMangoldt",
+        "Mathlib.NumberTheory.Divisors",
+        "Mathlib.Tactic",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/HeathBrownIdentityKitCore.lean",
+      "references": [
+        "lean/Examples/HeathBrownIdentityKitCoreDemo.lean",
+        "docs/attribution.d/HeathBrownIdentityKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "sieve-linnik",
+      "summary": "Pure-Mathlib Heath-Brown identity core for the von Mangoldt function on the Dirichlet convolution ring ArithmeticFunction Real: the general K >= 1 decomposition of Lambda into the truncated Mobius powers M_U^j * zeta^(j-1) * log plus the remainder (mu - M_U)^K * zeta^(K-1) * log, explicit K = 2 and K = 3 expansions, support vanishing of the remainder below (U + 1)^K, and the weighted finite-sum decomposition with and without the remainder. The truncated Mobius function is the public trunc of VaughanHeathBrownKitCore; the remainder is the log form (the Lambda form with the factor (-1)^K is false; a numeric counterexample and the correction are documented in the module and attribution shards).",
+      "symbols": [
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_identity",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_k2_identity",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_k3_identity",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_remainder_zero_of_lt",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_remainder_zero_of_lt_log",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_finite_sum",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_finite_sum_of_lt"
+      ]
+    },
+    {
+      "id": "LargeSieveDispersionKitCore",
+      "import": "GoldbachCircleToolkit.LargeSieveDispersionKitCore",
+      "imports": [
+        "Mathlib.Analysis.Complex.Basic",
+        "Mathlib.Algebra.Order.BigOperators.Ring.Finset",
+        "Mathlib.Algebra.BigOperators.Group.Finset.Basic",
+        "Mathlib.Tactic"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/LargeSieveDispersionKitCore.lean",
+      "references": [
+        "lean/Examples/LargeSieveDispersionKitCoreDemo.lean",
+        "docs/attribution.d/LargeSieveDispersionKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "harmonic",
+      "summary": "Pure-Mathlib finite-dimensional analytic engines for the large sieve and dispersion method: the L2 duality principle for a finite complex matrix and its conjugate transpose, the Schur test with row and column absolute-sum bounds, the Halasz-Montgomery large-values inequality with diagonal/off-diagonal and max-row-sum scalar corollaries, and the bilinear dispersion Cauchy-Schwarz bound with an exact row-energy identity. All statements are finite-sum, unconditional, and assume no analytic hypothesis.",
+      "symbols": [
+        "GoldbachCircleToolkit.LargeSieveDispersion.gramEntry",
+        "GoldbachCircleToolkit.LargeSieveDispersion.largeValueSet",
+        "GoldbachCircleToolkit.LargeSieveDispersion.gramEntry_apply",
+        "GoldbachCircleToolkit.LargeSieveDispersion.mem_largeValueSet",
+        "GoldbachCircleToolkit.LargeSieveDispersion.duality_principle_l2",
+        "GoldbachCircleToolkit.LargeSieveDispersion.schur_test_l2",
+        "GoldbachCircleToolkit.LargeSieveDispersion.halasz_montgomery_large_values",
+        "GoldbachCircleToolkit.LargeSieveDispersion.halasz_montgomery_offdiag_split",
+        "GoldbachCircleToolkit.LargeSieveDispersion.halasz_montgomery_row_max",
+        "GoldbachCircleToolkit.LargeSieveDispersion.halasz_montgomery_diag_offdiag",
+        "GoldbachCircleToolkit.LargeSieveDispersion.bilinear_dispersion_energy_eq",
+        "GoldbachCircleToolkit.LargeSieveDispersion.bilinear_dispersion_bound"
+      ]
+    },
+    {
+      "id": "ReflectedCorrelationKitCore",
+      "import": "GoldbachCircleToolkit.ReflectedCorrelationKitCore",
+      "imports": [
+        "Mathlib.Algebra.BigOperators.Intervals",
+        "Mathlib.Analysis.SpecialFunctions.Log.Basic",
+        "Mathlib.Data.Nat.Factorization.Divisors",
+        "Mathlib.NumberTheory.ArithmeticFunction.Moebius",
+        "Mathlib.Tactic.Linarith",
+        "Mathlib.Tactic.Ring"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/ReflectedCorrelationKitCore.lean",
+      "references": [
+        "lean/Examples/ReflectedCorrelationKitCoreDemo.lean",
+        "docs/attribution.d/ReflectedCorrelationKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "explicit-bounds",
+      "summary": "Unconditional pure-Mathlib finite identities for reflected correlation sums over (0, N): reflection symmetry, even/odd decomposition with parity-stable reflection, modulo-six residue-class partition and pairing, exact gcd-slice reindexing k = d * m with gcd(m, N/d) = 1, a Möbius inversion expansion of the coprimality indicator, and discrete summation by parts removing a logarithmic weight with an explicit B * log M error bound.",
+      "symbols": [
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum",
+        "GoldbachCircleToolkit.ReflectedCorrelation.sum_reflect_comm",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_comm",
+        "GoldbachCircleToolkit.ReflectedCorrelation.evenPart",
+        "GoldbachCircleToolkit.ReflectedCorrelation.oddPart",
+        "GoldbachCircleToolkit.ReflectedCorrelation.mem_evenPart",
+        "GoldbachCircleToolkit.ReflectedCorrelation.mem_oddPart",
+        "GoldbachCircleToolkit.ReflectedCorrelation.evenPart_reflect_mem",
+        "GoldbachCircleToolkit.ReflectedCorrelation.oddPart_reflect_mem",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_even_odd_split",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_evenPart_comm",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_oddPart_comm",
+        "GoldbachCircleToolkit.ReflectedCorrelation.residueClass",
+        "GoldbachCircleToolkit.ReflectedCorrelation.mem_residueClass",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_partition_mod_six",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_partition_mod",
+        "GoldbachCircleToolkit.ReflectedCorrelation.residueClass_reflect_mem",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_residueClass_reflect",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_mod_six_pairing",
+        "GoldbachCircleToolkit.ReflectedCorrelation.gcdSlice",
+        "GoldbachCircleToolkit.ReflectedCorrelation.coprimeIndex",
+        "GoldbachCircleToolkit.ReflectedCorrelation.coprimeIndex_sum_eq_gcdSlice",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflected_gcd_slice_identity",
+        "GoldbachCircleToolkit.ReflectedCorrelation.divisors_filter_dvd_eq_gcd",
+        "GoldbachCircleToolkit.ReflectedCorrelation.sum_moebius_divisors_eq_ite",
+        "GoldbachCircleToolkit.ReflectedCorrelation.coprime_indicator_eq_sum_moebius_int",
+        "GoldbachCircleToolkit.ReflectedCorrelation.coprime_indicator_eq_sum_moebius",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_eq_coprime_indicator",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflected_coprime_mobius_expansion",
+        "GoldbachCircleToolkit.ReflectedCorrelation.prefixSum",
+        "GoldbachCircleToolkit.ReflectedCorrelation.abel_summation_aux",
+        "GoldbachCircleToolkit.ReflectedCorrelation.abel_summation_reflected_unweight",
+        "GoldbachCircleToolkit.ReflectedCorrelation.abel_summation_reflected_unweight_bound"
+      ]
+    },
+    {
+      "id": "VaughanHeathBrownKitCore",
+      "import": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "imports": [
+        "Mathlib.NumberTheory.ArithmeticFunction.VonMangoldt",
+        "Mathlib.NumberTheory.Divisors",
+        "Mathlib.Tactic"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/VaughanHeathBrownKitCore.lean",
+      "references": [
+        "docs/attribution.d/VaughanHeathBrownKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "verify",
+      "summary": "Pure-Mathlib unconditional Vaughan identity and finite weighted-sum machinery: arithmetic-function Dirichlet-convolution identity, truncation support, finite short/Type I/Type II decomposition, and explicit double-sum reindexings of the Type I divisor sum and the Type II bilinear convolution sum for direct Cauchy-Schwarz / large-sieve use.",
+      "symbols": [
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.trunc",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.trunc_apply_of_le",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.trunc_apply_of_gt",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanShortTerm",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeISum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeI2Sum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeIISum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanShortTerm_eq",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeI_eq",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeI2_eq",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeII_eq",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_typeI_double_sum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_typeII_double_sum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"
+      ]
+    },
+    {
+      "id": "VaughanLargeSieveBridgeKitCore",
+      "import": "GoldbachCircleToolkit.VaughanLargeSieveBridgeKitCore",
+      "imports": [
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+        "GoldbachCircleToolkit.LargeSieveDispersionKitCore",
+        "Mathlib.Algebra.BigOperators.Intervals",
+        "Mathlib.Analysis.Complex.Basic",
+        "Mathlib.Tactic"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/VaughanLargeSieveBridgeKitCore.lean",
+      "references": [
+        "lean/Examples/VaughanLargeSieveBridgeKitCoreDemo.lean",
+        "docs/attribution.d/VaughanLargeSieveBridgeKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "harmonic",
+      "summary": "Pure-Mathlib bridge from the finite Vaughan Type I/II decomposition to the large sieve, bilinear dispersion, and Halasz-Montgomery large-values engines: the Type I outer norm bound with |mu| <= 1 and an inner-bound wrapper, exact regrouping of the Type II triple sum into the bilinear sum with divisor-convolution coefficient b_V(v) = sum_{k | v, k > V} Lambda(k), bilinear dispersion bounds for the rectangle kernel [u v <= N] F(uv) in Gram and row-energy forms with the Moebius square mass bounded by the range cardinality, an exact dyadic block decomposition with an explicit (Nat.log 2 N + 1) weighted-energy dispersion bound, and a Type II Halasz-Montgomery large-values interface through the frequency matrix and large-value set. All statements are finite, unconditional, and use standard axioms only.",
+      "symbols": [
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIComplex",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeI_norm_bound",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeI_norm_bound_expanded",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeI_bound_of_inner_bound",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeI_ofReal",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIITriple",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIIDivisorCoeff",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIIBilinear",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIIKernel",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_bilinear_regroup",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_ofReal",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_dispersion_bound",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_dispersion_bound_card",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_energy_bound",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_energy_bound_card",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanDyadicBlock",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIIDyadicSet",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIIDyadicBlock",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_dyadic_decomposition",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_dyadic_dispersion_bound",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIIFrequencyMatrix",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughanTypeIILargeValueSet",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.mem_vaughanTypeIILargeValueSet",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_large_values_bound",
+        "GoldbachCircleToolkit.VaughanLargeSieveBridge.vaughan_typeII_large_values_bound_card"
+      ]
+    },
+    {
+      "category": "parity-sieve",
+      "id": "B01-rough-pigeonhole",
+      "kind": "barrier",
+      "quantitative_barrier": "线性筛在任意分布水平 θ < 1 下均严格失败，在 θ = 1 时恰好 1:1 打平（奇偶性极限）。",
+      "status": "blocked",
+      "summary": "数值上 u=3 时素数占比达 1.29 > 1/2，但证明要求「N-p 粗糙的素数个数」严格多于「N-q1q2 粗糙的半素数个数」。",
+      "tags": [
+        "sieve",
+        "parity",
+        "rough",
+        "linear-sieve"
+      ],
+      "title": "粗糙整数对抽屉原理（n 与 N-n 均无小于 N^(1/u) 的素因子）"
+    },
+    {
+      "audit_status": "VERIFIED_WITH_CAVEATS",
+      "digest_path": "docs/literature/digests/axiommath-2026-erh-totally-real-lean.md",
+      "domains": [
+        "zero-density-grh",
+        "formalization-lean4"
+      ],
+      "hypotheses": [
+        "conditional-other"
+      ],
+      "id": "axiommath-2026-erh-totally-real-lean",
+      "key_results": [
+        "Exports 7 public nonvanishing theorems in main.lean (namespace LiteratureERH) on 1/2 < Re s for pole-removed entireRayHeckeL (not gamma-completed): totallyReal_normTwist, totallyReal_poleRemovedZeta, totallyReal_uniformSign, cm_normTwist, cm_poleRemovedZeta, centralConj_normTwist, and centralConj_poleRemovedZeta.",
+        "Strictly isolates all 3 external mathematical axioms in external.lean (alongside standard [propext, Classical.choice, Quot.sound]): External.averagedColmez (Yuan-Zhang, Ann. of Math. 187 (2018) Thm 1.1 + 2023 Erratum), External.dasguptaKakde (Dasgupta-Kakde, Ann. of Math. 197 (2023) Thm 1.3 eq. (6)), and External.dkswDyadicUnits (Dasgupta-Kakde-Silliman-Wang, arXiv:2310.16399v1 Thm 1.1 eq. (3)).",
+        "Uses leanprover/lean4:v4.36.0 (exact match to this repository's Lean toolchain), Apache-2.0 license, Mathlib rev fc4f59e577feb1a4956671bc04ac18aaaf8cd842, and AxiomMath/DedekindZetaZeroFree rev 15f9d0d31f2336fbc38f8c111e8d3b46e337bfe4 across 2,613 .lean files; paired with companion LaTeX repo AxiomMath/erh-preprint (commit 529cccf451fb)."
+      ],
+      "kind": "literature",
+      "methods": [
+        "lean4-formalization",
+        "explicit-formula-zeros",
+        "mellin-plancherel"
+      ],
+      "provenance_tier": "FORMAL_CODE_TOOL",
+      "related_barriers": [
+        "B09-grh-pointwise-single-log-gap",
+        "B10-even-odd-character-covariance",
+        "B11-beyond-grh-zero-conjectures"
+      ],
+      "related_toolkit_modules": [
+        "GRH_EXPLICIT_BOUNDS",
+        "build_grh_stub",
+        "DirichletLRightHalfPlaneKit",
+        "COMMUNITY_TOOLS_CATALOG",
+        "PARITY_BARRIERS_AND_2026_ROUTES"
+      ],
+      "summary": "Axiom Math 开源（Apache-2.0）的 2,613 文件 Lean v4.36.0 形式化仓（工具链与本仓完全一致），在隔离于 external.lean 的 3 条文献公理（Yuan-Zhang 平均 Colmez、Dasgupta-Kakde 奇素数与 DKSW 2-adic Brumer-Stark）下导出 7 条全实/CM/中心共轭域非零定理；本次核查未在本地编译 2,613 文件。",
+      "title": "The extended Riemann hypothesis for totally real fields (Lean 4)",
+      "track": "frontier",
+      "unrefereed": true,
+      "year": 2026
+    }
+  ]
+}

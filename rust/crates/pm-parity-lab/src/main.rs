@@ -4,10 +4,15 @@
 //! single candidate runs, batch runs with an `index.json`, pinned toolkit
 //! catalog export, and a segmented-sieve benchmark command.
 
+use pm_parity_lab::anti_cheat::{run_anti_cheat_suite, write_anti_cheat_artifacts};
+use pm_parity_lab::benchmarks_v11::write_v11_benchmark_artifacts;
 use pm_parity_lab::calibration::{validate_split_config, FrozenHoldout};
 use pm_parity_lab::json::Json;
 use pm_parity_lab::loop_runner::{run_loop, LoopRequest};
-use pm_parity_lab::probe_bridge::{run_bridged_experiment, write_experiment_artifacts};
+use pm_parity_lab::probe_bridge::{
+    run_bridged_experiment, run_experiment_c, write_experiment_artifacts,
+    write_experiment_c_artifacts, ExperimentCConfig, EXPERIMENT_C_LARGE_N, EXPERIMENT_C_TOP_K,
+};
 use pm_parity_lab::probes::{
     batch_catalog_payload, load_candidate_file, run_probe_with_source, validate_probe_bounds,
     MIN_PROBE_EVEN_N, REFERENCE_KIT_ID,
@@ -33,6 +38,11 @@ USAGE:
   pm-parity-lab bench [--n <LIMIT>] [--max-n <LIMIT>] [--timeout-secs <SECS>]
   pm-parity-lab run-loop [--profile <reflection|success>] [--rounds <N>] [--budget <N>]
   pm-parity-lab run-experiment-b [--out-dir <DIR>] [--prefix <NAME>] [--timeout-secs <SECS>]
+  pm-parity-lab run-v11-benchmarks --seed <u64> --out-dir <DIR>
+  pm-parity-lab run-experiment-c --out-dir <DIR> [--prefix <NAME>] [--seed <u64>]
+                                 [--top-k <N>] [--large-n <N>] [--skip-large-scale]
+                                 [--timeout-secs <SECS>]
+  pm-parity-lab run-anti-cheat --out-dir <DIR> [--prefix <NAME>]
 
 FLAGS:
   --out <FILE>             write deterministic JSON report
@@ -57,6 +67,24 @@ freezes its config_sha256, then an independent holdout split (N in
 evaluated.  With --out-dir it writes <prefix>_raw.json, <prefix>_canonical.json,
 <prefix>_rows.jsonl and <prefix>_hashes.txt (default prefix experiment_b_bridged);
 otherwise the raw JSON is printed.
+
+run-v11-benchmarks runs the four engine-v1.1 known-answer benchmarks plus the
+>=1e5 candidate throughput enumeration and writes r4_v11_benchmarks_raw.json,
+r4_v11_benchmarks_canonical.json and r4_v11_benchmarks_hashes.txt into DIR.
+
+run-experiment-c runs engine v1.2 Experiment C: CEGIS v1.2 separation loop and
+six-representation pairing audit, >=500 deduplicated dynamic-grammar candidates
+scored on the frozen search split, frozen Top-10 config_sha256 digests, blind
+six-point holdout with Liouville-reversal / endpoint / small-prime controls and
+a single large-scale champion check.  Writes <prefix>_raw.json,
+<prefix>_canonical.json, <prefix>_rows.jsonl and <prefix>_hashes.txt into DIR
+(default prefix experiment_c).
+
+run-anti-cheat runs the five-class anti-cheat calibration suite (100% detection,
+0% false pass) and writes r5_anti_cheat_raw.json, r5_anti_cheat_canonical.json,
+r5_anti_cheat_rows.jsonl and r5_anti_cheat_hashes.txt into DIR.  A failed
+detection or false pass makes the command exit non-zero after writing the
+artifacts.
 ";
 
 #[derive(Debug)]
@@ -743,6 +771,282 @@ fn run_experiment_b_cli(args: &[String]) -> LabResult<()> {
     Ok(())
 }
 
+fn run_v11_benchmarks_cli(args: &[String]) -> LabResult<()> {
+    let mut seed: Option<u64> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let mut value = || -> LabResult<String> {
+            index += 1;
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| LabError::Invalid(format!("{flag} requires a value")))
+        };
+        match flag {
+            "--seed" => {
+                let raw = value()?;
+                seed = Some(raw.parse::<u64>().map_err(|_| {
+                    LabError::Invalid(format!("seed must be an unsigned 64-bit integer: {raw}"))
+                })?);
+            }
+            "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
+            other => {
+                return Err(LabError::Invalid(format!(
+                    "unknown run-v11-benchmarks flag {other}"
+                )))
+            }
+        }
+        index += 1;
+    }
+    let seed =
+        seed.ok_or_else(|| LabError::Invalid("run-v11-benchmarks requires --seed <u64>".into()))?;
+    let out_dir = out_dir
+        .ok_or_else(|| LabError::Invalid("run-v11-benchmarks requires --out-dir <dir>".into()))?;
+    let artifacts = write_v11_benchmark_artifacts(&out_dir, seed)?;
+    let mut summary = artifacts.summary_json();
+    summary.set("out_dir", Json::String(out_dir.display().to_string()));
+    println!("{}", summary.to_pretty_sorted_string());
+    if !artifacts.all_passed {
+        return Err(LabError::Invalid(
+            "v1.1 benchmark suite reported a failing benchmark".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn run_experiment_c_cli(args: &[String]) -> LabResult<()> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut prefix = "experiment_c".to_string();
+    let mut seed: u64 = 725;
+    let mut timeout_secs: u64 = 600;
+    let mut top_k: usize = EXPERIMENT_C_TOP_K;
+    let mut large_n: Option<u32> = Some(EXPERIMENT_C_LARGE_N);
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let mut value = || -> LabResult<String> {
+            index += 1;
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| LabError::Invalid(format!("{flag} requires a value")))
+        };
+        match flag {
+            "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
+            "--prefix" => prefix = value()?,
+            "--seed" => {
+                let raw = value()?;
+                seed = raw.parse::<u64>().map_err(|_| {
+                    LabError::Invalid(format!("seed must be an unsigned 64-bit integer: {raw}"))
+                })?;
+            }
+            "--top-k" => {
+                let raw = value()?;
+                top_k = raw
+                    .parse::<usize>()
+                    .map_err(|_| LabError::Invalid(format!("top-k must be an integer: {raw}")))?;
+            }
+            "--large-n" => {
+                let raw = value()?;
+                large_n = Some(raw.parse::<u32>().map_err(|_| {
+                    LabError::Invalid(format!("large-n must be an integer: {raw}"))
+                })?);
+            }
+            "--skip-large-scale" => large_n = None,
+            "--timeout-secs" => {
+                let raw = value()?;
+                timeout_secs = raw.parse::<u64>().map_err(|_| {
+                    LabError::Invalid(format!("timeout-secs must be an integer: {raw}"))
+                })?;
+            }
+            other => {
+                return Err(LabError::Invalid(format!(
+                    "unknown run-experiment-c flag {other}"
+                )))
+            }
+        }
+        index += 1;
+    }
+    let out_dir = out_dir
+        .ok_or_else(|| LabError::Invalid("run-experiment-c requires --out-dir <DIR>".into()))?;
+    if !(1..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(LabError::Invalid(format!(
+            "timeout-secs must be in 1..={MAX_TIMEOUT_SECS}"
+        )));
+    }
+    let mut config = ExperimentCConfig::full(seed);
+    config.top_k = top_k;
+    config.large_n = large_n;
+    let deadline = Deadline::from_duration(Duration::from_secs(timeout_secs));
+    let outcome = run_experiment_c(&config, &deadline)?;
+    let (artifacts, paths) = write_experiment_c_artifacts(&outcome, &out_dir, &prefix)?;
+    let raw = &outcome.raw;
+    let summary = Json::object(vec![
+        (
+            "schema",
+            Json::String("pm-parity-lab-experiment-c-summary".to_string()),
+        ),
+        (
+            "experiment",
+            raw.get("experiment").cloned().unwrap_or(Json::Null),
+        ),
+        (
+            "engine_version",
+            raw.get("engine_version").cloned().unwrap_or(Json::Null),
+        ),
+        ("seed", Json::String(seed.to_string())),
+        ("status", raw.get("status").cloned().unwrap_or(Json::Null)),
+        ("funnel", raw.get("funnel").cloned().unwrap_or(Json::Null)),
+        (
+            "canonical_sha256",
+            Json::String(artifacts.canonical_sha256.clone()),
+        ),
+        ("out_dir", Json::String(out_dir.display().to_string())),
+        (
+            "files",
+            Json::Array(
+                paths
+                    .iter()
+                    .map(|path| {
+                        Json::String(
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+            ),
+        ),
+    ]);
+    println!("{}", summary.to_pretty_sorted_string());
+    let funnel = raw.get("funnel").cloned().unwrap_or(Json::Null);
+    let count = |key: &str| -> Option<i64> { funnel.get(key).and_then(Json::as_i64) };
+    let unique_ok = count("candidates_unique").is_some_and(|value| value >= 500);
+    let top_k_ok = count("top_k_frozen").is_some_and(|value| value >= 2);
+    let holdout_ok = count("holdout_rows_evaluated").is_some_and(|value| value >= 12);
+    let large_ok = match config.large_n {
+        Some(_) => {
+            raw.get("large_scale")
+                .and_then(|section| section.get("evaluated"))
+                .and_then(Json::as_bool)
+                == Some(true)
+        }
+        None => true,
+    };
+    if !(unique_ok && top_k_ok && holdout_ok && large_ok) {
+        return Err(LabError::Invalid(
+            "Experiment C completed but its frozen funnel or large-scale check is incomplete"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn run_anti_cheat_cli(args: &[String]) -> LabResult<()> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut prefix = "r5_anti_cheat".to_string();
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let mut value = || -> LabResult<String> {
+            index += 1;
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| LabError::Invalid(format!("{flag} requires a value")))
+        };
+        match flag {
+            "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
+            "--prefix" => prefix = value()?,
+            other => {
+                return Err(LabError::Invalid(format!(
+                    "unknown run-anti-cheat flag {other}"
+                )))
+            }
+        }
+        index += 1;
+    }
+    let out_dir = out_dir
+        .ok_or_else(|| LabError::Invalid("run-anti-cheat requires --out-dir <DIR>".into()))?;
+    let deadline = Deadline::from_duration(Duration::from_secs(MAX_TIMEOUT_SECS));
+    let report = run_anti_cheat_suite(&deadline)?;
+    let (artifacts, paths) = write_anti_cheat_artifacts(&report, &out_dir, &prefix)?;
+    let raw = &report.raw;
+    let summary = Json::object(vec![
+        (
+            "schema",
+            Json::String("pm-parity-lab-anti-cheat-summary".to_string()),
+        ),
+        (
+            "suite_version",
+            raw.get("suite_version").cloned().unwrap_or(Json::Null),
+        ),
+        (
+            "fixtures",
+            raw.get("fixtures").cloned().unwrap_or(Json::Null),
+        ),
+        (
+            "detected",
+            raw.get("detected").cloned().unwrap_or(Json::Null),
+        ),
+        (
+            "detection_rate_ppm",
+            raw.get("detection_rate_ppm").cloned().unwrap_or(Json::Null),
+        ),
+        (
+            "false_pass_count",
+            raw.get("false_pass_count").cloned().unwrap_or(Json::Null),
+        ),
+        (
+            "false_pass_rate_ppm",
+            raw.get("false_pass_rate_ppm")
+                .cloned()
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "injected_positive_signal",
+            raw.get("injected_positive_signal")
+                .cloned()
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "canonical_sha256",
+            Json::String(artifacts.canonical_sha256.clone()),
+        ),
+        ("out_dir", Json::String(out_dir.display().to_string())),
+        (
+            "files",
+            Json::Array(
+                paths
+                    .iter()
+                    .map(|path| {
+                        Json::String(
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+            ),
+        ),
+    ]);
+    println!("{}", summary.to_pretty_sorted_string());
+    let all_detected = raw
+        .get("all_detected")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let zero_false_pass = raw
+        .get("zero_false_pass")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    if !all_detected || !zero_false_pass {
+        return Err(LabError::Invalid(
+            "anti-cheat calibration suite failed its 100% detection / 0% false-pass contract"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn run() -> LabResult<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -753,6 +1057,9 @@ fn run() -> LabResult<()> {
         "bench" => return run_bench(&args[1..]),
         "run-loop" => return run_loop_cli(&args[1..]),
         "run-experiment-b" => return run_experiment_b_cli(&args[1..]),
+        "run-v11-benchmarks" => return run_v11_benchmarks_cli(&args[1..]),
+        "run-experiment-c" => return run_experiment_c_cli(&args[1..]),
+        "run-anti-cheat" => return run_anti_cheat_cli(&args[1..]),
         "run" => {
             let options = parse_options(&args[1..])?;
             if options.batch_dir.is_some() {

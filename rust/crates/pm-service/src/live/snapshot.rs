@@ -13,6 +13,8 @@ pub(super) struct Window {
     pub started: f64,
     pub seconds: f64,
     pub public: bool,
+    pub tasks_summary: bool,
+    pub leaderboards: bool,
     pub viewer_member: Option<String>,
     pub admin: bool,
 }
@@ -28,6 +30,8 @@ pub(super) fn project<R, S: SystemRepository>(
         started,
         seconds,
         public,
+        tasks_summary,
+        leaderboards,
         viewer_member,
         admin,
     } = window;
@@ -76,6 +80,7 @@ pub(super) fn project<R, S: SystemRepository>(
         &raw.contributions,
         &online_members,
         &svc.tiers.tier_overrides,
+        leaderboards,
     )?;
     let (mode, backend, stale) = raw.capacity.settings(
         &runtime.verifier_mode,
@@ -211,7 +216,7 @@ pub(super) fn project<R, S: SystemRepository>(
         verifiers["build_details"] = json!(raw.capacity.build_details);
     }
     let outcomes = json!({
-        "tasks_total":tasks.len(),"tasks_merged":raw.totals.tasks_merged,
+        "tasks_total":raw.tasks.len(),"tasks_merged":raw.totals.tasks_merged,
         "tasks_active":raw.tasks.iter().filter(|t|t.status=="ACTIVE").count(),
         "tasks_preflight_passed":raw.tasks.iter().filter(|t|t.status=="PREFLIGHT_PASSED").count(),
         "tasks_failed":raw.tasks.iter().filter(|t|t.status.ends_with("FAILED")).count(),
@@ -333,33 +338,40 @@ pub(super) fn project<R, S: SystemRepository>(
         },
         "verifiers":verifiers,
     });
-    let mut leaderboards = report.leaderboards;
-    if public {
-        // 公开榜单契约（#482）：公开投影不暴露成员 worker 标识——移除原始
-        // worker_id，保留成员归属、在线/可升级状态与统计；私有视图仍列操作标识。
-        let redacted: Vec<Value> = workers
-            .into_iter()
-            .map(|mut row| {
-                if let Some(obj) = row.as_object_mut() {
-                    obj.remove("worker_id");
-                }
-                row
-            })
-            .collect();
-        leaderboards["verifiers"] = json!(redacted);
-    } else {
-        leaderboards["verifiers"] = json!(workers);
-    }
-    Ok(json!({
+    let mut payload = json!({
         "model_tiers_summary":svc.tier_summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
-        "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts, "tasks_summary":tasks,
+        "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts,
         "tokens":report.tokens,
-        "leaderboards":leaderboards,
         "recent_activity":{
             "recent_verifications":recent,"recent_completions":completions,
             "recent_notes":if public {json!([])} else {json!(raw.recent_notes)},"recent_notes_count":raw.usage.notes_count,
         },
-    }))
+    });
+    if tasks_summary {
+        payload["tasks_summary"] = Value::Array(tasks);
+    }
+    if leaderboards {
+        let mut leaderboards = report.leaderboards;
+        if public {
+            // 公开榜单契约（#482）：公开投影不暴露成员 worker 标识——移除原始
+            // worker_id，保留成员归属、在线/可升级状态与统计；私有视图仍列操作标识。
+            let redacted: Vec<Value> = workers
+                .into_iter()
+                .map(|mut row| {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.remove("worker_id");
+                    }
+                    row
+                })
+                .collect();
+            leaderboards["verifiers"] = json!(redacted);
+        } else {
+            leaderboards["verifiers"] = json!(workers);
+        }
+
+        payload["leaderboards"] = leaderboards;
+    }
+    Ok(payload)
 }
 
 fn older_version(worker: &str, host: &str) -> bool {

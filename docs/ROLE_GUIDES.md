@@ -143,6 +143,15 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
   - 其他拒绝码包括 `missing_*` / `invalid_*`、`duplicate_active_family_id`、`digests_not_separated`、`parity_blind_candidate`、`local_path_in_candidate` 与解析失败时的 `candidate_parsed: false`。
   - 该工具**只读校验**：不写库、不自动晋升、不导入模块；`promoted: true` 只表示候选在报告的 `tier` 下通过门禁（R2 隔离输入会标为 `R2_open_or_unproved_conjecture`，不等于已证明）。未核验预印本、失败总账与任何参考条目都不得当作 Lean 公理。
 
+### 成功证明案例与特攻工具挖掘（`search_success_cases`）
+
+当一条路线卡在某个解析障碍（例如大位移反射奇偶、短移位次弧联合峰值、Harman 双线性/三线性筛常数）时，可先用只读工具 `search_success_cases` 在成功证明语料（`pm-success-miner` 索引的 4,350+ `theorem`/`lemma` 案例）中查找可迁移的技法先例。该工具属于 `PROVER_TOOLS`，Prover / Planner / Admin 均可见可调用，Researcher 复用 Prover 权限因此同样可用，实例凭据也可调用；受限研究会话与移交会话不暴露。它不写任务、租约、失败记录或工具包，也不访问网络。
+
+- 典型调用：`search_success_cases(query="vaughan bilinear", techniques=["vaughan_decomp", "large_sieve"], exclude_grh=true, target_profile="strong_goldbach_reflected_parity", limit=10, offset=0)`。
+- 参数：`query`（可选关键词，全部词都须命中声明名、限定名、命名空间、文件路径、签名摘录、技法、角色或 imports）；`techniques`（可选技法数组，须同时具备全部列出技法）；`exclude_grh`（默认 `false`；设为 `true` 时**只返回无条件案例**，`assumes_grh`/`assumes_rh`/`assumes_eh` 必为 `false`，凡签名中出现 GRH/RH/EH 的案例一律排除）；`proof_role`（9 类角色之一）；`target_profile`（`strong_goldbach_reflected_parity` / `blue_linnik_short_shift_minor_arc` / `harman_bilinear_sieve_improvement`，给出后只保留命中画像技法的案例并按画像分数排序）；`limit`（默认 10，上限 50）；`offset`。
+- 返回内容包括 `index_source`（`builtin_fixture` 或 `env:PM_SUCCESS_CORPUS_INDEX`）、`index_sha256`、`corpus` / `assumptions` 统计、`filters` 回显、`total_matches` / `returned` / `next_offset`，以及 `cases`：每条含相对 `file_path`、`corpus_source`、`namespace`、`qualified_name`、`decl_name`、`line_no`、`signature_excerpt`、`imports`、`unconditional` 与三个假设标记、`techniques`、`proof_role`、`rank`、`score`、`matched_techniques`、`matched_query_terms`。`score` 只是排序启发式（技法覆盖 × 无条件兼容性 × 跨题共现显著度），不是证明质量或真值分。
+- 使用红线：返回的案例只是**技法迁移线索**，不是证明权威、不是可导入模块、更不是 Lean 公理；不能把案例中的结论直接当作本题前提，必须回到目标题中在 Lean 内核下重新形式化与验证。无 GRH 目标请始终传 `exclude_grh=true`，并注意 `exclude_grh=false` 时条件案例的 `unconditional_compatibility` 低于无条件案例。内置精选夹具只在未配置 `PM_SUCCESS_CORPUS_INDEX` 时提供小样本演示（响应的 `using_builtin_fixture=true` 与 `hint` 会明确提示）；Host 管理员可离线运行 `pm-success-miner index` 生成全量索引并通过 `PM_SUCCESS_CORPUS_INDEX` 加载。离线挖掘（迁移缺口 `reusable_components` / `missing_bridge_lemmas` / `R0`-`R1`-`R2` 与特攻工具提案表）用 `pm-success-miner mine`，详见 [research/SUCCESS_CASE_MINER.md](research/SUCCESS_CASE_MINER.md)。
+
 ### 查看团队贡献
 
 成员可在控制台、`GET /api/leaderboard` 或 `proofmesh-client leaderboard --url "$BASE"` 查看成果分、最后活动前的服务端会话时长及自报 Token；Planner 还可调用 MCP 的 `get_leaderboard`。验证叶子按难度计分，有产出的拆分按已验证后代计分。活跃时间和自报 Token 的投入分分别封顶 6 和 4 分。

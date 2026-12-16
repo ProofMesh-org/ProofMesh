@@ -79,13 +79,21 @@ Host 以 `goldbach_host_priority_rotation` 单独保存上一次轮转的任务 
 
 ## 周期增量缺口发现与健康指标（#726）
 
-`goldbach_sync::scan` 提供周期增量缺口发现，补足按需单轮命令与两段对账：每个 tick 只读一次上游 `catalogue-status` 清单（不做逐条详情拉取，遵守站点限流契约），把 `gaps` 数组与本地任务对照，将「发现缺失清单 + 健康快照」写入 `runtime_settings` 的 `goldbach_sync_health`。扫描对业务行只读；建任务仍走经过认证的选择性补缺（`goldbach_sync::import`），本模块只让发现可见、可分级，为那条路径提供有界、可查询的选题依据。目录清单的 gaps 行只保证 `id` 与 `proved`（`statement_sha256` 可选作漂移信号），因此本模块不创建任务，也不依赖逐条详情。
+`goldbach_sync::scan` 提供周期增量缺口发现，补足按需单轮命令与两段对账：每个获准扫描的 tick 只读一次上游 `catalogue-status` 清单（不做逐条详情拉取，遵守站点限流契约），把 `gaps` 数组与本地任务对照，将「发现缺失清单 + 健康快照」写入 `runtime_settings` 的 `goldbach_sync_health`。扫描对业务行只读；建任务仍走经过认证的选择性补缺（`goldbach_sync::import`），本模块只让发现可见、可分级，为那条路径提供有界、可查询的选题依据。目录清单的 gaps 行只保证 `id` 与 `proved`（`statement_sha256` 可选作漂移信号），因此本模块不创建任务，也不依赖逐条详情。
 
-快照文档记录最近成功扫描时间、上游 `catalogue_revision`、主站开放缺口数、本地已导入数、缺失数、候选数（命中暂存允许清单者）、被跳过的畸形行数，以及发现清单（含 `first_seen_at`/`last_seen_at`，上限 2000 条，超出时 `truncated` 置位、总数仍如实记录）。失败扫描只写 `last_error` 与 `retry_after`，不移动最近成功计数。未知文档版本被拒绝而不是合并。
+快照文档记录最近成功扫描时间、上游 `catalogue_revision`、主站开放缺口数、本地已导入数、缺失数、候选数（命中暂存允许清单者）、被跳过的畸形行数，以及发现清单（含 `first_seen_at`/`last_seen_at`，上限 2000 条，超出时 `truncated` 置位、总数仍如实记录）。失败扫描保留最近成功计数，并记录 `last_error` 与 `retry_after`。未知文档版本被拒绝而不是合并。
+
+同一 schema 的各副本每轮先读取共享快照。只有达到 `next_scan_at` 和 `retry_after` 两个时间点且按版本成功抢占的副本才读取上游。存储不可用时跳过本轮。抢占期间 `next_scan_at` 至少覆盖 CLI 的 120 秒超时，完成后按本轮起点和配置间隔计算。结果按抢占版本写回，迟到的成功不能清除新限流，迟到的 429 只能延长仍有效的退避。
 
 后台 loop 由 `PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS`（60–86400 秒，opt-in）启用，需要 `PROOFMESH_RUST_GOLDBACH_CLI` 指向可信 CLI 的绝对路径，站点用 `GOLDBACH_SITE`（默认 `https://www.goldbach.tech`）。`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW` 是逗号分隔的题号前缀允许清单：命中的题目标为 `candidate` 暂存候选，其余保持 `observe` 只读观察；允许清单为空时全部只读观察。该 loop 是 Unix Host 适配器（可信 CLI 读取器是 Unix 组件），非 Unix 平台设置间隔时告警并不启动。loop 不推进两段对账水位，与旧调度器职责不同；但切换发现到 loop 前仍应遵守「不得同时启动新旧写入者」的纪律，避免上游配额双份消耗。
 
-读端点 `GET /api/goldbach/sync-health`（路由组 `sync-health`，任意认证角色可读，verifier 受限）返回快照、最近 24 小时新增/停派计数与快照年龄，从不访问上游。loop 每 tick 写一条 `sync.scan.done` checkpoint 事件（成功或失败均写）。
+读端点 `GET /api/goldbach/sync-health`（路由组 `sync-health`，任意认证角色可读，verifier 受限）返回快照、最近 24 小时新增/停派计数与快照年龄，从不访问上游。每次实际扫描结束写一条 `sync.scan.done` checkpoint 事件，等待共享时间窗时记录 `sync.scan.deferred`。
+
+### 全量快照自动补题（#726 片 4）
+
+主站 `research/gaps.json` 的只读快照带有完整公开契约（`id`/`module`/`statement`/`imports`）与选题信号（`program`/`track`/`points_base`），不必逐题拉详情。设置 `PROOFMESH_RUST_GOLDBACH_GAPS_FILE`（绝对路径）与 `PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS`（60–86400 秒，opt-in）后 Host 启动平台中性的补题 loop；`PROOFMESH_RUST_GOLDBACH_GAPS_REVISION` 可把主站 commit SHA 写进健康快照的 `catalogue_revision`。每 tick 先以该快照刷新健康快照（`gaps.json` 列出的条目按开放 gap 对待），再在运行时开关 `goldbach_auto_import_enabled`（`runtime_settings`，`{"enabled": true}`，默认关）打开时按选择器补题。
+
+选择器环境变量：`PROOFMESH_RUST_GOLDBACH_IMPORT_PROGRAMS`、`PROOFMESH_RUST_GOLDBACH_IMPORT_TRACKS`（逗号分隔，命中任一即通过对应维度）、`PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS`（`points_base` 下限）、`PROOFMESH_RUST_GOLDBACH_IMPORT_MAX`（每 tick 上限，1–200，默认 25，硬上限 200）。三者都没配时**不导入任何题**（fail closed），只刷新健康。导入走共享的公开契约校验与 `goldbach_import` 暂存（`GOLDBACH_STANDBY`、`dispatch_enabled=0`、根节点、`goldbach_created` 笔记），已有同 id 任务直接跳过、不改动；同批按 `points_base` 降序取前 `MAX` 条。上一轮结果写在 `runtime_settings.goldbach_auto_import_state`（`last_run_at`/`created`/`eligible`/`skipped_existing`/`skipped_invalid`/`capped`/`last_error`），读端点把它放在 `auto_import` 并补充 `sync_lag_minutes`（扫描距今分钟数，未扫描过为 `null`）与 `coverage_ratio`（`imported_gaps / open_gaps`，开放题为 0 时为 `null`）。该 loop 不推进两段对账水位，也不退役/刷新已导入题的上游状态（另走既有全量/优先对账入口）。
 
 在隔离 PG16 复验：
 

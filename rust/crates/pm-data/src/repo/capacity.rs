@@ -66,24 +66,30 @@ const BUILD_DETAILS: &str = "WITH latest AS (
     ) SELECT b.module,b.status,b.attempts,b.diagnostic,b.assigned_worker,coalesce(w.n,0) AS waiting_jobs
     FROM latest b LEFT JOIN waiting w USING(build_key) ORDER BY b.updated_at DESC,b.build_key";
 
+pub(super) async fn host(db: &mut PgConnection) -> Result<Option<PoolHostRecord>, DataError> {
+    let row = sqlx::query_as(
+        "SELECT mode,backend,worker_stale_seconds FROM verifier_host WHERE singleton=1",
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(
+        row.map(|(mode, backend, worker_stale_seconds)| PoolHostRecord {
+            mode,
+            backend,
+            worker_stale_seconds,
+        }),
+    )
+}
+
 pub(super) async fn fetch(
     db: &mut PgConnection,
     now: f64,
     private: bool,
 ) -> Result<LiveCapacityRaw, DataError> {
-    let mut raw = LiveCapacityRaw::default();
-    if let Some((mode, backend, worker_stale_seconds)) = sqlx::query_as(
-        "SELECT mode,backend,worker_stale_seconds FROM verifier_host WHERE singleton=1",
-    )
-    .fetch_optional(&mut *db)
-    .await?
-    {
-        raw.host = Some(PoolHostRecord {
-            mode,
-            backend,
-            worker_stale_seconds,
-        });
-    }
+    let mut raw = LiveCapacityRaw {
+        host: host(db).await?,
+        ..Default::default()
+    };
     for row in sqlx::query(WORKERS)
         .bind(now)
         .bind(private)

@@ -271,6 +271,15 @@ mod tests {
             goldbach_cli: None,
             goldbach_site: "https://www.goldbach.tech".to_string(),
             goldbach_sync_staging_allow: Vec::new(),
+            goldbach_gaps_file: None,
+            goldbach_gaps_revision: None,
+            goldbach_auto_import_interval: None,
+            goldbach_auto_import_policy: pm_data::goldbach_sync::autofill::ImportPolicy {
+                programs: Vec::new(),
+                tracks: Vec::new(),
+                min_points_base: 0.,
+                max_per_tick: 25,
+            },
             queue_poll_interval: Duration::from_secs(1),
             background_tasks: false,
             worker_stale_window: Duration::from_secs(90),
@@ -413,6 +422,10 @@ mod tests {
         );
         let anon = AuthContext::default();
         let member = prover_auth();
+        let full = pm_service::live::LiveSections::Dashboard {
+            tasks_summary: true,
+            leaderboards: true,
+        };
         for (auth, now, public, expected) in [
             (&anon, 100., true, 100.),
             (&member, 101., false, 101.),
@@ -420,13 +433,26 @@ mod tests {
             (&anon, 103., true, 100.),
         ] {
             let live = service
-                .cluster_live(auth, now, public, None, 90.)
+                .cluster_live(auth, now, public, None, 90., full)
                 .await
                 .unwrap();
             assert_eq!(live.payload["runtime"]["server_time"], expected);
         }
+        let online = service
+            .cluster_live(
+                &anon,
+                104.,
+                true,
+                None,
+                90.,
+                pm_service::live::LiveSections::Online,
+            )
+            .await
+            .unwrap();
+        assert!(online.payload.get("runtime").is_none());
+        assert!(online.payload.get("online").is_some());
         assert!(service
-            .cluster_live(&anon, 104., false, None, 90.)
+            .cluster_live(&anon, 104., false, None, 90., full)
             .await
             .is_err());
     }
@@ -1767,7 +1793,6 @@ mod tests {
         let handle = spawn_reclaimer_loop(
             repo.clone(),
             Duration::from_millis(20),
-            None,
             telemetry.clone(),
             shutdown_rx,
         );
@@ -1816,17 +1841,25 @@ mod tests {
                     .to_str()
                     .unwrap()
                     .to_owned();
-                let encoding = if token == "Bearer pmx_scoped" {
-                    "gzip"
-                } else {
-                    "identity"
-                };
-                assert_eq!(req.headers()[header::ACCEPT_ENCODING], encoding);
+                if token == "Bearer pmx_replay" {
+                    assert_eq!(req.headers()[header::ACCEPT_ENCODING], "gzip");
+                    return Response::new(req.into_body());
+                }
+                assert_eq!(req.headers()[header::ACCEPT_ENCODING], "identity");
                 let bytes = req.into_body().collect().await.unwrap().to_bytes();
                 let rpc: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(rpc["method"], "tools/list");
-                let schema = json!({"type": "object", "required": ["work_id"]});
-                let tool = |name| json!({"name": name, "inputSchema": schema});
+                if token == "Bearer pmx_denied" {
+                    return Response::new(Body::from(
+                        r#"{"jsonrpc":"2.0","id":"catalog","error":{"code":-32003,"message":"denied"}}"#,
+                    ));
+                }
+                let tool = |name| {
+                    json!({
+                        "name": name, "description": " ",
+                        "inputSchema": {"type": "object", "required": ["work_id"]}
+                    })
+                };
                 let tools = match token.as_str() {
                     "Bearer pmx_scoped" => {
                         vec![tool("list_exploration"), tool("publish_exploration")]
@@ -1842,20 +1875,37 @@ mod tests {
                             tool("resolve_exploration"),
                         ],
                         2 => vec![
-                            tool("claim_next_exploration"),
-                            tool("delegate_exploration"),
+                            // A newer host's complete schema must survive enrichment.
+                            json!({"name":"claim_next_exploration", "description":"Lease by work ID.",
+                                "inputSchema":{"type":"object","properties":{"work_id":{"type":"integer"}},
+                                               "required":["work_id"]}}),
+                            json!({"name":"delegate_exploration","inputSchema":{
+                                "type":"object","properties":{"directions":{"type":"array"}},
+                                "required":["directions"]}}),
+                            json!({"name":"submit_exploration_candidate","inputSchema":{
+                            "type":"object","required":["child_specs"],"properties":{
+                                "child_specs":{"type":"array","items":{"type":"object","properties":{
+                                    "depends_on":{"type":"array","items":{}}
+                                }}}
+                            }}}),
                             tool("upstream_only"),
                         ],
                         _ => return Response::builder().status(503).body(Body::empty()).unwrap(),
                     },
                     _ => panic!("unexpected upstream credential"),
                 };
-                Response::new(Body::from(
-                    json!({
-                        "jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": tools},
-                    })
-                    .to_string(),
-                ))
+                let body = json!({
+                    "jsonrpc": "2.0", "id": rpc["id"],
+                    "result": {"tools": tools, "_meta": {"revision": 3}},
+                })
+                .to_string();
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_ENCODING, "identity")
+                    .header(header::CONTENT_LENGTH, body.len())
+                    .header(header::ETAG, "upstream")
+                    .body(Body::from(body))
+                    .unwrap()
             }
         }
 
@@ -1923,11 +1973,34 @@ mod tests {
                     r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
                 ))
                 .unwrap();
-            let (status, _, body) = call(app, request).await;
+            let (status, headers, body) = call(app, request).await;
             assert_eq!(status, StatusCode::OK);
             let reply: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(reply["id"], "catalog");
-            reply["result"]["tools"].as_array().unwrap().clone()
+            if token == "pmx_scoped" {
+                assert_eq!(reply["result"]["_meta"]["revision"], 3);
+                assert!(!headers.contains_key(header::ETAG));
+                if let Some(len) = headers.get(header::CONTENT_LENGTH) {
+                    assert_eq!(len, body.len().to_string().as_str());
+                }
+            }
+            let tools = reply["result"]["tools"].as_array().unwrap();
+            for tool in tools {
+                assert!(
+                    tool["description"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "{tool}"
+                );
+                let input = &tool["inputSchema"];
+                for key in input["required"].as_array().unwrap() {
+                    assert!(
+                        input["properties"].get(key.as_str().unwrap()).is_some(),
+                        "{tool}"
+                    );
+                }
+            }
+            tools.clone()
         };
         let find =
             |tools: Vec<Value>, name: &str| tools.into_iter().find(|tool| tool["name"] == name);
@@ -1948,7 +2021,19 @@ mod tests {
             find(planner.clone(), "claim_next_exploration").unwrap()["inputSchema"]["required"],
             json!(["work_id"]),
         );
-        assert!(find(planner.clone(), "delegate_exploration").is_some());
+        assert_eq!(
+            find(planner.clone(), "claim_next_exploration").unwrap()["description"],
+            "Lease by work ID."
+        );
+        let delegate = find(planner.clone(), "delegate_exploration").unwrap();
+        assert_eq!(
+            delegate["inputSchema"]["properties"]["directions"]["items"]["type"],
+            "string"
+        );
+        let candidate = find(planner.clone(), "submit_exploration_candidate").unwrap();
+        let child = &candidate["inputSchema"]["properties"]["child_specs"]["items"];
+        assert_eq!(child["properties"]["depends_on"]["items"]["type"], "string");
+        assert_eq!(child["required"], json!(["node_id", "statement"]));
         assert!(find(planner, "upstream_only").is_none());
         let prover = list(app.clone(), "prover-key").await;
         assert!(find(prover.clone(), "claim_next_exploration").is_some());
@@ -1956,7 +2041,50 @@ mod tests {
 
         let scoped = list(app.clone(), "pmx_scoped").await;
         assert_eq!(scoped.len(), 2);
-        assert!(find(scoped, "list_exploration").is_some());
+        assert_eq!(
+            find(scoped.clone(), "list_exploration").unwrap()["inputSchema"]["required"],
+            json!(["work_id"])
+        );
+        let publish = find(scoped, "publish_exploration").unwrap();
+        assert_eq!(
+            publish["inputSchema"]["properties"]["category"]["enum"],
+            json!(["handoff"])
+        );
+        assert!(publish["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("category")));
+        // Scope authentication remains upstream. Only the discovery reply
+        // may be rewritten, never a tool call, error or non-JSON body.
+        for (token, raw) in [
+            (
+                "pmx_replay",
+                r#"{ "jsonrpc":"2.0", "id":1, "method":"tools/call" }"#,
+            ),
+            ("pmx_replay", "invalid JSON"),
+            (
+                "pmx_denied",
+                r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
+            ),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::from(raw))
+                .unwrap();
+            let (status, _, body) = call(app.clone(), request).await;
+            assert_eq!(status, StatusCode::OK);
+            if token == "pmx_denied" {
+                let denied: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(denied["error"]["code"], -32003);
+                assert!(denied.get("result").is_none());
+            } else {
+                assert_eq!(body, raw.as_bytes());
+            }
+        }
         let instance = list(app.clone(), "pm_inst_fixture").await;
         assert!(find(instance.clone(), "claim_node").is_some());
         assert!(find(instance, "claim_next_exploration").is_none());
@@ -3094,5 +3222,258 @@ mod tests {
             admin_payload["ledger_snapshot_sha256"],
             "f76f4d8c61116db5c91908e96638cf31bb3052b11461dcf8a200a432b492342c"
         );
+    }
+
+    #[tokio::test]
+    async fn host_mcp_success_case_search_chain_loads_env_index_and_masks_grh() {
+        use pm_data::MockNodeWriteRepo;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{build_router, AppState, McpControlService};
+        use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::mcp::{SuccessCaseCorpus, SUCCESS_CASE_INDEX_ENV};
+        use pm_service::McpService;
+        use serde_json::{json, Value};
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            ..Default::default()
+        };
+        for (key, member, role) in [
+            ("tok-ada", "Ada", "prover"),
+            ("tok-plan", "PlanA", "planner"),
+            ("tok-admin", "Ops", "admin"),
+        ] {
+            cfg.members.insert(
+                key.to_string(),
+                StaticMember {
+                    member_id: member.to_string(),
+                    roles: vec![role.to_string()],
+                },
+            );
+        }
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        let auth_svc = Arc::new(AuthService::new(auth_repo, cfg));
+
+        // Point PM_SUCCESS_CORPUS_INDEX at a fixture index, then build the MCP config
+        // through the production wiring path (`load_mcp_config` -> McpConfig::default()).
+        let path = std::env::temp_dir().join(format!(
+            "pm-success-host-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, SuccessCaseCorpus::builtin_index_json()).expect("write env index");
+        std::env::set_var(SUCCESS_CASE_INDEX_ENV, &path);
+        let mut deployment = HostConfig::from_lookup(lookup(&[(
+            "PROOFMESH_DATABASE_URL",
+            "postgresql:///proofmesh",
+        )]))
+        .expect("deployment configuration");
+        deployment.fallback_upstream = None;
+        let mcp_config = load_mcp_config(&deployment).expect("mcp config");
+        std::env::remove_var(SUCCESS_CASE_INDEX_ENV);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            mcp_config.success_cases.source,
+            format!("env:{SUCCESS_CASE_INDEX_ENV}")
+        );
+        assert!(mcp_config.success_cases.warning.is_none());
+
+        let mcp_svc = Arc::new(McpService::new(MockNodeWriteRepo::new(), mcp_config));
+        let operator_settings = Arc::new(pm_service::AdminSettingsService::new(
+            MockPlannerRepo::new(),
+            true,
+        ));
+        let host_mcp: Arc<dyn McpControlService> =
+            Arc::new(HostMcpService::new(auth_svc, mcp_svc, operator_settings));
+        let read_service: Arc<dyn ReadService> = mock_registry_service(
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        );
+        let app = build_router(
+            AppState::new(read_service)
+                .with_mcp_service(Some(host_mcp))
+                .with_routes(RouteGroup::ALL.into_iter().collect()),
+        );
+
+        let tool_call = |name: &'static str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            })
+        };
+        let parse_tool = |reply: &Value| -> Value {
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool content text");
+            serde_json::from_str(text).expect("tool JSON payload")
+        };
+
+        // 1. Every authenticated non-verifier role sees the new tool and its full schema.
+        for token in ["tok-ada", "tok-plan", "tok-admin"] {
+            let list = mcp_call(
+                &app,
+                token,
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            )
+            .await;
+            let tools = list["result"]["tools"].as_array().unwrap();
+            let search = tools
+                .iter()
+                .find(|tool| tool["name"] == "search_success_cases")
+                .unwrap_or_else(|| panic!("{token} must see search_success_cases"));
+            for key in [
+                "query",
+                "techniques",
+                "exclude_grh",
+                "proof_role",
+                "target_profile",
+                "limit",
+                "offset",
+            ] {
+                assert!(
+                    search["inputSchema"]["properties"].get(key).is_some(),
+                    "search_success_cases schema missing {key}"
+                );
+            }
+            assert_eq!(search["inputSchema"]["properties"]["limit"]["maximum"], 50);
+            assert_eq!(search["inputSchema"]["required"], json!([]));
+        }
+        let planner_list = mcp_call(
+            &app,
+            "tok-plan",
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        )
+        .await;
+        assert!(planner_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "validate_parity_promotion"));
+
+        // 2. Prover call through POST /mcp: technique filter + exclude_grh=true zero leakage.
+        let masked = mcp_call(
+            &app,
+            "tok-ada",
+            &tool_call(
+                "search_success_cases",
+                json!({"techniques": ["selberg_sieve"], "exclude_grh": true, "limit": 50}),
+            ),
+        )
+        .await;
+        assert_eq!(masked["result"]["isError"], false, "{masked}");
+        let payload = parse_tool(&masked);
+        assert_eq!(
+            payload["index_source"],
+            format!("env:{SUCCESS_CASE_INDEX_ENV}")
+        );
+        assert_eq!(payload["using_builtin_fixture"], false);
+        assert_eq!(payload["corpus"]["files_indexed"], 10);
+        assert_eq!(payload["total_matches"], 3);
+        for case in payload["cases"].as_array().unwrap() {
+            assert_eq!(case["unconditional"], true);
+            assert_eq!(case["assumes_grh"], false);
+            assert_eq!(case["assumes_rh"], false);
+            assert_eq!(case["assumes_eh"], false);
+            assert!(!case["decl_name"]
+                .as_str()
+                .unwrap()
+                .contains("elliott_halberstam"));
+        }
+        // Without the filter the EH-conditional Selberg case is visible.
+        let unmasked = mcp_call(
+            &app,
+            "tok-ada",
+            &tool_call(
+                "search_success_cases",
+                json!({"techniques": ["selberg_sieve"], "limit": 50}),
+            ),
+        )
+        .await;
+        let unmasked_payload = parse_tool(&unmasked);
+        assert_eq!(unmasked_payload["total_matches"], 4);
+        assert!(unmasked_payload["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|case| case["assumes_eh"] == true && case["unconditional"] == false));
+
+        // 3. Target-profile ranking + query + exclude_grh through the planner token:
+        //    GRH/RH-only Major-arc precedents must not leak.
+        let conditional = mcp_call(
+            &app,
+            "tok-plan",
+            &tool_call(
+                "search_success_cases",
+                json!({
+                    "query": "siegel major arc",
+                    "target_profile": "strong_goldbach_reflected_parity",
+                    "limit": 50
+                }),
+            ),
+        )
+        .await;
+        let conditional_payload = parse_tool(&conditional);
+        assert!(conditional_payload["total_matches"].as_u64().unwrap() >= 2);
+        let masked_major = mcp_call(
+            &app,
+            "tok-plan",
+            &tool_call(
+                "search_success_cases",
+                json!({
+                    "query": "siegel major arc",
+                    "target_profile": "strong_goldbach_reflected_parity",
+                    "exclude_grh": true,
+                    "limit": 50
+                }),
+            ),
+        )
+        .await;
+        let masked_major_payload = parse_tool(&masked_major);
+        assert_eq!(masked_major_payload["total_matches"], 0);
+        assert_eq!(masked_major_payload["cases"], json!([]));
+
+        // 4. Admin token: ranked profiles keep only unconditional cases when masked.
+        let ranked = mcp_call(
+            &app,
+            "tok-admin",
+            &tool_call(
+                "search_success_cases",
+                json!({
+                    "target_profile": "strong_goldbach_reflected_parity",
+                    "exclude_grh": true,
+                    "limit": 50
+                }),
+            ),
+        )
+        .await;
+        let ranked_payload = parse_tool(&ranked);
+        assert_eq!(ranked_payload["total_matches"], 13);
+        let cases = ranked_payload["cases"].as_array().unwrap();
+        assert_eq!(cases[0]["decl_name"], "vaughan_bilinear_large_sieve_energy");
+        for case in cases {
+            assert_eq!(case["unconditional"], true);
+            assert_eq!(case["assumes_grh"], false);
+            assert_eq!(case["assumes_rh"], false);
+            assert_eq!(case["assumes_eh"], false);
+        }
+
+        // 5. Invalid technique names are tool errors over the full chain.
+        let bad = mcp_call(
+            &app,
+            "tok-ada",
+            &tool_call("search_success_cases", json!({"techniques": ["nope"]})),
+        )
+        .await;
+        assert_eq!(bad["result"]["isError"], true);
     }
 }

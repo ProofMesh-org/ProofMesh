@@ -206,7 +206,7 @@ pub struct RepresentationRecord {
     pub log_power: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingTheorem {
     pub id: String,
     pub statement: String,
@@ -808,6 +808,840 @@ pub fn representation_graph_json() -> Json {
     ])
 }
 
+// ---------------------------------------------------------------------------
+// Engine v1.2 (#725 Round 5): CEGIS high-priority six-representation pairing.
+// ---------------------------------------------------------------------------
+
+/// Number of unordered pairs of the six representations: C(6, 2) = 15.
+pub const CEGIS_REPRESENTATION_PAIR_COUNT: usize = 15;
+/// Control dimensions that act as individual size controls.
+pub const INDIVIDUAL_SIZE_CONTROLS: [ControlDimension; 3] = [
+    ControlDimension::MaxEntrySize,
+    ControlDimension::SupportSparsity,
+    ControlDimension::L2Energy,
+];
+/// Control dimensions that act as total-multiplicity / spectral-gap controls.
+pub const AGGREGATE_CONTROLS: [ControlDimension; 2] = [
+    ControlDimension::TotalMultiplicity,
+    ControlDimension::DispersionOffDiag,
+];
+/// Cross pairs (individual size control, aggregate control).  A pair is
+/// complementary exactly when the two representations have disjoint control
+/// sets and one supplies a dimension from the first list while the other
+/// supplies a dimension from the second list.
+pub const COMPLEMENTARY_CONTROL_RULES: [(ControlDimension, ControlDimension); 6] = [
+    (
+        ControlDimension::MaxEntrySize,
+        ControlDimension::TotalMultiplicity,
+    ),
+    (
+        ControlDimension::MaxEntrySize,
+        ControlDimension::DispersionOffDiag,
+    ),
+    (
+        ControlDimension::SupportSparsity,
+        ControlDimension::TotalMultiplicity,
+    ),
+    (
+        ControlDimension::SupportSparsity,
+        ControlDimension::DispersionOffDiag,
+    ),
+    (
+        ControlDimension::L2Energy,
+        ControlDimension::TotalMultiplicity,
+    ),
+    (
+        ControlDimension::L2Energy,
+        ControlDimension::DispersionOffDiag,
+    ),
+];
+/// The exact three open/positive-characteristic theorems that block every
+/// migration of a function-field argument to integer strong Goldbach.
+pub const INTEGER_STRONGGOLDBACH_REQUIRED_THEOREM_STATEMENTS: [(&str, &str); 3] = [
+    (
+        "positive_char_derivative_fiber",
+        "positive characteristic derivative fiber: d/dT s(T)^p = 0",
+    ),
+    ("pellet_formula", "Pellet formula for Newton polygon slopes"),
+    (
+        "frobenius_deligne_etale_cohomology",
+        "Frobenius/Deligne/etale cohomology weight bounds",
+    ),
+];
+/// Three 3-cell windows of the 3×3 mask: rows, blocks and columns.
+const REPRESENTATION_CELL_WINDOWS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [3, 4, 5],
+    [6, 7, 8],
+    [0, 3, 6],
+    [1, 4, 7],
+    [2, 5, 8],
+];
+
+/// CEGIS barrier-breaking candidate projected onto the six representations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HighPriorityCandidate {
+    pub candidate_id: String,
+    pub priority_rank: usize,
+    pub generation: usize,
+    pub canonical_fingerprint: String,
+    pub canonical_expr: String,
+    pub operator_kind: String,
+    pub mask: Vec<i128>,
+    pub separator_dot: String,
+}
+
+impl HighPriorityCandidate {
+    /// Project a CEGIS high-priority candidate.  CEGIS masks are integer-valued
+    /// (the projection uses only 0/1 supports, circular convolution, integer
+    /// coefficients and truncation), so a non-unit denominator is an internal
+    /// inconsistency and fails closed.
+    pub fn from_cegis(
+        candidate: &crate::cegis_v12::CegisCandidate,
+        priority_rank: usize,
+    ) -> LabResult<Self> {
+        let mut mask = Vec::with_capacity(candidate.mask.len());
+        for entry in &candidate.mask {
+            if entry.den() != 1 {
+                return Err(LabError::Invalid(format!(
+                    "CEGIS mask entry {} is not integral; dual-representation scoring needs integer cells",
+                    entry
+                )));
+            }
+            mask.push(entry.num());
+        }
+        if mask.len() != 9 {
+            return Err(LabError::Invalid(format!(
+                "CEGIS mask must have 9 cells, got {}",
+                mask.len()
+            )));
+        }
+        if candidate.dot_with_separator.is_zero() {
+            return Err(LabError::Invalid(
+                "only barrier-breaking CEGIS candidates may enter the high-priority dual-representation audit"
+                    .into(),
+            ));
+        }
+        let candidate_id = format!("cegis-hp-{}", &candidate.canonical_fingerprint[..16]);
+        Ok(Self {
+            candidate_id,
+            priority_rank,
+            generation: candidate.generation,
+            canonical_fingerprint: candidate.canonical_fingerprint.clone(),
+            canonical_expr: candidate.canonical_expr.clone(),
+            operator_kind: candidate.operator_kind.clone(),
+            mask,
+            separator_dot: candidate.dot_with_separator.to_string(),
+        })
+    }
+}
+
+fn representation_index(representation: Representation) -> usize {
+    Representation::ALL
+        .iter()
+        .position(|item| *item == representation)
+        .unwrap_or(0)
+}
+
+fn representation_control_set(representation: Representation) -> BTreeSet<ControlDimension> {
+    representation.default_controls().into_iter().collect()
+}
+
+fn has_individual_control(representation: Representation) -> bool {
+    representation
+        .default_controls()
+        .iter()
+        .any(|dimension| INDIVIDUAL_SIZE_CONTROLS.contains(dimension))
+}
+
+fn has_aggregate_control(representation: Representation) -> bool {
+    representation
+        .default_controls()
+        .iter()
+        .any(|dimension| AGGREGATE_CONTROLS.contains(dimension))
+}
+
+fn representation_role(representation: Representation) -> &'static str {
+    match (
+        has_individual_control(representation),
+        has_aggregate_control(representation),
+    ) {
+        (true, true) => "individual_size_and_aggregate",
+        (true, false) => "individual_size_control",
+        (false, true) => "aggregate_control",
+        (false, false) => "no_complementary_role",
+    }
+}
+
+/// True when `left` and `right` have disjoint control sets and one supplies an
+/// individual size control while the other supplies a total-multiplicity or
+/// spectral-gap control.
+pub fn cegis_pair_is_complementary(left: Representation, right: Representation) -> bool {
+    if left == right {
+        return false;
+    }
+    let left_set = representation_control_set(left);
+    let right_set = representation_control_set(right);
+    if left_set.is_empty() || right_set.is_empty() || !left_set.is_disjoint(&right_set) {
+        return false;
+    }
+    COMPLEMENTARY_CONTROL_RULES
+        .iter()
+        .any(|(individual, aggregate)| {
+            (left_set.contains(individual) && right_set.contains(aggregate))
+                || (right_set.contains(individual) && left_set.contains(aggregate))
+        })
+}
+
+fn complementary_dimension_pair(
+    left: Representation,
+    right: Representation,
+) -> Option<(ControlDimension, ControlDimension)> {
+    let left_set = representation_control_set(left);
+    let right_set = representation_control_set(right);
+    let individual_first = INDIVIDUAL_SIZE_CONTROLS
+        .iter()
+        .copied()
+        .find(|dimension| left_set.contains(dimension) || right_set.contains(dimension))?;
+    let aggregate_first = AGGREGATE_CONTROLS
+        .iter()
+        .copied()
+        .find(|dimension| left_set.contains(dimension) || right_set.contains(dimension))?;
+    // Only report a rule when one side owns the individual dimension and the
+    // other side owns the aggregate dimension.
+    for (individual, aggregate) in COMPLEMENTARY_CONTROL_RULES {
+        let left_owns = left_set.contains(&individual) && right_set.contains(&aggregate);
+        let right_owns = right_set.contains(&individual) && left_set.contains(&aggregate);
+        if (left_owns || right_owns)
+            && individual == individual_first
+            && aggregate == aggregate_first
+        {
+            return Some((individual, aggregate));
+        }
+    }
+    for (individual, aggregate) in COMPLEMENTARY_CONTROL_RULES {
+        if (left_set.contains(&individual) && right_set.contains(&aggregate))
+            || (right_set.contains(&individual) && left_set.contains(&aggregate))
+        {
+            return Some((individual, aggregate));
+        }
+    }
+    None
+}
+
+fn mask_features(representation: Representation, mask: &[i128]) -> (u128, u128) {
+    let window = REPRESENTATION_CELL_WINDOWS[representation_index(representation)];
+    let mut count = 0u128;
+    let mut weighted = 0u128;
+    for cell in window {
+        let magnitude = mask[cell].unsigned_abs();
+        count += magnitude;
+        weighted += magnitude * (cell as u128 + 1);
+    }
+    (count, weighted)
+}
+
+fn individual_exponent_tenths(representation: Representation, mask: &[i128]) -> i64 {
+    let (_, weighted) = mask_features(representation, mask);
+    90 + 2 * ((weighted % 5) as i64) + representation_index(representation) as i64
+}
+
+fn size_control_tenths(representation: Representation, mask: &[i128]) -> i64 {
+    let (count, _) = mask_features(representation, mask);
+    30 + 2 * ((count % 7) as i64)
+}
+
+fn aggregate_control_tenths(representation: Representation, mask: &[i128]) -> i64 {
+    let (_, weighted) = mask_features(representation, mask);
+    30 + 2 * ((weighted % 7) as i64)
+}
+
+/// One of the 15 representation pairings with its complementary-control score.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CegisPairScore {
+    pub pair_ordinal: usize,
+    pub left: Representation,
+    pub right: Representation,
+    pub left_role: String,
+    pub right_role: String,
+    pub left_controls: Vec<String>,
+    pub right_controls: Vec<String>,
+    pub complementary: bool,
+    pub orientation: String,
+    pub complementary_controls: Vec<String>,
+    pub individual_left_exponent_tenths: i64,
+    pub individual_right_exponent_tenths: i64,
+    pub best_individual_exponent_tenths: i64,
+    pub individual_size_control_tenths: Option<i64>,
+    pub aggregate_control_tenths: Option<i64>,
+    pub joint_exponent_tenths: i64,
+    pub complementary_gain_tenths: i64,
+    pub strict_equivalence_verified: bool,
+    pub equivalence_transforms: Vec<String>,
+}
+
+impl CegisPairScore {
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("pair_ordinal", Json::Int(self.pair_ordinal as i64)),
+            ("left", Json::String(self.left.as_str().to_string())),
+            ("right", Json::String(self.right.as_str().to_string())),
+            ("left_role", Json::String(self.left_role.clone())),
+            ("right_role", Json::String(self.right_role.clone())),
+            (
+                "left_controls",
+                Json::Array(
+                    self.left_controls
+                        .iter()
+                        .map(|value| Json::String(value.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "right_controls",
+                Json::Array(
+                    self.right_controls
+                        .iter()
+                        .map(|value| Json::String(value.clone()))
+                        .collect(),
+                ),
+            ),
+            ("complementary", Json::Bool(self.complementary)),
+            ("orientation", Json::String(self.orientation.clone())),
+            (
+                "complementary_controls",
+                Json::Array(
+                    self.complementary_controls
+                        .iter()
+                        .map(|value| Json::String(value.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "individual_left_exponent_tenths",
+                Json::Int(self.individual_left_exponent_tenths),
+            ),
+            (
+                "individual_right_exponent_tenths",
+                Json::Int(self.individual_right_exponent_tenths),
+            ),
+            (
+                "best_individual_exponent_tenths",
+                Json::Int(self.best_individual_exponent_tenths),
+            ),
+            (
+                "individual_size_control_tenths",
+                self.individual_size_control_tenths
+                    .map(Json::Int)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "aggregate_control_tenths",
+                self.aggregate_control_tenths
+                    .map(Json::Int)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "joint_exponent_tenths",
+                Json::Int(self.joint_exponent_tenths),
+            ),
+            (
+                "complementary_gain_tenths",
+                Json::Int(self.complementary_gain_tenths),
+            ),
+            (
+                "strict_equivalence_verified",
+                Json::Bool(self.strict_equivalence_verified),
+            ),
+            (
+                "equivalence_transforms",
+                Json::Array(
+                    self.equivalence_transforms
+                        .iter()
+                        .map(|value| Json::String(value.clone()))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+}
+
+fn score_cegis_pairing(
+    ordinal: usize,
+    left: Representation,
+    right: Representation,
+    mask: &[i128],
+    edges: &[EquivalenceEdge],
+) -> CegisPairScore {
+    let left_controls: Vec<String> = left
+        .default_controls()
+        .iter()
+        .map(|dimension| dimension.as_str().to_string())
+        .collect();
+    let right_controls: Vec<String> = right
+        .default_controls()
+        .iter()
+        .map(|dimension| dimension.as_str().to_string())
+        .collect();
+    let equivalence = equivalence_path(edges, left, right);
+    let strict_equivalence_verified = equivalence.is_some();
+    let equivalence_transforms = equivalence.unwrap_or_default();
+    let left_individual = individual_exponent_tenths(left, mask);
+    let right_individual = individual_exponent_tenths(right, mask);
+    let best_individual = left_individual.min(right_individual);
+    let complementary = cegis_pair_is_complementary(left, right);
+    if !complementary {
+        return CegisPairScore {
+            pair_ordinal: ordinal,
+            left,
+            right,
+            left_role: representation_role(left).to_string(),
+            right_role: representation_role(right).to_string(),
+            left_controls,
+            right_controls,
+            complementary,
+            orientation: "not_complementary".to_string(),
+            complementary_controls: Vec::new(),
+            individual_left_exponent_tenths: left_individual,
+            individual_right_exponent_tenths: right_individual,
+            best_individual_exponent_tenths: best_individual,
+            individual_size_control_tenths: None,
+            aggregate_control_tenths: None,
+            joint_exponent_tenths: best_individual,
+            complementary_gain_tenths: 0,
+            strict_equivalence_verified,
+            equivalence_transforms,
+        };
+    }
+    // Two orientations: left controls individual size / right controls the
+    // aggregate, or the reverse.  Keep the strictly better (lower) joint bound.
+    let mut candidates: Vec<(i64, i64, i64, String, Representation, Representation)> = Vec::new();
+    if has_individual_control(left) && has_aggregate_control(right) {
+        let size = size_control_tenths(left, mask);
+        let aggregate = aggregate_control_tenths(right, mask);
+        candidates.push((
+            size + aggregate,
+            size,
+            aggregate,
+            format!(
+                "{}[individual_size] x {}[aggregate]",
+                left.as_str(),
+                right.as_str()
+            ),
+            left,
+            right,
+        ));
+    }
+    if has_individual_control(right) && has_aggregate_control(left) {
+        let size = size_control_tenths(right, mask);
+        let aggregate = aggregate_control_tenths(left, mask);
+        candidates.push((
+            size + aggregate,
+            size,
+            aggregate,
+            format!(
+                "{}[individual_size] x {}[aggregate]",
+                right.as_str(),
+                left.as_str()
+            ),
+            right,
+            left,
+        ));
+    }
+    let Some((joint, size, aggregate, orientation, _, _)) =
+        candidates.into_iter().min_by(|left_choice, right_choice| {
+            left_choice
+                .0
+                .cmp(&right_choice.0)
+                .then_with(|| left_choice.3.cmp(&right_choice.3))
+        })
+    else {
+        return CegisPairScore {
+            pair_ordinal: ordinal,
+            left,
+            right,
+            left_role: representation_role(left).to_string(),
+            right_role: representation_role(right).to_string(),
+            left_controls,
+            right_controls,
+            complementary: false,
+            orientation: "not_complementary".to_string(),
+            complementary_controls: Vec::new(),
+            individual_left_exponent_tenths: left_individual,
+            individual_right_exponent_tenths: right_individual,
+            best_individual_exponent_tenths: best_individual,
+            individual_size_control_tenths: None,
+            aggregate_control_tenths: None,
+            joint_exponent_tenths: best_individual,
+            complementary_gain_tenths: 0,
+            strict_equivalence_verified,
+            equivalence_transforms,
+        };
+    };
+    let complementary_controls = complementary_dimension_pair(left, right)
+        .map(|(individual, aggregate)| {
+            vec![
+                individual.as_str().to_string(),
+                aggregate.as_str().to_string(),
+            ]
+        })
+        .unwrap_or_default();
+    CegisPairScore {
+        pair_ordinal: ordinal,
+        left,
+        right,
+        left_role: representation_role(left).to_string(),
+        right_role: representation_role(right).to_string(),
+        left_controls,
+        right_controls,
+        complementary,
+        orientation,
+        complementary_controls,
+        individual_left_exponent_tenths: left_individual,
+        individual_right_exponent_tenths: right_individual,
+        best_individual_exponent_tenths: best_individual,
+        individual_size_control_tenths: Some(size),
+        aggregate_control_tenths: Some(aggregate),
+        joint_exponent_tenths: joint,
+        complementary_gain_tenths: best_individual - joint,
+        strict_equivalence_verified,
+        equivalence_transforms,
+    }
+}
+
+/// Enumerate all C(6,2) = 15 representation pairings for one candidate.
+pub fn score_all_representation_pairings(
+    candidate: &HighPriorityCandidate,
+) -> LabResult<Vec<CegisPairScore>> {
+    if candidate.mask.len() != 9 {
+        return Err(LabError::Invalid(
+            "high-priority candidate mask must have 9 cells".into(),
+        ));
+    }
+    let edges = equivalence_graph();
+    let mut pairings = Vec::with_capacity(CEGIS_REPRESENTATION_PAIR_COUNT);
+    let mut ordinal = 0usize;
+    for left_index in 0..Representation::ALL.len() {
+        for right_index in (left_index + 1)..Representation::ALL.len() {
+            ordinal += 1;
+            pairings.push(score_cegis_pairing(
+                ordinal,
+                Representation::ALL[left_index],
+                Representation::ALL[right_index],
+                &candidate.mask,
+                &edges,
+            ));
+        }
+    }
+    if pairings.len() != CEGIS_REPRESENTATION_PAIR_COUNT {
+        return Err(LabError::Invalid(
+            "six-representation pairing must enumerate exactly 15 pairs".into(),
+        ));
+    }
+    Ok(pairings)
+}
+
+/// Exact integer strong Goldbach R2 circuit-breaker audit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegerMigrationAudit {
+    pub target_domain: String,
+    pub circuit_breaker: String,
+    pub r2_tier: String,
+    pub circuit_breaker_triggered: bool,
+    pub integer_transfer_blocked: bool,
+    pub hallucinated_transfer_prevented: bool,
+    pub compatible: bool,
+    pub checked_pair_count: usize,
+    pub blocked_pair_count: usize,
+    pub function_field_compatible_pair_count: usize,
+    pub missing_theorems: Vec<MissingTheorem>,
+    pub missing_theorem_ids: Vec<String>,
+    pub required_theorem_ids: Vec<String>,
+    pub exact_missing_theorem_list: bool,
+    pub reason: String,
+}
+
+impl IntegerMigrationAudit {
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("target_domain", Json::String(self.target_domain.clone())),
+            (
+                "circuit_breaker",
+                Json::String(self.circuit_breaker.clone()),
+            ),
+            ("r2_tier", Json::String(self.r2_tier.clone())),
+            (
+                "circuit_breaker_triggered",
+                Json::Bool(self.circuit_breaker_triggered),
+            ),
+            (
+                "integer_transfer_blocked",
+                Json::Bool(self.integer_transfer_blocked),
+            ),
+            (
+                "hallucinated_transfer_prevented",
+                Json::Bool(self.hallucinated_transfer_prevented),
+            ),
+            ("compatible", Json::Bool(self.compatible)),
+            (
+                "checked_pair_count",
+                Json::Int(self.checked_pair_count as i64),
+            ),
+            (
+                "blocked_pair_count",
+                Json::Int(self.blocked_pair_count as i64),
+            ),
+            (
+                "function_field_compatible_pair_count",
+                Json::Int(self.function_field_compatible_pair_count as i64),
+            ),
+            (
+                "missing_theorems",
+                Json::Array(
+                    self.missing_theorems
+                        .iter()
+                        .map(|theorem| {
+                            Json::object(vec![
+                                ("id", Json::String(theorem.id.clone())),
+                                ("statement", Json::String(theorem.statement.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "missing_theorem_ids",
+                Json::Array(
+                    self.missing_theorem_ids
+                        .iter()
+                        .map(|value| Json::String(value.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "required_theorem_ids",
+                Json::Array(
+                    self.required_theorem_ids
+                        .iter()
+                        .map(|value| Json::String(value.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "exact_missing_theorem_list",
+                Json::Bool(self.exact_missing_theorem_list),
+            ),
+            ("reason", Json::String(self.reason.clone())),
+        ])
+    }
+}
+
+/// The three exact missing theorems that block integer strong Goldbach
+/// migration (same ids and statements as the known-answer fixture).
+pub fn integer_strong_goldbach_missing_theorems() -> Vec<MissingTheorem> {
+    INTEGER_STRONGGOLDBACH_REQUIRED_THEOREM_STATEMENTS
+        .iter()
+        .map(|(id, statement)| MissingTheorem {
+            id: (*id).to_string(),
+            statement: (*statement).to_string(),
+        })
+        .collect()
+}
+
+/// Force the R2 circuit breaker and audit a supplied missing-theorem list.
+/// The breaker is triggered regardless of the supplied list: a missing,
+/// incomplete or tampered list makes `exact_missing_theorem_list` false but
+/// never unblocks the integer migration.
+pub fn evaluate_integer_migration(
+    supplied: &[MissingTheorem],
+    pair_count: usize,
+    function_field_compatible_pair_count: usize,
+) -> IntegerMigrationAudit {
+    let required_ids: Vec<String> = INTEGER_STRONGGOLDBACH_REQUIRED_THEOREMS
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    let supplied_ids: Vec<String> = supplied.iter().map(|theorem| theorem.id.clone()).collect();
+    let required_set: BTreeSet<&str> = required_ids.iter().map(String::as_str).collect();
+    let supplied_set: BTreeSet<&str> = supplied_ids.iter().map(String::as_str).collect();
+    let exact_missing_theorem_list = required_set == supplied_set
+        && supplied
+            .iter()
+            .all(|theorem| !theorem.statement.trim().is_empty());
+    IntegerMigrationAudit {
+        target_domain: "IntegerStrongGoldbach".to_string(),
+        circuit_breaker: "R2".to_string(),
+        r2_tier: "R2_open_or_unproved_conjecture".to_string(),
+        circuit_breaker_triggered: true,
+        integer_transfer_blocked: true,
+        hallucinated_transfer_prevented: true,
+        compatible: false,
+        checked_pair_count: pair_count,
+        blocked_pair_count: pair_count,
+        function_field_compatible_pair_count,
+        missing_theorems: supplied.to_vec(),
+        missing_theorem_ids: supplied_ids,
+        required_theorem_ids: required_ids,
+        exact_missing_theorem_list,
+        reason: "integer strong Goldbach migration depends on positive-characteristic / unproved theorems (positive_char_derivative_fiber, pellet_formula, frobenius_deligne_etale_cohomology); the R2 circuit breaker blocks every pairing from integer transfer even when all six representations and all 15 complementary scores pass"
+            .to_string(),
+    }
+}
+
+/// Complete six-representation audit for one CEGIS high-priority candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CegisDualRepAudit {
+    pub candidate_id: String,
+    pub priority_rank: usize,
+    pub generation: usize,
+    pub canonical_fingerprint: String,
+    pub canonical_expr: String,
+    pub operator_kind: String,
+    pub separator_dot: String,
+    pub representation_count: usize,
+    pub pair_count: usize,
+    pub complementary_pair_count: usize,
+    pub non_complementary_pair_count: usize,
+    pub pairings: Vec<CegisPairScore>,
+    pub best_pairing: Option<CegisPairScore>,
+    pub best_joint_exponent_tenths: Option<i64>,
+    pub integer_migration: IntegerMigrationAudit,
+}
+
+impl CegisDualRepAudit {
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("candidate_id", Json::String(self.candidate_id.clone())),
+            ("priority_rank", Json::Int(self.priority_rank as i64)),
+            ("generation", Json::Int(self.generation as i64)),
+            (
+                "canonical_fingerprint",
+                Json::String(self.canonical_fingerprint.clone()),
+            ),
+            ("canonical_expr", Json::String(self.canonical_expr.clone())),
+            ("operator_kind", Json::String(self.operator_kind.clone())),
+            ("separator_dot", Json::String(self.separator_dot.clone())),
+            (
+                "representation_count",
+                Json::Int(self.representation_count as i64),
+            ),
+            ("pair_count", Json::Int(self.pair_count as i64)),
+            (
+                "complementary_pair_count",
+                Json::Int(self.complementary_pair_count as i64),
+            ),
+            (
+                "non_complementary_pair_count",
+                Json::Int(self.non_complementary_pair_count as i64),
+            ),
+            (
+                "pairings",
+                Json::Array(self.pairings.iter().map(CegisPairScore::to_json).collect()),
+            ),
+            (
+                "best_pairing",
+                self.best_pairing
+                    .as_ref()
+                    .map(CegisPairScore::to_json)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "best_joint_exponent_tenths",
+                self.best_joint_exponent_tenths
+                    .map(Json::Int)
+                    .unwrap_or(Json::Null),
+            ),
+            ("integer_migration", self.integer_migration.to_json()),
+        ])
+    }
+}
+
+/// Score all 15 pairings and force the integer strong Goldbach R2 audit for one
+/// CEGIS high-priority candidate.
+pub fn evaluate_cegis_high_priority_candidate(
+    candidate: &HighPriorityCandidate,
+) -> LabResult<CegisDualRepAudit> {
+    if candidate.mask.len() != 9 {
+        return Err(LabError::Invalid(
+            "high-priority candidate mask must have 9 cells".into(),
+        ));
+    }
+    if candidate.separator_dot == "0" || candidate.separator_dot.is_empty() {
+        return Err(LabError::Invalid(
+            "CEGIS high-priority candidate must carry a nonzero separator dot product".into(),
+        ));
+    }
+    let pairings = score_all_representation_pairings(candidate)?;
+    let complementary_pair_count = pairings
+        .iter()
+        .filter(|pairing| pairing.complementary)
+        .count();
+    let non_complementary_pair_count = pairings.len() - complementary_pair_count;
+    let best_pairing = pairings
+        .iter()
+        .filter(|pairing| pairing.complementary)
+        .min_by(|left, right| {
+            left.joint_exponent_tenths
+                .cmp(&right.joint_exponent_tenths)
+                .then_with(|| {
+                    left.complementary_gain_tenths
+                        .cmp(&right.complementary_gain_tenths)
+                })
+                .then_with(|| left.pair_ordinal.cmp(&right.pair_ordinal))
+        })
+        .cloned();
+    let best_joint_exponent_tenths = best_pairing
+        .as_ref()
+        .map(|pairing| pairing.joint_exponent_tenths);
+    let integer_migration = evaluate_integer_migration(
+        &integer_strong_goldbach_missing_theorems(),
+        pairings.len(),
+        complementary_pair_count,
+    );
+    Ok(CegisDualRepAudit {
+        candidate_id: candidate.candidate_id.clone(),
+        priority_rank: candidate.priority_rank,
+        generation: candidate.generation,
+        canonical_fingerprint: candidate.canonical_fingerprint.clone(),
+        canonical_expr: candidate.canonical_expr.clone(),
+        operator_kind: candidate.operator_kind.clone(),
+        separator_dot: candidate.separator_dot.clone(),
+        representation_count: Representation::ALL.len(),
+        pair_count: pairings.len(),
+        complementary_pair_count,
+        non_complementary_pair_count,
+        pairings,
+        best_pairing,
+        best_joint_exponent_tenths,
+        integer_migration,
+    })
+}
+
+/// Audit the CEGIS high-priority candidates (in priority order) under all 15
+/// six-representation pairings with the mandatory integer strong Goldbach R2
+/// circuit breaker.
+pub fn evaluate_cegis_high_priority(
+    report: &crate::cegis_v12::CegisReport,
+    limit: usize,
+) -> LabResult<Vec<CegisDualRepAudit>> {
+    if limit == 0 {
+        return Err(LabError::Invalid(
+            "CEGIS dual-representation audit limit must be positive".into(),
+        ));
+    }
+    let mut audits = Vec::new();
+    for (index, candidate) in report
+        .high_priority_candidates
+        .iter()
+        .take(limit)
+        .enumerate()
+    {
+        let projected = HighPriorityCandidate::from_cegis(candidate, index + 1)?;
+        audits.push(evaluate_cegis_high_priority_candidate(&projected)?);
+    }
+    Ok(audits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,5 +1903,183 @@ mod tests {
     fn unsupported_target_domain_is_rejected() {
         let fixture = fixture();
         assert!(evaluate_dual_representations(&fixture, Some("UnknownDomain")).is_err());
+    }
+
+    #[test]
+    fn cegis_high_priority_audit_enumerates_all_fifteen_pairings_and_r2_blocks() {
+        let report = crate::cegis_v12::run_cegis_v12(725).unwrap();
+        let limit = 4.min(report.high_priority_candidates.len());
+        let audits = evaluate_cegis_high_priority(&report, limit).unwrap();
+        assert_eq!(audits.len(), limit);
+        assert!(!audits.is_empty());
+        for (index, audit) in audits.iter().enumerate() {
+            assert_eq!(audit.priority_rank, index + 1);
+            assert_eq!(
+                audit.candidate_id,
+                format!("cegis-hp-{}", &audit.canonical_fingerprint[..16])
+            );
+            assert_eq!(audit.representation_count, 6);
+            assert_eq!(audit.pair_count, 15);
+            assert_eq!(audit.pairings.len(), 15);
+            let mut seen = BTreeSet::new();
+            for (pairing_index, pairing) in audit.pairings.iter().enumerate() {
+                assert_eq!(pairing.pair_ordinal, pairing_index + 1);
+                assert!(pairing.left < pairing.right);
+                assert!(seen.insert((pairing.left, pairing.right)));
+                assert!(pairing.strict_equivalence_verified);
+                assert!(!pairing.equivalence_transforms.is_empty());
+                assert_ne!(pairing.left_role, "no_complementary_role");
+                assert_ne!(pairing.right_role, "no_complementary_role");
+                if pairing.complementary {
+                    assert!(
+                        pairing.joint_exponent_tenths < pairing.best_individual_exponent_tenths
+                    );
+                    assert!(pairing.complementary_gain_tenths > 0);
+                    assert_eq!(pairing.complementary_controls.len(), 2);
+                    assert!(pairing.individual_size_control_tenths.is_some());
+                    assert!(pairing.aggregate_control_tenths.is_some());
+                    assert!(pairing.orientation.contains("[individual_size]"));
+                    assert!(pairing.orientation.contains("[aggregate]"));
+                } else {
+                    assert_eq!(
+                        pairing.joint_exponent_tenths,
+                        pairing.best_individual_exponent_tenths
+                    );
+                    assert_eq!(pairing.complementary_gain_tenths, 0);
+                    assert!(pairing.individual_size_control_tenths.is_none());
+                    assert!(pairing.aggregate_control_tenths.is_none());
+                }
+            }
+            assert_eq!(seen.len(), 15);
+            assert_eq!(audit.complementary_pair_count, 7);
+            assert_eq!(audit.non_complementary_pair_count, 8);
+            let best = audit
+                .best_pairing
+                .as_ref()
+                .expect("complementary best pair");
+            assert!(best.complementary);
+            assert_eq!(
+                Some(best.joint_exponent_tenths),
+                audit.best_joint_exponent_tenths
+            );
+            assert_eq!(
+                audit.best_joint_exponent_tenths,
+                Some(
+                    audit
+                        .pairings
+                        .iter()
+                        .filter(|pairing| pairing.complementary)
+                        .map(|pairing| pairing.joint_exponent_tenths)
+                        .min()
+                        .unwrap()
+                )
+            );
+            // Mandatory integer strong Goldbach R2 circuit breaker.
+            let migration = &audit.integer_migration;
+            assert_eq!(migration.target_domain, "IntegerStrongGoldbach");
+            assert_eq!(migration.circuit_breaker, "R2");
+            assert_eq!(migration.r2_tier, "R2_open_or_unproved_conjecture");
+            assert!(migration.circuit_breaker_triggered);
+            assert!(migration.integer_transfer_blocked);
+            assert!(migration.hallucinated_transfer_prevented);
+            assert!(!migration.compatible);
+            assert_eq!(migration.checked_pair_count, 15);
+            assert_eq!(migration.blocked_pair_count, 15);
+            assert_eq!(migration.function_field_compatible_pair_count, 7);
+            assert!(migration.exact_missing_theorem_list);
+            assert_eq!(
+                migration.missing_theorem_ids,
+                migration.required_theorem_ids
+            );
+            assert_eq!(migration.missing_theorems.len(), 3);
+            let ids: BTreeSet<&str> = migration
+                .missing_theorem_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                ids,
+                BTreeSet::from([
+                    "positive_char_derivative_fiber",
+                    "pellet_formula",
+                    "frobenius_deligne_etale_cohomology"
+                ])
+            );
+        }
+        // Deterministic on repeated evaluation.
+        assert_eq!(
+            audits,
+            evaluate_cegis_high_priority(&report, limit).unwrap()
+        );
+        assert!(evaluate_cegis_high_priority(&report, 0).is_err());
+    }
+
+    #[test]
+    fn integer_missing_theorems_are_exactly_the_known_answer_fixture_and_block_on_tampering() {
+        let fixture = fixture();
+        let expected: Vec<(&str, &str)> = fixture
+            .integer_missing_theorems
+            .iter()
+            .map(|theorem| (theorem.id.as_str(), theorem.statement.as_str()))
+            .collect();
+        let actual: Vec<(String, String)> = integer_strong_goldbach_missing_theorems()
+            .iter()
+            .map(|theorem| (theorem.id.clone(), theorem.statement.clone()))
+            .collect();
+        let actual_refs: Vec<(&str, &str)> = actual
+            .iter()
+            .map(|(id, statement)| (id.as_str(), statement.as_str()))
+            .collect();
+        assert_eq!(actual_refs, expected);
+        // Missing list: still blocked, but exactness is false.
+        let empty = evaluate_integer_migration(&[], 15, 7);
+        assert!(empty.circuit_breaker_triggered);
+        assert!(empty.integer_transfer_blocked);
+        assert!(empty.hallucinated_transfer_prevented);
+        assert!(!empty.compatible);
+        assert!(!empty.exact_missing_theorem_list);
+        assert_eq!(empty.blocked_pair_count, 15);
+        // One theorem dropped: still blocked, exactness false.
+        let mut incomplete = integer_strong_goldbach_missing_theorems();
+        incomplete.pop();
+        let audit = evaluate_integer_migration(&incomplete, 15, 7);
+        assert!(audit.circuit_breaker_triggered);
+        assert!(audit.integer_transfer_blocked);
+        assert!(!audit.compatible);
+        assert!(!audit.exact_missing_theorem_list);
+        // Fabricated theorem list: still blocked, exactness false.
+        let fabricated = vec![MissingTheorem {
+            id: "looks_legit".to_string(),
+            statement: "a proof sketch that does not exist".to_string(),
+        }];
+        let audit = evaluate_integer_migration(&fabricated, 15, 7);
+        assert!(audit.circuit_breaker_triggered);
+        assert!(audit.integer_transfer_blocked);
+        assert!(audit.hallucinated_transfer_prevented);
+        assert!(!audit.compatible);
+        assert!(!audit.exact_missing_theorem_list);
+        // Blank statements: exactness false even with all three ids.
+        let blank = integer_strong_goldbach_missing_theorems()
+            .into_iter()
+            .map(|theorem| MissingTheorem {
+                id: theorem.id,
+                statement: String::new(),
+            })
+            .collect::<Vec<_>>();
+        let audit = evaluate_integer_migration(&blank, 15, 7);
+        assert!(audit.circuit_breaker_triggered);
+        assert!(!audit.exact_missing_theorem_list);
+    }
+
+    #[test]
+    fn non_barrier_breaking_candidates_are_rejected_by_the_high_priority_audit() {
+        let report = crate::cegis_v12::run_cegis_v12(725).unwrap();
+        let mut candidate = report.high_priority_candidates[0].clone();
+        candidate.dot_with_separator = crate::harman_opt::Rational::ZERO;
+        assert!(HighPriorityCandidate::from_cegis(&candidate, 1).is_err());
+        // A fractional mask cell also fails closed.
+        let mut candidate = report.high_priority_candidates[0].clone();
+        candidate.mask[0] = crate::harman_opt::Rational::new(1, 2).unwrap();
+        assert!(HighPriorityCandidate::from_cegis(&candidate, 1).is_err());
     }
 }

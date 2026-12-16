@@ -129,7 +129,11 @@ impl Plan {
     }
 }
 
-async fn stage(db: &mut PgConnection, gap: &PublicGap, now: f64) -> Result<bool, DataError> {
+pub(super) async fn stage(
+    db: &mut PgConnection,
+    gap: &PublicGap,
+    now: f64,
+) -> Result<bool, DataError> {
     let inserted = sqlx::query(
         r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,allowed_imports,
                               backend,status,dispatch_enabled,tags)

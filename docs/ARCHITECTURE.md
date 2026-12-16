@@ -232,6 +232,8 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 
 **L1 单节点。** 统一规范化局部 simp 属性，执行 `guard.check_lean_source`，拒绝 variable 命令，要求命题参数在冻结声明中显式量化，检查冻结声明，再运行选定后端。mock 只模拟静态规则和显式失败 tactic，不提供 Lean 编译证据，也不做公理审计；后端必须显式请求（`--verifier-backend mock` 或 `Verifier("mock")`），找不到 Lean 工具链时直接报错而不是静默回退到 mock，选用 mock 时记录警告。lean 通过 `lake env lean -DmaxHeartbeats=400000 -DautoImplicit=false` 在指定的 `PROOFMESH_LEAN_PROJECT` 下编译，启用两个 Lake artifact cache 环境变量，默认限时 180 秒（Worker 侧可用 `proofmesh verifier-worker --l1-timeout` 指定；原 Host 的 `PROOFMESH_L1_TIMEOUT` 与 `--l1-timeout` 未随 `pm-host` 保留）。真实任务须在隔离的私有 worker 中运行 L1。草稿可有占位，提交必须通过严格检查。
 
+Windows 上 `lake env lean` 还需要 `git` 在验证子进程的 `PATH` 中。`build_lean_env` 在 Windows 自动查找 `git.exe`，在 POSIX 仅当 `include_git=True` 时查找 Git。自动发现 Git 和 Lake 时只搜索宿主 `PATH` 中的绝对目录，并排除当前工作目录。本地无租约的 toolkit 预检所需的额外工具（例如 `node`）通过 `PROOFMESH_EXTRA_PATH`（按 `os.pathsep` 分隔，只接受绝对路径）显式传入 `build_lean_env(..., include_extra=True)`。带租约的验证和 bwrap 沙箱不加载这组额外目录。Windows L1 仍依赖外部容器隔离或显式 `--unsafe-host-l1`。
+
 **L1 沙箱策略。** 建题、提交证明与重规划在本地 Lean 后端上每次编译前都执行同一项沙箱策略检查：无沙箱且已启用鉴权或邀请码时拒绝编译并提示 `--unsafe-host-l1`；不产生编译的建题（无 `shared_prelude` 且无初始子题）不受该门禁约束。`PROOFMESH_UNSAFE_HOST_L1` 对直接构造的 `Verifier` 仍然生效（例如测试夹具与本地单人运行）；编译远程成员源码的入口（Host 与 Worker）显式传 `allow_unsafe_host_env=False`，因此残留的环境变量无法在那里关闭沙箱要求，只有显式的 `--unsafe-host-l1` 才放行，`--no-unsafe-host-l1` 可覆盖配置文件中的同名字段。含 `token` 或 `unsafe_host_l1` 的 `verifier.json` 必须为 `0600`；配置文件本身必须属于当前用户且不可被组或其他用户写入，其上级目录（配置在 `$HOME` 下时至 `$HOME`，否则只到直接父目录）只需不可被组或其他用户写入，因此 root 拥有的 `0755` 目录仍然可用。
 
 **共享声明与依赖。** 建题时，服务将 `shared_prelude` 放入 `ProofMesh.Shared` 命名空间，通过与任务相同的验证后端检查后入库。每次隔离验证和最终拼装都在导入后使用同一段声明。子题的 `depends_on` 按声明顺序去重，并继承依赖节点的导入。L1 先引入依赖假设，再引入子题假设。服务在写事务中复核依赖图，拒绝环和仍有外部引用的剪枝。
@@ -526,3 +528,108 @@ closed before the ledger is used.
   `literature_caveated`; both tools reject embedded ProofMesh credentials and
   local filesystem paths through the shared validators; an instance credential
   remains limited to Prover tools.
+
+### Success-proof-case miner and `search_success_cases` (#725)
+
+`crates/pm-success-miner` is a pure-Rust, network-free, Python-free success-proof-case
+indexer and miner. It is a workspace crate with no ProofMesh-internal dependencies; it
+depends only on `serde`, `serde_json` and `sha2` (already in the workspace lock). The CLI
+`pm-success-miner` has two subcommands:
+
+- `index --corpus-root <dir> [--corpus-root <dir> ...] --out <index.json>` recursively scans
+  `.lean` files, skipping `.lake/`, `.git/` and `target/`. A file containing an unproved
+  `sorry`/`admit` token or a custom `axiom` command outside comments and string literals is
+  excluded as a whole (`has_axiom`/`has_sorry` are lexical: comments are masked with a Lean
+  lexer that handles nested `/- ... -/` block comments and `"..."` strings). Every `theorem`
+  and `lemma` in a surviving file becomes one case carrying a relative `/`-separated
+  `file_path` (never an absolute host path), `corpus_source` (`goldbach_conjectures`,
+  `goldbach_research_support`, `toolkit`), `namespace`, `qualified_name`, `decl_name`,
+  `kind`, `line_no`, a bounded `signature_excerpt`, the file's sorted `imports`, assumption
+  flags, technique fingerprints and a proof role. The three corpus sources are classified
+  from the root directory name (see `classify_root`).
+- Files are indexed only when complete. Assumption flags are derived from the declaration
+  signature (the declaration header and type before the first top-level `:=`): `GRH` / `RH`
+  / `EH` components (exact uppercase aliases, or long names such as `RiemannHypothesis`)
+  mark `assumes_grh` / `assumes_rh` / `assumes_eh`; `unconditional` is the negation of the
+  disjunction. Detection is conservative: a declaration is flagged when the signature
+  mentions the assumption in a hypothesis or conclusion position (for example
+  `riemannHypothesis : RiemannHypothesis` is flagged `assumes_rh`). Proof bodies and
+  comments never trigger flags.
+- Twenty analytic-number-theory technique fingerprints are recognised from whole-word
+  evidence in the declaration block plus its enclosing namespace and module path:
+  `vaughan_decomp`, `heath_brown_decomp`, `harman_buchstab`, `selberg_sieve`,
+  `large_sieve`, `bilinear_dispersion`, `trilinear_dispersion`, `halasz_montgomery`,
+  `schur_l2_duality`, `kloosterman_weil`, `siegel_walfisz_major_arc`, `minor_arc_energy`,
+  `abel_summation`, `mobius_inversion`, `gcd_slice_reflection`, `covering_system`,
+  `zero_density`, `smooth_numbers`, `expander_spectral`, `character_sum_pv`. Each case may
+  carry several labels. Exactly one proof role is assigned in priority order:
+  `obstruction_certificate`, `distribution_level`, `reflected_correlation`,
+  `l2_energy_bound`, `sieve_lower_bound`, `sieve_upper_bound`,
+  `exponential_sum_cancellation`, `identity_regroup`, otherwise `helper_lemma`.
+- The output is deterministic compact JSON: cases are sorted by
+  `(corpus_source, file_path, line_no, decl_name)`, technique lists follow the canonical
+  technique order, imports are sorted and de-duplicated, maps use sorted keys, and the
+  document carries `canonical_sha256` = SHA-256 over the compact JSON with
+  `canonical_sha256` replaced by the empty string. It also carries corpus statistics
+  (files scanned/indexed/excluded, declaration counts, per-source stats, technique and
+  proof-role counts), `assumptions`, a technique inverted index (`technique -> [case
+  index]`) and full 2-gram / 3-gram co-occurrence rankings ordered by count then
+  lexicographically.
+
+`mine --index <index.json> --target <profile|profile.json> [--exclude-grh] [--top <N>]
+--out <report.json>` evaluates a target obstacle profile. Built-in profiles are
+`strong_goldbach_reflected_parity`, `blue_linnik_short_shift_minor_arc` and
+`harman_bilinear_sieve_improvement`; custom profiles use the same JSON schema. The
+report scores every eligible case by
+`technique_coverage × unconditional_compatibility × cooccurrence_salience` (coverage is the
+weighted fraction of profile techniques present; compatibility is `1.0` for unconditional
+cases and `0.4 × 0.8^GRH × 0.7^RH × 0.6^EH` otherwise; salience is `1 + 0.1 ×` the mean
+over matched techniques of the weighted `ln(1 + co-occurrence count)` against the other
+profile techniques). It then audits the migration gap: for every profile requirement it
+separates unconditional support from conditional-only support, lists
+`reusable_components` (covered requirements with evidence case ids) and
+`missing_bridge_lemmas` (requirement id, bridge lemma, blocked route, conditional evidence),
+and derives `reachability_class`: `R0` when every requirement is covered unconditionally,
+`R1` when weighted unconditional requirement coverage is at least 0.5, otherwise `R2`.
+Top-K cases carry their own migration gap (requirement ids reused/missing and a per-case
+`R0`/`R1`/`R2` label). Special-purpose tool proposals are generated for missing bridges
+(requirements sharing one technique/role signature are merged) and ranked by
+`blocked_route_weight × (1 + 0.25 × (routes − 1)) × (1 + ln(1 + cooccurrence_count))`,
+reporting blocked-route coverage, corpus co-occurrence, unconditional/conditional evidence
+and the reachability class reachable once the bridge is built. The report carries its own
+`canonical_sha256` under the same blank-digest rule. With the real Round 6 corpus
+(4,350 files → 77,414 cases) both mined targets land in `R1`; see
+[research/SUCCESS_CASE_MINER.md](research/SUCCESS_CASE_MINER.md) for the measured corpus
+statistics, Top-15 cases and proposals.
+
+`pm-service` exposes the index through the read-only MCP tool `search_success_cases`
+(`PROVER_TOOLS` is now 29 entries and `DEFAULT_NATIVE_RUST_TOOLS` 48). The tool is visible
+to every non-verifier member role (Prover, Planner, Admin; Researcher reuses Prover
+permissions),
+is not exposed to scoped `research_session`/`research_handoff` discovery, and instance
+credentials remain limited to Prover tools. `McpConfig` embeds a `SuccessCaseCorpus` whose
+default resolves `PM_SUCCESS_CORPUS_INDEX` at construction time: a valid index file
+(≤256 MiB, canonical SHA verified) becomes `index_source="env:PM_SUCCESS_CORPUS_INDEX"`;
+an unset, unreadable or invalid value falls back to the curated built-in fixture
+(`index_source="builtin_fixture"`, 10 complete files → 16 cases, 13 unconditional and 3
+conditional, one excluded `sorry` file and one excluded custom-`axiom` file) and records a
+`load_warning`. `McpConfig::with_success_case_index`/`with_success_cases` inject an
+explicit corpus for tests. The handler validates every argument (unknown technique/role/
+profile names, wrong types, `limit` outside 1–50, negative `offset`, queries over 256 bytes
+or without alphanumeric terms are tool errors), rejects embedded ProofMesh credentials,
+and returns a deterministic JSON payload: echoed filters, `total_matches`/`returned`/
+`next_offset`, ranked cases with the full case record plus `rank`, heuristic `score`,
+`matched_techniques` and `matched_query_terms`, corpus/assumption statistics, policy and
+hint. With `exclude_grh=true` only unconditional cases are considered, so returned cases
+always have `assumes_grh=false`, `assumes_rh=false` and `assumes_eh=false`. The MCP layer
+already dispatches native tools through the existing `POST /mcp` handler in `pm-router`
+(which also performs authentication, delegation scoping and the compatibility-host
+fallback), so no router-side code change was needed.
+
+The tool is read-only: it never writes tasks, leases, failures, notes or tool packages,
+never performs network I/O, and never forwards to Python. Cases are technique-transfer
+leads, not proof authority or importable modules. Engine notes: lexical fingerprints are
+evidence-source aware, so helper lemmas in a technique-named module inherit that
+technique label (recall over precision); assumption flags are signature-level, so
+GRH/RH/EH from a `variable` declaration is not propagated (the Round 6 corpus has none);
+`trilinear_dispersion` has zero support in the current corpus.

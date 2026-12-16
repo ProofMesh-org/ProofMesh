@@ -263,6 +263,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         release: true,
         input_tokens: 120,
         output_tokens: 45,
+        total_tokens: 165,
         submission_id: Some("sub_cp_001".into()),
         request_digest: Some("digest_aaa".into()),
         now: now + 20.0,
@@ -356,6 +357,9 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             recommended_action: "try omega".into(),
             compiler_fact: "error".into(),
             compiler_digest: "unsolved goals".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
             release: true,
             submission_id: Some("sub_fail_1".into()),
             request_digest: Some("fail_digest_1".into()),
@@ -582,6 +586,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         imports: vec!["Init".into()],
         input_tokens: 200,
         output_tokens: 80,
+        total_tokens: 280,
         submission_id: Some("sub_proof_1".into()),
         request_digest: Some("proof_digest_1".into()),
         now: now + 70.0,
@@ -601,6 +606,10 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         .expect("replay verified proof receipt");
     assert!(committed_replay.replayed);
     assert_eq!(committed_replay.merge_version, 1);
+    assert_eq!(
+        session_token_totals(&pool, "leaf_1", leaf_lease.lease_epoch).await,
+        (200, 80, 280)
+    );
 
     let budget_after: Option<i32> =
         sqlx::query_scalar("SELECT max_verify_attempts FROM nodes WHERE node_id = 'leaf_1'")
@@ -694,6 +703,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         initial_activity_ttl_seconds: 300.0,
         input_tokens: 50,
         output_tokens: 25,
+        total_tokens: 75,
         submission_id: Some("sub_skel_1".into()),
         request_digest: Some("skel_digest_1".into()),
         now: now + 85.0,
@@ -838,6 +848,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                 initial_activity_ttl_seconds: 300.0,
                 input_tokens: 10,
                 output_tokens: 10,
+                total_tokens: 20,
                 submission_id: Some(format!("sub_dag_{p}")),
                 request_digest: Some(format!("dag_digest_{p}")),
                 now: now + 95.0,
@@ -927,6 +938,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
             initial_activity_ttl_seconds: 300.0,
             input_tokens: 0,
             output_tokens: 0,
+            total_tokens: 0,
             submission_id: None,
             request_digest: None,
             now: now + 105.0,
@@ -1015,6 +1027,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                     imports: Vec::new(),
                     input_tokens: 10,
                     output_tokens: 5,
+                    total_tokens: 15,
                     submission_id: Some(format!("sub_last2_{round}_{idx}")),
                     request_digest: Some(format!("last2_digest_{round}_{idx}")),
                     now: now + 115.0,
@@ -1147,6 +1160,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                     initial_activity_ttl_seconds: 300.0,
                     input_tokens: 0,
                     output_tokens: 0,
+                    total_tokens: 0,
                     submission_id: None,
                     request_digest: None,
                     now: now + 125.0,
@@ -1235,6 +1249,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         initial_activity_ttl_seconds: 300.0,
         input_tokens: 10,
         output_tokens: 10,
+        total_tokens: 20,
         submission_id: Some("sub_gov_1".into()),
         request_digest: Some("gov_digest_1".into()),
         now: now + 135.0,
@@ -1757,6 +1772,234 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     admin.close().await;
 }
 
+async fn session_token_totals(pool: &PgPoolHandle, node_id: &str, epoch: i32) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT reported_input_tokens::bigint, reported_output_tokens::bigint,
+                reported_total_tokens::bigint
+         FROM contribution_sessions
+         WHERE node_id = $1 AND lease_epoch = $2",
+    )
+    .bind(node_id)
+    .bind(epoch)
+    .fetch_one(pool.pool())
+    .await
+    .expect("query contribution token totals")
+}
+
+#[tokio::test]
+async fn postgres_mcp_writes_preserve_reported_token_totals() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!("pm_n5_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+    let now = 1_700_000_000.0;
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, priority)
+         VALUES ('task_tokens', 'Tokens.Task', 'True', '[]', 'lean', 10)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed token task");
+    for node_id in ["checkpoint_node", "failure_node", "decomp_node"] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id, node_id, status, statement, imports)
+             VALUES ('task_tokens', $1, 'OPEN', 'True', '[]')",
+        )
+        .bind(node_id)
+        .execute(pool.pool())
+        .await
+        .expect("seed token node");
+    }
+
+    let checkpoint_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "checkpoint_node".into(),
+            agent_id: "ada:cp".into(),
+            member_key: "ada".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+            ..Default::default()
+        })
+        .await
+        .expect("claim checkpoint node");
+    let checkpoint = SaveCheckpointRequest {
+        node_id: "checkpoint_node".into(),
+        agent_id: "ada:cp".into(),
+        member_key: "ada".into(),
+        lease_epoch: Some(checkpoint_lease.lease_epoch),
+        expected_version: Some(checkpoint_lease.version),
+        checkpoint_code: "by trivial".into(),
+        release: true,
+        input_tokens: 120,
+        output_tokens: 45,
+        total_tokens: 200,
+        submission_id: Some("sub_cp_tokens".into()),
+        request_digest: Some("cp_tokens_digest".into()),
+        now: now + 10.0,
+    };
+    repo.save_checkpoint(&checkpoint)
+        .await
+        .expect("save checkpoint with explicit total");
+    assert_eq!(
+        session_token_totals(&pool, "checkpoint_node", checkpoint_lease.lease_epoch).await,
+        (120, 45, 200)
+    );
+    repo.save_checkpoint(&checkpoint)
+        .await
+        .expect("replay checkpoint with explicit total");
+    assert_eq!(
+        session_token_totals(&pool, "checkpoint_node", checkpoint_lease.lease_epoch).await,
+        (120, 45, 200)
+    );
+
+    let failure_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "failure_node".into(),
+            agent_id: "ada:fail".into(),
+            member_key: "ada".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+            ..Default::default()
+        })
+        .await
+        .expect("claim failure node");
+    let failure_base = ReportFailureRequest {
+        node_id: "failure_node".into(),
+        agent_id: "ada:fail".into(),
+        member_key: "ada".into(),
+        model_family: "openai".into(),
+        lease_epoch: Some(failure_lease.lease_epoch),
+        expected_version: Some(failure_lease.version),
+        failure_class: "LOCAL_STUCK".into(),
+        strategy_fingerprint: "fp_tokens".into(),
+        tried_approach: "simp".into(),
+        input_tokens: 10,
+        output_tokens: 20,
+        total_tokens: 55,
+        release: false,
+        submission_id: Some("sub_fail_tokens_1".into()),
+        request_digest: Some("fail_tokens_digest_1".into()),
+        now: now + 20.0,
+        ..Default::default()
+    };
+    repo.report_failure(&failure_base)
+        .await
+        .expect("report failure while keeping lease");
+    assert_eq!(
+        session_token_totals(&pool, "failure_node", failure_lease.lease_epoch).await,
+        (10, 20, 55)
+    );
+
+    let mut failure_close = failure_base;
+    failure_close.release = true;
+    failure_close.submission_id = Some("sub_fail_tokens_2".into());
+    failure_close.request_digest = Some("fail_tokens_digest_2".into());
+    failure_close.input_tokens = 30;
+    failure_close.output_tokens = 40;
+    failure_close.total_tokens = 100;
+    failure_close.now = now + 30.0;
+    repo.report_failure(&failure_close)
+        .await
+        .expect("report failure and release lease");
+    assert_eq!(
+        session_token_totals(&pool, "failure_node", failure_lease.lease_epoch).await,
+        (40, 60, 155)
+    );
+    repo.report_failure(&failure_close)
+        .await
+        .expect("replay closing failure request");
+    assert_eq!(
+        session_token_totals(&pool, "failure_node", failure_lease.lease_epoch).await,
+        (40, 60, 155)
+    );
+
+    let decomp_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "decomp_node".into(),
+            agent_id: "ada:decomp".into(),
+            member_key: "ada".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+            ..Default::default()
+        })
+        .await
+        .expect("claim decomposition node");
+    let decomposition = CommitDecompositionRequest {
+        operation: "submit_skeleton".into(),
+        parent_node_id: "decomp_node".into(),
+        agent_id: "ada:decomp".into(),
+        member_key: "ada".into(),
+        lease_epoch: Some(decomp_lease.lease_epoch),
+        expected_version: Some(decomp_lease.version),
+        glue_proof: "by exact token_child".into(),
+        glue_helpers: String::new(),
+        parent_imports: Vec::new(),
+        children: vec![ChildNodeSpec {
+            node_id: "token_child".into(),
+            statement: "True".into(),
+            difficulty: "normal".into(),
+            ..Default::default()
+        }],
+        shared_child_ids: Vec::new(),
+        keep_child_id: None,
+        keep_fallback: "rollback".into(),
+        allowed_tiers: Vec::new(),
+        max_active_leases_per_member: None,
+        lease_ttl_seconds: 600.0,
+        initial_activity_ttl_seconds: 300.0,
+        input_tokens: 50,
+        output_tokens: 25,
+        total_tokens: 90,
+        submission_id: Some("sub_decomp_tokens".into()),
+        request_digest: Some("decomp_tokens_digest".into()),
+        now: now + 40.0,
+    };
+    repo.commit_decomposition(&decomposition)
+        .await
+        .expect("decompose with explicit total");
+    assert_eq!(
+        session_token_totals(&pool, "decomp_node", decomp_lease.lease_epoch).await,
+        (50, 25, 90)
+    );
+    repo.commit_decomposition(&decomposition)
+        .await
+        .expect("replay decomposition with explicit total");
+    assert_eq!(
+        session_token_totals(&pool, "decomp_node", decomp_lease.lease_epoch).await,
+        (50, 25, 90)
+    );
+
+    pool.close().await;
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .expect("connect admin pool");
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .expect("drop test schema");
+    admin.close().await;
+}
+
 /// #410§5: `report_failure` bounds `negative_cache` per node.
 ///
 /// A lease-holding worker repeating `report_failure` (release=false, no
@@ -1846,6 +2089,9 @@ async fn postgres_report_failure_negative_cache_cap() {
             recommended_action: "try omega".into(),
             compiler_fact: "error".into(),
             compiler_digest: "unsolved goals".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
             release: false,
             submission_id: None,
             request_digest: None,
@@ -1892,6 +2138,9 @@ async fn postgres_report_failure_negative_cache_cap() {
                 recommended_action: "try omega".into(),
                 compiler_fact: "error".into(),
                 compiler_digest: "unsolved goals".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 0,
                 release: false,
                 submission_id: None,
                 request_digest: None,
