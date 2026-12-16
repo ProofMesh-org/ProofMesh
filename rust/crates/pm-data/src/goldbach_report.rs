@@ -438,11 +438,34 @@ pub async fn apply_report_result(
         // the next amendment instead of walling this batch.
         frozen_members = roster.keys().cloned().collect();
     }
-    let expected: BTreeMap<u64, String> = roster
-        .iter()
-        .filter(|(member, _)| frozen_members.contains(*member))
-        .map(|(member, (uid, _))| (*uid, member.clone()))
-        .collect();
+    // Prefer the UIDs actually present in the frozen first-send body so a
+    // member that bound after the send (or unbound) cannot wall the first
+    // settlement; fall back to the frozen-member/roster intersection.
+    let sent_uids: Option<std::collections::BTreeSet<u64>> =
+        doc.items[index].frozen_request_body.as_deref().and_then(|body| {
+            serde_json::from_str::<Value>(body).ok().and_then(|v| {
+                v.get("members")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m.get("uid").and_then(Value::as_u64))
+                            .collect::<std::collections::BTreeSet<u64>>()
+                    })
+            })
+        });
+    let uid_to_member: BTreeMap<u64, String> =
+        roster.iter().map(|(m, (uid, _))| (*uid, m.clone())).collect();
+    let expected: BTreeMap<u64, String> = match &sent_uids {
+        Some(uids) if !uids.is_empty() => uids
+            .iter()
+            .map(|uid| (*uid, uid_to_member.get(uid).cloned().unwrap_or_default()))
+            .collect(),
+        _ => roster
+            .iter()
+            .filter(|(member, _)| frozen_members.contains(*member))
+            .map(|(member, (uid, _))| (*uid, member.clone()))
+            .collect(),
+    };
     let already_confirmed = doc.items[index].confirmed;
     let previously_confirmed_points = doc.items[index].confirmed_points;
     let previously_verdict = doc.items[index].confirmed_verdict.clone();

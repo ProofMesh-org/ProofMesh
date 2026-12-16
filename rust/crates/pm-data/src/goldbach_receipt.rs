@@ -344,10 +344,20 @@ async fn freeze_accepted_in_tx(
         }
         None => ProblemPassStaging::empty(),
     };
+    // Desk-scoped dedup: two desks can legitimately carry the same
+    // submission_id, so a match only counts within this desk.
     if doc.items.iter().any(|item| {
-        item.receipt_key == submission_id || (item.task_id == gap && item.run_id == Some(run_id))
+        item.desk.as_deref() == Some(desk)
+            && (item.receipt_key == submission_id
+                || (item.task_id == gap && item.run_id == Some(run_id)))
     }) {
         return Ok(false);
+    }
+    // The outbox entry must agree on the desk; a mis-bound entry is refused.
+    if let Some(entry_desk) = entry["desk"].as_str() {
+        if !entry_desk.is_empty() && entry_desk != desk {
+            return Err(invalid());
+        }
     }
     // The official accepted status must carry the score to distribute; an
     // absent/null points value must not freeze a stage with total_points=None

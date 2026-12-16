@@ -606,6 +606,13 @@ pub async fn confirm_problem_pass(
         }
     }
     let total_appended: f64 = splits.iter().map(|(_, points, _)| *points).sum();
+    if total_points > 0. && splits.is_empty() {
+        // Positive score against an empty ratio vector (cold-start): keep the
+        // batch retryable instead of permanently confirming zero rows; the
+        // first-batch allocation is supplied by the transport fallback.
+        tx.commit().await?;
+        return Ok(0usize);
+    }
     doc.items[index].confirmed = true;
     doc.items[index].confirmed_points = total_appended;
     doc.items[index].confirmed_verdict = Some("manual".into());

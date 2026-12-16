@@ -312,6 +312,20 @@ async fn report_tick_inner(
                 Ok(body) => {
                     frozen_body = Some(body.clone());
                     changed = true;
+                    // Persist the frozen body BEFORE the first send so a crash
+                    // after the receiver succeeds cannot lose it and force a
+                    // re-send with a different body (review: persist-then-send).
+                    if original.frozen_request_body.is_none() {
+                        let _ = persist_item_state(
+                            pool,
+                            &original.receipt_key,
+                            reported,
+                            attempts,
+                            stuck,
+                            Some(&body),
+                        )
+                        .await;
+                    }
                     // An oversized body is a local rejection: the receiver would
                     // answer 400 anyway, so do not burn a network attempt on it.
                     if body.len() as u64 > MAX_REQUEST_BYTES {
