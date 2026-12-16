@@ -17,35 +17,32 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const LIMIT: usize = 16 * 1024;
-pub(super) fn origin(req: &Request) -> String {
+pub(super) fn origin(state: &AppState, _req: &Request) -> String {
+    if let Some(configured) = state
+        .web
+        .as_ref()
+        .map(|w| w.origin().trim())
+        .filter(|o| !o.is_empty())
+    {
+        return configured.trim_end_matches('/').into();
+    }
     if let Ok(v) = std::env::var("PROOFMESH_ORIGIN") {
         if !v.trim().is_empty() {
             return v.trim().trim_end_matches('/').into();
         }
     }
-    let proto = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .filter(|v| matches!(*v, "http" | "https"))
-        .unwrap_or("http");
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
-    format!("{proto}://{host}")
+    // Without deployment configuration, never derive an issuer from request headers.
+    "http://localhost".into()
 }
-fn metadata(req: &Request) -> Value {
-    let o = origin(req);
+fn metadata(state: &AppState, req: &Request) -> Value {
+    let o = origin(state, req);
     json!({"resource":format!("{o}/mcp"),"authorization_servers":[o],"bearer_methods_supported":["header"],"scopes_supported":SCOPES})
 }
-pub async fn protected_resource(State(_): State<AppState>, req: Request) -> Response {
-    json_response(&metadata(&req))
+pub async fn protected_resource(State(state): State<AppState>, req: Request) -> Response {
+    json_response(&metadata(&state, &req))
 }
-pub async fn authorization_server(State(_): State<AppState>, req: Request) -> Response {
-    let o = origin(&req);
+pub async fn authorization_server(State(state): State<AppState>, req: Request) -> Response {
+    let o = origin(&state, &req);
     json_response(&json!({
         "issuer":o,
         "authorization_endpoint":format!("{o}/oauth/authorize"),
@@ -66,6 +63,9 @@ struct Register {
     redirect_uris: Vec<String>,
 }
 pub async fn register(State(state): State<AppState>, req: Request) -> Response {
+    if !super::account::allow_attempt(&state, &req) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    }
     let Ok(bytes) = to_bytes(req.into_body(), LIMIT).await else {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
     };
@@ -160,8 +160,13 @@ fn permitted(auth: &AuthContext, m: &Params) -> std::collections::BTreeSet<Strin
     auth.roles
         .iter()
         .filter(|r| {
-            SCOPES.contains(&r.as_str())
-                && (scopes.iter().all(|s| *s == "mcp") || scopes.contains(&r.as_str()))
+            let scope_name = if r.as_str() == "draft_verifier" {
+                "verifier"
+            } else {
+                r.as_str()
+            };
+            SCOPES.contains(&scope_name)
+                && (scopes.iter().all(|s| *s == "mcp") || scopes.contains(&scope_name))
         })
         .cloned()
         .collect()
@@ -185,7 +190,7 @@ pub async fn authorize(State(state): State<AppState>, req: Request) -> Response 
     {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    if !get("resource").is_empty() && get("resource") != format!("{}/mcp", origin(&req)) {
+    if !get("resource").is_empty() && get("resource") != format!("{}/mcp", origin(&state, &req)) {
         return error(StatusCode::BAD_REQUEST, "invalid_target");
     }
     if get("scope")
@@ -344,7 +349,7 @@ async fn token_body(req: Request) -> Result<std::collections::BTreeMap<String, S
         .collect())
 }
 pub async fn token(State(state): State<AppState>, req: Request) -> Response {
-    let resource = format!("{}/mcp", origin(&req));
+    let resource = format!("{}/mcp", origin(&state, &req));
     let m = match token_body(req).await {
         Ok(v) => v,
         Err(e) => return e,

@@ -13,14 +13,54 @@ use sqlx::Row;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+// Direct and SKIP LOCKED claims compete for the same final slot.
+async fn enforce_member_limit(
+    db: &mut sqlx::PgConnection,
+    member: &str,
+    limit: Option<i64>,
+    now: f64,
+) -> Result<(), DataError> {
+    if let Some(limit) = limit {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema() || ':lease:' || $1))")
+            .bind(member)
+            .execute(&mut *db)
+            .await?;
+        let prefix = format!("{}:", member);
+        let active_count: i64 = sqlx::query_scalar(COUNT_MEMBER_ACTIVE_LEASES)
+            .bind(member)
+            .bind(&prefix)
+            .bind(now)
+            .fetch_one(&mut *db)
+            .await?;
+        if active_count >= limit {
+            return Err(DataError::Conflict(
+                "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn claim_node(
     repo: &PgRepositories,
     req: &ClaimNodeRequest,
 ) -> Result<ClaimedNodeLease, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    if crate::oauth::member_removed(&mut tx, &req.member_key).await? {
+        return Err(DataError::Conflict("member removed".into()));
+    }
     let policy = current_schedule_policy(&mut tx, req.now).await?;
 
+    if !req.planner_override {
+        enforce_member_limit(
+            &mut tx,
+            &req.member_key,
+            req.max_active_leases_per_member,
+            req.now,
+        )
+        .await?;
+    }
     // Lock ONLY the target node row (no global schema advisory lock).
     let row = sqlx::query(LOCK_NODE_WITH_TASK)
         .bind(&req.node_id)
@@ -203,11 +243,21 @@ pub(super) async fn claim_next_node(
 ) -> Result<Option<ClaimedNodeLease>, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    if crate::oauth::member_removed(&mut tx, &req.member_key).await? {
+        return Err(DataError::Conflict("member removed".into()));
+    }
     let policy = current_schedule_policy(&mut tx, req.now).await?;
     if policy.mode == "pause" {
         tx.commit().await?;
         return Ok(None);
     }
+    enforce_member_limit(
+        &mut tx,
+        &req.member_key,
+        req.max_active_leases_per_member,
+        req.now,
+    )
+    .await?;
     let mut task_ids = req.task_ids.as_deref();
     if let ("focus", Some(focused)) = (policy.mode.as_str(), policy.task_id.as_ref()) {
         if task_ids.is_some_and(|ids| !ids.contains(focused)) {
@@ -985,6 +1035,13 @@ pub(super) async fn lock_nodes_ascending(
     tx.commit().await?;
     Ok(snapshots)
 }
+
+const COUNT_MEMBER_ACTIVE_LEASES: &str = "
+SELECT COUNT(*)
+FROM nodes
+WHERE status = 'LEASED'
+  AND lease_expires_at > $3
+  AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)";
 
 const LOCK_NODE_WITH_TASK: &str = "
 SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,

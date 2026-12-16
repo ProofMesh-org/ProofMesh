@@ -1604,7 +1604,7 @@ struct WiredServices {
 pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> {
     let mut mcp = McpConfig {
         default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
-        max_active_leases_per_member: config.max_active_leases_per_member,
+        max_active_leases_per_member: Some(config.max_active_leases_per_member.unwrap_or(4)),
         forward_scoped_toolkit: config.fallback_upstream.is_some(),
         ..McpConfig::default()
     };

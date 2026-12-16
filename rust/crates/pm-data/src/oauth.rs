@@ -251,6 +251,23 @@ fn parse_roles(v: String) -> Result<BTreeSet<String>, DataError> {
     serde_json::from_str(&v).map_err(|e| DataError::Decode(e.to_string()))
 }
 
+pub(crate) async fn member_removed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    member_id: &str,
+) -> Result<bool, DataError> {
+    let roles_json: Option<String> =
+        sqlx::query_scalar("SELECT roles FROM github_members WHERE member_id=$1 FOR SHARE")
+            .bind(member_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some(raw) = roles_json else {
+        return Ok(false);
+    };
+    let parsed: Vec<String> =
+        serde_json::from_str(&raw).map_err(|e| DataError::Decode(e.to_string()))?;
+    Ok(parsed.is_empty())
+}
+
 // A refresh of a descendant must serialize with replay of any ancestor.
 // Take the same transaction lock before reading mutable state or revoking.
 // Subsequent READ COMMITTED statements then see every committed successor.
@@ -331,6 +348,10 @@ impl OAuthRepository for PgOAuthRepository {
         }))
     }
     async fn issue_code(&self, h: String, c: OAuthCodeRecord) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        if member_removed(&mut tx, &c.member_id).await? {
+            return Err(DataError::Conflict("member removed".into()));
+        }
         sqlx::query(
             "INSERT INTO oauth_authorization_codes(code_hash,client_id,redirect_uri,
             code_challenge,resource,member_id,granted_roles,expires_at)
@@ -344,8 +365,9 @@ impl OAuthRepository for PgOAuthRepository {
         .bind(c.member_id)
         .bind(roles(&c.roles))
         .bind(c.expires_at)
-        .execute(self.pool.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
     async fn exchange_code(
@@ -361,6 +383,19 @@ impl OAuthRepository for PgOAuthRepository {
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
 
+        // Membership before credentials, in the same order as removal.
+        let Some(member) = sqlx::query_scalar::<_, String>(
+            "SELECT member_id FROM oauth_authorization_codes WHERE code_hash=$1",
+        )
+        .bind(h)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        if member_removed(&mut tx, &member).await? {
+            return Ok(false);
+        }
         let row = sqlx::query(
             "UPDATE oauth_authorization_codes SET consumed_at=$6
             WHERE code_hash=$1 AND client_id=$2 AND redirect_uri=$3
@@ -376,6 +411,11 @@ impl OAuthRepository for PgOAuthRepository {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else { return Ok(false) };
+        let member_id: String = row.try_get("member_id")?;
+        if member_id != member {
+            tx.commit().await?;
+            return Ok(false);
+        }
         insert_pair(&mut tx, &row, &a.family.clone(), [a, r]).await?;
         tx.commit().await?;
         Ok(true)
@@ -390,8 +430,8 @@ impl OAuthRepository for PgOAuthRepository {
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
 
-        let Some(family) = sqlx::query_scalar::<_, String>(
-            "SELECT family_id FROM oauth_tokens
+        let Some((family, member)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT family_id,member_id FROM oauth_tokens
                 WHERE token_hash=$1 AND client_id=$2 AND kind='refresh'",
         )
         .bind(h)
@@ -401,6 +441,9 @@ impl OAuthRepository for PgOAuthRepository {
         else {
             return Ok(false);
         };
+        if member_removed(&mut tx, &member).await? {
+            return Ok(false);
+        }
         lock_family(&mut tx, &family).await?;
         let Some(old) = sqlx::query(
             "SELECT member_id,granted_roles,used_at,expires_at FROM oauth_tokens
@@ -418,6 +461,12 @@ impl OAuthRepository for PgOAuthRepository {
             return Ok(false);
         }
         if old.try_get::<f64, _>("expires_at")? <= now {
+            return Ok(false);
+        }
+        let member_id: String = old.try_get("member_id")?;
+        if member_id != member {
+            revoke_family(&mut tx, &family).await?;
+            tx.commit().await?;
             return Ok(false);
         }
         sqlx::query("UPDATE oauth_tokens SET used_at=$2 WHERE token_hash=$1")
