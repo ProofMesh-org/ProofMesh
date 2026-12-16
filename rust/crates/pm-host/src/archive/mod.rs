@@ -81,7 +81,9 @@ pub struct Archive {
     dir: PathBuf,
     directory: File,
     _lock: WriterLock,
-    active: Active,
+    active: Option<Active>,
+    next_seq: u64,
+    newest: u64,
     sealed: Vec<Sealed>,
     sealed_bytes: u64,
     budget: u64,
@@ -105,12 +107,16 @@ impl Archive {
                 "archive budget must exceed active segment and reserve",
             ));
         }
+        let dir = dir.components().as_path();
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let md = fs::symlink_metadata(dir)?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?;
+        let md = directory.metadata()?;
         if !md.is_dir() || md.permissions().mode() & 0o077 != 0 {
             return Err(invalid("archive directory must be private (0700)"));
         }
-        let directory = File::open(dir)?;
         let lock = options().create(true).open(dir.join("writer.lock"))?;
         // SAFETY: flock borrows a valid fd owned by lock.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -206,12 +212,22 @@ impl Archive {
                 _ => return Err(invalid("invalid reserve commit marker")),
             }
         }
+        pending.sort_by_key(|(slot, record)| {
+            (record.fields()["stored_ms"].as_u64().unwrap_or(0), *slot)
+        });
         let sealed_bytes = sealed.iter().map(|s| s.bytes).sum();
+        let next_seq = active
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| invalid("sequence exhausted"))?;
+        let newest = active.newest;
         Ok(Self {
             dir: dir.into(),
             directory,
             _lock: lock,
-            active,
+            active: Some(active),
+            next_seq,
+            newest,
             sealed,
             sealed_bytes,
             budget: budget - slots * SLOT as u64,
@@ -224,36 +240,50 @@ impl Archive {
             faulted: false,
         })
     }
+    fn ensure_active(&mut self) -> io::Result<&mut Active> {
+        if self.active.is_none() {
+            let active = Active::new(&self.dir, self.next_seq, self.newest)?;
+            self.directory.sync_all()?;
+            self.active = Some(active);
+        }
+        Ok(self.active.as_mut().expect("active segment initialized"))
+    }
+    fn active_bytes(&self) -> u64 {
+        self.active.as_ref().map_or(0, |a| a.bytes)
+    }
     fn rotate(&mut self) -> io::Result<()> {
-        let Some(first) = self.active.first else {
+        let Some(first) = self.active.as_ref().and_then(|a| a.first) else {
             return Ok(());
         };
-        let seq = self.active.seq;
+        let active = self.active.as_mut().expect("active present");
+        let seq = active.seq;
         let next = seq
             .checked_add(1)
             .ok_or_else(|| invalid("sequence exhausted"))?;
-        let newest = self.active.newest;
+        let newest = active.newest;
+        let sealed_size = active.bytes;
         let path = self
             .dir
             .join(format!("segment-{seq:020}-{first}-{newest}.jsonl"));
         if path.try_exists()? {
             return Err(invalid("sealed segment already exists"));
         }
-        self.active.file.sync_all()?;
+        active.file.sync_all()?;
         fs::rename(self.dir.join(segment_name(seq)), &path)?;
         self.faulted = true;
-        self.directory.sync_all()?;
-        let active = Active::new(&self.dir, next, newest)?;
         self.directory.sync_all()?;
         self.sealed.push(Sealed {
             path,
             seq,
             newest,
-            bytes: self.active.bytes,
+            bytes: sealed_size,
         });
-        self.sealed_bytes += self.active.bytes;
-        self.active = active;
+        self.sealed_bytes += sealed_size;
+        self.active = None;
+        self.next_seq = next;
+        self.newest = newest;
         self.faulted = false;
+        self.ensure_active()?;
         Ok(())
     }
     fn store(&mut self, record: &Record, now: u64) -> io::Result<()> {
@@ -264,18 +294,18 @@ impl Archive {
         }
         let line = record.json_line();
         let bytes = (line.len() + 1) as u64;
-        if self.sealed_bytes + self.active.bytes + bytes > self.budget {
+        if self.sealed_bytes + self.active_bytes() + bytes > self.budget {
             return Err(full());
         }
-        if self
-            .active
-            .first
-            .is_some_and(|first| first / HOUR < now / HOUR)
-            || self.active.bytes + bytes > self.segment_size
-        {
+        if self.active.as_ref().is_some_and(|a| {
+            a.first.is_some_and(|first| first / HOUR < now / HOUR)
+                || a.bytes + bytes > self.segment_size
+        }) {
             self.rotate()?;
         }
-        let file = &mut self.active.file;
+        let active = self.ensure_active()?;
+        let file = &mut active.file;
+        let prior_bytes = active.bytes;
         if let Err(error) = file
             .write_all(line.as_bytes())
             .and_then(|()| file.write_all(b"\n"))
@@ -283,7 +313,7 @@ impl Archive {
         {
             // No later row may follow a partial write. A failed rollback forces recovery.
             if file
-                .set_len(self.active.bytes)
+                .set_len(prior_bytes)
                 .and_then(|()| file.sync_all())
                 .and_then(|()| file.seek(SeekFrom::End(0)))
                 .is_err()
@@ -295,13 +325,16 @@ impl Archive {
         let stored = record.fields()["stored_ms"]
             .as_u64()
             .ok_or_else(|| invalid("missing stored_ms"))?;
-        self.active.first = Some(self.active.first.map_or(stored, |first| first.min(stored)));
-        self.active.newest = self.active.newest.max(stored);
-        self.active.bytes += bytes;
-        if !self.warned && self.sealed_bytes + self.active.bytes >= self.budget - self.budget / 10 {
+        active.first = Some(active.first.map_or(stored, |first| first.min(stored)));
+        active.newest = active.newest.max(stored);
+        active.bytes += bytes;
+        let active_newest = active.newest;
+        self.newest = self.newest.max(active_newest);
+        if !self.warned && self.sealed_bytes + self.active_bytes() >= self.budget - self.budget / 10
+        {
             eprintln!(
                 "pm_archive capacity_warning used={} budget={}",
-                self.sealed_bytes + self.active.bytes,
+                self.sealed_bytes + self.active_bytes(),
                 self.budget
             );
             self.warned = true;
@@ -321,7 +354,7 @@ impl Archive {
             .pending
             .iter()
             .filter_map(|(_, row)| row.fields()["stored_ms"].as_u64())
-            .fold(self.active.newest, u64::max);
+            .fold(self.newest, u64::max);
         let now = now.max(high_water);
         let record = record.with_stored_ms(now);
         match self.store(&record, now) {
@@ -395,16 +428,30 @@ impl Archive {
                 i += 1;
             }
         }
-        if self.active.first.is_some_and(|t| now / HOUR > t / HOUR) {
+        if self
+            .active
+            .as_ref()
+            .and_then(|a| a.first)
+            .is_some_and(|t| now / HOUR > t / HOUR)
+        {
             self.rotate()?;
         }
-        while let Some((slot, record)) = self.pending.last().cloned() {
-            self.store(&record, now)?;
+        while let Some((slot, record)) = self.pending.first().cloned() {
+            let record_ms = record.fields()["stored_ms"].as_u64().unwrap_or(now);
+            self.store(&record, record_ms)?;
             self.reserve.write_all_at(&[0], (slot * SLOT) as u64)?;
             self.reserve.sync_data()?;
-            self.pending.pop();
+            self.pending.remove(0);
         }
-        if self.sealed_bytes + self.active.bytes < self.budget - self.budget / 10 {
+        if self
+            .active
+            .as_ref()
+            .and_then(|a| a.first)
+            .is_some_and(|t| now / HOUR > t / HOUR)
+        {
+            self.rotate()?;
+        }
+        if self.sealed_bytes + self.active_bytes() < self.budget - self.budget / 10 {
             self.warned = false;
             if let Some((first, last, count)) = self.drops.take() {
                 eprintln!("pm_archive recovered dropped={count} first_ms={first} last_ms={last}");
