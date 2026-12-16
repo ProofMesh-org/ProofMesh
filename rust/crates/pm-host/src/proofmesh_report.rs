@@ -34,6 +34,9 @@ pub const MAX_REPORT_ATTEMPTS: u32 = 10;
 const TICK_LOCK_KEY: i64 = 507_001;
 /// Hard cap on the receiver response body (#540 responses are small JSON).
 pub const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+/// The receiver rejects request bodies above 65536 bytes (`handler_post.py`),
+/// so an oversized payload is a local rejection before we ever send it.
+pub const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
 fn now_seconds() -> f64 {
     SystemTime::now()
@@ -181,6 +184,7 @@ async fn persist_item_state(
     reported: bool,
     attempts: u32,
     stuck: bool,
+    frozen_body: Option<&str>,
 ) -> Result<bool, DataError> {
     for _ in 0..3 {
         let mut snapshot = load_staging_snapshot(pool).await?;
@@ -195,6 +199,9 @@ async fn persist_item_state(
         item.reported = reported;
         item.report_attempts = attempts;
         item.report_stuck = stuck;
+        if let Some(body) = frozen_body {
+            item.frozen_request_body = Some(body.to_string());
+        }
         if save_staging_cas(pool, &snapshot.doc, snapshot.version).await? {
             return Ok(true);
         }
@@ -252,134 +259,164 @@ async fn report_tick_inner(
         let mut attempts = original.report_attempts;
         let mut stuck = original.report_stuck;
         let mut changed = false;
+        // T7: the request body is frozen at the first send and reused verbatim
+        // on every retry, so a roster that grew in the meantime cannot rebuild
+        // a different body and trip the receiver's (desk, submission_id) conflict.
+        let mut frozen_body = original.frozen_request_body.clone();
         if attempts >= MAX_REPORT_ATTEMPTS {
             stuck = true;
             changed = true;
         } else if let Some(identity) = identity_for(original) {
-            let payload = build_distribution_payload(
-                &identity,
-                original.total_points.unwrap_or_default(),
-                &original.ratio_vector,
-                &roster,
-            );
-            if payload.members.is_empty() {
-                // Nothing splittable against the known roster: keep staged, do
-                // not burn attempts on an empty batch.
-                continue;
-            }
-            match serde_json::to_string(&payload) {
+            let body_result: Result<String, String> = match frozen_body.clone() {
+                Some(frozen) => Ok(frozen),
+                None => {
+                    let payload = build_distribution_payload(
+                        &identity,
+                        original.total_points.unwrap_or_default(),
+                        &original.ratio_vector,
+                        &roster,
+                    );
+                    if payload.members.is_empty() {
+                        // Nothing splittable against the known roster: keep
+                        // staged, do not burn attempts on an empty batch.
+                        continue;
+                    }
+                    serde_json::to_string(&payload).map_err(|err| err.to_string())
+                }
+            };
+            match body_result {
                 Err(err) => {
                     tracing::warn!(target: "proofmesh.report", %err, "payload serialization failed");
                     attempts += 1;
                     changed = true;
                 }
                 Ok(body) => {
-                    // Sign immediately before each send: a long backlog must not
-                    // reuse the tick-start timestamp past the receiver's window.
-                    let sign_time = now_seconds().max(now).max(0.) as u64;
-                    let (time_header, signature) =
-                        sign_headers(secret, "POST", DISTRIBUTIONS_PATH, sign_time, &body);
-                    let response = client
-                        .post(format!("{base_url}{}", DISTRIBUTIONS_PATH))
-                        .header("X-PM-Uid", signer.to_string())
-                        .header("X-PM-Time", time_header)
-                        .header("X-PM-Signature", signature)
-                        .header("Content-Type", "application/json")
-                        .body(body)
-                        .send()
-                        .await;
-                    let mut outcome: Option<ReportOutcome> = None;
-                    match response {
-                        Err(err) => {
-                            tracing::warn!(target: "proofmesh.report", %err, "receiver send failed");
-                            attempts += 1;
-                            changed = true;
-                        }
-                        Ok(response) => {
-                            // 429 is not a success status: check it first so the
-                            // rate-limit branch is reachable and attempts are
-                            // not burned (review blocking 2).
-                            if response.status().as_u16() == 429 {
-                                tracing::warn!(target: "proofmesh.report", "receiver rate limited; remaining items deferred");
-                                break;
-                            }
-                            if !response.status().is_success()
-                                || response
-                                    .content_length()
-                                    .is_some_and(|len| len > MAX_RESPONSE_BYTES)
-                            {
+                    frozen_body = Some(body.clone());
+                    changed = true;
+                    // An oversized body is a local rejection: the receiver would
+                    // answer 400 anyway, so do not burn a network attempt on it.
+                    if body.len() as u64 > MAX_REQUEST_BYTES {
+                        tracing::warn!(
+                            target: "proofmesh.report",
+                            len = body.len(),
+                            "distribution payload exceeds the receiver request limit"
+                        );
+                        attempts += 1;
+                    } else {
+                        // Sign immediately before each send: a long backlog must not
+                        // reuse the tick-start timestamp past the receiver's window.
+                        let sign_time = now_seconds().max(now).max(0.) as u64;
+                        let (time_header, signature) =
+                            sign_headers(secret, "POST", DISTRIBUTIONS_PATH, sign_time, &body);
+                        let response = client
+                            .post(format!("{base_url}{}", DISTRIBUTIONS_PATH))
+                            .header("X-PM-Uid", signer.to_string())
+                            .header("X-PM-Time", time_header)
+                            .header("X-PM-Signature", signature)
+                            .header("Content-Type", "application/json")
+                            .body(body)
+                            .send()
+                            .await;
+                        let mut outcome: Option<ReportOutcome> = None;
+                        match response {
+                            Err(err) => {
+                                tracing::warn!(target: "proofmesh.report", %err, "receiver send failed");
                                 attempts += 1;
                                 changed = true;
-                            } else {
-                                match read_body_capped(response).await {
-                                    Err(err) => {
-                                        tracing::warn!(target: "proofmesh.report", %err, "receiver body rejected");
-                                        attempts += 1;
-                                        changed = true;
-                                    }
-                                    Ok(bytes) => match String::from_utf8(bytes) {
+                            }
+                            Ok(response) => {
+                                // 429 is not a success status: check it first so the
+                                // rate-limit branch is reachable and attempts are
+                                // not burned (review blocking 2).
+                                if response.status().as_u16() == 429 {
+                                    tracing::warn!(target: "proofmesh.report", "receiver rate limited; remaining items deferred");
+                                    break;
+                                }
+                                if !response.status().is_success() {
+                                    tracing::warn!(
+                                        target: "proofmesh.report",
+                                        status = response.status().as_u16(),
+                                        "receiver returned a non-success status"
+                                    );
+                                    attempts += 1;
+                                    changed = true;
+                                } else if response
+                                    .content_length()
+                                    .is_some_and(|len| len > MAX_RESPONSE_BYTES)
+                                {
+                                    attempts += 1;
+                                    changed = true;
+                                } else {
+                                    match read_body_capped(response).await {
                                         Err(err) => {
-                                            tracing::warn!(target: "proofmesh.report", %err, "receiver body not utf-8");
+                                            tracing::warn!(target: "proofmesh.report", %err, "receiver body rejected");
                                             attempts += 1;
                                             changed = true;
                                         }
-                                        Ok(text) => match serde_json::from_str::<Value>(&text)
-                                            .map_err(|err| err.to_string())
-                                            .and_then(|json| {
-                                                parse_report_response(&json)
-                                                    .map_err(|err| err.to_string())
-                                            }) {
-                                            Ok(parsed) => outcome = Some(parsed),
-                                            Err(message) => {
-                                                tracing::warn!(target: "proofmesh.report", %message, "receiver verdict unparsable");
+                                        Ok(bytes) => match String::from_utf8(bytes) {
+                                            Err(err) => {
+                                                tracing::warn!(target: "proofmesh.report", %err, "receiver body not utf-8");
                                                 attempts += 1;
                                                 changed = true;
                                             }
+                                            Ok(text) => match serde_json::from_str::<Value>(&text)
+                                                .map_err(|err| err.to_string())
+                                                .and_then(|json| {
+                                                    parse_report_response(&json)
+                                                        .map_err(|err| err.to_string())
+                                                }) {
+                                                Ok(parsed) => outcome = Some(parsed),
+                                                Err(message) => {
+                                                    tracing::warn!(target: "proofmesh.report", %message, "receiver verdict unparsable");
+                                                    attempts += 1;
+                                                    changed = true;
+                                                }
+                                            },
                                         },
-                                    },
+                                    }
                                 }
                             }
                         }
-                    }
-                    if let Some(outcome) = outcome {
-                        match outcome {
-                            ReportOutcome::Posted { .. } | ReportOutcome::NoCredit => {
-                                let applied = apply_report_result(
-                                    pool,
-                                    &identity.desk,
-                                    &identity.submission_id,
-                                    &outcome,
-                                    &roster,
-                                    now,
-                                )
-                                .await;
-                                match applied {
-                                    Ok(ApplyOutcome::Applied) => {
-                                        reported = true;
-                                        changed = true;
-                                    }
-                                    Ok(_) => {
-                                        tracing::warn!(
-                                            target: "proofmesh.report",
-                                            receipt_key = %original.receipt_key,
-                                            "report verdict not applied; batch kept for retry"
-                                        );
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            target: "proofmesh.report",
-                                            %err,
-                                            receipt_key = %original.receipt_key,
-                                            "verdict apply failed; batch kept for retry"
-                                        );
-                                        attempts += 1;
-                                        changed = true;
+                        if let Some(outcome) = outcome {
+                            match outcome {
+                                ReportOutcome::Posted { .. } | ReportOutcome::NoCredit => {
+                                    let applied = apply_report_result(
+                                        pool,
+                                        &identity.desk,
+                                        &identity.submission_id,
+                                        &outcome,
+                                        &roster,
+                                        now,
+                                    )
+                                    .await;
+                                    match applied {
+                                        Ok(ApplyOutcome::Applied) => {
+                                            reported = true;
+                                            changed = true;
+                                        }
+                                        Ok(_) => {
+                                            tracing::warn!(
+                                                target: "proofmesh.report",
+                                                receipt_key = %original.receipt_key,
+                                                "report verdict not applied; batch kept for retry"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                target: "proofmesh.report",
+                                                %err,
+                                                receipt_key = %original.receipt_key,
+                                                "verdict apply failed; batch kept for retry"
+                                            );
+                                            attempts += 1;
+                                            changed = true;
+                                        }
                                     }
                                 }
-                            }
-                            ReportOutcome::Pending => {
-                                attempts += 1;
-                                changed = true;
+                                ReportOutcome::Pending => {
+                                    attempts += 1;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -387,7 +424,16 @@ async fn report_tick_inner(
             }
         }
         if changed {
-            match persist_item_state(pool, &original.receipt_key, reported, attempts, stuck).await {
+            match persist_item_state(
+                pool,
+                &original.receipt_key,
+                reported,
+                attempts,
+                stuck,
+                frozen_body.as_deref(),
+            )
+            .await
+            {
                 Ok(true) => advanced += 1,
                 Ok(false) => tracing::warn!(
                     target: "proofmesh.report",

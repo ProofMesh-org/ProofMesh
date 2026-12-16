@@ -83,11 +83,14 @@ fn spawn_receiver(verdicts: Vec<Value>) -> (String, mpsc::Receiver<Value>) {
                 .map(|pos| String::from_utf8_lossy(&buf[..pos]).to_string())
                 .unwrap_or_default()
                 .to_lowercase();
+            let body_start = header_end.map(|pos| pos + 4).unwrap_or(buf.len());
+            let request_body = String::from_utf8_lossy(&buf[body_start..]).to_string();
             tx.send(json!({
                 "verdict": verdict,
                 "signed": headers.contains("x-pm-signature:"),
                 "uid_header": headers.contains("x-pm-uid:"),
                 "time_header": headers.contains("x-pm-time:"),
+                "body": request_body,
             }))
             .unwrap();
             let body = verdict.to_string();
@@ -386,6 +389,143 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
     .unwrap();
     assert_eq!(advanced, 0);
     assert!(rx3.recv_timeout(Duration::from_millis(300)).is_err());
+
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+/// T7: the request body is frozen at the first send. A retry must reuse the
+/// exact bytes even when the roster changed in the meantime, so the receiver's
+/// `(desk, submission_id)` idempotency never sees a different body.
+#[tokio::test]
+async fn report_tick_freezes_the_request_body_across_retries() {
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_report_frozen_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+
+    setting(&pool, "goldbach_report_enabled", json!({"enabled": true})).await;
+    setting(&pool, "internal_score_ledger", json!({"enabled": true})).await;
+    for (uid, login, member) in [(101i64, "alice", "m-a"), (102, "bob", "m-b")] {
+        sqlx::query(
+            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at, legacy_blocked) \
+             VALUES($1,$2,$3,'[]',0,0)",
+        )
+        .bind(uid)
+        .bind(login)
+        .bind(member)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+    setting(
+        &pool,
+        "problem_pass_staging",
+        json!({"schema_version": 2, "captured_at": 1.0, "items": [{
+            "receipt_key": "sub-1",
+            "task_id": "L-g1",
+            "ratio_vector": {"m-a": 0.6, "m-b": 0.4},
+            "captured_at": 1.0,
+            "confirmed": false,
+            "confirmed_points": 0.0,
+            "desk": "D1",
+            "gap": "L-g1",
+            "run_id": 42,
+            "version": 1,
+            "total_points": 100.0,
+            "reported": false,
+            "report_attempts": 0,
+            "report_stuck": false,
+        }]}),
+    )
+    .await;
+
+    let ledger = PgRepositories::new(pool.clone());
+    let client = reqwest::Client::new();
+
+    // Tick 1: the receiver parks the batch (pending); the body is frozen.
+    let (base_url, rx) = spawn_receiver(vec![json!({"status": "pending"})]);
+    pm_host::proofmesh_report::report_tick(
+        &pool,
+        &ledger,
+        &client,
+        &base_url,
+        b"transport-test-secret",
+        101,
+        1_700_000_100.,
+    )
+    .await
+    .unwrap();
+    let first: Value = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body1 = first["body"].as_str().unwrap().to_string();
+    assert!(
+        body1.contains("alice"),
+        "first body must carry the roster login"
+    );
+
+    // The roster changes between the two sends: a rebuilt payload would now
+    // carry "alice2".
+    sqlx::query("UPDATE github_members SET login='alice2' WHERE github_id=101")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    // Tick 2: the retry must send the frozen bytes, not a rebuilt body.
+    let (base_url2, rx2) = spawn_receiver(vec![json!({"status": "pending"})]);
+    pm_host::proofmesh_report::report_tick(
+        &pool,
+        &ledger,
+        &client,
+        &base_url2,
+        b"transport-test-secret",
+        101,
+        1_700_000_200.,
+    )
+    .await
+    .unwrap();
+    let second: Value = rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body2 = second["body"].as_str().unwrap().to_string();
+
+    assert_eq!(body1, body2, "the retry must reuse the frozen request body");
+    assert!(
+        body2.contains("alice"),
+        "frozen body keeps the original login"
+    );
+    assert!(
+        !body2.contains("alice2"),
+        "frozen body must not pick up the new roster"
+    );
+
+    let doc = staging(&pool).await;
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items[0]["report_attempts"], json!(2));
+    assert!(
+        items[0]["frozen_request_body"].as_str().is_some(),
+        "the frozen body must be persisted in staging"
+    );
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

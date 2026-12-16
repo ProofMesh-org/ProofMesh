@@ -383,6 +383,7 @@ async fn freeze_accepted_in_tx(
         reported: false,
         report_attempts: 0,
         report_stuck: false,
+        frozen_request_body: None,
     });
     let payload = serde_json::to_string(&doc)
         .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;

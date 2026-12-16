@@ -77,6 +77,12 @@ pub struct StagedProblemPass {
     pub report_attempts: u32,
     #[serde(default)]
     pub report_stuck: bool,
+    /// The exact request body of the first send (T7). Frozen so a retry cannot
+    /// rebuild a different body from a roster that grew in the meantime and
+    /// trip the receiver's `(desk, submission_id)` conflict. Absent in v1 docs
+    /// and in items that have not been sent yet.
+    #[serde(default)]
+    pub frozen_request_body: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -217,6 +223,7 @@ pub fn stage_new_passes(
             reported: false,
             report_attempts: 0,
             report_stuck: false,
+            frozen_request_body: None,
         });
     }
     out
@@ -877,6 +884,7 @@ mod tests {
             reported: false,
             report_attempts: 0,
             report_stuck: false,
+            frozen_request_body: None,
         };
         assert!(reportable(&item));
         item.run_id = None;

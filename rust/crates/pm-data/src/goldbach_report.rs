@@ -305,18 +305,32 @@ async fn setting_value(pool: &crate::PgPoolHandle, key: &str) -> Result<Option<S
     )
 }
 
+/// Tolerate a setting stored as a JSON string (e.g. `"https://..."` with the
+/// quotes) as well as a bare value, so a mis-typed operator edit does not
+/// silently disable the transport.
+fn unwrap_setting(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(inner) = serde_json::from_str::<String>(trimmed) {
+            return inner.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// The per-member signing uid configured for the transport loop.
 pub async fn signer_uid(pool: &crate::PgPoolHandle) -> Result<Option<u64>, DataError> {
     Ok(setting_value(pool, SIGNER_UID_KEY)
         .await?
-        .and_then(|value| value.trim().parse().ok()))
+        .map(|value| unwrap_setting(&value))
+        .and_then(|value| value.parse().ok()))
 }
 
 /// The configured receiver base URL (no trailing slash enforced here).
 pub async fn receiver_url(pool: &crate::PgPoolHandle) -> Result<Option<String>, DataError> {
     Ok(setting_value(pool, RECEIVER_URL_KEY)
         .await?
-        .map(|value| value.trim().to_string())
+        .map(|value| unwrap_setting(&value))
         .filter(|value| !value.is_empty()))
 }
 
@@ -678,6 +692,28 @@ mod tests {
             signature,
             "ffa080c209b7f114d788e1011e30a988fb67b147a626c1ae550a2da8e00657dc"
         );
+    }
+
+    #[test]
+    fn unwrap_setting_tolerates_json_strings_and_bare_values() {
+        // A bare value passes through trimmed.
+        assert_eq!(
+            unwrap_setting("https://example.test"),
+            "https://example.test"
+        );
+        assert_eq!(unwrap_setting("  42  "), "42");
+        // A JSON-string-wrapped value is unwrapped so a mis-typed operator edit
+        // (stored with the quotes) still yields the intended setting.
+        assert_eq!(
+            unwrap_setting("\"https://example.test\""),
+            "https://example.test"
+        );
+        assert_eq!(unwrap_setting("\" 42 \""), "42");
+        // A quoted string with an escape still decodes.
+        assert_eq!(unwrap_setting("\"a\\nb\""), "a\nb");
+        // A lone quote or an empty value is left as-is (not a JSON string).
+        assert_eq!(unwrap_setting("\""), "\"");
+        assert_eq!(unwrap_setting(""), "");
     }
 
     #[test]
