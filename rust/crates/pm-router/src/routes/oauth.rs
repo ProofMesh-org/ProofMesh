@@ -17,7 +17,29 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const LIMIT: usize = 16 * 1024;
-pub(super) fn origin(state: &AppState, _req: &Request) -> String {
+fn loopback_host_origin(req: &Request) -> Option<String> {
+    let raw = req.headers().get(header::HOST)?.to_str().ok()?.trim();
+    let (host, port) = if let Some(rest) = raw.strip_prefix("[::1]") {
+        ("[::1]", rest.strip_prefix(':'))
+    } else if let Some((h, p)) = raw.split_once(':') {
+        (h, Some(p))
+    } else {
+        (raw, None)
+    };
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        return None;
+    }
+    match port {
+        None => Some(format!("http://{host}")),
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            let parsed: u16 = p.parse().ok()?;
+            (parsed > 0).then(|| format!("http://{host}:{parsed}"))
+        }
+        Some(_) => None,
+    }
+}
+
+pub(super) fn origin(state: &AppState, req: &Request) -> String {
     if let Some(configured) = state
         .web
         .as_ref()
@@ -31,8 +53,9 @@ pub(super) fn origin(state: &AppState, _req: &Request) -> String {
             return v.trim().trim_end_matches('/').into();
         }
     }
-    // Without deployment configuration, never derive an issuer from request headers.
-    "http://localhost".into()
+    // Without deployment configuration, only echo strict loopback Host authorities over
+    // plain HTTP (never trust X-Forwarded-Proto or external Host headers).
+    loopback_host_origin(req).unwrap_or_else(|| "http://localhost".into())
 }
 fn metadata(state: &AppState, req: &Request) -> Value {
     let o = origin(state, req);
@@ -442,4 +465,44 @@ fn error(status: StatusCode, msg: &str) -> Response {
     let mut r = json_response(&json!({"error":msg}));
     *r.status_mut() = status;
     r
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::loopback_host_origin;
+    use axum::{body::Body, extract::Request, http::header};
+
+    fn req_with_host(host: &str) -> Request {
+        Request::builder()
+            .uri("/.well-known/oauth-protected-resource")
+            .header(header::HOST, host)
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn loopback_origin_echoes_only_strict_loopback_authorities() {
+        assert_eq!(
+            loopback_host_origin(&req_with_host("127.0.0.1:18080")).as_deref(),
+            Some("http://127.0.0.1:18080")
+        );
+        assert_eq!(
+            loopback_host_origin(&req_with_host("[::1]:8000")).as_deref(),
+            Some("http://[::1]:8000")
+        );
+        assert_eq!(
+            loopback_host_origin(&req_with_host("localhost:8080")).as_deref(),
+            Some("http://localhost:8080")
+        );
+        assert_eq!(
+            loopback_host_origin(&req_with_host("evil.example:443")),
+            None
+        );
+        assert_eq!(
+            loopback_host_origin(&req_with_host("127.0.0.1.evil.example")),
+            None
+        );
+        assert_eq!(loopback_host_origin(&req_with_host("127.0.0.1:0")), None);
+    }
 }
