@@ -328,33 +328,7 @@ async fn attach_worker_broadcasts(
     payload: &mut Value,
     now: f64,
 ) {
-    // The heartbeat or claim is already committed. Bound the optional
-    // notification read just as the Host bounds the feed after a Prover stop.
-    let feed = state.service().worker_broadcasts(recipient, now);
-    let feed = match tokio::time::timeout(Duration::from_millis(100), feed).await {
-        Ok(Ok(Some(feed))) => feed,
-        Ok(Ok(None)) => return,
-        Err(_) => {
-            tracing::warn!("worker broadcast time budget elapsed");
-            return;
-        }
-        Ok(Err(error)) => {
-            let error = ApiError::from(error);
-            tracing::warn!(
-                error_code = error.code(),
-                status = %error.status(),
-                "worker broadcasts unavailable after committed reply"
-            );
-            return;
-        }
-    };
-    let has_notices = feed["notices"]
-        .as_array()
-        .is_some_and(|notices| !notices.is_empty());
-    let has_schedule = feed["schedule"]["generation"]
-        .as_i64()
-        .is_some_and(|generation| generation != 0);
-    if has_notices || has_schedule {
+    if let Some(feed) = super::pending_broadcasts(state, recipient, now).await {
         if let Some(object) = payload.as_object_mut() {
             object.insert("broadcasts".to_string(), feed);
         }

@@ -38,13 +38,33 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             Some(service.config.model_tiers.query(&session.auth, model_id)?)
         }
         "list_failure_history" => Some(history::list(service, session, args, now).await?),
-        "list_global_notices" | "acknowledge_global_notice" => Some(
-            service
-                .repo
-                .prover_notice_call(name, actor, args, now)
-                .await
-                .map_err(pm_data::DataError::into_domain)?,
-        ),
+        "list_global_notices" | "acknowledge_global_notice" => {
+            let recipient = session.notice_recipient();
+            if name == "acknowledge_global_notice" && recipient.is_none() {
+                return Err(pm_domain::DomainError::Forbidden(
+                    "a member identity is required".into(),
+                )
+                .into());
+            }
+            if name == "list_global_notices" {
+                if args
+                    .get("after_id")
+                    .is_some_and(|v| v.as_i64().is_none_or(|id| id < 0))
+                {
+                    return Err((-32602, "invalid cursor".into()).into());
+                }
+                if args.get("unread").is_some_and(|v| !v.is_boolean()) {
+                    return Err((-32602, "unread must be boolean".into()).into());
+                }
+            }
+            Some(
+                service
+                    .repo
+                    .prover_notice_call(name, recipient.unwrap_or_default(), args, now)
+                    .await
+                    .map_err(pm_data::DataError::into_domain)?,
+            )
+        }
         "publish_global_notice" | "revoke_global_notice" => Some(
             service
                 .repo

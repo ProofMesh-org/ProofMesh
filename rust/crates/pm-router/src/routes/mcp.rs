@@ -411,6 +411,16 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
                 )
                 .await;
             }
+            if let Some(result) = payload.get_mut("result").and_then(Value::as_object_mut) {
+                if let Some(feed) =
+                    super::pending_broadcasts(&state, session.notice_recipient(), now).await
+                {
+                    let meta = result.entry("_meta").or_insert_with(|| json!({}));
+                    if let Some(fields) = meta.as_object_mut() {
+                        fields.insert("proofmesh/broadcasts".into(), feed);
+                    }
+                }
+            }
             if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
                 let is_err = payload.get("error").is_some()
                     || payload

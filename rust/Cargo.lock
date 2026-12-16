@@ -1138,7 +1138,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pm-barrier-ledger"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "serde_json",
  "sha2",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "pm-bench"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "pm-data"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "pm-domain",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "pm-domain"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "pm-executor"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "libc",
  "pm-domain",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "pm-host"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "pm-parity-daemon"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "pm-barrier-ledger",
  "pm-parity-lab",
@@ -1226,14 +1226,14 @@ dependencies = [
 
 [[package]]
 name = "pm-parity-lab"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "pm-barrier-ledger",
 ]
 
 [[package]]
 name = "pm-router"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "pm-schema-bundle"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "pm-domain",
  "serde",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "pm-service"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "pm-sqlite-import"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "pm-success-miner"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "pm-tools"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "pm-worker"
-version = "0.1.0"
+version = "3.1.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",

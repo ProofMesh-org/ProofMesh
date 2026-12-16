@@ -72,32 +72,14 @@ impl ClusterRepository for PgRepositories {
         now: f64,
         query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let state = policy(&mut tx, now).await?;
-        let sql = if query.latest {
-            NOTICE_FEED_DESC
+        let mut tx = if query.audience == "agent"
+            && query.member.as_deref().is_some_and(|id| !id.is_empty())
+        {
+            self.pool.begin_read_write().await?
         } else {
-            NOTICE_FEED_ASC
+            self.pool.begin_read_only().await?
         };
-        let limit: i64 = if query.unread_only && query.latest {
-            8
-        } else {
-            100
-        };
-        let value = list(
-            &mut tx,
-            sqlx::query(sql)
-                .bind(query.after_id)
-                .bind(&query.audience)
-                .bind(state.generation)
-                .bind(&state.mode)
-                .bind(now)
-                .bind(query.public_only)
-                .bind(query.unread_only)
-                .bind(&query.member)
-                .bind(limit),
-        )
-        .await?;
+        let (value, _) = notice_page(&mut tx, now, query).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -190,6 +172,57 @@ async fn policy(db: &mut PgConnection, now: f64) -> Result<SchedulePolicyRecord,
     let latest = optional(db, sqlx::query(LATEST_GENERATION).bind(now)).await?;
     Ok(schedule(latest.as_ref(), now))
 }
+
+/// Only record notices that this authenticated recipient actually receives.
+/// The initial delivery and any later acknowledgement survive retries.
+pub(super) async fn notice_page(
+    db: &mut PgConnection,
+    now: f64,
+    query: &NoticeFeedQuery,
+) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
+    let state = policy(db, now).await?;
+    let sql = if query.latest {
+        NOTICE_FEED_DESC
+    } else {
+        NOTICE_FEED_ASC
+    };
+    let limit: i64 = if query.unread_only && query.latest {
+        8
+    } else {
+        100
+    };
+    let entries: Vec<SiteNoticeRecord> = list(
+        &mut *db,
+        sqlx::query(sql)
+            .bind(query.after_id)
+            .bind(&query.audience)
+            .bind(state.generation)
+            .bind(&state.mode)
+            .bind(now)
+            .bind(query.public_only)
+            .bind(query.unread_only)
+            .bind(&query.member)
+            .bind(limit),
+    )
+    .await?;
+    if query.audience == "agent" && !entries.is_empty() {
+        if let Some(member) = query.member.as_deref().filter(|id| !id.is_empty()) {
+            let ids: Vec<i64> = entries.iter().map(|n| n.id).collect();
+            sqlx::query(
+                "INSERT INTO global_receipts (notice_id, member, delivered_at)
+                 SELECT id, $2, $3 FROM unnest($1::bigint[]) AS notices(id)
+                 ORDER BY id ON CONFLICT (notice_id, member) DO NOTHING",
+            )
+            .bind(ids)
+            .bind(member)
+            .bind(now)
+            .execute(&mut *db)
+            .await?;
+        }
+    }
+    Ok((entries, state))
+}
+
 async fn snapshot(
     db: &mut PgConnection,
     now: f64,

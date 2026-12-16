@@ -152,6 +152,14 @@ impl McpSession {
                 .is_some_and(|r| VERIFIER_ROLES.contains(&r))
     }
 
+    /// Instance sessions receive and acknowledge separately from their parent member.
+    pub fn notice_recipient(&self) -> Option<&str> {
+        self.auth
+            .agent_id
+            .as_deref()
+            .or(self.auth.member_id.as_deref())
+    }
+
     pub fn is_instance(&self) -> bool {
         self.auth.instance_enabled.is_some()
     }
