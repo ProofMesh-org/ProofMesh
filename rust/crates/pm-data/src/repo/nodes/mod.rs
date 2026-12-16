@@ -86,6 +86,125 @@ impl McpProverRepository for PgRepositories {
         args: &serde_json::Value,
         now: f64,
     ) -> Result<serde_json::Value, DataError> {
+        match operation {
+            "publish_global_notice" => {
+                let request_key = args
+                    .get("request_key")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .ok_or_else(|| DataError::Query("request_key is required".into()))?
+                    .to_string();
+                let body = args
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 4096)
+                    .ok_or_else(|| DataError::Query("body is required".into()))?
+                    .to_string();
+                let audience = args
+                    .get("audience")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("agent")
+                    .to_string();
+                if !matches!(audience.as_str(), "human" | "agent") {
+                    return Err(DataError::Query("audience must be human or agent".into()));
+                }
+                let level = args
+                    .get("level")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("info")
+                    .to_string();
+                if !matches!(level.as_str(), "info" | "warning" | "critical") {
+                    return Err(DataError::Query(
+                        "level must be info, warning, or critical".into(),
+                    ));
+                }
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("inform")
+                    .to_string();
+                if !matches!(action.as_str(), "inform" | "normal" | "pause" | "focus") {
+                    return Err(DataError::Query(
+                        "action must be inform, normal, pause, or focus".into(),
+                    ));
+                }
+                let public = args
+                    .get("public")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if public && audience != "human" {
+                    return Err(DataError::Query(
+                        "public notices must target human audience".into(),
+                    ));
+                }
+                let task_id = args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if action == "focus" && task_id.is_none() {
+                    return Err(DataError::Query("focus notice requires task_id".into()));
+                }
+                let opt_ts = |key: &str| -> Result<Option<f64>, DataError> {
+                    match args.get(key) {
+                        None | Some(serde_json::Value::Null) => Ok(None),
+                        Some(v) => {
+                            v.as_f64()
+                                .filter(|n| n.is_finite())
+                                .map(Some)
+                                .ok_or_else(|| {
+                                    DataError::Query(format!("{key} must be a finite number"))
+                                })
+                        }
+                    }
+                };
+                let notice = <Self as AccountAdminRepository>::publish_global_notice(
+                    self,
+                    &PublishNoticeDbParams {
+                        publisher: actor.to_string(),
+                        request_key,
+                        audience,
+                        body,
+                        level,
+                        public,
+                        action,
+                        task_id,
+                        starts_at: opt_ts("starts_at")?,
+                        expires_at: opt_ts("expires_at")?,
+                        deadline: opt_ts("deadline")?,
+                        now,
+                    },
+                )
+                .await?;
+                return Ok(serde_json::json!({
+                    "id": notice.id,
+                    "body": notice.body,
+                    "level": notice.level,
+                    "action": notice.action,
+                    "task_id": notice.task_id,
+                    "starts_at": notice.starts_at,
+                    "expires_at": notice.expires_at,
+                    "deadline": notice.deadline,
+                }));
+            }
+            "revoke_global_notice" => {
+                let id = args
+                    .get("notice_id")
+                    .and_then(|v| v.as_i64())
+                    .filter(|id| *id >= 1)
+                    .ok_or_else(|| {
+                        DataError::Query("notice_id must be a positive integer".into())
+                    })?;
+                <Self as AccountAdminRepository>::revoke_global_notice(self, id, actor, now)
+                    .await?;
+                return Ok(serde_json::json!({"revoked": id}));
+            }
+            _ => {}
+        }
+
         let mut tx = self.pool.begin_read_write().await?;
         let value = match operation {
             "list_global_notices" => {
@@ -124,41 +243,6 @@ impl McpProverRepository for PgRepositories {
                 }
                 serde_json::json!({"acknowledged": id})
             }
-            "publish_global_notice" => {
-                let key = args
-                    .get("request_key")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| DataError::Query("request_key is required".into()))?;
-                let body = args
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| DataError::Query("body is required".into()))?;
-                let audience = args
-                    .get("audience")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("agent");
-                let level = args.get("level").and_then(|v| v.as_str()).unwrap_or("info");
-                let action = args
-                    .get("action")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("inform");
-                let row = sqlx::query("INSERT INTO global_notices(publisher,request_key,audience,body,level,public,action,task_id,created_at,starts_at,expires_at,deadline) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10,$9),$11,$12) RETURNING id, body, level, action, task_id, starts_at, expires_at, deadline")
-                    .bind(actor).bind(key).bind(audience).bind(body).bind(level)
-                    .bind(args.get("public").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .bind(action).bind(args.get("task_id").and_then(|v| v.as_str()))
-                    .bind(now).bind(args.get("starts_at").and_then(|v| v.as_f64()))
-                    .bind(args.get("expires_at").and_then(|v| v.as_f64())).bind(args.get("deadline").and_then(|v| v.as_f64()))
-                    .fetch_one(&mut *tx).await?;
-                serde_json::json!({"id": row.try_get::<i64, _>("id")?, "body": row.try_get::<String, _>("body")?, "level": row.try_get::<String, _>("level")?, "action": row.try_get::<String, _>("action")?, "task_id": row.try_get::<Option<String>, _>("task_id")?, "starts_at": row.try_get::<f64, _>("starts_at")?, "expires_at": row.try_get::<Option<f64>, _>("expires_at")?, "deadline": row.try_get::<Option<f64>, _>("deadline")?})
-            }
-            "revoke_global_notice" => {
-                let id = args
-                    .get("notice_id")
-                    .and_then(|v| v.as_i64())
-                    .ok_or_else(|| DataError::Query("notice_id must be an integer".into()))?;
-                sqlx::query("UPDATE global_notices SET revoked_at=$1, revoked_by=$2 WHERE id=$3 AND revoked_at IS NULL").bind(now).bind(actor).bind(id).execute(&mut *tx).await?;
-                serde_json::json!({"revoked": id})
-            }
             _ => return Err(DataError::Query("unknown notice operation".into())),
         };
         tx.commit().await?;
@@ -178,47 +262,30 @@ impl McpProverRepository for PgRepositories {
                 let node = args
                     .get("target_node_id")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| DataError::Query("target_node_id is required".into()))?;
-                let glue = args
+                let _glue = args
                     .get("glue_proof")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| DataError::Query("glue_proof is required".into()))?;
-                let rationale = args
+                let _rationale = args
                     .get("rationale")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| DataError::Query("rationale is required".into()))?;
-                let row = sqlx::query("SELECT task_id, version FROM nodes WHERE node_id=$1")
+                let row = sqlx::query("SELECT status FROM nodes WHERE node_id=$1")
                     .bind(node)
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| DataError::NotFound(node.into()))?;
-                let task: String = row.try_get("task_id")?;
-                let version: i32 = row.try_get("version")?;
-                let child_specs = args
-                    .get("child_specs")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!([]))
-                    .to_string();
-                let keep_children = args
-                    .get("keep_children")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!([]))
-                    .to_string();
-                let shared = args
-                    .get("shared_child_ids")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!([]))
-                    .to_string();
-                let row = sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,proposer_model_id,proposer_model_family,proposer_harness,proposer_tier,keep_children,shared_child_ids,child_specs,glue_proof,glue_helpers,rationale,target_version,created_at) VALUES(gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING proposal_id, task_id, target_node_id, status, rationale, target_version, created_at")
-                    .bind(&task).bind(node).bind(actor)
-                    .bind(args.get("model_id").and_then(|v| v.as_str()).unwrap_or("unknown"))
-                    .bind(args.get("model_family").and_then(|v| v.as_str()).unwrap_or("unknown"))
-                    .bind(args.get("harness").and_then(|v| v.as_str()).unwrap_or("unknown"))
-                    .bind(args.get("proposer_tier").and_then(|v| v.as_str()).unwrap_or("U"))
-                    .bind(keep_children).bind(shared).bind(child_specs).bind(glue)
-                    .bind(args.get("glue_helpers").and_then(|v| v.as_str()).unwrap_or(""))
-                    .bind(rationale).bind(version).bind(now).fetch_one(&mut *tx).await?;
-                serde_json::json!({"proposal_id":row.try_get::<String,_>("proposal_id")?,"task_id":row.try_get::<String,_>("task_id")?,"target_node_id":row.try_get::<String,_>("target_node_id")?,"status":row.try_get::<String,_>("status")?,"rationale":row.try_get::<String,_>("rationale")?,"target_version":row.try_get::<i32,_>("target_version")?,"created_at":row.try_get::<f64,_>("created_at")?})
+                let status: String = row.try_get("status")?;
+                if matches!(status.as_str(), "PRUNED" | "VERIFIED") {
+                    return Err(DataError::Conflict(format!(
+                        "cannot propose replan for {status} node"
+                    )));
+                }
+                return Err(DataError::Unavailable(
+                    "native propose_replan requires upstream Lean glue verification".into(),
+                ));
             }
             "list_replan_proposals" => {
                 let task = args
@@ -236,22 +303,49 @@ impl McpProverRepository for PgRepositories {
                 let id = args
                     .get("proposal_id")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| DataError::Query("proposal_id is required".into()))?;
                 let decision = args
                     .get("decision")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| DataError::Query("decision is required".into()))?;
-                let status = match decision {
-                    "approve" => "APPROVED",
-                    "reject" => "REJECTED",
-                    _ => {
-                        return Err(DataError::Query(
-                            "decision must be approve or reject".into(),
-                        ))
-                    }
+                if !matches!(decision, "approve" | "reject") {
+                    return Err(DataError::Query(
+                        "decision must be approve or reject".into(),
+                    ));
+                }
+                let current: Option<String> = sqlx::query_scalar(
+                    "SELECT status FROM replan_proposals WHERE proposal_id=$1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(current_status) = current else {
+                    return Err(DataError::NotFound(id.into()));
                 };
-                sqlx::query("UPDATE replan_proposals SET status=$1, reviewed_by=$2, review_note=COALESCE($3,''), reviewed_at=$4 WHERE proposal_id=$5 AND status='PENDING'").bind(status).bind(actor).bind(args.get("review_note").and_then(|v| v.as_str())).bind(now).bind(id).execute(&mut *tx).await?;
-                serde_json::json!({"proposal_id":id,"status":status,"reviewed_by":actor,"reviewed_at":now})
+                if current_status != "PENDING" {
+                    return Err(DataError::Conflict(format!(
+                        "proposal {id} is already {current_status}"
+                    )));
+                }
+                if decision == "approve" {
+                    return Err(DataError::Unavailable(
+                        "native review_replan_proposal approval requires upstream Lean verification and transactional apply".into(),
+                    ));
+                }
+                let result = sqlx::query("UPDATE replan_proposals SET status='REJECTED', reviewed_by=$1, review_note=COALESCE($2,''), reviewed_at=$3 WHERE proposal_id=$4 AND status='PENDING'")
+                    .bind(actor)
+                    .bind(args.get("review_note").and_then(|v| v.as_str()))
+                    .bind(now)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                if result.rows_affected() == 0 {
+                    return Err(DataError::Conflict(format!(
+                        "proposal {id} is no longer pending"
+                    )));
+                }
+                serde_json::json!({"proposal_id":id,"status":"REJECTED","reviewed_by":actor,"reviewed_at":now})
             }
             _ => {
                 return Err(DataError::Query(
@@ -703,7 +797,7 @@ pub(super) async fn insert_receipt_with_kept(
 const SELECT_SCHEDULE_NOTICE: &str = "
 SELECT id, action, task_id, deadline, expires_at, body, starts_at
 FROM global_notices
-WHERE action <> 'inform' AND starts_at <= $1
+WHERE action <> 'inform' AND revoked_at IS NULL AND starts_at <= $1
 ORDER BY id DESC
 LIMIT 1";
 
