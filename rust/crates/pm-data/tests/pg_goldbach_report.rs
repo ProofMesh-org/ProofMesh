@@ -8,7 +8,7 @@
 use pm_data::{
     goldbach_report::{apply_report_result, ReportOutcome},
     problem_pass::load_staging,
-    PgPoolConfig, PgPoolHandle, PgRepositories,
+    PgPoolConfig, PgPoolHandle,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -96,7 +96,6 @@ async fn postgres_report_contract() {
     .await
     .unwrap();
 
-    let repo = PgRepositories::new(pool.clone());
     let roster: BTreeMap<String, (u64, String)> = [
         ("m-a".to_string(), (101, "a".to_string())),
         ("m-b".to_string(), (102, "b".to_string())),
@@ -135,7 +134,7 @@ async fn postgres_report_contract() {
         .unwrap();
 
     // 1. Report switch off: a posted verdict changes nothing.
-    let outcome = apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+    let outcome = apply_report_result(&pool, "D1", "S1", &posted(), &roster, now)
         .await
         .unwrap();
     assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::NotApplied);
@@ -144,7 +143,7 @@ async fn postgres_report_contract() {
 
     // 2. Report switch on: awards land and the staged pass drains.
     set_switch(&pool, "goldbach_report_enabled", true).await;
-    let outcome = apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+    let outcome = apply_report_result(&pool, "D1", "S1", &posted(), &roster, now)
         .await
         .unwrap();
     assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::Applied);
@@ -156,7 +155,7 @@ async fn postgres_report_contract() {
     assert_eq!(points, 100.);
 
     // 3. Replay is idempotent: no second credit.
-    let outcome = apply_report_result(&pool, &repo, "D1", "S1", &posted(), &roster, now)
+    let outcome = apply_report_result(&pool, "D1", "S1", &posted(), &roster, now)
         .await
         .unwrap();
     assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::Applied);
@@ -165,33 +164,17 @@ async fn postgres_report_contract() {
     assert_eq!(item_confirmed(&pool, "S1").await.1, 100.);
 
     // 4. Pending keeps the batch for a later retry.
-    let outcome = apply_report_result(
-        &pool,
-        &repo,
-        "D1",
-        "S2",
-        &ReportOutcome::Pending,
-        &roster,
-        now,
-    )
-    .await
-    .unwrap();
+    let outcome = apply_report_result(&pool, "D1", "S2", &ReportOutcome::Pending, &roster, now)
+        .await
+        .unwrap();
     assert_eq!(outcome, pm_data::goldbach_report::ApplyOutcome::NotApplied);
     assert!(!item_confirmed(&pool, "S2").await.0);
     assert_eq!(problem_pass_count(&pool).await, 2);
 
     // 5. No_credit resolves with zero events (revocation, not invention).
-    apply_report_result(
-        &pool,
-        &repo,
-        "D1",
-        "S2",
-        &ReportOutcome::NoCredit,
-        &roster,
-        now,
-    )
-    .await
-    .unwrap();
+    apply_report_result(&pool, "D1", "S2", &ReportOutcome::NoCredit, &roster, now)
+        .await
+        .unwrap();
     let (confirmed, points) = item_confirmed(&pool, "S2").await;
     assert!(confirmed);
     assert_eq!(points, 0.);
@@ -201,7 +184,6 @@ async fn postgres_report_contract() {
     //    are rejected before any ledger write (review A3).
     let unknown_uid = apply_report_result(
         &pool,
-        &repo,
         "D1",
         "S3",
         &ReportOutcome::Posted {
@@ -215,7 +197,6 @@ async fn postgres_report_contract() {
     assert!(matches!(unknown_uid, pm_data::DataError::Query(_)));
     let missing_uid = apply_report_result(
         &pool,
-        &repo,
         "D1",
         "S3",
         &ReportOutcome::Posted {
@@ -229,7 +210,6 @@ async fn postgres_report_contract() {
     assert!(matches!(missing_uid, pm_data::DataError::Query(_)));
     let unstaged = apply_report_result(
         &pool,
-        &repo,
         "D1",
         "S9",
         &ReportOutcome::Posted {
@@ -248,7 +228,6 @@ async fn postgres_report_contract() {
     set_switch(&pool, "internal_score_ledger", false).await;
     apply_report_result(
         &pool,
-        &repo,
         "D1",
         "S3",
         &ReportOutcome::Posted {
@@ -264,7 +243,6 @@ async fn postgres_report_contract() {
     set_switch(&pool, "internal_score_ledger", true).await;
     apply_report_result(
         &pool,
-        &repo,
         "D1",
         "S3",
         &ReportOutcome::Posted {
@@ -279,4 +257,32 @@ async fn postgres_report_contract() {
     assert_eq!(problem_pass_balance(&pool, "m-a").await, 60.);
     let (_, confirmed_points) = item_confirmed(&pool, "S3").await;
     assert_eq!(confirmed_points, 15.);
+
+    // 8. A replay with the same total but a different per-member split is a
+    //    conflict (blocking 1), not a silent "Applied".
+    let same_sum = apply_report_result(
+        &pool,
+        "D1",
+        "S1",
+        &ReportOutcome::Posted {
+            awards: vec![(101, 100), (102, 0)],
+        },
+        &roster,
+        now,
+    )
+    .await
+    .expect_err("same-sum redistribution must conflict");
+    assert!(matches!(same_sum, pm_data::DataError::Conflict(_)));
+    assert_eq!(problem_pass_balance(&pool, "m-a").await, 60.);
+
+    // 9. A no_credit replay over an already posted batch is a conflict too.
+    let no_credit_after_posted =
+        apply_report_result(&pool, "D1", "S1", &ReportOutcome::NoCredit, &roster, now)
+            .await
+            .expect_err("no_credit over posted must conflict");
+    assert!(matches!(
+        no_credit_after_posted,
+        pm_data::DataError::Conflict(_)
+    ));
+    assert_eq!(problem_pass_count(&pool).await, 4);
 }

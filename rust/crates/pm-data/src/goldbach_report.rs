@@ -18,7 +18,6 @@
 //! `no_credit` resolves the batch with zero events (revocation); `pending`
 //! keeps the batch for a later retry.
 
-use crate::score_ledger::ScoreLedgerRepository;
 use crate::DataError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,9 +54,9 @@ pub struct DistributionPayload {
     pub submission_id: String,
     pub run_id: u64,
     pub version: u64,
-    /// Batch total in contribution units; equals the sum of member weights
-    /// (per-UID ceiling may exceed `total_points × 1e6` by under one unit per
-    /// member; the main site stays authoritative on final amounts).
+    /// Batch total (full denominator) in contribution units. The sum of
+    /// `members[].weight` is never greater than this: unbound members' shares
+    /// stay reserved here even though they carry no uid row (review A2).
     pub total: u64,
     pub members: Vec<DistributionMember>,
 }
@@ -87,31 +86,56 @@ pub fn build_distribution_payload(
     roster: &Roster,
 ) -> DistributionPayload {
     let mut members: Vec<DistributionMember> = Vec::new();
-    let total: u64 = if total_points.is_finite() && total_points > 0. {
+    let mut total: u64 = 0;
+    if total_points.is_finite() && total_points > 0. {
         // The full denominator stays fixed at round(total_points * scale):
         // unbound members' shares keep their weight reserved here even though
         // they have no uid row in `members` (review A2). Round, do not ceil:
         // 0.07 * 1e7 is 700000.0000000001 in f64 and must stay 700000.
-        let total_units = (total_points * UNIT_SCALE).round().max(0.) as u64;
-        for (member_id, share) in shares {
-            if !share.is_finite() || *share <= 0. {
-                continue;
+        let scaled = (total_points * UNIT_SCALE).round();
+        if scaled.is_finite() && scaled >= 0. && scaled <= u64::MAX as f64 {
+            let total_units = scaled as u64;
+            total = total_units;
+            for (member_id, share) in shares {
+                if !share.is_finite() || *share <= 0. {
+                    continue;
+                }
+                let Some((uid, login)) = roster.get(member_id) else {
+                    continue;
+                };
+                let exact = *share * total_units as f64;
+                if !exact.is_finite() {
+                    continue;
+                }
+                let units = (exact.round() as u64).max(1);
+                members.push(DistributionMember {
+                    uid: *uid,
+                    login: login.clone(),
+                    weight: units,
+                });
             }
-            let Some((uid, login)) = roster.get(member_id) else {
-                continue;
-            };
-            let units = ((*share * total_units as f64).round() as u64).max(1);
-            members.push(DistributionMember {
-                uid: *uid,
-                login: login.clone(),
-                weight: units,
-            });
+            // Conservation: the per-member floor of one must never push the
+            // weight sum past the denominator (review blocking 2). If it does,
+            // trim the largest weights until `sum(weight) <= total`.
+            let mut weight_sum: u64 = members.iter().map(|member| member.weight).sum();
+            while weight_sum > total_units {
+                let Some(largest) = members
+                    .iter_mut()
+                    .filter(|member| member.weight > 1)
+                    .max_by_key(|member| member.weight)
+                else {
+                    // Not even one unit per member fits the denominator: fall
+                    // back to an empty allocation instead of violating the
+                    // conservation invariant.
+                    members.clear();
+                    break;
+                };
+                largest.weight -= 1;
+                weight_sum -= 1;
+            }
+            members.sort_by_key(|member| member.uid);
         }
-        members.sort_by_key(|member| member.uid);
-        total_units
-    } else {
-        0
-    };
+    }
     DistributionPayload {
         contract_version: REPORT_CONTRACT_VERSION,
         desk: identity.desk.clone(),
@@ -248,7 +272,6 @@ pub enum ApplyOutcome {
 /// awards being recorded.
 pub async fn apply_report_result(
     pool: &crate::PgPoolHandle,
-    _ledger: &dyn ScoreLedgerRepository,
     desk: &str,
     submission_id: &str,
     outcome: &ReportOutcome,
@@ -332,6 +355,7 @@ pub async fn apply_report_result(
         .collect();
     let already_confirmed = doc.items[index].confirmed;
     let previously_confirmed_points = doc.items[index].confirmed_points;
+    let previously_verdict = doc.items[index].confirmed_verdict.clone();
     let mut awarded_points = 0f64;
     if let ReportOutcome::Posted { awards } = outcome {
         let mut seen = std::collections::BTreeSet::new();
@@ -352,12 +376,40 @@ pub async fn apply_report_result(
             ));
         }
         if already_confirmed {
-            // Identical replay is a pure read; a changed decision on an
-            // already confirmed batch is a loud conflict (A4).
+            // Replay: compare the incoming per-UID awards against the recorded
+            // ledger rows and the winning verdict — any divergence is a loud
+            // conflict, never a silent overwrite (review blocking 1).
+            if matches!(previously_verdict.as_deref(), Some("no_credit")) {
+                return Err(DataError::Conflict(
+                    "a no_credit batch cannot be replayed as posted".into(),
+                ));
+            }
             if (awarded_points - previously_confirmed_points).abs() > 1e-9 {
                 return Err(DataError::Conflict(
                     "confirmed report batch replayed with different awards".into(),
                 ));
+            }
+            for (uid, units) in awards {
+                let Some(member_id) = expected.get(uid) else {
+                    continue;
+                };
+                let key = format!("{submission_id}:settle:{member_id}");
+                let stored: Option<(String, f64)> = sqlx::query_as(
+                    "SELECT source, points FROM internal_score_events WHERE idempotency_key=$1",
+                )
+                .bind(&key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some((source, stored_points)) = stored else {
+                    return Err(DataError::Conflict(
+                        "confirmed batch is missing a recorded member award".into(),
+                    ));
+                };
+                if source != "problem_pass" || (stored_points - *units as f64).abs() > 1e-9 {
+                    return Err(DataError::Conflict(
+                        "confirmed report batch replayed with different per-member awards".into(),
+                    ));
+                }
             }
             tx.commit().await?;
             return Ok(ApplyOutcome::Applied);
@@ -412,12 +464,41 @@ pub async fn apply_report_result(
                 ));
             }
         }
-    } else if already_confirmed {
+    } else if matches!(outcome, ReportOutcome::NoCredit) && already_confirmed {
+        if matches!(previously_verdict.as_deref(), Some("posted")) {
+            return Err(DataError::Conflict(
+                "a posted batch cannot be replayed as no_credit".into(),
+            ));
+        }
+        if previously_confirmed_points.abs() > 1e-9 {
+            return Err(DataError::Conflict(
+                "a credited batch cannot be replayed as no_credit".into(),
+            ));
+        }
+        // Older documents carry no confirmed_verdict: verify no ledger rows
+        // were recorded for this batch's members instead.
+        for member_id in expected.values() {
+            let key = format!("{submission_id}:settle:{member_id}");
+            let exists: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM internal_score_events WHERE idempotency_key=$1")
+                    .bind(&key)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if exists.is_some() {
+                return Err(DataError::Conflict(
+                    "a batch with recorded awards cannot be replayed as no_credit".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         return Ok(ApplyOutcome::Applied);
     }
     doc.items[index].confirmed = true;
     doc.items[index].confirmed_points = awarded_points;
+    doc.items[index].confirmed_verdict = Some(match outcome {
+        ReportOutcome::Posted { .. } => "posted".to_owned(),
+        _ => "no_credit".to_owned(),
+    });
     let payload = serde_json::to_string(&doc)
         .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
     let updated = sqlx::query(

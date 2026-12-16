@@ -52,6 +52,11 @@ pub struct StagedProblemPass {
     pub confirmed: bool,
     /// Points actually appended at confirmation (0 when unsplitable).
     pub confirmed_points: f64,
+    /// The verdict that settled this batch: `posted`, `no_credit` or
+    /// `manual`. Absent in older documents (treated as unknown, compared
+    /// against the recorded ledger rows instead).
+    #[serde(default)]
+    pub confirmed_verdict: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +177,7 @@ pub fn stage_new_passes(
             captured_at: now,
             confirmed: false,
             confirmed_points: 0.,
+            confirmed_verdict: None,
         });
     }
     out
@@ -544,6 +550,7 @@ pub async fn confirm_problem_pass(
     let total_appended: f64 = splits.iter().map(|(_, points, _)| *points).sum();
     doc.items[index].confirmed = true;
     doc.items[index].confirmed_points = total_appended;
+    doc.items[index].confirmed_verdict = Some("manual".into());
     let payload = serde_json::to_string(&doc)
         .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
     let updated = sqlx::query(
@@ -608,6 +615,7 @@ mod tests {
                 captured_at: 10.,
                 confirmed: false,
                 confirmed_points: 0.,
+                confirmed_verdict: None,
             }],
         };
         let staged = stage_new_passes(
@@ -647,6 +655,7 @@ mod tests {
             captured_at: 10.,
             confirmed: false,
             confirmed_points: 0.,
+            confirmed_verdict: None,
         };
         let splits = expand_confirmation(&item, 100.);
         assert_eq!(splits.len(), 2);
@@ -675,6 +684,7 @@ mod tests {
                 captured_at: 10.,
                 confirmed: true,
                 confirmed_points: 100.,
+                confirmed_verdict: None,
             }],
         };
         let back = ProblemPassStaging::read(&staging.to_value()).unwrap();
