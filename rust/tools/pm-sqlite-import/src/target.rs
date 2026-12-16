@@ -89,10 +89,10 @@ async fn prepare(
             continue;
         }
         let spec = cat.get(&table).ok_or(Failure("unmapped source table"))?;
-        if names
-            .iter()
-            .any(|name| !spec.iter().any(|(col, _, _)| col == name))
-        {
+        if names.iter().any(|name| {
+            !spec.iter().any(|(col, _, _)| col == name)
+                && !(table == "verifier_admissions" && name == "image")
+        }) {
             return Err(Failure("unmapped source column"));
         }
         let mut cols = Vec::new();
