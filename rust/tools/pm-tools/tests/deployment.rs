@@ -254,4 +254,69 @@ fn public_metrics_denied() {
         matches!(response.split_whitespace().nth(1), Some("403" | "404")),
         "{response}"
     );
+
+    check_compression_policy(addr);
+}
+
+#[cfg(target_os = "linux")]
+fn check_compression_policy(addr: std::net::SocketAddr) {
+    // Linux routes 127.0.0.2 locally but it is outside the self-check exemption.
+    let client = |source: [u8; 4]| {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .local_address(std::net::IpAddr::from(source))
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap()
+    };
+    let local = client([127, 0, 0, 1]);
+    let external = client([127, 0, 0, 2]);
+    // The missing Engine socket yields 502 when the request passes the proxy gate.
+    for (caller, method, path, encoding, expected) in [
+        (&local, "GET", "/api/tasks", None, 502),
+        (&external, "GET", "/api/tasks", None, 429),
+        (&external, "GET", "/api/patrol/digest", Some("br"), 429),
+        (&external, "GET", "/api/cluster/live", Some("gzip;q=0"), 429),
+        (&external, "GET", "/api/tasks", Some("br, gzip;q=0.5"), 502),
+        (&external, "GET", "/api/runtime", None, 502),
+        (&external, "GET", "/api/health", None, 502),
+        (&external, "GET", "/mcp", None, 429),
+        (&external, "POST", "/mcp", Some("identity"), 429),
+        (&external, "POST", "/mcp", Some("gzip;q=0, zstd"), 502),
+        (&external, "POST", "/api/verifiers/jobs/claim", None, 429),
+        (&external, "POST", "/api/verifiers/builds/claim", None, 429),
+        (
+            &external,
+            "POST",
+            "/api/verifiers/certificates/claim",
+            None,
+            429,
+        ),
+        (&external, "POST", "/api/verifiers/heartbeat", None, 502),
+        (
+            &external,
+            "POST",
+            "/api/verifiers/jobs/x/heartbeat",
+            None,
+            502,
+        ),
+        (
+            &external,
+            "POST",
+            "/api/verifiers/jobs/x/complete",
+            None,
+            502,
+        ),
+    ] {
+        let mut request = caller.request(method.parse().unwrap(), format!("http://{addr}{path}"));
+        if let Some(value) = encoding {
+            request = request.header("Accept-Encoding", value);
+        }
+        let response = request.send().unwrap();
+        assert_eq!(response.status(), expected, "{method} {path} {encoding:?}");
+        if expected == 429 {
+            assert_eq!(response.headers()["retry-after"], "60");
+            assert!(response.text().unwrap().contains("Accept-Encoding"));
+        }
+    }
 }

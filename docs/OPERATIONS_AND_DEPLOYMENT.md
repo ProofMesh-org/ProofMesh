@@ -536,13 +536,22 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 
 ## Caddy 与 pm-host 的同域部署
 
-同机部署时，Caddy 接收公网 HTTPS，并为集群快照、Verifier 列表、任务列表与详情、调度队列和排行榜启用 Zstandard 和 gzip 协商压缩。将 [pm-host.service.example](../deploy/pm-host.service.example)、[pm-host.env.example](../deploy/pm-host.env.example) 和 [Caddyfile.example](../deploy/Caddyfile.example) 配套使用。服务单元读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`；启动前准备已迁移的 PostgreSQL 16 数据库和 Host 凭据。
+同机部署时，Caddy 接收公网 HTTPS，并在站点启用 Zstandard 和 gzip 协商压缩。将 [pm-host.service.example](../deploy/pm-host.service.example)、[pm-host.env.example](../deploy/pm-host.env.example) 和 [Caddyfile.example](../deploy/Caddyfile.example) 配套使用。服务单元读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`；启动前准备已迁移的 PostgreSQL 16 数据库和 Host 凭据。
 
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |
 | `/api/*`、`/mcp`、GitHub 登录和账户 JSON、Client 下载 | `127.0.0.1:8788`，对应环境样例的 `PROOFMESH_RUST_BIND` | 使用测试成员凭据请求 `/api/health`；确认 `/client-bundle.json` 对应待发布的版本 |
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`，可用 `PROOFMESH_WEB_UPSTREAM` 指向实际 Web 服务 | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics` | Caddy 直接响应 404 | 本机采集器直连 `http://127.0.0.1:8788/metrics`，按 Host 配置认证 |
+
+**公网压缩要求。** 外部客户端须在 `Accept-Encoding` 中明确接受 gzip 或 zstd（权重大于零），并按响应的 `Content-Encoding` 解压。以下请求缺少支持的编码时，Caddy 在转发前返回 429 和 `Retry-After: 60`。仅等待重试无法解决编码不兼容，切换前应先升级旧客户端和自写脚本。
+
+- `GET /api/*`（保留 `/api/health` 和 `/api/runtime` 探针），以及 `GET /mcp`。
+- `POST /mcp` 的所有工具调用，以及 `POST /api/verifiers/{jobs,builds,certificates}/claim`。Verifier 的心跳、续租和完成回执继续放行。
+
+模板按直连地址豁免 IPv4 和 IPv6 回环请求。若另有公网 IP 入口，同步应用相同规则。自检经公网回源时优先让探针支持 gzip，必要时仅在部署配置中将本机专用地址加入 `uncompressed` 的豁免列表。若前置代理从回环地址连接 Caddy，应在最外层执行拦截。
+
+从外部请求 `/api/cluster/live?public=1`，分别发送 `Accept-Encoding: identity`、`br`、`gzip;q=0` 验证 429，再用 `gzip` 和 `zstd` 核对 200 与实际编码。小响应可能无需压缩。
 
 `pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。
 
