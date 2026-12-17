@@ -205,6 +205,8 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let mut capabilities: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&caps.sanitized_json)
                 .map_err(|err| DomainError::Internal(err.to_string()))?;
+        capabilities.remove(pm_domain::LIVE_MODULE_COUNT_KEY);
+        capabilities.remove(pm_domain::LIVE_L2_MODULE_COUNT_KEY);
         validation::normalize_inventory_page(&mut capabilities)?;
         let probe = selfcheck::Selfcheck::parse(&mut capabilities)?;
         let (record, mut selfcheck) = self

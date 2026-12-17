@@ -24,6 +24,24 @@ pub struct ContributionNode {
     pub verified_helpers: String,
     pub glue_proof: Option<String>,
     pub glue_helpers: String,
+    /// Precomputed non-empty line count of `verified_*` (for `VERIFIED`) or
+    /// `glue_*` (for `DECOMPOSED`), avoiding repeated transfers of large bodies.
+    pub proof_lines: Option<usize>,
+}
+
+/// Counts non-empty lines using the exact Unicode line separators and trimming
+/// rules used by the live contribution leaderboard.
+pub fn count_proof_lines(text: &str) -> usize {
+    text.split([
+        '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+        '\u{2029}',
+    ])
+    .filter(|line| {
+        !line
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{1f}')
+            .is_empty()
+    })
+    .count()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -83,6 +83,12 @@ pub struct ActiveLeaseRecord {
     pub last_action: String,
 }
 
+/// Internal synthetic keys emitted by the live PostgreSQL verifier projection
+/// in place of full `modules` / `l2_modules` arrays. Stripped on heartbeat
+/// ingestion so callers cannot spoof module counts.
+pub const LIVE_MODULE_COUNT_KEY: &str = "__pm_module_count";
+pub const LIVE_L2_MODULE_COUNT_KEY: &str = "__pm_l2_module_count";
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VerifierWorkerRecord {
     pub worker_id: String,

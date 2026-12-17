@@ -1,6 +1,8 @@
 use super::*;
 use async_trait::async_trait;
+use serde_json::Value;
 use sqlx::Row;
+use std::collections::HashSet;
 
 #[async_trait]
 pub trait ClusterRepository: Send + Sync {
@@ -123,7 +125,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds).await?;
+        let value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -133,7 +135,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let mut raw = presence(&mut tx, now, online_window_seconds).await?;
+        let mut raw = presence(&mut tx, now, online_window_seconds, &self.live_cache).await?;
         raw.capacity.host = super::capacity::host(&mut tx).await?;
         tx.commit().await?;
         Ok(raw)
@@ -146,13 +148,14 @@ impl ClusterRepository for PgRepositories {
         task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let mut value = snapshot(&mut tx, now, online_window_seconds).await?;
+        let mut value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
         value.telemetry = super::telemetry::load(&mut tx).await?;
         if private {
             value.recent_notes = super::telemetry::notes(&mut tx).await?;
         }
         value.capacity = super::capacity::fetch(&mut tx, now, private).await?;
-        value.contributions = super::contribution::load(&mut tx).await?;
+        value.contributions =
+            super::contribution::load(&mut tx, &self.live_cache.node_lines).await?;
         if task_details {
             (value.task_nodes, value.task_failures) =
                 tasks::live_details(&mut tx, now, &value.tasks, private).await?;
@@ -284,6 +287,7 @@ async fn snapshot(
     db: &mut PgConnection,
     now: f64,
     window: f64,
+    cache: &LiveReadCache,
 ) -> Result<ClusterLiveRaw, DataError> {
     Ok(ClusterLiveRaw {
         usage: usage(db, now).await?,
@@ -293,7 +297,7 @@ async fn snapshot(
         totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
-        ..presence(db, now, window).await?
+        ..presence(db, now, window, cache).await?
     })
 }
 
@@ -301,6 +305,7 @@ async fn presence(
     db: &mut PgConnection,
     now: f64,
     window: f64,
+    cache: &LiveReadCache,
 ) -> Result<ClusterLiveRaw, DataError> {
     let researchers = sqlx::query_scalar(ACTIVE_RESEARCHERS)
         .bind(now)
@@ -310,9 +315,134 @@ async fn presence(
         researchers,
         presence: list(db, sqlx::query(PRESENCE).bind(now - window)).await?,
         active_leases: list(db, sqlx::query(ACTIVE_LEASES).bind(now)).await?,
-        verifiers: list(db, sqlx::query(VERIFIERS)).await?,
+        verifiers: load_verifiers(db, &cache.verifier_caps).await?,
         ..Default::default()
     })
+}
+
+const VERIFIER_CAP_FETCH_CHUNK: usize = 64;
+
+struct VerifierCapMiss {
+    index: usize,
+    worker_id: String,
+    ctid: String,
+    xmin: String,
+    bytes: i64,
+}
+
+async fn load_verifiers(
+    db: &mut PgConnection,
+    cap_cache: &Mutex<HashMap<String, CachedRow<String>>>,
+) -> Result<Vec<VerifierWorkerRecord>, DataError> {
+    let raw_rows = sqlx::query(VERIFIERS_META).fetch_all(&mut *db).await?;
+    let mut verifiers = Vec::with_capacity(raw_rows.len());
+    let mut misses = Vec::new();
+    {
+        let guard = cap_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for row in raw_rows {
+            let mut record = VerifierWorkerRecord::decode(&row)?;
+            let cap_bytes: i64 = row.try_get("cap_bytes")?;
+            if cap_bytes > 0 {
+                let ctid: String = row.try_get("row_ctid")?;
+                let xmin: String = row.try_get("row_xmin")?;
+                match guard.get(&record.worker_id) {
+                    Some(hit) if hit.matches(&ctid, &xmin, cap_bytes) => {
+                        record.capabilities_json = hit.value.clone();
+                    }
+                    _ => {
+                        misses.push(VerifierCapMiss {
+                            index: verifiers.len(),
+                            worker_id: record.worker_id.clone(),
+                            ctid,
+                            xmin,
+                            bytes: cap_bytes,
+                        });
+                    }
+                }
+            }
+            verifiers.push(record);
+        }
+    }
+    let mut updates = Vec::with_capacity(misses.len());
+    for chunk in misses.chunks(VERIFIER_CAP_FETCH_CHUNK) {
+        let ids: Vec<String> = chunk.iter().map(|m| m.worker_id.clone()).collect();
+        let fetched = sqlx::query(
+            "SELECT worker_id, capabilities FROM verifier_workers WHERE worker_id = ANY($1::text[])",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *db)
+        .await?;
+        let mut by_id = HashMap::with_capacity(fetched.len());
+        for row in fetched {
+            let id: String = row.try_get("worker_id")?;
+            let caps: String = row.try_get("capabilities")?;
+            by_id.insert(id, caps);
+        }
+        for miss in chunk {
+            let compact = by_id
+                .remove(&miss.worker_id)
+                .map(compact_live_capabilities)
+                .unwrap_or_default();
+            verifiers[miss.index].capabilities_json = compact.clone();
+            updates.push((
+                miss.worker_id.clone(),
+                CachedRow {
+                    ctid: miss.ctid.clone(),
+                    xmin: miss.xmin.clone(),
+                    bytes: miss.bytes,
+                    value: compact,
+                },
+            ));
+        }
+    }
+    {
+        let mut guard = cap_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, entry) in updates {
+            guard.insert(id, entry);
+        }
+        if guard.len() > verifiers.len() {
+            let live_ids: HashSet<&str> = verifiers.iter().map(|v| v.worker_id.as_str()).collect();
+            guard.retain(|id, _| live_ids.contains(id.as_str()));
+        }
+    }
+    Ok(verifiers)
+}
+
+fn compact_live_capabilities(raw: String) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
+        return raw;
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return raw;
+    };
+    let has_heavy = [
+        "modules",
+        "l2_modules",
+        "module_builds",
+        "l2_module_builds",
+        LIVE_MODULE_COUNT_KEY,
+        LIVE_L2_MODULE_COUNT_KEY,
+    ]
+    .into_iter()
+    .any(|key| obj.contains_key(key));
+    if !has_heavy {
+        return raw;
+    }
+    obj.remove(LIVE_MODULE_COUNT_KEY);
+    obj.remove(LIVE_L2_MODULE_COUNT_KEY);
+    obj.remove("module_builds");
+    obj.remove("l2_module_builds");
+    for (field, count_key) in [
+        ("modules", LIVE_MODULE_COUNT_KEY),
+        ("l2_modules", LIVE_L2_MODULE_COUNT_KEY),
+    ] {
+        let count = obj.get(field).and_then(Value::as_array).map(Vec::len);
+        if let Some(len) = count {
+            obj.remove(field);
+            obj.insert(count_key.to_owned(), Value::from(len));
+        }
+    }
+    serde_json::to_string(&value).unwrap_or(raw)
 }
 
 async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> {
@@ -516,12 +646,14 @@ LEFT JOIN member_presence p ON p.member_key = s.member_key
 WHERE n.status = 'LEASED' AND n.lease_expires_at > $1
 ORDER BY n.node_id";
 
-const VERIFIERS: &str = "
+const VERIFIERS_META: &str = "
 SELECT worker_id, trusted, member_id, backend, worker_version, max_concurrency, active_jobs,
-    capabilities AS capabilities_json, last_heartbeat_at, memory_tier, available_memory_bytes,
+    ''::text AS capabilities_json, last_heartbeat_at, memory_tier, available_memory_bytes,
     hardware, hardware_at,
     jobs_completed, jobs_failed, jobs_failed_env, jobs_failed_resource, jobs_failed_transport,
-    total_compile_ms, cooldown_until, manual_cooldown_until
+    total_compile_ms, cooldown_until, manual_cooldown_until,
+    ctid::text AS row_ctid, xmin::text AS row_xmin,
+    octet_length(coalesce(capabilities, ''))::bigint AS cap_bytes
 FROM verifier_workers
 ORDER BY worker_id";
 
@@ -564,3 +696,39 @@ const ACTIVE_RESEARCHERS: &str = "SELECT DISTINCT w.operator  FROM explorations 
     (t.status='GOLDBACH_STANDBY' AND NOT (EXISTS (SELECT 1 FROM exploration_events origin WHERE origin.work_id=w.work_id
     AND origin.kind='goldbach_issued') OR
     (w.planner_agent='goldbach-gateway:auto' AND w.delegated_by!='goldbach-gateway')))) AND w.operator IS NOT NULL AND EXISTS (SELECT 1 FROM exploration_settings s WHERE s.task_id=w.task_id AND s.enabled=1) ORDER BY w.operator";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compact_live_capabilities_preserves_small_and_invalid_payloads() {
+        assert_eq!(compact_live_capabilities("{}".into()), "{}");
+        assert_eq!(compact_live_capabilities("{bad".into()), "{bad");
+    }
+
+    #[test]
+    fn compact_live_capabilities_strips_inventory_and_spoofed_counts() {
+        let raw = json!({
+            "toolchain": "v4",
+            "modules": ["Mathlib.A", "Mathlib.B"],
+            "l2_modules": ["Goldbach.C"],
+            "module_builds": ["Mathlib.A@1"],
+            "l2_module_builds": ["Goldbach.C@1"],
+            "__pm_module_count": 999,
+            "__pm_l2_module_count": 888,
+            "cached_overlays": ["ov1"]
+        })
+        .to_string();
+        let out: Value = serde_json::from_str(&compact_live_capabilities(raw)).unwrap();
+        assert_eq!(out["toolchain"], "v4");
+        assert_eq!(out[LIVE_MODULE_COUNT_KEY], 2);
+        assert_eq!(out[LIVE_L2_MODULE_COUNT_KEY], 1);
+        assert_eq!(out["cached_overlays"], json!(["ov1"]));
+        assert!(out.get("modules").is_none());
+        assert!(out.get("l2_modules").is_none());
+        assert!(out.get("module_builds").is_none());
+        assert!(out.get("l2_module_builds").is_none());
+    }
+}

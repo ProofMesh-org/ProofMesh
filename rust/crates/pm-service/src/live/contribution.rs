@@ -118,16 +118,7 @@ fn known_names(names: BTreeSet<&str>) -> Vec<&str> {
     known
 }
 fn line_count(text: &str) -> usize {
-    text.split([
-        '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
-        '\u{2029}',
-    ])
-    .filter(|line| {
-        !line
-            .trim_matches(|c: char| c.is_whitespace() || c == '\u{1f}')
-            .is_empty()
-    })
-    .count()
+    pm_domain::count_proof_lines(text)
 }
 fn research_kind(kind: &str) -> bool {
     matches!(
@@ -167,9 +158,15 @@ pub(super) fn aggregate(
         let Some(author) = n.contributor.as_deref() else {
             continue;
         };
-        let (proof, helpers) = match n.status.as_str() {
-            "VERIFIED" => (n.verified_body.as_deref(), &n.verified_helpers),
-            "DECOMPOSED" => (n.glue_proof.as_deref(), &n.glue_helpers),
+        let node_lines = match n.status.as_str() {
+            "VERIFIED" => n.proof_lines.unwrap_or_else(|| {
+                line_count(n.verified_body.as_deref().unwrap_or_default())
+                    + line_count(&n.verified_helpers)
+            }),
+            "DECOMPOSED" => n.proof_lines.unwrap_or_else(|| {
+                line_count(n.glue_proof.as_deref().unwrap_or_default())
+                    + line_count(&n.glue_helpers)
+            }),
             _ => continue,
         };
         let harness = n
@@ -179,7 +176,7 @@ pub(super) fn aggregate(
             .unwrap_or("unknown");
         let (person, model, harness) =
             groups.record(canonical_member(author), &n.model_id, harness);
-        person.lines += line_count(proof.unwrap_or_default()) + line_count(helpers);
+        person.lines += node_lines;
         for group in [&mut person.counts, model, harness] {
             if n.status == "VERIFIED" {
                 group.verified_leaves += 1;
