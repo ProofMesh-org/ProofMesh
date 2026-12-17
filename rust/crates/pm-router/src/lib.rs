@@ -1981,6 +1981,9 @@ mod tests {
         assert_eq!(tasks[0]["open_nodes"], 1);
         let etag = header_text(&headers, "etag");
         assert_weak_etag(&etag);
+        let expected_cc = "public, max-age=3, stale-while-revalidate=10";
+        assert_eq!(headers[header::CACHE_CONTROL], expected_cc);
+        assert_eq!(headers[header::VARY], "Authorization, Cookie");
 
         let conditional = Request::builder()
             .uri("/api/cluster/live?public=1")
@@ -1991,6 +1994,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_MODIFIED);
         assert!(body.is_empty());
         assert_eq!(header_text(&headers, "etag"), etag);
+        assert_eq!(headers[header::CACHE_CONTROL], expected_cc);
 
         let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -2026,22 +2030,24 @@ mod tests {
         let app = build_router(state_with(&[RouteGroup::ClusterLive]));
 
         // A prover without `?public=0` must still receive the private view.
-        let (status, _, body) = call(
+        let (status, headers, body) = call(
             app.clone(),
             request_with_token("/api/cluster/live", "member"),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["public"], false);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
 
         // Verifier-only members get the redacted snapshot, like Python.
-        let (status, _, body) = call(
+        let (status, headers, body) = call(
             app.clone(),
             request_with_token("/api/cluster/live", "verifier"),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["public"], true);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
 
         // Anonymous callers keep the public view unless they ask to be private.
         let (status, _, body) = call(app.clone(), request("/api/cluster/live")).await;

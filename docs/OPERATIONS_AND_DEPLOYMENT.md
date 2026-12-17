@@ -513,14 +513,14 @@ Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/
 
 旧调用方无需改参数。新 Web 按页面选择响应内容，建议先升级 Engine。直接使用 HTTP 的脚本应启用自动解压，例如 `curl --compressed`。未声明支持压缩的请求仍会收到原始响应。Engine 内的流量预算继续按代理压缩前的响应体计量。
 
-- 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes` 和 `online.window_seconds`。与完整快照共用权限规则，数据库仅读在线统计所需的记录。
+- 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes` 和 `online.window_seconds`。与完整快照共用权限规则，数据库仅读在线统计所需的记录。匿名请求返回 `Cache-Control: public, max-age=3, stale-while-revalidate=10`（仍保留 `Vary: Authorization, Cookie` 与弱 `ETag`）；已认证请求（含纯 verifier）保持 `private, no-cache`。
 - 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略当前标签不展示的数据。缺省请求保留完整响应。匿名缓存按视图分开，私有快照不进入共享缓存。
 - 工作台通过 `GET /api/tasks/{id}?include_proofs=0` 省略 Planner 的合并源码。完整详情仍遵循原权限。节点本身只含状态、命题和调度等信息。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match`。只有视图内容不变才返回空体 304。客户端按完整查询地址和登录身份隔离缓存，凭据改变时清空。内容有变化时返回所选视图的完整新内容。
 
 ### 可选的代理流量计量
 
-随附的 [traffic.caddy](../deploy/traffic.caddy) 在 Caddy 2.11.6 验证过。若站点已有访问日志，合并现有配置，避免重复登记同一站点。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。先验证完整配置。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时。仅使用固定路径分类，删除请求、响应头和用户标识。默认模板不启用日志。
+随附的 [traffic.caddy](../deploy/traffic.caddy) 在 Caddy 2.11.6 验证过。若站点已有访问日志，合并现有配置，避免重复登记同一站点；若同一 Caddyfile 含多个站点块（如裸 IP 与域名），请为各站点块分配独立日志路径，避免同时轮转同一文件。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。先验证完整配置；注意若以 `root` 执行 `caddy validate`，会按 `0600` 预先创建日志文件，切换前请改用临时路径验证或将属主改回 Caddy 服务账号。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时。仅使用固定路径分类，删除请求、响应头和用户标识。默认模板不启用日志。
 
 对选定时间窗口内的日志按路径与编码汇总，检查未压缩的大响应和 304 命中。下面的命令读取单个文件，跨轮转窗口时应合并相应归档。
 
