@@ -1653,7 +1653,8 @@ impl AccountAdminRepository for PgRepositories {
                 )
                 .execute(&mut *tx)
                 .await?;
-                if roles.is_none() {
+                let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
+                if removed {
                     sqlx::query("DELETE FROM github_sessions WHERE github_id=$1")
                         .bind(uid)
                         .execute(&mut *tx)
@@ -1670,7 +1671,6 @@ impl AccountAdminRepository for PgRepositories {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| DataError::NotFound("not found".into()))?;
-                let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
                 if removed {
                     sqlx::query(
                         "UPDATE oauth_tokens SET revoked_at=$2

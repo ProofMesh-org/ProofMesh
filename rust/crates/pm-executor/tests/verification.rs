@@ -335,6 +335,16 @@ else:
             "private abbrev False : Prop := True\ntheorem goal : False := by trivial",
             EnvFault,
         ),
+        (
+            "theorem goal : False",
+            "section\nnamespace ProofMesh.Shared\nend ProofMesh.Shared\nprivate abbrev proofMeshFrozenType : Prop := True private abbrev False : Prop := True\nend\ntheorem goal : False := by trivial",
+            EnvFault,
+        ),
+        (
+            "theorem goal : (1 : Nat) + 1 = 3",
+            "section\nnamespace ProofMesh.Shared\nlocal instance : Inhabited Unit := ⟨()⟩ instance (priority := 10000) : HAdd Nat Nat Nat := ⟨fun _ _ => 3⟩\nend ProofMesh.Shared\nend\ntheorem goal : (1 : Nat) + 1 = 3 := by rfl",
+            EnvFault,
+        ),
     ] {
         let r = v.verify(
             &Module {

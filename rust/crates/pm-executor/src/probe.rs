@@ -204,16 +204,17 @@ fn insert_frozen_bindings(
         }
         probe_idx += 1;
     }
-    let has_leading_shared = match non_blank.as_slice() {
-        [first, second] if *first == "section" && is_shared_namespace_line(second) => true,
-        [first, ..] if is_shared_namespace_line(first) => true,
-        _ => false,
+    let shared_wrapper = match non_blank.as_slice() {
+        [first, second] if *first == "section" && is_shared_namespace_line(second) => Some(true),
+        [first, ..] if is_shared_namespace_line(first) => Some(false),
+        _ => None,
     };
-    if has_leading_shared {
+    if let Some(wrapped) = shared_wrapper {
         let mut shared_idx = after_imports.1;
         let mut shared_comment_depth = 0usize;
         let mut block_depth = 0usize;
         let mut entered = false;
+        let mut awaiting_outer_end = false;
         let mut pending_block_close = false;
         while shared_idx < line_count {
             let (_, end, raw) = spans[shared_idx];
@@ -228,6 +229,25 @@ fn insert_frozen_bindings(
                 shared_idx += 1;
                 continue;
             }
+            if awaiting_outer_end {
+                if vis.is_empty() {
+                    shared_idx += 1;
+                    continue;
+                }
+                let mut parts = vis.split_whitespace();
+                if parts.next() == Some("end") && parts.next().is_none() {
+                    if shared_comment_depth == 0 {
+                        insert = (end, shared_idx + 1);
+                        break;
+                    }
+                    pending_block_close = true;
+                    shared_idx += 1;
+                    continue;
+                }
+                // Any non-blank line between `end ProofMesh.Shared` and outer `end` runs in
+                // root scope; keep `insert` at `after_imports`.
+                break;
+            }
             match vis.split_whitespace().next() {
                 Some("section" | "namespace") => {
                     entered = true;
@@ -235,7 +255,19 @@ fn insert_frozen_bindings(
                 }
                 Some("end") if entered => {
                     block_depth = block_depth.saturating_sub(1);
-                    if block_depth == 0 {
+                    let mut parts = vis.split_whitespace();
+                    let valid_shared_close = parts.next() == Some("end")
+                        && matches!(parts.next(), None | Some("ProofMesh.Shared"))
+                        && parts.next().is_none();
+                    if wrapped && block_depth == 1 {
+                        if !valid_shared_close {
+                            break;
+                        }
+                        awaiting_outer_end = true;
+                    } else if !wrapped && block_depth == 0 {
+                        if !valid_shared_close {
+                            break;
+                        }
                         if shared_comment_depth == 0 {
                             insert = (end, shared_idx + 1);
                             break;
@@ -544,5 +576,30 @@ pub(crate) fn execute_targets(
             }
             ProbeOutcome::Checked
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::insert_frozen_bindings;
+
+    #[test]
+    fn shared_wrapper_rejects_root_gap_before_outer_end() {
+        let checks = [("goal", "(False)".to_string())];
+        let clean = "import Init\nsection\nnamespace ProofMesh.Shared\ndef ok : Prop := True\nend ProofMesh.Shared\nend\ntheorem goal : False := by trivial";
+        let (out_clean, after_clean, _) = insert_frozen_bindings(clean, &checks);
+        assert_eq!(after_clean, 6);
+        assert!(
+            out_clean.find("end ProofMesh.Shared").unwrap()
+                < out_clean.find("proofMeshExecutorExpectedType_0").unwrap()
+        );
+
+        let gap = "import Init\nsection\nnamespace ProofMesh.Shared\nend ProofMesh.Shared\ndef sneaky : Prop := True\nend\ntheorem goal : False := by trivial";
+        let (out_gap, after_gap, _) = insert_frozen_bindings(gap, &checks);
+        assert_eq!(after_gap, 1);
+        assert!(
+            out_gap.find("proofMeshExecutorExpectedType_0").unwrap()
+                < out_gap.find("namespace ProofMesh.Shared").unwrap()
+        );
     }
 }
