@@ -30,6 +30,10 @@ use serde_json::{json, Value};
 
 use crate::extract::etag_matches_headers;
 
+/// Bound optional broadcast lookups (including first-delivery receipt inserts)
+/// so a slow database cannot stall an already committed MCP or Worker reply.
+const PENDING_BROADCAST_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A notice read must not fail or stall an already committed MCP or Worker reply.
 async fn pending_broadcasts(
     state: &crate::AppState,
@@ -37,11 +41,14 @@ async fn pending_broadcasts(
     now: f64,
 ) -> Option<Value> {
     let feed = state.service().worker_broadcasts(recipient, now);
-    let feed = match tokio::time::timeout(std::time::Duration::from_millis(100), feed).await {
+    let feed = match tokio::time::timeout(PENDING_BROADCAST_BUDGET, feed).await {
         Ok(Ok(Some(feed))) => feed,
         Ok(Ok(None)) => return None,
         Err(_) => {
-            tracing::warn!("agent broadcast time budget elapsed");
+            tracing::warn!(
+                budget_ms = PENDING_BROADCAST_BUDGET.as_millis() as u64,
+                "agent broadcast time budget elapsed"
+            );
             return None;
         }
         Ok(Err(error)) => {

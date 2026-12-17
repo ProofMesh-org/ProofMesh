@@ -12,6 +12,15 @@ pub trait ClusterRepository: Send + Sync {
         now: f64,
         query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError>;
+    async fn notice_feed_with_schedule(
+        &self,
+        now: f64,
+        query: &NoticeFeedQuery,
+    ) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
+        let entries = self.notice_feed(now, query).await?;
+        let state = self.schedule_policy(now).await?;
+        Ok((entries, state))
+    }
     async fn cluster_live_snapshot(
         &self,
         now: f64,
@@ -90,6 +99,13 @@ impl ClusterRepository for PgRepositories {
         now: f64,
         query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError> {
+        Ok(self.notice_feed_with_schedule(now, query).await?.0)
+    }
+    async fn notice_feed_with_schedule(
+        &self,
+        now: f64,
+        query: &NoticeFeedQuery,
+    ) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
         let mut tx = if query.audience == "agent"
             && query.member.as_deref().is_some_and(|id| !id.is_empty())
         {
@@ -97,9 +113,9 @@ impl ClusterRepository for PgRepositories {
         } else {
             self.pool.begin_read_only().await?
         };
-        let (value, _) = notice_page(&mut tx, now, query).await?;
+        let page = notice_page(&mut tx, now, query).await?;
         tx.commit().await?;
-        Ok(value)
+        Ok(page)
     }
     async fn cluster_live_snapshot(
         &self,
@@ -223,29 +239,38 @@ pub(super) async fn notice_page(
     } else {
         100
     };
-    let entries: Vec<SiteNoticeRecord> = list(
-        &mut *db,
-        sqlx::query(sql)
-            .bind(query.after_id)
-            .bind(&query.audience)
-            .bind(state.generation)
-            .bind(&state.mode)
-            .bind(now)
-            .bind(query.public_only)
-            .bind(query.unread_only)
-            .bind(&query.member)
-            .bind(limit),
-    )
-    .await?;
-    if query.audience == "agent" && !entries.is_empty() {
-        if let Some(member) = query.member.as_deref().filter(|id| !id.is_empty()) {
-            let ids: Vec<i64> = entries.iter().map(|n| n.id).collect();
+    let rows = sqlx::query(sql)
+        .bind(query.after_id)
+        .bind(&query.audience)
+        .bind(state.generation)
+        .bind(&state.mode)
+        .bind(now)
+        .bind(query.public_only)
+        .bind(query.unread_only)
+        .bind(&query.member)
+        .bind(limit)
+        .fetch_all(&mut *db)
+        .await?;
+    let record_member = (query.audience == "agent")
+        .then(|| query.member.as_deref().filter(|id| !id.is_empty()))
+        .flatten();
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut undelivered = Vec::new();
+    for row in &rows {
+        let entry = SiteNoticeRecord::decode(row)?;
+        if record_member.is_some() && !row.try_get::<bool, _>("delivered")? {
+            undelivered.push(entry.id);
+        }
+        entries.push(entry);
+    }
+    if let Some(member) = record_member {
+        if !undelivered.is_empty() {
             sqlx::query(
                 "INSERT INTO global_receipts (notice_id, member, delivered_at)
                  SELECT id, $2, $3 FROM unnest($1::bigint[]) AS notices(id)
                  ORDER BY id ON CONFLICT (notice_id, member) DO NOTHING",
             )
-            .bind(ids)
+            .bind(undelivered)
             .bind(member)
             .bind(now)
             .execute(&mut *db)
@@ -328,7 +353,16 @@ async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> 
 
 const NOTICE_FEED_DESC: &str = "
 SELECT n.id, n.publisher, n.request_key, n.audience, n.body, n.level, n.public, n.action,
-       n.task_id, n.created_at, n.starts_at, n.expires_at, n.deadline
+       n.task_id, n.created_at, n.starts_at, n.expires_at, n.deadline,
+       (
+           $2 = 'agent'
+           AND COALESCE($8, '') <> ''
+           AND EXISTS (
+               SELECT 1 FROM global_receipts r
+               WHERE r.notice_id = n.id
+                 AND r.member = $8
+           )
+       ) AS delivered
 FROM global_notices n
 WHERE n.id > $1
   AND n.audience = $2
@@ -355,7 +389,16 @@ LIMIT $9";
 
 const NOTICE_FEED_ASC: &str = "
 SELECT n.id, n.publisher, n.request_key, n.audience, n.body, n.level, n.public, n.action,
-       n.task_id, n.created_at, n.starts_at, n.expires_at, n.deadline
+       n.task_id, n.created_at, n.starts_at, n.expires_at, n.deadline,
+       (
+           $2 = 'agent'
+           AND COALESCE($8, '') <> ''
+           AND EXISTS (
+               SELECT 1 FROM global_receipts r
+               WHERE r.notice_id = n.id
+                 AND r.member = $8
+           )
+       ) AS delivered
 FROM global_notices n
 WHERE n.id > $1
   AND n.audience = $2

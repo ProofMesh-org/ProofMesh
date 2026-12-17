@@ -239,9 +239,9 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
         query: pm_domain::NoticeFeedQuery,
     ) -> Result<Value, DomainError> {
         let site_only = query.audience == "human";
-        let mut entries = self
+        let (mut entries, state) = self
             .repo
-            .notice_feed(now, &query)
+            .notice_feed_with_schedule(now, &query)
             .await
             .map_err(DataError::into_domain)?;
         let cursor = entries.iter().map(|n| n.id).max().unwrap_or(query.after_id);
@@ -260,13 +260,7 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
             .collect();
         let mut result = json!({"notices":notices,"next_cursor":cursor});
         if !site_only {
-            result["schedule"] = schedule(
-                &self
-                    .repo
-                    .schedule_policy(now)
-                    .await
-                    .map_err(DataError::into_domain)?,
-            );
+            result["schedule"] = schedule(&state);
         }
         redact(&mut result, &self.secrets);
         Ok(result)
