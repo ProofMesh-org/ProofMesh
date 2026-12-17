@@ -1,6 +1,7 @@
 """Run local Lean checks for a ProofMesh Host over outbound HTTP(S)."""
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -212,6 +213,7 @@ class VerifierWorker:
         self._selfcheck_generation = None
         self._selfcheck_retired = False
         self._shared_drafts_confirmed = False
+        self._acked_inventory = None
         self._selfcheck_due = 0
         self._selfcheck_retry = SELFCHECK_RETRY_MIN
         self._seen_env_cooldown = None
@@ -401,6 +403,7 @@ class VerifierWorker:
             except Exception:
                 with self._lock:
                     self._shared_drafts_confirmed = False
+                    self._acked_inventory = None
                 raise
 
     def _hardware_for_heartbeat(self):
@@ -507,33 +510,67 @@ class VerifierWorker:
                        memory_tier=self.memory_tier,
                        available_memory_bytes=(memory_pressure or {}).get("available_bytes"))
         inventories = {field: capabilities[field] for field in INVENTORY_FIELDS if field in capabilities}
-        capabilities.update({field: [] for field in inventories})
-        batch = dict(id=secrets.token_hex(16), index=MAX_INVENTORY_PARTS, total=MAX_INVENTORY_PARTS)
-        capabilities["inventory_batch"] = batch
-        budget = MAX_HEARTBEAT_BYTES - len(json.dumps(payload).encode())
-        pages = list(inventory_pages(inventories, budget))
-        if len(pages) > MAX_INVENTORY_PARTS:
-            raise ValueError("verifier module inventory exceeds the batch limit")
-        if len(pages) == 1:
-            del capabilities["inventory_batch"]
-        batch["total"] = len(pages)
+        has_inventory = any(bool(value) for value in inventories.values())
+        local_inv_digest = None
+        if has_inventory:
+            encoded_inv = json.dumps(
+                inventories, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            local_inv_digest = hashlib.sha256(encoded_inv).hexdigest()
         paged_stalled = False
-        for index, page in enumerate(pages):
-            batch["index"] = index
-            capabilities.update(page)
+        sent_digest = False
+        response = {}
+        pages = [{}]
+        index = 0
+        acked = self._acked_inventory
+        if has_inventory and not start_selfcheck and acked is not None and acked[0] == local_inv_digest:
+            for field in inventories:
+                capabilities.pop(field, None)
+            capabilities.pop("inventory_batch", None)
+            capabilities["inventory_digest"] = acked[1]
             with self._lock:
                 payload["active_jobs"] = self._active
-            if len(pages) > 1:
-                response = self._post("heartbeat", payload, timeout=INVENTORY_HEARTBEAT_TIMEOUT)
+            digest_reply = self._post("heartbeat", payload) or {}
+            if digest_reply.get("selfcheck_retired") or digest_reply.get("inventory_digest") == acked[1]:
+                response = digest_reply
+                sent_digest = True
             else:
-                response = self._post("heartbeat", payload)
-            response = response or {}
-            if response.get("selfcheck_retired"):
-                break
-            if index + 1 < len(pages) and response.get("inventory_batch") != batch["id"]:
-                LOG.warning("Host needs an upgrade to receive the complete verifier module inventory")
-                paged_stalled = True
-                break
+                self._acked_inventory = None
+                capabilities.pop("inventory_digest", None)
+        if not sent_digest:
+            capabilities.pop("inventory_digest", None)
+            capabilities.update({field: [] for field in inventories})
+            batch = dict(id=secrets.token_hex(16), index=MAX_INVENTORY_PARTS, total=MAX_INVENTORY_PARTS)
+            capabilities["inventory_batch"] = batch
+            budget = MAX_HEARTBEAT_BYTES - len(json.dumps(payload).encode())
+            pages = list(inventory_pages(inventories, budget))
+            if len(pages) > MAX_INVENTORY_PARTS:
+                raise ValueError("verifier module inventory exceeds the batch limit")
+            if len(pages) == 1:
+                del capabilities["inventory_batch"]
+            batch["total"] = len(pages)
+            for index, page in enumerate(pages):
+                batch["index"] = index
+                capabilities.update(page)
+                with self._lock:
+                    payload["active_jobs"] = self._active
+                if len(pages) > 1:
+                    response = self._post("heartbeat", payload, timeout=INVENTORY_HEARTBEAT_TIMEOUT)
+                else:
+                    response = self._post("heartbeat", payload)
+                response = response or {}
+                if response.get("selfcheck_retired"):
+                    break
+                if index + 1 < len(pages) and response.get("inventory_batch") != batch["id"]:
+                    LOG.warning("Host needs an upgrade to receive the complete verifier module inventory")
+                    paged_stalled = True
+                    break
+            server_digest = response.get("inventory_digest")
+            if (has_inventory and not paged_stalled and not response.get("selfcheck_retired")
+                    and isinstance(server_digest, str) and server_digest.startswith("sha256:")):
+                self._acked_inventory = (local_inv_digest, server_digest)
+            else:
+                self._acked_inventory = None
         if is_checkpoint_enabled():
             hb_flags = []
             if self.verifier.backend == "lean" and not inventories.get("module_builds"):
@@ -1333,6 +1370,7 @@ class VerifierWorker:
         self._selfcheck_generation = None
         self._selfcheck_retired = False
         self._shared_drafts_confirmed = False
+        self._acked_inventory = None
         self._selfcheck_result = None
         self._selfcheck_reported = None
         self._threads = [threading.Thread(target=self._loop, name=f"proofmesh-slot-{i}")

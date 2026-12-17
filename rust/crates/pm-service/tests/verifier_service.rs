@@ -209,6 +209,46 @@ async fn heartbeat_pages_acknowledge_then_publish_complete_inventory() {
 }
 
 #[tokio::test]
+async fn heartbeat_inventory_digest_reuses_or_requests_resync() {
+    use serde_json::{json, Value};
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let full = heartbeat_req("w-dig", "2.14.0", r#"{"modules":["A","B"]}"#);
+    let first = svc.record_heartbeat(&caller, &full, 100.0).await.unwrap();
+    let digest = first.selfcheck["inventory_digest"]
+        .as_str()
+        .expect("inventory_digest")
+        .to_string();
+    assert!(digest.starts_with("sha256:"));
+
+    let slim_caps = json!({"inventory_digest": digest, "toolchain": "v4"}).to_string();
+    let slim = heartbeat_req("w-dig", "2.14.0", &slim_caps);
+    let second = svc.record_heartbeat(&caller, &slim, 110.0).await.unwrap();
+    assert_eq!(second.selfcheck["inventory_digest"], digest);
+    let stored = repo.get_worker("w-dig", 110.0).await.unwrap().unwrap();
+    let caps: Value = serde_json::from_str(&stored.capabilities_json).unwrap();
+    assert_eq!(caps["modules"], json!(["A", "B"]));
+    assert_eq!(caps["toolchain"], "v4");
+
+    let stale_digest = format!("sha256:{}", "00".repeat(32));
+    let stale_caps = json!({"inventory_digest": stale_digest}).to_string();
+    let stale = heartbeat_req("w-dig", "2.14.0", &stale_caps);
+    let third = svc.record_heartbeat(&caller, &stale, 120.0).await.unwrap();
+    assert_eq!(third.selfcheck["inventory_sync_required"], true);
+    let after = repo.get_worker("w-dig", 120.0).await.unwrap().unwrap();
+    let after_caps: Value = serde_json::from_str(&after.capabilities_json).unwrap();
+    assert_eq!(after_caps["modules"], json!(["A", "B"]));
+
+    let both = json!({"inventory_digest": digest, "modules": ["A"]}).to_string();
+    let err = svc
+        .record_heartbeat(&caller, &heartbeat_req("w-dig", "2.14.0", &both), 130.0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::BadRequest(_)));
+}
+
+#[tokio::test]
 async fn worker_can_claim_after_publishing_more_than_one_page_of_modules() {
     use serde_json::json;
     let repo = MockVerifierRepo::new();

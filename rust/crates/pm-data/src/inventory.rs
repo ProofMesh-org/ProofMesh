@@ -3,7 +3,12 @@
 use crate::DataError;
 use pm_domain::{InventoryBatch, INVENTORY_FIELDS};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+pub(crate) const INVENTORY_DIGEST_KEY: &str = "inventory_digest";
+pub(crate) const INVENTORY_SYNC_REQUIRED_KEY: &str = "inventory_sync_required";
 
 type Capabilities = Map<String, Value>;
 
@@ -79,4 +84,47 @@ pub(crate) fn stamp_inventory(caps: &mut Capabilities, backend: &str, now: f64) 
     {
         caps.insert("profile_inventory_at".into(), Value::from(now));
     }
+}
+
+pub(crate) fn reuse_inventory(
+    caps: &mut Capabilities,
+    stored_raw: Option<&str>,
+    expected_digest: &str,
+) -> bool {
+    let Some(raw) = stored_raw else {
+        return false;
+    };
+    let Ok(stored) = serde_json::from_str::<Capabilities>(raw) else {
+        return false;
+    };
+    let current = stored.get(INVENTORY_DIGEST_KEY).and_then(Value::as_str);
+    if current != Some(expected_digest) {
+        return false;
+    }
+    for field in INVENTORY_FIELDS {
+        if let Some(value) = stored.get(field) {
+            caps.insert(field.to_owned(), value.clone());
+        }
+    }
+    true
+}
+
+pub(crate) fn stamp_digest(caps: &mut Capabilities) -> Result<Option<String>, DataError> {
+    let has_entries = INVENTORY_FIELDS.into_iter().any(|field| {
+        caps.get(field)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    });
+    if !has_entries {
+        caps.remove(INVENTORY_DIGEST_KEY);
+        return Ok(None);
+    }
+    let encoded = encode_inventory(caps)?;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(&encoded) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let digest = format!("sha256:{hex}");
+    caps.insert(INVENTORY_DIGEST_KEY.into(), Value::String(digest.clone()));
+    Ok(Some(digest))
 }

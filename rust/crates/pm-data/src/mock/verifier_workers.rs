@@ -265,7 +265,26 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 .inventory
                 .retain(|_, upload| upload.first_expiry > req.now);
             let (mut caps, batch) = crate::inventory::parse_page(&req.capabilities_json)?;
-            let paged = batch.is_some();
+            let requested_digest = caps
+                .remove(crate::inventory::INVENTORY_DIGEST_KEY)
+                .and_then(|v| v.as_str().map(str::to_owned));
+            let paged = batch.is_some() || requested_digest.is_some();
+            if let Some(expected_digest) = requested_digest.as_deref() {
+                let stored = state
+                    .workers
+                    .get(&req.worker_id)
+                    .map(|w| w.capabilities_json.as_str());
+                if !crate::inventory::reuse_inventory(&mut caps, stored, expected_digest) {
+                    record.worker_id = req.worker_id.clone();
+                    Self::hydrate_member_cooldown(state, &mut record);
+                    let mut reply = serde_json::Map::new();
+                    reply.insert(
+                        crate::inventory::INVENTORY_SYNC_REQUIRED_KEY.into(),
+                        serde_json::Value::Bool(true),
+                    );
+                    return Ok((record, reply, false));
+                }
+            }
             if let Some(batch) = batch {
                 if let Some(id) = stage_mock_inventory(
                     &mut state.inventory,
@@ -289,9 +308,10 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 }
             }
             crate::inventory::stamp_inventory(&mut caps, &req.backend, req.now);
+            let inventory_digest = crate::inventory::stamp_digest(&mut caps)?;
             let capabilities_json = serde_json::Value::Object(caps).to_string();
             snapshot.published_capabilities_json = paged.then(|| capabilities_json.clone());
-            let change = transition(snapshot)?;
+            let mut change = transition(snapshot)?;
             if change.retired {
                 Self::hydrate_member_cooldown(state, &mut record);
                 return Ok((record, change.response, false));
@@ -346,6 +366,12 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             }
             entry.last_heartbeat_at = req.now;
 
+            if let Some(digest) = inventory_digest {
+                change.response.insert(
+                    crate::inventory::INVENTORY_DIGEST_KEY.into(),
+                    serde_json::Value::String(digest),
+                );
+            }
             let mut out = entry.clone();
             Self::hydrate_member_cooldown(state, &mut out);
             Ok((out, change.response, true))

@@ -393,9 +393,41 @@ impl VerifierWorkerRepository for PgRepositories {
             return Ok((record, change.response));
         }
         let (mut caps, batch) = crate::inventory::parse_page(&req.capabilities_json)?;
+        let requested_digest = caps
+            .remove(crate::inventory::INVENTORY_DIGEST_KEY)
+            .and_then(|v| v.as_str().map(str::to_owned));
         let width = i32::from(pm_domain::MAX_INVENTORY_PARTS);
         let lane = if instance.is_some() { width } else { 0 };
-        if batch.as_ref().is_none_or(|page| page.index == 0) {
+        if batch.as_ref().is_none_or(|page| page.index == 0) && requested_digest.is_none() {
+            clear_inventory(&mut tx, &req.worker_id, lane, width).await?;
+        }
+        if let Some(expected_digest) = requested_digest.as_deref() {
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT capabilities FROM verifier_workers WHERE worker_id = $1 FOR UPDATE",
+            )
+            .bind(&req.worker_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let reused = crate::inventory::reuse_inventory(
+                &mut caps,
+                stored.as_deref(),
+                expected_digest,
+            );
+            if !reused {
+                let record = fetch_worker_control(&mut tx, &req.worker_id)
+                    .await?
+                    .unwrap_or_else(|| WorkerControlRecord {
+                        worker_id: req.worker_id.clone(),
+                        ..Default::default()
+                    });
+                let mut response = serde_json::Map::new();
+                response.insert(
+                    crate::inventory::INVENTORY_SYNC_REQUIRED_KEY.into(),
+                    serde_json::Value::Bool(true),
+                );
+                tx.commit().await?;
+                return Ok((record, response));
+            }
             clear_inventory(&mut tx, &req.worker_id, lane, width).await?;
         }
         if let Some(page) = &batch {
@@ -414,9 +446,11 @@ impl VerifierWorkerRepository for PgRepositories {
             clear_inventory(&mut tx, &req.worker_id, lane, width).await?;
         }
         crate::inventory::stamp_inventory(&mut caps, &req.backend, req.now);
+        let inventory_digest = crate::inventory::stamp_digest(&mut caps)?;
         let capabilities_json = serde_json::Value::Object(caps).to_string();
-        snapshot.published_capabilities_json = batch.map(|_| capabilities_json.clone());
-        let change = transition(snapshot)?;
+        let hydrate = batch.is_some() || requested_digest.is_some();
+        snapshot.published_capabilities_json = hydrate.then(|| capabilities_json.clone());
+        let mut change = transition(snapshot)?;
         if let Some(challenge) = change.handoff_challenge {
             let record = fetch_worker_control(&mut tx, &req.worker_id)
                 .await?
@@ -485,6 +519,12 @@ impl VerifierWorkerRepository for PgRepositories {
             &format!("worker_heartbeat:{}", req.worker_id),
         )
         .await?;
+        if let Some(digest) = inventory_digest {
+            change.response.insert(
+                crate::inventory::INVENTORY_DIGEST_KEY.into(),
+                serde_json::Value::String(digest),
+            );
+        }
         tx.commit().await?;
         Ok((record, change.response))
     }
