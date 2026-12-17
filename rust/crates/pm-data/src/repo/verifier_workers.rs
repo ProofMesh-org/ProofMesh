@@ -408,11 +408,8 @@ impl VerifierWorkerRepository for PgRepositories {
             .bind(&req.worker_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let reused = crate::inventory::reuse_inventory(
-                &mut caps,
-                stored.as_deref(),
-                expected_digest,
-            );
+            let reused =
+                crate::inventory::reuse_inventory(&mut caps, stored.as_deref(), expected_digest);
             if !reused {
                 let record = fetch_worker_control(&mut tx, &req.worker_id)
                     .await?
