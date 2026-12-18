@@ -103,10 +103,6 @@ fn round_two(baseline: &Value, feedback: Option<&Value>, max_n: u32) -> Result<V
                 break;
             }
         }
-        let Some(next) = n.checked_add(2) else {
-            break;
-        };
-        n = next;
     }
     let mut candidate = baseline.clone();
     candidate["id"] = json!(if feedback.is_some() {
