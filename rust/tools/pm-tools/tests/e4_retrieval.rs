@@ -117,3 +117,25 @@ fn declaration_cues_and_subset_survive_health_refresh() {
         json!(["conditional_vs_proven"])
     );
 }
+
+#[test]
+fn lean_names_keep_case_on_update_reload_and_withdrawal() {
+    for field in ["qualified_name", "decl_name"] {
+        let mut b = batch();
+        b["updates"] = json!([{"source":"toy","revision":"r1","state":"complete","entries":[
+            {(field):"Demo.LemmaA","title":"synthetic first"},
+            {(field):"Demo.lemmaA","title":"synthetic second"},
+            {"id":"Decl:Demo.LemmaA","title":"synthetic third"}
+        ]}]);
+        let (r, idx) = run(Ok(Index::default()), b.clone());
+        assert_eq!(r["gaps"][0]["hits"].as_array().unwrap().len(), 3);
+        b["updates"] = json!([{"source":"toy","revision":"r2","entries":[
+            {(field):"Demo.lemmaA","withdrawn":true}
+        ]}]);
+        let (r, _) = run(reload(&idx.unwrap()), b);
+        let hits = r["gaps"][0]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|h| h["title"] == "synthetic first"));
+        assert!(hits.iter().all(|h| h["title"] != "synthetic second"));
+    }
+}

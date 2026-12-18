@@ -192,6 +192,7 @@ struct E4KitEntry {
     module: String,
     scopes: Vec<String>,
     symbols: Vec<String>,
+    preconditions: Option<Value>,
 }
 
 fn e4_source<'a>(snapshot: &'a Value, source: &str) -> Result<Option<&'a Value>, String> {
@@ -269,6 +270,7 @@ fn e4_kit_entry(snapshot: &Value, source: &Value, key: &str) -> Result<Option<E4
         module,
         scopes: e4_string_list(body.get("applicable_shift_regimes")),
         symbols: e4_string_list(body.get("symbols")),
+        preconditions: body.get("preconditions").cloned(),
     }))
 }
 
@@ -374,6 +376,10 @@ pub fn toolkit_changes_from_e4_snapshots(
                     Some(&new.fingerprint),
                     "updated",
                 );
+                // A changed module contract affects retained symbols too.
+                let module_wide = old.module != new.module
+                    || old.preconditions != new.preconditions
+                    || sorted_unique(&old.scopes) != sorted_unique(&new.scopes);
                 let mut scopes = old.scopes.into_iter().collect::<BTreeSet<_>>();
                 scopes.extend(new.scopes);
                 let old_symbols = old.symbols.into_iter().collect::<BTreeSet<_>>();
@@ -386,10 +392,14 @@ pub fn toolkit_changes_from_e4_snapshots(
                     from_revision: from_revision.to_owned(),
                     to_revision: Some(to_revision.to_owned()),
                     affected_scopes: scopes.into_iter().collect(),
-                    changed_declarations: old_symbols
-                        .symmetric_difference(&new_symbols)
-                        .cloned()
-                        .collect(),
+                    changed_declarations: if module_wide {
+                        Vec::new()
+                    } else {
+                        old_symbols
+                            .symmetric_difference(&new_symbols)
+                            .cloned()
+                            .collect()
+                    },
                 });
             }
             _ => {}

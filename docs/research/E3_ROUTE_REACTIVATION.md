@@ -50,7 +50,7 @@ E4 当前保存的是 `closeout_retrieval::batch::Index::snapshot()` 形态的�
 | `from_revision` | 旧快照 `sources[source].revision`。 |
 | `to_revision` | `updated` 使用新快照 `sources[source].revision`；`retracted` 为 `null`。若 fingerprint 改变但源 revision 没前进，适配器返回错误而不是造一个无效事件。 |
 | `affected_scopes` | `updated` 取旧/新 `applicable_shift_regimes` 的并集；`retracted` 取旧条目的集合。 |
-| `changed_declarations` | `updated` 取旧/新 `symbols` 的对称差；`retracted` 取旧条目的全部 `symbols`。空集按模块级变更处理。 |
+| `changed_declarations` | 更新时若模块、适用范围或 `preconditions` 改变，传空集触发模块级复查，否则取旧/新 `symbols` 的对称差。撤回取旧条目的全部 `symbols`。空集按模块级变更处理。 |
 
 适配器只处理 `kind="kit"` 且有 `import` 的条目，其他来源/条目保留在 E4 索引中但不进入 E3 规则。`contracts/e3/e4-reactivation-contract.json` 是该契约的可复跑夹具：它用 E4 快照相同时的 `sources`/`entries`/`fingerprint`/`provenance`/`contents` 字段表示一次工具更新和随后撤回，并用同名 `route_id` 跨项目/任务/目标版本的路线验证不会折叠。测试直接调用上面的适配器、`reactivation_suggestion` 和 `ReactivationStore`。
 

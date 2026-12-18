@@ -34,11 +34,16 @@ impl Row {
 }
 
 fn key(e: &Value) -> Result<String, String> {
-    ["id", "qualified_name", "decl_name"]
+    if let Some(id) = e["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(id.to_ascii_lowercase());
+    }
+    // Explicit IDs are ASCII-folded. Uppercase prefix keeps Lean names in a
+    // disjoint namespace even if an ID has the same spelling.
+    ["qualified_name", "decl_name"]
         .iter()
-        .find_map(|k| e[k].as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .filter_map(|k| e[k].as_str().map(str::trim))
+        .find(|s| !s.is_empty())
+        .map(|s| format!("Decl:{s}"))
         .ok_or("entry needs id".into())
 }
 fn split_entry(e: &Value) -> (Row, Value) {

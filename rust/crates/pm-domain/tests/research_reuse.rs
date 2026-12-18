@@ -309,3 +309,31 @@ fn e4_snapshot_contract_projects_update_retraction_and_idempotency() {
         "route-evidence:retract"
     );
 }
+
+#[test]
+fn changed_scope_rechecks_retained_symbol_even_when_another_is_added() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/e3/e4-reactivation-contract.json"
+    ))
+    .unwrap();
+    let mut route: ResearchRouteToolUse =
+        serde_json::from_value(fixture["routes"][0].clone()).unwrap();
+    route.declarations = vec![fixture["previous_symbols"][0].as_str().unwrap().into()];
+    let mut next = fixture["updated_snapshot"].clone();
+    let kit = &mut next["contents"]["fp-vaughan-v2"];
+    kit["symbols"] = fixture["previous_symbols"].clone();
+    kit["symbols"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("extra_lemma"));
+    let check = |next: &Value| {
+        let events =
+            toolkit_changes_from_e4_snapshots(&fixture["previous_snapshot"], next, "toolkit")
+                .unwrap();
+        reactivation_suggestion(&events[0], std::slice::from_ref(&route)).is_some()
+    };
+    assert!(!check(&next));
+    next["contents"]["fp-vaughan-v2"]["applicable_shift_regimes"] =
+        serde_json::json!(["fixed_shift"]);
+    assert!(check(&next));
+}
