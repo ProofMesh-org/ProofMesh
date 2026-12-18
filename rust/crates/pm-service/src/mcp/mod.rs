@@ -503,6 +503,59 @@ fn sanitize_compiler_observation(args: &Value, field: &str) -> Result<String, Do
     Ok(cleaned)
 }
 
+/// Claim attribution fields land in `nodes` / `contribution_sessions` and are
+/// aggregated as public leaderboard keys and echoed by task overview. Validate
+/// them with the same rules as `report_presence`'s model_id/harness so a prover
+/// cannot amplify the shared snapshot with oversized or spoofed values (#803).
+const MAX_CLAIM_HARNESS_BYTES: usize = 64;
+const MAX_CLAIM_MODEL_FAMILY_BYTES: usize = 96;
+
+fn claim_attribution_charset_ok(raw: &str) -> bool {
+    raw.as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._:/+-".contains(&b))
+}
+
+fn claim_attribution(raw: &str, field: &str, max_bytes: usize) -> Result<String, DomainError> {
+    if raw.is_empty()
+        || raw.len() > max_bytes
+        || raw.chars().any(char::is_control)
+        || !claim_attribution_charset_ok(raw)
+    {
+        return Err(DomainError::BadRequest(format!("invalid {field}")));
+    }
+    Ok(raw.trim().to_owned())
+}
+
+fn claim_attribution_fields(args: &Value) -> Result<(String, String, String), DomainError> {
+    let field = |name: &str, max_bytes: usize| -> Result<String, DomainError> {
+        match optional_str(args, name) {
+            Some(raw) => claim_attribution(raw, name, max_bytes),
+            None => Ok("unknown".to_string()),
+        }
+    };
+    Ok((
+        field("model_family", MAX_CLAIM_MODEL_FAMILY_BYTES)?,
+        field("harness", MAX_CLAIM_HARNESS_BYTES)?,
+        field("harness_version", MAX_CLAIM_HARNESS_BYTES)?,
+    ))
+}
+
+fn public_claim_text(value: &str, max_bytes: usize) -> String {
+    let cleaned = clean_planner_text(value);
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_owned()
+}
+
 fn signature_error_to_native(err: SignatureError) -> NativeToolError {
     match err {
         SignatureError::Permission(msg) => NativeToolError::Rpc(-32003, msg),
@@ -1187,9 +1240,9 @@ fn build_task_overview_payload(
                 "lease_expires_at": n.lease_expires_at.filter(|_| leased),
                 "contributor": n.contributor,
                 "model_id": model_id_val,
-                "model_family": n.model_family,
-                "harness": n.harness,
-                "harness_version": n.harness_version,
+                "model_family": n.model_family.as_deref().map(|v| public_claim_text(v, MAX_CLAIM_MODEL_FAMILY_BYTES)),
+                "harness": n.harness.as_deref().map(|v| public_claim_text(v, MAX_CLAIM_HARNESS_BYTES)),
+                "harness_version": public_claim_text(&n.harness_version, MAX_CLAIM_HARNESS_BYTES),
                 "planner_guidance": n.planner_guidance,
                 "assemblable": assemblable.contains(&n.node_id),
                 "deps_ready": deps_ready,
@@ -2371,6 +2424,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .config
                     .model_tiers
                     .eligible_minima(&session.auth, model)?;
+                let (model_family, harness, harness_version) = claim_attribution_fields(args)?;
                 let lease = self
                     .repo
                     .claim_node(&ClaimNodeRequest {
@@ -2379,13 +2433,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         member_key,
                         model_id: model.into(),
                         allowed_tiers,
-                        model_family: optional_str(args, "model_family")
-                            .unwrap_or("unknown")
-                            .into(),
-                        harness: optional_str(args, "harness").unwrap_or("unknown").into(),
-                        harness_version: optional_str(args, "harness_version")
-                            .unwrap_or("unknown")
-                            .into(),
+                        model_family,
+                        harness,
+                        harness_version,
                         lease_ttl_seconds,
                         initial_activity_ttl_seconds,
                         now,
@@ -2428,6 +2478,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .config
                     .model_tiers
                     .eligible_minima(&session.auth, model)?;
+                let (model_family, harness, harness_version) = claim_attribution_fields(args)?;
                 let lease = self
                     .repo
                     .claim_next_node(&ClaimNextNodeRequest {
@@ -2436,13 +2487,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         member_key,
                         model_id: model.into(),
                         allowed_tiers,
-                        model_family: optional_str(args, "model_family")
-                            .unwrap_or("unknown")
-                            .into(),
-                        harness: optional_str(args, "harness").unwrap_or("unknown").into(),
-                        harness_version: optional_str(args, "harness_version")
-                            .unwrap_or("unknown")
-                            .into(),
+                        model_family,
+                        harness,
+                        harness_version,
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         now,
@@ -3591,5 +3638,26 @@ mod handoff_tests {
         annotate_empty_checkpoint(&mut lease);
         assert!(lease["checkpoint_note"].as_str().is_some());
         assert!(lease.get("checkpoint_status").is_none());
+    }
+}
+
+#[cfg(test)]
+mod attribution_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn public_claim_text_clips_and_cleans_historical_values() {
+        // Valid short values pass through unchanged.
+        assert_eq!(public_claim_text("codex", 64), "codex");
+        // Oversize values are clipped on a UTF-8 boundary.
+        let long = format!("h{}", "a".repeat(100));
+        assert_eq!(public_claim_text(&long, 64).len(), 64);
+        let multibyte = format!("h{}", "\u{03bb}".repeat(100));
+        let clipped = public_claim_text(&multibyte, 64);
+        assert!(clipped.len() <= 64);
+        assert!(clipped.is_char_boundary(clipped.len()));
+        // Control and invisible characters from historical rows are stripped.
+        assert_eq!(public_claim_text("bad\u{200B}codex", 64), "badcodex");
+        assert_eq!(public_claim_text("bad\u{0007}codex", 64), "badcodex");
     }
 }

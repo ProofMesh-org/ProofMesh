@@ -4889,3 +4889,113 @@ async fn real_corpus_env_index_smoke() {
         payload["index_sha256"], payload["corpus"]["declarations"], cases[0]["decl_name"]
     );
 }
+
+// #803: claim attribution fields are validated against the public snapshot
+// limits on both claim entries (model_family 96 bytes, harness and
+// harness_version 64 bytes, charset + no control characters); omitted fields
+// keep defaulting to "unknown".
+#[tokio::test]
+async fn claim_attribution_fields_are_bounded_on_both_entries() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        for (seq, nid) in ["n1", "n2"].iter().enumerate() {
+            s.nodes.insert(
+                (*nid).into(),
+                MockProofNode {
+                    node_id: (*nid).into(),
+                    task_id: "t1".into(),
+                    statement: "theorem goal : True := by sorry".into(),
+                    seq: seq as i64 + 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+
+    let bad_sets = [
+        ("model_family", json!("m".repeat(97))),
+        ("harness", json!("h".repeat(65))),
+        ("harness_version", json!("v".repeat(65))),
+        ("harness", json!("bad\u{0007}harness")),
+        ("model_family", json!("not ascii \u{03bb}")),
+    ];
+    for (i, (field, bad)) in bad_sets.iter().enumerate() {
+        let mut args = json!({"node_id": "n1", "agent_id": "ada:2"});
+        args[*field] = bad.clone();
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "claim_node", "arguments": args
+                }}),
+                now + 10.0 + i as f64,
+            )
+            .await,
+        );
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "claim_node must reject bad {field}: {reply}"
+        );
+
+        let mut args = json!({"agent_id": "ada:2", "task_ids": ["t1"]});
+        args[*field] = bad.clone();
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "claim_next_node", "arguments": args
+                }}),
+                now + 20.0 + i as f64,
+            )
+            .await,
+        );
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "claim_next_node must reject bad {field}: {reply}"
+        );
+    }
+
+    // Nothing was claimed by the rejected calls.
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {
+                    "node_id": "n1", "agent_id": "ada:2",
+                    "model_family": "openai", "harness": "codex", "harness_version": "1.0"
+                }
+            }}),
+            now + 40.0,
+        )
+        .await,
+    ));
+    assert_eq!(claimed["lease_epoch"], 1);
+
+    // Omitted attribution fields still default to "unknown" and the second
+    // node is claimed normally.
+    let next = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "claim_next_node",
+                "arguments": {"agent_id": "ada:2", "task_ids": ["t1"]}
+            }}),
+            now + 50.0,
+        )
+        .await,
+    ));
+    assert_eq!(next["dispatched"], true, "{next}");
+    assert_eq!(next["node_id"], "n2");
+}
