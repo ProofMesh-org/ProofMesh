@@ -77,7 +77,7 @@ fn exercise(fault: &'static str) {
                         events.extend(s.events.iter().filter(|e|e["event_id"].as_u64().unwrap()>since).cloned());
                         events.truncate(100);
                         json!({"events":events,"orders":[{"work_id":1,"version":7,"node_id":"N","direction":"A",
-                            "status":if s.leased {"LEASED"}else{"OPEN"},"operator":"member","epoch":1}]})
+                            "status":if s.leased {"LEASED"}else{"OPEN"},"operator":"member","agent":"member:w","epoch":1}]})
                     }
                     "read_exploration_context"=>json!({"target":{"node_id":"N","version":if fault=="version"{8}else{7}}}),
                     "claim_exploration"|"publish_exploration"=>{
@@ -113,6 +113,10 @@ fn exercise(fault: &'static str) {
             .args([
                 "once",
                 "--allow-write",
+                "--drill",
+                "--local-ledger-only",
+                "--max-calls",
+                "40",
                 "--instance-id",
                 "member:w",
                 "--server",

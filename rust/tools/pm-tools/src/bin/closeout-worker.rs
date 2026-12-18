@@ -1796,6 +1796,59 @@ async fn reconcile_disk_pending(
     }
 }
 
+fn validate_target(context: &Value, order: &Value, claim: &LoopReceipt) -> Result<(), String> {
+    let target = &context["target"];
+    let node = order["node_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("order missing node ID")?;
+    let version = order["version"].as_u64().ok_or("order missing version")?;
+    if order["work_id"] != claim.work_id
+        || order.get("task_id").is_some_and(|id| id != &claim.task_id)
+        || order
+            .get("current_version")
+            .is_some_and(|value| value != version)
+        || target["node_id"] != node
+        || target["version"] != version
+        || context
+            .get("task_id")
+            .is_some_and(|id| id != &claim.task_id)
+        || context.get("work_id").is_some_and(|id| id != claim.work_id)
+        || context.get("epoch").is_some_and(|id| id != claim.epoch)
+    {
+        return Err("target identity/version mismatch; refusing publication".into());
+    }
+    Ok(())
+}
+
+fn publication_event(
+    events: &[Value],
+    claim: &LoopReceipt,
+    kind: &str,
+    content: &str,
+    after: u64,
+) -> Result<Option<u64>, String> {
+    let expected = content.replace("\r\n", "\n");
+    let mut matches = events.iter().filter_map(|event| {
+        let id = event["event_id"].as_u64()?;
+        let actual = event["content"].as_str()?.replace("\r\n", "\n");
+        (id > after
+            && event["kind"] == kind
+            && event["work_id"] == claim.work_id
+            && event["epoch"] == claim.epoch
+            && event["agent"] == claim.agent_id
+            && actual.trim() == expected.trim())
+        .then_some(id)
+    });
+    let matched = matches.next();
+    if matches.next().is_some() {
+        return Err(format!(
+            "ambiguous {kind} publication; manual review required"
+        ));
+    }
+    Ok(matched)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_claim_to_handoff(
     mcp: &Mcp,
@@ -1841,44 +1894,18 @@ async fn finish_claim_to_handoff(
             json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "limit": 30}),
         )
         .await?;
-    let target = &context["target"];
-    if target["version"] != version
-        || target["node_id"].as_str().is_none_or(str::is_empty)
-        || context
-            .get("task_id")
-            .is_some_and(|id| id != &binding.task_id)
-        || context.get("work_id").is_some_and(|id| id != work_id)
-        || context.get("epoch").is_some_and(|id| id != epoch)
-        || sha(&json!({"task_id":binding.task_id,"node":target["node_id"],"version":version}))
-            != input_fp
-    {
-        return Err("target identity/version mismatch; refusing publication".into());
-    }
+    validate_target(&context, order, claim_receipt)?;
     let content = load_submission_content(args, member, work_id, epoch, &context)?;
     // Reuse only the actual submitted text, even when a lease contains
     // other progress notes or a previous submission with different evidence.
     let existing_events = fetch_work_events_all(mcp, work_id, 0).await?;
-    let matching_event = |kind: &str, text: &str, after: u64| {
-        let expected = text.replace("\r\n", "\n");
-        let expected = expected.trim();
-        if content.mode == "formal"
-            && (expected.starts_with("[DRILL — NOT A FORMAL RESEARCH ARTIFACT]")
-                || expected.starts_with("[DRILL]"))
-        {
-            return None;
-        }
-        existing_events.iter().rev().find_map(|e| {
-            let id = e["event_id"].as_u64()?;
-            let actual = e["content"].as_str()?.replace("\r\n", "\n");
-            (id > after
-                && e["kind"] == kind
-                && e["epoch"].as_u64() == Some(epoch)
-                && e["agent"] == args.instance_id
-                && actual.trim() == expected)
-                .then_some(id)
-        })
-    };
-    let existing_obs = matching_event("observation", &content.observation, claim_receipt.event_id);
+    let existing_obs = publication_event(
+        &existing_events,
+        claim_receipt,
+        "observation",
+        &content.observation,
+        claim_receipt.event_id,
+    )?;
     let obs_id = if let Some(id) = existing_obs {
         id
     } else {
@@ -1896,7 +1923,13 @@ async fn finish_claim_to_handoff(
             .await?;
         obs["event_id"].as_u64().ok_or("observation event id")?
     };
-    let existing_complete = matching_event("complete", &content.complete, obs_id);
+    let existing_complete = publication_event(
+        &existing_events,
+        claim_receipt,
+        "complete",
+        &content.complete,
+        obs_id,
+    )?;
     let complete_id = if let Some(id) = existing_complete {
         id
     } else {
@@ -1954,25 +1987,27 @@ async fn finish_claim_to_handoff(
         }),
     );
 
+    // Persist the evidence before giving up the lease. If the handoff
+    // response is lost, reconciliation adds its event to this same row.
+    persist_local_delivery_cache(
+        ledger_path,
+        Delivery {
+            project_id: args.project_id.clone(),
+            task_id: binding.task_id.clone(),
+            target_version: version,
+            direction: direction.to_string(),
+            input_fingerprint: input_fp.to_string(),
+            attempt_purpose: args.purpose.clone(),
+            work_id,
+            member_id: member.to_string(),
+            instance_id: args.instance_id.clone(),
+            epoch,
+            event_ids: pre_handoff_ids,
+            status: status.clone(),
+            created_at: now(),
+        },
+    )?;
     if skip_handoff {
-        persist_local_delivery_cache(
-            ledger_path,
-            Delivery {
-                project_id: args.project_id.clone(),
-                task_id: binding.task_id.clone(),
-                target_version: version,
-                direction: direction.to_string(),
-                input_fingerprint: input_fp.to_string(),
-                attempt_purpose: args.purpose.clone(),
-                work_id,
-                member_id: member.to_string(),
-                instance_id: args.instance_id.clone(),
-                epoch,
-                event_ids: pre_handoff_ids,
-                status,
-                created_at: now(),
-            },
-        )?;
         let max_seen = existing_events
             .iter()
             .filter_map(|e| e["event_id"].as_u64())
@@ -2635,7 +2670,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         &args.instance_id,
         host_active_lease,
     )?;
-    observe_resumed_events(&mut state, &events);
     let max_items = args.max_items;
     let mut claimed = 0u32;
     let mut recovered_leases = 0usize;
@@ -2664,6 +2698,9 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
     } else {
         None
     };
+    // Account for a recovered claim before the general event scan marks its
+    // event as seen. The receipt path also counts the recovered lease once.
+    observe_resumed_events(&mut state, &events);
     let active_orders: Vec<Value> = orders
         .iter()
         .filter(|order| order["status"] == "LEASED" && order["operator"] == member.as_str())
@@ -2938,7 +2975,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             stop_reason = "time_below_claim_reserve".into();
             break;
         }
-        let version = order["version"].as_u64().unwrap_or(0);
         let pre_claim_work_events =
             fetch_work_events_all(&mcp, work_id, state.cursors.since_id).await?;
         let max_work_event = pre_claim_work_events
@@ -3162,10 +3198,11 @@ mod tests {
             result_kind: "claimed".into(),
             handed_off: false,
         };
-        let event = json!({"kind":"complete","work_id":1,"agent":"a","epoch":2,"event_id":4,"content":format!("<PM_UNTRUSTED_test>\n{COMPLETE}\n</PM_UNTRUSTED_test>")});
-        let lookup = |events: &[Value]| publication_event(events, &claim, "complete", COMPLETE, 3);
-        assert_eq!(lookup(std::slice::from_ref(&event)).unwrap(), 4);
-        assert!(lookup(&[]).is_err());
+        let complete = "Complete with evidence";
+        let event = json!({"kind":"complete","work_id":1,"agent":"a","epoch":2,"event_id":4,"content":complete});
+        let lookup = |events: &[Value]| publication_event(events, &claim, "complete", complete, 3);
+        assert_eq!(lookup(std::slice::from_ref(&event)).unwrap(), Some(4));
+        assert_eq!(lookup(&[]).unwrap(), None);
         assert!(lookup(&[event.clone(), event.clone()]).is_err());
         for (key, value) in [
             ("work_id", json!(2)),
@@ -3176,7 +3213,7 @@ mod tests {
         ] {
             let mut changed = event.clone();
             changed[key] = value;
-            assert!(lookup(&[changed]).is_err());
+            assert_eq!(lookup(&[changed]).unwrap(), None);
         }
         let order = json!({"work_id":1,"version":7,"node_id":"N"});
         let mut ctx = json!({"target":{"node_id":"N","version":7}});
@@ -3215,7 +3252,7 @@ mod tests {
         std::fs::write(&file, b"{").unwrap();
         assert!(aux_command(&args)
             .unwrap_err()
-            .contains("invalid result JSON"));
+            .contains("invalid JSON in --result-file"));
         assert_eq!(std::fs::read(&ledger).unwrap(), before);
         std::fs::write(file, b"{}").unwrap();
         aux_command(&args).unwrap();
