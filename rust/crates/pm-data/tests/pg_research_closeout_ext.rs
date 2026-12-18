@@ -692,11 +692,13 @@ async fn postgres_e1b_assignment_cleanup_and_aux_cancel_fence() {
     // Defensive filter: a stale 'assigned' row pointing at an already-terminal
     // delivery is excluded from both list_review_queue and summarize_closeout_tasks.
     repo.assign_reviewer(d3, "bo", "plan", 101.0).await.unwrap();
-    sqlx::query("UPDATE research_closeout_deliveries SET status = 'accepted' WHERE delivery_id = $1")
-        .bind(d3)
-        .execute(pool.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE research_closeout_deliveries SET status = 'accepted' WHERE delivery_id = $1",
+    )
+    .bind(d3)
+    .execute(pool.pool())
+    .await
+    .unwrap();
     assert!(repo.list_review_queue("bo", 10).await.unwrap().is_empty());
     let summary = repo
         .summarize_closeout_tasks(&[("p".into(), "t".into())], None, Some("bo"))

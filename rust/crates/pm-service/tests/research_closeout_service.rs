@@ -853,14 +853,18 @@ async fn e1b_terminal_transition_clears_assignments_and_aux_cancel_fences_lease(
     )
     .await
     .unwrap();
-    assert!(svc.list_review_queue(&bo, None, None).await.unwrap()["entries"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    assert!(svc.list_review_queue(&cy, None, None).await.unwrap()["entries"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        svc.list_review_queue(&bo, None, None).await.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        svc.list_review_queue(&cy, None, None).await.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Non-terminal repair on d2 completes only actor Bo; Cy stays assigned until retraction.
     for reviewer in ["bo", "cy"] {
@@ -889,10 +893,12 @@ async fn e1b_terminal_transition_clears_assignments_and_aux_cancel_fences_lease(
     )
     .await
     .unwrap();
-    assert!(svc.list_review_queue(&bo, None, None).await.unwrap()["entries"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        svc.list_review_queue(&bo, None, None).await.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         svc.list_review_queue(&cy, None, None).await.unwrap()["entries"]
             .as_array()
@@ -914,10 +920,12 @@ async fn e1b_terminal_transition_clears_assignments_and_aux_cancel_fences_lease(
     )
     .await
     .unwrap();
-    assert!(svc.list_review_queue(&cy, None, None).await.unwrap()["entries"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        svc.list_review_queue(&cy, None, None).await.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Dual reviewers on d3: Bo accepts -> Cy also cleared, pending_reviews == 0.
     for reviewer in ["bo", "cy"] {
@@ -946,10 +954,12 @@ async fn e1b_terminal_transition_clears_assignments_and_aux_cancel_fences_lease(
     )
     .await
     .unwrap();
-    assert!(svc.list_review_queue(&cy, None, None).await.unwrap()["entries"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        svc.list_review_queue(&cy, None, None).await.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let cy_sum = svc.cross_task_summary(&cy, None).await.unwrap();
     assert_eq!(cy_sum["tasks"][0]["pending_reviews"], 0);
 

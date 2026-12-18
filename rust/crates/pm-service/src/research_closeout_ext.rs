@@ -8,10 +8,11 @@
 use pm_data::DataError;
 use pm_domain::research_closeout_ext::{
     AcceptAuxTaskInput, AckInboxInput, AssignReviewerInput, AuxTaskRecord, CancelAuxTaskInput,
-    CancelAuxTaskOutcome, ClaimAuxTaskInput, ContributionReceiptRecord, CreateAuxTaskInput, EscalateInboxInput,
-    HandoffAuxTaskInput, IngestInboxInput, IssueContributionReceiptInput, ReleaseReviewerInput,
-    RenewAuxTaskInput, ReverseContributionReceiptInput, SubmitAuxTaskInput, SubscriptionInput,
-    UpsertReactivationOutcome, AUX_STATES, CONTRIBUTION_RECEIPT_KINDS, INBOX_ACK_ACTIONS,
+    CancelAuxTaskOutcome, ClaimAuxTaskInput, ContributionReceiptRecord, CreateAuxTaskInput,
+    EscalateInboxInput, HandoffAuxTaskInput, IngestInboxInput, IssueContributionReceiptInput,
+    ReleaseReviewerInput, RenewAuxTaskInput, ReverseContributionReceiptInput, SubmitAuxTaskInput,
+    SubscriptionInput, UpsertReactivationOutcome, AUX_STATES, CONTRIBUTION_RECEIPT_KINDS,
+    INBOX_ACK_ACTIONS,
 };
 use pm_domain::research_reuse::ReactivationSuggestion;
 use pm_domain::DomainError;

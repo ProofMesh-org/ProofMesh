@@ -7,9 +7,9 @@ use super::research_closeout::{delivery_from_row, DELIVERY_COLUMNS};
 use super::*;
 use async_trait::async_trait;
 use pm_domain::research_closeout_ext::{
-    AuxTaskRecord, CancelAuxTaskOutcome, CloseoutTaskSummary, ContributionReceiptPage, ContributionReceiptRecord,
-    InboxEventInput, InboxItemRecord, InboxPage, ProjectSubscriptionRecord, ReviewAssignmentRecord,
-    ReviewQueueEntry, UpsertReactivationOutcome,
+    AuxTaskRecord, CancelAuxTaskOutcome, CloseoutTaskSummary, ContributionReceiptPage,
+    ContributionReceiptRecord, InboxEventInput, InboxItemRecord, InboxPage,
+    ProjectSubscriptionRecord, ReviewAssignmentRecord, ReviewQueueEntry, UpsertReactivationOutcome,
 };
 use pm_domain::research_reuse::{AffectedResearchRoute, ReactivationSuggestion, ToolkitChangeKind};
 use serde_json::Value;
