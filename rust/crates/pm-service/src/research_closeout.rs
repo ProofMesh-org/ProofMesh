@@ -277,7 +277,7 @@ impl ResearchCloseoutService {
             )),
             RecordCloseoutDeliveryOutcome::StaleVersion { current_version } => {
                 Err(DomainError::Conflict(format!(
-                    "stale delivery target version: work order is at version {current_version}"
+                    "stale delivery target version: current version is {current_version}"
                 )))
             }
             RecordCloseoutDeliveryOutcome::DirectionMismatch => Err(DomainError::BadRequest(
@@ -297,7 +297,7 @@ impl ResearchCloseoutService {
             )),
             RecordCloseoutDeliveryOutcome::LeaseStatusInvalid { status } => {
                 Err(DomainError::Conflict(format!(
-                    "exploration work order status {status} is not an active lease and has no handoff/complete event for this attempt"
+                    "exploration work order status {status} is not eligible for this delivery"
                 )))
             }
             RecordCloseoutDeliveryOutcome::StaleEpoch { current_epoch } => {

@@ -106,6 +106,7 @@ async fn seed_base(pool: &PgPoolHandle) {
                 ('t','child','root','OPEN','True','[]'), \
                 ('t','grand','child','OPEN','True','[]'), \
                 ('t','outside',NULL,'OPEN','True','[]')",
+        "UPDATE nodes SET version = 2 WHERE task_id = 't'",
         "INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES ('t',1,10,5)",
     ] {
         sqlx::query(stmt).execute(pool.pool()).await.expect("seed base");
@@ -765,4 +766,186 @@ async fn postgres_legacy_0013_upgrades_to_0014_and_rolls_back_cleanly() {
 
     pool.close().await;
     drop_schema(&dsn, &schema).await;
+}
+
+async fn setup(dsn: &str) -> (String, PgPoolHandle, PgRepositories) {
+    let schema = fresh_schema("review");
+    let cfg = PgPoolConfig::new(dsn).with_schema(&schema);
+    bootstrap::migrate(&cfg).await;
+    let pool = PgPoolHandle::connect(&cfg).await.expect("connect");
+    seed_base(&pool).await;
+    let repo = PgRepositories::new(pool.clone());
+    (schema, pool, repo)
+}
+
+async fn submit(
+    pool: &PgPoolHandle,
+    repo: &PgRepositories,
+    id: i64,
+) -> RecordCloseoutDeliveryOutcome {
+    seed_order(
+        pool,
+        id,
+        "root",
+        2,
+        "A",
+        "LEASED",
+        Some("ada"),
+        Some("ada:inst"),
+        3,
+        Some(9999.0),
+    )
+    .await;
+    seed_ev(pool, 10 * id, id, "ada", "ada:inst", 3, "observation").await;
+    seed_ev(pool, 10 * id + 1, id, "ada", "ada:inst", 3, "complete").await;
+    let mut rec = delivery(id as u64, "ada", "A");
+    rec.event_ids = vec![(10 * id) as u64, (10 * id + 1) as u64];
+    rec.input_fingerprint = "same".into();
+    repo.record_closeout_delivery(
+        &rec,
+        &event("ada", "prover", "submitted", 100.0),
+        &check(100.0),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reject_stale_node() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let (schema, pool, repo) = setup(&dsn).await;
+    sqlx::query("UPDATE nodes SET version=3 WHERE node_id='root'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let out = submit(&pool, &repo, 1).await;
+    for (id, change) in [
+        (
+            2,
+            "UPDATE nodes SET version=2, status='VERIFIED' WHERE node_id='root'",
+        ),
+        (3, "UPDATE nodes SET status='PRUNED' WHERE node_id='root'"),
+        (4, "UPDATE nodes SET status='OPEN' WHERE node_id='root'"),
+    ] {
+        sqlx::query(change).execute(pool.pool()).await.unwrap();
+        if id == 4 {
+            sqlx::query("UPDATE exploration_settings SET enabled=0 WHERE task_id='t'")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        assert!(matches!(submit(&pool, &repo, id).await,
+            RecordCloseoutDeliveryOutcome::LeaseStatusInvalid {status} if status == "SUPERSEDED"));
+    }
+    drop_schema(&dsn, &schema).await;
+    assert!(
+        matches!(
+            out,
+            RecordCloseoutDeliveryOutcome::StaleVersion { current_version: 3 }
+        ),
+        "v3 node accepted a v2 work order"
+    );
+}
+
+#[tokio::test]
+async fn prevent_two_accepted_new_deliveries() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let (schema, pool, repo) = setup(&dsn).await;
+    let first = disputed_delivery(&pool, &repo).await;
+    let RecordCloseoutDeliveryOutcome::Stored {
+        delivery: second, ..
+    } = submit(&pool, &repo, 2).await
+    else {
+        panic!("second receipt missing")
+    };
+    repo.transition_closeout_delivery(
+        second.delivery_id,
+        3,
+        Some(0),
+        None,
+        &["delivered_pending_review"],
+        "accepted",
+        &event("plan", "planner", "accepted", 300.0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let restored = repo
+        .transition_closeout_delivery(
+            first.delivery_id,
+            3,
+            Some(1),
+            None,
+            &["disputed"],
+            "accepted",
+            &event("plan", "planner", "accepted", 400.0),
+        )
+        .await;
+    drop_schema(&dsn, &schema).await;
+    assert!(
+        matches!(restored, Err(DataError::Conflict(_))),
+        "{restored:?}"
+    );
+}
+
+async fn disputed_delivery(pool: &PgPoolHandle, repo: &PgRepositories) -> CloseoutDeliveryRecord {
+    let RecordCloseoutDeliveryOutcome::Stored {
+        delivery: first, ..
+    } = submit(pool, repo, 1).await
+    else {
+        panic!("first receipt missing")
+    };
+    repo.transition_closeout_delivery(
+        first.delivery_id,
+        3,
+        Some(0),
+        None,
+        &["delivered_pending_review"],
+        "disputed",
+        &event("plan", "planner", "disputed", 200.0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    first
+}
+
+#[tokio::test]
+async fn disputed_acceptance_races_new_submission() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let (schema, pool, repo) = setup(&dsn).await;
+    let first = disputed_delivery(&pool, &repo).await;
+    let accept = event("plan", "planner", "accepted", 400.0);
+    let (competing, restored) = tokio::join!(
+        submit(&pool, &repo, 2),
+        repo.transition_closeout_delivery(
+            first.delivery_id,
+            3,
+            Some(1),
+            None,
+            &["disputed"],
+            "accepted",
+            &accept
+        ),
+    );
+    drop_schema(&dsn, &schema).await;
+    assert!(
+        matches!(
+            (&competing, &restored),
+            (
+                RecordCloseoutDeliveryOutcome::Stored { created: true, .. },
+                Err(DataError::Conflict(_))
+            ) | (
+                RecordCloseoutDeliveryOutcome::DuplicateBlocked { .. },
+                Ok(Some(_))
+            )
+        ),
+        "{competing:?} {restored:?}"
+    );
 }

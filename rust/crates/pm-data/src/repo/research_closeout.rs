@@ -165,6 +165,77 @@ fn receipt_matches(stored: &CloseoutDeliveryRecord, incoming: &CloseoutDeliveryR
     same_receipt_content(&normalized_stored, incoming)
 }
 
+// Both first submission and restoring a disputed receipt must serialize
+// on this key. Read competitors in a separate statement *after* the lock.
+async fn lock_fingerprint(
+    db: &mut sqlx::PgConnection,
+    canonical: &CloseoutDeliveryRecord,
+) -> Result<(), DataError> {
+    let fp_key = canonical_fingerprint_key(
+        &canonical.project_id,
+        &canonical.task_id,
+        canonical.target_version,
+        &canonical.direction_sha256,
+        &canonical.input_fingerprint,
+    );
+    sqlx::query(
+        "SELECT pg_catalog.pg_advisory_xact_lock(\
+                 pg_catalog.hashtext(pg_catalog.current_schema() || ':closeout_fp'), \
+                 pg_catalog.hashtext($1)\
+             )",
+    )
+    .bind(&fp_key)
+    .execute(&mut *db)
+    .await?;
+
+    Ok(())
+}
+
+async fn fingerprint_blocker(
+    db: &mut sqlx::PgConnection,
+    canonical: &CloseoutDeliveryRecord,
+    privileged: bool,
+) -> Result<Option<String>, DataError> {
+    let target_version_i64 = i64_of(canonical.target_version, "target_version")?;
+    let active_rows = sqlx::query(&format!(
+        "SELECT {DELIVERY_COLUMNS} FROM research_closeout_deliveries \
+             WHERE project_id = $1 AND task_id = $2 AND target_version = $3 \
+               AND direction_sha256 = $4 AND input_fingerprint = $5 \
+               AND status IN ('delivered_pending_review', 'accepted') \
+             ORDER BY delivery_id ASC"
+    ))
+    .bind(&canonical.project_id)
+    .bind(&canonical.task_id)
+    .bind(target_version_i64)
+    .bind(&canonical.direction_sha256)
+    .bind(&canonical.input_fingerprint)
+    .fetch_all(&mut *db)
+    .await?;
+    let active: Vec<CloseoutDeliveryRecord> = active_rows
+        .iter()
+        .map(delivery_from_row)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|item| item.direction == canonical.direction)
+        .collect();
+    let blocker_query = CloseoutDeliveryBlockerQuery {
+        project_id: canonical.project_id.clone(),
+        task_id: canonical.task_id.clone(),
+        target_version: canonical.target_version,
+        direction: Some(canonical.direction.clone()),
+        direction_sha256: Some(canonical.direction_sha256.clone()),
+        input_fingerprint: canonical.input_fingerprint.clone(),
+        attempt_purpose: canonical.attempt_purpose.clone(),
+        work_id: Some(canonical.work_id),
+    };
+    Ok(delivery_blocker_reason(
+        &active,
+        &blocker_query,
+        Some(&canonical.member_id),
+        privileged,
+    ))
+}
+
 #[async_trait]
 impl ResearchCloseoutRepository for PgRepositories {
     async fn record_closeout_delivery(
@@ -189,25 +260,7 @@ impl ResearchCloseoutRepository for PgRepositories {
 
         let mut tx = self.pool.begin_read_write().await?;
 
-        // Lock order: 1) schema + fingerprint advisory lock, 2) explorations
-        // row FOR SHARE. No other transaction takes this advisory lock, so it
-        // cannot cycle with claim/publish/revoke row locks.
-        let fp_key = canonical_fingerprint_key(
-            &canonical.project_id,
-            &canonical.task_id,
-            canonical.target_version,
-            &canonical.direction_sha256,
-            &canonical.input_fingerprint,
-        );
-        sqlx::query(
-            "SELECT pg_catalog.pg_advisory_xact_lock(\
-                 pg_catalog.hashtext(pg_catalog.current_schema() || ':closeout_fp'), \
-                 pg_catalog.hashtext($1)\
-             )",
-        )
-        .bind(&fp_key)
-        .execute(&mut *tx)
-        .await?;
+        lock_fingerprint(&mut tx, &canonical).await?;
 
         // 1) Idempotent replay of the same (work_id, epoch, member_id) attempt.
         if let Some(row) = sqlx::query(&format!(
@@ -235,9 +288,19 @@ impl ResearchCloseoutRepository for PgRepositories {
 
         // 2) Authoritative work-order check under FOR SHARE.
         let order_row = sqlx::query(
-            "SELECT task_id, node_id, version, direction, operator, agent, \
-                    epoch, status, expires_at \
-             FROM explorations WHERE work_id = $1 FOR SHARE",
+            "SELECT w.task_id, w.node_id, w.version, w.direction, w.operator, w.agent,
+                    w.epoch, w.status, w.expires_at, n.version AS node_version,
+                    (n.status NOT IN ('VERIFIED', 'PRUNED') AND s.enabled = 1 AND
+                     (t.status = 'ACTIVE' OR
+                      (t.status = 'GOLDBACH_STANDBY' AND NOT (
+                        EXISTS (SELECT FROM exploration_events e WHERE e.work_id = w.work_id AND e.kind = 'goldbach_issued')
+                        OR (w.planner_agent = 'goldbach-gateway:auto' AND w.delegated_by <> 'goldbach-gateway')
+                      )))) AS available
+             FROM explorations w
+             JOIN nodes n ON n.task_id = w.task_id AND n.node_id = w.node_id
+             JOIN tasks t ON t.task_id = w.task_id
+             JOIN exploration_settings s ON s.task_id = w.task_id
+             WHERE w.work_id = $1 FOR SHARE OF w, n, t, s",
         )
         .bind(work_id_i64)
         .fetch_optional(&mut *tx)
@@ -257,6 +320,17 @@ impl ResearchCloseoutRepository for PgRepositories {
 
         if order_task_id != canonical.task_id {
             return Ok(RecordCloseoutDeliveryOutcome::TaskMismatch);
+        }
+        let node_version = u64_from_i32(order_row.try_get("node_version")?, "nodes.version")?;
+        if order_version != node_version {
+            return Ok(RecordCloseoutDeliveryOutcome::StaleVersion {
+                current_version: node_version,
+            });
+        }
+        if !order_row.try_get::<bool, _>("available")? {
+            return Ok(RecordCloseoutDeliveryOutcome::LeaseStatusInvalid {
+                status: "SUPERSEDED".into(),
+            });
         }
         if order_version != canonical.target_version {
             return Ok(RecordCloseoutDeliveryOutcome::StaleVersion {
@@ -389,43 +463,9 @@ impl ResearchCloseoutRepository for PgRepositories {
         }
 
         // 5) Atomic fingerprint deduplication check (indexed by direction_sha256).
-        let active_rows = sqlx::query(&format!(
-            "SELECT {DELIVERY_COLUMNS} FROM research_closeout_deliveries \
-             WHERE project_id = $1 AND task_id = $2 AND target_version = $3 \
-               AND direction_sha256 = $4 AND input_fingerprint = $5 \
-               AND status IN ('delivered_pending_review', 'accepted') \
-             ORDER BY delivery_id ASC"
-        ))
-        .bind(&canonical.project_id)
-        .bind(&canonical.task_id)
-        .bind(target_version_i64)
-        .bind(&canonical.direction_sha256)
-        .bind(&canonical.input_fingerprint)
-        .fetch_all(&mut *tx)
-        .await?;
-        let active: Vec<CloseoutDeliveryRecord> = active_rows
-            .iter()
-            .map(delivery_from_row)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|item| item.direction == canonical.direction)
-            .collect();
-        let blocker_query = CloseoutDeliveryBlockerQuery {
-            project_id: canonical.project_id.clone(),
-            task_id: canonical.task_id.clone(),
-            target_version: canonical.target_version,
-            direction: Some(canonical.direction.clone()),
-            direction_sha256: Some(canonical.direction_sha256.clone()),
-            input_fingerprint: canonical.input_fingerprint.clone(),
-            attempt_purpose: canonical.attempt_purpose.clone(),
-            work_id: Some(canonical.work_id),
-        };
-        if let Some(reason) = delivery_blocker_reason(
-            &active,
-            &blocker_query,
-            Some(&canonical.member_id),
-            check.viewer_privileged,
-        ) {
+        if let Some(reason) =
+            fingerprint_blocker(&mut tx, &canonical, check.viewer_privileged).await?
+        {
             return Ok(RecordCloseoutDeliveryOutcome::DuplicateBlocked { reason });
         }
 
@@ -663,6 +703,14 @@ impl ResearchCloseoutRepository for PgRepositories {
                 "delivery status {} does not allow this decision",
                 current.status
             )));
+        }
+        // A pending receipt already owns its slot. A disputed one released
+        // it, so a concurrent submission may have acquired it in the meantime.
+        if current.status == "disputed" && new_status == "accepted" {
+            lock_fingerprint(&mut tx, &current).await?;
+            if let Some(reason) = fingerprint_blocker(&mut tx, &current, false).await? {
+                return Err(DataError::Conflict(reason));
+            }
         }
         sqlx::query(
             "UPDATE research_closeout_deliveries \
