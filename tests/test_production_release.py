@@ -471,6 +471,56 @@ printf '{"ok":true}\\n' > "$out"
     assert out.read_text(encoding="utf-8") == current
 
 
+@linux
+def test_refresh_toolkit_snapshot_rollback_publishes_validated_candidate(tmp_path):
+    """A concurrent backup update must not change the validated rollback bytes."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required for the shell refresh drill")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    cargo = bin_dir / "cargo"
+    cargo.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+out=""
+snap=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --snapshot) snap="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+expected='{"schema_version":2,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","entries":[]}'
+[[ "$(cat "$snap")" == "$expected" ]] || exit 1
+printf '{"validated":"A"}\\n' > "$out"
+backup="${snap%%.candidate.*}.prev"
+printf '{"schema_version":2,"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","entries":[]}\\n' > "$backup"
+""",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    out = tmp_path / "toolkit-catalog.json"
+    previous = Path(str(out) + ".prev")
+    healthy = '{"schema_version":2,"revision":"' + "a" * 40 + '","entries":[]}\n'
+    previous.write_text(healthy, encoding="utf-8")
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    script = ROOT / "scripts" / "refresh_toolkit_snapshot.sh"
+    result = subprocess.run(
+        [bash, str(script), "--rollback", str(out)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert out.read_text(encoding="utf-8") == healthy
+    health = Path(str(out).replace(".json", "_health.json"))
+    assert health.read_text(encoding="utf-8") == '{"validated":"A"}\n'
+
+
 def _concurrent_fake_cargo(tmp_path):
     """Fake cargo for two overlapping refresh/rollback invocations."""
     bin_dir = tmp_path / "fake-bin"

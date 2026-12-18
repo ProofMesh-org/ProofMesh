@@ -59,11 +59,10 @@ OUT_DIR=$(dirname "$OUT")
 TMP_RUN_ID="$$.$(date +%s%N 2>/dev/null || date +%s).${RANDOM:-0}"
 CANDIDATE="${OUT}.candidate.${TMP_RUN_ID}"
 HEALTH_CANDIDATE="${HEALTH_OUT}.candidate.${TMP_RUN_ID}"
-ROLLBACK_TMP="${OUT}.rollback.${TMP_RUN_ID}.tmp"
 BACKUP_TMP="${BACKUP}.tmp.${TMP_RUN_ID}"
 
 cleanup() {
-  rm -f -- "$CANDIDATE" "$HEALTH_CANDIDATE" "$ROLLBACK_TMP" "$BACKUP_TMP"
+  rm -f -- "$CANDIDATE" "$HEALTH_CANDIDATE" "$BACKUP_TMP"
 }
 trap cleanup EXIT
 
@@ -91,8 +90,7 @@ if [[ "$ROLLBACK" == "1" ]]; then
   mkdir -p "$OUT_DIR"
   cp -p -- "$BACKUP" "$CANDIDATE"
   run_health "$CANDIDATE" "$EXPECTED_REVISION" "$HEALTH_CANDIDATE"
-  cp -p -- "$BACKUP" "$ROLLBACK_TMP"
-  mv -f -- "$ROLLBACK_TMP" "$OUT"
+  mv -f -- "$CANDIDATE" "$OUT"
   mv -f -- "$HEALTH_CANDIDATE" "$HEALTH_OUT"
   echo "rolled back:  $OUT"
   echo "health report: $HEALTH_OUT"
