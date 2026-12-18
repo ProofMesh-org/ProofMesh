@@ -259,8 +259,8 @@ impl Mcp {
         max_minutes: u64,
         started: Instant,
     ) -> Result<Self, String> {
-        let url = Url::parse(server)
-            .map_err(|_| "--server must be a valid HTTP(S) URL".to_string())?;
+        let url =
+            Url::parse(server).map_err(|_| "--server must be a valid HTTP(S) URL".to_string())?;
         let local_http = url.host_str().is_some_and(|host| {
             let bare = host.trim_start_matches('[').trim_end_matches(']');
             bare.eq_ignore_ascii_case("localhost")
@@ -276,8 +276,7 @@ impl Mcp {
             || (url.scheme() == "http" && !local_http)
         {
             return Err(
-                "--server must use HTTPS; HTTP is permitted only for localhost or loopback"
-                    .into(),
+                "--server must use HTTPS; HTTP is permitted only for localhost or loopback".into(),
             );
         }
         let base = server
@@ -1776,9 +1775,19 @@ mod tests {
             1,
             Instant::now(),
         );
-        assert!(result.is_err(), "remote HTTP must never receive a bearer token");
+        assert!(
+            result.is_err(),
+            "remote HTTP must never receive a bearer token"
+        );
         assert!(Mcp::new("http://127.0.0.1:8765", "s".into(), 16, 1, Instant::now()).is_ok());
         assert!(Mcp::new("http://[::1]:8765", "s".into(), 16, 1, Instant::now()).is_ok());
-        assert!(Mcp::new("https://remote.example.test", "s".into(), 16, 1, Instant::now()).is_ok());
+        assert!(Mcp::new(
+            "https://remote.example.test",
+            "s".into(),
+            16,
+            1,
+            Instant::now()
+        )
+        .is_ok());
     }
 }
