@@ -16,7 +16,6 @@ pub mod patrol;
 pub mod planner;
 pub mod projects;
 pub mod reflux;
-pub mod research_closeout;
 pub mod runtime;
 pub mod sync;
 pub mod task_breaker;

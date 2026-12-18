@@ -28,7 +28,7 @@ pub use migrate::{
 };
 pub use mock::{
     MockAccountRepo, MockNodeWriteRepo, MockPatrolRepo, MockPatrolState, MockPlannerRepo,
-    MockQueueRepo, MockRepo, MockResearchCloseoutRepo, MockVerifierRepo,
+    MockQueueRepo, MockRepo, MockVerifierRepo,
 };
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
 pub use oauth::*;

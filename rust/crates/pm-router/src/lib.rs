@@ -94,9 +94,6 @@ pub enum RouteGroup {
     /// `GET /api/goldbach/task-breaker`, the read-only breaker snapshot and
     /// paused-population view.
     TaskBreaker,
-    /// #725 B-batch E1 (#826): server-side closeout delivery ledger
-    /// (`/api/research/closeout/*`).
-    ResearchCloseout,
     Metrics,
     Verifiers,
     Mcp,
@@ -118,7 +115,7 @@ impl RouteGroup {
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
     /// the #642 patrol slice, and the #726 sync-health slice).
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 18] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -137,7 +134,6 @@ impl RouteGroup {
         Self::SyncHealth,
         Self::RefluxCongestion,
         Self::TaskBreaker,
-        Self::ResearchCloseout,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -159,7 +155,6 @@ impl RouteGroup {
             Self::SyncHealth => "/api/goldbach/sync-health",
             Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
             Self::TaskBreaker => "/api/goldbach/task-breaker",
-            Self::ResearchCloseout => "/api/research/closeout/deliveries",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -185,7 +180,6 @@ impl RouteGroup {
             Self::SyncHealth => "sync-health",
             Self::RefluxCongestion => "reflux-congestion",
             Self::TaskBreaker => "task-breaker",
-            Self::ResearchCloseout => "research-closeout",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -210,7 +204,6 @@ impl RouteGroup {
             "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
             "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
             "task-breaker" | "goldbach-breaker" => Ok(Self::TaskBreaker),
-            "research-closeout" | "closeout" => Ok(Self::ResearchCloseout),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -238,7 +231,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 19] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 18] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
@@ -559,11 +552,6 @@ impl AppState {
             {
                 return true;
             }
-            if self.routes.contains(&RouteGroup::ResearchCloseout)
-                && path == "/api/research/closeout/delivery-blocker"
-            {
-                return true;
-            }
             if self.routes.contains(&RouteGroup::Tasks) {
                 if path == "/api/research/projects" {
                     return true;
@@ -593,15 +581,6 @@ impl AppState {
         if self.routes.contains(&RouteGroup::Patrol)
             && *method == axum::http::Method::POST
             && matches!(path, "/api/patrol/candidates/review" | "/api/patrol/run")
-        {
-            return true;
-        }
-        if self.routes.contains(&RouteGroup::ResearchCloseout)
-            && *method == axum::http::Method::POST
-            && matches!(
-                path,
-                "/api/research/closeout/deliveries" | "/api/research/closeout/deliveries/decision"
-            )
         {
             return true;
         }
@@ -982,22 +961,6 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/patrol/run", post_route!(routes::patrol::run));
     }
-    if routes.contains(&RouteGroup::ResearchCloseout) {
-        app = app
-            .route(
-                "/api/research/closeout/deliveries",
-                axum::routing::get(routes::research_closeout::list_deliveries)
-                    .post(routes::research_closeout::record_delivery),
-            )
-            .route(
-                "/api/research/closeout/deliveries/decision",
-                axum::routing::post(routes::research_closeout::decide_delivery),
-            )
-            .route(
-                "/api/research/closeout/delivery-blocker",
-                axum::routing::get(routes::research_closeout::delivery_blocker),
-            );
-    }
     if routes.contains(&RouteGroup::SyncHealth) {
         app = app.route(
             "/api/goldbach/sync-health",
@@ -1342,7 +1305,6 @@ mod tests {
         runtime_result: Result<RuntimeInfo, DomainError>,
         live_error: Option<DomainError>,
         worker_feed: WorkerFeed,
-        closeout: Option<Arc<pm_service::research_closeout::ResearchCloseoutService>>,
     }
 
     fn context(member: Option<&str>, role: &str) -> AuthContext {
@@ -1369,7 +1331,6 @@ mod tests {
         ) -> Result<AuthContext, DomainError> {
             let auth = match credentials {
                 Credentials::Bearer("member") => context(Some("Ada"), "prover"),
-                Credentials::Bearer("member2") => context(Some("Bo"), "prover"),
                 Credentials::Bearer("prover-instance") => AuthContext {
                     instance_enabled: Some(true),
                     ..context(Some("Ada"), "prover")
@@ -1654,60 +1615,6 @@ mod tests {
             }))
         }
 
-        async fn research_closeout_record_delivery(
-            &self,
-            auth: &AuthContext,
-            input: &pm_domain::research_closeout::CloseoutDeliverySubmission,
-            now: f64,
-        ) -> Result<Value, DomainError> {
-            match &self.closeout {
-                Some(service) => service.record_delivery(auth, input, now).await,
-                None => Err(DomainError::ServiceUnavailable(
-                    "research closeout service is not wired".into(),
-                )),
-            }
-        }
-
-        async fn research_closeout_list_deliveries(
-            &self,
-            auth: &AuthContext,
-            query: &pm_domain::research_closeout::CloseoutDeliveryListQuery,
-        ) -> Result<Value, DomainError> {
-            match &self.closeout {
-                Some(service) => service.list_deliveries(auth, query).await,
-                None => Err(DomainError::ServiceUnavailable(
-                    "research closeout service is not wired".into(),
-                )),
-            }
-        }
-
-        async fn research_closeout_delivery_blocker(
-            &self,
-            auth: &AuthContext,
-            query: &pm_domain::research_closeout::CloseoutDeliveryBlockerQuery,
-        ) -> Result<Value, DomainError> {
-            match &self.closeout {
-                Some(service) => service.delivery_blocker(auth, query).await,
-                None => Err(DomainError::ServiceUnavailable(
-                    "research closeout service is not wired".into(),
-                )),
-            }
-        }
-
-        async fn research_closeout_decide_delivery(
-            &self,
-            auth: &AuthContext,
-            input: &pm_domain::research_closeout::CloseoutDeliveryDecision,
-            now: f64,
-        ) -> Result<Value, DomainError> {
-            match &self.closeout {
-                Some(service) => service.decide_delivery(auth, input, now).await,
-                None => Err(DomainError::ServiceUnavailable(
-                    "research closeout service is not wired".into(),
-                )),
-            }
-        }
-
         async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
             Ok(json!({
                 "schema_version": 1,
@@ -1835,7 +1742,6 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: None,
             worker_feed: WorkerFeed::Empty,
-            closeout: None,
         });
         AppState::new(service)
     }
@@ -2183,7 +2089,6 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: Some(DomainError::ServiceUnavailable("dead pool".into())),
             worker_feed: WorkerFeed::Empty,
-            closeout: None,
         });
         let app = build_router(
             AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
@@ -3059,7 +2964,6 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: None,
             worker_feed: WorkerFeed::Notice(feed),
-            closeout: None,
         });
         let app = build_router(
             AppState::new(service)
@@ -3087,7 +2991,6 @@ mod tests {
                 runtime_result: Ok(runtime_info()),
                 live_error: None,
                 worker_feed,
-                closeout: None,
             });
             let app = build_router(
                 AppState::new(service)
@@ -3137,7 +3040,6 @@ mod tests {
                 runtime_result: Ok(runtime_info()),
                 live_error: None,
                 worker_feed,
-                closeout: None,
             });
             let app = build_router(
                 AppState::new(service)
@@ -5843,477 +5745,5 @@ mod tests {
             "redacted"
         );
         assert!(!payload.to_string().contains("internal-approval-secret-42"));
-    }
-
-    #[derive(Default)]
-    struct CloseoutHttpState {
-        deliveries: Vec<pm_domain::research_closeout::CloseoutDeliveryRecord>,
-        events: Vec<pm_domain::research_closeout::CloseoutDeliveryEventRecord>,
-        work_orders: Vec<pm_domain::research_closeout::CloseoutWorkOrder>,
-        work_events: Vec<(u64, u64)>,
-    }
-
-    #[derive(Default)]
-    struct CloseoutHttpRepo {
-        state: Mutex<CloseoutHttpState>,
-    }
-
-    impl CloseoutHttpRepo {
-        fn seed_work_order(&self, order: pm_domain::research_closeout::CloseoutWorkOrder) {
-            let mut state = self.state.lock().unwrap();
-            state
-                .work_orders
-                .retain(|item| item.work_id != order.work_id);
-            state.work_orders.push(order);
-        }
-
-        fn seed_work_event(&self, work_id: u64, event_id: u64) {
-            let mut state = self.state.lock().unwrap();
-            if !state.work_events.contains(&(work_id, event_id)) {
-                state.work_events.push((work_id, event_id));
-            }
-        }
-    }
-
-    fn closeout_work_order(
-        work_id: u64,
-        epoch: u64,
-    ) -> pm_domain::research_closeout::CloseoutWorkOrder {
-        pm_domain::research_closeout::CloseoutWorkOrder {
-            work_id: work_id as i64,
-            task_id: "t".into(),
-            node_id: "n1".into(),
-            version: 1,
-            direction: "A".into(),
-            operator: Some("Ada".into()),
-            agent: Some("Ada:inst".into()),
-            epoch,
-            status: "LEASED".into(),
-        }
-    }
-
-    fn closeout_catalogue() -> Arc<pm_service::research_projects::ResearchProjectCatalog> {
-        use pm_service::research_projects::{
-            ProjectTaskBinding, ResearchProject, ResearchProjectCatalog,
-        };
-        Arc::new(ResearchProjectCatalog {
-            schema_version: 1,
-            projects: vec![ResearchProject {
-                project_id: "p".into(),
-                display_name: "Demo".into(),
-                status: "active".into(),
-                version: "2026-12-18".into(),
-                summary: String::new(),
-                directions: vec![],
-                maintainers: vec![],
-                cost_hint: String::new(),
-                acceptance: vec![],
-                recent_results: vec![],
-                task_bindings: vec![ProjectTaskBinding {
-                    task_id: "t".into(),
-                    node_scope: vec![],
-                    authorization_source: "test".into(),
-                    allowed_work_types: vec!["exploration".into()],
-                    max_concurrent: 2,
-                    enabled: true,
-                }],
-            }],
-        })
-    }
-
-    #[async_trait::async_trait]
-    impl pm_service::research_closeout::ResearchCloseoutRepository for CloseoutHttpRepo {
-        async fn record_closeout_delivery(
-            &self,
-            record: &pm_domain::research_closeout::CloseoutDeliveryRecord,
-            submit_event: &pm_domain::research_closeout::CloseoutDeliveryEventRecord,
-        ) -> Result<
-            (pm_domain::research_closeout::CloseoutDeliveryRecord, bool),
-            pm_service::research_closeout::DataError,
-        > {
-            let mut state = self.state.lock().unwrap();
-            if let Some(existing) = state.deliveries.iter().find(|d| {
-                d.work_id == record.work_id
-                    && d.epoch == record.epoch
-                    && d.member_id == record.member_id
-            }) {
-                return Ok((existing.clone(), false));
-            }
-            let mut stored = record.clone();
-            stored.delivery_id = state.deliveries.len() as i64 + 1;
-            state.deliveries.push(stored.clone());
-            let mut event = submit_event.clone();
-            event.event_id = state.events.len() as i64 + 1;
-            event.delivery_id = stored.delivery_id;
-            state.events.push(event);
-            Ok((stored, true))
-        }
-
-        async fn closeout_delivery_by_attempt(
-            &self,
-            work_id: u64,
-            epoch: u64,
-            member_id: &str,
-        ) -> Result<
-            Option<pm_domain::research_closeout::CloseoutDeliveryRecord>,
-            pm_service::research_closeout::DataError,
-        > {
-            let state = self.state.lock().unwrap();
-            Ok(state
-                .deliveries
-                .iter()
-                .find(|d| d.work_id == work_id && d.epoch == epoch && d.member_id == member_id)
-                .cloned())
-        }
-
-        async fn closeout_delivery_by_id(
-            &self,
-            delivery_id: i64,
-        ) -> Result<
-            Option<pm_domain::research_closeout::CloseoutDeliveryRecord>,
-            pm_service::research_closeout::DataError,
-        > {
-            let state = self.state.lock().unwrap();
-            Ok(state
-                .deliveries
-                .iter()
-                .find(|d| d.delivery_id == delivery_id)
-                .cloned())
-        }
-
-        async fn list_closeout_deliveries(
-            &self,
-            project_id: &str,
-            task_id: &str,
-            member_filter: Option<&str>,
-            limit: i64,
-        ) -> Result<
-            Vec<pm_domain::research_closeout::CloseoutDeliveryRecord>,
-            pm_service::research_closeout::DataError,
-        > {
-            let state = self.state.lock().unwrap();
-            Ok(state
-                .deliveries
-                .iter()
-                .filter(|d| {
-                    d.project_id == project_id
-                        && d.task_id == task_id
-                        && member_filter.is_none_or(|member| d.member_id == member)
-                })
-                .take(limit.max(0) as usize)
-                .cloned()
-                .collect())
-        }
-
-        async fn list_active_closeout_deliveries(
-            &self,
-            project_id: &str,
-            task_id: &str,
-            target_version: u64,
-            direction: &str,
-            input_fingerprint: &str,
-        ) -> Result<
-            Vec<pm_domain::research_closeout::CloseoutDeliveryRecord>,
-            pm_service::research_closeout::DataError,
-        > {
-            let state = self.state.lock().unwrap();
-            Ok(state
-                .deliveries
-                .iter()
-                .filter(|d| {
-                    d.project_id == project_id
-                        && d.task_id == task_id
-                        && d.target_version == target_version
-                        && d.direction == direction
-                        && d.input_fingerprint == input_fingerprint
-                        && matches!(d.status.as_str(), "delivered_pending_review" | "accepted")
-                })
-                .cloned()
-                .collect())
-        }
-
-        async fn transition_closeout_delivery(
-            &self,
-            delivery_id: i64,
-            expected_epoch: u64,
-            allowed_from: &[&str],
-            new_status: &str,
-            event: &pm_domain::research_closeout::CloseoutDeliveryEventRecord,
-        ) -> Result<
-            Option<pm_domain::research_closeout::CloseoutDeliveryRecord>,
-            pm_service::research_closeout::DataError,
-        > {
-            let mut state = self.state.lock().unwrap();
-            let Some(item) = state
-                .deliveries
-                .iter_mut()
-                .find(|d| d.delivery_id == delivery_id)
-            else {
-                return Ok(None);
-            };
-            if item.epoch != expected_epoch {
-                return Err(pm_service::research_closeout::DataError::Conflict(
-                    "stale delivery epoch".into(),
-                ));
-            }
-            if !allowed_from.contains(&item.status.as_str()) {
-                return Err(pm_service::research_closeout::DataError::Conflict(
-                    "status does not allow decision".into(),
-                ));
-            }
-            item.status = new_status.to_string();
-            item.updated_at = event.created_at;
-            let updated = item.clone();
-            let mut stored_event = event.clone();
-            stored_event.event_id = state.events.len() as i64 + 1;
-            state.events.push(stored_event);
-            Ok(Some(updated))
-        }
-
-        async fn closeout_work_order(
-            &self,
-            work_id: u64,
-        ) -> Result<
-            Option<pm_domain::research_closeout::CloseoutWorkOrder>,
-            pm_service::research_closeout::DataError,
-        > {
-            let state = self.state.lock().unwrap();
-            Ok(state
-                .work_orders
-                .iter()
-                .find(|order| order.work_id == work_id as i64)
-                .cloned())
-        }
-
-        async fn closeout_work_event_ids(
-            &self,
-            work_id: u64,
-            event_ids: &[u64],
-        ) -> Result<Vec<u64>, pm_service::research_closeout::DataError> {
-            let state = self.state.lock().unwrap();
-            Ok(event_ids
-                .iter()
-                .copied()
-                .filter(|event_id| state.work_events.contains(&(work_id, *event_id)))
-                .collect())
-        }
-
-        async fn list_closeout_delivery_events(
-            &self,
-            delivery_id: i64,
-        ) -> Result<
-            Vec<pm_domain::research_closeout::CloseoutDeliveryEventRecord>,
-            pm_service::research_closeout::DataError,
-        > {
-            let state = self.state.lock().unwrap();
-            Ok(state
-                .events
-                .iter()
-                .filter(|event| event.delivery_id == delivery_id)
-                .cloned()
-                .collect())
-        }
-    }
-
-    #[tokio::test]
-    async fn research_closeout_http_routes_enforce_auth_identity_and_review_rules() {
-        let repo = Arc::new(CloseoutHttpRepo::default());
-        repo.seed_work_order(closeout_work_order(1, 1));
-        repo.seed_work_event(1, 3);
-        // Work order 2 has moved to epoch 2; work order 3 only owns event 4.
-        repo.seed_work_order(closeout_work_order(2, 2));
-        repo.seed_work_event(2, 3);
-        repo.seed_work_order(closeout_work_order(3, 1));
-        repo.seed_work_event(3, 4);
-        let service = Arc::new(pm_service::research_closeout::ResearchCloseoutService::new(
-            repo,
-            closeout_catalogue(),
-        ));
-        let stub = StubService {
-            runtime_result: Ok(runtime_info()),
-            live_error: None,
-            worker_feed: WorkerFeed::Empty,
-            closeout: Some(service),
-        };
-        let state = AppState::new(Arc::new(stub))
-            .with_routes([RouteGroup::ResearchCloseout].into_iter().collect());
-        let app = build_router(state);
-
-        let body = json!({
-            "project_id": "p",
-            "task_id": "t",
-            "target_version": 1,
-            "direction": "A",
-            "input_fingerprint": "ctx",
-            "attempt_purpose": "new",
-            "work_id": 1,
-            "instance_id": "Ada:inst",
-            "epoch": 1,
-            "event_ids": [3]
-        });
-
-        // Unauthenticated and verifier-only credentials are rejected.
-        let (status, _, _) = call(
-            app.clone(),
-            post_json("/api/research/closeout/deliveries", None, body.clone()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let (status, _, _) = call(
-            app.clone(),
-            post_json(
-                "/api/research/closeout/deliveries",
-                Some("verifier"),
-                body.clone(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-
-        // Member Ada submits a delivery; identity comes from the token.
-        let (status, _, bytes) = call(
-            app.clone(),
-            post_json(
-                "/api/research/closeout/deliveries",
-                Some("member"),
-                body.clone(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["duplicate"], false);
-        assert_eq!(payload["delivery"]["member_id"], "Ada");
-        assert_eq!(payload["delivery"]["status"], "delivered_pending_review");
-        let delivery_id = payload["delivery"]["delivery_id"].as_i64().unwrap();
-
-        // Replay after disconnect returns the same receipt, not a new one.
-        let (status, _, bytes) = call(
-            app.clone(),
-            post_json(
-                "/api/research/closeout/deliveries",
-                Some("member"),
-                body.clone(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["duplicate"], true);
-        assert_eq!(payload["delivery"]["delivery_id"], delivery_id);
-
-        // A stale work-order epoch and a foreign event reference are rejected
-        // with their HTTP statuses (409 / 400) and write no receipt.
-        let stale_epoch = json!({
-            "project_id": "p", "task_id": "t", "target_version": 1, "direction": "A",
-            "input_fingerprint": "ctx", "attempt_purpose": "new", "work_id": 2,
-            "instance_id": "Ada:inst", "epoch": 1, "event_ids": [3]
-        });
-        let (status, _, _) = call(
-            app.clone(),
-            post_json(
-                "/api/research/closeout/deliveries",
-                Some("member"),
-                stale_epoch,
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        let foreign_event = json!({
-            "project_id": "p", "task_id": "t", "target_version": 1, "direction": "A",
-            "input_fingerprint": "ctx", "attempt_purpose": "new", "work_id": 3,
-            "instance_id": "Ada:inst", "epoch": 1, "event_ids": [5]
-        });
-        let (status, _, _) = call(
-            app.clone(),
-            post_json(
-                "/api/research/closeout/deliveries",
-                Some("member"),
-                foreign_event,
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        // Members list their own deliveries; planner sees the whole task.
-        let (status, _, bytes) = call(
-            app.clone(),
-            request_with_token(
-                "/api/research/closeout/deliveries?project_id=p&task_id=t",
-                "member",
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["scoped_to_member"], true);
-        assert_eq!(payload["deliveries"].as_array().unwrap().len(), 1);
-        let (status, _, bytes) = call(
-            app.clone(),
-            request_with_token(
-                "/api/research/closeout/deliveries?project_id=p&task_id=t",
-                "planner",
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["scoped_to_member"], false);
-
-        // Blocker: another work id with the same fingerprint is blocked.
-        let (status, _, bytes) = call(
-            app.clone(),
-            request_with_token(
-                "/api/research/closeout/delivery-blocker?project_id=p&task_id=t&target_version=1&direction=A&input_fingerprint=ctx&attempt_purpose=new&work_id=2",
-                "member",
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["blocked"], true);
-
-        // Self-review is forbidden.
-        let decision = json!({
-            "delivery_id": delivery_id, "epoch": 1, "action": "accepted", "note": "self"
-        });
-        let (status, _, _) = call(
-            app.clone(),
-            post_json(
-                "/api/research/closeout/deliveries/decision",
-                Some("member"),
-                decision.clone(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-
-        // A stale epoch from another member conflicts.
-        let stale = json!({"delivery_id": delivery_id, "epoch": 99, "action": "accepted"});
-        let (status, _, _) = call(
-            app.clone(),
-            post_json(
-                "/api/research/closeout/deliveries/decision",
-                Some("member2"),
-                stale,
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-
-        // Another member accepts and the audit trail is returned.
-        let (status, _, bytes) = call(
-            app.clone(),
-            post_json(
-                "/api/research/closeout/deliveries/decision",
-                Some("member2"),
-                decision,
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["delivery"]["status"], "accepted");
-        assert_eq!(payload["events"].as_array().unwrap().len(), 2);
     }
 }
