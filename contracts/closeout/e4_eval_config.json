@@ -12,6 +12,11 @@
     "event_ref": "synthetic:1"
   },
   "holdout_manifest_sha256": "544bfaa99c29a6bce9de16d9b8f3d1d8e9976f2312b904416467410d08137e45",
+  "ablation": {
+    "seed": 725,
+    "rounds": 2,
+    "budget": 8
+  },
   "max_n": 21000,
   "max_seconds": 60,
   "budget": {

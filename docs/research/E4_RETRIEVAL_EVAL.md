@@ -39,6 +39,6 @@ cargo run --offline --manifest-path rust/Cargo.toml -p pm-parity-daemon --bin cl
 ## 冻结、计量与独立复验
 
 - 冻结清单内嵌 6 个合成偶数样本，代码和配置同时固定清单摘要。改动内容会在执行前报 `holdout_integrity_mismatch`。官方留出由独立验证者管理。此处的独立性指另起进程从指定输入重新计算，不提供人员签名或正式盲测。
-- 复用 reflection_default 的一轮与两轮，按实际 new_items_evaluated 比较候选集合。两臂完成后才通过 Holdout 探针运行同一份冻结控制样本。消融衡量反馈造成的候选变化，不衡量候选在留出上的性能提升。数值结果仅供研究，`verified` 只确认复算一致。
+- 复用 `reflection_default`，两组固定相同的 `seed`、`rounds`、`budget` 与输入，仅显式切换 `feedback_enabled`（`false` vs `true`），确认两组完成相同轮数并按实际 `new_items_evaluated` 比较候选集合。两臂完成后才通过 Holdout 探针运行同一份冻结控制样本。消融衡量反馈造成的候选变化，不衡量候选在留出上的性能提升。数值结果仅供研究，`verified` 只确认复算一致。
 - 两次 replay_mock 调用按 off/on 顺序计量，token 为总数，成本为微美元。实际、估计各自求和，缺实测记 actual_missing，全部缺失时实际总额为 null。调用前按估算预留（无估算时用回放实测），调用后按实测结算，缺失时仅在预算检查中用估算。超限保留已发生调用。配置的 max_seconds 为 0 到 600，`--cancel-file PATH` 以文件存在触发。取消和时间在步骤边界检查，数值探针内部也检查截止时间。run_loop 进行中会等本轮调用返回。停止时写入步骤和用量，进程非零退出。
 - 归档目录须为空。Git HEAD 是默认 code_sha，评测与复验可传同一 `--code-sha`（40 位十六进制）。清单复跑命令的 ARCHIVE 指向归档目录。评测摘要采用键排序紧凑 JSON，输入为 [配置, 冻结清单]，输出为 [报告, 消融, 用量]。files 对实际文件字节计算，排除清单自身。复验应使用可信的外部配置和冻结清单。首次成功后写入回执并更新清单，后续复验也检查回执。失败时 stdout 返回 mismatch，非零退出并保留原归档。

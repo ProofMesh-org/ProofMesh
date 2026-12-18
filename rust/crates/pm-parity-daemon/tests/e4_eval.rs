@@ -71,6 +71,25 @@ fn replay_archive_and_independent_tamper_detection() {
     }
     assert!(m["repro_command"].is_string());
     let a = read(&d.p("run/ablation.json"));
+    assert_eq!(a["feedback_off"]["feedback_enabled"], false);
+    assert_eq!(a["feedback_on"]["feedback_enabled"], true);
+    assert_eq!(a["feedback_off"]["round_count"], 2);
+    assert_eq!(a["feedback_on"]["round_count"], 2);
+    assert_eq!(
+        a["feedback_off"]["round_count"],
+        a["feedback_on"]["round_count"]
+    );
+    assert_eq!(a["feedback_off"]["seed"], a["feedback_on"]["seed"]);
+    assert_eq!(a["feedback_off"]["budget"], a["feedback_on"]["budget"]);
+    assert_eq!(a["same_round_count"], true);
+    assert!(a["feedback_off"]["candidates"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!a["feedback_on"]["candidates"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert_ne!(
         a["feedback_on"]["candidates"],
         a["feedback_off"]["candidates"]

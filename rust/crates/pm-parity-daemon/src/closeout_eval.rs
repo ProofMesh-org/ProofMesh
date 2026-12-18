@@ -25,10 +25,19 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AblationConfig {
+    seed: u64,
+    rounds: usize,
+    budget: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     schema_version: u32,
     context: Value,
     holdout_manifest_sha256: String,
+    ablation: AblationConfig,
     max_n: u32,
     max_seconds: u64,
     budget: Budget,
@@ -76,6 +85,8 @@ fn execute(config: Value, holdout: Value, code: &str, cancel: Option<&Path>) -> 
     if cfg.schema_version != 1
         || cfg.material_class != "research_reference"
         || cfg.direct_import
+        || !(2..=4).contains(&cfg.ablation.rounds)
+        || !(1..=256).contains(&cfg.ablation.budget)
         || cfg.max_seconds > MAX_TIMEOUT_SECS
         || ctx["task_id"] != sample["target_task"]
         || ctx["target_node"] != sample["target_node"]
@@ -114,9 +125,22 @@ fn execute(config: Value, holdout: Value, code: &str, cancel: Option<&Path>) -> 
     };
     let mut ledger = Ledger::default();
     let mut steps = vec!["freeze_checked"];
-    let mut ablation = artifact(json!({}));
+    let mut base_request = LoopRequest::reflection_default();
+    base_request.rounds = cfg.ablation.rounds;
+    base_request.budget = cfg.ablation.budget;
+    let mut ablation = artifact(json!({
+        "shared_controls": {
+            "seed": cfg.ablation.seed,
+            "rounds": base_request.rounds,
+            "budget": base_request.budget,
+            "target_name": base_request.target_name,
+            "max_depth": base_request.max_depth,
+            "scan_n": base_request.scan_n,
+        }
+    }));
     let mut metrics = artifact(json!({"split":"synthetic_holdout","proof_status":"numerical"}));
     let mut sets = Vec::new();
+    let mut round_counts = Vec::new();
     let stop = 'run: {
         for (i, call) in cfg.replay_calls.into_iter().enumerate() {
             if let Some(reason) = interrupted() {
@@ -137,8 +161,9 @@ fn execute(config: Value, holdout: Value, code: &str, cancel: Option<&Path>) -> 
             if let Some(reason) = interrupted() {
                 break 'run reason;
             }
-            let mut request = LoopRequest::reflection_default();
-            request.rounds = i + 1;
+            let feedback_enabled = i == 1;
+            let mut request = base_request.clone();
+            request.feedback_enabled = feedback_enabled;
             let report = run_loop(&request)?;
             let candidates: BTreeSet<_> = report
                 .rounds
@@ -146,11 +171,21 @@ fn execute(config: Value, holdout: Value, code: &str, cancel: Option<&Path>) -> 
                 .flat_map(|r| r.new_items_evaluated.iter().cloned())
                 .collect();
             let mode = ["feedback_off", "feedback_on"][i];
-            ablation[mode] = json!({"candidates":candidates,"round_count":report.rounds.len(),
-                "final_status":report.final_status,"loop_sha256":canonical_sha256(&lab_json_to_value(&report.to_json()))});
+            ablation[mode] = json!({
+                "feedback_enabled": feedback_enabled,
+                "seed": cfg.ablation.seed,
+                "budget": request.budget,
+                "candidates": candidates,
+                "round_count": report.rounds.len(),
+                "final_status": report.final_status,
+                "loop_sha256": canonical_sha256(&lab_json_to_value(&report.to_json())),
+            });
+            round_counts.push(report.rounds.len());
             sets.push(candidates);
             steps.push(mode);
         }
+        ablation["same_round_count"] =
+            json!(round_counts[0] == round_counts[1] && round_counts[0] == cfg.ablation.rounds);
         ablation["candidate_sets_differ"] = json!(sets[0] != sets[1]);
         if let Some(reason) = interrupted() {
             break 'run reason;
@@ -267,6 +302,19 @@ pub fn verify(dir: &Path, config: &Path, holdout: &Path, code: &str) -> Result<V
         checks[field] = json!(archived[field] == replay.manifest[field]);
     }
     checks["metrics"] = json!(report["metrics"] == replay.files["report.json"]["metrics"]);
+    let stored_ablation = &stored["ablation.json"];
+    let replay_ablation = &replay.files["ablation.json"];
+    checks["ablation_same_rounds"] = json!(
+        stored_ablation["same_round_count"] == true
+            && replay_ablation["same_round_count"] == true
+            && stored_ablation["feedback_off"]["round_count"]
+                == stored_ablation["feedback_on"]["round_count"]
+            && stored_ablation["feedback_off"]["feedback_enabled"] == false
+            && stored_ablation["feedback_on"]["feedback_enabled"] == true
+            && stored_ablation["feedback_off"]["seed"] == stored_ablation["feedback_on"]["seed"]
+            && stored_ablation["feedback_off"]["budget"]
+                == stored_ablation["feedback_on"]["budget"]
+    );
     checks["completed"] = json!(
         replay.manifest["stop_reason"] == "completed" && archived["stop_reason"] == "completed"
     );

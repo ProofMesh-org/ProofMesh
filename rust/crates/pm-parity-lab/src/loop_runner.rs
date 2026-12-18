@@ -235,6 +235,7 @@ pub struct LoopRequest {
     pub budget: usize,
     pub max_depth: usize,
     pub scan_n: u32,
+    pub feedback_enabled: bool,
     pub harman_theta: Rational,
     pub harman_alpha1: Rational,
     pub harman_alpha2: Rational,
@@ -260,6 +261,7 @@ impl LoopRequest {
             budget: 8,
             max_depth: 2,
             scan_n: 5_000,
+            feedback_enabled: true,
             harman_theta: Rational::new(1, 2).expect("valid rational"),
             harman_alpha1: Rational::new(1, 3).expect("valid rational"),
             harman_alpha2: Rational::new(1, 2).expect("valid rational"),
@@ -292,6 +294,7 @@ impl LoopRequest {
             budget: 6,
             max_depth: 2,
             scan_n: 2_000,
+            feedback_enabled: true,
             harman_theta: Rational::new(1, 2).expect("valid rational"),
             harman_alpha1: Rational::new(1, 3).expect("valid rational"),
             harman_alpha2: Rational::new(1, 2).expect("valid rational"),
@@ -638,6 +641,7 @@ fn build_task_proposal(
         ("rounds", Json::Int(request.rounds as i64)),
         ("budget", Json::Int(request.budget as i64)),
         ("max_depth", Json::Int(request.max_depth as i64)),
+        ("feedback_enabled", Json::Bool(request.feedback_enabled)),
         (
             "dual_target_domain",
             Json::String(request.dual_target_domain.clone()),
@@ -901,7 +905,7 @@ pub fn run_loop(request: &LoopRequest) -> LabResult<LoopReport> {
     let mut final_task_proposal: Option<Json> = None;
 
     for round_index in 1..=request.rounds {
-        let (used_separator_y, expansion) = if round_index == 1 {
+        let (used_separator_y, expansion) = if round_index == 1 || !request.feedback_enabled {
             (None, None)
         } else if let Some(constraints) = &previous_constraints {
             let used_y = constraints.separator_y.clone();
@@ -1111,6 +1115,26 @@ mod tests {
             .all(|hit| hit.severity.starts_with("red_")));
         let again = run_loop(&request).unwrap();
         assert_eq!(first.to_json(), again.to_json());
+    }
+
+    #[test]
+    fn feedback_disabled_completes_same_rounds_without_separator_expansion() {
+        let mut off = LoopRequest::reflection_default();
+        off.feedback_enabled = false;
+        let on = LoopRequest::reflection_default();
+        assert_eq!(off.rounds, on.rounds);
+        assert_eq!(off.budget, on.budget);
+        let off_report = run_loop(&off).unwrap();
+        let on_report = run_loop(&on).unwrap();
+        assert_eq!(off_report.rounds.len(), 2);
+        assert_eq!(on_report.rounds.len(), 2);
+        assert!(off_report.rounds[1].used_separator_y.is_none());
+        assert!(off_report.rounds[1].expansion.is_none());
+        assert!(off_report.rounds[1].new_items_evaluated.is_empty());
+        assert_eq!(off_report.rounds[1].dictionary_evaluation.score, 0);
+        assert!(on_report.rounds[1].used_separator_y.is_some());
+        assert!(!on_report.rounds[1].new_items_evaluated.is_empty());
+        assert_eq!(on_report.rounds[1].dictionary_evaluation.score, 2);
     }
 
     #[test]
