@@ -560,7 +560,17 @@ impl AppState {
                 return true;
             }
             if self.routes.contains(&RouteGroup::ResearchCloseout)
-                && path == "/api/research/closeout/delivery-blocker"
+                && matches!(
+                    path,
+                    "/api/research/closeout/delivery-blocker"
+                        | "/api/research/closeout/reviews/queue"
+                        | "/api/research/closeout/receipts"
+                        | "/api/research/closeout/aux"
+                        | "/api/research/closeout/subscriptions"
+                        | "/api/research/closeout/inbox"
+                        | "/api/research/closeout/reactivations"
+                        | "/api/research/closeout/summary"
+                )
             {
                 return true;
             }
@@ -603,6 +613,23 @@ impl AppState {
                 "/api/research/closeout/deliveries"
                     | "/api/research/closeout/deliveries/decision"
                     | "/api/research/closeout/delivery-blocker"
+                    | "/api/research/closeout/reviews/assign"
+                    | "/api/research/closeout/reviews/release"
+                    | "/api/research/closeout/receipts"
+                    | "/api/research/closeout/receipts/reverse"
+                    | "/api/research/closeout/aux"
+                    | "/api/research/closeout/aux/claim"
+                    | "/api/research/closeout/aux/renew"
+                    | "/api/research/closeout/aux/handoff"
+                    | "/api/research/closeout/aux/submit"
+                    | "/api/research/closeout/aux/cancel"
+                    | "/api/research/closeout/aux/accept"
+                    | "/api/research/closeout/subscriptions"
+                    | "/api/research/closeout/subscriptions/unsubscribe"
+                    | "/api/research/closeout/inbox/ingest"
+                    | "/api/research/closeout/inbox/ack"
+                    | "/api/research/closeout/inbox/escalate"
+                    | "/api/research/closeout/reactivations"
             )
         {
             return true;
@@ -985,6 +1012,7 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/patrol/run", post_route!(routes::patrol::run));
     }
     if routes.contains(&RouteGroup::ResearchCloseout) {
+        use routes::research_closeout_ext as ext;
         app = app
             .route(
                 "/api/research/closeout/deliveries",
@@ -999,6 +1027,86 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/research/closeout/delivery-blocker",
                 axum::routing::get(routes::research_closeout::delivery_blocker)
                     .post(routes::research_closeout::delivery_blocker_post),
+            )
+            .route(
+                "/api/research/closeout/reviews/assign",
+                axum::routing::post(ext::assign_reviewer),
+            )
+            .route(
+                "/api/research/closeout/reviews/release",
+                axum::routing::post(ext::release_reviewer),
+            )
+            .route(
+                "/api/research/closeout/reviews/queue",
+                axum::routing::get(ext::list_review_queue),
+            )
+            .route(
+                "/api/research/closeout/receipts",
+                axum::routing::get(ext::list_receipts).post(ext::issue_receipt),
+            )
+            .route(
+                "/api/research/closeout/receipts/reverse",
+                axum::routing::post(ext::reverse_receipt),
+            )
+            .route(
+                "/api/research/closeout/aux",
+                axum::routing::get(ext::list_aux).post(ext::create_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/claim",
+                axum::routing::post(ext::claim_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/renew",
+                axum::routing::post(ext::renew_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/handoff",
+                axum::routing::post(ext::handoff_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/submit",
+                axum::routing::post(ext::submit_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/cancel",
+                axum::routing::post(ext::cancel_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/accept",
+                axum::routing::post(ext::accept_aux),
+            )
+            .route(
+                "/api/research/closeout/subscriptions",
+                axum::routing::get(ext::list_subscriptions).post(ext::subscribe),
+            )
+            .route(
+                "/api/research/closeout/subscriptions/unsubscribe",
+                axum::routing::post(ext::unsubscribe),
+            )
+            .route(
+                "/api/research/closeout/inbox",
+                axum::routing::get(ext::list_inbox),
+            )
+            .route(
+                "/api/research/closeout/inbox/ingest",
+                axum::routing::post(ext::ingest_inbox),
+            )
+            .route(
+                "/api/research/closeout/inbox/ack",
+                axum::routing::post(ext::ack_inbox),
+            )
+            .route(
+                "/api/research/closeout/inbox/escalate",
+                axum::routing::post(ext::escalate_inbox),
+            )
+            .route(
+                "/api/research/closeout/reactivations",
+                axum::routing::get(ext::list_reactivations).post(ext::upsert_reactivation),
+            )
+            .route(
+                "/api/research/closeout/summary",
+                axum::routing::get(ext::summary),
             );
     }
     if routes.contains(&RouteGroup::SyncHealth) {
@@ -1709,6 +1817,14 @@ mod tests {
                     "research closeout service is not wired".into(),
                 )),
             }
+        }
+
+        fn research_closeout_service(
+            &self,
+        ) -> Result<&pm_service::research_closeout::ResearchCloseoutService, DomainError> {
+            self.closeout.as_deref().ok_or_else(|| {
+                DomainError::ServiceUnavailable("research closeout service is not wired".into())
+            })
         }
 
         async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {

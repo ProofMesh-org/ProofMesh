@@ -58,7 +58,7 @@ fn catalog(status: &str, enabled: bool) -> Arc<ResearchProjectCatalog> {
 }
 
 fn service(repo: &Arc<MockResearchCloseoutRepo>) -> ResearchCloseoutService {
-    ResearchCloseoutService::new(repo.clone(), catalog("active", true))
+    ResearchCloseoutService::new(repo.clone(), catalog("active", true)).with_extended(repo.clone())
 }
 
 fn seed_work(repo: &MockResearchCloseoutRepo, work_id: u64, member: &str, direction: &str) {
@@ -98,6 +98,7 @@ fn submission(work_id: u64, member: &str, direction: &str) -> CloseoutDeliverySu
         instance_id: format!("{member}:inst"),
         epoch: 1,
         event_ids: vec![work_id * 10 + 2, work_id * 10 + 1],
+        supersedes_delivery_id: None,
     }
 }
 
@@ -590,4 +591,188 @@ async fn validation_rejects_secrets_invisible_chars_bad_ids_and_purposes() {
         .unwrap_err(),
         DomainError::BadRequest(_)
     ));
+}
+
+#[tokio::test]
+async fn e1b_assigned_reviewer_receipts_and_scoped_summary() {
+    use pm_domain::research_closeout_ext::{
+        AssignReviewerInput, IssueContributionReceiptInput, ReverseContributionReceiptInput,
+    };
+
+    let repo = Arc::new(MockResearchCloseoutRepo::new());
+    seed_work(&repo, 1, "ada", "A");
+    let cat = Arc::new(
+        ResearchProjectCatalog::from_json_str(
+            &json!({
+                "schema_version": 1,
+                "projects": [{
+                    "project_id": "p",
+                    "display_name": "Pilot",
+                    "status": "active",
+                    "version": "v1",
+                    "summary": "s",
+                    "directions": [{"id": "A", "label": "A", "description": "d"}],
+                    "maintainers": [],
+                    "cost_hint": "",
+                    "acceptance": [],
+                    "recent_results": [],
+                    "task_bindings": [
+                        {"task_id": "t1", "authorization_source": "approved", "allowed_work_types": ["exploration"], "max_concurrent": 2, "enabled": true},
+                        {"task_id": "t_hidden", "authorization_source": "approved", "allowed_work_types": ["exploration"], "max_concurrent": 1, "enabled": false}
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+    let svc = ResearchCloseoutService::new(repo.clone(), cat).with_extended(repo.clone());
+    let ada = member_auth("ada", "prover");
+    let bo = member_auth("bo", "prover");
+    let cy = member_auth("cy", "prover");
+    let plan = member_auth("plan", "planner");
+
+    let created = svc
+        .record_delivery(&ada, &submission(1, "ada", "A"), 100.0)
+        .await
+        .unwrap();
+    let did = created["delivery"]["delivery_id"].as_i64().unwrap();
+
+    // Non-planner cannot assign; assigning author is rejected.
+    assert!(matches!(
+        svc.assign_reviewer(
+            &bo,
+            &AssignReviewerInput {
+                delivery_id: did,
+                reviewer_member: "cy".into()
+            },
+            101.0
+        )
+        .await
+        .unwrap_err(),
+        DomainError::Forbidden(_)
+    ));
+    assert!(matches!(
+        svc.assign_reviewer(
+            &plan,
+            &AssignReviewerInput {
+                delivery_id: did,
+                reviewer_member: "ada".into()
+            },
+            101.0
+        )
+        .await
+        .unwrap_err(),
+        DomainError::BadRequest(_)
+    ));
+
+    // Assign Bo; Cy still gets uniform 404; Bo cannot retract; Bo can accept.
+    svc.assign_reviewer(
+        &plan,
+        &AssignReviewerInput {
+            delivery_id: did,
+            reviewer_member: "bo".into(),
+        },
+        101.0,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        svc.decide_delivery(
+            &cy,
+            &CloseoutDeliveryDecision {
+                delivery_id: did,
+                epoch: 1,
+                action: "accepted".into(),
+                note: "".into(),
+                expected_review_version: None,
+                expected_status: None
+            },
+            102.0
+        )
+        .await
+        .unwrap_err(),
+        DomainError::NotFound(_)
+    ));
+    assert!(matches!(
+        svc.decide_delivery(
+            &bo,
+            &CloseoutDeliveryDecision {
+                delivery_id: did,
+                epoch: 1,
+                action: "retracted".into(),
+                note: "".into(),
+                expected_review_version: None,
+                expected_status: None
+            },
+            102.0
+        )
+        .await
+        .unwrap_err(),
+        DomainError::Forbidden(_)
+    ));
+    let dec = svc
+        .decide_delivery(
+            &bo,
+            &CloseoutDeliveryDecision {
+                delivery_id: did,
+                epoch: 1,
+                action: "accepted".into(),
+                note: "lgtm".into(),
+                expected_review_version: Some(0),
+                expected_status: None,
+            },
+            103.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec["delivery"]["status"], "accepted");
+
+    // Cross-task summary hides disabled `t_hidden` and Ada's count from Cy.
+    let cy_sum = svc.cross_task_summary(&cy, None).await.unwrap();
+    let cy_tasks = cy_sum["tasks"].as_array().unwrap();
+    assert_eq!(cy_tasks.len(), 1);
+    assert_eq!(cy_tasks[0]["task_id"], "t1");
+    assert_eq!(cy_tasks[0]["deliveries_accepted"], 0);
+    let plan_sum = svc.cross_task_summary(&plan, None).await.unwrap();
+    assert_eq!(plan_sum["tasks"].as_array().unwrap().len(), 2);
+
+    // Contribution receipt issuance & reversal (scoped list).
+    let r = svc
+        .issue_contribution_receipt(
+            &plan,
+            &IssueContributionReceiptInput {
+                project_id: "p".into(),
+                task_id: "t1".into(),
+                delivery_id: Some(did),
+                member_id: "ada".into(),
+                kind: "delivery_accepted".into(),
+                units: 2,
+                note: "ok".into(),
+                idempotency_key: "k1".into(),
+            },
+            104.0,
+        )
+        .await
+        .unwrap();
+    let rid = r["receipt"]["receipt_id"].as_str().unwrap().to_string();
+    assert_eq!(r["separate_from_internal_score"], true);
+    let bo_list = svc
+        .list_contribution_receipts(&bo, "p", "t1", None, None)
+        .await
+        .unwrap();
+    assert!(bo_list["receipts"].as_array().unwrap().is_empty());
+    let rev = svc
+        .reverse_contribution_receipt(
+            &plan,
+            &ReverseContributionReceiptInput {
+                receipt_id: rid,
+                note: "dup".into(),
+                idempotency_key: "k1-rev".into(),
+            },
+            105.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev["receipt"]["units"], -2);
 }

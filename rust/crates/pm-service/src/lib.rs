@@ -17,6 +17,7 @@ pub mod oauth;
 pub mod patrol;
 pub mod planner;
 pub mod research_closeout;
+mod research_closeout_ext;
 pub mod research_loop;
 pub mod research_projects;
 pub mod verifier;
@@ -124,6 +125,18 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         self.research_closeout = Some(research_closeout::ResearchCloseoutService::new(
             repo, projects,
         ));
+        self
+    }
+
+    /// Attaches the E1-B extended closeout repository to the configured
+    /// [`research_closeout::ResearchCloseoutService`].
+    pub fn with_research_closeout_extended(
+        mut self,
+        ext: std::sync::Arc<dyn pm_data::ResearchCloseoutExtendedRepository>,
+    ) -> Self {
+        if let Some(service) = self.research_closeout.take() {
+            self.research_closeout = Some(service.with_extended(ext));
+        }
         self
     }
 

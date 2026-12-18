@@ -17,6 +17,7 @@ pub mod planner;
 pub mod projects;
 pub mod reflux;
 pub mod research_closeout;
+pub mod research_closeout_ext;
 pub mod runtime;
 pub mod sync;
 pub mod task_breaker;
@@ -79,7 +80,7 @@ async fn pending_broadcasts(
 pub fn endpoint_directory() -> &'static Value {
     static ENDPOINTS: OnceLock<Value> = OnceLock::new();
     ENDPOINTS.get_or_init(|| {
-        json!({
+        let mut map = json!({
             "runtime": "/api/runtime",
             "health": "/api/health",
             "live": "/api/cluster/live",
@@ -116,7 +117,88 @@ pub fn endpoint_directory() -> &'static Value {
             "auth_github_device_start": "/auth/github/device/start",
             "auth_github_device_poll": "/auth/github/device/poll",
             "auth_github_device_activate": "/auth/github/device/activate",
-        })
+        });
+        if let Some(obj) = map.as_object_mut() {
+            for (k, v) in [
+                (
+                    "research_closeout_review_assign",
+                    "/api/research/closeout/reviews/assign",
+                ),
+                (
+                    "research_closeout_review_release",
+                    "/api/research/closeout/reviews/release",
+                ),
+                (
+                    "research_closeout_review_queue",
+                    "/api/research/closeout/reviews/queue",
+                ),
+                (
+                    "research_closeout_receipts",
+                    "/api/research/closeout/receipts",
+                ),
+                (
+                    "research_closeout_receipt_reverse",
+                    "/api/research/closeout/receipts/reverse",
+                ),
+                ("research_closeout_aux", "/api/research/closeout/aux"),
+                (
+                    "research_closeout_aux_claim",
+                    "/api/research/closeout/aux/claim",
+                ),
+                (
+                    "research_closeout_aux_renew",
+                    "/api/research/closeout/aux/renew",
+                ),
+                (
+                    "research_closeout_aux_handoff",
+                    "/api/research/closeout/aux/handoff",
+                ),
+                (
+                    "research_closeout_aux_submit",
+                    "/api/research/closeout/aux/submit",
+                ),
+                (
+                    "research_closeout_aux_cancel",
+                    "/api/research/closeout/aux/cancel",
+                ),
+                (
+                    "research_closeout_aux_accept",
+                    "/api/research/closeout/aux/accept",
+                ),
+                (
+                    "research_closeout_subscriptions",
+                    "/api/research/closeout/subscriptions",
+                ),
+                (
+                    "research_closeout_subscriptions_unsubscribe",
+                    "/api/research/closeout/subscriptions/unsubscribe",
+                ),
+                ("research_closeout_inbox", "/api/research/closeout/inbox"),
+                (
+                    "research_closeout_inbox_ingest",
+                    "/api/research/closeout/inbox/ingest",
+                ),
+                (
+                    "research_closeout_inbox_ack",
+                    "/api/research/closeout/inbox/ack",
+                ),
+                (
+                    "research_closeout_inbox_escalate",
+                    "/api/research/closeout/inbox/escalate",
+                ),
+                (
+                    "research_closeout_reactivations",
+                    "/api/research/closeout/reactivations",
+                ),
+                (
+                    "research_closeout_summary",
+                    "/api/research/closeout/summary",
+                ),
+            ] {
+                obj.insert(k.to_string(), Value::String(v.to_string()));
+            }
+        }
+        map
     })
 }
 

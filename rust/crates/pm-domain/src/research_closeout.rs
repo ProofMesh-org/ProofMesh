@@ -180,6 +180,8 @@ pub struct CloseoutDeliveryRecord {
     pub event_ids: Vec<u64>,
     pub status: String,
     pub review_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_delivery_id: Option<i64>,
     pub created_at: f64,
     pub updated_at: f64,
 }
@@ -199,6 +201,7 @@ pub fn same_receipt_content(a: &CloseoutDeliveryRecord, b: &CloseoutDeliveryReco
         && a.instance_id == b.instance_id
         && a.epoch == b.epoch
         && a.event_ids == b.event_ids
+        && a.supersedes_delivery_id == b.supersedes_delivery_id
 }
 
 /// One append-only audit entry for a delivery (submission, review decision or
@@ -230,6 +233,10 @@ pub struct CloseoutDeliverySubmission {
     pub epoch: u64,
     #[serde(default)]
     pub event_ids: Vec<u64>,
+    /// Optional reference to an earlier `repair` or `retracted` delivery by the
+    /// same member for the same `(project_id, task_id, direction)`.
+    #[serde(default)]
+    pub supersedes_delivery_id: Option<i64>,
 }
 
 /// `GET /api/research/closeout/deliveries` query with keyset pagination.
@@ -330,6 +337,9 @@ pub enum RecordCloseoutDeliveryOutcome {
         missing_or_mismatched: Vec<u64>,
     },
     ReceiptContentConflict,
+    InvalidSupersedes {
+        reason: String,
+    },
     DuplicateBlocked {
         reason: String,
     },

@@ -30,7 +30,7 @@ use crate::AppState;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
-async fn authorize(
+pub(super) async fn authorize(
     state: &AppState,
     headers: &HeaderMap,
     now: f64,
@@ -43,14 +43,14 @@ async fn authorize(
         .map_err(ApiError::from)
 }
 
-async fn read_json(body: axum::body::Body) -> Result<Vec<u8>, ApiError> {
+pub(super) async fn read_json(body: axum::body::Body) -> Result<Vec<u8>, ApiError> {
     axum::body::to_bytes(body, MAX_BODY_BYTES)
         .await
         .map(|bytes| bytes.to_vec())
         .map_err(|_| ApiError::payload_too_large("request too large"))
 }
 
-fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(super) fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     let media_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -64,7 +64,7 @@ fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn bounded_query(pairs: &[(String, String)], allowed: &[&str]) -> Result<(), ApiError> {
+pub(super) fn bounded_query(pairs: &[(String, String)], allowed: &[&str]) -> Result<(), ApiError> {
     let mut seen = BTreeSet::new();
     for (key, _) in pairs {
         if !seen.insert(key) || !allowed.contains(&key.as_str()) {
@@ -74,7 +74,10 @@ fn bounded_query(pairs: &[(String, String)], allowed: &[&str]) -> Result<(), Api
     Ok(())
 }
 
-fn parse_optional_i64(pairs: &[(String, String)], key: &str) -> Result<Option<i64>, ApiError> {
+pub(super) fn parse_optional_i64(
+    pairs: &[(String, String)],
+    key: &str,
+) -> Result<Option<i64>, ApiError> {
     match query_value(pairs, key) {
         None | Some("") => Ok(None),
         Some(raw) => raw

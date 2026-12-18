@@ -154,6 +154,12 @@
       "name": "research-closeout-hardening",
       "sql": "migrations/0014-research-closeout-hardening.sql",
       "checksum": "524c4b74f199795aaab3e32b204a7ea073b7bae737803aadbc7a9451373693bc"
+    },
+    {
+      "version": 15,
+      "name": "research-closeout-extended",
+      "sql": "migrations/0015-research-closeout-extended.sql",
+      "checksum": "75998770400392298242a2d04b99fb29ed9334fde6e45612cdc378dd10c3d410"
     }
   ]
 }

@@ -19,10 +19,10 @@ use pm_domain::research_closeout::{
 use sqlx::Row;
 use std::collections::BTreeSet;
 
-const DELIVERY_COLUMNS: &str = "delivery_id, project_id, task_id, target_version, \
+pub(super) const DELIVERY_COLUMNS: &str = "delivery_id, project_id, task_id, target_version, \
     direction, direction_sha256, input_fingerprint, attempt_purpose, work_id, \
     member_id, instance_id, epoch, event_ids, status, review_version, \
-    created_at, updated_at";
+    supersedes_delivery_id, created_at, updated_at";
 
 const MAX_LIST_LIMIT: i64 = 200;
 
@@ -109,7 +109,9 @@ fn u64_from_i32(value: i32, field: &str) -> Result<u64, DataError> {
         .map_err(|_| DataError::Decode(format!("{field} is negative in database row: {value}")))
 }
 
-fn delivery_from_row(row: &sqlx::postgres::PgRow) -> Result<CloseoutDeliveryRecord, DataError> {
+pub(super) fn delivery_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<CloseoutDeliveryRecord, DataError> {
     let raw_events: serde_json::Value = row.try_get("event_ids")?;
     let items = raw_events.as_array().ok_or_else(|| {
         DataError::Decode("research_closeout_deliveries.event_ids is not a JSON array".into())
@@ -139,6 +141,7 @@ fn delivery_from_row(row: &sqlx::postgres::PgRow) -> Result<CloseoutDeliveryReco
         event_ids,
         status: row.try_get("status")?,
         review_version: u64_from_i64(row.try_get("review_version")?, "review_version")?,
+        supersedes_delivery_id: row.try_get("supersedes_delivery_id")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -469,13 +472,60 @@ impl ResearchCloseoutRepository for PgRepositories {
             return Ok(RecordCloseoutDeliveryOutcome::DuplicateBlocked { reason });
         }
 
+        // 5a) Validate optional `supersedes_delivery_id` inside the same tx:
+        //     must reference the caller's own earlier `repair` or `retracted`
+        //     delivery for the exact same (project_id, task_id, direction).
+        if let Some(sup_id) = canonical.supersedes_delivery_id {
+            if sup_id <= 0 {
+                return Ok(RecordCloseoutDeliveryOutcome::InvalidSupersedes {
+                    reason: "supersedes_delivery_id must be positive".into(),
+                });
+            }
+            let sup_row = sqlx::query(
+                "SELECT project_id, task_id, direction, direction_sha256, member_id, status \
+                 FROM research_closeout_deliveries WHERE delivery_id = $1 FOR SHARE",
+            )
+            .bind(sup_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(sup_row) = sup_row else {
+                return Ok(RecordCloseoutDeliveryOutcome::InvalidSupersedes {
+                    reason: "referenced prior delivery does not exist".into(),
+                });
+            };
+            let sup_member: String = sup_row.try_get("member_id")?;
+            let sup_project: String = sup_row.try_get("project_id")?;
+            let sup_task: String = sup_row.try_get("task_id")?;
+            let sup_dir_sha: String = sup_row.try_get("direction_sha256")?;
+            let sup_dir: String = sup_row.try_get("direction")?;
+            let sup_status: String = sup_row.try_get("status")?;
+            if sup_member != canonical.member_id
+                || sup_project != canonical.project_id
+                || sup_task != canonical.task_id
+                || sup_dir_sha != canonical.direction_sha256
+                || sup_dir != canonical.direction
+            {
+                return Ok(RecordCloseoutDeliveryOutcome::InvalidSupersedes {
+                    reason: "supersedes_delivery_id must match your own delivery for the same project, task and direction".into(),
+                });
+            }
+            if !matches!(sup_status.as_str(), "repair" | "retracted") {
+                return Ok(RecordCloseoutDeliveryOutcome::InvalidSupersedes {
+                    reason: format!(
+                        "supersedes_delivery_id status {sup_status} is not repair or retracted"
+                    ),
+                });
+            }
+        }
+
         // 6) Insert delivery + append-only `submitted` audit event.
         let inserted: Option<i64> = sqlx::query_scalar(
             "INSERT INTO research_closeout_deliveries \
              (project_id, task_id, target_version, direction, direction_sha256, \
               input_fingerprint, attempt_purpose, work_id, member_id, instance_id, \
-              epoch, event_ids, status, review_version, created_at, updated_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,$14,$15) \
+              epoch, event_ids, status, review_version, supersedes_delivery_id, \
+              created_at, updated_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,$14,$15,$16) \
              ON CONFLICT (work_id, epoch, member_id) DO NOTHING \
              RETURNING delivery_id",
         )
@@ -492,6 +542,7 @@ impl ResearchCloseoutRepository for PgRepositories {
         .bind(epoch_i64)
         .bind(serde_json::json!(&canonical.event_ids))
         .bind(&canonical.status)
+        .bind(canonical.supersedes_delivery_id)
         .bind(canonical.created_at)
         .bind(canonical.updated_at)
         .fetch_optional(&mut *tx)

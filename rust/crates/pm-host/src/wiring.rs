@@ -470,6 +470,12 @@ where
             .await
     }
 
+    fn research_closeout_service(
+        &self,
+    ) -> Result<&pm_service::research_closeout::ResearchCloseoutService, DomainError> {
+        RegistryService::research_closeout_service(self)
+    }
+
     async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
         // The route handler already authorized ReadRoute::SyncHealth.
         self.sync_health_service()?
@@ -1780,6 +1786,7 @@ pub(crate) async fn build_with_github(
                     },
                 )
                 .with_research_closeout(Arc::new(repositories.clone()), research_projects.clone())
+                .with_research_closeout_extended(Arc::new(repositories.clone()))
                 .with_patrol(Arc::new(repositories.clone()))
                 .with_sync_health(Arc::new(repositories.clone()))
                 .with_reflux_congestion(Arc::new(repositories.clone()))

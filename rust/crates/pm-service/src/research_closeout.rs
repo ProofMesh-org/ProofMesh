@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-pub use pm_data::{DataError, ResearchCloseoutRepository};
+pub use pm_data::{DataError, ResearchCloseoutExtendedRepository, ResearchCloseoutRepository};
 use pm_domain::research_closeout::{
     delivery_blocker_reason, direction_sha256, is_valid_sha256_hex, normalize_direction,
     normalize_event_ids, same_receipt_content, CloseoutDeliveryAuthorityCheck,
@@ -43,8 +43,9 @@ pub const CLOSEOUT_LIST_MAX_LIMIT: i64 = 200;
 /// Delivery ledger service behind the `/api/research/closeout/*` routes.
 #[derive(Clone)]
 pub struct ResearchCloseoutService {
-    repo: Arc<dyn ResearchCloseoutRepository>,
-    projects: Arc<ResearchProjectCatalog>,
+    pub(crate) repo: Arc<dyn ResearchCloseoutRepository>,
+    pub(crate) ext: Option<Arc<dyn ResearchCloseoutExtendedRepository>>,
+    pub(crate) projects: Arc<ResearchProjectCatalog>,
 }
 
 impl ResearchCloseoutService {
@@ -52,14 +53,31 @@ impl ResearchCloseoutService {
         repo: Arc<dyn ResearchCloseoutRepository>,
         projects: Arc<ResearchProjectCatalog>,
     ) -> Self {
-        Self { repo, projects }
+        Self {
+            repo,
+            ext: None,
+            projects,
+        }
     }
 
-    fn authorize(auth: &AuthContext) -> Result<(), DomainError> {
+    pub fn with_extended(mut self, ext: Arc<dyn ResearchCloseoutExtendedRepository>) -> Self {
+        self.ext = Some(ext);
+        self
+    }
+
+    pub(crate) fn ext_repo(&self) -> Result<&dyn ResearchCloseoutExtendedRepository, DomainError> {
+        self.ext.as_deref().ok_or_else(|| {
+            DomainError::ServiceUnavailable(
+                "research closeout extended repository is not wired".into(),
+            )
+        })
+    }
+
+    pub(crate) fn authorize(auth: &AuthContext) -> Result<(), DomainError> {
         auth.authorize(ReadRoute::ResearchCloseout)
     }
 
-    fn is_privileged(auth: &AuthContext) -> bool {
+    pub(crate) fn is_privileged(auth: &AuthContext) -> bool {
         auth.planner() || auth.is_host_admin()
     }
 
@@ -67,7 +85,7 @@ impl ResearchCloseoutService {
     /// rows. Called after [`Self::authorize`], so an authenticated credential
     /// lacking a `member_id` (such as a static `host_token`) receives `403`
     /// rather than `401`.
-    fn member(auth: &AuthContext) -> Result<String, DomainError> {
+    pub(crate) fn member(auth: &AuthContext) -> Result<String, DomainError> {
         auth.member_id
             .clone()
             .filter(|member| !member.trim().is_empty())
@@ -76,7 +94,7 @@ impl ResearchCloseoutService {
             })
     }
 
-    fn lookup_binding(
+    pub(crate) fn lookup_binding(
         &self,
         project_id: &str,
         task_id: &str,
@@ -107,7 +125,7 @@ impl ResearchCloseoutService {
         Ok((project, binding))
     }
 
-    fn active_binding(
+    pub(crate) fn active_binding(
         &self,
         project_id: &str,
         task_id: &str,
@@ -163,6 +181,13 @@ impl ResearchCloseoutService {
                 ));
             }
         }
+        if let Some(sup_id) = input.supersedes_delivery_id {
+            if sup_id <= 0 {
+                return Err(DomainError::BadRequest(
+                    "supersedes_delivery_id must be positive".into(),
+                ));
+            }
+        }
         let project_id = bounded_id(&input.project_id, "project_id", CLOSEOUT_ID_MAX_BYTES)?;
         let task_id = bounded_id(&input.task_id, "task_id", CLOSEOUT_ID_MAX_BYTES)?;
         let direction = bounded_direction(&input.direction, "direction")?;
@@ -205,6 +230,7 @@ impl ResearchCloseoutService {
             event_ids,
             status: DELIVERY_STATUS_PENDING_REVIEW.to_string(),
             review_version: 0,
+            supersedes_delivery_id: input.supersedes_delivery_id,
             created_at: now,
             updated_at: now,
         };
@@ -317,6 +343,9 @@ impl ResearchCloseoutService {
             RecordCloseoutDeliveryOutcome::ReceiptContentConflict => Err(DomainError::Conflict(
                 "delivery receipt already recorded with different content".into(),
             )),
+            RecordCloseoutDeliveryOutcome::InvalidSupersedes { reason } => {
+                Err(DomainError::Conflict(reason))
+            }
             RecordCloseoutDeliveryOutcome::DuplicateBlocked { reason } => {
                 Err(DomainError::Conflict(reason))
             }
@@ -501,18 +530,34 @@ impl ResearchCloseoutService {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(not_found)?;
-        // Enforce list-level visibility before any role, binding, epoch, or
-        // status error so non-privileged callers cannot probe other members'
-        // deliveries or audit trails.
-        if !privileged && delivery.member_id != member {
+        // Enforce visibility before any role, binding, epoch, or status error
+        // so non-privileged callers cannot probe other members' deliveries.
+        // An explicitly assigned non-author reviewer may inspect and review the
+        // assigned delivery (but may not retract it).
+        let assigned_reviewer = if !privileged && delivery.member_id != member {
+            match &self.ext {
+                Some(ext) => ext
+                    .is_assigned_reviewer(delivery.delivery_id, &member)
+                    .await
+                    .map_err(DataError::into_domain)?,
+                None => false,
+            }
+        } else {
+            false
+        };
+        if !privileged && delivery.member_id != member && !assigned_reviewer {
             return Err(not_found());
         }
         self.active_binding(&delivery.project_id, &delivery.task_id, privileged)?;
         if input.action == "retracted" {
             if delivery.member_id != member {
-                return Err(DomainError::Forbidden(
-                    "only the delivering member may retract this delivery".into(),
-                ));
+                return Err(if assigned_reviewer || privileged {
+                    DomainError::Forbidden(
+                        "only the delivering member may retract this delivery".into(),
+                    )
+                } else {
+                    not_found()
+                });
             }
         } else {
             if delivery.member_id == member {
@@ -521,7 +566,7 @@ impl ResearchCloseoutService {
                         .into(),
                 ));
             }
-            if !privileged {
+            if !privileged && !assigned_reviewer {
                 return Err(not_found());
             }
         }
@@ -547,6 +592,7 @@ impl ResearchCloseoutService {
                 DELIVERY_STATUS_RETRACTED,
             ),
         };
+        let actor_for_assignment = member.clone();
         let event = CloseoutDeliveryEventRecord {
             event_id: 0,
             delivery_id: delivery.delivery_id,
@@ -573,6 +619,13 @@ impl ResearchCloseoutService {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(not_found)?;
+        if input.action != "retracted" {
+            if let Some(ext) = &self.ext {
+                let _ = ext
+                    .complete_reviewer_assignment(delivery.delivery_id, &actor_for_assignment, now)
+                    .await;
+            }
+        }
         Ok(json!({"delivery": updated, "events": events}))
     }
 }
@@ -622,7 +675,7 @@ fn resolve_blocker_direction(
 
 /// Mirrors the MCP `agent_id` ownership convention: a member may use its own
 /// id or an instance id prefixed with `<member>:` followed by a non-empty slot.
-fn instance_belongs_to_member(member: &str, instance_id: &str) -> bool {
+pub(crate) fn instance_belongs_to_member(member: &str, instance_id: &str) -> bool {
     if instance_id == member {
         return true;
     }
@@ -632,7 +685,11 @@ fn instance_belongs_to_member(member: &str, instance_id: &str) -> bool {
         .is_some_and(|slot| !slot.trim().is_empty())
 }
 
-fn bounded_id(value: &str, field: &str, max_bytes: usize) -> Result<String, DomainError> {
+pub(crate) fn bounded_id(
+    value: &str,
+    field: &str,
+    max_bytes: usize,
+) -> Result<String, DomainError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(DomainError::BadRequest(format!("{field} is required")));
@@ -679,7 +736,11 @@ fn bounded_direction(value: &str, field: &str) -> Result<String, DomainError> {
     Ok(normalized)
 }
 
-fn bounded_note(value: &str, field: &str, max_bytes: usize) -> Result<String, DomainError> {
+pub(crate) fn bounded_note(
+    value: &str,
+    field: &str,
+    max_bytes: usize,
+) -> Result<String, DomainError> {
     let normalized = value.replace("\r\n", "\n");
     let trimmed = normalized.trim();
     if trimmed.len() > max_bytes {

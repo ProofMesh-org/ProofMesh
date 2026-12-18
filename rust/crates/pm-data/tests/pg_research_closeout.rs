@@ -72,6 +72,7 @@ fn delivery(work_id: u64, member: &str, direction: &str) -> CloseoutDeliveryReco
         event_ids: vec![],
         status: "delivered_pending_review".into(),
         review_version: 0,
+        supersedes_delivery_id: None,
         created_at: 100.0,
         updated_at: 100.0,
     }
@@ -688,8 +689,10 @@ async fn postgres_legacy_0013_upgrades_to_0014_and_rolls_back_cleanly() {
     .await
     .unwrap();
 
-    // Apply full bundle (runs 0014 only; 0013 checksum matches byte-for-byte).
-    let report = pm_data::apply_schema_migrations(&pool, &full_bundle, 1_700_000_100.0)
+    // Apply bundle up to 0014 (runs 0014 only; 0013 checksum matches byte-for-byte).
+    let mut bundle_14 = full_bundle.clone();
+    bundle_14.migrations.retain(|m| m.version <= 14);
+    let report = pm_data::apply_schema_migrations(&pool, &bundle_14, 1_700_000_100.0)
         .await
         .expect("upgrade 0013 -> 0014");
     assert_eq!(report.applied_versions, vec![14]);

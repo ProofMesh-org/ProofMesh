@@ -152,3 +152,65 @@
     `direction_sha256`）；响应 `{blocked, reason, advisory: true}`。
   - `POST /api/research/closeout/deliveries/decision` — 请求体 `{delivery_id, epoch, action,
     note?, expected_review_version?, expected_status?}`；响应 `{delivery, events}`。
+
+---
+
+## E1-B 扩展账本（迁移 `0015`，`#826` E1 / `#833` §2.7）
+
+在 E1-A（`0013` + `0014`）之上增量追加 `0015-research-closeout-extended.sql`
+（校验和 `75998770400392298242a2d04b99fb29ed9334fde6e45612cdc378dd10c3d410`），
+仍全部挂载于默认关闭的 `research-closeout` 路由组下（未接线扩展仓库时返回 503）：
+
+- **退修再交链（`supersedes_delivery_id`）**：复用 `0014` 预留列；`POST /deliveries`
+  支持可选 `supersedes_delivery_id`，在提交事务内校验其指向**同一成员**在同
+  `(project_id, task_id, direction)` 下处于 `repair` 或 `retracted` 状态的交付（否则 409）。
+- **显式复核者分配与待审队列（`research_closeout_review_assignments`）**：
+  - `POST /api/research/closeout/reviews/assign`（Planner/Admin；禁止分配作者本人；同一 `(delivery_id, reviewer_member)` 活跃分配唯一）。
+  - `POST /api/research/closeout/reviews/release`（Planner/Admin 或本人）。
+  - `GET /api/research/closeout/reviews/queue`（本人待审队列；非特权调用方自动过滤已禁用绑定）。
+  - 已分配的非作者普通成员可对目标交付调用 `deliveries/decision`（`accepted`/`repair`/`disputed`，仍不可撤回）；未分配成员仍一律返回 `404 delivery not found`。复核完成后自动将该成员的活跃分配标记为 `completed`。
+- **贡献回执（`research_contribution_receipts`，与 `internal_score_events` 严格隔离）**：
+  - 独立表存储，不读写 `internal_score_events`，避免证明积分与 closeout 复核/辅助任务回执混算。
+  - 支持 `delivery_accepted` / `review_completed` / `aux_accepted` 与 `reversal`，按 `idempotency_key` 幂等，参照 `0012` 安装 `BEFORE INSERT OR UPDATE OR DELETE` 与 `BEFORE TRUNCATE` 只追加触发器（强制单次冲正且同作用域/成员/取反 `units`）。
+  - 端点：`POST /receipts`、`POST /receipts/reverse`（Planner/Admin）、`GET /receipts`（非特权仅本人，游标分页）。
+- **持久化辅助任务（`research_aux_tasks` + `research_aux_events`）**：
+  - `POST /aux/claim` 使用单条条件 `UPDATE ... SET lease_epoch = lease_epoch + 1 WHERE ... RETURNING` 原子 CAS，双实例并发抢单仅 1 个成功；支持过期租约回收。
+  - `POST /aux/renew`、`POST /aux/handoff`、`POST /aux/submit` 校验 `(lease_member, lease_instance, lease_epoch, lease_expires_at > now)`；`POST /aux/cancel`（Planner/创建者/当前持有者）；`POST /aux/accept`（Planner/Admin，拒绝自审）。`research_aux_events` 只追加不可改删。
+  - 端点：`GET/POST /aux` 及 `/aux/{claim,renew,handoff,submit,cancel,accept}`。
+- **被动项目订阅（`research_project_subscriptions`）**：
+  - `GET/POST /subscriptions`、`POST /subscriptions/unsubscribe`；仅记录订阅关系，绝不触发认领或模型调用（响应含 `triggers_claims_or_models: false`）。
+- **持久化收件箱（`research_inbox_items`）**：
+  - 按 `(recipient_member, recipient_instance, event_id)` 唯一去重；状态 `pending | fetched | acked | decided | escalated`。
+  - `POST /inbox/ingest`、`GET /inbox`（按 `after_inbox_id` 单调游标分页）、`POST /inbox/ack`（已 `escalated` 返回 `ok: false`）、`POST /inbox/escalate`。
+- **E3 `ReactivationSuggestion` 持久化（`research_reactivation_suggestions` + `research_reactivation_routes`）**：
+  - `POST /reactivations`（Planner/Admin；按 `suggestion_id` 幂等，同元数据分片合并 `affected_routes`，元数据冲突返回 409）。
+  - `GET /reactivations?project_id=..&task_id=..[&target_version=..]`（按索引查询；非特权仅返回目标 `(project_id, task_id)` 的 `affected_routes`）。
+- **跨任务授权摘要（`GET /api/research/closeout/summary`）**：
+  - 取 `ResearchProjectCatalog` 中已启用的授权绑定交集；非特权调用方隐藏禁用绑定与非活跃项目，并仅统计其本人的交付与待审计数。
+
+### E1-B（仅回退 `0015`，保留 `0014` 已有数据）步骤
+
+1. 停止 `research-closeout` 写入，按需导出 8 张新表为 JSON 备份。
+2. 单事务清理：
+   ```sql
+   BEGIN;
+   DROP TRIGGER IF EXISTS research_contribution_receipts_append_only_trigger ON research_contribution_receipts;
+   DROP TRIGGER IF EXISTS research_contribution_receipts_no_truncate_trigger ON research_contribution_receipts;
+   DROP FUNCTION IF EXISTS research_contribution_receipts_append_only();
+   DROP FUNCTION IF EXISTS research_contribution_receipts_no_truncate();
+   DROP TRIGGER IF EXISTS research_aux_events_append_only_trigger ON research_aux_events;
+   DROP TRIGGER IF EXISTS research_aux_events_no_truncate_trigger ON research_aux_events;
+   DROP FUNCTION IF EXISTS research_aux_events_append_only();
+   DROP FUNCTION IF EXISTS research_aux_events_no_truncate();
+   DROP TABLE IF EXISTS research_reactivation_routes;
+   DROP TABLE IF EXISTS research_reactivation_suggestions;
+   DROP TABLE IF EXISTS research_inbox_items;
+   DROP TABLE IF EXISTS research_project_subscriptions;
+   DROP TABLE IF EXISTS research_aux_events;
+   DROP TABLE IF EXISTS research_aux_tasks;
+   DROP TABLE IF EXISTS research_contribution_receipts;
+   DROP TABLE IF EXISTS research_closeout_review_assignments;
+   DELETE FROM schema_migrations WHERE version = 15;
+   COMMIT;
+   ```
+   若需连同 `0013`/`0014` 一起回退，先执行上述清理再执行 E1-A 的回退脚本。

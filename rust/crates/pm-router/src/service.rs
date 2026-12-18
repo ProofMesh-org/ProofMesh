@@ -222,6 +222,16 @@ pub trait ReadService: Send + Sync {
         ))
     }
 
+    /// #725 B-batch E1 (#826, #833 §2.7): handle to the closeout service for
+    /// extended E1-B routes.
+    fn research_closeout_service(
+        &self,
+    ) -> Result<&pm_service::research_closeout::ResearchCloseoutService, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "research closeout service is not wired".into(),
+        ))
+    }
+
     /// Goldbach sync health snapshot for `GET /api/goldbach/sync-health`
     /// (#726). Read-only: the discovery loop writes the snapshot, this only
     /// reads it back with rolling-window local counters.

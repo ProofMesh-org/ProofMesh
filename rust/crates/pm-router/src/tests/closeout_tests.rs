@@ -504,3 +504,67 @@ async fn closeout_routes_enforce_auth_csrf_traffic_methods_and_pagination() {
     .await;
     assert!(s1 == StatusCode::TOO_MANY_REQUESTS || s2 == StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn closeout_e1b_routes_enforce_auth_same_origin_and_native_routing() {
+    let st = closeout_state().with_github_web(Some(Arc::new(MockWebFlow {
+        origin: "https://web.example.test",
+    })));
+    for path in [
+        "/api/research/closeout/reviews/queue",
+        "/api/research/closeout/receipts",
+        "/api/research/closeout/aux",
+        "/api/research/closeout/subscriptions",
+        "/api/research/closeout/inbox",
+        "/api/research/closeout/reactivations",
+        "/api/research/closeout/summary",
+    ] {
+        assert!(st.serves_natively(&axum::http::Method::GET, path), "{path}");
+    }
+    for path in [
+        "/api/research/closeout/reviews/assign",
+        "/api/research/closeout/receipts",
+        "/api/research/closeout/aux/claim",
+        "/api/research/closeout/subscriptions",
+        "/api/research/closeout/inbox/ingest",
+        "/api/research/closeout/reactivations",
+    ] {
+        assert!(
+            st.serves_natively(&axum::http::Method::POST, path),
+            "{path}"
+        );
+    }
+    let app = build_router(st);
+    // Unauthenticated GET -> 401.
+    let (s, _, _) = call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/research/closeout/summary")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Cross-origin cookie POST -> 403.
+    let cookie = session_cookie_for("member");
+    let (s, _, _) = call(
+        app.clone(),
+        Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/research/closeout/subscriptions")
+            .header(header::COOKIE, format!("__Host-proofmesh_session={cookie}"))
+            .header("origin", "https://evil.example.test")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"project_id":"p"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Unwired extended repository fails closed with 503.
+    let (s, _, _) = call(
+        app,
+        request_with_token("/api/research/closeout/summary", "member"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+}
