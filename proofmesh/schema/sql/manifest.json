@@ -142,6 +142,18 @@
       "name": "internal-score-ledger",
       "sql": "migrations/0012-internal-score-ledger.sql",
       "checksum": "72b21f34e31109b1931c7a4e2d41ee7db9b12e39dd524d3bd451bc158adf06f8"
+    },
+    {
+      "version": 13,
+      "name": "research-closeout-ledger",
+      "sql": "migrations/0013-research-closeout-ledger.sql",
+      "checksum": "59e807349c7f54021efeaeb1560cfce033f92b573f2e7baca9dfb6ea264df203"
+    },
+    {
+      "version": 14,
+      "name": "research-closeout-hardening",
+      "sql": "migrations/0014-research-closeout-hardening.sql",
+      "checksum": "524c4b74f199795aaab3e32b204a7ea073b7bae737803aadbc7a9451373693bc"
     }
   ]
 }

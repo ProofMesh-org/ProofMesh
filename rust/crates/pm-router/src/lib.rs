@@ -94,6 +94,9 @@ pub enum RouteGroup {
     /// `GET /api/goldbach/task-breaker`, the read-only breaker snapshot and
     /// paused-population view.
     TaskBreaker,
+    /// #725 B-batch E1 (#826, #833): server-side closeout delivery ledger
+    /// (`/api/research/closeout/*`).
+    ResearchCloseout,
     Metrics,
     Verifiers,
     Mcp,
@@ -115,7 +118,7 @@ impl RouteGroup {
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
     /// the #642 patrol slice, and the #726 sync-health slice).
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -134,6 +137,7 @@ impl RouteGroup {
         Self::SyncHealth,
         Self::RefluxCongestion,
         Self::TaskBreaker,
+        Self::ResearchCloseout,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -155,6 +159,7 @@ impl RouteGroup {
             Self::SyncHealth => "/api/goldbach/sync-health",
             Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
             Self::TaskBreaker => "/api/goldbach/task-breaker",
+            Self::ResearchCloseout => "/api/research/closeout/deliveries",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -180,6 +185,7 @@ impl RouteGroup {
             Self::SyncHealth => "sync-health",
             Self::RefluxCongestion => "reflux-congestion",
             Self::TaskBreaker => "task-breaker",
+            Self::ResearchCloseout => "research-closeout",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -204,6 +210,7 @@ impl RouteGroup {
             "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
             "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
             "task-breaker" | "goldbach-breaker" => Ok(Self::TaskBreaker),
+            "research-closeout" | "closeout" => Ok(Self::ResearchCloseout),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -231,7 +238,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 18] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 19] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
@@ -552,6 +559,11 @@ impl AppState {
             {
                 return true;
             }
+            if self.routes.contains(&RouteGroup::ResearchCloseout)
+                && path == "/api/research/closeout/delivery-blocker"
+            {
+                return true;
+            }
             if self.routes.contains(&RouteGroup::Tasks) {
                 if path == "/api/research/projects" {
                     return true;
@@ -581,6 +593,17 @@ impl AppState {
         if self.routes.contains(&RouteGroup::Patrol)
             && *method == axum::http::Method::POST
             && matches!(path, "/api/patrol/candidates/review" | "/api/patrol/run")
+        {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::ResearchCloseout)
+            && *method == axum::http::Method::POST
+            && matches!(
+                path,
+                "/api/research/closeout/deliveries"
+                    | "/api/research/closeout/deliveries/decision"
+                    | "/api/research/closeout/delivery-blocker"
+            )
         {
             return true;
         }
@@ -961,6 +984,23 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/patrol/run", post_route!(routes::patrol::run));
     }
+    if routes.contains(&RouteGroup::ResearchCloseout) {
+        app = app
+            .route(
+                "/api/research/closeout/deliveries",
+                axum::routing::get(routes::research_closeout::list_deliveries)
+                    .post(routes::research_closeout::record_delivery),
+            )
+            .route(
+                "/api/research/closeout/deliveries/decision",
+                axum::routing::post(routes::research_closeout::decide_delivery),
+            )
+            .route(
+                "/api/research/closeout/delivery-blocker",
+                axum::routing::get(routes::research_closeout::delivery_blocker)
+                    .post(routes::research_closeout::delivery_blocker_post),
+            );
+    }
     if routes.contains(&RouteGroup::SyncHealth) {
         app = app.route(
             "/api/goldbach/sync-health",
@@ -1305,6 +1345,7 @@ mod tests {
         runtime_result: Result<RuntimeInfo, DomainError>,
         live_error: Option<DomainError>,
         worker_feed: WorkerFeed,
+        closeout: Option<Arc<pm_service::research_closeout::ResearchCloseoutService>>,
     }
 
     fn context(member: Option<&str>, role: &str) -> AuthContext {
@@ -1331,6 +1372,7 @@ mod tests {
         ) -> Result<AuthContext, DomainError> {
             let auth = match credentials {
                 Credentials::Bearer("member") => context(Some("Ada"), "prover"),
+                Credentials::Bearer("member2") => context(Some("Bo"), "prover"),
                 Credentials::Bearer("prover-instance") => AuthContext {
                     instance_enabled: Some(true),
                     ..context(Some("Ada"), "prover")
@@ -1615,6 +1657,60 @@ mod tests {
             }))
         }
 
+        async fn research_closeout_record_delivery(
+            &self,
+            auth: &AuthContext,
+            input: &pm_domain::research_closeout::CloseoutDeliverySubmission,
+            now: f64,
+        ) -> Result<Value, DomainError> {
+            match &self.closeout {
+                Some(service) => service.record_delivery(auth, input, now).await,
+                None => Err(DomainError::ServiceUnavailable(
+                    "research closeout service is not wired".into(),
+                )),
+            }
+        }
+
+        async fn research_closeout_list_deliveries(
+            &self,
+            auth: &AuthContext,
+            query: &pm_domain::research_closeout::CloseoutDeliveryListQuery,
+        ) -> Result<Value, DomainError> {
+            match &self.closeout {
+                Some(service) => service.list_deliveries(auth, query).await,
+                None => Err(DomainError::ServiceUnavailable(
+                    "research closeout service is not wired".into(),
+                )),
+            }
+        }
+
+        async fn research_closeout_delivery_blocker(
+            &self,
+            auth: &AuthContext,
+            query: &pm_domain::research_closeout::CloseoutDeliveryBlockerQuery,
+        ) -> Result<Value, DomainError> {
+            match &self.closeout {
+                Some(service) => service.delivery_blocker(auth, query).await,
+                None => Err(DomainError::ServiceUnavailable(
+                    "research closeout service is not wired".into(),
+                )),
+            }
+        }
+
+        async fn research_closeout_decide_delivery(
+            &self,
+            auth: &AuthContext,
+            input: &pm_domain::research_closeout::CloseoutDeliveryDecision,
+            now: f64,
+        ) -> Result<Value, DomainError> {
+            match &self.closeout {
+                Some(service) => service.decide_delivery(auth, input, now).await,
+                None => Err(DomainError::ServiceUnavailable(
+                    "research closeout service is not wired".into(),
+                )),
+            }
+        }
+
         async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
             Ok(json!({
                 "schema_version": 1,
@@ -1742,6 +1838,7 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: None,
             worker_feed: WorkerFeed::Empty,
+            closeout: None,
         });
         AppState::new(service)
     }
@@ -2089,6 +2186,7 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: Some(DomainError::ServiceUnavailable("dead pool".into())),
             worker_feed: WorkerFeed::Empty,
+            closeout: None,
         });
         let app = build_router(
             AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
@@ -2419,6 +2517,7 @@ mod tests {
             (RouteGroup::Mcp, "mcp"),
             (RouteGroup::Planner, "tasks"),
             (RouteGroup::Patrol, "patrol_candidates"),
+            (RouteGroup::ResearchCloseout, "research_closeout_deliveries"),
         ];
         for (group, key) in expected {
             assert_eq!(
@@ -2964,6 +3063,7 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: None,
             worker_feed: WorkerFeed::Notice(feed),
+            closeout: None,
         });
         let app = build_router(
             AppState::new(service)
@@ -2991,6 +3091,7 @@ mod tests {
                 runtime_result: Ok(runtime_info()),
                 live_error: None,
                 worker_feed,
+                closeout: None,
             });
             let app = build_router(
                 AppState::new(service)
@@ -3040,6 +3141,7 @@ mod tests {
                 runtime_result: Ok(runtime_info()),
                 live_error: None,
                 worker_feed,
+                closeout: None,
             });
             let app = build_router(
                 AppState::new(service)
@@ -5746,4 +5848,6 @@ mod tests {
         );
         assert!(!payload.to_string().contains("internal-approval-secret-42"));
     }
+
+    mod closeout_tests;
 }

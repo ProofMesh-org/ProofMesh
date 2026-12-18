@@ -99,7 +99,7 @@ pub struct RuntimeInfo {
 /// soft hyphen, the byte-order mark, and the Unicode tag block. The text cleaners
 /// strip these in addition to `Cc`; see #410. Targeted at the realistic vectors —
 /// pm-domain stays dependency-free, so this is not an exhaustive `Cf` filter.
-pub(crate) fn is_unsafe_invisible_char(c: char) -> bool {
+pub fn is_unsafe_invisible_char(c: char) -> bool {
     matches!(
         c as u32,
         0x00AD              // SOFT HYPHEN
@@ -172,6 +172,7 @@ mod planner;
 mod proof;
 mod queue;
 mod records;
+pub mod research_closeout;
 pub mod submission_identity;
 mod verifier;
 pub use account::*;

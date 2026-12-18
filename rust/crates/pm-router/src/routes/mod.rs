@@ -16,6 +16,7 @@ pub mod patrol;
 pub mod planner;
 pub mod projects;
 pub mod reflux;
+pub mod research_closeout;
 pub mod runtime;
 pub mod sync;
 pub mod task_breaker;
@@ -92,6 +93,9 @@ pub fn endpoint_directory() -> &'static Value {
             "sync_health": "/api/goldbach/sync-health",
             "reflux_congestion": "/api/goldbach/reflux-congestion",
             "task_breaker": "/api/goldbach/task-breaker",
+            "research_closeout_deliveries": "/api/research/closeout/deliveries",
+            "research_closeout_delivery_decision": "/api/research/closeout/deliveries/decision",
+            "research_closeout_delivery_blocker": "/api/research/closeout/delivery-blocker",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",

@@ -145,6 +145,15 @@ impl<R, S> RegistryService<R, S> {
         }
     }
 
+    /// #725 B-batch E1 (#826, #833) closeout ledger; fail-closed when unwired.
+    fn research_closeout_service(
+        &self,
+    ) -> Result<&pm_service::research_closeout::ResearchCloseoutService, DomainError> {
+        self.registry.research_closeout.as_ref().ok_or_else(|| {
+            DomainError::ServiceUnavailable("research closeout service is not wired".into())
+        })
+    }
+
     /// #642 patrol slice; fail-closed when the host did not wire a patrol
     /// repository (mock registries without patrol candidates).
     fn patrol_service(&self) -> Result<&pm_service::patrol::PatrolService, DomainError> {
@@ -417,6 +426,48 @@ where
 
     async fn patrol_run(&self, now: f64) -> Result<Value, DomainError> {
         self.patrol_service()?.patrol_run(now).await
+    }
+
+    async fn research_closeout_record_delivery(
+        &self,
+        auth: &AuthContext,
+        input: &pm_domain::research_closeout::CloseoutDeliverySubmission,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        self.research_closeout_service()?
+            .record_delivery(auth, input, now)
+            .await
+    }
+
+    async fn research_closeout_list_deliveries(
+        &self,
+        auth: &AuthContext,
+        query: &pm_domain::research_closeout::CloseoutDeliveryListQuery,
+    ) -> Result<Value, DomainError> {
+        self.research_closeout_service()?
+            .list_deliveries(auth, query)
+            .await
+    }
+
+    async fn research_closeout_delivery_blocker(
+        &self,
+        auth: &AuthContext,
+        query: &pm_domain::research_closeout::CloseoutDeliveryBlockerQuery,
+    ) -> Result<Value, DomainError> {
+        self.research_closeout_service()?
+            .delivery_blocker(auth, query)
+            .await
+    }
+
+    async fn research_closeout_decide_delivery(
+        &self,
+        auth: &AuthContext,
+        input: &pm_domain::research_closeout::CloseoutDeliveryDecision,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        self.research_closeout_service()?
+            .decide_delivery(auth, input, now)
+            .await
     }
 
     async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
@@ -1674,6 +1725,7 @@ pub(crate) async fn build_with_github(
     };
     let router_telemetry = Arc::new(RouterTelemetry::new());
 
+    let research_projects = load_research_projects(config)?;
     let wired = match &config.database_url {
         Some(dsn) => {
             let mcp_config = load_mcp_config(config)?;
@@ -1727,6 +1779,7 @@ pub(crate) async fn build_with_github(
                         member_tier_overrides: config.member_tier_overrides.clone(),
                     },
                 )
+                .with_research_closeout(Arc::new(repositories.clone()), research_projects.clone())
                 .with_patrol(Arc::new(repositories.clone()))
                 .with_sync_health(Arc::new(repositories.clone()))
                 .with_reflux_congestion(Arc::new(repositories.clone()))
@@ -2075,7 +2128,6 @@ pub(crate) async fn build_with_github(
         }
     };
 
-    let research_projects = load_research_projects(config)?;
     let state = AppState::new(wired.read)
         .with_github_web(wired.web)
         .with_traffic(config.traffic)

@@ -1,0 +1,593 @@
+//! #725 B-batch E1 (#826, #833): service-layer tests covering authorization,
+//! uniform 404 anti-oracle isolation, self-review refusal, dispute resolution,
+//! hidden disabled bindings, input validation, secret rejection in notes,
+//! instance ownership, long directions, backfill, and dedup redaction.
+
+use pm_data::MockResearchCloseoutRepo;
+use pm_domain::research_closeout::{
+    direction_sha256, CloseoutDeliveryBlockerQuery, CloseoutDeliveryDecision,
+    CloseoutDeliveryListQuery, CloseoutDeliverySubmission, CloseoutWorkEvent, CloseoutWorkOrder,
+};
+use pm_domain::DomainError;
+use pm_service::auth::AuthContext;
+use pm_service::research_closeout::ResearchCloseoutService;
+use pm_service::research_projects::ResearchProjectCatalog;
+use serde_json::json;
+use std::sync::Arc;
+
+fn member_auth(member: &str, role: &str) -> AuthContext {
+    AuthContext {
+        member_id: Some(member.into()),
+        roles: [role.into()].into_iter().collect(),
+        primary_role: Some(role.into()),
+        ..Default::default()
+    }
+}
+
+fn catalog(status: &str, enabled: bool) -> Arc<ResearchProjectCatalog> {
+    Arc::new(
+        ResearchProjectCatalog::from_json_str(
+            &json!({
+                "schema_version": 1,
+                "projects": [{
+                    "project_id": "p",
+                    "display_name": "Pilot",
+                    "status": status,
+                    "version": "v1",
+                    "summary": "s",
+                    "directions": [{"id": "A", "label": "A", "description": "d"}],
+                    "maintainers": [],
+                    "cost_hint": "",
+                    "acceptance": [],
+                    "recent_results": [],
+                    "task_bindings": [
+                        {
+                            "task_id": "t1",
+                            "authorization_source": "approved",
+                            "allowed_work_types": ["exploration"],
+                            "max_concurrent": 2,
+                            "enabled": enabled
+                        }
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("catalog"),
+    )
+}
+
+fn service(repo: &Arc<MockResearchCloseoutRepo>) -> ResearchCloseoutService {
+    ResearchCloseoutService::new(repo.clone(), catalog("active", true))
+}
+
+fn seed_work(repo: &MockResearchCloseoutRepo, work_id: u64, member: &str, direction: &str) {
+    repo.seed_work_order(CloseoutWorkOrder {
+        work_id: work_id as i64,
+        task_id: "t1".into(),
+        node_id: "n1".into(),
+        version: 1,
+        direction: direction.into(),
+        operator: Some(member.into()),
+        agent: Some(format!("{member}:inst")),
+        epoch: 1,
+        status: "LEASED".into(),
+        expires_at: Some(9999.0),
+    });
+    for ev_id in [work_id * 10 + 1, work_id * 10 + 2] {
+        repo.seed_work_event(CloseoutWorkEvent {
+            event_id: ev_id,
+            work_id,
+            operator: member.into(),
+            agent: format!("{member}:inst"),
+            epoch: 1,
+            kind: "observation".into(),
+        });
+    }
+}
+
+fn submission(work_id: u64, member: &str, direction: &str) -> CloseoutDeliverySubmission {
+    CloseoutDeliverySubmission {
+        project_id: "p".into(),
+        task_id: "t1".into(),
+        target_version: 1,
+        direction: direction.into(),
+        input_fingerprint: format!("fp-{work_id}"),
+        attempt_purpose: "new".into(),
+        work_id,
+        instance_id: format!("{member}:inst"),
+        epoch: 1,
+        event_ids: vec![work_id * 10 + 2, work_id * 10 + 1],
+    }
+}
+
+#[tokio::test]
+async fn decide_delivery_enforces_roles_uniform_404_and_dispute_resolution() {
+    let repo = Arc::new(MockResearchCloseoutRepo::new());
+    seed_work(&repo, 1, "ada", "A");
+    seed_work(&repo, 2, "plan", "A");
+    let svc = service(&repo);
+    let ada = member_auth("ada", "prover");
+    let bo = member_auth("bo", "prover");
+    let plan = member_auth("plan", "planner");
+
+    let created = svc
+        .record_delivery(&ada, &submission(1, "ada", "A"), 100.0)
+        .await
+        .unwrap();
+    let id = created["delivery"]["delivery_id"].as_i64().unwrap();
+    assert_eq!(created["delivery"]["event_ids"], json!([11, 12]));
+    assert_eq!(created["delivery"]["review_version"], 0);
+
+    // Other prover cannot accept/repair/dispute/retract or distinguish existing vs unknown ID.
+    let missing_err = svc
+        .decide_delivery(
+            &bo,
+            &CloseoutDeliveryDecision {
+                delivery_id: 99999,
+                epoch: 1,
+                action: "retracted".into(),
+                note: String::new(),
+                expected_review_version: None,
+                expected_status: None,
+            },
+            101.0,
+        )
+        .await
+        .unwrap_err();
+    for action in ["accepted", "repair", "disputed", "retracted"] {
+        let err = svc
+            .decide_delivery(
+                &bo,
+                &CloseoutDeliveryDecision {
+                    delivery_id: id,
+                    epoch: 1,
+                    action: action.into(),
+                    note: String::new(),
+                    expected_review_version: None,
+                    expected_status: None,
+                },
+                101.0,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, missing_err, "action={action} leaked existence");
+        assert!(matches!(err, DomainError::NotFound(_)));
+    }
+
+    // Author self-review is refused with 403 (even for a planner's own delivery).
+    let plan_d = svc
+        .record_delivery(&plan, &submission(2, "plan", "A"), 100.0)
+        .await
+        .unwrap();
+    let plan_id = plan_d["delivery"]["delivery_id"].as_i64().unwrap();
+    for (actor, did) in [(&ada, id), (&plan, plan_id)] {
+        let err = svc
+            .decide_delivery(
+                actor,
+                &CloseoutDeliveryDecision {
+                    delivery_id: did,
+                    epoch: 1,
+                    action: "accepted".into(),
+                    note: String::new(),
+                    expected_review_version: None,
+                    expected_status: None,
+                },
+                102.0,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Forbidden(_)));
+    }
+
+    // Planner cannot retract someone else's delivery.
+    let err = svc
+        .decide_delivery(
+            &plan,
+            &CloseoutDeliveryDecision {
+                delivery_id: id,
+                epoch: 1,
+                action: "retracted".into(),
+                note: String::new(),
+                expected_review_version: None,
+                expected_status: None,
+            },
+            102.0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::Forbidden(_)));
+
+    // Planner marks repair (with CRLF note normalized) -> disputed -> resolves to accepted.
+    let r1 = svc
+        .decide_delivery(
+            &plan,
+            &CloseoutDeliveryDecision {
+                delivery_id: id,
+                epoch: 1,
+                action: "repair".into(),
+                note: "line1\r\nline2".into(),
+                expected_review_version: Some(0),
+                expected_status: Some("delivered_pending_review".into()),
+            },
+            103.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1["delivery"]["status"], "repair");
+    assert_eq!(r1["delivery"]["review_version"], 1);
+    assert_eq!(r1["events"].as_array().unwrap().len(), 2);
+    assert_eq!(r1["events"][1]["note"], "line1\nline2");
+
+    // Stale expected_review_version fails with 409.
+    let stale = svc
+        .decide_delivery(
+            &plan,
+            &CloseoutDeliveryDecision {
+                delivery_id: id,
+                epoch: 1,
+                action: "disputed".into(),
+                note: String::new(),
+                expected_review_version: Some(0),
+                expected_status: None,
+            },
+            104.0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, DomainError::Conflict(_)));
+
+    let r2 = svc
+        .decide_delivery(
+            &plan,
+            &CloseoutDeliveryDecision {
+                delivery_id: id,
+                epoch: 1,
+                action: "disputed".into(),
+                note: "needs check".into(),
+                expected_review_version: Some(1),
+                expected_status: None,
+            },
+            104.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2["delivery"]["status"], "disputed");
+
+    let r3 = svc
+        .decide_delivery(
+            &plan,
+            &CloseoutDeliveryDecision {
+                delivery_id: id,
+                epoch: 1,
+                action: "accepted".into(),
+                note: "resolved".into(),
+                expected_review_version: Some(2),
+                expected_status: None,
+            },
+            105.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3["delivery"]["status"], "accepted");
+    assert_eq!(r3["events"].as_array().unwrap().len(), 4);
+
+    // Author cannot retract once accepted (terminal).
+    let err = svc
+        .decide_delivery(
+            &ada,
+            &CloseoutDeliveryDecision {
+                delivery_id: id,
+                epoch: 1,
+                action: "retracted".into(),
+                note: String::new(),
+                expected_review_version: None,
+                expected_status: None,
+            },
+            106.0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::Conflict(_)));
+
+    // Author can retract own pending delivery.
+    let ret = svc
+        .decide_delivery(
+            &plan,
+            &CloseoutDeliveryDecision {
+                delivery_id: plan_id,
+                epoch: 1,
+                action: "retracted".into(),
+                note: "withdrawn".into(),
+                expected_review_version: None,
+                expected_status: None,
+            },
+            106.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ret["delivery"]["status"], "retracted");
+}
+
+#[tokio::test]
+async fn disabled_bindings_hidden_from_prover_and_paused_projects_block_writes() {
+    let repo = Arc::new(MockResearchCloseoutRepo::new());
+    seed_work(&repo, 1, "ada", "A");
+    let active_svc = service(&repo);
+    let ada = member_auth("ada", "prover");
+    let plan = member_auth("plan", "planner");
+    let created = active_svc
+        .record_delivery(&ada, &submission(1, "ada", "A"), 100.0)
+        .await
+        .unwrap();
+    let id = created["delivery"]["delivery_id"].as_i64().unwrap();
+
+    // Disabled binding: prover gets exact same error as unbound task on list, blocker, decide.
+    let dis_svc = ResearchCloseoutService::new(repo.clone(), catalog("active", false));
+    let unbound_err = dis_svc
+        .list_deliveries(
+            &ada,
+            &CloseoutDeliveryListQuery {
+                project_id: "p".into(),
+                task_id: "no-such-task".into(),
+                after_delivery_id: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    let dis_err = dis_svc
+        .list_deliveries(
+            &ada,
+            &CloseoutDeliveryListQuery {
+                project_id: "p".into(),
+                task_id: "t1".into(),
+                after_delivery_id: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dis_err, unbound_err);
+
+    // Planner still sees disabled binding error on decide/blocker, and can list for audit.
+    assert!(dis_svc
+        .list_deliveries(
+            &plan,
+            &CloseoutDeliveryListQuery {
+                project_id: "p".into(),
+                task_id: "t1".into(),
+                after_delivery_id: None,
+                limit: None,
+            },
+        )
+        .await
+        .is_ok());
+    assert!(matches!(
+        dis_svc
+            .decide_delivery(
+                &plan,
+                &CloseoutDeliveryDecision {
+                    delivery_id: id,
+                    epoch: 1,
+                    action: "accepted".into(),
+                    note: String::new(),
+                    expected_review_version: None,
+                    expected_status: None,
+                },
+                105.0,
+            )
+            .await
+            .unwrap_err(),
+        DomainError::Forbidden(_)
+    ));
+
+    // Paused project allows listing & idempotent replay, rejects new write / decide / blocker.
+    let paused_svc = ResearchCloseoutService::new(repo.clone(), catalog("paused", true));
+    let replay = paused_svc
+        .record_delivery(&ada, &submission(1, "ada", "A"), 110.0)
+        .await
+        .unwrap();
+    assert_eq!(replay["duplicate"], true);
+    assert!(paused_svc
+        .list_deliveries(
+            &ada,
+            &CloseoutDeliveryListQuery {
+                project_id: "p".into(),
+                task_id: "t1".into(),
+                after_delivery_id: None,
+                limit: None,
+            },
+        )
+        .await
+        .is_ok());
+    seed_work(&repo, 2, "ada", "A");
+    assert!(matches!(
+        paused_svc
+            .record_delivery(&ada, &submission(2, "ada", "A"), 111.0)
+            .await
+            .unwrap_err(),
+        DomainError::Forbidden(_)
+    ));
+}
+
+#[tokio::test]
+async fn validation_rejects_secrets_invisible_chars_bad_ids_and_purposes() {
+    let repo = Arc::new(MockResearchCloseoutRepo::new());
+    seed_work(&repo, 1, "ada", "A");
+    let svc = service(&repo);
+    let ada = member_auth("ada", "prover");
+    let plan = member_auth("plan", "planner");
+    let host_admin = AuthContext {
+        member_id: None,
+        roles: ["admin".into()].into_iter().collect(),
+        primary_role: Some("admin".into()),
+        ..Default::default()
+    };
+
+    // Static host admin without member_id gets 403 (not 401) on writes, 200 on list & blocker.
+    assert!(matches!(
+        svc.record_delivery(&host_admin, &submission(1, "ada", "A"), 100.0)
+            .await
+            .unwrap_err(),
+        DomainError::Forbidden(_)
+    ));
+    assert!(svc
+        .delivery_blocker(
+            &host_admin,
+            &CloseoutDeliveryBlockerQuery {
+                project_id: "p".into(),
+                task_id: "t1".into(),
+                target_version: 1,
+                direction: Some("A".into()),
+                direction_sha256: None,
+                input_fingerprint: "fp-1".into(),
+                attempt_purpose: "new".into(),
+                work_id: None,
+            },
+        )
+        .await
+        .is_ok());
+
+    // event_ids bounds: 0 and > i64::MAX rejected with 400.
+    for bad in [0_u64, u64::MAX] {
+        let mut s = submission(1, "ada", "A");
+        s.event_ids = vec![bad];
+        assert!(matches!(
+            svc.record_delivery(&ada, &s, 100.0).await.unwrap_err(),
+            DomainError::BadRequest(_)
+        ));
+    }
+
+    // Unknown attempt_purpose rejected with 400; invisible char rejected with 400; foreign instance 403.
+    let mut bad_p = submission(1, "ada", "A");
+    bad_p.attempt_purpose = "bogus".into();
+    assert!(matches!(
+        svc.record_delivery(&ada, &bad_p, 100.0).await.unwrap_err(),
+        DomainError::BadRequest(_)
+    ));
+    let mut bad_inv = submission(1, "ada", "A");
+    bad_inv.input_fingerprint = "fp\u{200B}1".into();
+    assert!(matches!(
+        svc.record_delivery(&ada, &bad_inv, 100.0)
+            .await
+            .unwrap_err(),
+        DomainError::BadRequest(_)
+    ));
+    let mut bad_inst = submission(1, "ada", "A");
+    bad_inst.instance_id = "bo:inst".into();
+    assert!(matches!(
+        svc.record_delivery(&ada, &bad_inst, 100.0)
+            .await
+            .unwrap_err(),
+        DomainError::Forbidden(_)
+    ));
+
+    // All 7 valid purposes accepted (using distinct work_ids / fingerprints).
+    for (idx, purpose) in [
+        "new",
+        "repair",
+        "new_evidence",
+        "new_version",
+        "independent_reproduce",
+        "handover_recovery",
+        "recovered_handoff",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let wid = (idx as u64) + 1;
+        seed_work(&repo, wid, "ada", "A");
+        let mut s = submission(wid, "ada", "A");
+        s.attempt_purpose = (*purpose).into();
+        let res = svc.record_delivery(&ada, &s, 100.0).await.unwrap();
+        assert_eq!(res["delivery"]["attempt_purpose"], *purpose);
+    }
+
+    // Note containing a ProofMesh secret or invisible bidi char rejected with 400.
+    let secret = format!("pm_{}", "A".repeat(43));
+    for bad_note in [format!("leaked {secret}"), "hi\u{202E}there".into()] {
+        let err = svc
+            .decide_delivery(
+                &plan,
+                &CloseoutDeliveryDecision {
+                    delivery_id: 1,
+                    epoch: 1,
+                    action: "accepted".into(),
+                    note: bad_note,
+                    expected_review_version: None,
+                    expected_status: None,
+                },
+                105.0,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::BadRequest(_)));
+    }
+
+    // Blocker query accepts direction_sha256, rejects mismatched direction + sha256, redacts cross-member id.
+    let bo = member_auth("bo", "prover");
+    let sha = direction_sha256("A");
+    let blocked = svc
+        .delivery_blocker(
+            &bo,
+            &CloseoutDeliveryBlockerQuery {
+                project_id: "p".into(),
+                task_id: "t1".into(),
+                target_version: 1,
+                direction: None,
+                direction_sha256: Some(sha.clone()),
+                input_fingerprint: "fp-1".into(),
+                attempt_purpose: "new".into(),
+                work_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked["blocked"], true);
+    assert_eq!(blocked["advisory"], true);
+    let reason = blocked["reason"].as_str().unwrap();
+    assert!(!reason.contains("ada") && !reason.contains("work_id=1"));
+
+    // Planner sees full blocker detail.
+    let plan_blocked = svc
+        .delivery_blocker(
+            &plan,
+            &CloseoutDeliveryBlockerQuery {
+                project_id: "p".into(),
+                task_id: "t1".into(),
+                target_version: 1,
+                direction: Some("A".into()),
+                direction_sha256: Some(sha),
+                input_fingerprint: "fp-1".into(),
+                attempt_purpose: "new".into(),
+                work_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(plan_blocked["reason"]
+        .as_str()
+        .unwrap()
+        .contains("member=ada"));
+
+    // Mismatched direction & direction_sha256 -> 400.
+    assert!(matches!(
+        svc.delivery_blocker(
+            &bo,
+            &CloseoutDeliveryBlockerQuery {
+                project_id: "p".into(),
+                task_id: "t1".into(),
+                target_version: 1,
+                direction: Some("B".into()),
+                direction_sha256: Some(direction_sha256("A")),
+                input_fingerprint: "fp-1".into(),
+                attempt_purpose: "new".into(),
+                work_id: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        DomainError::BadRequest(_)
+    ));
+}
