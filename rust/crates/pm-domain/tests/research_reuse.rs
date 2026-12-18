@@ -1,6 +1,7 @@
 use pm_domain::research_reuse::{
-    reactivation_suggestion, toolkit_changes_from_e4_snapshots, ReactivationStore,
-    ResearchRouteToolUse, ToolkitChangeEvent, ToolkitChangeKind,
+    reactivation_suggestion, toolkit_changes_from_e4_snapshot_history,
+    toolkit_changes_from_e4_snapshots, ReactivationStore, ResearchRouteToolUse, ToolkitChangeEvent,
+    ToolkitChangeKind,
 };
 use serde_json::Value;
 
@@ -9,6 +10,57 @@ const MODULE: &str = "GoldbachCircleToolkit.VaughanHeathBrownKitCore";
 const IDENTITY: &str = "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity";
 const FINITE_SUM: &str = "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum";
 const FINITE_SUM_V2: &str = "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum_v2";
+
+#[test]
+fn e4_change_reaches_routes_pinned_before_an_unrelated_source_update() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/e3/e4-reactivation-contract.json"
+    ))
+    .unwrap();
+    let old = &fixture["updated_snapshot"];
+    let mut unchanged = old.clone();
+    unchanged["sources"]["toolkit"]["revision"] = "fixture-rev-3".into();
+    let mut replaced = fixture["previous_snapshot"].clone();
+    replaced["sources"]["toolkit"]["revision"] = "fixture-rev-4".into();
+    let mut retracted = fixture["retracted_snapshot"].clone();
+    retracted["sources"]["toolkit"]["revision"] = "fixture-rev-4".into();
+    for (next, kind) in [
+        (&retracted, ToolkitChangeKind::Retracted),
+        (&replaced, ToolkitChangeKind::Updated),
+    ] {
+        let direct = toolkit_changes_from_e4_snapshots(old, next, "toolkit").unwrap();
+        let events = toolkit_changes_from_e4_snapshot_history(
+            &[old, &unchanged, &unchanged],
+            next,
+            "toolkit",
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], direct[0]);
+        assert_eq!(events[0].change, kind);
+        assert_eq!(events[1].from_revision, "fixture-rev-3");
+        assert_ne!(events[0].event_id, events[1].event_id);
+        let mut pinned = route("older-pin");
+        pinned.revision = "fixture-rev-2".into();
+        pinned.declarations = vec![FINITE_SUM_V2.into()];
+        let routes = [pinned];
+        assert!(reactivation_suggestion(&events[0], &routes).is_some());
+        assert!(reactivation_suggestion(&events[1], &routes).is_none());
+    }
+
+    let events = toolkit_changes_from_e4_snapshot_history(
+        &[old, &fixture["retracted_snapshot"], &unchanged],
+        &retracted,
+        "toolkit",
+    )
+    .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "do not cross a removal followed by re-addition"
+    );
+    assert_eq!(events[0].from_revision, "fixture-rev-3");
+}
 
 fn route(id: &str) -> ResearchRouteToolUse {
     ResearchRouteToolUse {
