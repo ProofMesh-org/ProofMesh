@@ -503,6 +503,30 @@ fn sanitize_compiler_observation(args: &Value, field: &str) -> Result<String, Do
     Ok(cleaned)
 }
 
+/// `report_failure`'s evidence fields land in `negative_cache`; the read side
+/// (`list_failure_history` / task overview) truncates them to these character
+/// budgets. Reject oversize writes instead of storing text the reader will
+/// never show (#805).
+const MAX_FAILURE_STRATEGY_FINGERPRINT_CHARS: usize = 96;
+const MAX_FAILURE_MODEL_FAMILY_CHARS: usize = 160;
+const MAX_FAILURE_TRIED_APPROACH_CHARS: usize = 240;
+const MAX_FAILURE_LEAN_ERROR_DIGEST_CHARS: usize = 300;
+const MAX_FAILURE_VERIFIABLE_FACT_CHARS: usize = 180;
+const MAX_FAILURE_RECOMMENDED_ACTION_CHARS: usize = 180;
+/// `save_checkpoint`'s native `checkpoint` / `code` aliases share the
+/// `partial_code` schema bound (32 KiB UTF-8).
+const MAX_CHECKPOINT_CODE_BYTES: usize = 32_768;
+
+fn sanitize_failure_text(raw: &str, field: &str, max_chars: usize) -> Result<String, DomainError> {
+    let cleaned = clean_planner_text(raw);
+    if cleaned.chars().count() > max_chars {
+        return Err(DomainError::BadRequest(format!(
+            "{field} exceeds {max_chars} characters"
+        )));
+    }
+    Ok(cleaned)
+}
+
 fn signature_error_to_native(err: SignatureError) -> NativeToolError {
     match err {
         SignatureError::Permission(msg) => NativeToolError::Rpc(-32003, msg),
@@ -2554,6 +2578,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if checkpoint_code.len() > MAX_CHECKPOINT_CODE_BYTES {
+                    return Err(DomainError::BadRequest(format!(
+                        "checkpoint code exceeds {MAX_CHECKPOINT_CODE_BYTES} bytes"
+                    ))
+                    .into());
+                }
                 let release = args
                     .get("release")
                     .and_then(Value::as_bool)
@@ -2632,29 +2662,52 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("report_failure", args));
+                let model_family = match optional_str(args, "model_family") {
+                    Some(raw) => {
+                        sanitize_failure_text(raw, "model_family", MAX_FAILURE_MODEL_FAMILY_CHARS)?
+                    }
+                    None => "unknown".to_string(),
+                };
+                let strategy_fingerprint = sanitize_failure_text(
+                    optional_str(args, "strategy_fingerprint").unwrap_or(""),
+                    "strategy_fingerprint",
+                    MAX_FAILURE_STRATEGY_FINGERPRINT_CHARS,
+                )?;
+                let tried_approach = sanitize_failure_text(
+                    optional_str(args, "tried_approach").unwrap_or(""),
+                    "tried_approach",
+                    MAX_FAILURE_TRIED_APPROACH_CHARS,
+                )?;
+                let lean_error_digest = sanitize_failure_text(
+                    optional_str(args, "lean_error_digest").unwrap_or(""),
+                    "lean_error_digest",
+                    MAX_FAILURE_LEAN_ERROR_DIGEST_CHARS,
+                )?;
+                let verifiable_fact = sanitize_failure_text(
+                    optional_str(args, "verifiable_fact").unwrap_or(""),
+                    "verifiable_fact",
+                    MAX_FAILURE_VERIFIABLE_FACT_CHARS,
+                )?;
+                let recommended_action = sanitize_failure_text(
+                    optional_str(args, "recommended_action").unwrap_or(""),
+                    "recommended_action",
+                    MAX_FAILURE_RECOMMENDED_ACTION_CHARS,
+                )?;
                 let outcome = self
                     .repo
                     .report_failure(&ReportFailureRequest {
                         node_id: node_id.to_string(),
                         agent_id,
                         member_key,
-                        model_family: optional_str(args, "model_family")
-                            .unwrap_or("unknown")
-                            .into(),
+                        model_family,
                         lease_epoch,
                         expected_version,
                         failure_class: failure_class.to_string(),
-                        strategy_fingerprint: optional_str(args, "strategy_fingerprint")
-                            .unwrap_or("")
-                            .into(),
-                        tried_approach: optional_str(args, "tried_approach").unwrap_or("").into(),
-                        lean_error_digest: optional_str(args, "lean_error_digest")
-                            .unwrap_or("")
-                            .into(),
-                        verifiable_fact: optional_str(args, "verifiable_fact").unwrap_or("").into(),
-                        recommended_action: optional_str(args, "recommended_action")
-                            .unwrap_or("")
-                            .into(),
+                        strategy_fingerprint,
+                        tried_approach,
+                        lean_error_digest,
+                        verifiable_fact,
+                        recommended_action,
                         compiler_fact: sanitize_compiler_observation(args, "compiler_fact")?,
                         compiler_digest: sanitize_compiler_observation(args, "compiler_digest")?,
                         input_tokens,
