@@ -6,7 +6,7 @@
 //! state and talks only to the Host's public HTTP `/api/*` and `/mcp` APIs.
 
 use pm_service::research_loop::{
-    LoopBudget, LoopReceipt, LoopScope, LoopState, PendingWrite, StateLock,
+    LoopBudget, LoopReceipt, LoopScope, LoopState, PendingWrite, Publication, StateLock,
 };
 use pm_tools::closeout_ledger::{Delivery, LedgerGuard, SharedLedger, DELIVERED_PENDING_REVIEW};
 use reqwest::Client;
@@ -914,6 +914,7 @@ fn report(
     epoch: u64,
     context: &Value,
     peer: Option<&str>,
+    saved_evidence: Option<&str>,
 ) -> (String, String) {
     let target = context.get("target").cloned().unwrap_or(Value::Null);
     let node = target
@@ -925,7 +926,7 @@ fn report(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    let ev = sha(context);
+    let ev = saved_evidence.map_or_else(|| sha(context), str::to_owned);
     (format!("CI725 worker {actor}\nwork_id={work_id}\nepoch={epoch}\nsource=read_exploration_context\nnode={node}\nversion={version}\nstatus={status}\ndifference=target_version_matches_order; mock_backend=no_lean_proof_claimed\nevidence_sha256={ev}\npeer_note={}", peer.unwrap_or("none")), ev)
 }
 
@@ -963,12 +964,30 @@ fn read_bounded_text_file(path: &Path, flag: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
+fn is_drill_prefixed(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[DRILL — NOT A FORMAL RESEARCH ARTIFACT]")
+        || trimmed.starts_with("[DRILL]")
+}
+
+#[cfg(test)]
 fn load_submission_content(
     args: &Args,
     actor: &str,
     work_id: u64,
     epoch: u64,
     context: &Value,
+) -> Result<SubmissionContent, String> {
+    load_submission_content_with_evidence(args, actor, work_id, epoch, context, None)
+}
+
+fn load_submission_content_with_evidence(
+    args: &Args,
+    actor: &str,
+    work_id: u64,
+    epoch: u64,
+    context: &Value,
+    saved_evidence: Option<&str>,
 ) -> Result<SubmissionContent, String> {
     let summary_override = if let Some(path) = &args.summary_file {
         Some(read_bounded_text_file(path, "--summary-file")?)
@@ -1003,7 +1022,7 @@ fn load_submission_content(
         });
     }
     if args.drill {
-        let (text, evidence_sha256) = report(actor, work_id, epoch, context, None);
+        let (text, evidence_sha256) = report(actor, work_id, epoch, context, None, saved_evidence);
         let observation = format!("[DRILL — NOT A FORMAL RESEARCH ARTIFACT]\n{text}");
         let complete = summary_override.unwrap_or_else(|| {
             "[DRILL] CI725 worker complete report; lease remains until handoff".into()
@@ -1786,6 +1805,7 @@ async fn reconcile_disk_pending(
                     created_at: now(),
                 },
             )?;
+            next_state.publication = None;
             *state = next_state;
             state.save_atomic(state_path)?;
             Ok(None)
@@ -1895,20 +1915,57 @@ async fn finish_claim_to_handoff(
         )
         .await?;
     validate_target(&context, order, claim_receipt)?;
-    let content = load_submission_content(args, member, work_id, epoch, &context)?;
+    let saved_evidence = state
+        .publication
+        .as_ref()
+        .filter(|p| {
+            p.work_id == work_id
+                && p.epoch == epoch
+                && p.claim_event == claim_receipt.event_id
+                && p.node_id == node_id
+                && p.version == version
+        })
+        .map(|p| p.evidence_sha256.clone());
+    let content = load_submission_content_with_evidence(
+        args,
+        member,
+        work_id,
+        epoch,
+        &context,
+        saved_evidence.as_deref(),
+    )?;
     // Reuse only the actual submitted text, even when a lease contains
     // other progress notes or a previous submission with different evidence.
     let existing_events = fetch_work_events_all(mcp, work_id, 0).await?;
-    let existing_obs = publication_event(
-        &existing_events,
-        claim_receipt,
-        "observation",
-        &content.observation,
-        claim_receipt.event_id,
-    )?;
+    let existing_obs = if content.mode == "formal" && is_drill_prefixed(&content.observation) {
+        None
+    } else {
+        publication_event(
+            &existing_events,
+            claim_receipt,
+            "observation",
+            &content.observation,
+            claim_receipt.event_id,
+        )?
+    };
+    let mut pub_journal = Publication {
+        work_id,
+        epoch,
+        claim_event: claim_receipt.event_id,
+        node_id: node_id.to_owned(),
+        version,
+        direction: direction.to_owned(),
+        purpose: args.purpose.clone(),
+        evidence_sha256: content.evidence_sha256.clone(),
+        observation_event: existing_obs,
+        complete_event: None,
+        handoff_event: None,
+    };
     let obs_id = if let Some(id) = existing_obs {
         id
     } else {
+        state.publication = Some(pub_journal.clone());
+        state.save_atomic(state_path)?;
         let obs = mcp
             .call(
                 "publish_exploration",
@@ -1921,18 +1978,27 @@ async fn finish_claim_to_handoff(
                 }),
             )
             .await?;
-        obs["event_id"].as_u64().ok_or("observation event id")?
+        let id = obs["event_id"].as_u64().ok_or("observation event id")?;
+        pub_journal.observation_event = Some(id);
+        id
     };
-    let existing_complete = publication_event(
-        &existing_events,
-        claim_receipt,
-        "complete",
-        &content.complete,
-        obs_id,
-    )?;
+    let existing_complete = if content.mode == "formal" && is_drill_prefixed(&content.complete) {
+        None
+    } else {
+        publication_event(
+            &existing_events,
+            claim_receipt,
+            "complete",
+            &content.complete,
+            obs_id,
+        )?
+    };
+    pub_journal.complete_event = existing_complete;
     let complete_id = if let Some(id) = existing_complete {
         id
     } else {
+        state.publication = Some(pub_journal.clone());
+        state.save_atomic(state_path)?;
         let complete = mcp
             .call(
                 "publish_exploration",
@@ -1945,8 +2011,11 @@ async fn finish_claim_to_handoff(
                 }),
             )
             .await?;
-        complete["event_id"].as_u64().ok_or("complete event id")?
+        let id = complete["event_id"].as_u64().ok_or("complete event id")?;
+        pub_journal.complete_event = Some(id);
+        id
     };
+    state.publication = Some(pub_journal);
     let mut event_ids_set = BTreeSet::new();
     if claim_receipt.event_id > 0 {
         event_ids_set.insert(claim_receipt.event_id);
@@ -2088,8 +2157,10 @@ async fn finish_claim_to_handoff(
         .iter()
         .find(|e| {
             e["kind"] == "handoff"
+                && e["work_id"].as_u64() == Some(work_id)
                 && e["epoch"].as_u64() == Some(epoch)
                 && e["agent"].as_str() == Some(args.instance_id.as_str())
+                && e["event_id"].as_u64().is_some_and(|id| id > before_max)
         })
         .ok_or("handoff readback missing")?;
     let handoff_event_id = handoff_event["event_id"]
@@ -2117,6 +2188,11 @@ async fn finish_claim_to_handoff(
     )?;
     advance_work_monotonic(&mut next_state, work_id)?;
     advance_event_monotonic(&mut next_state, handoff_receipt.event_id)?;
+    next_state.publication = None;
+    if let Some(pub_state) = &mut state.publication {
+        pub_state.handoff_event = Some(handoff_event_id);
+        state.save_atomic(state_path)?;
+    }
 
     // Write local ledger cache BEFORE clearing `pending` in state.json.
     event_ids_set.insert(handoff_event_id);
@@ -3391,6 +3467,21 @@ mod tests {
         let d = load_submission_content(&drill, "m", 1, 1, &ctx).unwrap();
         assert_eq!(d.mode, "drill");
         assert!(d.observation.starts_with("[DRILL"));
+        let mut ctx2 = ctx.clone();
+        ctx2["seq"] = json!(2);
+        let d2 = load_submission_content_with_evidence(
+            &drill,
+            "m",
+            1,
+            1,
+            &ctx2,
+            Some(&d.evidence_sha256),
+        )
+        .unwrap();
+        assert_eq!(d2.observation, d.observation);
+        assert!(is_drill_prefixed("  [DRILL] note"));
+        assert!(is_drill_prefixed(&d.observation));
+        assert!(!is_drill_prefixed("formal [DRILL] note"));
 
         let tmp = tempfile::tempdir().unwrap();
         let ev = tmp.path().join("evidence.md");

@@ -175,9 +175,9 @@ fn toolkit_all_finite_proof_statuses_negation_and_unavailable_isolation() {
         json!(["unverified_statement"])
     );
     assert_eq!(by_id("neg")["condition_match"], true);
-    assert_eq!(by_id("fallback.entry")["condition_match"], true);
+    assert_eq!(by_id("Decl:fallback.entry")["condition_match"], true);
     assert_eq!(
-        by_id("fallback.entry")["actual_conditions"]["shift_regime"],
+        by_id("Decl:fallback.entry")["actual_conditions"]["shift_regime"],
         "all_finite"
     );
 }
@@ -246,4 +246,26 @@ fn negated_shift_regimes_do_not_match_in_unstructured_fallback() {
     let pos_fs = find_hit(1, "pos_fs");
     assert_eq!(pos_fs["actual_conditions"]["shift_regime"], "fixed_shift");
     assert_eq!(pos_fs["condition_match"], true);
+}
+
+#[test]
+fn lean_names_keep_case_on_update_reload_and_withdrawal() {
+    for field in ["qualified_name", "decl_name"] {
+        let mut b = batch();
+        b["updates"] = json!([{"source":"toy","revision":"r1","state":"complete","entries":[
+            {(field):"Demo.LemmaA","title":"synthetic first"},
+            {(field):"Demo.lemmaA","title":"synthetic second"},
+            {"id":"Decl:Demo.LemmaA","title":"synthetic third"}
+        ]}]);
+        let (r, idx) = run(Ok(Index::default()), b.clone());
+        assert_eq!(r["gaps"][0]["hits"].as_array().unwrap().len(), 3);
+        b["updates"] = json!([{"source":"toy","revision":"r2","entries":[
+            {(field):"Demo.lemmaA","withdrawn":true}
+        ]}]);
+        let (r, _) = run(reload(&idx.unwrap()), b);
+        let hits = r["gaps"][0]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|h| h["title"] == "synthetic first"));
+        assert!(hits.iter().all(|h| h["title"] != "synthetic second"));
+    }
 }

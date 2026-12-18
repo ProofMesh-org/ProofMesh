@@ -195,6 +195,7 @@ struct E4KitEntry {
     module: String,
     scopes: BTreeSet<String>,
     symbols: BTreeSet<String>,
+    preconditions: Option<Value>,
 }
 
 fn e4_verify_snapshot_hash(snapshot: &Value) -> Result<(), String> {
@@ -322,6 +323,7 @@ fn e4_kit_entry(snapshot: &Value, source: &Value, key: &str) -> Result<Option<E4
         module: module.to_owned(),
         scopes: e4_string_set(body.get("applicable_shift_regimes")),
         symbols: e4_string_set(body.get("symbols")),
+        preconditions: body.get("preconditions").cloned(),
     }))
 }
 
@@ -455,6 +457,10 @@ pub fn toolkit_changes_from_e4_snapshot_history(
                     Some(&new.fingerprint),
                     "updated",
                 );
+                // A changed module contract affects retained symbols too.
+                let module_wide = old.module != new.module
+                    || old.preconditions != new.preconditions
+                    || old.scopes != new.scopes;
                 let mut scopes = old.scopes.clone();
                 scopes.extend(new.scopes.iter().cloned());
                 let event = ToolkitChangeEvent {
@@ -465,11 +471,14 @@ pub fn toolkit_changes_from_e4_snapshot_history(
                     from_revision: from_revision.to_owned(),
                     to_revision: Some(to_revision.to_owned()),
                     affected_scopes: scopes.into_iter().collect(),
-                    changed_declarations: old
-                        .symbols
-                        .symmetric_difference(&new.symbols)
-                        .cloned()
-                        .collect(),
+                    changed_declarations: if module_wide {
+                        Vec::new()
+                    } else {
+                        old.symbols
+                            .symmetric_difference(&new.symbols)
+                            .cloned()
+                            .collect()
+                    },
                 };
                 (old, Some(new.fingerprint), event)
             }

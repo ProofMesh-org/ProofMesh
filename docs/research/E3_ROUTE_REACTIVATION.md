@@ -50,7 +50,7 @@ E4 当前保存的是 `closeout_retrieval::batch::Index::snapshot()` 形态的�
 | `from_revision` | 旧快照 `sources[source].revision`。 |
 | `to_revision` | `updated` 使用新快照 `sources[source].revision`；`retracted` 为 `null`。若 fingerprint 改变但源 revision 没前进，适配器返回错误而不是造一个无效事件。 |
 | `affected_scopes` | `updated` 取旧/新 `applicable_shift_regimes` 的并集；`retracted` 取旧条目的集合。 |
-| `changed_declarations` | `updated` 取旧/新 `symbols` 的对称差（若符号名集合未变但 fingerprint 改变，对称差为空集，自动退化为模块级；在引入逐符号签名散列前，保留符号的签名级变更需由调用方传空集触发模块级复查）；`retracted` 固定输出空集（模块级），避免漏报未列出 `declarations` 的旧路线。 |
+| `changed_declarations` | `updated` 若模块、适用范围（`applicable_shift_regimes`）或 `preconditions` 改变，固定输出空集触发模块级复查；否则取旧/新 `symbols` 的对称差（若符号名集合未变但 fingerprint 改变，对称差为空集，同样自动退化为模块级；在引入逐符号签名散列前，保留符号的签名级变更需由调用方传空集触发模块级复查）；`retracted` 固定输出空集（模块级），避免漏报未列出 `declarations` 的旧路线。 |
 
 适配器只处理 `kind="kit"` 且有 `import` 的条目，其他来源/条目（以及缺少 `import` 的 kit）保留在 E4 索引中但不进入 E3 规则。`contracts/e3/e4-reactivation-contract.json` 是该契约的可复跑夹具：它用 E4 快照相同时的 `sources`/`entries`/`fingerprint`/`provenance`/`contents` 字段表示一次工具更新和随后撤回，并用同名 `route_id` 跨项目/任务/目标版本的路线验证不会折叠。测试直接调用上面的适配器、`reactivation_suggestion` 和 `ReactivationStore`。
 
@@ -59,12 +59,6 @@ E4 当前保存的是 `closeout_retrieval::batch::Index::snapshot()` 形态的�
 消费方保留连续的 E4 快照时，调用 `toolkit_changes_from_e4_snapshot_history`，按从旧到新的顺序传入旧快照，最后一份是本次变更前的快照。目录在 v1、v2 中都包含同一条目，而 v3 撤回它时，适配器按从旧到新顺序分别生成匹配 v1 和 v2 的事件。条目曾发生变更、消失或遇到非完整快照（`state != "complete"` 或 `sample != false`）时，向前追溯在该处停止。重复快照不会生成重复事件。
 
 `previous` 和 `next` 均须满足 `state == "complete"` 且 `sample == false`（未标记 `subset` / 覆盖缩小）；若快照携带 `index_sha256`，还会先核验其散列。样例、不可用、坏索引和覆盖缩小不会被解释成工具撤回或更新。只有单份旧快照时，`toolkit_changes_from_e4_snapshots` 保留两份快照的用法。
-
-### 跨来源版本复查
-
-消费方保留连续的 E4 快照时，调用 `toolkit_changes_from_e4_snapshot_history`，按从旧到新的顺序传入旧快照，最后一份是本次变更前的快照。目录在 v1、v2 中都包含同一条目，而 v3 撤回它时，适配器分别生成匹配 v1 和 v2 的事件。条目曾发生变更或消失时，向前追溯在该处停止。重复快照不会生成重复事件。
-
-只有单份旧快照时，`toolkit_changes_from_e4_snapshots` 保留两份快照的用法，覆盖范围限于已知的旧版本。生产消费方需要保留连续快照才能覆盖更早固定的路线。
 
 ## 交给 E1 或后续消费方的形态
 
