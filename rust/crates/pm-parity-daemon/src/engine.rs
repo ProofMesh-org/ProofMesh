@@ -415,7 +415,11 @@ impl Runtime {
                     return self.finish(reason);
                 }
                 let cost = subtask_spec.candidate_cost();
-                if self.payload.candidate_cost_spent + cost > self.payload.candidate_budget {
+                let remaining = self
+                    .payload
+                    .candidate_budget
+                    .saturating_sub(self.payload.candidate_cost_spent);
+                if cost > remaining {
                     return self.finish(RUN_CANDIDATE_BUDGET_EXHAUSTED);
                 }
                 let Some(allowed) = self.allowed_subtask_time(subtask_spec.timeout_secs()) else {
