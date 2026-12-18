@@ -125,6 +125,9 @@ fn percent_decode(input: &str) -> Option<String> {
         match bytes[index] {
             b'%' => {
                 let hex = bytes.get(index + 1..index + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
                 let text = std::str::from_utf8(hex).ok()?;
                 out.push(u8::from_str_radix(text, 16).ok()?);
                 index += 3;
@@ -331,5 +334,12 @@ mod tests {
     fn now_seconds_matches_the_unix_epoch() {
         let now = now_seconds();
         assert!(now > 1_700_000_000.0, "unexpected clock: {now}");
+    }
+
+    #[test]
+    fn percent_decode_rejects_signed_hex_escapes() {
+        assert_eq!(percent_decode("%20"), Some(" ".to_string()));
+        assert_eq!(percent_decode("%+1"), None);
+        assert_eq!(percent_decode("%-1"), None);
     }
 }
