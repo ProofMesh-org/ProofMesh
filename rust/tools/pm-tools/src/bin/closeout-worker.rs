@@ -6,7 +6,7 @@
 //! state and talks only to the Host's public HTTP `/api/*` and `/mcp` APIs.
 
 use pm_service::research_loop::{
-    LoopBudget, LoopReceipt, LoopScope, LoopState, PendingWrite, Publication, StateLock,
+    LoopBudget, LoopReceipt, LoopScope, LoopState, PendingWrite, StateLock,
 };
 use pm_tools::closeout_ledger::{Delivery, LedgerGuard, SharedLedger, DELIVERED_PENDING_REVIEW};
 use reqwest::Client;
@@ -2740,6 +2740,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         );
     }
     if let (Some(order), Some(claim_receipt)) = (active_order, active_receipt) {
+        let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
         let work_id = order["work_id"]
             .as_u64()
             .ok_or("active lease order missing work_id")?;
@@ -2859,7 +2860,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         } else {
             None
         };
-        let mut chosen: Option<(Value, String, String)> = None;
+        let mut chosen: Option<(Value, String)> = None;
         let mut block_reason: Option<String> = None;
         for order in &candidates {
             let Some(wid) = order["work_id"].as_u64() else {
@@ -2921,7 +2922,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             chosen = Some((order.clone(), direction));
             break;
         }
-        let Some((order, direction, input_fp)) = chosen else {
+        let Some((order, direction)) = chosen else {
             advance_event_monotonic(&mut state, max_task_event)?;
             stop_reason = block_reason.unwrap_or_else(|| "no_eligible_order".into());
             break;
