@@ -14,7 +14,7 @@ use pm_domain::research_closeout::{
     DELIVERY_BLOCKING_STATUSES, HANDOFF_BACKFILL_EVENT_KINDS,
 };
 use pm_domain::research_closeout_ext::{
-    AuxTaskRecord, CloseoutTaskSummary, ContributionReceiptPage, ContributionReceiptRecord,
+    AuxTaskRecord, CancelAuxTaskOutcome, CloseoutTaskSummary, ContributionReceiptPage, ContributionReceiptRecord,
     InboxEventInput, InboxItemRecord, InboxPage, ProjectSubscriptionRecord, ReviewAssignmentRecord,
     ReviewQueueEntry, UpsertReactivationOutcome,
 };
@@ -536,6 +536,26 @@ impl ResearchCloseoutRepository for MockResearchCloseoutRepo {
             delivery_id,
             ..event.clone()
         });
+        let is_terminal = matches!(new_status, "accepted" | "retracted");
+        for assignment in &mut state.assignments {
+            if assignment.delivery_id == delivery_id && assignment.status == "assigned" {
+                if is_terminal {
+                    assignment.status = if event.action != "retracted"
+                        && assignment.reviewer_member == event.actor_member
+                    {
+                        "completed".to_string()
+                    } else {
+                        "released".to_string()
+                    };
+                    assignment.updated_at = event.created_at;
+                } else if event.action != "retracted"
+                    && assignment.reviewer_member == event.actor_member
+                {
+                    assignment.status = "completed".to_string();
+                    assignment.updated_at = event.created_at;
+                }
+            }
+        }
         let mut events: Vec<_> = state
             .events
             .iter()
@@ -665,10 +685,10 @@ impl ResearchCloseoutExtendedRepository for MockResearchCloseoutRepo {
             .iter()
             .filter(|a| a.reviewer_member == reviewer_member && a.status == "assigned")
             .filter_map(|a| {
-                let d = state
-                    .deliveries
-                    .iter()
-                    .find(|d| d.delivery_id == a.delivery_id)?;
+                let d = state.deliveries.iter().find(|d| {
+                    d.delivery_id == a.delivery_id
+                        && !matches!(d.status.as_str(), "accepted" | "retracted")
+                })?;
                 Some(ReviewQueueEntry {
                     assignment: a.clone(),
                     delivery: d.clone(),
@@ -980,24 +1000,31 @@ impl ResearchCloseoutExtendedRepository for MockResearchCloseoutRepo {
     async fn cancel_aux_task(
         &self,
         aux_id: &str,
-        _actor_member: &str,
+        actor_member: &str,
+        privileged: bool,
         _note: &str,
         now: f64,
-    ) -> Result<AuxTaskRecord, DataError> {
+    ) -> Result<CancelAuxTaskOutcome, DataError> {
         let mut state = self.state.lock().expect("closeout mock lock");
-        let task = state
-            .aux_tasks
-            .get_mut(aux_id)
-            .filter(|t| !matches!(t.state.as_str(), "accepted" | "cancelled"))
-            .ok_or_else(|| {
-                DataError::Conflict("aux task cannot be cancelled in its current state".into())
-            })?;
+        let Some(task) = state.aux_tasks.get_mut(aux_id) else {
+            return Ok(CancelAuxTaskOutcome::NotFound);
+        };
+        let is_creator = task.created_by == actor_member;
+        let is_active_lease_holder = task.state == "claimed"
+            && task.lease_member.as_deref() == Some(actor_member)
+            && task.lease_expires_at.is_some_and(|exp| exp > now);
+        if !privileged && !is_creator && !is_active_lease_holder {
+            return Ok(CancelAuxTaskOutcome::Forbidden);
+        }
+        if matches!(task.state.as_str(), "accepted" | "cancelled") {
+            return Ok(CancelAuxTaskOutcome::InvalidState);
+        }
         task.state = "cancelled".to_string();
         task.lease_member = None;
         task.lease_instance = None;
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        Ok(CancelAuxTaskOutcome::Cancelled(task.clone()))
     }
 
     async fn accept_aux_task(
@@ -1329,6 +1356,7 @@ impl ResearchCloseoutExtendedRepository for MockResearchCloseoutRepo {
                         d.delivery_id == a.delivery_id
                             && &d.project_id == project_id
                             && &d.task_id == task_id
+                            && !matches!(d.status.as_str(), "accepted" | "retracted")
                     })
                 {
                     item.pending_reviews += 1;

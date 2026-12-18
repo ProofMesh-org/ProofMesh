@@ -274,6 +274,15 @@ pub struct InboxPage {
     pub next_after_inbox_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum CancelAuxTaskOutcome {
+    Cancelled(AuxTaskRecord),
+    NotFound,
+    Forbidden,
+    InvalidState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpsertReactivationOutcome {
     Created,

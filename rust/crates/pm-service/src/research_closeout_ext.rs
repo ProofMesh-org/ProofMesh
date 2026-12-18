@@ -8,7 +8,7 @@
 use pm_data::DataError;
 use pm_domain::research_closeout_ext::{
     AcceptAuxTaskInput, AckInboxInput, AssignReviewerInput, AuxTaskRecord, CancelAuxTaskInput,
-    ClaimAuxTaskInput, ContributionReceiptRecord, CreateAuxTaskInput, EscalateInboxInput,
+    CancelAuxTaskOutcome, ClaimAuxTaskInput, ContributionReceiptRecord, CreateAuxTaskInput, EscalateInboxInput,
     HandoffAuxTaskInput, IngestInboxInput, IssueContributionReceiptInput, ReleaseReviewerInput,
     RenewAuxTaskInput, ReverseContributionReceiptInput, SubmitAuxTaskInput, SubscriptionInput,
     UpsertReactivationOutcome, AUX_STATES, CONTRIBUTION_RECEIPT_KINDS, INBOX_ACK_ACTIONS,
@@ -595,23 +595,22 @@ impl ResearchCloseoutService {
         let aux_id = bounded_id(&input.aux_id, "aux_id", CLOSEOUT_ID_MAX_BYTES)?;
         let note = bounded_note(&input.note, "note", CLOSEOUT_NOTE_MAX_BYTES)?;
         let ext = self.ext_repo()?;
-        let existing = ext
-            .get_aux_task(&aux_id)
+        match ext
+            .cancel_aux_task(&aux_id, &member, privileged, &note, now)
             .await
             .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::NotFound("aux task not found".into()))?;
-        let is_owner = existing.created_by == member
-            || existing.lease_member.as_deref() == Some(member.as_str());
-        if !privileged && !is_owner {
-            return Err(DomainError::Forbidden(
+        {
+            CancelAuxTaskOutcome::Cancelled(updated) => Ok(json!({"aux": updated})),
+            CancelAuxTaskOutcome::NotFound => {
+                Err(DomainError::NotFound("aux task not found".into()))
+            }
+            CancelAuxTaskOutcome::Forbidden => Err(DomainError::Forbidden(
                 "only planner, creator, or active lease holder may cancel an aux task".into(),
-            ));
+            )),
+            CancelAuxTaskOutcome::InvalidState => Err(DomainError::Conflict(
+                "aux task cannot be cancelled in its current state".into(),
+            )),
         }
-        let updated = ext
-            .cancel_aux_task(&aux_id, &member, &note, now)
-            .await
-            .map_err(DataError::into_domain)?;
-        Ok(json!({"aux": updated}))
     }
 
     /// `POST /api/research/closeout/aux/accept` (non-author planner/admin).

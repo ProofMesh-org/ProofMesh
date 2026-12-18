@@ -592,7 +592,6 @@ impl ResearchCloseoutService {
                 DELIVERY_STATUS_RETRACTED,
             ),
         };
-        let actor_for_assignment = member.clone();
         let event = CloseoutDeliveryEventRecord {
             event_id: 0,
             delivery_id: delivery.delivery_id,
@@ -619,13 +618,6 @@ impl ResearchCloseoutService {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(not_found)?;
-        if input.action != "retracted" {
-            if let Some(ext) = &self.ext {
-                let _ = ext
-                    .complete_reviewer_assignment(delivery.delivery_id, &actor_for_assignment, now)
-                    .await;
-            }
-        }
         Ok(json!({"delivery": updated, "events": events}))
     }
 }

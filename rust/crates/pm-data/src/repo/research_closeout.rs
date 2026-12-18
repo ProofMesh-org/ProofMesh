@@ -786,6 +786,34 @@ impl ResearchCloseoutRepository for PgRepositories {
         .bind(event.created_at)
         .execute(&mut *tx)
         .await?;
+        if matches!(new_status, "accepted" | "retracted") {
+            sqlx::query(
+                "UPDATE research_closeout_review_assignments \
+                 SET status = CASE \
+                         WHEN $3 <> 'retracted' AND reviewer_member = $2 THEN 'completed' \
+                         ELSE 'released' \
+                     END, \
+                     updated_at = $4 \
+                 WHERE delivery_id = $1 AND status = 'assigned'",
+            )
+            .bind(delivery_id)
+            .bind(&event.actor_member)
+            .bind(&event.action)
+            .bind(event.created_at)
+            .execute(&mut *tx)
+            .await?;
+        } else if event.action != "retracted" {
+            sqlx::query(
+                "UPDATE research_closeout_review_assignments \
+                 SET status = 'completed', updated_at = $3 \
+                 WHERE delivery_id = $1 AND reviewer_member = $2 AND status = 'assigned'",
+            )
+            .bind(delivery_id)
+            .bind(&event.actor_member)
+            .bind(event.created_at)
+            .execute(&mut *tx)
+            .await?;
+        }
         let updated_row = sqlx::query(&format!(
             "SELECT {DELIVERY_COLUMNS} FROM research_closeout_deliveries \
              WHERE delivery_id = $1"

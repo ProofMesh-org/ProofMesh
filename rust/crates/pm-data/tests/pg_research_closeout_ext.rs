@@ -21,7 +21,8 @@ use pm_domain::research_closeout::{
     CloseoutDeliveryRecord, RecordCloseoutDeliveryOutcome,
 };
 use pm_domain::research_closeout_ext::{
-    AuxTaskRecord, ContributionReceiptRecord, InboxEventInput, UpsertReactivationOutcome,
+    AuxTaskRecord, CancelAuxTaskOutcome, ContributionReceiptRecord, InboxEventInput,
+    UpsertReactivationOutcome,
 };
 use pm_domain::research_reuse::{AffectedResearchRoute, ReactivationSuggestion, ToolkitChangeKind};
 use serde_json::json;
@@ -213,7 +214,7 @@ async fn postgres_e1b_extended_ledger_concurrency_and_invariants() {
     )
     .await
     .unwrap();
-    assert!(repo
+    assert!(!repo
         .complete_reviewer_assignment(d1.delivery_id, "bo", 102.0)
         .await
         .unwrap());
@@ -565,6 +566,197 @@ async fn postgres_0014_upgrades_to_0015_and_rolls_back_cleanly() {
         .await
         .unwrap();
     assert_eq!(preserved, 1);
+
+    pool.close().await;
+    drop_schema(&dsn, &schema).await;
+}
+
+#[tokio::test]
+async fn postgres_e1b_assignment_cleanup_and_aux_cancel_fence() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let schema = fresh_schema("fence");
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    admin.close().await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    let bundle = pm_data::load_schema_bundle().unwrap();
+    pm_data::apply_schema_migrations(&pool, &bundle, 1_700_000_000.0)
+        .await
+        .expect("apply migrations");
+
+    for stmt in [
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners,tags,merged_source) \
+         VALUES ('t','Demo','True','[\"Mathlib\"]','lean','owner','[]','[]','')",
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports) \
+         VALUES ('t','n1',NULL,'OPEN','True','[]')",
+        "INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES ('t',1,10,5)",
+    ] {
+        sqlx::query(stmt).execute(pool.pool()).await.unwrap();
+    }
+    for (wid, dir) in [(1i64, "D1"), (2i64, "D2"), (3i64, "D3")] {
+        sqlx::query(
+            "INSERT INTO explorations \
+             (work_id,task_id,node_id,version,direction,delegated_by,planner_agent,operations,\
+              minutes,token_budget,status,operator,agent,epoch,expires_at,created_at) \
+             VALUES ($1,'t','n1',1,$2,'pl','pl','[]',30,1000,'LEASED','ada','ada:1',1,9999,1)",
+        )
+        .bind(wid)
+        .bind(dir)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+
+    let repo = PgRepositories::new(pool.clone());
+    let ev = CloseoutDeliveryEventRecord {
+        event_id: 0,
+        delivery_id: 0,
+        actor_member: "ada".into(),
+        actor_role: "prover".into(),
+        action: "submitted".into(),
+        note: String::new(),
+        created_at: 100.0,
+    };
+    let chk = CloseoutDeliveryAuthorityCheck {
+        node_scope: vec![],
+        now: 100.0,
+        viewer_privileged: false,
+    };
+    let mut ids = Vec::new();
+    for (wid, dir) in [(1u64, "D1"), (2u64, "D2"), (3u64, "D3")] {
+        let rec = match repo
+            .record_closeout_delivery(&sample_delivery(wid, "ada", dir, "new", None), &ev, &chk)
+            .await
+            .unwrap()
+        {
+            RecordCloseoutDeliveryOutcome::Stored { delivery, .. } => delivery,
+            other => panic!("unexpected: {other:?}"),
+        };
+        ids.push(rec.delivery_id);
+    }
+    let (d1, d2, d3) = (ids[0], ids[1], ids[2]);
+
+    // Planner accepts d1 while Bo and Cy are both assigned -> both cleared.
+    repo.assign_reviewer(d1, "bo", "plan", 101.0).await.unwrap();
+    repo.assign_reviewer(d1, "cy", "plan", 101.0).await.unwrap();
+    repo.transition_closeout_delivery(
+        d1,
+        1,
+        Some(0),
+        None,
+        &["delivered_pending_review"],
+        "accepted",
+        &CloseoutDeliveryEventRecord {
+            delivery_id: d1,
+            actor_member: "plan".into(),
+            actor_role: "planner".into(),
+            action: "accepted".into(),
+            ..ev.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!repo.is_assigned_reviewer(d1, "bo").await.unwrap());
+    assert!(!repo.is_assigned_reviewer(d1, "cy").await.unwrap());
+
+    // Ada retracts d2 while Bo is assigned -> Bo cleared.
+    repo.assign_reviewer(d2, "bo", "plan", 101.0).await.unwrap();
+    repo.transition_closeout_delivery(
+        d2,
+        1,
+        Some(0),
+        None,
+        &["delivered_pending_review"],
+        "retracted",
+        &CloseoutDeliveryEventRecord {
+            delivery_id: d2,
+            actor_member: "ada".into(),
+            actor_role: "prover".into(),
+            action: "retracted".into(),
+            ..ev.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!repo.is_assigned_reviewer(d2, "bo").await.unwrap());
+
+    // Defensive filter: a stale 'assigned' row pointing at an already-terminal
+    // delivery is excluded from both list_review_queue and summarize_closeout_tasks.
+    repo.assign_reviewer(d3, "bo", "plan", 101.0).await.unwrap();
+    sqlx::query("UPDATE research_closeout_deliveries SET status = 'accepted' WHERE delivery_id = $1")
+        .bind(d3)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(repo.list_review_queue("bo", 10).await.unwrap().is_empty());
+    let summary = repo
+        .summarize_closeout_tasks(&[("p".into(), "t".into())], None, Some("bo"))
+        .await
+        .unwrap();
+    assert_eq!(summary[0].pending_reviews, 0);
+
+    // Aux cancel transactional fence: expired holder and superseded holder rejected.
+    let aux = AuxTaskRecord {
+        aux_id: "aux-fence".into(),
+        project_id: "p".into(),
+        task_id: "t".into(),
+        kind: "verify_note".into(),
+        input_snapshot: "snap".into(),
+        state: "open".into(),
+        created_by: "plan".into(),
+        lease_member: None,
+        lease_instance: None,
+        lease_epoch: 0,
+        lease_expires_at: None,
+        result: None,
+        handoff_note: None,
+        reviewer_member: None,
+        created_at: 200.0,
+        updated_at: 200.0,
+    };
+    repo.create_aux_task(&aux).await.unwrap();
+    repo.claim_aux_task("aux-fence", "ada", "ada:1", 60, 201.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.cancel_aux_task("aux-fence", "ada", false, "expired", 300.0)
+            .await
+            .unwrap(),
+        CancelAuxTaskOutcome::Forbidden
+    );
+    repo.claim_aux_task("aux-fence", "bo", "bo:1", 60, 300.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.cancel_aux_task("aux-fence", "ada", false, "stale", 310.0)
+            .await
+            .unwrap(),
+        CancelAuxTaskOutcome::Forbidden
+    );
+    let still = repo.get_aux_task("aux-fence").await.unwrap().unwrap();
+    assert_eq!(still.state, "claimed");
+    assert_eq!(still.lease_member.as_deref(), Some("bo"));
+
+    let cancelled = repo
+        .cancel_aux_task("aux-fence", "bo", false, "done", 310.0)
+        .await
+        .unwrap();
+    assert!(matches!(cancelled, CancelAuxTaskOutcome::Cancelled(_)));
+    assert_eq!(
+        repo.cancel_aux_task("aux-fence", "plan", true, "again", 311.0)
+            .await
+            .unwrap(),
+        CancelAuxTaskOutcome::InvalidState
+    );
 
     pool.close().await;
     drop_schema(&dsn, &schema).await;

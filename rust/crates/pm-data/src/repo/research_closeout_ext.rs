@@ -7,7 +7,7 @@ use super::research_closeout::{delivery_from_row, DELIVERY_COLUMNS};
 use super::*;
 use async_trait::async_trait;
 use pm_domain::research_closeout_ext::{
-    AuxTaskRecord, CloseoutTaskSummary, ContributionReceiptPage, ContributionReceiptRecord,
+    AuxTaskRecord, CancelAuxTaskOutcome, CloseoutTaskSummary, ContributionReceiptPage, ContributionReceiptRecord,
     InboxEventInput, InboxItemRecord, InboxPage, ProjectSubscriptionRecord, ReviewAssignmentRecord,
     ReviewQueueEntry, UpsertReactivationOutcome,
 };
@@ -145,9 +145,10 @@ pub trait ResearchCloseoutExtendedRepository: Send + Sync {
         &self,
         aux_id: &str,
         actor_member: &str,
+        privileged: bool,
         note: &str,
         now: f64,
-    ) -> Result<AuxTaskRecord, DataError>;
+    ) -> Result<CancelAuxTaskOutcome, DataError>;
 
     async fn accept_aux_task(
         &self,
@@ -485,6 +486,7 @@ impl ResearchCloseoutExtendedRepository for PgRepositories {
              FROM research_closeout_review_assignments a \
              JOIN research_closeout_deliveries d ON d.delivery_id = a.delivery_id \
              WHERE a.reviewer_member = $1 AND a.status = 'assigned' \
+               AND d.status NOT IN ('accepted', 'retracted') \
              ORDER BY a.delivery_id ASC LIMIT $2"
         );
         let rows = sqlx::query(&sql)
@@ -982,25 +984,47 @@ impl ResearchCloseoutExtendedRepository for PgRepositories {
         &self,
         aux_id: &str,
         actor_member: &str,
+        privileged: bool,
         note: &str,
         now: f64,
-    ) -> Result<AuxTaskRecord, DataError> {
+    ) -> Result<CancelAuxTaskOutcome, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let updated = sqlx::query(&format!(
+        let Some(existing_row) = sqlx::query(&format!(
+            "SELECT {AUX_COLUMNS} FROM research_aux_tasks WHERE aux_id = $1 FOR UPDATE"
+        ))
+        .bind(aux_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(CancelAuxTaskOutcome::NotFound);
+        };
+        let current = aux_from_row(&existing_row)?;
+        let is_creator = current.created_by == actor_member;
+        let is_active_lease_holder = current.state == "claimed"
+            && current.lease_member.as_deref() == Some(actor_member)
+            && current.lease_expires_at.is_some_and(|exp| exp > now);
+        if !privileged && !is_creator && !is_active_lease_holder {
+            return Ok(CancelAuxTaskOutcome::Forbidden);
+        }
+        if matches!(current.state.as_str(), "accepted" | "cancelled") {
+            return Ok(CancelAuxTaskOutcome::InvalidState);
+        }
+        let expected_epoch = i64_u64(current.lease_epoch, "lease_epoch")?;
+        let Some(row) = sqlx::query(&format!(
             "UPDATE research_aux_tasks \
              SET state = 'cancelled', lease_member = NULL, lease_instance = NULL, \
                  lease_expires_at = NULL, updated_at = $2 \
-             WHERE aux_id = $1 AND state NOT IN ('accepted', 'cancelled') \
+             WHERE aux_id = $1 AND lease_epoch = $3 \
+               AND state NOT IN ('accepted', 'cancelled') \
              RETURNING {AUX_COLUMNS}"
         ))
         .bind(aux_id)
         .bind(now)
+        .bind(expected_epoch)
         .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = updated else {
-            return Err(DataError::Conflict(
-                "aux task cannot be cancelled in its current state".into(),
-            ));
+        .await?
+        else {
+            return Ok(CancelAuxTaskOutcome::InvalidState);
         };
         let stored = aux_from_row(&row)?;
         let epoch_i64 = i64_u64(stored.lease_epoch, "lease_epoch")?;
@@ -1016,7 +1040,7 @@ impl ResearchCloseoutExtendedRepository for PgRepositories {
         )
         .await?;
         tx.commit().await?;
-        Ok(stored)
+        Ok(CancelAuxTaskOutcome::Cancelled(stored))
     }
 
     async fn accept_aux_task(
@@ -1490,6 +1514,7 @@ impl ResearchCloseoutExtendedRepository for PgRepositories {
                 "SELECT count(*)::bigint FROM research_closeout_review_assignments a \
                  JOIN research_closeout_deliveries d ON d.delivery_id = a.delivery_id \
                  WHERE d.project_id = $1 AND d.task_id = $2 AND a.status = 'assigned' \
+                   AND d.status NOT IN ('accepted', 'retracted') \
                    AND ($3::text IS NULL OR a.reviewer_member = $3)",
             )
             .bind(project_id)
