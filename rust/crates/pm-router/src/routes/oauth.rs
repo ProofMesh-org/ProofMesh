@@ -192,7 +192,8 @@ fn permitted(auth: &AuthContext, m: &Params) -> std::collections::BTreeSet<Strin
             } else {
                 r.as_str()
             };
-            SCOPES.contains(&scope_name)
+            oauth::GRANTABLE_ROLES.contains(&r.as_str())
+                && SCOPES.contains(&scope_name)
                 && (scopes.iter().all(|s| *s == "mcp") || scopes.contains(&scope_name))
         })
         .cloned()
@@ -342,6 +343,15 @@ pub async fn authorize_post(State(state): State<AppState>, req: Request) -> Resp
         .await
     {
         Ok(code) => code,
+        Err(pm_domain::DomainError::Forbidden(_)) => {
+            return error(StatusCode::FORBIDDEN, "invalid_role");
+        }
+        Err(pm_domain::DomainError::BadRequest(_)) => {
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        }
+        Err(pm_domain::DomainError::Conflict(_)) => {
+            return error(StatusCode::CONFLICT, "conflict");
+        }
         Err(_) => return unavailable(),
     };
     let sep = if uri.contains('?') { '&' } else { '?' };
@@ -519,5 +529,32 @@ mod origin_tests {
             None
         );
         assert_eq!(loopback_host_origin(&req_with_host("127.0.0.1:0")), None);
+    }
+
+    #[test]
+    fn permitted_maps_draft_verifier_scope_without_escalating() {
+        use super::{permitted, Params};
+        use pm_service::auth::AuthContext;
+        use std::collections::BTreeSet;
+
+        let auth = AuthContext {
+            member_id: Some("Ada".into()),
+            roles: BTreeSet::from(["prover".into(), "draft_verifier".into(), "admin".into()]),
+            ..Default::default()
+        };
+        let with_scope = |scope: &str| {
+            let mut m = Params::new();
+            m.insert("scope".into(), scope.into());
+            permitted(&auth, &m)
+        };
+        assert_eq!(
+            with_scope("mcp"),
+            BTreeSet::from(["draft_verifier".into(), "prover".into()])
+        );
+        assert_eq!(
+            with_scope("verifier"),
+            BTreeSet::from(["draft_verifier".into()])
+        );
+        assert!(with_scope("trusted_verifier").is_empty());
     }
 }
