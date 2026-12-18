@@ -88,10 +88,10 @@
 4. **租约与事后补录边界**：
    - **路径 A（活跃租约，正式路径首选）**：`status == 'LEASED'`、`epoch == record.epoch`、
      `operator == member_id`、`agent == instance_id` 且 `expires_at > now`。
-   - **路径 B（经服务端事件证实的事后补录）**：仅当 `record.epoch <= order.epoch`、
-     该 `(work_id, record.epoch)` **不存在** `kind = 'revoked'` 事件、且 `exploration_events` 中
-     存在同 `(work_id, record.epoch, operator = member_id, agent = instance_id)` 且
-     `kind IN ('handoff', 'complete')` 的事件时放行（兼容先交接或断线后新代次已被他人领走的场景）。
+   - **路径 B（经服务端事件证实的事后补录）**。仅接受 `handover_recovery` 或
+     `recovered_handoff`。要求 `record.epoch <= order.epoch`，该工单与代次没有
+     `revoked` 事件，且请求的 `event_ids` 包含同工单、代次、成员和实例的
+     `handoff` 或 `complete` 事件。即使工单已进入新代次，满足这些条件时仍可补录。
    - 无上述事件时，过期租约、已吊销代次、非 `LEASED` 状态（如 `OPEN`/`FOCUS_PAUSED`）或
      旧代次均返回 409；他人租约/实例不匹配返回 403。
 5. **引用事件归属与范围**：`event_ids` 最多 256 个，每个元素必须在 `1..=i64::MAX` 内，

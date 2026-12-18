@@ -1809,10 +1809,22 @@ async fn finish_claim_to_handoff(
     work_id: u64,
     epoch: u64,
     order: &Value,
-    history: &[Value],
     claim_receipt: &LoopReceipt,
     skip_handoff: bool,
 ) -> Result<Value, String> {
+    let version = order["version"].as_u64().ok_or("order missing version")?;
+    let node_id = order["node_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("order missing node ID")?;
+    let direction = normalize_direction(
+        order["direction"]
+            .as_str()
+            .ok_or("order missing direction")?,
+    );
+    let direction = direction.as_str();
+    let fingerprint = sha(&json!({"task_id":binding.task_id,"node":node_id,"version":version}));
+    let input_fp = fingerprint.as_str();
     let min_reserve = if skip_handoff { 3 } else { 5 };
     if args.max_calls.saturating_sub(attempts_u32(mcp)) < min_reserve {
         return Err(format!(
@@ -2165,12 +2177,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         }));
     }
     if args.command == "inbox" {
-        if events.len() == 100 {
-            let since = events[99]["event_id"]
-                .as_u64()
-                .ok_or("missing inbox cursor")?;
-            events.extend(fetch_events(&mcp, json!({"task_id":binding.task_id}), since).await?);
-        }
         let _guard = LedgerGuard::acquire(&ledger_path)?;
         let mut ledger = SharedLedger::load(&ledger_path)?;
         let start_since_id = ledger
@@ -2409,8 +2415,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         }
         let version = order["version"].as_u64().unwrap_or(0);
         let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
-        let input_fp =
-            sha(&json!({"task_id": binding.task_id, "node": order["node_id"], "version": version}));
         if !args.allow_write {
             return Ok(json!({
                 "ok": true,
@@ -2471,9 +2475,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             &trace,
             work_id,
             epoch,
-            version,
-            &direction,
-            &input_fp,
+            &order,
             &claim_receipt,
             args.no_handoff,
         )
@@ -2674,7 +2676,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
     }
     let active_order = active_orders.first().cloned();
     let mut active_receipt = pending_claim;
-    let mut history = Vec::new();
     if let Some(order) = &active_order {
         let work_id = order["work_id"]
             .as_u64()
@@ -2745,8 +2746,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         let epoch = order["epoch"]
             .as_u64()
             .ok_or("active lease order missing epoch")?;
-        let version = order["version"].as_u64().unwrap_or(0);
-        let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
         let item = finish_claim_to_handoff(
             &mcp,
             args,
@@ -2759,7 +2758,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             work_id,
             epoch,
             &order,
-            &history,
             &claim_receipt,
             false,
         )
@@ -3048,7 +3046,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             work_id,
             epoch,
             &order,
-            &work_events,
             &claim_receipt,
             false,
         )

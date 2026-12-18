@@ -467,7 +467,28 @@ async fn postgres_closeout_hardened_contract_and_concurrency() {
     )
     .await;
     seed_ev(&pool, 70, 7, "ada", "ada:inst", 3, "handoff").await;
+    seed_ev(&pool, 71, 7, "ada", "ada:inst", 3, "observation").await;
     let mut bf = delivery(7, "ada", "B");
+    for (purpose, event_ids) in [
+        ("new", vec![70]),
+        ("recovered_handoff", vec![]),
+        ("handover_recovery", vec![71]),
+    ] {
+        bf.attempt_purpose = purpose.into();
+        bf.event_ids = event_ids;
+        let outcome = repo
+            .record_closeout_delivery(
+                &bf,
+                &event("ada", "prover", "submitted", 100.0),
+                &check(100.0),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, RecordCloseoutDeliveryOutcome::StaleEpoch { .. }),
+            "{purpose}: {outcome:?}"
+        );
+    }
     bf.attempt_purpose = "recovered_handoff".into();
     bf.event_ids = vec![70];
     let out = repo

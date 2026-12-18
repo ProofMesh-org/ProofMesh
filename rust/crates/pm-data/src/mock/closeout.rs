@@ -241,11 +241,15 @@ impl ResearchCloseoutRepository for MockResearchCloseoutRepo {
             if revoked {
                 return Ok(RecordCloseoutDeliveryOutcome::AttemptRevoked);
             }
-            let has_backfill = state.work_events.iter().any(|ev| {
+            let has_backfill = matches!(
+                canonical.attempt_purpose.as_str(),
+                "handover_recovery" | "recovered_handoff"
+            ) && state.work_events.iter().any(|ev| {
                 ev.work_id == canonical.work_id
                     && ev.epoch == canonical.epoch
                     && ev.operator == canonical.member_id
                     && ev.agent == canonical.instance_id
+                    && canonical.event_ids.contains(&ev.event_id)
                     && HANDOFF_BACKFILL_EVENT_KINDS.contains(&ev.kind.as_str())
             });
             if !has_backfill {

@@ -396,21 +396,30 @@ impl ResearchCloseoutRepository for PgRepositories {
             if revoked {
                 return Ok(RecordCloseoutDeliveryOutcome::AttemptRevoked);
             }
-            let has_backfill_event: bool = sqlx::query_scalar(
-                "SELECT EXISTS (\
+            let is_recovery = matches!(
+                canonical.attempt_purpose.as_str(),
+                "handover_recovery" | "recovered_handoff"
+            );
+            let has_backfill_event = if is_recovery && !event_ids_i64.is_empty() {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (\
                      SELECT 1 FROM exploration_events \
                      WHERE work_id = $1 AND epoch = $2 \
                        AND operator = $3 AND agent = $4 \
-                       AND kind = ANY($5)\
+                       AND kind = ANY($5) AND event_id = ANY($6)\
                  )",
-            )
-            .bind(work_id_i64)
-            .bind(epoch_i32)
-            .bind(&canonical.member_id)
-            .bind(&canonical.instance_id)
-            .bind(&HANDOFF_BACKFILL_EVENT_KINDS[..])
-            .fetch_one(&mut *tx)
-            .await?;
+                )
+                .bind(work_id_i64)
+                .bind(epoch_i32)
+                .bind(&canonical.member_id)
+                .bind(&canonical.instance_id)
+                .bind(&HANDOFF_BACKFILL_EVENT_KINDS[..])
+                .bind(&event_ids_i64)
+                .fetch_one(&mut *tx)
+                .await?
+            } else {
+                false
+            };
             if !has_backfill_event {
                 if order_epoch != canonical.epoch {
                     return Ok(RecordCloseoutDeliveryOutcome::StaleEpoch {

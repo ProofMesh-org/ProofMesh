@@ -389,9 +389,7 @@ fn assess(e: &Value, t: &Target) -> (Value, Vec<&'static str>) {
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
         .collect();
-    let raw_clauses: Vec<&str> = prose
-        .split([',', ';', '.', '!', '?', '\n', '\r'])
-        .collect();
+    let raw_clauses: Vec<&str> = prose.split([',', ';', '.', '!', '?', '\n', '\r']).collect();
     let word_clauses: Vec<Vec<&str>> = raw_clauses
         .iter()
         .map(|clause| {
