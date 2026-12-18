@@ -78,39 +78,68 @@ fn group_counts(report: &Value) -> BTreeMap<String, u64> {
         .unwrap_or_default()
 }
 
-fn feedback_candidate(baseline: &Value, report: &Value, max_n: u32) -> Value {
-    let groups = group_counts(report);
-    let max_count = groups.values().copied().max().unwrap_or(0);
-    let min_count = groups.values().copied().min().unwrap_or(0);
-    // Derive a new probe input from observed coverage: equalize the three
-    // residue classes mod 6 by selecting 2 numbers per class that were not in
-    // the first-round list. This is generated from the first-round artifact,
-    // not copied from the balanced fixture and not an ID-only change.
-    let mut selected = Vec::<u32>::new();
-    let mut per_class: BTreeMap<u32, u32> = BTreeMap::new();
-    let original: Vec<u64> = baseline["even_n"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default();
-    let mut n = 10_000u32;
-    while n <= max_n && selected.len() < 6 {
-        if n & 1 == 0 && !original.contains(&(n as u64)) {
-            let class = n % 6;
-            let count = per_class.entry(class).or_default();
-            if *count < 2 {
-                selected.push(n);
-                *count += 1;
+// Both arms get six fresh samples. Cover each even residue once, then
+// minimize cumulative imbalance, using round-one counts only in the ON arm.
+fn round_two(baseline: &Value, feedback: Option<&Value>, max_n: u32) -> Result<Value, String> {
+    let counts = feedback.map(group_counts).unwrap_or_default();
+    let classes = [0u32, 2, 4];
+    let mut quotas = [1usize; 3];
+    for _ in 0..3 {
+        let i = (0..3)
+            .min_by_key(|&i| {
+                counts.get(&classes[i].to_string()).copied().unwrap_or(0) + quotas[i] as u64
+            })
+            .unwrap();
+        quotas[i] += 1;
+    }
+    let original = baseline["even_n"].as_array().ok_or("missing even_n")?;
+    let mut selected = Vec::new();
+    for n in (10_000..=max_n).step_by(2) {
+        let quota = &mut quotas[((n % 6) / 2) as usize];
+        if *quota > 0 && !original.iter().any(|v| v.as_u64() == Some(u64::from(n))) {
+            selected.push(n);
+            *quota -= 1;
+            if selected.len() == 6 {
+                break;
             }
         }
-        n += 2;
+    }
+    if selected.len() != 6 {
+        return Err("insufficient fresh samples for residue quotas".into());
     }
     let mut candidate = baseline.clone();
-    candidate["id"] = json!("goldbach-reflection-feedback-g2");
+    candidate["id"] = json!(if feedback.is_some() {
+        "goldbach-reflection-feedback-g2"
+    } else {
+        "goldbach-reflection-control-g2"
+    });
     candidate["even_n"] = json!(selected);
-    candidate["statement"] = json!(format!(
-        "CI725 feedback round-2 reflection diagnostic generated from round-1 residue coverage (min={min_count}, max={max_count}); numerical reference only."
-    ));
-    candidate
+    candidate["statement"] =
+        json!("Round two residue coverage diagnostic, numerical reference only.");
+    Ok(candidate)
+}
+
+#[test]
+fn observed_imbalance_changes_sampling_at_fixed_budget() {
+    let base = json!({"even_n":[10000]});
+    let report = json!({"residue_mod_6_groups":{"0":{"count":3},"2":{"count":1},"4":{"count":4}}});
+    let on = round_two(&base, Some(&report), 11000).unwrap();
+    let off = round_two(&base, None, 11000).unwrap();
+    for arm in [&on, &off] {
+        let points = arm["even_n"].as_array().unwrap();
+        assert_eq!(points.len(), 6);
+        assert!(!points.contains(&json!(10000)));
+    }
+    let count = |arm: &Value| {
+        arm["even_n"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n.as_u64().unwrap() % 6 == 2)
+            .count()
+    };
+    assert!(count(&on) > count(&off));
+    assert!(round_two(&base, None, 10002).is_err());
 }
 
 fn loop_summary(request: &LoopRequest) -> Result<Value, String> {
@@ -185,48 +214,60 @@ fn main() -> ExitCode {
         .map_err(|e| e.to_string())?;
 
         // Feedback ON: round-1 coverage imbalance generates a new probe input.
-        let feedback_candidate = feedback_candidate(&baseline_serde, &base_report, max_n);
+        let feedback_candidate = round_two(&baseline_serde, Some(&base_report), max_n)?;
+        let control = round_two(&baseline_serde, None, max_n)?;
+        let control_bytes = serde_json::to_vec_pretty(&control).map_err(|e| e.to_string())?;
+        let control_spec = load_candidate_bytes(&control_bytes).map_err(|e| e.to_string())?;
+        let control_report = lab_json_to_value(
+            &run_probe(&control_spec, max_n, DataSplit::Explore, &deadline)
+                .map_err(|e| e.to_string())?,
+        );
+        std::fs::write(out_dir.join("control_round2.input.json"), control_bytes)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(
+            out_dir.join("control_round2.report.json"),
+            serde_json::to_vec_pretty(&control_report).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         let feedback_bytes =
             serde_json::to_vec_pretty(&feedback_candidate).map_err(|e| e.to_string())?;
         std::fs::write(out_dir.join("feedback_round2.input.json"), &feedback_bytes)
             .map_err(|e| e.to_string())?;
         let feedback_spec = load_candidate_bytes(&feedback_bytes).map_err(|e| e.to_string())?;
-        let feedback_json = run_probe(
-            &feedback_spec,
-            max_n,
-            DataSplit::Explore,
-            &Deadline::from_secs(max_seconds),
-        )
-        .map_err(|e| e.to_string())?;
+        let feedback_json = run_probe(&feedback_spec, max_n, DataSplit::Explore, &deadline)
+            .map_err(|e| e.to_string())?;
         let feedback_report = lab_json_to_value(&feedback_json);
         std::fs::write(
             out_dir.join("feedback_round2.report.json"),
             serde_json::to_vec_pretty(&feedback_report).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        // Feedback OFF control: first-round baseline input unchanged (already run).
         let feedback_diff = json!({
-            "feedback_off_even_n": baseline_serde["even_n"],
+            "feedback_off_even_n": control["even_n"],
             "feedback_on_even_n": feedback_candidate["even_n"],
-            "feedback_off_groups": base_groups,
+            "feedback_off_groups": group_counts(&control_report),
             "feedback_on_groups": group_counts(&feedback_report),
-            "feedback_off_verdict": base_verdict,
+            "feedback_off_verdict": control_report["rough_control_verdict"],
             "feedback_on_verdict": feedback_report["rough_control_verdict"],
-            "feedback_off_report_sha256": base_report["report_sha256"],
+            "feedback_off_report_sha256": control_report["report_sha256"],
             "feedback_on_report_sha256": feedback_report["report_sha256"],
         });
 
-        // Existing search/gate loop: reflection_default runs 2 rounds. The
-        // first-round failure constraints trigger round-2 expansion candidates;
-        // stopping before the feedback application (rounds=1) is the
-        // feedback-off ablation.
         let request_on = LoopRequest::reflection_default();
-        let mut request_off = LoopRequest::reflection_default();
-        request_off.rounds = 1;
+        let mut request_off = request_on.clone();
+        request_off.feedback_enabled = false;
         let loop_on = loop_summary(&request_on)?;
         let loop_off = loop_summary(&request_off)?;
         let loop_on_rounds = loop_on["rounds"].as_array().cloned().unwrap_or_default();
         let loop_off_rounds = loop_off["rounds"].as_array().cloned().unwrap_or_default();
+        let candidates = |rounds: &[Value]| {
+            rounds
+                .iter()
+                .flat_map(|r| r["new_items_evaluated"].as_array().into_iter().flatten())
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let sets_differ = candidates(&loop_on_rounds) != candidates(&loop_off_rounds);
         let loop_diff = json!({
             "feedback_on_final_status": loop_on["final_status"],
             "feedback_off_final_status": loop_off["final_status"],
@@ -236,7 +277,7 @@ fn main() -> ExitCode {
             "feedback_on_round2_new_items": loop_on_rounds.get(1).map(|r| r["new_items_evaluated"].clone()),
             "feedback_off_round1_gate": loop_off_rounds.first().map(|r| r["gate"].clone()),
             "feedback_on_round2_gate": loop_on_rounds.get(1).map(|r| r["gate"].clone()),
-            "candidate_sets_differ": loop_on_rounds.get(1).and_then(|r| r["new_items_evaluated"].as_array()).map(|a| !a.is_empty()).unwrap_or(false),
+            "candidate_sets_differ": sets_differ,
             "deterministic_replay_equal": loop_summary(&LoopRequest::reflection_default())? == loop_on,
             "loop_on": loop_on,
             "loop_off": loop_off,
@@ -285,7 +326,7 @@ fn main() -> ExitCode {
             "ablation_summary": {
                 "feedback_off_new_items": loop_off_rounds.get(1).and_then(|r| r["new_items_evaluated"].as_array()).map(|a| a.len()).unwrap_or(0),
                 "feedback_on_new_items": loop_on_rounds.get(1).and_then(|r| r["new_items_evaluated"].as_array()).map(|a| a.len()).unwrap_or(0),
-                "candidate_sets_differ": loop_on_rounds.get(1).and_then(|r| r["new_items_evaluated"].as_array()).map(|a| !a.is_empty()).unwrap_or(false) != loop_off_rounds.get(1).and_then(|r| r["new_items_evaluated"].as_array()).map(|a| !a.is_empty()).unwrap_or(false),
+                "candidate_sets_differ": sets_differ,
                 "deterministic_replay_equal": loop_diff["deterministic_replay_equal"],
             },
             "normalized_digests": {

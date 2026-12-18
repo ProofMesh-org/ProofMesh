@@ -30,13 +30,15 @@ cargo run --offline --manifest-path rust/Cargo.toml -p pm-parity-daemon --bin cl
 
 ## 索引与判读
 
-- 批次 v1 的 `updates` 按顺序处理，省略可只查询。内置源用 `builtin` 选择，其他源提供 `source`、`revision`、`entries`。同源键取去首尾空白并转 ASCII 小写的 id，缺省回退到 qualified_name 或 decl_name。相同键最后一条完整记录生效，`withdrawn:true` 或 `deleted:true` 撤回。版本按输入顺序处理，不比较版本字符串。
+- 批次 v1 的 `updates` 按顺序处理，省略可只查询。内置源用 `builtin` 选择，其他源提供 `source`、`revision`、`entries`。同源键取去首尾空白并转 ASCII 小写的 id。缺省时依次回退到 qualified_name 或 decl_name，保留大小写并加 `Decl:` 前缀。旧索引若使用过回退键，升级后需要从原始来源重新建索引，避免沿用已覆盖的声明。相同键最后一条完整记录生效，`withdrawn:true` 或 `deleted:true` 撤回。版本按输入顺序处理，不比较版本字符串。
 - 索引把 id、文件路径和行号留在来源记录，按其余内容的 SHA-256 共享正文。撤回一份不影响其他来源。批次 `dedup_dropped_count` 等于本次重复写入数加最终共享正文的额外引用数。每个 gap 按来源和键的字典序保留首个匹配的正文，`duplicate_hits_dropped` 记录查询中省略的副本。
 - `query` 按空白分词，任一词在字段值中匹配即进入候选。目标与每条命中的 `actual_conditions`、`reason_codes` 对照。移位域和量词要求同类，无条件目标拒绝条件结果；条件目标仅接受无条件结果或假设明确且在允许集合内的条件结果。声明特征为保守启发式，假设标志优先于冲突的无条件标签。未知、猜想和障碍记录不计入 `matched_count`。所有命中仅供研究参考。
 - 破损索引统一为 `corrupt_index`，阻止建议且不写回。指定源缺失或不可用为 `unavailable`。内置快照、sample、subset 或明显截断的源优先按 `sample_corpus` 解释，增量健康更新不能解除样例标记。新源默认样例。仅对明确完整的源（state 为 complete 或 ok）报告范围内的 `genuine_zero_hit`。有候选但全部错配为 `mismatch_only`。任何状态均禁止直接导入和缺工具断言。
 - 检索 `input_sha256` 对批次原始字节摘要和可选索引文件原始字节摘要依次拼接后再哈希。内置数据随代码编译，实际来源修订和正文绑定在索引内。索引摘要排除自身，输出摘要覆盖添加四项运行元数据之前的紧凑 JSON。路径变化只影响复跑命令。
 
 ## 冻结、计量与独立复验
+
+旧版 `--baseline … --balanced …` 校准入口也使用等轮数的反馈开关。第二轮两组各取六个新偶数，每个偶数模 6 剩余类至少一个。对照组均分，反馈组按第一轮各类计数优先补足稀少的类。两组共用截止时间，样本不足时返回错误。单独输出 `control_round2.*.json` 与 `feedback_round2.*.json`。搜索提案的配置摘要编码升级为 v2，包含初始字典的表达式、种类和掩码，旧提案的配置摘要应单独比较。
 
 - 冻结清单内嵌 6 个合成偶数样本，代码和配置同时固定清单摘要。改动内容会在执行前报 `holdout_integrity_mismatch`。官方留出由独立验证者管理。此处的独立性指另起进程从指定输入重新计算，不提供人员签名或正式盲测。
 - 复用 `reflection_default`，两组固定相同的 `seed`、`rounds`、`budget` 与输入，仅显式切换 `feedback_enabled`（`false` vs `true`），确认两组完成相同轮数并按实际 `new_items_evaluated` 比较候选集合。两臂完成后才通过 Holdout 探针运行同一份冻结控制样本。消融衡量反馈造成的候选变化，不衡量候选在留出上的性能提升。数值结果仅供研究，`verified` 只确认复算一致。

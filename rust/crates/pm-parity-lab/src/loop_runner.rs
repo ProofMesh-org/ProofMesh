@@ -631,6 +631,7 @@ fn build_task_proposal(
     separator_y: &[i64],
 ) -> LabResult<Json> {
     let config = Json::object(vec![
+        ("config_schema", Json::Int(2)),
         ("target_name", Json::String(request.target_name.clone())),
         ("parity_class", Json::String(request.parity_class.clone())),
         ("shift_regime", Json::String(request.shift_regime.clone())),
@@ -670,7 +671,18 @@ fn build_task_proposal(
                 request
                     .initial_dictionary
                     .iter()
-                    .map(|term| Json::String(term.expr.clone()))
+                    .map(|term| {
+                        Json::object(vec![
+                            ("expr", Json::String(term.expr.clone())),
+                            ("kind", Json::String(term.kind.as_str().into())),
+                            (
+                                "mask",
+                                Json::Array(
+                                    term.mask.iter().map(|&v| Json::Int(i64::from(v))).collect(),
+                                ),
+                            ),
+                        ])
+                    })
                     .collect(),
             ),
         ),
@@ -1181,6 +1193,31 @@ mod tests {
         assert_eq!(report.final_status, "success");
         let again = run_loop(&request).unwrap();
         assert_eq!(report.to_json(), again.to_json());
+    }
+
+    #[test]
+    fn dictionary_identity_includes_kind_and_mask() {
+        let digest = |req: &LoopRequest| {
+            run_loop(req)
+                .unwrap()
+                .final_task_proposal
+                .unwrap()
+                .get("config_sha256")
+                .unwrap()
+                .clone()
+        };
+        let mut req = LoopRequest::success_default();
+        let original = digest(&req);
+        req.initial_dictionary[0].mask[0] ^= 1;
+        assert_ne!(original, digest(&req));
+        req.initial_dictionary[0].mask[0] ^= 1;
+        let term = &mut req.initial_dictionary[0];
+        term.kind = if term.kind == TermKind::Short {
+            TermKind::I
+        } else {
+            TermKind::Short
+        };
+        assert_ne!(original, digest(&req));
     }
 
     #[test]
