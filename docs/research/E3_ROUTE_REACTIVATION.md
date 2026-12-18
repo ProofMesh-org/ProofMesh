@@ -54,6 +54,12 @@ E4 当前保存的是 `closeout_retrieval::batch::Index::snapshot()` 形态的�
 
 适配器只处理 `kind="kit"` 且有 `import` 的条目，其他来源/条目保留在 E4 索引中但不进入 E3 规则。`contracts/e3/e4-reactivation-contract.json` 是该契约的可复跑夹具：它用 E4 快照相同时的 `sources`/`entries`/`fingerprint`/`provenance`/`contents` 字段表示一次工具更新和随后撤回，并用同名 `route_id` 跨项目/任务/目标版本的路线验证不会折叠。测试直接调用上面的适配器、`reactivation_suggestion` 和 `ReactivationStore`。
 
+### 跨来源版本复查
+
+消费方保留连续的 E4 快照时，调用 `toolkit_changes_from_e4_snapshot_history`，按从旧到新的顺序传入旧快照，最后一份是本次变更前的快照。目录在 v1、v2 中都包含同一条目，而 v3 撤回它时，适配器分别生成匹配 v1 和 v2 的事件。条目曾发生变更或消失时，向前追溯在该处停止。重复快照不会生成重复事件。
+
+只有单份旧快照时，`toolkit_changes_from_e4_snapshots` 保留两份快照的用法，覆盖范围限于已知的旧版本。生产消费方需要保留连续快照才能覆盖更早固定的路线。
+
 ## 交给 E1 或后续消费方的形态
 
 这两段目前不假设 E1 已有可调用的收件箱写入 API。消费方可直接使用 `Vec<ReactivationSuggestion>` 的 JSON 表示（`serde` 已实现）：

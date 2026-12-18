@@ -185,7 +185,7 @@ fn suggestion_id(event_id: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct E4KitEntry {
     fingerprint: String,
     entry_id: String,
@@ -311,9 +311,24 @@ pub fn toolkit_changes_from_e4_snapshots(
     next: &Value,
     source_name: &str,
 ) -> Result<Vec<ToolkitChangeEvent>, String> {
+    toolkit_changes_from_e4_snapshot_history(&[previous], next, source_name)
+}
+
+/// Project the latest transition, also covering routes pinned to earlier
+/// source revisions that contain the same entry. Supply the retained snapshots
+/// oldest first, ending immediately before `next`. A changed or missing entry
+/// ends the contiguous history for that entry.
+pub fn toolkit_changes_from_e4_snapshot_history(
+    history: &[&Value],
+    next: &Value,
+    source_name: &str,
+) -> Result<Vec<ToolkitChangeEvent>, String> {
     if !nonempty(source_name) {
         return Err("source name is required".into());
     }
+    let Some((&previous, earlier)) = history.split_last() else {
+        return Ok(Vec::new());
+    };
     let Some(previous_source) = e4_source(previous, source_name)? else {
         return Ok(Vec::new());
     };
@@ -337,30 +352,33 @@ pub fn toolkit_changes_from_e4_snapshots(
     for key in keys {
         let previous_entry = e4_kit_entry(previous, previous_source, &key)?;
         let next_entry = e4_kit_entry(next, next_source, &key)?;
-        match (previous_entry, next_entry) {
+        let (old, new_fingerprint, event) = match (previous_entry, next_entry) {
             (Some(old), None) => {
                 let event_id =
                     e4_event_id(source_name, from_revision, None, &old, None, "retracted");
-                events.push(ToolkitChangeEvent {
+                let event = ToolkitChangeEvent {
                     event_id,
-                    entry_id: old.entry_id,
-                    module: old.module,
+                    entry_id: old.entry_id.clone(),
+                    module: old.module.clone(),
                     change: ToolkitChangeKind::Retracted,
                     from_revision: from_revision.to_owned(),
                     to_revision: None,
                     affected_scopes: old
                         .scopes
-                        .into_iter()
+                        .iter()
+                        .cloned()
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect(),
                     changed_declarations: old
                         .symbols
-                        .into_iter()
+                        .iter()
+                        .cloned()
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect(),
-                });
+                };
+                (old, None, event)
             }
             (Some(old), Some(new)) if old.fingerprint != new.fingerprint => {
                 if from_revision == to_revision {
@@ -380,14 +398,14 @@ pub fn toolkit_changes_from_e4_snapshots(
                 let module_wide = old.module != new.module
                     || old.preconditions != new.preconditions
                     || sorted_unique(&old.scopes) != sorted_unique(&new.scopes);
-                let mut scopes = old.scopes.into_iter().collect::<BTreeSet<_>>();
+                let mut scopes = old.scopes.iter().cloned().collect::<BTreeSet<_>>();
                 scopes.extend(new.scopes);
-                let old_symbols = old.symbols.into_iter().collect::<BTreeSet<_>>();
+                let old_symbols = old.symbols.iter().cloned().collect::<BTreeSet<_>>();
                 let new_symbols = new.symbols.into_iter().collect::<BTreeSet<_>>();
-                events.push(ToolkitChangeEvent {
+                let event = ToolkitChangeEvent {
                     event_id,
-                    entry_id: old.entry_id,
-                    module: old.module,
+                    entry_id: old.entry_id.clone(),
+                    module: old.module.clone(),
                     change: ToolkitChangeKind::Updated,
                     from_revision: from_revision.to_owned(),
                     to_revision: Some(to_revision.to_owned()),
@@ -400,10 +418,46 @@ pub fn toolkit_changes_from_e4_snapshots(
                             .cloned()
                             .collect()
                     },
-                });
+                };
+                (old, Some(new.fingerprint), event)
             }
-            _ => {}
+            _ => continue,
+        };
+        let mut seen = BTreeSet::from([from_revision]);
+        for &snapshot in earlier.iter().rev() {
+            let Some(source) = e4_source(snapshot, source_name)? else {
+                break;
+            };
+            if e4_kit_entry(snapshot, source, &key)?.as_ref() != Some(&old) {
+                break;
+            }
+            let revision = source
+                .get("revision")
+                .and_then(Value::as_str)
+                .filter(|value| nonempty(value))
+                .ok_or_else(|| "E4 historical source revision is missing".to_string())?;
+            if event.to_revision.as_deref() == Some(revision) {
+                return Err("E4 history contains the update destination revision".into());
+            }
+            if seen.insert(revision) {
+                let mut earlier_event = event.clone();
+                earlier_event.event_id = e4_event_id(
+                    source_name,
+                    revision,
+                    event.to_revision.as_deref(),
+                    &old,
+                    new_fingerprint.as_deref(),
+                    if new_fingerprint.is_some() {
+                        "updated"
+                    } else {
+                        "retracted"
+                    },
+                );
+                earlier_event.from_revision = revision.to_owned();
+                events.push(earlier_event);
+            }
         }
+        events.push(event);
     }
     Ok(events)
 }
