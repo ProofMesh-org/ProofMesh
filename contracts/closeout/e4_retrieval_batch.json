@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "updates": [
+    {
+      "source": "main_site",
+      "builtin": "main_site"
+    },
+    {
+      "source": "proofmesh",
+      "builtin": "proofmesh"
+    },
+    {
+      "source": "toolkit",
+      "builtin": "toolkit"
+    },
+    {
+      "source": "toy",
+      "state": "complete",
+      "revision": "v1",
+      "entries": [
+        {
+          "id": "fixed",
+          "title": "synthetic reflection fixed",
+          "shift_regime": "fixed_shift",
+          "quantifier_mode": "pointwise",
+          "proof_strength": "proven_unconditional"
+        },
+        {
+          "id": "mean",
+          "title": "synthetic reflection mean",
+          "shift_regime": "all_even_n",
+          "quantifier_mode": "average",
+          "proof_strength": "proven_unconditional"
+        },
+        {
+          "id": "grh",
+          "title": "synthetic reflection grh",
+          "shift_regime": "all_even_n",
+          "quantifier_mode": "pointwise",
+          "proof_strength": "proven_unconditional",
+          "assumes_grh": true
+        },
+        {
+          "id": "old",
+          "title": "synthetic reflection old",
+          "shift_regime": "all_even_n",
+          "quantifier_mode": "pointwise",
+          "proof_strength": "proven_unconditional"
+        }
+      ]
+    },
+    {
+      "source": "toy",
+      "revision": "v2",
+      "entries": [
+        {
+          "id": "old",
+          "title": "synthetic reflection old",
+          "shift_regime": "all_even_n",
+          "quantifier_mode": "pointwise",
+          "proof_strength": "proven_unconditional",
+          "deleted": true
+        },
+        {
+          "id": "fixed",
+          "title": "synthetic reflection fixed",
+          "shift_regime": "fixed_shift",
+          "quantifier_mode": "pointwise",
+          "proof_strength": "proven_unconditional"
+        },
+        {
+          "id": "exact",
+          "title": "synthetic reflection exact",
+          "shift_regime": "all_even_n",
+          "quantifier_mode": "pointwise",
+          "proof_strength": "proven_unconditional"
+        },
+        {
+          "id": "exact",
+          "title": "synthetic reflection exact",
+          "shift_regime": "all_even_n",
+          "quantifier_mode": "pointwise",
+          "proof_strength": "proven_unconditional"
+        }
+      ]
+    }
+  ],
+  "gaps": [
+    {
+      "gap_id": "conditions",
+      "query": "synthetic",
+      "sources": [
+        "toy"
+      ],
+      "target_conditions": {
+        "shift_regime": "all_even_n",
+        "quantifier_mode": "pointwise",
+        "proof_strength": "proven_unconditional",
+        "allowed_assumptions": []
+      }
+    },
+    {
+      "gap_id": "catalog",
+      "query": "reflected Vaughan",
+      "sources": [
+        "proofmesh",
+        "toolkit",
+        "main_site"
+      ],
+      "target_conditions": {
+        "shift_regime": "all_even_n",
+        "quantifier_mode": "pointwise",
+        "proof_strength": "proven_unconditional",
+        "allowed_assumptions": []
+      }
+    },
+    {
+      "gap_id": "subset",
+      "query": "absent_xyz",
+      "sources": [
+        "toolkit"
+      ],
+      "target_conditions": {
+        "shift_regime": "all_even_n",
+        "quantifier_mode": "pointwise",
+        "proof_strength": "proven_unconditional",
+        "allowed_assumptions": []
+      }
+    },
+    {
+      "gap_id": "offline",
+      "query": "absent_xyz",
+      "sources": [
+        "missing"
+      ],
+      "target_conditions": {
+        "shift_regime": "all_even_n",
+        "quantifier_mode": "pointwise",
+        "proof_strength": "proven_unconditional",
+        "allowed_assumptions": []
+      }
+    },
+    {
+      "gap_id": "scoped",
+      "query": "absent_xyz",
+      "sources": [
+        "toy"
+      ],
+      "target_conditions": {
+        "shift_regime": "all_even_n",
+        "quantifier_mode": "pointwise",
+        "proof_strength": "proven_unconditional",
+        "allowed_assumptions": []
+      }
+    }
+  ]
+}

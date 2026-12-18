@@ -1,6 +1,8 @@
 //! Small fixed real-source snapshots and a shared retrieval receipt for A3.
 //! Every hit is a research reference; no entry can be direct-imported here.
 
+pub mod batch;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;

@@ -45,7 +45,7 @@ fn args() -> Result<(PathBuf, PathBuf, PathBuf, u32, u64), String> {
                 max_seconds = value()?.parse().map_err(|_| "--max-seconds integer")?
             }
             "-h" | "--help" => {
-                println!("usage: closeout-probe --baseline baseline.json --balanced balanced.json --out-dir DIR [--max-n 1000000] [--max-seconds 180]");
+                println!("usage: closeout-probe --baseline baseline.json --balanced balanced.json --out-dir DIR [--max-n 1000000] [--max-seconds 180]\n       closeout-probe --config FILE --holdout FILE (--archive-dir DIR [--cancel-file FILE] | --verify-archive DIR) [--code-sha SHA]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
@@ -120,6 +120,27 @@ fn loop_summary(request: &LoopRequest) -> Result<Value, String> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().any(|s| {
+        matches!(
+            s.as_str(),
+            "--config" | "--verify-archive" | "--archive-dir"
+        )
+    }) {
+        return match e4() {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                if v["stop_reason"] == "completed" || v["reverification_verdict"] == "verified" {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("closeout-probe: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let result = (|| -> Result<Value, String> {
         let (baseline_path, balanced_path, out_dir, max_n, max_seconds) = args()?;
         std::fs::create_dir_all(&out_dir).map_err(|e| format!("out dir: {e}"))?;
@@ -304,5 +325,56 @@ fn main() -> ExitCode {
             eprintln!("closeout-probe: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn e4() -> Result<Value, Box<dyn std::error::Error>> {
+    use pm_parity_daemon::closeout_eval::{archive, verify};
+    let mut flags = BTreeMap::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        if !matches!(
+            flag.as_str(),
+            "--config"
+                | "--holdout"
+                | "--archive-dir"
+                | "--verify-archive"
+                | "--cancel-file"
+                | "--code-sha"
+        ) || flags
+            .insert(flag, args.next().ok_or("missing value")?)
+            .is_some()
+        {
+            return Err("unknown or repeated option".into());
+        }
+    }
+    let config = Path::new(flags.get("--config").ok_or("--config required")?);
+    let holdout = Path::new(flags.get("--holdout").ok_or("--holdout required")?);
+    let code = match flags.get("--code-sha") {
+        Some(v) => v.clone(),
+        None => String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .output()?
+                .stdout,
+        )?
+        .trim()
+        .to_owned(),
+    };
+    if code.len() != 40 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("full code SHA required".into());
+    }
+    match (flags.get("--archive-dir"), flags.get("--verify-archive")) {
+        (Some(dir), None) => archive(
+            Path::new(dir),
+            config,
+            holdout,
+            &code,
+            flags.get("--cancel-file").map(Path::new),
+        ),
+        (None, Some(dir)) if !flags.contains_key("--cancel-file") => {
+            verify(Path::new(dir), config, holdout, &code)
+        }
+        _ => Err("choose --archive-dir DIR [--cancel-file FILE] or --verify-archive DIR".into()),
     }
 }

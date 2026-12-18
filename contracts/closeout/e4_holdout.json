@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "split": "synthetic_holdout",
+  "official_holdout_managed_by": "independent_verifier",
+  "sample": {
+    "schema_version": 2,
+    "id": "e4-frozen-reflection",
+    "statement": "Synthetic finite reflection diagnostic for offline replay.",
+    "mode": "probe",
+    "even_n": [
+      20100,
+      20102,
+      20104,
+      20106,
+      20108,
+      20110
+    ],
+    "roughness_exp": [
+      0.15,
+      0.25
+    ],
+    "target_task": "toy-reflection",
+    "target_node": "toy-control",
+    "node_version": 1,
+    "deduction": "Finite numerical diagnostic only.",
+    "required_saving": "No analytic bound claimed.",
+    "missing_inputs": [
+      "Uniform estimate"
+    ],
+    "proof_status": "numerical",
+    "probe_type": "reflection_mobius",
+    "material_class": "research_reference",
+    "direct_import": false
+  },
+  "sample_sha256": "329849a4a863749a1e6fd59a5c490405bd4748ea8bcca6f2a44ad351bb1fb6a0",
+  "material_class": "research_reference",
+  "direct_import": false
+}
