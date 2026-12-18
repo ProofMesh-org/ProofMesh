@@ -1,10 +1,11 @@
 //! #642: patrol queue/digest/review/run slice — urgency ordering, digest
 //! discipline (pending only, no repeat reminders), review marking and run
-//! dedupe, exercised through `PatrolService` over `MockPatrolRepo`.
+//! dedupe, exercised through `PatrolService` over PostgreSQL 16.
 
-use std::sync::Arc;
+#[path = "common/pg.rs"]
+mod pg;
 
-use pm_data::{MockPatrolRepo, PatrolRepository};
+use pg::PgTestDb;
 use pm_domain::patrol::{
     PatrolCandidateRecord, PatrolReviewState, PatrolSnapshotInput, PatrolStatusChange,
     PatrolTaskRow,
@@ -57,8 +58,8 @@ fn record(
     }
 }
 
-async fn seed(repo: &MockPatrolRepo, records: Vec<PatrolCandidateRecord>) {
-    repo.upsert_patrol_batch(&records, 0.0).await.unwrap();
+async fn seed(db: &PgTestDb, records: Vec<PatrolCandidateRecord>) {
+    db.insert_patrol_candidates(records).await;
 }
 
 fn task_ids(payload: &serde_json::Value) -> Vec<String> {
@@ -72,9 +73,11 @@ fn task_ids(payload: &serde_json::Value) -> Vec<String> {
 
 #[tokio::test]
 async fn queue_orders_by_status_class_then_pending_then_recency() {
-    let repo = MockPatrolRepo::new();
+    let Some(db) = PgTestDb::open("pq_order").await else {
+        return;
+    };
     seed(
-        &repo,
+        &db,
         vec![
             record(
                 "t-gp-old",
@@ -142,7 +145,7 @@ async fn queue_orders_by_status_class_then_pending_then_recency() {
         ],
     )
     .await;
-    let svc = PatrolService::new(Arc::new(repo));
+    let svc = PatrolService::new(db.repo.clone());
 
     // Status class weight first, pending before reviewed-in-place, then
     // last_seen_at descending, then task id ascending.
@@ -182,6 +185,7 @@ async fn queue_orders_by_status_class_then_pending_then_recency() {
         .await
         .unwrap();
     assert_eq!(task_ids(&payload), ["t-m-a", "t-m-b"]);
+    db.finish().await;
 }
 
 #[tokio::test]
@@ -198,9 +202,11 @@ async fn queue_query_rejects_invalid_values() {
 
 #[tokio::test]
 async fn digest_alerts_only_pending_and_counts_all_states() {
-    let repo = MockPatrolRepo::new();
+    let Some(db) = PgTestDb::open("pq_digest").await else {
+        return;
+    };
     seed(
-        &repo,
+        &db,
         vec![
             record(
                 "t-pending",
@@ -251,7 +257,7 @@ async fn digest_alerts_only_pending_and_counts_all_states() {
         ],
     )
     .await;
-    let svc = PatrolService::new(Arc::new(repo));
+    let svc = PatrolService::new(db.repo.clone());
     let digest = svc.patrol_digest(&auth()).await.unwrap();
     assert_eq!(task_ids(&digest["alerts"]), ["t-pending"]);
     assert_eq!(digest["counts"]["pending"], 1);
@@ -264,13 +270,16 @@ async fn digest_alerts_only_pending_and_counts_all_states() {
     let first = &digest["alerts"][0];
     assert!(first.get("member_id").is_none());
     assert!(first.get("author").is_none());
+    db.finish().await;
 }
 
 #[tokio::test]
 async fn digest_skips_repeat_verification_without_upgrade() {
-    let repo = MockPatrolRepo::new();
+    let Some(db) = PgTestDb::open("pq_repeat").await else {
+        return;
+    };
     seed(
-        &repo,
+        &db,
         vec![
             // Low-impact class seen 3x with no status change: the no-repeat
             // reminder rule applies here (issue #642 item 5).
@@ -318,7 +327,7 @@ async fn digest_skips_repeat_verification_without_upgrade() {
         ],
     )
     .await;
-    let svc = PatrolService::new(Arc::new(repo));
+    let svc = PatrolService::new(db.repo.clone());
     let digest = svc.patrol_digest(&auth()).await.unwrap();
     assert_eq!(
         task_ids(&digest["alerts"]),
@@ -329,13 +338,16 @@ async fn digest_skips_repeat_verification_without_upgrade() {
     assert_eq!(upgrades[0]["task_id"], "t-upgraded");
     assert_eq!(upgrades[0]["from"], "preflight_passed");
     assert_eq!(upgrades[0]["to"], "merged");
+    db.finish().await;
 }
 
 #[tokio::test]
 async fn marking_reviewed_removes_candidate_from_digest_alerts() {
-    let repo = Arc::new(MockPatrolRepo::new());
+    let Some(db) = PgTestDb::open("pq_mark").await else {
+        return;
+    };
     seed(
-        &repo,
+        &db,
         vec![record(
             "t-one",
             "",
@@ -347,7 +359,7 @@ async fn marking_reviewed_removes_candidate_from_digest_alerts() {
         )],
     )
     .await;
-    let svc = PatrolService::new(repo.clone());
+    let svc = PatrolService::new(db.repo.clone());
     let digest = svc.patrol_digest(&auth()).await.unwrap();
     assert_eq!(task_ids(&digest["alerts"]), ["t-one"]);
 
@@ -371,15 +383,19 @@ async fn marking_reviewed_removes_candidate_from_digest_alerts() {
     assert_eq!(digest["alerts"].as_array().unwrap().len(), 0);
     assert_eq!(digest["counts"]["pending"], 0);
     assert_eq!(digest["counts"]["reviewed"], 1);
-    let stored = repo.get("t-one", "").unwrap();
+    let stored = db.patrol_get("t-one", "").await.unwrap();
     assert_eq!(stored.review_state, PatrolReviewState::Reviewed);
     assert_eq!(stored.review_note, "already covered");
     assert_eq!(stored.reviewed_at, Some(50.0));
+    db.finish().await;
 }
 
 #[tokio::test]
 async fn review_of_missing_candidate_is_not_found() {
-    let svc = PatrolService::new(Arc::new(MockPatrolRepo::new()));
+    let Some(db) = PgTestDb::open("pq_missing").await else {
+        return;
+    };
+    let svc = PatrolService::new(db.repo.clone());
     let error = svc
         .patrol_review(
             &PatrolReviewInput {
@@ -393,11 +409,15 @@ async fn review_of_missing_candidate_is_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(error, DomainError::NotFound(_)));
+    db.finish().await;
 }
 
 #[tokio::test]
 async fn patrol_run_dedupes_on_rerun() {
-    let repo = MockPatrolRepo::with_snapshot(PatrolSnapshotInput {
+    let Some(db) = PgTestDb::open("pq_rerun").await else {
+        return;
+    };
+    db.seed_patrol_snapshot(PatrolSnapshotInput {
         tasks: vec![PatrolTaskRow {
             task_id: "L-merged".to_string(),
             frozen_statement: "stmt-L-merged".to_string(),
@@ -406,8 +426,9 @@ async fn patrol_run_dedupes_on_rerun() {
             merge_version: None,
         }],
         nodes: Vec::new(),
-    });
-    let svc = PatrolService::new(Arc::new(repo.clone()));
+    })
+    .await;
+    let svc = PatrolService::new(db.repo.clone());
 
     let first = svc.patrol_run(100.0).await.unwrap();
     assert_eq!(first["total"], 1);
@@ -420,10 +441,11 @@ async fn patrol_run_dedupes_on_rerun() {
     assert_eq!(second["total"], 1);
     assert_eq!(second["new_candidates"].as_array().unwrap().len(), 0);
     assert_eq!(second["reappeared"], 1);
-    assert_eq!(repo.len(), 1);
-    let stored = repo.get("L-merged", "").unwrap();
+    assert_eq!(db.patrol_len().await, 1);
+    let stored = db.patrol_get("L-merged", "").await.unwrap();
     assert_eq!(stored.seen_count, 2);
     assert_eq!(stored.last_seen_at, 200.0);
+    db.finish().await;
 }
 
 #[tokio::test]
@@ -445,9 +467,11 @@ async fn queue_limit_is_capped_and_shape_carries_no_raw_source() {
         200
     );
 
-    let repo = MockPatrolRepo::new();
+    let Some(db) = PgTestDb::open("pq_limit").await else {
+        return;
+    };
     seed(
-        &repo,
+        &db,
         vec![record(
             "t-shape",
             "",
@@ -459,7 +483,7 @@ async fn queue_limit_is_capped_and_shape_carries_no_raw_source() {
         )],
     )
     .await;
-    let svc = PatrolService::new(Arc::new(repo));
+    let svc = PatrolService::new(db.repo.clone());
     let queue = svc
         .patrol_queue(&auth(), &PatrolQueueQuery::parse(None, None, None).unwrap())
         .await
@@ -467,4 +491,5 @@ async fn queue_limit_is_capped_and_shape_carries_no_raw_source() {
     let first = &queue[0];
     assert_eq!(first["has_merged_source"], serde_json::Value::Bool(false));
     assert!(first.get("merged_source").is_none());
+    db.finish().await;
 }

@@ -1956,7 +1956,7 @@ mod tests {
             worker_feed: WorkerFeed::Empty,
             closeout: None,
         });
-        AppState::new(service)
+        AppState::new(service).with_oauth(Arc::new(OAuthManager::in_memory()))
     }
 
     fn state_with(routes: &[RouteGroup]) -> AppState {

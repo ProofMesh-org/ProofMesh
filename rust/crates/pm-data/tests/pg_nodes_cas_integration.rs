@@ -2238,44 +2238,6 @@ async fn check_shared_leaf_claims(repo: &impl NodeWriteRepository) {
 }
 
 #[tokio::test]
-async fn mock_claims_follow_shared_edges() {
-    use pm_data::{
-        mock::{MockProofNode, MockProofTask},
-        MockNodeWriteRepo,
-    };
-    let repo = MockNodeWriteRepo::new();
-    repo.seed(|s| {
-        s.tasks.insert(
-            "shared".into(),
-            MockProofTask {
-                task_id: "shared".into(),
-                ..Default::default()
-            },
-        );
-        for (index, id) in ["parent", "child", "pruned-parent", "pruned"]
-            .into_iter()
-            .enumerate()
-        {
-            s.nodes.insert(
-                id.into(),
-                MockProofNode {
-                    node_id: id.into(),
-                    task_id: "shared".into(),
-                    seq: index as i64,
-                    status: if id == "pruned" { "PRUNED" } else { "OPEN" }.into(),
-                    ..Default::default()
-                },
-            );
-        }
-        s.shared_edges
-            .insert(("shared".into(), "parent".into(), "child".into()));
-        s.shared_edges
-            .insert(("shared".into(), "pruned-parent".into(), "pruned".into()));
-    });
-    check_shared_leaf_claims(&repo).await;
-}
-
-#[tokio::test]
 async fn postgres_claims_follow_shared_edges() {
     let Some(dsn) = test_dsn() else {
         return;

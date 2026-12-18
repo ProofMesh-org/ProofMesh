@@ -17,6 +17,7 @@ mod telemetry;
 mod verifier_jobs;
 mod verifier_workers;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) use account::binding_roles;
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
@@ -43,6 +44,7 @@ pub use verifier_workers::{
     VerificationJobContext, VerifierWorkerRepository,
 };
 
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) use nodes::{
     is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
     is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,

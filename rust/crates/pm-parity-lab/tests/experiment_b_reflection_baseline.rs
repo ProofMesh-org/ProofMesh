@@ -180,8 +180,8 @@ fn scale_summary(scale: &str, rows: &[&Json]) -> Json {
 }
 
 fn build_baseline() -> Json {
-    let candidate_text = read_repo_file("../../../docs/research/reflection_mobius.v02.json");
-    let report_text = read_repo_file("../../../docs/research/reflection_mobius.v02.report.json");
+    let candidate_text = read_repo_file("tests/fixtures/reflection_mobius.v02.json");
+    let report_text = read_repo_file("tests/fixtures/reflection_mobius.v02.report.json");
     let candidate = Json::parse(&candidate_text).expect("candidate JSON");
     let report = Json::parse(&report_text).expect("report JSON");
     assert_eq!(

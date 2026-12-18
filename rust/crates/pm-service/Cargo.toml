@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+test-utils = ["pm-data/test-utils"]
+
 [dependencies]
 async-trait.workspace = true
 base64 = "0.22"
@@ -24,7 +27,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 flate2 = "1"
+pm-data = { workspace = true, features = ["test-utils"] }
 sqlx.workspace = true
 tokio.workspace = true
 pm-worker = { path = "../pm-worker" }
-pm-parity-lab = { path = "../pm-parity-lab" }

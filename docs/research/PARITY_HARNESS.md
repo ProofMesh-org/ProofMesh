@@ -21,7 +21,7 @@ Run one schema-2 probe configuration:
 
 ```sh
 cargo run --manifest-path rust/Cargo.toml -p pm-parity-lab -- \
-  docs/research/reflection_mobius.v02.json --out parity-report.json \
+  rust/crates/pm-parity-lab/tests/fixtures/reflection_mobius.v02.json --out parity-report.json \
   --timeout-secs 120 --max-n 10000000
 ```
 
@@ -29,14 +29,14 @@ Run the three checked-in probe baselines as a deterministic batch:
 
 ```sh
 cargo run --manifest-path rust/Cargo.toml -p pm-parity-lab -- \
-  --batch-dir docs/research --out-dir parity-out --timeout-secs 120 --max-n 10000000
+  --batch-dir rust/crates/pm-parity-lab/tests/fixtures --out-dir parity-out --timeout-secs 120 --max-n 10000000
 ```
 
 Export a pinned Host-searchable toolkit catalog across valid batch candidates:
 
 ```sh
 cargo run --manifest-path rust/Cargo.toml -p pm-parity-lab -- \
-  --batch-dir docs/research --out-dir parity-out \
+  --batch-dir rust/crates/pm-parity-lab/tests/fixtures --out-dir parity-out \
   --catalog-out parity-catalog.json --revision <40-hex-sha> \
   --lean-toolchain leanprover/lean4:v4.36.0 --max-n 10000000
 ```
@@ -58,7 +58,7 @@ digest is not frozen is rejected before execution.
 
 ## Probe contract
 
-The three schema-2 probe configurations live beside this document:
+The three schema-2 probe configurations live in `rust/crates/pm-parity-lab/tests/fixtures/`:
 `reflection_mobius.v02.json`, `bilinear_type2.v02.json`, and
 `short_interval_entropy.v02.json` (historical schema-1
 `prime_liouville_shift.json` is retained only as a legacy fixture and is no

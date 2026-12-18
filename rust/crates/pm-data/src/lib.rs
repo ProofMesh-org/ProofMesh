@@ -13,6 +13,7 @@ pub mod goldbach_receipt;
 pub mod goldbach_sync;
 pub(crate) mod inventory;
 pub mod migrate;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod mock;
 pub mod notify;
 pub mod oauth;
@@ -26,9 +27,9 @@ pub use migrate::{
     apply_schema_migrations, embedded_schema_bundle, ensure_migration_schema, load_schema_bundle,
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
+#[cfg(any(test, feature = "test-utils"))]
 pub use mock::{
-    MockAccountRepo, MockNodeWriteRepo, MockPatrolRepo, MockPatrolState, MockPlannerRepo,
-    MockQueueRepo, MockRepo, MockResearchCloseoutRepo, MockVerifierRepo,
+    MockAccountRepo, MockNodeWriteRepo, MockPlannerRepo, MockQueueRepo, MockRepo, MockVerifierRepo,
 };
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
 pub use oauth::*;
@@ -72,18 +73,21 @@ impl SystemRepository for UnwiredRepository {
     }
 }
 
-/// In-memory repository for fast unit tests in `pm-service` and `pm-router`.
+/// In-memory repository for fast unit tests in `pm-service` and `pm-host`.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone)]
 pub struct MockSystemRepository {
     info: RuntimeInfo,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl MockSystemRepository {
     pub fn new(info: RuntimeInfo) -> Self {
         Self { info }
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl SystemRepository for MockSystemRepository {
     fn is_wired(&self) -> bool {
         true
@@ -97,7 +101,7 @@ impl SystemRepository for MockSystemRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_domain::{DomainError, RuntimeEndpoints, HOST_VERSION, SERVICE_NAME};
+    use pm_domain::DomainError;
 
     #[test]
     fn unwired_repository_reports_unavailable() {
@@ -109,24 +113,5 @@ mod tests {
             err.into_domain(),
             DomainError::ServiceUnavailable(_)
         ));
-    }
-
-    #[test]
-    fn mock_repository_returns_configured_runtime() {
-        let info = RuntimeInfo {
-            service: SERVICE_NAME.to_string(),
-            version: HOST_VERSION.to_string(),
-            api_mode: "headless".to_string(),
-            database_backend: "postgresql".to_string(),
-            backend: "lean".to_string(),
-            verifier_mode: "remote".to_string(),
-            public_dashboard: true,
-            auth_required: true,
-            github_login: false,
-            endpoints: RuntimeEndpoints::default(),
-        };
-        let repo = MockSystemRepository::new(info.clone());
-        assert!(repo.is_wired());
-        assert_eq!(repo.runtime_info().expect("mock runtime"), info);
     }
 }

@@ -2,7 +2,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Row};
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "test-utils"))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::{Arc, Mutex};
 
 use crate::{DataError, PgPoolHandle};
@@ -76,21 +79,83 @@ pub trait OAuthRepository: Send + Sync {
     async fn list_member(&self, member: &str) -> Result<Vec<OAuthGrantRecord>, DataError>;
     async fn revoke_member_grant(&self, member: &str, id: &str) -> Result<bool, DataError>;
 }
+/// Fail-closed placeholder used when PostgreSQL OAuth persistence is not wired.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnwiredOAuthRepository;
+
+impl UnwiredOAuthRepository {
+    fn unavailable() -> DataError {
+        DataError::Unavailable("PostgreSQL OAuth repository not wired".to_string())
+    }
+}
+
+#[async_trait]
+impl OAuthRepository for UnwiredOAuthRepository {
+    async fn register(&self, _: OAuthClientRecord, _: f64) -> Result<(), DataError> {
+        Err(Self::unavailable())
+    }
+    async fn client(&self, _: &str) -> Result<Option<OAuthClientRecord>, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn issue_code(&self, _: String, _: OAuthCodeRecord) -> Result<(), DataError> {
+        Err(Self::unavailable())
+    }
+    async fn exchange_code(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: f64,
+        _: OAuthTokenRecord,
+        _: OAuthTokenRecord,
+    ) -> Result<bool, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn refresh(
+        &self,
+        _: &str,
+        _: &str,
+        _: f64,
+        _: OAuthTokenRecord,
+        _: OAuthTokenRecord,
+    ) -> Result<bool, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn resolve(&self, _: &str, _: f64) -> Result<Option<OAuthTokenRecord>, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn revoke(&self, _: &str) -> Result<(), DataError> {
+        Err(Self::unavailable())
+    }
+    async fn list_member(&self, _: &str) -> Result<Vec<OAuthGrantRecord>, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn revoke_member_grant(&self, _: &str, _: &str) -> Result<bool, DataError> {
+        Err(Self::unavailable())
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default, Clone)]
 pub struct MockOAuthRepository {
     state: Arc<Mutex<MockState>>,
 }
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct MockState {
     clients: BTreeMap<String, OAuthClientRecord>,
     codes: BTreeMap<String, OAuthCodeRecord>,
     tokens: BTreeMap<String, OAuthTokenRecord>,
 }
+#[cfg(any(test, feature = "test-utils"))]
 impl MockOAuthRepository {
     pub fn new() -> Self {
         Self::default()
     }
 }
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl OAuthRepository for MockOAuthRepository {
     async fn register(&self, c: OAuthClientRecord, _: f64) -> Result<(), DataError> {

@@ -26,6 +26,7 @@ mod decomposition;
 mod overview;
 mod verification;
 
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) use verification::{
     is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
     is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,

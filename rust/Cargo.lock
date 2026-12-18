@@ -1328,7 +1328,6 @@ dependencies = [
  "pm-barrier-ledger",
  "pm-data",
  "pm-domain",
- "pm-parity-lab",
  "pm-success-miner",
  "pm-worker",
  "regex-automata",

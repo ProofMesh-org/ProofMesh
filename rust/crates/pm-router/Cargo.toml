@@ -19,4 +19,5 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+pm-service = { workspace = true, features = ["test-utils"] }
 tower.workspace = true

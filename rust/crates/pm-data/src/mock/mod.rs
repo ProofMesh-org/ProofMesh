@@ -1,9 +1,7 @@
 //! Seed fixtures atomically with `MockRepo::seed`. Credential map keys are hashes,
 //! and contribution sessions are stored in insertion order.
 pub mod account;
-pub mod closeout;
 pub mod nodes;
-pub mod patrol;
 pub mod planner;
 pub mod queue;
 pub mod verifier_workers;
@@ -15,11 +13,9 @@ use crate::{
 };
 pub use account::{MockAccountRepo, MockAccountState};
 use async_trait::async_trait;
-pub use closeout::{MockResearchCloseoutRepo, MockResearchCloseoutState};
 pub use nodes::{
     MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask, MockWorkerJob,
 };
-pub use patrol::{MockPatrolRepo, MockPatrolState};
 pub use planner::{MockPlannerRepo, MockPlannerState};
 use pm_domain::*;
 pub use queue::{

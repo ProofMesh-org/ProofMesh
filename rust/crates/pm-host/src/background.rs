@@ -1097,8 +1097,8 @@ pub fn spawn_goldbach_accepted_status_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_data::MockPatrolRepo;
-    use pm_domain::patrol::{PatrolReviewState, PatrolSnapshotInput, PatrolTaskRow};
+    use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
+    use pm_domain::patrol::PatrolReviewState;
 
     use std::collections::VecDeque;
 
@@ -1220,28 +1220,68 @@ mod tests {
         handle.await.unwrap();
     }
 
-    fn merged_snapshot(id: &str) -> PatrolSnapshotInput {
-        PatrolSnapshotInput {
-            tasks: vec![PatrolTaskRow {
-                task_id: id.into(),
-                frozen_statement: format!("stmt-{id}"),
-                status: "MERGED".into(),
-                merged_source: None,
-                merge_version: None,
-            }],
-            nodes: Vec::new(),
-        }
+    async fn insert_merged_task(pool: &PgPoolHandle, id: &str) {
+        sqlx::query(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status) \
+             VALUES ($1,'M',$2,'[]','lean','MERGED')",
+        )
+        .bind(id)
+        .bind(format!("stmt-{id}"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn patrol_loop_persists_candidates_and_stops_on_shutdown() {
-        let repo = MockPatrolRepo::with_snapshot(merged_snapshot("L-loop"));
+        let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+            assert_ne!(
+                std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+                Ok("1"),
+                "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+            );
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let schema = format!(
+            "pm_bg_patrol_{}_{}",
+            std::process::id(),
+            nanos % 1_000_000_000
+        );
+        let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+            .await
+            .unwrap();
+        pm_data::apply_schema_migrations(
+            &pool,
+            &pm_data::load_schema_bundle().unwrap(),
+            1_700_000_000.,
+        )
+        .await
+        .unwrap();
+        let repo = PgRepositories::new(pool.clone());
+        insert_merged_task(&pool, "L-loop").await;
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = spawn_patrol_loop(repo.clone(), Duration::from_millis(20), shutdown_rx);
 
         let mut candidate = None;
         for _ in 0..1000 {
-            candidate = repo.get("L-loop", "");
+            candidate = repo
+                .list_patrol_candidates()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.task_id == "L-loop" && c.node_id.is_empty());
             if candidate.is_some() {
                 break;
             }
@@ -1255,11 +1295,19 @@ mod tests {
         handle.await.unwrap();
 
         // Material appearing after shutdown must not be picked up.
-        repo.set_snapshot(merged_snapshot("L-after"));
+        insert_merged_task(&pool, "L-after").await;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(repo.len(), 1, "loop kept running after shutdown");
-        assert!(repo.get("L-after", "").is_none());
+        let rows = repo.list_patrol_candidates().await.unwrap();
+        assert_eq!(rows.len(), 1, "loop kept running after shutdown");
+        assert!(rows.iter().all(|c| c.task_id != "L-after"));
+
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        admin.close().await;
     }
 }

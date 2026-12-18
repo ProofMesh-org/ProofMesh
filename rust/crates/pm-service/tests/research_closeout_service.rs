@@ -3,10 +3,14 @@
 //! hidden disabled bindings, input validation, secret rejection in notes,
 //! instance ownership, long directions, backfill, and dedup redaction.
 
-use pm_data::MockResearchCloseoutRepo;
+#[path = "common/pg.rs"]
+mod pg;
+
+use pg::PgTestDb;
+use pm_data::{PgPoolHandle, PgRepositories};
 use pm_domain::research_closeout::{
     direction_sha256, CloseoutDeliveryBlockerQuery, CloseoutDeliveryDecision,
-    CloseoutDeliveryListQuery, CloseoutDeliverySubmission, CloseoutWorkEvent, CloseoutWorkOrder,
+    CloseoutDeliveryListQuery, CloseoutDeliverySubmission,
 };
 use pm_domain::DomainError;
 use pm_service::auth::AuthContext;
@@ -57,32 +61,37 @@ fn catalog(status: &str, enabled: bool) -> Arc<ResearchProjectCatalog> {
     )
 }
 
-fn service(repo: &Arc<MockResearchCloseoutRepo>) -> ResearchCloseoutService {
+fn service(repo: &Arc<PgRepositories>) -> ResearchCloseoutService {
     ResearchCloseoutService::new(repo.clone(), catalog("active", true)).with_extended(repo.clone())
 }
 
-fn seed_work(repo: &MockResearchCloseoutRepo, work_id: u64, member: &str, direction: &str) {
-    repo.seed_work_order(CloseoutWorkOrder {
-        work_id: work_id as i64,
-        task_id: "t1".into(),
-        node_id: "n1".into(),
-        version: 1,
-        direction: direction.into(),
-        operator: Some(member.into()),
-        agent: Some(format!("{member}:inst")),
-        epoch: 1,
-        status: "LEASED".into(),
-        expires_at: Some(9999.0),
-    });
-    for ev_id in [work_id * 10 + 1, work_id * 10 + 2] {
-        repo.seed_work_event(CloseoutWorkEvent {
-            event_id: ev_id,
-            work_id,
-            operator: member.into(),
-            agent: format!("{member}:inst"),
-            epoch: 1,
-            kind: "observation".into(),
-        });
+async fn seed_work(pool: &PgPoolHandle, work_id: u64, member: &str, direction: &str) {
+    let wid = work_id as i64;
+    let agent = format!("{member}:inst");
+    sqlx::query(
+        "INSERT INTO explorations(work_id,task_id,node_id,version,direction,delegated_by,\
+         planner_agent,operations,minutes,token_budget,status,operator,agent,epoch,expires_at,created_at) \
+         VALUES ($1,'t1','n1',1,$2,'pl','pl','[]',30,1000,'LEASED',$3,$4,1,9999.0,1)",
+    )
+    .bind(wid)
+    .bind(direction)
+    .bind(member)
+    .bind(&agent)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    for ev_id in [wid * 10 + 1, wid * 10 + 2] {
+        sqlx::query(
+            "INSERT INTO exploration_events(event_id,work_id,operator,agent,epoch,kind,content,created_at) \
+             VALUES ($1,$2,$3,$4,1,'observation','body',1)",
+        )
+        .bind(ev_id)
+        .bind(wid)
+        .bind(member)
+        .bind(&agent)
+        .execute(pool.pool())
+        .await
+        .unwrap();
     }
 }
 
@@ -104,9 +113,13 @@ fn submission(work_id: u64, member: &str, direction: &str) -> CloseoutDeliverySu
 
 #[tokio::test]
 async fn decide_delivery_enforces_roles_uniform_404_and_dispute_resolution() {
-    let repo = Arc::new(MockResearchCloseoutRepo::new());
-    seed_work(&repo, 1, "ada", "A");
-    seed_work(&repo, 2, "plan", "A");
+    let Some(db) = PgTestDb::open("co_decide").await else {
+        return;
+    };
+    db.seed_closeout_base().await;
+    let repo = db.repo.clone();
+    seed_work(&db.pool, 1, "ada", "A").await;
+    seed_work(&db.pool, 2, "plan", "A").await;
     let svc = service(&repo);
     let ada = member_auth("ada", "prover");
     let bo = member_auth("bo", "prover");
@@ -308,12 +321,17 @@ async fn decide_delivery_enforces_roles_uniform_404_and_dispute_resolution() {
         .await
         .unwrap();
     assert_eq!(ret["delivery"]["status"], "retracted");
+    db.finish().await;
 }
 
 #[tokio::test]
 async fn disabled_bindings_hidden_from_prover_and_paused_projects_block_writes() {
-    let repo = Arc::new(MockResearchCloseoutRepo::new());
-    seed_work(&repo, 1, "ada", "A");
+    let Some(db) = PgTestDb::open("co_disabled").await else {
+        return;
+    };
+    db.seed_closeout_base().await;
+    let repo = db.repo.clone();
+    seed_work(&db.pool, 1, "ada", "A").await;
     let active_svc = service(&repo);
     let ada = member_auth("ada", "prover");
     let plan = member_auth("plan", "planner");
@@ -402,7 +420,7 @@ async fn disabled_bindings_hidden_from_prover_and_paused_projects_block_writes()
         )
         .await
         .is_ok());
-    seed_work(&repo, 2, "ada", "A");
+    seed_work(&db.pool, 2, "ada", "A").await;
     assert!(matches!(
         paused_svc
             .record_delivery(&ada, &submission(2, "ada", "A"), 111.0)
@@ -410,12 +428,17 @@ async fn disabled_bindings_hidden_from_prover_and_paused_projects_block_writes()
             .unwrap_err(),
         DomainError::Forbidden(_)
     ));
+    db.finish().await;
 }
 
 #[tokio::test]
 async fn validation_rejects_secrets_invisible_chars_bad_ids_and_purposes() {
-    let repo = Arc::new(MockResearchCloseoutRepo::new());
-    seed_work(&repo, 1, "ada", "A");
+    let Some(db) = PgTestDb::open("co_validation").await else {
+        return;
+    };
+    db.seed_closeout_base().await;
+    let repo = db.repo.clone();
+    seed_work(&db.pool, 1, "ada", "A").await;
     let svc = service(&repo);
     let ada = member_auth("ada", "prover");
     let plan = member_auth("plan", "planner");
@@ -498,7 +521,9 @@ async fn validation_rejects_secrets_invisible_chars_bad_ids_and_purposes() {
     .enumerate()
     {
         let wid = (idx as u64) + 1;
-        seed_work(&repo, wid, "ada", "A");
+        if wid > 1 {
+            seed_work(&db.pool, wid, "ada", "A").await;
+        }
         let mut s = submission(wid, "ada", "A");
         s.attempt_purpose = (*purpose).into();
         let res = svc.record_delivery(&ada, &s, 100.0).await.unwrap();
@@ -591,6 +616,7 @@ async fn validation_rejects_secrets_invisible_chars_bad_ids_and_purposes() {
         .unwrap_err(),
         DomainError::BadRequest(_)
     ));
+    db.finish().await;
 }
 
 #[tokio::test]
@@ -599,8 +625,12 @@ async fn e1b_assigned_reviewer_receipts_and_scoped_summary() {
         AssignReviewerInput, IssueContributionReceiptInput, ReverseContributionReceiptInput,
     };
 
-    let repo = Arc::new(MockResearchCloseoutRepo::new());
-    seed_work(&repo, 1, "ada", "A");
+    let Some(db) = PgTestDb::open("co_e1b_summary").await else {
+        return;
+    };
+    db.seed_closeout_base().await;
+    let repo = db.repo.clone();
+    seed_work(&db.pool, 1, "ada", "A").await;
     let cat = Arc::new(
         ResearchProjectCatalog::from_json_str(
             &json!({
@@ -775,6 +805,7 @@ async fn e1b_assigned_reviewer_receipts_and_scoped_summary() {
         .await
         .unwrap();
     assert_eq!(rev["receipt"]["units"], -2);
+    db.finish().await;
 }
 
 #[tokio::test]
@@ -783,9 +814,13 @@ async fn e1b_terminal_transition_clears_assignments_and_aux_cancel_fences_lease(
         AssignReviewerInput, CancelAuxTaskInput, ClaimAuxTaskInput, CreateAuxTaskInput,
     };
 
-    let repo = Arc::new(MockResearchCloseoutRepo::new());
+    let Some(db) = PgTestDb::open("co_e1b_terminal").await else {
+        return;
+    };
+    db.seed_closeout_base().await;
+    let repo = db.repo.clone();
     for (wid, dir) in [(1u64, "A"), (2u64, "B"), (3u64, "C")] {
-        seed_work(&repo, wid, "ada", dir);
+        seed_work(&db.pool, wid, "ada", dir).await;
     }
     let cat = Arc::new(
         ResearchProjectCatalog::from_json_str(
@@ -1063,4 +1098,5 @@ async fn e1b_terminal_transition_clears_assignments_and_aux_cancel_fences_lease(
         .unwrap_err(),
         DomainError::NotFound(_)
     ));
+    db.finish().await;
 }

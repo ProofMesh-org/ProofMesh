@@ -19,6 +19,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+pm-data = { workspace = true, features = ["test-utils"] }
+pm-service = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
 pm-worker = { path = "../pm-worker" }
 http-body-util.workspace = true
