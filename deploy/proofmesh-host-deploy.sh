@@ -74,7 +74,8 @@ fi
 chmod 0755 "$stage"
 
 echo "==> Pre-switch check: worker.pyz self-check..."
-worker_ver="$("$VENV_PYTHON" -I "${stage}/worker/worker.pyz" --version)"
+# Even --version executes the staged zipapp. Drop privileges and close the deploy lock.
+worker_ver="$(runuser -u "$SERVICE_USER" -- "$VENV_PYTHON" -I "${stage}/worker/worker.pyz" --version 9>&-)"
 echo "    worker.pyz version=${worker_ver}"
 
 # 2. Run idempotent PostgreSQL 16 schema/migrations with the staged pm-host binary

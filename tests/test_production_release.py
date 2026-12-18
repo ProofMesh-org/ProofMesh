@@ -23,6 +23,32 @@ linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux forced SSH com
 
 
 @linux
+def test_staging_worker_self_check_runs_as_service_user():
+    script = (ROOT / "deploy/proofmesh-host-deploy.sh").read_text()
+    check = script[script.index("worker_ver="):script.index("# 2. Run")]
+    # Exercise the actual shell assignment without requiring root or an installed Worker.
+    harness = """
+        set -euo pipefail
+        SERVICE_USER=proofmesh
+        VENV_PYTHON=probe
+        stage='/fixture stage'
+        probe() { printf '%s\\n' "${role:-receiver}" "$@"; return "$status"; }
+        runuser() {
+            [[ $1 == -u && $3 == -- ]] || return 2
+            local role=$2
+            shift 3
+            "$@"
+        }
+        status=$1
+    """ + check
+    result = subprocess.run(["bash", "-c", harness, "check", "0"], capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == [
+        "    worker.pyz version=proofmesh", "-I", "/fixture stage/worker/worker.pyz", "--version",
+    ]
+    assert subprocess.run(["bash", "-c", harness, "check", "17"]).returncode == 17
+
+
+@linux
 def test_cluster_gate_retries_only_one_timeout(monkeypatch):
     origin = "https://host.test"
     replies = iter([TimeoutError(), b"{}", TimeoutError(), TimeoutError(), b"invalid"])
