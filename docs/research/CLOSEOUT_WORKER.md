@@ -70,17 +70,31 @@ $BIN retrieve --query "Vaughan reflected fixed_h"
   `GET /api/health`、`GET /api/research/projects`、启动对账读、task list、claim、
   publish、readback 和所有重试尝试）；每次请求发出前检查，达到 N 后不会再发出任何
   HTTP 请求。默认 16。
-- 发起认领前必须预留**整单收尾预算**：一次完整工单在 claim 之后固定需要 9 个请求
+- 发起认领前必须预留**整单收尾预算**。单页情况下从 claim 开始需要 9 个请求
   （claim、work events、context、observation、complete、pre-handoff events、
   handoff、handoff readback、最终 orders）；再接上前置 task list 共 10 个。剩余额度
   不足时在认领前以 `budget_below_claim_reserve` 停止（例如仅有 3 个总调用时不会发起
-  claim，而是完成启动读取后停止；13 个总调用可完成且仅完成 1 张单）。
+  claim，完成启动读取后停止。单页时 13 个总调用可完成 1 张单）。
+  多页时按 `after_work_id` 和 `since_id` 分别读取。额外请求同样计入硬上限，
+  超限时保留已存的进度，重新运行时需为分页留出预算。
 - `--max-minutes M`：本次进程的绝对墙钟截止时间（从启动读取开始计时）；每个请求发出前
   检查截止时间，并用剩余时间作为请求超时；认领前同样要求至少剩余
   `ITEM_TIME_RESERVE_SECS`（5 秒）的收尾余量。预算不是 token 计费上限，真实模型
   token 消耗仍需独立计量。
 
 ### 启动恢复/对账
+
+- 发布前比对目标节点和版本，检查上下文中返回的工单、任务及代次。发现不一致时停止发布，
+  应先与 Host 核实租约及当前目标。
+- 状态文件在每次 observation 和 complete 之前保存 `publication`。重启时按工单、
+  代次、实例、事件顺序和内容确认唯一回执。无法确认时停止并要求人工核查。
+  已有旧版发布事件但缺少对应记录时也停止。不要删除状态文件来重试。
+- 交接确认和待写账本的四个事件 ID 一起保存。若账本锁冲突，使用相同实例、
+  状态目录和账本路径重启。Worker 在领取新单前补记交付，写入成功后清理记录。
+  `export` 的 `ledger_write_pending` 标明是否仍需补记。升级前先收尾旧实例，
+  回退前也应清空待处理记录，旧版无法解析进行中的新增字段。
+- 辅助单显式过期后可用 `aux-claim` 领取新代次。指定 `--result-file` 时解析失败
+  保留原租约并返回非零退出码。
 
 - 进程启动、取得状态锁并载入本实例状态后，若 `pending` 非空，先按服务端事件对账：
   `claim_exploration` pending 需要找到本实例、本 `work_id`、严格晚于

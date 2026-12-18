@@ -119,6 +119,24 @@ pub struct PendingWrite {
     pub attempts: u32,
 }
 
+/// Per-lease journal. A missing event id for the current publication means
+/// its outcome must be read back before sending anything else.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Publication {
+    pub work_id: u64,
+    pub epoch: u64,
+    pub claim_event: u64,
+    pub node_id: String,
+    pub version: u64,
+    pub direction: String,
+    pub purpose: String,
+    pub evidence_sha256: String,
+    pub observation_event: Option<u64>,
+    pub complete_event: Option<u64>,
+    pub handoff_event: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LoopState {
@@ -134,6 +152,8 @@ pub struct LoopState {
     /// `idle`, `running`, `handed_off`, `exhausted`, or `needs_manual_review`.
     pub status: String,
     pub pending: Option<PendingWrite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Publication>,
     /// Leases whose successful claim was already counted.
     pub counted_leases: Vec<String>,
     /// Order status read back after handoff: `OPEN` can be claimed again;
@@ -370,6 +390,7 @@ impl LoopState {
             counters: LoopCounters::default(),
             status: "idle".into(),
             pending: None,
+            publication: None,
             counted_leases: Vec::new(),
             handoff_readback: None,
             updated_at: now_unix(),
@@ -850,6 +871,8 @@ pub fn preview_output(state: &LoopState) -> Value {
         "status": state.status,
         "counters": state.counters,
         "pending_write": state.pending,
+        "publication_in_progress": state.publication.is_some(),
+        "ledger_write_pending": state.publication.as_ref().is_some_and(|p|p.handoff_event.is_some()),
         "note": "State preview only; driver must use original MCP APIs for any claim/write.",
     })
 }

@@ -149,27 +149,34 @@ impl SharedLedger {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create shared ledger directory failed: {e}"))?;
         }
-        let temp = path.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|e| format!("serialize shared ledger failed: {e}"))?;
-        std::fs::write(&temp, &bytes).map_err(|e| format!("write shared ledger temp: {e}"))?;
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|e| format!("replace shared ledger: {e}"))?;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if let Ok(old) = std::fs::metadata(path) {
+            temp.as_file()
+                .set_permissions(old.permissions())
+                .map_err(|e| e.to_string())?;
         }
-        std::fs::rename(&temp, path).map_err(|e| format!("replace shared ledger: {e}"))
+        serde_json::to_writer_pretty(&mut temp, self).map_err(|e| e.to_string())?;
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp.persist(path)
+            .map_err(|e| format!("replace shared ledger: {e}"))?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn record_delivery(&mut self, delivery: Delivery) -> Result<(), String> {
         self.validate()?;
         if self.deliveries.iter().any(|item| {
-            item.work_id == delivery.work_id
+            item.project_id == delivery.project_id
+                && item.task_id == delivery.task_id
+                && item.work_id == delivery.work_id
                 && item.epoch == delivery.epoch
                 && item.member_id == delivery.member_id
         }) {
@@ -359,7 +366,7 @@ impl SharedLedger {
         ttl_seconds: u64,
     ) -> Result<AuxLease, String> {
         let item = self.aux_mut(aux_id)?;
-        if item.state != "open" && item.state != "handed_off" {
+        if !matches!(item.state.as_str(), "open" | "handed_off" | "expired") {
             return Err(format!("aux work is not claimable: {}", item.state));
         }
         let epoch = item
@@ -678,13 +685,24 @@ mod tests {
         assert!(ledger
             .submit_aux("aux-2", "a", "inst-a", lease2.epoch, json!({}), 207)
             .is_err());
+        let next = ledger.claim_aux("aux-2", "a", "inst-a", 208, 10).unwrap();
+        assert!(next.epoch > lease2.epoch);
+        assert!(ledger
+            .submit_aux("aux-2", "a", "inst-a", lease2.epoch, json!({}), 209)
+            .is_err());
+        ledger
+            .submit_aux("aux-2", "a", "inst-a", next.epoch, json!({"ok":true}), 209)
+            .unwrap();
         assert!(ledger.cancel_aux("aux-1", 300).is_err());
         let dir = std::env::temp_dir().join(format!("pm-ledger-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("ledger.json");
         let _guard = LedgerGuard::acquire(&path).unwrap();
         ledger.save_atomic(&path).unwrap();
+        ledger.accept_aux("aux-2", "other", 210).unwrap();
+        ledger.save_atomic(&path).unwrap();
         let loaded = SharedLedger::load(&path).unwrap();
+        assert_eq!(loaded, ledger);
         assert_eq!(loaded.aux.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

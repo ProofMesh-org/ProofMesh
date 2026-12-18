@@ -6,7 +6,7 @@
 //! state and talks only to the Host's public HTTP `/api/*` and `/mcp` APIs.
 
 use pm_service::research_loop::{
-    LoopBudget, LoopReceipt, LoopScope, LoopState, PendingWrite, StateLock,
+    LoopBudget, LoopReceipt, LoopScope, LoopState, PendingWrite, Publication, StateLock,
 };
 use pm_tools::closeout_ledger::{Delivery, LedgerGuard, SharedLedger, DELIVERED_PENDING_REVIEW};
 use reqwest::Client;
@@ -490,25 +490,126 @@ async fn resolve_binding(mcp: &Mcp, args: &Args) -> Result<Binding, String> {
     })
 }
 
-fn report(
-    actor: &str,
-    work_id: u64,
-    epoch: u64,
-    context: &Value,
-    peer: Option<&str>,
-) -> (String, String) {
-    let target = context.get("target").cloned().unwrap_or(Value::Null);
-    let node = target
-        .get("node_id")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let version = target.get("version").and_then(Value::as_i64).unwrap_or(0);
-    let status = target
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let ev = sha(context);
-    (format!("CI725 worker {actor}\nwork_id={work_id}\nepoch={epoch}\nsource=read_exploration_context\nnode={node}\nversion={version}\nstatus={status}\ndifference=target_version_matches_order; mock_backend=no_lean_proof_claimed\nevidence_sha256={ev}\npeer_note={}", peer.unwrap_or("none")), ev)
+fn validate_target(context: &Value, order: &Value, claim: &LoopReceipt) -> Result<(), String> {
+    let target = &context["target"];
+    let node = order["node_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing order node")?;
+    let version = order["version"].as_u64().ok_or("missing order version")?;
+    if order["work_id"] != claim.work_id
+        || order.get("task_id").is_some_and(|v| v != &claim.task_id)
+        || target["node_id"] != node
+        || target["version"] != version
+        || context.get("work_id").is_some_and(|v| v != claim.work_id)
+        || context.get("task_id").is_some_and(|v| v != &claim.task_id)
+        || context.get("root_node_id").is_some_and(|v| v != node)
+        || context.get("epoch").is_some_and(|v| v != claim.epoch)
+        || order.get("current_version").is_some_and(|v| v != version)
+    {
+        return Err("target identity/version mismatch; refusing publication".into());
+    }
+    Ok(())
+}
+
+fn observation(actor: &str, p: &Publication) -> String {
+    format!("CI725 worker {actor}\nwork_id={}\nepoch={}\nsource=read_exploration_context\nnode={}\nversion={}\ndifference=target_version_matches_order; mock_backend=no_lean_proof_claimed\nevidence_sha256={}\npeer_note=none",p.work_id,p.epoch,p.node_id,p.version,p.evidence_sha256)
+}
+
+const COMPLETE: &str = "CI725 worker complete report; lease remains until handoff";
+
+fn publication_event(
+    events: &[Value],
+    claim: &LoopReceipt,
+    kind: &str,
+    content: &str,
+    after: u64,
+) -> Result<u64, String> {
+    let mut matches = events.iter().filter(|e| {
+        e["kind"] == kind
+            && e["work_id"] == claim.work_id
+            && e["epoch"] == claim.epoch
+            && e["agent"] == claim.agent_id
+            && e["event_id"].as_u64().is_some_and(|id| id > after)
+    });
+    let event = matches
+        .next()
+        .ok_or_else(|| format!("pending {kind} not confirmed; manual review required"))?;
+    if matches.next().is_some()
+        || normalize_direction(event["content"].as_str().unwrap_or("")) != content
+    {
+        return Err(format!("ambiguous {kind}; manual review required"));
+    }
+    event["event_id"]
+        .as_u64()
+        .ok_or("missing publication id".into())
+}
+
+fn flush_delivery(
+    state: &mut LoopState,
+    state_path: &Path,
+    ledger_path: &Path,
+) -> Result<(), String> {
+    let Some(p) = &state.publication else {
+        return Ok(());
+    };
+    let Some(handoff) = p.handoff_event else {
+        return Ok(());
+    };
+    let [task] = state.scope.task_ids.as_slice() else {
+        return Err("expected one bound task".into());
+    };
+    let _guard = LedgerGuard::acquire(ledger_path)?;
+    let mut ledger = SharedLedger::load(ledger_path)?;
+    ledger.record_delivery(Delivery {
+        project_id: state.scope.project_id.clone(),
+        task_id: task.clone(),
+        target_version: p.version,
+        direction: p.direction.clone(),
+        input_fingerprint: sha(&json!({"task_id":task,"node":p.node_id,"version":p.version})),
+        attempt_purpose: p.purpose.clone(),
+        work_id: p.work_id,
+        member_id: state.scope.member_id.clone(),
+        instance_id: state.scope.instance_id.clone(),
+        epoch: p.epoch,
+        event_ids: vec![
+            p.claim_event,
+            p.observation_event.ok_or("missing observation")?,
+            p.complete_event.ok_or("missing complete")?,
+            handoff,
+        ],
+        status: DELIVERED_PENDING_REVIEW.into(),
+        created_at: now(),
+    })?;
+    ledger.save_atomic(ledger_path)?;
+    state.publication = None;
+    state.save_atomic(state_path)
+}
+
+fn commit_handoff(
+    state: &mut LoopState,
+    path: &Path,
+    ledger: &Path,
+    receipt: &LoopReceipt,
+    status: &str,
+) -> Result<(), String> {
+    let p = state
+        .publication
+        .as_mut()
+        .ok_or("missing publication journal")?;
+    if p.work_id != receipt.work_id || p.epoch != receipt.epoch {
+        return Err("handoff journal mismatch".into());
+    }
+    p.handoff_event = Some(receipt.event_id);
+    if !state.reconcile(receipt) {
+        return Err("handoff pending not reconciled".into());
+    }
+    state.confirm_handoff_readback(status)?;
+    state.advance_work_cursor(receipt.work_id)?;
+    state.advance_event_cursor(receipt.event_id.max(state.cursors.since_id))?;
+    // Commit the outstanding ledger operation together with the cursor.
+    state.save_atomic(path)?;
+    flush_delivery(state, path, ledger)
 }
 
 async fn health_identity(mcp: &Mcp) -> Result<String, String> {
@@ -697,14 +798,12 @@ fn aux_command(args: &Args) -> Result<Value, String> {
             let epoch = args
                 .event_id
                 .ok_or("--event-id used as lease epoch for aux-submit")?;
-            let result = args
-                .result_file
-                .as_ref()
-                .map(std::fs::read_to_string)
-                .transpose()
-                .map_err(|e| format!("result file: {e}"))?
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| json!({"note": args.note}));
+            let result = if let Some(path) = &args.result_file {
+                let bytes = std::fs::read(path).map_err(|e| format!("result file: {e}"))?;
+                serde_json::from_slice(&bytes).map_err(|e| format!("invalid result JSON: {e}"))?
+            } else {
+                json!({"note": args.note})
+            };
             ledger.submit_aux(id, member, &args.instance_id, epoch, result, now())?;
             ledger.save_atomic(&path)?;
             Ok(json!({"aux_id": id, "state": "submitted"}))
@@ -732,22 +831,57 @@ fn aux_command(args: &Args) -> Result<Value, String> {
     }
 }
 
-async fn fetch_task_listing(mcp: &Mcp, task_id: &str, after_work_id: u64) -> Result<Value, String> {
-    mcp.call(
-        "list_exploration",
-        json!({"task_id": task_id, "after_work_id": after_work_id, "since_id": 0, "limit": 100}),
-    )
-    .await
+// Orders and events have independent cursors. Exhaust the order pages
+// before treating an absent lease as proof that the member is idle.
+async fn fetch_task_listing(mcp: &Mcp, task_id: &str, mut after: u64) -> Result<Value, String> {
+    let mut orders = Vec::new();
+    let mut events = Vec::new();
+    loop {
+        let listed = mcp
+            .call(
+                "list_exploration",
+                json!({"task_id":task_id,"after_work_id":after,"since_id":0,"limit":100}),
+            )
+            .await?;
+        let page = listed["orders"].as_array().ok_or("missing order page")?;
+        if orders.is_empty() {
+            events = listed["events"].as_array().cloned().unwrap_or_default();
+        }
+        orders.extend_from_slice(page);
+        if page.len() < 100 {
+            break;
+        }
+        after = page
+            .last()
+            .and_then(|o| o["work_id"].as_u64())
+            .filter(|id| *id > after)
+            .ok_or("order cursor did not advance")?;
+    }
+    Ok(json!({"orders":orders,"events":events}))
 }
 
-async fn fetch_work_events(mcp: &Mcp, work_id: u64) -> Result<Vec<Value>, String> {
-    let listed = mcp
-        .call(
-            "list_exploration",
-            json!({"work_id": work_id, "since_id": 0, "limit": 100}),
-        )
-        .await?;
-    Ok(listed["events"].as_array().cloned().unwrap_or_default())
+async fn fetch_events(mcp: &Mcp, mut query: Value, mut since: u64) -> Result<Vec<Value>, String> {
+    let mut events = Vec::new();
+    loop {
+        query["since_id"] = json!(since);
+        query["limit"] = json!(100);
+        let listed = mcp.call("list_exploration", query.clone()).await?;
+        let page = listed["events"].as_array().ok_or("missing event page")?;
+        events.extend_from_slice(page);
+        if page.len() < 100 {
+            break;
+        }
+        since = page
+            .last()
+            .and_then(|e| e["event_id"].as_u64())
+            .filter(|id| *id > since)
+            .ok_or("event cursor did not advance")?;
+    }
+    Ok(events)
+}
+
+async fn fetch_work_events(mcp: &Mcp, work_id: u64, since: u64) -> Result<Vec<Value>, String> {
+    fetch_events(mcp, json!({"work_id":work_id}), since).await
 }
 
 fn event_matches_claim(event: &Value, pending: &PendingWrite, work_id: Option<u64>) -> bool {
@@ -757,9 +891,7 @@ fn event_matches_claim(event: &Value, pending: &PendingWrite, work_id: Option<u6
             .as_u64()
             .is_some_and(|id| id > pending.before_event_id)
         && (pending.epoch.is_none() || event["epoch"].as_u64() == pending.epoch)
-        && (work_id.is_none()
-            || event.get("work_id").and_then(Value::as_u64).is_none()
-            || event.get("work_id").and_then(Value::as_u64) == work_id)
+        && event["work_id"].as_u64() == work_id
 }
 
 /// Reconcile a pending write persisted before a crash. It returns a reconciled
@@ -793,7 +925,7 @@ async fn reconcile_disk_pending(
             let Some(work_id) = pending.work_id else {
                 return Err("pending claim_exploration has no work_id; refusing new claim".into());
             };
-            let events = fetch_work_events(mcp, work_id).await?;
+            let events = fetch_work_events(mcp, work_id, pending.before_event_id).await?;
             let matches: Vec<&Value> = events
                 .iter()
                 .filter(|event| event_matches_claim(event, &pending, Some(work_id)))
@@ -852,11 +984,12 @@ async fn reconcile_disk_pending(
             let epoch = pending
                 .epoch
                 .ok_or("pending handoff missing epoch; pending retained")?;
-            let events = fetch_work_events(mcp, work_id).await?;
+            let events = fetch_work_events(mcp, work_id, pending.before_event_id).await?;
             let matches: Vec<&Value> = events
                 .iter()
                 .filter(|event| {
                     event["kind"] == "handoff"
+                        && event["work_id"].as_u64() == Some(work_id)
                         && event["epoch"].as_u64() == Some(epoch)
                         && event["agent"].as_str() == Some(pending.agent_id.as_str())
                         && event["event_id"]
@@ -909,41 +1042,22 @@ async fn reconcile_disk_pending(
                 result_kind: "handoff".into(),
                 handed_off: true,
             };
-            if !state.reconcile(&receipt) {
-                return Err("pending_handoff_reconcile_ambiguous; pending retained".into());
-            }
-            state.confirm_handoff_readback(order_after["status"].as_str().unwrap_or("UNKNOWN"))?;
-            state.advance_work_cursor(work_id)?;
-            let max_event = events
-                .iter()
-                .filter_map(|event| event["event_id"].as_u64())
-                .max()
-                .unwrap_or(event_id);
-            if max_event >= state.cursors.since_id {
-                state.advance_event_cursor(max_event)?;
-            }
-            state.save_atomic(state_path)?;
-            let _guard = LedgerGuard::acquire(ledger_path)?;
-            let mut ledger = SharedLedger::load(ledger_path)?;
-            if !ledger
-                .deliveries
-                .iter()
-                .any(|delivery| delivery.work_id == work_id && delivery.epoch == epoch)
-            {
-                let version = order_after["version"].as_u64().unwrap_or(0);
-                let direction =
-                    normalize_direction(order_after["direction"].as_str().unwrap_or(""));
-                let input_fp = sha(&json!({
-                    "task_id": binding.task_id,
-                    "node": order_after["node_id"],
-                    "version": version
-                }));
+            if state.publication.is_none() {
+                // Legacy v2 handoff: persist its original single-event delivery
+                // before clearing pending. Replaying an existing row is safe.
+                let _guard = LedgerGuard::acquire(ledger_path)?;
+                let mut ledger = SharedLedger::load(ledger_path)?;
+                let version = order_after["version"]
+                    .as_u64()
+                    .ok_or("missing order version")?;
                 ledger.record_delivery(Delivery {
                     project_id: args.project_id.clone(),
                     task_id: binding.task_id.clone(),
                     target_version: version,
-                    direction,
-                    input_fingerprint: input_fp,
+                    direction: normalize_direction(order_after["direction"].as_str().unwrap_or("")),
+                    input_fingerprint: sha(&json!({
+                        "task_id": binding.task_id, "node": order_after["node_id"], "version": version
+                    })),
                     attempt_purpose: "recovered_handoff".into(),
                     work_id,
                     member_id: state.scope.member_id.clone(),
@@ -954,6 +1068,21 @@ async fn reconcile_disk_pending(
                     created_at: now(),
                 })?;
                 ledger.save_atomic(ledger_path)?;
+                if !state.reconcile(&receipt) {
+                    return Err("pending handoff mismatch".into());
+                }
+                state.confirm_handoff_readback(order_after["status"].as_str().unwrap_or(""))?;
+                state.advance_work_cursor(work_id)?;
+                state.advance_event_cursor(event_id.max(state.cursors.since_id))?;
+                state.save_atomic(state_path)?;
+            } else {
+                commit_handoff(
+                    state,
+                    state_path,
+                    ledger_path,
+                    &receipt,
+                    order_after["status"].as_str().unwrap_or(""),
+                )?;
             }
             Ok(None)
         }
@@ -975,9 +1104,8 @@ async fn finish_claim_to_handoff(
     trace: &Trace,
     work_id: u64,
     epoch: u64,
-    version: u64,
-    direction: &str,
-    input_fp: &str,
+    order: &Value,
+    history: &[Value],
     claim_receipt: &LoopReceipt,
 ) -> Result<Value, String> {
     let context = mcp
@@ -986,30 +1114,104 @@ async fn finish_claim_to_handoff(
             json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "limit": 30}),
         )
         .await?;
-    let (text, evidence) = report(member, work_id, epoch, &context, None);
-    let obs = mcp
-        .call(
-            "publish_exploration",
-            json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "category": "observation", "content": text}),
-        )
-        .await?;
-    let obs_id = obs["event_id"].as_u64().ok_or("observation event id")?;
-    let complete = mcp
-        .call(
-            "publish_exploration",
-            json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "category": "complete", "content": "CI725 worker complete report; lease remains until handoff"}),
-        )
-        .await?;
-    let complete_id = complete["event_id"].as_u64().ok_or("complete event id")?;
-    let before = mcp
-        .call(
-            "list_exploration",
-            json!({"work_id": work_id, "since_id": 0, "limit": 100}),
-        )
-        .await?;
-    let before_max = before["events"]
-        .as_array()
-        .and_then(|a| a.iter().filter_map(|e| e["event_id"].as_u64()).max())
+    validate_target(&context, order, claim_receipt)?;
+    let version = order["version"].as_u64().ok_or("missing version")?;
+    let node = order["node_id"].as_str().ok_or("missing node")?;
+    // A write-ahead checkpoint distinguishes an unconfirmed publication
+    // from a stage we have not yet reached. Never resend on ambiguous reads.
+    let mut p = if let Some(mut p) = state.publication.clone() {
+        if p.work_id != work_id
+            || p.epoch != epoch
+            || p.claim_event != claim_receipt.event_id
+            || p.node_id != node
+            || p.version != version
+        {
+            return Err("publication lease or target changed".into());
+        }
+        if p.observation_event.is_none() {
+            p.observation_event = Some(publication_event(
+                history,
+                claim_receipt,
+                "observation",
+                &observation(member, &p),
+                p.claim_event,
+            )?);
+        } else if p.complete_event.is_none() {
+            p.complete_event = Some(publication_event(
+                history,
+                claim_receipt,
+                "complete",
+                COMPLETE,
+                p.observation_event.ok_or("missing observation id")?,
+            )?);
+        }
+        p
+    } else {
+        if history.iter().any(|e| {
+            e["work_id"] == work_id
+                && e["epoch"] == epoch
+                && e["agent"] == args.instance_id
+                && (e["kind"] == "observation" || e["kind"] == "complete")
+        }) {
+            return Err("previous publication without journal; manual review required".into());
+        }
+        let mut p = Publication {
+            work_id,
+            epoch,
+            claim_event: claim_receipt.event_id,
+            node_id: node.into(),
+            version,
+            direction: normalize_direction(order["direction"].as_str().unwrap_or("")),
+            purpose: args.purpose.clone(),
+            evidence_sha256: sha(&context),
+            observation_event: None,
+            complete_event: None,
+            handoff_event: None,
+        };
+        state.publication = Some(p.clone());
+        state.save_atomic(state_path)?;
+        let obs = mcp
+            .call(
+                "publish_exploration",
+                json!({"work_id":work_id,"agent_id":args.instance_id,"epoch":epoch,
+            "category":"observation","content":observation(member,&p)}),
+            )
+            .await?;
+        p.observation_event = Some(
+            obs["event_id"]
+                .as_u64()
+                .filter(|id| *id > p.claim_event)
+                .ok_or("observation event id")?,
+        );
+        p
+    };
+    let obs_id = p.observation_event.ok_or("missing observation")?;
+    if p.complete_event.is_none() {
+        state.publication = Some(p.clone());
+        state.save_atomic(state_path)?;
+        let complete = mcp
+            .call(
+                "publish_exploration",
+                json!({"work_id":work_id,"agent_id":args.instance_id,"epoch":epoch,
+            "category":"complete","content":COMPLETE}),
+            )
+            .await?;
+        p.complete_event = Some(
+            complete["event_id"]
+                .as_u64()
+                .filter(|id| *id > obs_id)
+                .ok_or("complete event id")?,
+        );
+    }
+    let complete_id = p.complete_event.ok_or("missing complete")?;
+    let evidence = p.evidence_sha256.clone();
+    state.publication = Some(p);
+    state.save_atomic(state_path)?;
+    let before = fetch_work_events(mcp, work_id, complete_id).await?;
+    let before_max = before
+        .iter()
+        .filter_map(|e| e["event_id"].as_u64())
+        .max()
         .unwrap_or(complete_id);
     if before_max >= state.cursors.since_id {
         state.advance_event_cursor(before_max)?;
@@ -1037,22 +1239,16 @@ async fn finish_claim_to_handoff(
             json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "category": "handoff", "content": "CI725 worker handoff; evidence/source/next step in observation"}),
         )
         .await?;
-    let readback = mcp
-        .call(
-            "list_exploration",
-            json!({"work_id": work_id, "since_id": before_max, "limit": 100}),
-        )
-        .await?;
-    let handoff_event = readback["events"]
-        .as_array()
-        .and_then(|a| {
-            a.iter().find(|e| {
-                e["kind"] == "handoff"
-                    && e["epoch"].as_u64() == Some(epoch)
-                    && e["agent"].as_str() == Some(args.instance_id.as_str())
-            })
+    let readback = fetch_work_events(mcp, work_id, before_max).await?;
+    let handoff_event = readback
+        .iter()
+        .find(|e| {
+            e["kind"] == "handoff"
+                && e["work_id"] == work_id
+                && e["epoch"] == epoch
+                && e["agent"] == args.instance_id
+                && e["event_id"].as_u64().is_some_and(|id| id > before_max)
         })
-        .cloned()
         .ok_or("handoff readback missing")?;
     let handoff_receipt = LoopReceipt {
         work_id,
@@ -1066,42 +1262,24 @@ async fn finish_claim_to_handoff(
         result_kind: "handoff".into(),
         handed_off: true,
     };
-    if !state.reconcile(&handoff_receipt) {
-        return Err("handoff pending not reconciled".into());
-    }
-    let orders_after = fetch_task_listing(mcp, &binding.task_id, 0).await?;
+    let orders_after = mcp
+        .call(
+            "list_exploration",
+            json!({"work_id":work_id,"since_id":before_max,"limit":100}),
+        )
+        .await?;
     let order_after = orders_after["orders"]
         .as_array()
         .and_then(|a| a.iter().find(|o| o["work_id"].as_u64() == Some(work_id)))
         .cloned()
         .ok_or("order missing after handoff")?;
-    state.confirm_handoff_readback(order_after["status"].as_str().unwrap_or("UNKNOWN"))?;
-    state.advance_work_cursor(work_id)?;
-    state.advance_event_cursor(handoff_receipt.event_id)?;
-    state.save_atomic(state_path)?;
-    let _guard = LedgerGuard::acquire(ledger_path)?;
-    let mut ledger = SharedLedger::load(ledger_path)?;
-    ledger.record_delivery(Delivery {
-        project_id: args.project_id.clone(),
-        task_id: binding.task_id.clone(),
-        target_version: version,
-        direction: direction.to_string(),
-        input_fingerprint: input_fp.to_string(),
-        attempt_purpose: args.purpose.clone(),
-        work_id,
-        member_id: member.to_string(),
-        instance_id: args.instance_id.clone(),
-        epoch,
-        event_ids: vec![
-            claim_receipt.event_id,
-            obs_id,
-            complete_id,
-            handoff_receipt.event_id,
-        ],
-        status: DELIVERED_PENDING_REVIEW.into(),
-        created_at: now(),
-    })?;
-    ledger.save_atomic(ledger_path)?;
+    commit_handoff(
+        state,
+        state_path,
+        ledger_path,
+        &handoff_receipt,
+        order_after["status"].as_str().unwrap_or(""),
+    )?;
     Ok(json!({
         "work_id": work_id,
         "epoch": epoch,
@@ -1156,14 +1334,9 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         _ => {}
     }
     let scope = build_scope(&mcp.base, &member, args, &binding.project, &binding.task_id);
-    let listed = mcp
-        .call(
-            "list_exploration",
-            json!({"task_id": binding.task_id, "after_work_id": 0, "since_id": 0, "limit": 100}),
-        )
-        .await?;
+    let listed = fetch_task_listing(&mcp, &binding.task_id, 0).await?;
     let orders = listed["orders"].as_array().cloned().unwrap_or_default();
-    let events = listed["events"].as_array().cloned().unwrap_or_default();
+    let mut events = listed["events"].as_array().cloned().unwrap_or_default();
     let host_active_lease = orders
         .iter()
         .any(|o| o["status"] == "LEASED" && o["operator"] == member.as_str());
@@ -1218,6 +1391,12 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         );
     }
     if args.command == "inbox" {
+        if events.len() == 100 {
+            let since = events[99]["event_id"]
+                .as_u64()
+                .ok_or("missing inbox cursor")?;
+            events.extend(fetch_events(&mcp, json!({"task_id":binding.task_id}), since).await?);
+        }
         let _guard = LedgerGuard::acquire(&ledger_path)?;
         let mut ledger = SharedLedger::load(&ledger_path)?;
         let added = ledger.ingest_events(
@@ -1259,6 +1438,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         &args.instance_id,
         host_active_lease,
     )?;
+    flush_delivery(&mut state, &state_path, &ledger_path)?;
     let max_items = args.max_items;
     let mut claimed = 0;
     let mut recovered_leases = 0usize;
@@ -1299,6 +1479,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
     }
     let active_order = active_orders.first().cloned();
     let mut active_receipt = pending_claim;
+    let mut history = Vec::new();
     if let Some(order) = &active_order {
         let work_id = order["work_id"]
             .as_u64()
@@ -1321,13 +1502,20 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             if state.status == "handed_off" {
                 return Err("host_active_lease_but_state_handed_off_requires_manual_review".into());
             }
-            let events = fetch_work_events(&mcp, work_id).await?;
+            let since = state
+                .publication
+                .as_ref()
+                .map(|p| p.claim_event.saturating_sub(1))
+                .unwrap_or(0);
+            history = fetch_work_events(&mcp, work_id, since).await?;
+            let events = &history;
             sync_attempts(&mut state, &mcp, &mut recorded_calls);
             let claimed = events
                 .iter()
                 .rev()
                 .find(|event| {
                     event["kind"] == "claimed"
+                        && event["work_id"].as_u64() == Some(work_id)
                         && event["epoch"].as_u64() == Some(epoch)
                         && event["agent"].as_str() == Some(args.instance_id.as_str())
                 })
@@ -1382,10 +1570,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
                 "calls_used_this_invocation": mcp.attempts()
             }));
         }
-        let version = order["version"].as_u64().unwrap_or(0);
         let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
-        let input_fp =
-            sha(&json!({"task_id": binding.task_id, "node": order["node_id"], "version": version}));
         let item = finish_claim_to_handoff(
             &mcp,
             args,
@@ -1397,9 +1582,8 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             &trace,
             work_id,
             epoch,
-            version,
-            &direction,
-            &input_fp,
+            &order,
+            &history,
             &claim_receipt,
         )
         .await?;
@@ -1447,15 +1631,15 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             break;
         }
         // refresh after every item
-        let listed = mcp.call("list_exploration", json!({"task_id": binding.task_id, "after_work_id": state.cursors.after_work_id, "since_id": 0, "limit": 100})).await
-            .map_err(|e| format!("list_exploration: {e}"))?;
+        let listed =
+            fetch_task_listing(&mcp, &binding.task_id, state.cursors.after_work_id).await?;
         sync_attempts(&mut state, &mcp, &mut recorded_calls);
         state.save_atomic(&state_path)?;
         let orders = listed["orders"].as_array().cloned().unwrap_or_default();
         let ledger_guard = LedgerGuard::acquire(&ledger_path)?;
         let ledger = SharedLedger::load(&ledger_path)?;
         drop(ledger_guard);
-        let mut chosen: Option<(Value, String, String)> = None;
+        let mut chosen: Option<(Value, String)> = None;
         let mut block_reason: Option<String> = None;
         for order in &orders {
             if order["status"] != "OPEN" {
@@ -1484,10 +1668,10 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
                 block_reason = Some(block);
                 continue;
             }
-            chosen = Some((order.clone(), direction, input_fp));
+            chosen = Some((order.clone(), direction));
             break;
         }
-        let Some((order, direction, input_fp)) = chosen else {
+        let Some((order, direction)) = chosen else {
             stop_reason = block_reason.unwrap_or_else(|| "no_eligible_order".into());
             break;
         };
@@ -1507,7 +1691,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             stop_reason = "time_below_claim_reserve".into();
             break;
         }
-        let version = order["version"].as_u64().unwrap_or(0);
         // Persist a pending claim record before the write.
         let mut pending_state = state.clone();
         pending_state.mark_pending(PendingWrite {
@@ -1518,7 +1701,14 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             epoch: None,
             request_id: format!("claim-{work_id}-{}", now()),
             expected_marker: "claimed".into(),
-            before_event_id: pending_state.cursors.since_id,
+            before_event_id: listed["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["event_id"].as_u64())
+                .max()
+                .unwrap_or(0)
+                .max(pending_state.cursors.since_id),
             created_at: now(),
             attempts: 1,
         });
@@ -1532,20 +1722,17 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             .map_err(|e| format!("claim_exploration: {e}"))?;
         let epoch = claim["epoch"].as_u64().ok_or("claim missing epoch")?;
         state = LoopState::load_for(&state_path, &scope)?; // still pending; reconcile below
-        let listed_work = mcp
-            .call(
-                "list_exploration",
-                json!({"work_id": work_id, "since_id": 0, "limit": 100}),
-            )
-            .await?;
-        let work_events = listed_work["events"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let since = state
+            .pending
+            .as_ref()
+            .ok_or("missing pending claim")?
+            .before_event_id;
+        let work_events = fetch_work_events(&mcp, work_id, since).await?;
         let claimed_event = work_events
             .iter()
             .find(|e| {
                 e["kind"] == "claimed"
+                    && e["work_id"].as_u64() == Some(work_id)
                     && e["epoch"].as_u64() == Some(epoch)
                     && e["agent"].as_str() == Some(args.instance_id.as_str())
             })
@@ -1563,7 +1750,9 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             result_kind: "claimed".into(),
             handed_off: false,
         };
-        state.reconcile(&claim_receipt);
+        if !state.reconcile(&claim_receipt) {
+            return Err("claim readback mismatch".into());
+        }
         state.record_receipt(&claim_receipt)?;
         state.advance_event_cursor(
             work_events
@@ -1586,9 +1775,8 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             &trace,
             work_id,
             epoch,
-            version,
-            &direction,
-            &input_fp,
+            &order,
+            &work_events,
             &claim_receipt,
         )
         .await?;
@@ -1682,6 +1870,77 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_demands_one_exact_publication_and_a_current_target() {
+        let claim = LoopReceipt {
+            work_id: 1,
+            task_id: "t".into(),
+            agent_id: "a".into(),
+            instance_id: "a".into(),
+            epoch: 2,
+            event_id: 3,
+            result_kind: "claimed".into(),
+            handed_off: false,
+        };
+        let event = json!({"kind":"complete","work_id":1,"agent":"a","epoch":2,"event_id":4,"content":format!("<PM_UNTRUSTED_test>\n{COMPLETE}\n</PM_UNTRUSTED_test>")});
+        let lookup = |events: &[Value]| publication_event(events, &claim, "complete", COMPLETE, 3);
+        assert_eq!(lookup(std::slice::from_ref(&event)).unwrap(), 4);
+        assert!(lookup(&[]).is_err());
+        assert!(lookup(&[event.clone(), event.clone()]).is_err());
+        for (key, value) in [
+            ("work_id", json!(2)),
+            ("event_id", json!(3)),
+            ("epoch", json!(1)),
+            ("agent", json!("b")),
+            ("content", json!("other")),
+        ] {
+            let mut changed = event.clone();
+            changed[key] = value;
+            assert!(lookup(&[changed]).is_err());
+        }
+        let order = json!({"work_id":1,"version":7,"node_id":"N"});
+        let mut ctx = json!({"target":{"node_id":"N","version":7}});
+        validate_target(&ctx, &order, &claim).unwrap();
+        for (key, value) in [("node_id", json!("other")), ("version", Value::Null)] {
+            let mut changed = ctx.clone();
+            changed["target"][key] = value;
+            assert!(validate_target(&changed, &order, &claim).is_err());
+        }
+        ctx["epoch"] = json!(1);
+        assert!(validate_target(&ctx, &order, &claim).is_err());
+    }
+
+    #[test]
+    fn malformed_aux_file_preserves_active_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger.json");
+        let file = dir.path().join("result.json");
+        let mut args = Args {
+            command: "aux-create".into(),
+            ledger: Some(ledger.clone()),
+            aux_id: Some("aux".into()),
+            task_id: Some("t".into()),
+            aux_kind: Some("reproduce".into()),
+            member: Some("a".into()),
+            instance_id: "a:worker".into(),
+            ..Args::default()
+        };
+        aux_command(&args).unwrap();
+        args.command = "aux-claim".into();
+        let lease = aux_command(&args).unwrap();
+        let before = std::fs::read(&ledger).unwrap();
+        args.event_id = lease["lease"]["epoch"].as_u64();
+        args.command = "aux-submit".into();
+        args.result_file = Some(file.clone());
+        std::fs::write(&file, b"{").unwrap();
+        assert!(aux_command(&args)
+            .unwrap_err()
+            .contains("invalid result JSON"));
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+        std::fs::write(file, b"{}").unwrap();
+        aux_command(&args).unwrap();
+    }
 
     fn scope() -> LoopScope {
         LoopScope {
