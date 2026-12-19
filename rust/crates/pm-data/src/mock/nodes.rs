@@ -399,7 +399,10 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             {
                 return Err(DataError::Conflict("node not ready for claim".into()));
             }
-
+            if !req.planner_override {
+                let limit = req.max_active_leases_per_member;
+                check_quota(state, &req.member_key, req.now, limit, None)?;
+            }
             let entry = state.nodes.get_mut(&req.node_id).unwrap();
             let expiry = req.now + req.lease_ttl_seconds;
             let init_dl = if req.planner_override {
@@ -420,6 +423,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             if state.schedule.mode == "pause" {
                 return Ok(None);
             }
+            let limit = req.max_active_leases_per_member;
+            check_quota(state, &req.member_key, req.now, limit, None)?;
             let mut candidates: Vec<(i32, i64, String)> = Vec::new();
             for node in state.nodes.values() {
                 if req
@@ -593,17 +598,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
         now: f64,
     ) -> Result<Vec<MemberLeaseItem>, DataError> {
         self.with_state(|state| {
-            let prefix = format!("{member_key}:");
-            let mut out: Vec<_> = state
-                .nodes
-                .values()
-                .filter(|n| {
-                    n.status == "LEASED"
-                        && n.lease_expires_at.is_some_and(|e| e > now)
-                        && n.claimed_by
-                            .as_deref()
-                            .is_some_and(|c| c == member_key || c.starts_with(&prefix))
-                })
+            let mut out: Vec<_> = member_leases(state, member_key, now)
                 .map(|n| {
                     let exp = n.lease_expires_at.unwrap_or(now);
                     MemberLeaseItem {
@@ -635,21 +630,19 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 .get(&req.node_id)
                 .ok_or_else(|| DataError::NotFound(format!("node {}", req.node_id)))?
                 .lease_epoch;
-            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-                let key = SubmissionReceiptKey {
+            let receipt = req
+                .submission_id
+                .as_ref()
+                .map(|sub_id| SubmissionReceiptKey {
                     operation: "save_checkpoint".into(),
                     member_id: req.member_key.clone(),
                     agent_id: req.agent_id.clone(),
                     node_id: req.node_id.clone(),
                     lease_epoch: req.lease_epoch.unwrap_or(current_epoch),
                     submission_id: sub_id.clone(),
-                };
-                if let Some((stored_digest, cached)) = state.receipts.get(&key) {
-                    if stored_digest != digest {
-                        return Err(DataError::Conflict("submission_id digest mismatch".into()));
-                    }
-                    let mut out: SaveCheckpointOutcome = serde_json::from_str(cached)
-                        .map_err(|e| DataError::Decode(e.to_string()))?;
+                });
+            if let (Some(key), Some(digest)) = (&receipt, &req.request_digest) {
+                if let Some(mut out) = state.replay::<SaveCheckpointOutcome>(key, digest)? {
                     out.replayed = true;
                     return Ok(out);
                 }
@@ -683,18 +676,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 replayed: false,
                 saved_at: req.now,
             };
-            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-                let key = SubmissionReceiptKey {
-                    operation: "save_checkpoint".into(),
-                    member_id: req.member_key.clone(),
-                    agent_id: req.agent_id.clone(),
-                    node_id: req.node_id.clone(),
-                    lease_epoch: out.lease_epoch,
-                    submission_id: sub_id.clone(),
-                };
-                let encoded =
-                    serde_json::to_string(&out).map_err(|e| DataError::Decode(e.to_string()))?;
-                state.receipts.insert(key, (digest.clone(), encoded));
+            if let (Some(key), Some(digest)) = (receipt, &req.request_digest) {
+                state.save_receipt(key, digest, &out)?;
             }
             Ok(out)
         })
@@ -710,21 +693,19 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 .get(&req.node_id)
                 .ok_or_else(|| DataError::NotFound(format!("node {}", req.node_id)))?
                 .lease_epoch;
-            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-                let key = SubmissionReceiptKey {
+            let receipt = req
+                .submission_id
+                .as_ref()
+                .map(|sub_id| SubmissionReceiptKey {
                     operation: "report_failure".into(),
                     member_id: req.member_key.clone(),
                     agent_id: req.agent_id.clone(),
                     node_id: req.node_id.clone(),
                     lease_epoch: req.lease_epoch.unwrap_or(current_epoch),
                     submission_id: sub_id.clone(),
-                };
-                if let Some((stored_digest, cached)) = state.receipts.get(&key) {
-                    if stored_digest != digest {
-                        return Err(DataError::Conflict("submission_id digest mismatch".into()));
-                    }
-                    let mut out: ReportFailureOutcome = serde_json::from_str(cached)
-                        .map_err(|e| DataError::Decode(e.to_string()))?;
+                });
+            if let (Some(key), Some(digest)) = (&receipt, &req.request_digest) {
+                if let Some(mut out) = state.replay::<ReportFailureOutcome>(key, digest)? {
                     out.replayed = true;
                     return Ok(out);
                 }
@@ -802,18 +783,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 released: req.release,
                 replayed: false,
             };
-            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-                let key = SubmissionReceiptKey {
-                    operation: "report_failure".into(),
-                    member_id: req.member_key.clone(),
-                    agent_id: req.agent_id.clone(),
-                    node_id: req.node_id.clone(),
-                    lease_epoch: epoch,
-                    submission_id: sub_id.clone(),
-                };
-                let encoded =
-                    serde_json::to_string(&out).map_err(|e| DataError::Decode(e.to_string()))?;
-                state.receipts.insert(key, (digest.clone(), encoded));
+            if let (Some(key), Some(digest)) = (receipt, &req.request_digest) {
+                state.save_receipt(key, digest, &out)?;
             }
             Ok(out)
         })
@@ -1191,21 +1162,19 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 .task_id
                 .clone();
 
-            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-                let key = SubmissionReceiptKey {
+            let receipt = req
+                .submission_id
+                .as_ref()
+                .map(|sub_id| SubmissionReceiptKey {
                     operation: "submit_proof".into(),
                     member_id: req.member_key.clone(),
                     agent_id: req.agent_id.clone(),
                     node_id: req.node_id.clone(),
                     lease_epoch: req.lease_epoch,
                     submission_id: sub_id.clone(),
-                };
-                if let Some((stored_digest, cached)) = state.receipts.get(&key) {
-                    if stored_digest != digest {
-                        return Err(DataError::Conflict("submission_id digest mismatch".into()));
-                    }
-                    let mut out: CommitVerifiedProofOutcome = serde_json::from_str(cached)
-                        .map_err(|e| DataError::Decode(e.to_string()))?;
+                });
+            if let (Some(key), Some(digest)) = (&receipt, &req.request_digest) {
+                if let Some(mut out) = state.replay::<CommitVerifiedProofOutcome>(key, digest)? {
                     out.replayed = true;
                     return Ok(out);
                 }
@@ -1251,18 +1220,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 merge_version,
                 replayed: false,
             };
-            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-                let key = SubmissionReceiptKey {
-                    operation: "submit_proof".into(),
-                    member_id: req.member_key.clone(),
-                    agent_id: req.agent_id.clone(),
-                    node_id: req.node_id.clone(),
-                    lease_epoch: req.lease_epoch,
-                    submission_id: sub_id.clone(),
-                };
-                let encoded =
-                    serde_json::to_string(&out).map_err(|e| DataError::Decode(e.to_string()))?;
-                state.receipts.insert(key, (digest.clone(), encoded));
+            if let (Some(key), Some(digest)) = (receipt, &req.request_digest) {
+                state.save_receipt(key, digest, &out)?;
             }
             Ok(out)
         })
@@ -1279,21 +1238,19 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 .ok_or_else(|| DataError::NotFound(format!("node {}", req.parent_node_id)))?
                 .clone();
 
-            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-                let key = SubmissionReceiptKey {
+            let receipt = req
+                .submission_id
+                .as_ref()
+                .map(|sub_id| SubmissionReceiptKey {
                     operation: req.operation.clone(),
                     member_id: req.member_key.clone(),
                     agent_id: req.agent_id.clone(),
                     node_id: req.parent_node_id.clone(),
                     lease_epoch: req.lease_epoch.unwrap_or(parent.lease_epoch),
                     submission_id: sub_id.clone(),
-                };
-                if let Some((stored_digest, cached)) = state.receipts.get(&key) {
-                    if stored_digest != digest {
-                        return Err(DataError::Conflict("submission_id digest mismatch".into()));
-                    }
-                    let mut out: CommitDecompositionOutcome = serde_json::from_str(cached)
-                        .map_err(|e| DataError::Decode(e.to_string()))?;
+                });
+            if let (Some(key), Some(digest)) = (&receipt, &req.request_digest) {
+                if let Some(mut out) = state.replay::<CommitDecompositionOutcome>(key, digest)? {
                     out.replayed = true;
                     return Ok(out);
                 }
@@ -1449,26 +1406,13 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                             ));
                         }
                     }
-                    if let Some(limit) = req.max_active_leases_per_member {
-                        let prefix = format!("{}:", req.member_key);
-                        let active = state
-                            .nodes
-                            .values()
-                            .filter(|n| {
-                                n.node_id != req.parent_node_id
-                                    && n.status == "LEASED"
-                                    && n.lease_expires_at.is_some_and(|e| e > req.now)
-                                    && n.claimed_by.as_deref().is_some_and(|c| {
-                                        c == req.member_key || c.starts_with(&prefix)
-                                    })
-                            })
-                            .count() as i64;
-                        if active >= limit {
-                            return Err(DataError::Conflict(
-                                "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
-                            ));
-                        }
-                    }
+                    check_quota(
+                        state,
+                        &req.member_key,
+                        req.now,
+                        req.max_active_leases_per_member,
+                        Some(&req.parent_node_id),
+                    )?;
                     will_keep = true;
                 }
             }
@@ -1547,22 +1491,76 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 keep_reason,
                 replayed: false,
             };
-            if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
-                let key = SubmissionReceiptKey {
-                    operation: req.operation.clone(),
-                    member_id: req.member_key.clone(),
-                    agent_id: req.agent_id.clone(),
-                    node_id: req.parent_node_id.clone(),
-                    lease_epoch: parent.lease_epoch,
-                    submission_id: sub_id.clone(),
-                };
-                let encoded =
-                    serde_json::to_string(&out).map_err(|e| DataError::Decode(e.to_string()))?;
-                state.receipts.insert(key, (digest.clone(), encoded));
+            if let (Some(key), Some(digest)) = (receipt, &req.request_digest) {
+                state.save_receipt(key, digest, &out)?;
             }
             Ok(out)
         })
     }
+}
+
+impl MockNodeWriteState {
+    fn replay<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &SubmissionReceiptKey,
+        digest: &str,
+    ) -> Result<Option<T>, DataError> {
+        let Some((stored, body)) = self.receipts.get(key) else {
+            return Ok(None);
+        };
+        if stored != digest {
+            return Err(DataError::Conflict("submission_id digest mismatch".into()));
+        }
+        serde_json::from_str(body)
+            .map(Some)
+            .map_err(|err| DataError::Decode(err.to_string()))
+    }
+
+    fn save_receipt(
+        &mut self,
+        key: SubmissionReceiptKey,
+        digest: &str,
+        value: &impl serde::Serialize,
+    ) -> Result<(), DataError> {
+        let body =
+            serde_json::to_string(value).map_err(|err| DataError::Decode(err.to_string()))?;
+        self.receipts.insert(key, (digest.to_owned(), body));
+        Ok(())
+    }
+}
+
+fn member_leases<'a>(
+    state: &'a MockNodeWriteState,
+    member: &'a str,
+    now: f64,
+) -> impl Iterator<Item = &'a MockProofNode> {
+    let prefix = format!("{member}:");
+    state.nodes.values().filter(move |n| {
+        n.status == "LEASED"
+            && n.lease_expires_at.is_some_and(|e| e > now)
+            && n.claimed_by
+                .as_deref()
+                .is_some_and(|id| id == member || id.starts_with(&prefix))
+    })
+}
+
+fn check_quota(
+    state: &MockNodeWriteState,
+    member: &str,
+    now: f64,
+    limit: Option<i64>,
+    except: Option<&str>,
+) -> Result<(), DataError> {
+    let Some(cap) = limit else { return Ok(()) };
+    let active = member_leases(state, member, now)
+        .filter(|n| Some(n.node_id.as_str()) != except)
+        .count() as i64;
+    if active >= cap {
+        return Err(DataError::Conflict(
+            "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn current_failures(

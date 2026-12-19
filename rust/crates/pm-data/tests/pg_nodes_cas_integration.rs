@@ -11,6 +11,8 @@
 
 #[path = "common/bootstrap.rs"]
 mod bootstrap;
+#[path = "pg_nodes_cas_integration/member_quota.rs"]
+mod member_quota;
 use pm_data::{
     queue_channel_for_schema, DataError, McpReadRepository, NodeWriteRepository, PgPoolConfig,
     PgPoolHandle, PgRepositories, TaskRepository,
@@ -150,6 +152,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                     lease_ttl_seconds: 600.0,
                     initial_activity_ttl_seconds: 300.0,
                     now: now + step as f64 * 0.01,
+                    max_active_leases_per_member: None,
                 };
                 if let Some(lease) = r.claim_next_node(&req).await.expect("claim_next_node") {
                     assert!(
@@ -1762,6 +1765,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     assert_eq!(rich_bundle.pending_proposals.len(), 1);
     assert_eq!(rich_bundle.failure_aggregates.len(), 2);
     assert_eq!(rich_bundle.failure_aggregates[0].status, "PAUSED");
+    member_quota::check_member_fence(&pool, &repo, now + 7000.).await;
 
     // Clean teardown.
     pool.close().await;

@@ -17,7 +17,6 @@
 [lines]
 "crates/pm-data/src/mock/account.rs" = 1562
 "crates/pm-data/src/mock/nodes.rs" = 1914
-"crates/pm-data/src/repo/nodes/claim.rs" = 1251
 "crates/pm-data/src/repo/nodes/verification.rs" = 1227
 "crates/pm-data/src/repo/planner.rs" = 1103
 "crates/pm-host/src/config.rs" = 1409

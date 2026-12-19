@@ -44,6 +44,15 @@ pub(super) async fn commit_decomposition(
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
+    // A retained child is a new lease. Fence against removal before locking
+    // nodes so its cleanup cannot miss a concurrent parent-to-child transfer.
+    let removed = req.keep_child_id.is_some()
+        && crate::oauth::member_removed(&mut tx, &req.member_key).await?;
+
+    if req.keep_child_id.is_some() && req.max_active_leases_per_member.is_some() {
+        super::member_quota::lock_member(&mut tx, &req.member_key).await?;
+    }
+
     // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
     let mut lock_set = BTreeSet::new();
     lock_set.insert(req.parent_node_id.clone());
@@ -105,6 +114,10 @@ pub(super) async fn commit_decomposition(
             tx.commit().await?;
             return Ok(replayed);
         }
+    }
+
+    if removed {
+        return Err(DataError::Conflict("member removed".into()));
     }
 
     // 3. Enforce strict parent lease CAS & pending counterexample guard.
@@ -355,19 +368,8 @@ pub(super) async fn commit_decomposition(
             }
 
             if let Some(limit) = req.max_active_leases_per_member {
-                // Literal prefix for strpos; LIKE would treat _ / % as wildcards.
-                let prefix = format!("{}:", req.member_key);
-                let active_count: i64 = sqlx::query_scalar(COUNT_MEMBER_ACTIVE_LEASES)
-                    .bind(&req.member_key)
-                    .bind(&prefix)
-                    .bind(req.now)
-                    .fetch_one(&mut *tx)
+                super::member_quota::check_locked_limit(&mut tx, &req.member_key, limit, req.now)
                     .await?;
-                if active_count >= limit {
-                    return Err(DataError::Conflict(
-                        "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
-                    ));
-                }
             }
 
             let raw_expiry = req.now + req.lease_ttl_seconds.max(1.0);
@@ -542,10 +544,3 @@ SELECT EXISTS(
     SELECT 1 FROM nodes
     WHERE claimed_by = $1 AND status = 'LEASED' AND lease_expires_at > $2
 )";
-
-const COUNT_MEMBER_ACTIVE_LEASES: &str = "
-SELECT COUNT(*)
-FROM nodes
-WHERE status = 'LEASED'
-  AND lease_expires_at > $3
-  AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)";

@@ -23,6 +23,8 @@
 
 mod claim;
 mod decomposition;
+mod leases;
+mod member_quota;
 mod overview;
 mod verification;
 
@@ -403,7 +405,7 @@ impl NodeWriteRepository for PgRepositories {
     }
 
     async fn renew_lease(&self, req: &RenewLeaseRequest) -> Result<LeaseStatusRecord, DataError> {
-        claim::renew_lease(self, req).await
+        leases::renew_lease(self, req).await
     }
 
     async fn get_lease_status(
@@ -412,7 +414,7 @@ impl NodeWriteRepository for PgRepositories {
         agent_id: Option<&str>,
         now: f64,
     ) -> Result<Option<LeaseStatusRecord>, DataError> {
-        claim::get_lease_status(self, node_id, agent_id, now).await
+        leases::get_lease_status(self, node_id, agent_id, now).await
     }
 
     async fn list_open_nodes(
@@ -420,7 +422,7 @@ impl NodeWriteRepository for PgRepositories {
         task_id: &str,
         now: f64,
     ) -> Result<Vec<OpenNodeItem>, DataError> {
-        claim::list_open_nodes(self, task_id, now).await
+        leases::list_open_nodes(self, task_id, now).await
     }
 
     async fn list_active_leases(
@@ -428,7 +430,7 @@ impl NodeWriteRepository for PgRepositories {
         member_key: &str,
         now: f64,
     ) -> Result<Vec<MemberLeaseItem>, DataError> {
-        claim::list_active_leases(self, member_key, now).await
+        leases::list_active_leases(self, member_key, now).await
     }
 
     async fn save_checkpoint(
