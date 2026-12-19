@@ -152,7 +152,11 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 - **SCOPED_TOOLS（8）** = RESEARCH_TOOLS − {claim_exploration, claim_next_exploration}
 - **ADMIN_TOOLS（2）**：publish_global_notice, revoke_global_notice
 
-启用原生验证执行器时，`submit_skeleton` 和 `submit_refinement` 会向受信 Worker 提交 L1 胶水证明，等待期间释放数据库锁。只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时，Host 才写入拆解。等待超过 20 秒会返回 `glue verification pending`，客户端可使用相同参数和提交 ID 重试，复用已入队的作业。正式提交前可用 `tools/list` 查看当前路由支持的参数。
+启用原生验证执行器时，`submit_skeleton` 和 `submit_refinement` 会向受信 Worker 提交 L1 胶水证明。入队事务提交后，监听队列的进程会收到 `verification_queued:<job_id>` 通知。Host 在等待期间释放数据库锁，只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
+
+为便于断线恢复，首次提交就应同时传入 `lease_epoch` 与 `submission_id`，并保存完整请求。`submit_skeleton` 必须提供这两个字段。若 20 秒后作业仍在排队或执行，Host 返回 `glue verification pending` 和内部作业编号。客户端应等待片刻，用原身份、原租约轮次、原提交 ID 和相同参数再次调用原工具。这个调用可能完成拆解。内部编号仅供诊断，不能传给公开证明作业查询接口。
+
+同一提交复用已有执行及尝试次数，只有从未被领取就已过期的作业可以重新入队。成功回执可在租约释放后重放，并返回原子节点标识。同一提交 ID 搭配不同内容会返回冲突。若租约已失效且没有成功回执，请先查阅 `get_lease_status`。
 
 实际可见工具由 `tools/list` 返回，受角色、任务创建策略和探索范围约束。受限研究会话还可读取 `get_decomposition_guide`，仅移交会话只列出 `list_exploration` 和 `publish_exploration`。
 

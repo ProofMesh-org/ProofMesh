@@ -397,7 +397,7 @@ fn contract(name: &str, upstream: bool) -> Contract {
                 properties["version"] = epoch();
             }
             (
-                "Split a proof skeleton with 1–8 named holes into children. Set keep_hole to retain one lease.",
+                "Split a proof skeleton with 1–8 named holes into children. Set keep_hole to retain one lease. If glue is pending, retry with the original arguments, including lease_epoch and submission_id.",
                 &["node_id","skeleton_proof","lease_epoch","submission_id"], properties,
             )
         }
@@ -418,7 +418,7 @@ fn contract(name: &str, upstream: bool) -> Contract {
                 properties["version"] = epoch();
             }
             (
-                "Refine a leased node with glue and 2–4 total children. Supply child_specs even if all children are shared.",
+                "Refine a leased node with glue and 2–4 total children. Supply child_specs even if all children are shared. Provide lease_epoch and submission_id together for recovery. If glue is pending, retry with the original arguments.",
                 &["node_id","glue_proof","child_specs"], properties,
             )
         }

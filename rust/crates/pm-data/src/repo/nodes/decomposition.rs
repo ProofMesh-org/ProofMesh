@@ -56,13 +56,16 @@ pub(super) async fn commit_decomposition(
         // No open transaction or pooled connection during compilation.
         request.lease_epoch = Some(epoch);
         request.expected_version = Some(version);
+        let mut delay = std::time::Duration::from_millis(250);
         loop {
             if started.elapsed().as_secs() >= 20 {
                 return Err(DataError::Unavailable(format!(
-                    "glue verification pending ({job_id}); retry the same submission"
+                    "glue verification pending (job_id={job_id}, lease_epoch={epoch}). Retry with the original parameters and submission_id"
                 )));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let remaining = std::time::Duration::from_secs(20).saturating_sub(started.elapsed());
+            tokio::time::sleep(delay.min(remaining)).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(2));
             let pending: bool = sqlx::query_scalar(
                 "SELECT status IN ('QUEUED','CLAIMED') FROM verification_jobs WHERE job_id=$1",
             )
@@ -297,7 +300,9 @@ async fn attempt(
                 return Err(DataError::Conflict("child import is not allowed".into()));
             }
         }
-        if let Some(job_id) = verify_glue(&mut tx, req, parent, &obligation).await? {
+        if let Some(job_id) =
+            verify_glue(&mut tx, &repo.notify_channel, req, parent, &obligation).await?
+        {
             tx.commit().await?;
             return Ok(Attempt::Pending {
                 job_id,
@@ -583,6 +588,7 @@ async fn attempt(
 /// execution only when the lease, request and generated Lean input agree.
 async fn verify_glue(
     db: &mut sqlx::PgConnection,
+    channel: &str,
     req: &CommitDecompositionRequest,
     parent: &LockedDecompRow,
     obligation: &runner::Obligation,
@@ -591,7 +597,7 @@ async fn verify_glue(
     let digest = req.request_digest.as_deref().unwrap_or_default();
     let previous = sqlx::query(
         "SELECT job_id,status,attempts,result_json,submission_request_digest,
-        source,expected_signature,audit_target,required_imports
+        source,expected_signature,audit_target,required_imports,required_modules
         FROM verification_jobs
         WHERE submission_operation=$1 AND submission_member_id=$2 AND submission_agent_id=$3
           AND node_id=$4 AND submission_lease_epoch=$5 AND submission_id=$6
@@ -614,11 +620,16 @@ async fn verify_glue(
                 "submission_id reused with different content".into(),
             ));
         }
+        let imports = decode_json_vec(row.try_get("required_imports")?)?;
+        let builds = decode_json_vec(row.try_get("required_modules")?)?;
         if same_request
             && row.try_get::<&str, _>("source")? == obligation.source
             && row.try_get::<&str, _>("expected_signature")? == obligation.signature
             && row.try_get::<&str, _>("audit_target")? == obligation.target
-            && decode_json_vec(row.try_get("required_imports")?)? == obligation.required
+            && builds == obligation.required_modules
+            // Pre-upgrade jobs stored only pins in both columns. Their source
+            // still identifies every bare import, so keep their attempt budget.
+            && (imports == obligation.required_imports || imports == builds)
         {
             let verdict = row
                 .try_get::<Option<&str>, _>("result_json")?
@@ -643,6 +654,10 @@ async fn verify_glue(
                     )))
                 }
             }
+        } else if req.submission_id.is_some() {
+            return Err(DataError::Conflict(
+                "glue verification inputs changed since the original submission".into(),
+            ));
         }
     }
     let id = runner::queue(
@@ -660,6 +675,7 @@ async fn verify_glue(
         },
     )
     .await?;
+    emit_notify(db, channel, &format!("verification_queued:{id}")).await?;
     Ok(Some(id))
 }
 

@@ -6,7 +6,7 @@ use pm_domain::{
     CommitVerifiedProofRequest, EnqueueVerificationJobRequest, PublicVerificationJobRecord,
 };
 use serde_json::{json, Value};
-use sqlx::{Connection, PgConnection, Row};
+use sqlx::{postgres::PgRow, Connection, PgConnection, Row};
 
 pub(super) struct Obligation {
     pub task_id: String,
@@ -14,7 +14,8 @@ pub(super) struct Obligation {
     pub source: String,
     pub signature: String,
     pub target: String,
-    pub required: Vec<String>,
+    pub required_imports: Vec<String>,
+    pub required_modules: Vec<String>,
 }
 
 fn strings(raw: &str) -> Result<Vec<String>, DataError> {
@@ -72,7 +73,8 @@ pub(super) async fn obligation(
         .map_err(|e| DataError::Decode(e.to_string()))?;
     let overlays: Value = serde_json::from_str(row.try_get("overlay_pins")?)
         .map_err(|e| DataError::Decode(e.to_string()))?;
-    let mut required = std::collections::BTreeSet::new();
+    let mut required_imports = Vec::new();
+    let mut required_modules = Vec::new();
     let mut source = String::new();
     for module in &imports {
         source.push_str(&format!("import {module}\n"));
@@ -81,16 +83,26 @@ pub(super) async fn obligation(
                 "pinned overlays require the compatibility runner".into(),
             ));
         }
-        if let Some(item) = pins["modules"].get(module) {
-            let pin = item["build_sha256"]
-                .as_str()
-                .ok_or_else(|| DataError::Conflict(format!("missing build pin for {module}")))?;
-            required.insert(format!("{module}@{pin}"));
-        } else if let Some(pin) = pins.get(module).and_then(Value::as_str) {
-            required.insert(format!("{module}@{pin}"));
+        // Workers match bare names against modules, and build references against
+        // module_builds. Only pinned builds belong in the execution manifest.
+        let pin =
+            if let Some(item) = pins["modules"].get(module) {
+                Some(item["build_sha256"].as_str().ok_or_else(|| {
+                    DataError::Conflict(format!("missing build pin for {module}"))
+                })?)
+            } else {
+                pins.get(module).and_then(Value::as_str)
+            };
+        if let Some(pin) = pin {
+            let build = format!("{module}@{pin}");
+            required_modules.push(build.clone());
+            required_imports.push(build);
+        } else {
+            required_imports.push(module.clone());
         }
     }
-    let required = required.into_iter().collect();
+    // Keep the original ordering of build references across rolling upgrades.
+    required_modules.sort();
     let prelude: &str = row.try_get("shared_prelude")?;
     if !prelude.is_empty() {
         source.push_str(&format!(
@@ -146,7 +158,8 @@ pub(super) async fn obligation(
         source,
         signature,
         target: format!("{namespace}.goal"),
-        required,
+        required_imports,
+        required_modules,
     })
 }
 
@@ -176,14 +189,15 @@ pub(super) async fn queue(
         requires_mathlib,required_imports,required_modules,trust_tier,preferred_member_id,created_at,task_id,node_id,
         submission_operation,submission_member_id,submission_agent_id,submission_lease_epoch,
         submission_id,submission_request_digest,expires_at,allow_sorry)
-        VALUES('native_' || gen_random_uuid()::text,'L1','lean','QUEUED',$1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$9+1800,$18)
+        VALUES('native_' || gen_random_uuid()::text,'L1','lean','QUEUED',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$10+1800,$19)
         RETURNING job_id")
         .bind(&job.source)
         .bind(&job.signature)
         .bind((!draft).then_some(&job.target))
         .bind(json!(job.imports).to_string())
         .bind(i32::from(mathlib))
-        .bind(json!(job.required).to_string())
+        .bind(json!(job.required_imports).to_string())
+        .bind(json!(job.required_modules).to_string())
         .bind(if draft {"DRAFT"} else {"AUTHORITATIVE"})
         .bind(draft.then_some(key.member))
         .bind(key.now)
@@ -259,6 +273,34 @@ pub(super) fn passed(result: &Value) -> bool {
         && result["backend"] == "lean"
 }
 
+fn proof_commit_request(row: &PgRow, now: f64) -> Result<CommitVerifiedProofRequest, DataError> {
+    if row.try_get::<&str, _>("trust_tier")? != "AUTHORITATIVE" {
+        return Err(DataError::Conflict("expected authoritative proof".into()));
+    }
+    let raw = row
+        .try_get::<Option<&str>, _>("request_json")?
+        .ok_or_else(|| DataError::Decode("missing proof request".into()))?;
+    let payload: ProofPayload =
+        serde_json::from_str(raw).map_err(|_| DataError::Decode("invalid proof request".into()))?;
+    let [input_tokens, output_tokens, total_tokens] = payload.tokens;
+    Ok(CommitVerifiedProofRequest {
+        node_id: row.try_get("node_id")?,
+        agent_id: row.try_get("agent_id")?,
+        member_key: row.try_get("member_id")?,
+        lease_epoch: row.try_get("lease_epoch")?,
+        expected_version: row.try_get("node_version")?,
+        proof_body: payload.proof_body,
+        helpers: payload.helpers,
+        imports: strings(row.try_get("allowed_imports")?)?,
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        submission_id: Some(row.try_get("submission_id")?),
+        request_digest: Some(row.try_get("request_digest")?),
+        now,
+    })
+}
+
 impl PgRepositories {
     pub async fn settle_native_verification(&self, now: f64) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
@@ -298,36 +340,18 @@ impl PgRepositories {
         result["execution_class"] = json!(row.try_get::<Option<&str>, _>("execution_class")?);
         let mut ok = row.try_get::<&str, _>("verdict")? == "DONE" && passed(&result);
         if ok && operation == "submit_proof" {
-            let payload: ProofPayload = serde_json::from_str(row.try_get("request_json")?)
-                .map_err(|e| DataError::Decode(e.to_string()))?;
-            let [input_tokens, output_tokens, total_tokens] = payload.tokens;
-            let request = CommitVerifiedProofRequest {
-                node_id: row.try_get("node_id")?,
-                agent_id: row.try_get("agent_id")?,
-                member_key: row.try_get("member_id")?,
-                lease_epoch: row.try_get("lease_epoch")?,
-                expected_version: row.try_get("node_version")?,
-                proof_body: payload.proof_body,
-                helpers: payload.helpers,
-                imports: strings(row.try_get("allowed_imports")?)?,
-                input_tokens,
-                output_tokens,
-                total_tokens,
-                submission_id: Some(row.try_get("submission_id")?),
-                request_digest: Some(row.try_get("request_digest")?),
-                now,
-            };
-            if row.try_get::<&str, _>("trust_tier")? != "AUTHORITATIVE" {
-                return Err(DataError::Conflict("expected authoritative proof".into()));
+            let commit = async {
+                let request = proof_commit_request(&row, now)?;
+                super::verification::commit_in_transaction(self, &request, tx.begin().await?).await
             }
-            match super::verification::commit_in_transaction(self, &request, tx.begin().await?)
-                .await
-            {
+            .await;
+            // A malformed stored request is terminal for this job. Let storage
+            // failures propagate so a later pass can retry the entire transaction.
+            match commit {
                 Ok(receipt) => result["commit"] = json!(receipt),
-                Err(DataError::Conflict(message)) => {
+                Err(DataError::Conflict(message) | DataError::Decode(message)) => {
                     ok = false;
-                    result["errors"] = json!([message]);
-                    result["retryable"] = json!(false);
+                    result = json!({"errors":[message],"retryable":false});
                 }
                 Err(error) => return Err(error),
             }
@@ -340,7 +364,7 @@ impl PgRepositories {
             .bind(job)
         .bind(status)
         .bind(now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE public_verification_jobs SET status=$2,result_json=$3,runner=NULL WHERE job_id=$1")
+        sqlx::query("UPDATE public_verification_jobs SET status=$2,result_json=$3,runner=NULL,runner_expires_at=NULL WHERE job_id=$1")
             .bind(job)
         .bind(status)
         .bind(result.to_string()).execute(&mut *tx).await?;

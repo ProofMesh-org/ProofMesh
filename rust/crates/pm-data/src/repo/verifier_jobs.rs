@@ -614,34 +614,27 @@ WITH candidate AS (
             ))
             AND (
                 job.required_imports = '[]'
-                OR (
-                    job.kind <> 'L2'
-                    AND job.backend = 'mock'
-                    AND worker.backend = 'mock'
-                    AND pm_json_type(worker.capabilities, '$.mock_static_imports') = 'true'
-                )
-                OR (
-                    pm_json_type(job.required_imports) = 'array'
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM (SELECT pm_json_extract_jsonb(worker.capabilities, '$') AS caps) AS wc
-                        CROSS JOIN pm_json_each(job.required_imports) AS needed
-                        CROSS JOIN LATERAL (
-                            SELECT CASE
-                                WHEN strpos(needed.value, '@') > 0 THEN
-                                    CASE WHEN job.kind = 'L2' THEN 'l2_module_builds' ELSE 'module_builds' END
-                                ELSE
-                                    CASE WHEN job.kind = 'L2' THEN 'l2_modules' ELSE 'modules' END
-                            END AS field
-                        ) AS target
-                        WHERE (
-                            needed.type = 'text'
-                            AND needed.value IS NOT NULL
-                            AND jsonb_typeof(wc.caps -> target.field) = 'array'
-                            AND (wc.caps -> target.field) ? needed.value
-                        ) IS NOT TRUE
-                    )
-                )
+                OR (job.kind <> 'L2' AND job.backend = 'mock' AND worker.backend = 'mock'
+                    AND pm_json_type(worker.capabilities, '$.mock_static_imports') = 'true')
+                OR (pm_json_type(job.required_imports) = 'array' AND NOT EXISTS (
+                    SELECT 1 FROM (SELECT pm_json_extract_jsonb(worker.capabilities, '$') AS caps) AS wc
+                    CROSS JOIN pm_json_each(job.required_imports) AS needed
+                    CROSS JOIN LATERAL (SELECT
+                        (CASE WHEN job.kind = 'L2' THEN 'l2_' ELSE '' END) ||
+                        (CASE WHEN strpos(needed.value, '@') > 0 THEN 'module_builds' ELSE 'modules' END)
+                        AS field) AS target
+                    WHERE (needed.type = 'text' AND (
+                        (jsonb_typeof(wc.caps -> target.field) = 'array'
+                         AND (wc.caps -> target.field) ? needed.value)
+                        -- Standard Lean inventories report Mathlib separately from extensions.
+                        OR (job.kind = 'L1' AND job.backend = 'lean' AND strpos(needed.value, '@') = 0
+                            AND (needed.value = 'Mathlib' OR starts_with(needed.value, 'Mathlib.'))
+                            AND (wc.caps -> 'mathlib_available' = 'true'::jsonb
+                                 OR (jsonb_typeof(wc.caps -> 'mathlib_rev') = 'string'
+                                     AND wc.caps ->> 'mathlib_rev' <> '')
+                                 OR (job.requires_mathlib <> 0 AND worker.selfcheck_interval IS NOT NULL)))
+                    )) IS NOT TRUE
+                ))
             )
       )
     ORDER BY CASE WHEN $14 AND preferred_member_id = $6 THEN 0 ELSE 1 END, priority DESC, created_at ASC, seq ASC
