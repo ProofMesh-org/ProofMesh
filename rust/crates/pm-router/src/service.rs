@@ -314,16 +314,6 @@ pub trait VerifierControlService: Send + Sync {
     }
 }
 
-/// Authentication outcome for `POST /mcp`.
-#[derive(Debug, Clone)]
-pub enum McpAuthOutcome {
-    /// Authenticated native MCP session (member, host planner, or Prover instance).
-    Session(McpSession),
-    /// Dynamic `pmx_*` research-delegation token owned by Python `exploration.py`;
-    /// forward the request transparently to the Python Host fallback.
-    FallbackResearchDelegation,
-}
-
 /// Phase 3 MCP JSON-RPC 2.0 and verification-job HTTP control-plane boundary
 /// consumed by `POST /mcp`, `POST /api/verification-jobs`, and
 /// `GET /api/verification-jobs/{job_id}`.
@@ -333,16 +323,13 @@ pub trait McpControlService: Send + Sync {
         &self,
         credentials: Credentials<'_>,
         now: f64,
-    ) -> Result<McpAuthOutcome, DomainError>;
+    ) -> Result<McpSession, DomainError>;
 
     async fn authenticate_verification_job(
         &self,
         credentials: Credentials<'_>,
         now: f64,
     ) -> Result<McpSession, DomainError>;
-
-    /// Annotate only text already released to this session by the upstream.
-    async fn annotate_handoffs(&self, _session: &McpSession, _rows: &mut [Value]) {}
 
     async fn dispatch_mcp(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome;
 
@@ -364,10 +351,7 @@ pub trait McpControlService: Send + Sync {
     /// surface of the `search_toolkit_catalog` MCP tool. `params` carries the
     /// same keys as the MCP tool arguments (query, task_id, kind, stage,
     /// only_importable, limit, offset) with JSON-typed values.
-    async fn toolkit_search(
-        &self,
-        params: &Value,
-    ) -> Result<pm_service::mcp::ToolkitSearchOutcome, DomainError>;
+    async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError>;
 }
 
 /// Planner control-plane boundary consumed by `/api/tasks`,

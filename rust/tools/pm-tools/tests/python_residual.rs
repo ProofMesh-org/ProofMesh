@@ -141,11 +141,6 @@ fn forbidden(path: &str, line: &str) -> bool {
         return !matches!(
             (path, line),
             (
-                "rust/crates/pm-host/src/main.rs",
-                r#".header("x-upstream", "python")"#
-                    | r#"Some("python")"#
-                    | r#"assert_eq!(headers["x-upstream"], "python");"#
-            ) | (
                 "rust/tools/pm-tools/src/bin/check-compat-matrix.rs",
                 r#".unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),"#
             ) | (

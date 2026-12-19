@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use pm_data::MockNodeWriteRepo;
 use pm_domain::DomainError;
 use pm_service::auth::AuthContext;
-use pm_service::mcp::catalog::{McpRoutingPolicy, McpToolRoute, DEFAULT_NATIVE_RUST_TOOLS};
+use pm_service::mcp::catalog::{is_known_tool, is_planner_tool};
 use pm_service::mcp::planner_tools::PlannerToolsBackend;
 use pm_service::mcp::{McpConfig, McpOutcome, McpService, McpSession};
 use serde_json::{json, Value};
@@ -60,11 +60,10 @@ fn reply(outcome: McpOutcome) -> Value {
 }
 
 #[test]
-fn all_planner_tools_are_native_by_default() {
-    let policy = McpRoutingPolicy::default();
+fn all_planner_tools_are_known_planner_tools() {
     for tool in PLANNER_TOOLS {
-        assert!(DEFAULT_NATIVE_RUST_TOOLS.contains(&tool));
-        assert_eq!(policy.route(tool), McpToolRoute::NativeRust, "{tool}");
+        assert!(is_known_tool(tool), "{tool}");
+        assert!(is_planner_tool(tool), "{tool}");
     }
 }
 

@@ -114,7 +114,7 @@ pub fn build_router(state: AppState) -> Router {
                     } else if request.method() == axum::http::Method::POST {
                         routes::planner::create_task(state, request).await
                     } else {
-                        crate::fallback::proxy(state, request).await
+                        crate::route_not_taken_over()
                     }
                 },
             ),
@@ -262,7 +262,7 @@ pub fn build_router(state: AppState) -> Router {
                     match *request.method() {
                         axum::http::Method::GET => routes::planner::catalogue_get(state, request).await,
                         axum::http::Method::POST => routes::planner::catalogue_create(state, request).await,
-                        _ => crate::fallback::proxy(state, request).await,
+                        _ => crate::route_not_taken_over(),
                     }
                 }),
             )
@@ -366,7 +366,7 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     let middleware_state = state.clone();
-    app.fallback(fallback::proxy)
+    app.fallback(|| async { route_not_taken_over() })
         .layer(from_fn_with_state(
             middleware_state,
             middleware::request_context,

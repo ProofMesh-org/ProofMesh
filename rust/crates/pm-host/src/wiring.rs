@@ -33,9 +33,9 @@ use pm_domain::{
 };
 use pm_router::{
     build_router, now_seconds, AccountControlService, AppState, DeviceFlowControlService,
-    FallbackHandler, LiveResponse, McpAuthOutcome, McpControlService, MetricsService,
-    PlannerControlService, ReadService, RouterTelemetry, RuntimeFlags, SettingsControlService,
-    UnwiredAccountControlService, UnwiredDeviceFlowService, VerifierControlService,
+    LiveResponse, McpControlService, MetricsService, PlannerControlService, ReadService,
+    RouterTelemetry, RuntimeFlags, SettingsControlService, UnwiredAccountControlService,
+    UnwiredDeviceFlowService, VerifierControlService,
 };
 use pm_service::account::sha256_hex;
 use pm_service::account::web::{GitHubWebApi, GitHubWebService, WebFlow};
@@ -43,7 +43,6 @@ use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, Rea
 use pm_service::goldbach::{GoldbachGatewayService, GoldbachGatewaySurface};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
-use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::oauth::OAuthManager;
@@ -63,7 +62,6 @@ use crate::background::{
     HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
-use crate::fallback::{ProxyFallback, Upstream};
 #[cfg(unix)]
 use pm_host::host_sync::PublicReader;
 use pm_host::proofmesh_report::spawn_proofmesh_report_loop;
@@ -840,38 +838,15 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
     let mut mcp = McpConfig {
         default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
         max_active_leases_per_member: Some(config.max_active_leases_per_member.unwrap_or(4)),
-        forward_scoped_toolkit: config.fallback_upstream.is_some(),
+        native_decomposition: config.runs_native_verification(),
         ..McpConfig::default()
     };
-    if config.mcp_fallback_all {
-        mcp.routing = McpRoutingPolicy::fallback_all();
-        return Ok(mcp);
-    }
     if let Some(path) = &config.signature_index {
         mcp.signature_index = Arc::new(SignatureIndex::from_path(path)?);
     }
     if let Some(path) = &config.toolkit_catalog {
         mcp.toolkit_catalog = Arc::new(ToolkitCatalog::from_path(path)?);
     }
-    // Only advertise native decomposition when the PG repository dispatches
-    // authoritative L1 checks. Mixed deployments can opt into the runner.
-    let native_glue = config.runs_native_verification();
-    let glue_tools = ["submit_skeleton", "submit_refinement"];
-    let extra = if native_glue { &glue_tools[..] } else { &[] };
-    mcp.routing = McpRoutingPolicy::new(
-        DEFAULT_NATIVE_RUST_TOOLS
-            .iter()
-            .chain(extra)
-            .copied()
-            .filter(|tool| match *tool {
-                // The upstream still owns task-specific verifier and compiler coverage.
-                "get_task_overview" => false,
-                "get_allowed_import_signatures" | "search_task_imports" => {
-                    config.signature_index.is_some()
-                }
-                _ => true,
-            }),
-    );
     Ok(mcp)
 }
 

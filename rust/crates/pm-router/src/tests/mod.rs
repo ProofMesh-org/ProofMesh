@@ -3,7 +3,6 @@ mod oauth;
 use super::*;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
-use axum::response::Response;
 use http_body_util::BodyExt;
 use pm_domain::{
     DeviceActivateSpec, DevicePollOutcome, DeviceStartOutcome, DomainError, GitHubAccountRead,
@@ -427,19 +426,6 @@ fn patrol_candidate_fixture() -> Value {
     })
 }
 
-struct StubFallback;
-
-#[async_trait::async_trait]
-impl FallbackHandler for StubFallback {
-    async fn forward(&self, request: Request<Body>) -> Response {
-        Response::builder()
-            .status(StatusCode::IM_A_TEAPOT)
-            .header("x-upstream", "python")
-            .body(Body::from(request.uri().path().to_string()))
-            .expect("fallback response")
-    }
-}
-
 fn runtime_info() -> RuntimeInfo {
     RuntimeInfo {
         service: SERVICE_NAME.to_string(),
@@ -604,105 +590,6 @@ async fn health_requires_a_credential_and_reports_the_member() {
     assert_eq!(payload["member_id"], "Ada");
     assert_eq!(payload["version"], HOST_VERSION);
     assert_eq!(payload["backend"], "lean");
-}
-
-#[tokio::test]
-async fn health_reads_only_current_policy_flags_for_the_same_member() {
-    struct PolicyFallback(Value);
-
-    #[async_trait::async_trait]
-    impl FallbackHandler for PolicyFallback {
-        async fn forward(&self, request: Request<Body>) -> Response {
-            assert_eq!(request.uri(), "/api/health");
-            assert_eq!(
-                request.headers()[header::AUTHORIZATION],
-                "Bearer named-planner"
-            );
-            assert!(!request.headers().contains_key(header::COOKIE));
-            routes::json_response(&self.0)
-        }
-    }
-
-    let mut upstream = json!({
-        "ok": true, "role": "planner", "member_id": "PlanA",
-        "version": "legacy", "roles": ["admin"],
-        "planner_configures_exploration": true,
-        "allow_planner_adopt": true,
-        "allow_agent_approve_replan": true,
-    });
-    let router = |value: Value| {
-        build_router(
-            state_with(&[RouteGroup::Health]).with_fallback(Some(Arc::new(PolicyFallback(value)))),
-        )
-    };
-    let app = router(upstream.clone());
-    let (status, _, _) = call(app.clone(), request("/api/health")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    let mut req = request_with_token("/api/health?ignored=1", "named-planner");
-    req.headers_mut()
-        .insert(header::COOKIE, "other=value".parse().unwrap());
-    let (status, _, body) = call(app, req).await;
-    assert_eq!(status, StatusCode::OK);
-    let payload = json(&body);
-    assert_eq!(payload["version"], HOST_VERSION);
-    assert!(payload.get("roles").is_none());
-    assert_eq!(payload["planner_configures_exploration"], true);
-    assert_eq!(payload["allow_planner_adopt"], true);
-    assert_eq!(payload["allow_agent_approve_replan"], true);
-
-    let native = build_router(
-        state_with(&[RouteGroup::Health, RouteGroup::Mcp])
-            .with_fallback(Some(Arc::new(PolicyFallback(upstream.clone())))),
-    );
-    let (_, _, body) = call(native, request_with_token("/api/health", "named-planner")).await;
-    let payload = json(&body);
-    assert!(payload.get("allow_agent_approve_replan").is_none());
-    assert_eq!(payload["planner_configures_exploration"], true);
-    assert_eq!(payload["allow_planner_adopt"], true);
-
-    upstream["planner_configures_exploration"] = json!("true");
-    upstream["allow_planner_adopt"] = json!(false);
-    let req = || request_with_token("/api/health", "named-planner");
-    let (_, _, body) = call(router(upstream.clone()), req()).await;
-    let payload = json(&body);
-    assert!(payload.get("planner_configures_exploration").is_none());
-    assert!(payload.get("allow_planner_adopt").is_none());
-    assert_eq!(payload["allow_agent_approve_replan"], true);
-
-    upstream["member_id"] = json!("PlanB");
-    let (_, _, body) = call(router(upstream), req()).await;
-    assert!(json(&body).get("allow_agent_approve_replan").is_none());
-}
-
-#[tokio::test]
-async fn stalled_policy_lookup_keeps_the_native_health_deadline() {
-    struct Stalled;
-    #[async_trait::async_trait]
-    impl FallbackHandler for Stalled {
-        async fn forward(&self, _: Request<Body>) -> Response {
-            std::future::pending().await
-        }
-    }
-    let app = build_router(
-        state_with(&[RouteGroup::Health])
-            .with_timeout(Duration::from_secs(1))
-            .with_fallback(Some(Arc::new(Stalled))),
-    );
-    let (status, _, body) = call(app, request_with_token("/api/health", "named-planner")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["member_id"], "PlanA");
-}
-
-#[tokio::test]
-async fn unavailable_policy_upstream_preserves_native_health() {
-    let app =
-        build_router(state_with(&[RouteGroup::Health]).with_fallback(Some(Arc::new(StubFallback))));
-    let (status, _, body) = call(app, request_with_token("/api/health", "named-planner")).await;
-    assert_eq!(status, StatusCode::OK);
-    let payload = json(&body);
-    assert_eq!(payload["member_id"], "PlanA");
-    assert!(payload.get("planner_configures_exploration").is_none());
 }
 
 #[tokio::test]
@@ -917,9 +804,7 @@ async fn query_budget_is_shared_by_member_and_slot_but_never_by_writes() {
     for mode in [TrafficMode::Observe, TrafficMode::Enforce, TrafficMode::Off] {
         let app = build_router(
             state_with(&RouteGroup::ALL)
-                .with_mcp_service(Some(Arc::new(StubMcp {
-                    scoped_forward: false,
-                })))
+                .with_mcp_service(Some(Arc::new(StubMcp)))
                 .with_metrics_service(Some(Arc::new(StubMetrics)))
                 .with_traffic(TrafficConfig {
                     mode,
@@ -1020,24 +905,15 @@ async fn tasks_rejects_unknown_and_malformed_query_parameters() {
 }
 
 #[tokio::test]
-async fn non_get_methods_fall_through_to_the_fallback() {
-    let app = build_router(state().with_fallback(Some(Arc::new(StubFallback))));
+async fn non_get_methods_return_not_found_when_not_registered() {
     let post = Request::builder()
         .method("POST")
         .uri("/api/tasks")
         .body(Body::empty())
         .expect("request");
-    let (status, _, _) = call(app.clone(), post).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-
-    // Without a fallback the request is reported as unhandled, not 405.
-    let post = Request::builder()
-        .method("POST")
-        .uri("/api/tasks")
-        .body(Body::empty())
-        .expect("request");
-    let (status, _, _) = call(build_router(state()), post).await;
+    let (status, _, body) = call(build_router(state()), post).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["error"], "route_not_taken_over");
 }
 
 #[tokio::test]
@@ -1081,8 +957,8 @@ async fn routes_outside_the_route_set_fall_back() {
 }
 
 #[tokio::test]
-async fn retired_closeout_requests_never_reach_a_legacy_upstream() {
-    let app = build_router(state_with(&[]).with_fallback(Some(Arc::new(StubFallback))));
+async fn retired_closeout_requests_return_not_found() {
+    let app = build_router(state_with(&[]));
     for path in [
         "/api/research/closeout",
         "/api/research/closeout/",
@@ -1094,23 +970,10 @@ async fn retired_closeout_requests_never_reach_a_legacy_upstream() {
                 .uri(path)
                 .body(Body::empty())
                 .unwrap();
-            let (status, headers, _) = call(app.clone(), req).await;
+            let (status, _, _) = call(app.clone(), req).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
-            assert!(!headers.contains_key("x-upstream"));
         }
     }
-    let (status, _, _) = call(app, request("/api/research/closeout-other")).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-}
-
-#[tokio::test]
-async fn an_injected_fallback_handles_un_taken_over_routes() {
-    let state = state_with(&[RouteGroup::Runtime]).with_fallback(Some(Arc::new(StubFallback)));
-    let app = build_router(state);
-    let (status, headers, body) = call(app, request("/api/tasks")).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(header_text(&headers, "x-upstream"), "python");
-    assert_eq!(String::from_utf8_lossy(&body), "/api/tasks");
 }
 
 #[tokio::test]
@@ -1173,123 +1036,6 @@ fn default_state_serves_every_phase_one_route() {
     assert_eq!(routes, RouteGroup::PHASE_ONE.into_iter().collect());
     assert_eq!(state().timeout(), std::time::Duration::from_secs(30));
     assert!((state().online_window_seconds() - 300.0).abs() < f64::EPSILON);
-    assert!(state().fallback().is_none());
-}
-
-#[test]
-fn native_and_forwarded_paths_match_the_routing_table() {
-    let full = state_with(&RouteGroup::ALL);
-    for group in RouteGroup::PHASE_ONE {
-        assert!(
-            full.serves_natively(&axum::http::Method::GET, group.path()),
-            "{} should be native",
-            group.as_str()
-        );
-        assert!(full.serves_natively(&axum::http::Method::HEAD, group.path()));
-        if group == RouteGroup::Tasks {
-            assert!(full.serves_natively(&axum::http::Method::POST, group.path()));
-        } else {
-            assert!(!full.serves_natively(&axum::http::Method::POST, group.path()));
-        }
-    }
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/notices"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/notes"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/metrics"));
-    assert!(!full.serves_natively(&axum::http::Method::POST, "/metrics"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/mcp"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/mcp"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/verification-jobs"));
-    assert!(full.serves_natively(
-        &axum::http::Method::GET,
-        "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef"
-    ));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/toolkit/search"));
-    assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/toolkit/search"));
-    assert!(!full.serves_natively(&axum::http::Method::POST, "/api/toolkit/search"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/L-abc"));
-    assert!(!full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/L-abc/x"));
-    assert!(!full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach/report"));
-    assert!(!full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/report"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/credits"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/certificate"));
-    assert!(!full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/credits"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/policy"));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/tasks/T-1/nodes/n-1/guidance"
-    ));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/tasks/T-1/nodes/n-1/routing"
-    ));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/tasks/T-1/nodes/n-1/release"
-    ));
-    assert!(!full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/nodes/n-1/replan"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/catalogue"));
-    assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/goldbach/catalogue"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach/catalogue"));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/admin/goldbach/catalogue/L-test"
-    ));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/settings"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/settings"));
-    assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/settings"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
-    assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/leaderboard"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/dispatch/queue"));
-
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
-    assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/jobs/claim"));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/verifiers/jobs/vj_1/heartbeat"
-    ));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/verifiers/jobs/vj_1/complete"
-    ));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/builds/claim"));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/verifiers/builds/abc/complete"
-    ));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/verifiers/certificates/claim"
-    ));
-    assert!(full.serves_natively(
-        &axum::http::Method::POST,
-        "/api/verifiers/certificates/t1/heartbeat"
-    ));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/verifiers/cooldown"));
-    assert!(full.serves_natively(
-        &axum::http::Method::GET,
-        "/api/admin/verifiers/health-events"
-    ));
-    // Admission stays on Python fallback until migrated.
-    assert!(!full.serves_natively(&axum::http::Method::POST, "/api/verifiers/admission"));
-    assert!(!full.serves_natively(&axum::http::Method::GET, "/api/unknown"));
-
-    // Phase-one default leaves POST /api/tasks and /mcp on fallback.
-    let phase_one = state();
-    assert!(!phase_one.serves_natively(&axum::http::Method::POST, "/api/tasks"));
-    assert!(!phase_one.serves_natively(&axum::http::Method::POST, "/mcp"));
-    assert!(!phase_one.serves_natively(&axum::http::Method::GET, "/mcp"));
-
-    // Dropping a route hands its path to the proxy.
-    let narrowed = state().with_routes([RouteGroup::Health].into_iter().collect());
-    assert!(narrowed.serves_natively(&axum::http::Method::GET, "/api/health"));
-    assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
-    assert!(!narrowed.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
-    assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
-    assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/dispatch/queue"));
 }
 
 struct StubMetrics;
@@ -1744,9 +1490,7 @@ async fn claim_keeps_committed_job_when_optional_broadcast_query_fails_or_stalls
 #[tokio::test]
 async fn verifier_routes_enforce_auth_and_execute_lifecycle() {
     let app = build_router(
-        state_with(&[RouteGroup::Verifiers])
-            .with_verifier_service(Some(Arc::new(StubVerifier)))
-            .with_fallback(Some(Arc::new(StubFallback))),
+        state_with(&[RouteGroup::Verifiers]).with_verifier_service(Some(Arc::new(StubVerifier))),
     );
 
     // Anonymous -> 401; non-verifier member -> 403.
@@ -1904,23 +1648,21 @@ async fn verifier_routes_enforce_auth_and_execute_lifecycle() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["events"][0]["id"], 7);
 
-    // Unmigrated `/api/verifiers/admission` transparently falls back to Python.
+    // Unregistered `/api/verifiers/admission` returns 404.
     let (status, _, _) = call(
         app,
         post_json("/api/verifiers/admission", Some("verifier"), json!({})),
     )
     .await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn verifier_routes_fall_back_when_route_group_disabled() {
+async fn verifier_routes_return_not_found_when_route_group_disabled() {
     let app = build_router(
-        state_with(&RouteGroup::PHASE_ONE)
-            .with_verifier_service(Some(Arc::new(StubVerifier)))
-            .with_fallback(Some(Arc::new(StubFallback))),
+        state_with(&RouteGroup::PHASE_ONE).with_verifier_service(Some(Arc::new(StubVerifier))),
     );
-    let (status, headers, _) = call(
+    let (status, _, body) = call(
         app,
         post_json(
             "/api/verifiers/heartbeat",
@@ -1929,75 +1671,34 @@ async fn verifier_routes_fall_back_when_route_group_disabled() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(header_text(&headers, "x-upstream"), "python");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["error"], "route_not_taken_over");
 }
 
-struct EchoFallback;
-
-#[async_trait::async_trait]
-impl FallbackHandler for EchoFallback {
-    async fn forward(&self, request: Request<Body>) -> Response {
-        let path = request.uri().path().to_string();
-        let auth = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let body = request
-            .into_body()
-            .collect()
-            .await
-            .expect("echo body")
-            .to_bytes();
-        let payload = json!({
-            "upstream": "python",
-            "path": path,
-            "auth": auth,
-            "body": String::from_utf8_lossy(&body),
-        });
-        Response::builder()
-            .status(StatusCode::IM_A_TEAPOT)
-            .header("x-upstream", "python")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(payload.to_string()))
-            .expect("echo response")
-    }
-}
-
-struct StubMcp {
-    scoped_forward: bool,
-}
+struct StubMcp;
 
 #[async_trait::async_trait]
 impl McpControlService for StubMcp {
-    async fn annotate_handoffs(&self, session: &pm_service::mcp::McpSession, rows: &mut [Value]) {
-        assert_eq!(session.auth.member_id.as_deref(), Some("Ada"));
-        for row in rows {
-            row["verification_job_refs"] = json!([{"caller_readable":false}]);
-        }
-    }
-
     async fn authenticate_mcp(
         &self,
         credentials: Credentials<'_>,
         _now: f64,
-    ) -> Result<McpAuthOutcome, DomainError> {
+    ) -> Result<pm_service::mcp::McpSession, DomainError> {
         match credentials {
-            Credentials::Bearer("member") => Ok(McpAuthOutcome::Session(
-                pm_service::mcp::McpSession::from_auth(context(Some("Ada"), "prover")),
-            )),
+            Credentials::Bearer("member") => {
+                let auth = context(Some("Ada"), "prover");
+                Ok(pm_service::mcp::McpSession::from_auth(auth))
+            }
             Credentials::Bearer("pm_inst_slot1") => {
                 let mut ctx = context(Some("Ada"), "prover");
                 ctx.instance_enabled = Some(true);
                 ctx.agent_id = Some("Ada:1".to_string());
                 let mut session = pm_service::mcp::McpSession::from_auth(ctx);
                 session.instance_session = Some("inst_hash_1".to_string());
-                Ok(McpAuthOutcome::Session(session))
+                Ok(session)
             }
             Credentials::Bearer(tok) if tok.starts_with("pmx_") => {
-                Ok(McpAuthOutcome::FallbackResearchDelegation)
+                Err(DomainError::Forbidden("research credential retired".into()))
             }
             Credentials::Bearer("verifier") => Err(DomainError::Forbidden(
                 "verifier role restricted to worker endpoints".into(),
@@ -2011,30 +1712,19 @@ impl McpControlService for StubMcp {
         credentials: Credentials<'_>,
         now: f64,
     ) -> Result<pm_service::mcp::McpSession, DomainError> {
-        match self.authenticate_mcp(credentials, now).await? {
-            McpAuthOutcome::Session(session) => Ok(session),
-            McpAuthOutcome::FallbackResearchDelegation => Err(DomainError::Forbidden(
-                "research credential restricted to MCP".into(),
-            )),
-        }
+        self.authenticate_mcp(credentials, now).await
     }
 
-    async fn toolkit_search(
-        &self,
-        params: &Value,
-    ) -> Result<pm_service::mcp::ToolkitSearchOutcome, DomainError> {
-        if self.scoped_forward && params.get("task_id").is_some() {
-            return Ok(pm_service::mcp::ToolkitSearchOutcome::RequiresUpstream);
-        }
+    async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError> {
         if params.get("query").and_then(Value::as_str) == Some("boom") {
             return Err(DomainError::BadRequest("boom".into()));
         }
-        Ok(pm_service::mcp::ToolkitSearchOutcome::Local(json!({
+        Ok(json!({
             "available": true,
             "query": params.get("query").and_then(Value::as_str).unwrap_or_default(),
             "entries": [],
             "next_offset": Value::Null,
-        })))
+        }))
     }
 
     async fn dispatch_mcp(
@@ -2045,16 +1735,6 @@ impl McpControlService for StubMcp {
     ) -> pm_service::mcp::McpOutcome {
         if message.get("id").is_none() {
             return pm_service::mcp::McpOutcome::NotificationAccepted;
-        }
-        if message.get("method").and_then(Value::as_str) == Some("tools/call")
-            && matches!(
-                message.pointer("/params/name").and_then(Value::as_str),
-                Some("list_exploration" | "list_failure_history" | "save_checkpoint")
-            )
-        {
-            return pm_service::mcp::McpOutcome::FallbackPython {
-                tool_name: message["params"]["name"].as_str().unwrap().to_string(),
-            };
         }
         pm_service::mcp::McpOutcome::Reply(json!({
             "jsonrpc": "2.0",
@@ -2860,11 +2540,14 @@ async fn sync_health_route_gates_reads() {
         assert!(payload["created_last_24h"].is_number());
     }
 
-    // The route is native only when the sync-health group is enabled.
-    let full = state_with(&RouteGroup::ALL);
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/goldbach/sync-health"));
-    let narrowed = state_with(&[RouteGroup::Health]);
-    assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/goldbach/sync-health"));
+    // The route is only registered when the sync-health group is enabled.
+    let narrowed = build_router(state_with(&[RouteGroup::Health]));
+    let (status, _, _) = call(
+        narrowed,
+        request_with_token("/api/goldbach/sync-health", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2908,11 +2591,14 @@ async fn reflux_congestion_route_gates_reads() {
         assert!(payload["scanned_age_seconds"].is_number());
     }
 
-    // The route is native only when the reflux-congestion group is enabled.
-    let full = state_with(&RouteGroup::ALL);
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/goldbach/reflux-congestion"));
-    let narrowed = state_with(&[RouteGroup::Health]);
-    assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/goldbach/reflux-congestion"));
+    // The route is only registered when the reflux-congestion group is enabled.
+    let narrowed = build_router(state_with(&[RouteGroup::Health]));
+    let (status, _, _) = call(
+        narrowed,
+        request_with_token("/api/goldbach/reflux-congestion", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2959,11 +2645,14 @@ async fn task_breaker_route_gates_reads() {
         assert!(payload["scanned_age_seconds"].is_number());
     }
 
-    // The route is native only when the task-breaker group is enabled.
-    let full = state_with(&RouteGroup::ALL);
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/goldbach/task-breaker"));
-    let narrowed = state_with(&[RouteGroup::Health]);
-    assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/goldbach/task-breaker"));
+    // The route is only registered when the task-breaker group is enabled.
+    let narrowed = build_router(state_with(&[RouteGroup::Health]));
+    let (status, _, _) = call(
+        narrowed,
+        request_with_token("/api/goldbach/task-breaker", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3138,27 +2827,40 @@ async fn patrol_review_rejects_whitespace_task_id_and_secret_note() {
     }
 }
 
-#[test]
-fn patrol_paths_serve_natively_only_with_the_patrol_group() {
-    let full = state_with(&RouteGroup::ALL);
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/patrol/candidates"));
-    assert!(full.serves_natively(&axum::http::Method::GET, "/api/patrol/digest"));
-    assert!(!full.serves_natively(&axum::http::Method::GET, "/api/patrol/run"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/patrol/candidates/review"));
-    assert!(full.serves_natively(&axum::http::Method::POST, "/api/patrol/run"));
-    assert!(!full.serves_natively(&axum::http::Method::POST, "/api/patrol/digest"));
-    let narrowed = state_with(&[RouteGroup::Health]);
-    assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/patrol/digest"));
-    assert!(!narrowed.serves_natively(&axum::http::Method::POST, "/api/patrol/run"));
+#[tokio::test]
+async fn patrol_paths_register_only_with_the_patrol_group() {
+    let full = build_router(state_with(&RouteGroup::ALL));
+    assert_eq!(
+        call(full.clone(), request("/api/patrol/run")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(full, post_json("/api/patrol/digest", Some("admin"), json!({})))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let narrowed = build_router(state_with(&[RouteGroup::Health]));
+    assert_eq!(
+        call(
+            narrowed.clone(),
+            request_with_token("/api/patrol/digest", "member"),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(narrowed, post_json("/api/patrol/run", Some("admin"), json!({})))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
 async fn toolkit_search_route_requires_member_and_returns_catalog() {
-    let app = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(
-        StubMcp {
-            scoped_forward: false,
-        },
-    ))));
+    let app = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(StubMcp))));
 
     // Anonymous -> 401 (member tier, same as /api/tasks).
     let (status, _, _) = call(app.clone(), request("/api/toolkit/search?query=kit")).await;
@@ -3222,100 +2924,19 @@ async fn toolkit_search_route_requires_member_and_returns_catalog() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Scoped search hands off to upstream when the Host forwards it.
-    let forwarding = build_router(
-        state_with(&RouteGroup::ALL)
-            .with_mcp_service(Some(Arc::new(StubMcp {
-                scoped_forward: true,
-            })))
-            .with_fallback(Some(Arc::new(EchoFallback))),
-    );
-    let (status, headers, _) = call(
-        forwarding,
+    // Scoped search executes natively.
+    let (status, _, body) = call(
+        app,
         request_with_token("/api/toolkit/search?query=kit&task_id=T-1", "member"),
     )
     .await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(header_text(&headers, "x-upstream"), "python");
-
-    // Same scoped request with no compatible upstream stays a 404, as it
-    // was before the route existed; it must not become a native 503.
-    let no_upstream = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(
-        StubMcp {
-            scoped_forward: true,
-        },
-    ))));
-    let (status, _, _) = call(
-        no_upstream,
-        request_with_token("/api/toolkit/search?query=kit&task_id=T-1", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["query"], "kit");
 }
 
 #[tokio::test]
-async fn mcp_compatibility_handoff_annotations_preserve_payloads() {
-    struct History;
-    #[async_trait::async_trait]
-    impl FallbackHandler for History {
-        async fn forward(&self, request: Request<Body>) -> Response {
-            let bytes = request.into_body().collect().await.unwrap().to_bytes();
-            let req: Value = serde_json::from_slice(&bytes).unwrap();
-            let inner = if req["params"]["name"] == "list_failure_history" {
-                json!({"entries":[{"id":3,"note":"vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]})
-            } else {
-                json!({"saved":true})
-            };
-            Response::builder().header(header::CONTENT_TYPE,"application/json")
-                .body(Body::from(json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":inner.to_string()}]}}).to_string())).unwrap()
-        }
-    }
-    let app = build_router(
-        state_with(&RouteGroup::ALL)
-            .with_mcp_service(Some(Arc::new(StubMcp {
-                scoped_forward: false,
-            })))
-            .with_fallback(Some(Arc::new(History))),
-    );
-    for (name, args) in [
-        ("list_failure_history", json!({})),
-        ("save_checkpoint", json!({"note":"tip"})),
-        ("save_checkpoint", json!({"partial_code":"example"})),
-    ] {
-        let (status,_,body)=call(app.clone(),post_json("/mcp",Some("member"),
-                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))).await;
-        assert_eq!(status, StatusCode::OK);
-        let result: Value = serde_json::from_str(
-            json(&body)["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        if name == "list_failure_history" {
-            assert_eq!(result["entries"][0]["id"], 3);
-            assert_eq!(
-                result["entries"][0]["verification_job_refs"][0]["caller_readable"],
-                false
-            );
-        } else {
-            assert_eq!(result["saved"], true);
-            assert_eq!(
-                result["checkpoint_warning"].is_string(),
-                args.get("note").is_some()
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn mcp_route_serves_native_replays_fallback_and_handles_verification_jobs() {
-    let app = build_router(
-        state_with(&RouteGroup::ALL)
-            .with_mcp_service(Some(Arc::new(StubMcp {
-                scoped_forward: false,
-            })))
-            .with_fallback(Some(Arc::new(EchoFallback))),
-    );
+async fn mcp_route_serves_native_and_handles_verification_jobs() {
+    let app = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(StubMcp))));
 
     // GET /mcp -> 405 Method Not Allowed with Allow: POST.
     let (status, headers, _) = call(app.clone(), request("/mcp")).await;
@@ -3371,35 +2992,17 @@ async fn mcp_route_serves_native_replays_fallback_and_handles_verification_jobs(
     assert_eq!(status, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // Per-tool FallbackPython replays the exact buffered JSON body to Python.
-    let cold_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {"name": "list_exploration", "arguments": {"task_id": "T-1"}}
-    });
-    let (status, _, body) = call(
+    // Retired `pmx_*` delegation credentials are forbidden on MCP.
+    let (status, _, _) = call(
         app.clone(),
-        post_json("/mcp", Some("member"), cold_req.clone()),
+        post_json(
+            "/mcp",
+            Some("pmx_secret_scope"),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        ),
     )
     .await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    let echoed = json(&body);
-    assert_eq!(echoed["path"], "/mcp");
-    assert_eq!(echoed["auth"], "Bearer member");
-    assert_eq!(
-        serde_json::from_str::<Value>(echoed["body"].as_str().expect("body")).expect("json"),
-        cold_req
-    );
-
-    // `pmx_*` research delegation bypasses straight to Python fallback with body intact.
-    let (status, _, body) = call(
-        app.clone(),
-        post_json("/mcp", Some("pmx_secret_scope"), cold_req.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(json(&body)["auth"], "Bearer pmx_secret_scope");
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     // Invalid JSON on POST /mcp returns JSON-RPC -32700 Parse error.
     let bad_json = Request::builder()
@@ -3500,9 +3103,7 @@ async fn exploration_policy_requires_fallback_before_any_native_update() {
 #[tokio::test]
 async fn native_create_rejects_mistyped_decomposition_fields() {
     let app = build_router(
-        state_with(&RouteGroup::ALL)
-            .with_planner_service(Some(Arc::new(StubPlanner)))
-            .with_fallback(Some(Arc::new(EchoFallback))),
+        state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
     );
     let input = json!({"module_name":"Demo.Task","frozen_statement":"theorem t : True",
         "helpers":"","shared_child_ids":[]});
@@ -3523,11 +3124,9 @@ async fn native_create_rejects_mistyped_decomposition_fields() {
 }
 
 #[tokio::test]
-async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
+async fn planner_and_extended_read_routes_coexist_with_tasks() {
     let app = build_router(
-        state_with(&RouteGroup::ALL)
-            .with_planner_service(Some(Arc::new(StubPlanner)))
-            .with_fallback(Some(Arc::new(EchoFallback))),
+        state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
     );
 
     // GET /api/notices & GET /api/tasks/{task_id} served natively.
@@ -3570,8 +3169,8 @@ async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(json(&body)["task_id"], "T-new");
 
-    // Decomposed task creation with `child_specs` replays to Python fallback.
-    let (status, _, body) = call(
+    // Decomposed task creation with `child_specs` is rejected cleanly.
+    let (status, _, _) = call(
         app.clone(),
         post_json(
             "/api/tasks",
@@ -3585,8 +3184,7 @@ async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(json(&body)["path"], "/api/tasks");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Task policy update strips internal pause tag & sets `catalogue_paused`.
     let (status, _, body) = call(
@@ -3602,22 +3200,16 @@ async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
     assert_eq!(json(&body)["priority"], 42);
     assert_eq!(json(&body)["catalogue_paused"], false);
 
-    // Mixed policy updates must be forwarded intact, including false and zero.
+    // Exploration policy fields are rejected with 501 before applying other fields.
     let changes =
         json!({"exploration_enabled": false, "exploration_draft_limit": 0, "priority": 42});
     let (status, _, body) = call(
         app.clone(),
-        post_json(
-            "/api/tasks/T-1/policy",
-            Some("named-planner"),
-            changes.clone(),
-        ),
+        post_json("/api/tasks/T-1/policy", Some("named-planner"), changes),
     )
     .await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    let echoed = json(&body);
-    assert_eq!(echoed["auth"], "Bearer named-planner");
-    assert_eq!(json(echoed["body"].as_str().unwrap().as_bytes()), changes);
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(json(&body)["error"], "exploration_policy_unsupported");
 
     // Node mutations enforce task ownership (404 on wrong task_id, 200 on match).
     let (status, _, _) = call(
@@ -3916,38 +3508,38 @@ async fn invite_rate_limit_is_shared_across_requests_and_scoped_by_peer() {
 }
 
 #[tokio::test]
-async fn phase_four_routes_default_to_fallback_and_enforce_opt_in_and_rbac() {
-    // Default Phase 1 route set forwards Phase 4 endpoints to fallback.
-    let default_app = build_router(state().with_fallback(Some(Arc::new(StubFallback))));
+async fn phase_four_routes_require_opt_in_and_enforce_rbac() {
+    // Default Phase 1 route set leaves Phase 4 endpoints unregistered (404).
+    let default_app = build_router(state());
     let post_redeem = Request::builder()
         .method("POST")
         .uri("/api/invites/redeem")
         .body(Body::from("{}"))
         .unwrap();
     let (status, _, _) = call(default_app, post_redeem).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Opting in enables Phase 4 routes natively with RBAC & validation.
     let phase4_routes: BTreeSet<RouteGroup> = RouteGroup::PHASE_FOUR.into_iter().collect();
     let phase4_state = state().with_routes(phase4_routes);
-    assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/invites/redeem"));
-    assert!(phase4_state.serves_natively(&axum::http::Method::GET, "/api/me/agents"));
-    assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/maintenance"));
-    assert!(!phase4_state.serves_natively(&axum::http::Method::GET, "/api/invites/redeem"));
-
+    let promotion = "/api/admin/github/promote-verifier";
+    let app = build_router(phase4_state);
+    assert_eq!(
+        call(app.clone(), request("/api/invites/redeem")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(app.clone(), request(promotion)).await.0,
+        StatusCode::NOT_FOUND
+    );
     for path in [
         "/api/admin/invites/a/b/revoke",
         "/api/admin/tokens/a/b/trust",
         "/api/admin/tokens//revoke",
     ] {
-        assert!(!phase4_state.serves_natively(&axum::http::Method::POST, path));
+        let (status, _, _) = call(app.clone(), post_json(path, Some("admin"), json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
     }
-    assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/tokens/a/trust"));
-
-    let promotion = "/api/admin/github/promote-verifier";
-    assert!(phase4_state.serves_natively(&axum::http::Method::POST, promotion));
-    assert!(!phase4_state.serves_natively(&axum::http::Method::GET, promotion));
-    let app = build_router(phase4_state);
     let (status, _, _) = call(app.clone(), post_json(promotion, Some("member"), json!({}))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let invalid = json!({
@@ -4288,10 +3880,7 @@ async fn account_read_with_expired_session_is_403() {
 
 #[tokio::test]
 async fn device_account_never_forwards_registration_or_legacy_binding() {
-    let app = build_router(
-        device_flow_state(Arc::new(StubDeviceFlow::ok()))
-            .with_fallback(Some(Arc::new(EchoFallback))),
-    );
+    let app = build_router(device_flow_state(Arc::new(StubDeviceFlow::ok())));
     for input in [
         json!({"member_id":"Ada","code":"sample","roles":["prover"]}),
         json!({"token":"test-only"}),
@@ -4344,23 +3933,10 @@ async fn device_account_rejects_unavailable_actions_and_bad_poll_payloads() {
 }
 
 #[tokio::test]
-async fn device_flow_group_gates_serves_natively() {
-    let on = state_with(&[RouteGroup::GitHubDevice]);
-    for path in [
-        "/auth/github/device/start",
-        "/auth/github/device/poll",
-        "/auth/github/device/activate",
-        "/auth/github/account",
-    ] {
-        assert!(
-            on.serves_natively(&axum::http::Method::POST, path),
-            "{path}"
-        );
-    }
-    assert!(on.serves_natively(&axum::http::Method::GET, "/auth/github/account"));
-    let off = state_with(&[RouteGroup::Runtime]);
-    assert!(off.serves_natively(&axum::http::Method::POST, "/auth/github/account"));
-    assert!(!off.serves_natively(&axum::http::Method::POST, "/auth/github/device/start"));
+async fn device_flow_group_gates_device_routes() {
+    let off = build_router(state_with(&[RouteGroup::Runtime]));
+    let (status, _, _) = call(off, device_post("/auth/github/device/start", json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     // Unwired service answers 503 instead of pretending to work.
     let app = build_router(state_with(&[RouteGroup::GitHubDevice]));
     let (status, _, body) = call(app, device_post("/auth/github/device/start", json!({}))).await;

@@ -329,16 +329,12 @@ async fn confirmed_maintenance_survives_probe_failure_and_recovers_after_read_of
 #[tokio::test]
 async fn maintenance_exemption_is_only_the_native_post_toggle() {
     let account = Arc::new(MaintenanceAccount::default());
-    let app = build_router(
-        state_with(&RouteGroup::ALL)
-            .with_account_service(account.clone())
-            .with_fallback(Some(Arc::new(StubFallback))),
-    );
+    let app = build_router(state_with(&RouteGroup::ALL).with_account_service(account.clone()));
     let (status, _, _) = call(app.clone(), maintenance_enable_request(true)).await;
     assert_eq!(status, StatusCode::OK);
 
-    // Non-POST requests on the admin path must be gated (503), not
-    // forwarded to the fallback (which answers 418).
+    // Non-POST requests on the admin path must be gated (503), not fall
+    // through to the router 404 handler.
     let (status, _, body) = call(
         app.clone(),
         request_with_token("/api/admin/maintenance", "admin"),

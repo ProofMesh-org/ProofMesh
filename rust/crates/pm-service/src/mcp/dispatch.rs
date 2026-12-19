@@ -50,17 +50,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 "Use your assigned agent_id for Prover tools: {agent_id}"
             ));
         }
-        if !session.handoff_only {
-            instructions.push(DECOMPOSITION_GUIDANCE.to_string());
-            if (session.is_instance() || session.auth.member_id.is_some())
-                && session.research_work_id.is_none()
-            {
-                instructions.push(
-                    "At MCP session start and whenever the actual model changes, call \
-                     report_presence with the actual model_id and harness."
-                        .to_string(),
-                );
-            }
+        instructions.push(DECOMPOSITION_GUIDANCE.to_string());
+        if session.is_instance() || session.auth.member_id.is_some() {
+            instructions.push(
+                "At MCP session start and whenever the actual model changes, call \
+                 report_presence with the actual model_id and harness."
+                    .to_string(),
+            );
         }
         let mut result = json!({
             "protocolVersion": negotiated,
@@ -74,21 +70,15 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     }
 
     fn handle_tools_list(&self, session: &McpSession, rpc_id: Value) -> McpOutcome {
-        let exploration = if session.is_instance() {
-            ExplorationDiscovery::Disabled
-        } else {
-            session.exploration
-        };
         let role = session.discovery_role();
         let names = tools_for_role(
             role,
             session.allow_agent_approve_replan,
-            exploration,
             session.can_create_tasks(),
         );
         let tools: Vec<Value> = names
             .into_iter()
-            .map(|name| tool_schema::definition(name, session, &self.config.routing))
+            .map(|name| tool_schema::definition(name, session))
             .collect();
         rpc_ok(rpc_id, json!({"tools": tools}))
     }
@@ -112,47 +102,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             return rpc_error(rpc_id, -32602, "Unknown tool or invalid arguments");
         }
 
-        // Strict RBAC / delegation boundaries matching `proofmesh/rpc.py:444-462`.
+        // Strict RBAC boundaries.
         if session.is_instance() && !is_prover_tool(tool_name) {
             return rpc_error(
                 rpc_id,
                 -32003,
                 "instance credential restricted to Prover tools",
             );
-        }
-        if session.handoff_only {
-            let valid_handoff = tool_name == "list_exploration"
-                || (tool_name == "publish_exploration"
-                    && args.get("category").and_then(Value::as_str) == Some("handoff")
-                    && args.get("epoch").and_then(Value::as_i64) == session.research_epoch);
-            if !valid_handoff {
-                return rpc_error(
-                    rpc_id,
-                    -32003,
-                    "former lease permits only reading its decisions and final handoff",
-                );
-            }
-        }
-        if let Some(work_id) = session.research_work_id {
-            if tool_name != "get_decomposition_guide"
-                && (!is_scoped_research_tool(tool_name)
-                    || args.get("work_id").and_then(Value::as_i64) != Some(work_id))
-            {
-                return rpc_error(
-                    rpc_id,
-                    -32003,
-                    "delegated credential restricted to its work item",
-                );
-            }
-            if tool_name == "apply_exploration_candidate"
-                && matches!(args.get("epoch"), None | Some(Value::Null))
-            {
-                return rpc_error(
-                    rpc_id,
-                    -32003,
-                    "delegated execution requires its lease epoch",
-                );
-            }
         }
         let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
         if is_admin_tool(tool_name) && primary_role != "admin" {
@@ -175,22 +131,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             );
         }
 
-        // Per-tool granularity routing: cold domains & unmigrated tools transparently fall back.
-        if tool_name != "search_toolkit_catalog"
-            && self.config.routing.route(tool_name) == McpToolRoute::FallbackPython
-        {
-            return McpOutcome::FallbackPython {
-                tool_name: tool_name.to_string(),
-            };
-        }
-
         match self
             .execute_native_tool(session, tool_name, &args, now)
             .await
         {
-            Err(NativeToolError::RequiresUpstream) => McpOutcome::FallbackPython {
-                tool_name: tool_name.to_string(),
-            },
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
             Err(NativeToolError::Domain(err)) => {
@@ -579,6 +523,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 Ok(verification_job_payload(&job))
             }
             "submit_skeleton" => {
+                if !self.config.native_decomposition {
+                    return Err(DomainError::ServiceUnavailable(
+                        "native decomposition requires PostgreSQL and background tasks".into(),
+                    )
+                    .into());
+                }
                 let node_id = required_str(args, "node_id")?;
                 let skeleton_proof = required_str(args, "skeleton_proof")?;
                 let agent_id = resolve_agent_id(session, args)?;
@@ -704,6 +654,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 Ok(json!(outcome))
             }
             "submit_refinement" => {
+                if !self.config.native_decomposition {
+                    return Err(DomainError::ServiceUnavailable(
+                        "native decomposition requires PostgreSQL and background tasks".into(),
+                    )
+                    .into());
+                }
                 let node_id = required_str(args, "node_id")?;
                 let glue_proof = required_str(args, "glue_proof")?;
                 let helpers = optional_str(args, "helpers").unwrap_or("");
@@ -884,11 +840,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .await
                     .map_err(DataError::into_domain)?
                     .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+                // A task with pinned builds must never inherit the deployment's unrelated index.
+                let empty_index = SignatureIndex::empty();
                 let index = self
                     .config
                     .signature_index
                     .for_task(&bundle.task.trusted_module_versions)
-                    .ok_or(NativeToolError::RequiresUpstream)?;
+                    .unwrap_or(&empty_index);
                 let verification_job_access = self
                     .verification_job_access_for_overview(session, &bundle)
                     .await;
@@ -915,7 +873,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .config
                     .signature_index
                     .for_task(&scope.trusted_module_versions)
-                    .ok_or(NativeToolError::RequiresUpstream)?;
+                    .ok_or_else(|| {
+                        DomainError::ServiceUnavailable(
+                            "signature index is unavailable for this pinned task".into(),
+                        )
+                    })?;
                 index
                     .page(
                         &scope.allowed_imports,
@@ -942,7 +904,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .config
                     .signature_index
                     .for_task(&scope.trusted_module_versions)
-                    .ok_or(NativeToolError::RequiresUpstream)?;
+                    .ok_or_else(|| {
+                        DomainError::ServiceUnavailable(
+                            "signature index is unavailable for this pinned task".into(),
+                        )
+                    })?;
                 index
                     .search(
                         &scope.allowed_imports,
@@ -954,10 +920,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     )
                     .map_err(signature_error_to_native)
             }
-            "search_toolkit_catalog" => match self.toolkit_catalog_search(args).await? {
-                ToolkitSearchOutcome::Local(result) => Ok(result),
-                ToolkitSearchOutcome::RequiresUpstream => Err(NativeToolError::RequiresUpstream),
-            },
+            "search_toolkit_catalog" => self
+                .toolkit_catalog_search(args)
+                .await
+                .map_err(NativeToolError::Domain),
             "search_verified_lemmas" => self
                 .search_verified_lemmas(args)
                 .await

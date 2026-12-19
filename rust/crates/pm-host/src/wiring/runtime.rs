@@ -24,12 +24,6 @@ pub(crate) async fn build_with_github(
     if event_archive.is_some() && (!config.background_tasks || config.database_url.is_none()) {
         return Err("event consumer requires PostgreSQL and background tasks".into());
     }
-    // Validate the upstream before opening a pool so a typo cannot cost a
-    // database connection attempt first.
-    let fallback: Option<Arc<dyn FallbackHandler>> = match &config.fallback_upstream {
-        Some(raw) => Some(Arc::new(ProxyFallback::new(Upstream::parse(raw)?))),
-        None => None,
-    };
     let router_telemetry = Arc::new(RouterTelemetry::new());
 
     let wired = match &config.database_url {
@@ -477,10 +471,8 @@ pub(crate) async fn build_with_github(
         .with_settings_service(wired.settings)
         .with_oauth(wired.oauth)
         .with_telemetry(router_telemetry)
-        .with_fallback(fallback)
         .with_routes(config.routes.clone())
         .with_timeout(config.timeout)
-        .with_fallback_timeout(config.fallback_timeout)
         .with_runtime_flags(RuntimeFlags {
             metacognition: config.metacognition,
             client_artifacts_hosted: config.client_artifacts_hosted,

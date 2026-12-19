@@ -10,22 +10,18 @@ use std::time::Duration;
 use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
 
-use crate::fallback::Upstream;
-
 mod parsing;
 #[cfg(test)]
 mod tests;
 
 use parsing::traffic_config;
 pub(crate) use parsing::{
-    flag, is_loopback_host, load_python_member_tokens, parse_member_tier_rules,
-    parse_member_tokens, parse_routes, parse_tier_rules, runtime_info, token_config,
+    flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens, parse_routes,
+    parse_tier_rules, runtime_info, token_config,
 };
 
 pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
-/// Default deadline for forwarded requests; large enough for `/mcp` compiles.
-pub(crate) const DEFAULT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default PostgreSQL pool size.
 pub(crate) const DEFAULT_PG_MAX_CONNECTIONS: u32 = 8;
 /// Mirrors Python's `public_live_cache_seconds`: anonymous `/api/cluster/live`
@@ -61,13 +57,10 @@ pub struct HealthExtras {
 pub struct HostConfig {
     pub bind: SocketAddr,
     pub database_url: Option<String>,
-    pub fallback_upstream: Option<String>,
     pub trust_proxy_hops: usize,
     pub routes: BTreeSet<RouteGroup>,
     pub timeout: Duration,
     pub traffic: TrafficConfig,
-    /// Router deadline for forwarded requests; `None` means no router deadline.
-    pub fallback_timeout: Option<Duration>,
     pub public_live_cache: Duration,
     pub l1_sandbox: String,
     pub unsafe_host_l1: bool,
@@ -132,8 +125,6 @@ pub struct HostConfig {
     pub background_tasks: bool,
     pub worker_stale_window: Duration,
     pub job_lease_ttl: Duration,
-    pub mcp_fallback_all: bool,
-    pub native_verification: bool,
     pub signature_index: Option<std::path::PathBuf>,
     pub toolkit_catalog: Option<std::path::PathBuf>,
     pub mcp_lease_ttl: Duration,
@@ -143,10 +134,7 @@ pub struct HostConfig {
 
 impl HostConfig {
     pub fn runs_native_verification(&self) -> bool {
-        self.database_url.is_some()
-            && self.background_tasks
-            && !self.mcp_fallback_all
-            && (self.fallback_upstream.is_none() || self.native_verification)
+        self.database_url.is_some() && self.background_tasks
     }
 
     /// Reads the configuration from the process environment.
@@ -173,19 +161,6 @@ impl HostConfig {
 
         let database_url =
             lookup("PROOFMESH_DATABASE_URL").filter(|value| !value.trim().is_empty());
-        let fallback_upstream =
-            lookup("PROOFMESH_FALLBACK_UPSTREAM").filter(|value| !value.trim().is_empty());
-        if let Some(raw) = &fallback_upstream {
-            let url = Upstream::validate(raw)
-                .map_err(|error| format!("invalid PROOFMESH_FALLBACK_UPSTREAM {raw:?}: {error}"))?;
-            let host = url.host_str().unwrap_or_default();
-            if !is_loopback_host(host) && !flag(&lookup, "PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM") {
-                return Err(format!(
-                    "PROOFMESH_FALLBACK_UPSTREAM {raw:?} is not loopback; the proxy forwards \
-                     member credentials, set PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM=1 to allow it"
-                ));
-            }
-        }
 
         let trust_proxy_hops = lookup("PROOFMESH_TRUST_PROXY_HOPS")
             .map(|raw| {
@@ -326,18 +301,6 @@ impl HostConfig {
                     .into(),
             );
         }
-        let fallback_timeout = match lookup("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS") {
-            Some(raw) => {
-                let value = raw.trim().parse::<u64>().map_err(|error| {
-                    format!("invalid PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS {raw:?}: {error}")
-                })?;
-                // `0` leaves the fallback path without a router deadline.
-                (value > 0).then(|| Duration::from_secs(value))
-            }
-            // Generous by default: long `/mcp` compiles survive, while a dead
-            // upstream still cannot hold a connection forever.
-            None => Some(DEFAULT_FALLBACK_TIMEOUT),
-        };
         let rust_pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
@@ -605,7 +568,6 @@ impl HostConfig {
             }
             None => DEFAULT_JOB_LEASE_TTL_SECS,
         };
-        let mcp_fallback_all = flag(&lookup, "PROOFMESH_RUST_MCP_FALLBACK_ALL");
         let mcp_lease_ttl_secs = match lookup("PROOFMESH_RUST_MCP_LEASE_TTL_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -671,10 +633,13 @@ impl HostConfig {
                 }
             },
         };
-        let native_verification = flag(&lookup, "PROOFMESH_RUST_NATIVE_VERIFICATION");
-        if native_verification && (!background_tasks || database_url.is_none() || mcp_fallback_all)
+        if flag(&lookup, "PROOFMESH_RUST_NATIVE_VERIFICATION")
+            && (!background_tasks || database_url.is_none())
         {
-            return Err("PROOFMESH_RUST_NATIVE_VERIFICATION requires PostgreSQL, background tasks and native MCP dispatch".into());
+            return Err(
+                "PROOFMESH_RUST_NATIVE_VERIFICATION requires PostgreSQL and background tasks"
+                    .into(),
+            );
         }
         // A database deployment can authenticate member tokens and GitHub
         // sessions enrolled in PostgreSQL, so static credentials are optional
@@ -696,12 +661,10 @@ impl HostConfig {
         Ok(Self {
             bind,
             database_url,
-            fallback_upstream,
             trust_proxy_hops,
             routes,
             timeout: Duration::from_secs(timeout_secs),
             traffic: traffic_config(&lookup)?,
-            fallback_timeout,
             public_live_cache: Duration::from_secs_f64(public_live_cache_secs),
             l1_sandbox,
             unsafe_host_l1: flag(&lookup, "PROOFMESH_RUST_UNSAFE_HOST_L1"),
@@ -756,8 +719,6 @@ impl HostConfig {
             background_tasks,
             worker_stale_window: Duration::from_secs(worker_stale_secs),
             job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
-            mcp_fallback_all,
-            native_verification,
             signature_index: lookup("PROOFMESH_IMPORT_SIGNATURE_INDEX")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())

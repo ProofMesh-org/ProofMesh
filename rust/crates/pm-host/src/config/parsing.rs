@@ -2,7 +2,6 @@
 //! projection helpers for `pm-host::config`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
 
 use pm_domain::{RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME};
 use pm_router::{RouteGroup, TrafficConfig, TrafficMode};
@@ -64,15 +63,6 @@ pub(crate) fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool 
             || value.eq_ignore_ascii_case("yes")
             || value.eq_ignore_ascii_case("on")
     })
-}
-
-pub(crate) fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    // `Url::host_str()` keeps the brackets around IPv6 literals.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 pub(crate) fn parse_routes(

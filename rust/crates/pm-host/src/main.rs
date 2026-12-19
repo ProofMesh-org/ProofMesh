@@ -10,7 +10,6 @@ mod checkpoint_sink;
 mod config;
 #[cfg(unix)]
 mod dispatch_cli;
-mod fallback;
 mod migrate_cli;
 #[cfg(unix)]
 mod sync_cli;
@@ -163,7 +162,6 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     tracing::info!(
         addr = %config.bind,
         routes = ?config.routes.iter().map(|group| group.as_str()).collect::<Vec<_>>(),
-        fallback = ?config.fallback_upstream,
         db_wired = config.database_url.is_some(),
         background_tasks = !runtime.background.is_empty(),
         backend = %config.backend,

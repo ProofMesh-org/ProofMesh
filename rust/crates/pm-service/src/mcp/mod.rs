@@ -9,7 +9,6 @@ mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
 mod tool_schema;
-pub use tool_schema::complete_research_catalog;
 pub mod toolkit;
 mod toolkit_annotate;
 pub mod toolkit_ops;
@@ -20,9 +19,8 @@ use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::live::tiers::{normalize_harness, normalize_model_id};
 use crate::live::ModelTierCatalog;
 use crate::mcp::catalog::{
-    is_admin_tool, is_known_tool, is_planner_tool, is_prover_tool, is_scoped_research_tool,
-    tools_for_role, ExplorationDiscovery, McpRoutingPolicy, McpToolRoute, DECOMPOSITION_GUIDANCE,
-    FAILURE_CLASSES, MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
+    is_admin_tool, is_known_tool, is_planner_tool, is_prover_tool, tools_for_role,
+    DECOMPOSITION_GUIDANCE, FAILURE_CLASSES, MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
 };
 use crate::mcp::signatures::{
     extension_module, signature_index_ready, tokenize_needle, SignatureError, SignatureIndex,
@@ -48,14 +46,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// Authenticated MCP session context derived from `AuthContext` + optional delegation scope.
+/// Authenticated MCP session context derived from `AuthContext`.
 #[derive(Debug, Clone, Default)]
 pub struct McpSession {
     pub auth: AuthContext,
-    pub research_work_id: Option<i64>,
-    pub research_epoch: Option<i64>,
-    pub handoff_only: bool,
-    pub exploration: ExplorationDiscovery,
     pub allow_agent_approve_replan: bool,
     pub allow_planner_adopt: bool,
     pub planner_can_create_tasks: bool,
@@ -72,13 +66,7 @@ impl McpSession {
     }
 
     pub fn discovery_role(&self) -> &str {
-        if self.handoff_only {
-            "research_handoff"
-        } else if self.research_work_id.is_some() {
-            "research_session"
-        } else {
-            self.auth.primary_role.as_deref().unwrap_or("prover")
-        }
+        self.auth.primary_role.as_deref().unwrap_or("prover")
     }
 
     fn can_create_tasks(&self) -> bool {
@@ -116,8 +104,6 @@ pub enum McpOutcome {
     Reply(Value),
     /// JSON-RPC 2.0 notification (no `id` field); transport returns empty 204/200.
     NotificationAccepted,
-    /// Per-tool fallback signal: proxy the original `POST /mcp` request to Python Host.
-    FallbackPython { tool_name: String },
 }
 
 /// Operator-selected catalogs are read once during startup, bounded even if a file grows.
@@ -139,13 +125,6 @@ fn read_catalog_file(path: &std::path::Path) -> Result<String, String> {
     Ok(raw)
 }
 
-/// A validated toolkit request either has a local result or needs the compatibility host.
-#[derive(Debug)]
-pub enum ToolkitSearchOutcome {
-    Local(Value),
-    RequiresUpstream,
-}
-
 /// Default countdown-free lease TTL for Planner/Admin sessions (30 days).
 pub const PLANNER_DEFAULT_LEASE_TTL_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 
@@ -155,13 +134,12 @@ pub struct McpConfig {
     pub default_lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     pub max_active_leases_per_member: Option<i64>,
-    pub routing: McpRoutingPolicy,
+    pub native_decomposition: bool,
     pub model_tiers: ModelTierCatalog,
     pub signature_index: Arc<SignatureIndex>,
     pub toolkit_catalog: Arc<ToolkitCatalog>,
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
-    pub forward_scoped_toolkit: bool,
     pub planner_tools: Option<Arc<dyn PlannerToolsBackend>>,
 }
 
@@ -177,7 +155,7 @@ impl std::fmt::Debug for McpConfig {
                 "max_active_leases_per_member",
                 &self.max_active_leases_per_member,
             )
-            .field("routing", &self.routing)
+            .field("native_decomposition", &self.native_decomposition)
             .finish()
     }
 }
@@ -188,13 +166,12 @@ impl Default for McpConfig {
             default_lease_ttl_seconds: 1800.0,
             initial_activity_ttl_seconds: 600.0,
             max_active_leases_per_member: None,
-            routing: McpRoutingPolicy::default(),
+            native_decomposition: false,
             model_tiers: ModelTierCatalog::default(),
             signature_index: Arc::new(SignatureIndex::empty()),
             toolkit_catalog: Arc::new(ToolkitCatalog::empty_unavailable()),
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
-            forward_scoped_toolkit: false,
             planner_tools: None,
         }
     }
@@ -233,10 +210,6 @@ pub struct McpService<R> {
 impl<R> McpService<R> {
     pub fn new(repo: R, config: McpConfig) -> Self {
         Self { repo, config }
-    }
-
-    pub fn routing(&self) -> &McpRoutingPolicy {
-        &self.config.routing
     }
 }
 
@@ -861,16 +834,12 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
 }
 
 enum NativeToolError {
-    RequiresUpstream,
     Rpc(i64, String),
     Domain(DomainError),
 }
 
 fn native_error_to_domain(err: NativeToolError) -> DomainError {
     match err {
-        NativeToolError::RequiresUpstream => {
-            DomainError::ServiceUnavailable("upstream required".into())
-        }
         NativeToolError::Domain(d) => d,
         NativeToolError::Rpc(-32003, msg) => DomainError::Forbidden(msg),
         NativeToolError::Rpc(_, msg) => DomainError::BadRequest(msg),

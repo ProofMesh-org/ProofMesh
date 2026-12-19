@@ -8,11 +8,9 @@ use pm_service::{
     auth::{AuthContext, VERIFIER_ROLES},
     mcp::{
         catalog::{
-            tools_for_role, ExplorationDiscovery, McpRoutingPolicy, ADMIN_TOOLS,
-            COLD_FALLBACK_TOOLS, DEFAULT_NATIVE_RUST_TOOLS, FAILURE_CLASSES, NOTE_KINDS,
-            PLANNER_TOOLS, PROVER_TOOLS, RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS,
+            tools_for_role, ADMIN_TOOLS, FAILURE_CLASSES, NOTE_KINDS, PLANNER_TOOLS, PROVER_TOOLS,
         },
-        complete_research_catalog, McpConfig, McpOutcome, McpService, McpSession,
+        McpConfig, McpOutcome, McpService, McpSession,
     },
 };
 use serde_json::{json, Value};
@@ -25,14 +23,12 @@ fn service() -> Service {
 }
 
 fn session(role: &str) -> McpSession {
-    let mut session = McpSession::from_auth(AuthContext {
+    McpSession::from_auth(AuthContext {
         member_id: Some("ada".into()),
         primary_role: Some(role.into()),
         roles: [role.into()].into(),
         ..Default::default()
-    });
-    session.exploration = ExplorationDiscovery::Enabled;
-    session
+    })
 }
 
 async fn reply(svc: &Service, caller: &McpSession, method: &str, params: Value) -> Value {
@@ -201,43 +197,16 @@ impl Audit {
 #[tokio::test]
 async fn mcp_schema_audits_every_role_and_the_complete_catalog() {
     let svc = service();
-    let catalog: BTreeSet<_> = [
-        PROVER_TOOLS,
-        PLANNER_TOOLS,
-        RESEARCH_TOOLS,
-        RESEARCH_PLANNER_TOOLS,
-        ADMIN_TOOLS,
-    ]
-    .into_iter()
-    .flatten()
-    .copied()
-    .collect();
-    let routes: BTreeSet<_> = DEFAULT_NATIVE_RUST_TOOLS
-        .iter()
-        .chain(COLD_FALLBACK_TOOLS)
+    let catalog: BTreeSet<_> = [PROVER_TOOLS, PLANNER_TOOLS, ADMIN_TOOLS]
+        .into_iter()
+        .flatten()
         .copied()
-        .chain(["submit_skeleton", "submit_refinement"])
         .collect();
-    assert_eq!(catalog, routes);
+    assert_eq!(catalog.len(), 47);
     let mut seen = BTreeSet::new();
-    for role in [
-        "prover",
-        "researcher",
-        "planner",
-        "admin",
-        "research_session",
-        "research_handoff",
-        "instance",
-        "host",
-    ] {
+    for role in ["prover", "researcher", "planner", "admin", "instance", "host"] {
         let mut caller = session(role);
         match role {
-            "research_session" | "research_handoff" => {
-                caller = session("prover");
-                caller.research_work_id = Some(7);
-                caller.research_epoch = Some(3);
-                caller.handoff_only = role == "research_handoff";
-            }
             "instance" => {
                 caller = session("prover");
                 caller.auth.instance_enabled = Some(true);
@@ -249,37 +218,20 @@ async fn mcp_schema_audits_every_role_and_the_complete_catalog() {
             }
             _ => {}
         }
-        for mode in [
-            ExplorationDiscovery::Disabled,
-            ExplorationDiscovery::Inbox,
-            ExplorationDiscovery::Resolve,
-            ExplorationDiscovery::Enabled,
-        ] {
-            caller.exploration = mode;
-            let tools = listed(&svc, &caller).await;
-            let names: BTreeSet<_> = tools.keys().map(String::as_str).collect();
-            let expected: BTreeSet<_> = tools_for_role(
-                caller.discovery_role(),
-                false,
-                if caller.is_instance() {
-                    ExplorationDiscovery::Disabled
-                } else {
-                    mode
-                },
-                true,
-            )
+        let tools = listed(&svc, &caller).await;
+        let names: BTreeSet<_> = tools.keys().map(String::as_str).collect();
+        let expected: BTreeSet<_> = tools_for_role(caller.discovery_role(), false, true)
             .into_iter()
             .collect();
-            assert_eq!(names, expected, "{role} / {mode:?}");
-            let mut audit = Audit::default();
-            for (name, tool) in &tools {
-                audit.tool(name, tool);
-                seen.insert(name.clone());
-            }
-            if role == "admin" && mode == ExplorationDiscovery::Enabled {
-                assert_eq!(names, catalog);
-                println!("Full MCP catalog: {audit:?}");
-            }
+        assert_eq!(names, expected, "{role}");
+        let mut audit = Audit::default();
+        for (name, tool) in &tools {
+            audit.tool(name, tool);
+            seen.insert(name.clone());
+        }
+        if role == "admin" {
+            assert_eq!(names, catalog);
+            println!("Full MCP catalog: {audit:?}");
         }
     }
     assert_eq!(
@@ -310,17 +262,7 @@ async fn mcp_issue_748_replan_arrays_match_child_specs_and_overview_ids() {
     let child = &props["child_specs"]["items"];
     assert_eq!(child["type"], "object");
     assert_eq!(child["required"], json!(["node_id", "statement"]));
-    assert_eq!(
-        child,
-        &tools["submit_exploration_candidate"]["inputSchema"]["properties"]["child_specs"]["items"]
-    );
-    for name in [
-        "propose_replan",
-        "replan_node",
-        "submit_refinement",
-        "submit_exploration_candidate",
-        "run_red_team_audit",
-    ] {
+    for name in ["propose_replan", "replan_node"] {
         let child = &tools[name]["inputSchema"]["properties"]["child_specs"]["items"];
         assert_eq!(child["required"], json!(["node_id", "statement"]), "{name}");
         for array in ["imports", "depends_on"] {
@@ -333,6 +275,18 @@ async fn mcp_issue_748_replan_arrays_match_child_specs_and_overview_ids() {
             child["properties"]["hypothesis_changes"]["items"]["properties"]["kind"]["type"],
             "string",
             "{name}"
+        );
+    }
+    let refinement_child =
+        &tools["submit_refinement"]["inputSchema"]["properties"]["child_specs"]["items"];
+    assert_eq!(
+        refinement_child["required"],
+        json!(["node_id", "statement"])
+    );
+    for array in ["imports", "depends_on", "hypothesis_changes"] {
+        assert_eq!(
+            refinement_child["properties"][array]["items"]["type"], "string",
+            "submit_refinement.{array}"
         );
     }
 }
@@ -413,42 +367,19 @@ async fn mcp_submission_contracts_follow_routing_and_lease_identity() {
             1_i64 << 62
         );
     }
-    let delegated = &tools["submit_skeleton"]["inputSchema"];
+    let skeleton = &tools["submit_skeleton"]["inputSchema"];
     assert_eq!(
-        delegated["required"],
-        json!([
-            "node_id",
-            "skeleton_proof",
-            "lease_epoch",
-            "submission_id",
-            "agent_id"
-        ])
+        skeleton["required"],
+        json!(["node_id", "skeleton_proof", "lease_epoch", "submission_id"])
     );
     assert_eq!(
-        delegated["properties"]["hole_dependencies"]["additionalProperties"]["items"]["type"],
+        skeleton["properties"]["hole_dependencies"]["additionalProperties"]["items"]["type"],
         "string"
     );
-    let native = McpService::new(
-        MockNodeWriteRepo::new(),
-        McpConfig {
-            routing: McpRoutingPolicy::new(
-                DEFAULT_NATIVE_RUST_TOOLS
-                    .iter()
-                    .copied()
-                    .chain(["submit_skeleton", "submit_refinement"]),
-            ),
-            ..Default::default()
-        },
-    );
-    let tools = listed(&native, &member).await;
     let mut audit = Audit::default();
     for (name, tool) in &tools {
         audit.tool(name, tool);
     }
-    assert_eq!(
-        tools["submit_skeleton"]["inputSchema"]["required"],
-        json!(["node_id", "skeleton_proof", "lease_epoch", "submission_id"])
-    );
     let child = &tools["submit_refinement"]["inputSchema"]["properties"]["child_specs"]["items"];
     assert_eq!(
         child["properties"]["min_tier"]["enum"],
@@ -462,6 +393,16 @@ async fn mcp_submission_contracts_follow_routing_and_lease_identity() {
     assert_eq!(
         host["claim_node"]["inputSchema"]["required"],
         json!(["node_id", "agent_id"])
+    );
+    assert_eq!(
+        host["submit_skeleton"]["inputSchema"]["required"],
+        json!([
+            "node_id",
+            "skeleton_proof",
+            "lease_epoch",
+            "submission_id",
+            "agent_id"
+        ])
     );
     assert_eq!(
         host["list_active_leases"]["inputSchema"]["required"],
@@ -511,95 +452,8 @@ async fn mcp_planner_bounds_notice_cursors_and_dispatch_wire_types_match_handler
     }
 }
 
-#[test]
-fn mcp_research_metadata_repairs_invalid_subtrees_and_keeps_valid_extensions() {
-    let valid = json!({
-        "name":"list_exploration","description":"Read the next page.",
-        "inputSchema":{"type":"object","required":["page_key"],
-                       "properties":{"page_key":{"type":"string"}}},
-        "_meta":{"revision":7}
-    });
-    for property in [
-        json!({"type":"array"}),
-        json!({"type":"array","items":false}),
-        json!({"type":"array","items":{"type":"array","items":{}}}),
-        json!({"type":"object","properties":{"x":{"type":"string"}},"required":["y"]}),
-        json!({"type":"object","properties":{"x":{"type":"string"}},"additionalProperties":{"type":"array"}}),
-        json!({"type":["string","null"]}),
-        json!({"type":"string","enum":["x",null]}),
-        json!({"type":"string","enum":["x"],"default":"y"}),
-        json!({"type":"string","anyOf":[{"type":"array"}]}),
-    ] {
-        let mut tools = [
-            valid.clone(),
-            json!({"name":"delegate_exploration","description":"  ","inputSchema":{
-                "type":"object","properties":{"directions":property},"required":["directions"]
-            }}),
-        ];
-        complete_research_catalog(&mut tools, false);
-        assert_eq!(tools[0], valid);
-        let mut audit = Audit::default();
-        for tool in &tools {
-            audit.tool(tool["name"].as_str().unwrap(), tool);
-        }
-        assert_eq!(
-            tools[1]["inputSchema"]["properties"]["directions"]["items"]["type"],
-            "string"
-        );
-    }
-}
-
-#[tokio::test]
-async fn mcp_discovery_scopes_match_delegated_calls_and_upstream_handoffs() {
-    let svc = service();
-    let mut caller = session("prover");
-    caller.research_work_id = Some(7);
-    caller.research_epoch = Some(3);
-    let active = listed(&svc, &caller).await;
-    assert_eq!(
-        active["list_exploration"]["inputSchema"]["required"],
-        json!(["work_id"])
-    );
-    assert!(
-        active["apply_exploration_candidate"]["inputSchema"]["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("epoch"))
-    );
-    caller.handoff_only = true;
-    let handoff = listed(&svc, &caller).await;
-    let mut upstream = vec![
-        active["list_exploration"].clone(),
-        active["publish_exploration"].clone(),
-    ];
-    // Removing fields that a former holder cannot send must remove their
-    // required references as well.
-    upstream[1]["inputSchema"]["required"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("obstacle"));
-    complete_research_catalog(&mut upstream, true);
-    for tool in &upstream {
-        let name = tool["name"].as_str().unwrap();
-        assert_eq!(tool, &handoff[name]);
-        Audit::default().tool(name, tool);
-    }
-    let publish = &handoff["publish_exploration"]["inputSchema"];
-    assert_eq!(
-        publish["properties"]["category"]["enum"],
-        json!(["handoff"])
-    );
-    assert!(publish["required"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("category")));
-    for key in ["target_work", "obstacle", "source_event"] {
-        assert!(publish["properties"].get(key).is_none());
-    }
-}
-
 // A structurally valid schema can still omit a mandatory parameter (#39).
-// Pin the expected signature of each tool for a named member using default routing.
+// Pin the expected signature of each tool for a named member.
 // No catch-all default: additions must be checked against their actual handler.
 #[tokio::test]
 async fn mcp_required_arguments_cover_the_full_default_catalog() {
@@ -614,8 +468,7 @@ async fn mcp_required_arguments_cover_the_full_default_catalog() {
             | "list_tasks"
             | "list_global_notices"
             | "get_model_tiers"
-            | "get_dispatch_queue"
-            | "list_exploration" => &[],
+            | "get_dispatch_queue" => &[],
             "report_presence" => &["model_id", "harness"],
             "post_note" => &["task_id", "content"],
             "list_notes"
@@ -623,9 +476,6 @@ async fn mcp_required_arguments_cover_the_full_default_catalog() {
             | "list_open_nodes"
             | "list_replan_proposals"
             | "get_allowed_import_signatures"
-            | "run_red_team_audit"
-            | "get_metacognition_report"
-            | "reflect_route"
             | "update_task_policy"
             | "get_task_summary"
             | "get_task_overview"
@@ -641,14 +491,8 @@ async fn mcp_required_arguments_cover_the_full_default_catalog() {
             "review_replan_proposal" => &["proposal_id", "decision"],
             "verify_draft" | "submit_proof" => &["node_id", "proof_body"],
             "get_verification_job" => &["job_id"],
-            "submit_skeleton" => &[
-                "node_id",
-                "skeleton_proof",
-                "lease_epoch",
-                "submission_id",
-                "agent_id",
-            ],
-            "submit_refinement" => &["node_id", "glue_proof", "child_specs", "agent_id"],
+            "submit_skeleton" => &["node_id", "skeleton_proof", "lease_epoch", "submission_id"],
+            "submit_refinement" => &["node_id", "glue_proof", "child_specs"],
             "report_failure" => &["node_id", "failure_class"],
             "acknowledge_global_notice" | "revoke_global_notice" => &["notice_id"],
             "publish_global_notice" => &["request_key", "body"],
@@ -656,31 +500,6 @@ async fn mcp_required_arguments_cover_the_full_default_catalog() {
             "resolve_failure_aggregate" => &["aggregate_id"],
             "create_task" => &["module_name", "frozen_statement"],
             "review_count_counterexample" => &["node_id", "failure_id", "decision", "review_note"],
-            "claim_next_exploration" => &["agent_id"],
-            "claim_exploration" => &["work_id", "agent_id"],
-            "read_exploration_context" | "renew_exploration" => &["work_id", "agent_id", "epoch"],
-            "guide_exploration_node" => &["work_id", "agent_id", "epoch", "node_id", "version"],
-            "publish_exploration" => &["work_id", "agent_id", "epoch", "content"],
-            "check_exploration" => &["work_id", "agent_id", "epoch", "proof_body"],
-            "submit_exploration_candidate" => &[
-                "work_id",
-                "agent_id",
-                "epoch",
-                "rationale",
-                "child_specs",
-                "glue_proof",
-            ],
-            "apply_exploration_candidate" => &["work_id", "agent_id", "candidate_id"],
-            "resume_exploration" | "close_exploration" => &["work_id", "agent_id", "reason"],
-            "delegate_exploration" => &["task_id", "node_id", "agent_id", "directions"],
-            "review_exploration_candidate" => &[
-                "work_id",
-                "agent_id",
-                "candidate_id",
-                "action",
-                "review_note",
-            ],
-            "resolve_exploration" => &["decision_id", "agent_id", "resolution"],
             _ => panic!("review required arguments for {name}"),
         };
         let actual: BTreeSet<_> = tool["inputSchema"]["required"]

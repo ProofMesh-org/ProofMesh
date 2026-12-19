@@ -250,26 +250,6 @@ where
         &self,
         credentials: Credentials<'_>,
         now: f64,
-    ) -> Result<McpAuthOutcome, DomainError> {
-        let bearer = match credentials {
-            Credentials::Bearer(secret) => Some(secret),
-            Credentials::Anonymous => None,
-        };
-        if let Some(secret) = bearer {
-            if self.auth.is_research_delegation(secret) {
-                return Ok(McpAuthOutcome::FallbackResearchDelegation);
-            }
-        }
-        let ctx = self.auth.authenticate_mcp(credentials, now).await?;
-        Ok(McpAuthOutcome::Session(
-            self.build_session(ctx, bearer).await?,
-        ))
-    }
-
-    async fn authenticate_verification_job(
-        &self,
-        credentials: Credentials<'_>,
-        now: f64,
     ) -> Result<McpSession, DomainError> {
         let bearer = match credentials {
             Credentials::Bearer(secret) => Some(secret),
@@ -279,18 +259,19 @@ where
         self.build_session(ctx, bearer).await
     }
 
-    async fn annotate_handoffs(&self, session: &McpSession, rows: &mut [Value]) {
-        self.mcp.annotate_handoffs(session, rows).await;
+    async fn authenticate_verification_job(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<McpSession, DomainError> {
+        self.authenticate_mcp(credentials, now).await
     }
 
     async fn dispatch_mcp(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome {
         self.mcp.dispatch(session, message, now).await
     }
 
-    async fn toolkit_search(
-        &self,
-        params: &Value,
-    ) -> Result<pm_service::mcp::ToolkitSearchOutcome, DomainError> {
+    async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError> {
         self.mcp.toolkit_catalog_search(params).await
     }
 

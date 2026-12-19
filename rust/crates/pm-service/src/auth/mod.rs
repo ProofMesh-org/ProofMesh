@@ -438,16 +438,6 @@ impl<R: AuthRepository> AuthService<R> {
         Ok(ctx)
     }
 
-    /// Returns true when `secret` is a dynamic research-delegation token (`pmx_*`)
-    /// that is not configured as a static host/member credential.
-    pub fn is_research_delegation(&self, secret: &str) -> bool {
-        if !secret.starts_with("pmx_") {
-            return false;
-        }
-        let hash = digest(secret);
-        !self.members.contains_key(&hash) && self.host_hash.as_deref() != Some(hash.as_str())
-    }
-
     /// Resolve a credential for MCP (`POST /mcp`) and verification-job endpoints
     /// (`POST /api/verification-jobs`, `GET /api/verification-jobs/{id}`).
     ///

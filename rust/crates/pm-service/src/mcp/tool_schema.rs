@@ -1,16 +1,13 @@
 //! MCP discovery contracts. Keep the description, required keys and properties
 //! together. Never advertise an unknown tool as a zero-argument function.
 
-use super::catalog::{McpRoutingPolicy, McpToolRoute, FAILURE_CLASSES, NOTE_KINDS};
+use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
 use super::signatures::{DEFAULT_RESULTS, MAX_QUERY_BYTES, MAX_RESULTS};
 use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
 use super::toolkit::{PARITY_CLASSES, REPRESENTATION_KINDS, SHIFT_REGIMES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
 use serde_json::{json, Value};
-
-mod research;
-pub use research::complete_research_catalog;
 
 type Contract = (&'static str, &'static [&'static str], Value);
 
@@ -125,9 +122,8 @@ fn retained_ids() -> Value {
     json!({"type":"array","maxItems":8,"items":nonempty()})
 }
 
-pub(super) fn definition(name: &str, session: &McpSession, routing: &McpRoutingPolicy) -> Value {
-    let upstream = routing.route(name) == McpToolRoute::FallbackPython;
-    let (description, required, mut properties) = contract(name, upstream);
+pub(super) fn definition(name: &str, session: &McpSession) -> Value {
+    let (description, required, mut properties) = contract(name);
     let mut required = required.to_vec();
 
     // resolve_agent_id supplies the authenticated identity. A host session
@@ -136,8 +132,7 @@ pub(super) fn definition(name: &str, session: &McpSession, routing: &McpRoutingP
         && properties.get("agent_id").is_some()
         && !required.contains(&"agent_id")
         && name != "get_lease_status"
-        && (session.auth.member_id.is_none()
-            || (upstream && matches!(name, "submit_skeleton" | "submit_refinement")))
+        && session.auth.member_id.is_none()
     {
         required.push("agent_id");
     }
@@ -159,14 +154,11 @@ pub(super) fn definition(name: &str, session: &McpSession, routing: &McpRoutingP
             json!("Must cover input_tokens plus output_tokens.");
     }
 
-    let mut schema = json!({"type":"object","properties":properties,"required":required});
-    if session.research_work_id.is_some() || session.handoff_only {
-        research::scope_schema(name, &mut schema, session.handoff_only);
-    }
+    let schema = json!({"type":"object","properties":properties,"required":required});
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
-fn contract(name: &str, upstream: bool) -> Contract {
+fn contract(name: &str) -> Contract {
     match name {
         "get_decomposition_guide" => (
             "Read the guidance for choosing and checking a proof decomposition.",
@@ -378,8 +370,10 @@ fn contract(name: &str, upstream: bool) -> Contract {
             "Read the status and result of a verification job visible to this caller.",
             &["job_id"], json!({"job_id":nonempty()}),
         ),
-        "submit_skeleton" => {
-            let mut properties = json!({
+        "submit_skeleton" => (
+            "Split a proof skeleton with 1–8 named holes into children. Set keep_hole to retain one lease. If glue is pending, retry with the original arguments, including lease_epoch and submission_id.",
+            &["node_id", "skeleton_proof", "lease_epoch", "submission_id"],
+            json!({
                 "node_id":nonempty(), "agent_id":nonempty(), "skeleton_proof":bounded(MAX_SKELETON_BYTES),
                 "lease_epoch":epoch(), "submission_id":submission_id(),
                 "helpers":helpers(), "imports":modules(),
@@ -387,40 +381,24 @@ fn contract(name: &str, upstream: bool) -> Contract {
                 "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
                 "keep_hole":nonempty(),
                 "hole_dependencies":hole_map("Map hole names to parent dependency IDs.",strings()),
-            });
-            if upstream {
-                properties["hole_hypothesis_changes"] = hole_map(
-                    "Map hole names to lists of changes to parent hypotheses.", hypothesis_changes());
-                properties["available_minutes"] = json!({"type":"integer","minimum":1,"maximum":10080});
-                properties["max_verify_attempts"] = json!({"type":"integer","minimum":1,"maximum":10000});
-                properties["token_budget"] = json!({"type":"integer","description":"Legacy, ignored."});
-            } else {
-                properties["version"] = epoch();
-            }
-            (
-                "Split a proof skeleton with 1–8 named holes into children. Set keep_hole to retain one lease. If glue is pending, retry with the original arguments, including lease_epoch and submission_id.",
-                &["node_id","skeleton_proof","lease_epoch","submission_id"], properties,
-            )
-        }
+                "version":epoch(),
+            }),
+        ),
         "submit_refinement" => {
             let mut child = child_spec();
-            if !upstream {
-                child["properties"]["hypothesis_changes"] = strings();
-                child["properties"]["planner_guidance"] = json!({"type":"string"});
-            }
-            let mut properties = json!({
-                "node_id":nonempty(), "agent_id":nonempty(), "glue_proof":proof(),
-                "child_specs":{"type":"array","maxItems":4,"items":child},
-                "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
-                "helpers":helpers(), "imports":modules(),
-                "lease_epoch":epoch(), "submission_id":submission_id(),
-            });
-            if !upstream {
-                properties["version"] = epoch();
-            }
+            child["properties"]["hypothesis_changes"] = strings();
+            child["properties"]["planner_guidance"] = json!({"type":"string"});
             (
                 "Refine a leased node with glue and 2–4 total children. Supply child_specs even if all children are shared. Provide lease_epoch and submission_id together for recovery. If glue is pending, retry with the original arguments.",
-                &["node_id","glue_proof","child_specs"], properties,
+                &["node_id", "glue_proof", "child_specs"],
+                json!({
+                    "node_id":nonempty(), "agent_id":nonempty(), "glue_proof":proof(),
+                    "child_specs":{"type":"array","maxItems":4,"items":child},
+                    "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
+                    "helpers":helpers(), "imports":modules(),
+                    "lease_epoch":epoch(), "submission_id":submission_id(),
+                    "version":epoch(),
+                }),
             )
         }
         "get_task_overview" => (
@@ -537,7 +515,7 @@ fn contract(name: &str, upstream: bool) -> Contract {
                 "glue_proof":proof(), "proof_body":proof(), "keep_children":retained_ids(),
             }),
         ),
-        _ => research::contract(name),
+        _ => unreachable!("missing MCP tool contract for {name}"),
     }
 }
 

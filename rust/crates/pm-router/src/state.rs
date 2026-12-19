@@ -16,10 +16,8 @@ pub struct AppState {
     pub(super) settings: Option<Arc<dyn SettingsControlService>>,
     pub(super) traffic: Arc<traffic::Traffic>,
     pub(super) telemetry: Arc<RouterTelemetry>,
-    pub(super) fallback: Option<Arc<dyn FallbackHandler>>,
     pub(super) routes: BTreeSet<RouteGroup>,
     pub(super) timeout: Duration,
-    pub(super) fallback_timeout: Option<Duration>,
     pub(super) flags: RuntimeFlags,
     pub(super) host_started_at: Option<f64>,
     pub(super) online_window_seconds: f64,
@@ -65,10 +63,8 @@ impl AppState {
             settings: None,
             traffic: Arc::new(traffic::Traffic::new(TrafficConfig::default())),
             telemetry: Arc::new(RouterTelemetry::new()),
-            fallback: None,
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),
             timeout: DEFAULT_REQUEST_TIMEOUT,
-            fallback_timeout: None,
             flags: RuntimeFlags::default(),
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
@@ -155,12 +151,6 @@ impl AppState {
         self
     }
 
-    /// Routes un-taken-over requests to the upstream Python Host.
-    pub fn with_fallback(mut self, fallback: Option<Arc<dyn FallbackHandler>>) -> Self {
-        self.fallback = fallback;
-        self
-    }
-
     /// Limits the route groups the Rust Host serves itself.
     pub fn with_routes(mut self, routes: BTreeSet<RouteGroup>) -> Self {
         self.routes = routes;
@@ -173,17 +163,7 @@ impl AppState {
         self
     }
 
-    /// Overrides the deadline applied to requests forwarded to the Python Host.
-    ///
-    /// `None` leaves the fallback path without a router deadline so long `/mcp`
-    /// calls are not cut off mid-flight; the upstream client keeps its own
-    /// connect timeout.
-    pub fn with_fallback_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.fallback_timeout = timeout;
-        self
-    }
-
-    /// Supplies the flags the Python Host derives from its configuration.
+    /// Supplies runtime feature flags configured on the Host.
     pub fn with_runtime_flags(mut self, flags: RuntimeFlags) -> Self {
         self.flags = flags;
         self
@@ -304,193 +284,12 @@ impl AppState {
         self.telemetry.as_ref()
     }
 
-    pub fn fallback(&self) -> Option<&dyn FallbackHandler> {
-        self.fallback.as_deref()
-    }
-
     pub fn routes(&self) -> &BTreeSet<RouteGroup> {
         &self.routes
     }
 
     pub fn timeout(&self) -> Duration {
         self.timeout
-    }
-
-    pub fn fallback_timeout(&self) -> Option<Duration> {
-        self.fallback_timeout
-    }
-
-    /// True when this request is answered by a Rust handler instead of the
-    /// Python upstream proxy.
-    ///
-    /// Mirrors [`build_router`]. Reserved project paths use a local handler
-    /// even when disabled so project requests never reach the legacy proxy.
-    pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
-        if path == RouteGroup::Projects.path() || path.starts_with("/api/v4/projects/") {
-            return true;
-        }
-        let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
-        if (is_read
-            && matches!(
-                path,
-                "/auth/github/start"
-                    | "/auth/github/callback"
-                    | "/auth/github/session"
-                    | "/auth/github/account"
-            ))
-            || (method == axum::http::Method::POST
-                && matches!(path, "/auth/github/logout" | "/auth/github/account"))
-        {
-            return true;
-        }
-        if is_read {
-            if self.routes.iter().any(|group| {
-                !matches!(
-                    group,
-                    RouteGroup::Verifiers
-                        | RouteGroup::Mcp
-                        | RouteGroup::Planner
-                        | RouteGroup::Invites
-                        | RouteGroup::ProverAgents
-                        | RouteGroup::AdminControl
-                ) && group.path() == path
-            }) {
-                return true;
-            }
-            if self.routes.contains(&RouteGroup::SiteNotices) && path == "/api/notices" {
-                return true;
-            }
-            if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/leaderboard" {
-                return true;
-            }
-            if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/dispatch/queue" {
-                return true;
-            }
-            if self.routes.contains(&RouteGroup::Patrol)
-                && matches!(path, "/api/patrol/candidates" | "/api/patrol/digest")
-            {
-                return true;
-            }
-            if self.routes.contains(&RouteGroup::SyncHealth) && path == "/api/goldbach/sync-health"
-            {
-                return true;
-            }
-            if self.routes.contains(&RouteGroup::RefluxCongestion)
-                && path == "/api/goldbach/reflux-congestion"
-            {
-                return true;
-            }
-            if self.routes.contains(&RouteGroup::TaskBreaker)
-                && path == "/api/goldbach/task-breaker"
-            {
-                return true;
-            }
-            if self.routes.contains(&RouteGroup::Tasks) {
-                if is_single_segment_suffix(path, "/api/tasks/") {
-                    return true;
-                }
-                // Task note feed (#416 E): one action segment under the id.
-                if let Some(rest) = path.strip_prefix("/api/tasks/") {
-                    if let Some((id, "notes")) = rest.split_once('/') {
-                        if !id.is_empty() && !id.contains('/') {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        if self.routes.contains(&RouteGroup::Verifiers) && is_verifier_native_route(method, path) {
-            return true;
-        }
-        if self.routes.contains(&RouteGroup::Mcp) && is_mcp_native_route(method, path) {
-            return true;
-        }
-        if self.routes.contains(&RouteGroup::Planner) && is_planner_native_route(method, path) {
-            return true;
-        }
-        if self.routes.contains(&RouteGroup::Patrol)
-            && *method == axum::http::Method::POST
-            && matches!(path, "/api/patrol/candidates/review" | "/api/patrol/run")
-        {
-            return true;
-        }
-        if self.flags.open_registration.is_some()
-            && matches!(*method, axum::http::Method::GET | axum::http::Method::POST)
-            && path == "/api/github/join"
-        {
-            return true;
-        }
-        if self.routes.contains(&RouteGroup::Invites)
-            && method == axum::http::Method::POST
-            && path == "/api/invites/redeem"
-        {
-            return true;
-        }
-        if self.routes.contains(&RouteGroup::GitHubDevice)
-            && method == axum::http::Method::POST
-            && matches!(
-                path,
-                "/auth/github/device/start"
-                    | "/auth/github/device/poll"
-                    | "/auth/github/device/activate"
-            )
-        {
-            return true;
-        }
-        if self.routes.contains(&RouteGroup::ProverAgents) {
-            if path == "/api/me/agents"
-                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
-            {
-                return true;
-            }
-            if method == axum::http::Method::POST
-                && matches!(
-                    path,
-                    "/api/me/agents/attach"
-                        | "/api/me/agents/revoke"
-                        | "/api/me/agents/heartbeat"
-                        | "/api/me/agents/disconnect"
-                )
-            {
-                return true;
-            }
-        }
-        if self.routes.contains(&RouteGroup::AdminControl) {
-            if path == "/api/admin/invites"
-                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
-            {
-                return true;
-            }
-            if path == "/api/admin/settings"
-                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
-            {
-                return true;
-            }
-            if path == "/api/admin/tokens" && method == axum::http::Method::GET {
-                return true;
-            }
-            if method == axum::http::Method::POST
-                && (matches!(
-                    path,
-                    "/api/admin/github"
-                        | "/api/admin/github/promote-verifier"
-                        | "/api/admin/notices"
-                        | "/api/admin/notices/revoke"
-                        | "/api/admin/maintenance"
-                ) || is_single_segment_suffix(
-                    path.strip_suffix("/revoke").unwrap_or(""),
-                    "/api/admin/invites/",
-                ) || is_single_segment_suffix(
-                    path.strip_suffix("/revoke")
-                        .or_else(|| path.strip_suffix("/trust"))
-                        .unwrap_or(""),
-                    "/api/admin/tokens/",
-                ))
-            {
-                return true;
-            }
-        }
-        false
     }
 
     pub fn runtime_flags(&self) -> &RuntimeFlags {

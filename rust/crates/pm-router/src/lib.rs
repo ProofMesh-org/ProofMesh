@@ -2,16 +2,10 @@
 //!
 //! Strictly forbidden from depending on `pm-data`, `sqlx`, or `reqwest`; every
 //! request flows through `pm_service` (directly or via the [`ReadService`]
-//! boundary) and un-taken-over routes are forwarded by the injected
-//! [`FallbackHandler`].
-//!
-//! Phase 1 serves six read routes and forwards the rest to the existing Python
-//! Host, so a takeover can be rolled out and rolled back per route by
-//! configuration alone.
+//! boundary), and disabled or unknown routes answer `404 route_not_taken_over`.
 
 mod error;
 mod extract;
-mod fallback;
 mod live_response;
 mod middleware;
 mod routes;
@@ -24,15 +18,14 @@ pub use extract::{
     bearer_token, cookie_value, credentials, etag_matches, if_none_match, now_seconds, parse_pairs,
     query_value, query_value_first, session_cookie, weak_etag,
 };
-pub use fallback::{proxy, FallbackHandler};
 pub use live_response::LiveResponse;
 pub use middleware::RouterTelemetry;
 pub use pm_service::oauth::OAuthManager;
 pub use routes::endpoint_directory;
 pub use service::{
-    AccountControlService, DeviceFlowControlService, McpAuthOutcome, McpControlService,
-    MetricsService, PlannerControlService, ReadService, SettingsControlService,
-    UnwiredAccountControlService, UnwiredDeviceFlowService, VerifierControlService,
+    AccountControlService, DeviceFlowControlService, McpControlService, MetricsService,
+    PlannerControlService, ReadService, SettingsControlService, UnwiredAccountControlService,
+    UnwiredDeviceFlowService, VerifierControlService,
 };
 
 use std::collections::BTreeSet;
@@ -244,9 +237,12 @@ pub const WIRED_GROUPS: [RouteGroup; 19] = RouteGroup::ALL;
 mod state;
 pub use state::AppState;
 
-/// Registered read routes must forward non-`GET` requests to the Python Host:
-/// `/api/tasks` has a `POST` counterpart, and Axum answers `405` for
-/// unregistered methods without entering the router fallback.
+pub(crate) fn route_not_taken_over() -> axum::response::Response {
+    axum::response::IntoResponse::into_response(ApiError::not_found("route_not_taken_over"))
+}
+
+/// Registered read routes answer `404 route_not_taken_over` for unregistered methods
+/// rather than Axum's `405` before entering the router fallback.
 macro_rules! read_route {
     ($handler:path) => {
         any(
@@ -257,149 +253,15 @@ macro_rules! read_route {
                 {
                     $handler(state, request).await
                 } else {
-                    crate::fallback::proxy(state, request).await
+                    crate::route_not_taken_over()
                 }
             },
         )
     };
 }
 
-fn is_single_segment_suffix(path: &str, prefix: &str) -> bool {
-    let Some(seg) = path.strip_prefix(prefix) else {
-        return false;
-    };
-    !seg.is_empty() && !seg.contains('/')
-}
-
-fn is_single_segment_action(path: &str, prefix: &str) -> bool {
-    let Some(rest) = path.strip_prefix(prefix) else {
-        return false;
-    };
-    let Some((id, action)) = rest.split_once('/') else {
-        return false;
-    };
-    !id.is_empty() && !id.contains('/') && matches!(action, "heartbeat" | "complete")
-}
-
-fn is_mcp_native_route(method: &axum::http::Method, path: &str) -> bool {
-    let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
-    if path == "/mcp" {
-        return is_read || method == axum::http::Method::POST;
-    }
-    if is_read
-        && matches!(
-            path,
-            "/.well-known/oauth-protected-resource"
-                | "/.well-known/oauth-protected-resource/mcp"
-                | "/.well-known/oauth-authorization-server"
-        )
-    {
-        return true;
-    }
-    if method == axum::http::Method::POST
-        && matches!(
-            path,
-            "/oauth/register" | "/oauth/authorize" | "/oauth/token" | "/oauth/revoke"
-        )
-    {
-        return true;
-    }
-    if is_read && path == "/oauth/authorize" {
-        return true;
-    }
-    if method == axum::http::Method::POST && path == "/api/verification-jobs" {
-        return true;
-    }
-    if is_read && path == "/api/toolkit/search" {
-        return true;
-    }
-    if is_read && path == "/api/me/oauth-tokens" {
-        return true;
-    }
-    if method == axum::http::Method::DELETE
-        && is_single_segment_suffix(path, "/api/me/oauth-tokens/")
-    {
-        return true;
-    }
-    is_read && is_single_segment_suffix(path, "/api/verification-jobs/")
-}
-
-fn is_planner_native_route(method: &axum::http::Method, path: &str) -> bool {
-    if path == "/api/admin/goldbach/catalogue" {
-        return matches!(*method, axum::http::Method::GET | axum::http::Method::POST);
-    }
-    // Submission-gateway read surface (#416 A): the literal catalogue route
-    // above wins over the gap parameter, so `catalogue` stays excluded here.
-    if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
-        if path == "/api/admin/goldbach" {
-            return true;
-        }
-        if let Some(rest) = path.strip_prefix("/api/admin/goldbach/") {
-            if rest != "catalogue" && !rest.contains('/') && pm_domain::is_goldbach_gap_id(rest) {
-                return true;
-            }
-        }
-        // Gateway evidence reads (#416 A second cut): credits aggregation and
-        // the certificate queue view under the task routes.
-        if let Some(rest) = path.strip_prefix("/api/tasks/") {
-            if let Some((task_id, action)) = rest.split_once('/') {
-                if !task_id.is_empty()
-                    && !task_id.contains('/')
-                    && matches!(action, "credits" | "certificate")
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    if method != axum::http::Method::POST {
-        return false;
-    }
-    // Gateway report intake (#416 A second cut): admin or Host token only.
-    if path == "/api/admin/goldbach/report" {
-        return true;
-    }
-    if path == "/api/tasks" || is_single_segment_suffix(path, "/api/admin/goldbach/catalogue/") {
-        return true;
-    }
-    let Some(rest) = path.strip_prefix("/api/tasks/") else {
-        return false;
-    };
-    let segments: Vec<&str> = rest.split('/').collect();
-    match segments.as_slice() {
-        [task_id, "policy"] => !task_id.is_empty(),
-        [task_id, "nodes", node_id, action] => {
-            !task_id.is_empty()
-                && !node_id.is_empty()
-                && matches!(*action, "guidance" | "routing" | "release")
-        }
-        _ => false,
-    }
-}
-
-fn is_verifier_native_route(method: &axum::http::Method, path: &str) -> bool {
-    if (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
-        && path == "/api/admin/verifiers/health-events"
-    {
-        return true;
-    }
-    if method != axum::http::Method::POST {
-        return false;
-    }
-    matches!(
-        path,
-        "/api/verifiers/heartbeat"
-            | "/api/verifiers/jobs/claim"
-            | "/api/verifiers/builds/claim"
-            | "/api/verifiers/certificates/claim"
-            | "/api/admin/verifiers/cooldown"
-    ) || is_single_segment_action(path, "/api/verifiers/jobs/")
-        || is_single_segment_action(path, "/api/verifiers/builds/")
-        || is_single_segment_action(path, "/api/verifiers/certificates/")
-}
-
-/// Registered write routes forward non-`POST` requests to the Python Host rather
-/// than answering `405` before entering the fallback handler.
+/// Registered write routes answer `404 route_not_taken_over` for non-`POST` methods
+/// rather than Axum's `405` before entering the router fallback.
 macro_rules! post_route {
     ($handler:path) => {
         any(
@@ -408,7 +270,7 @@ macro_rules! post_route {
                 if request.method() == axum::http::Method::POST {
                     $handler(state, request).await
                 } else {
-                    crate::fallback::proxy(state, request).await
+                    crate::route_not_taken_over()
                 }
             },
         )
@@ -424,7 +286,7 @@ macro_rules! post_route_with_path {
                 if request.method() == axum::http::Method::POST {
                     $handler(state, path, request).await
                 } else {
-                    crate::fallback::proxy(state, request).await
+                    crate::route_not_taken_over()
                 }
             },
         )
@@ -442,7 +304,7 @@ macro_rules! read_route_with_path {
                 {
                     $handler(state, path, request).await
                 } else {
-                    crate::fallback::proxy(state, request).await
+                    crate::route_not_taken_over()
                 }
             },
         )
@@ -458,7 +320,7 @@ macro_rules! post_route_with_pair {
                 if request.method() == axum::http::Method::POST {
                     $handler(state, path, request).await
                 } else {
-                    crate::fallback::proxy(state, request).await
+                    crate::route_not_taken_over()
                 }
             },
         )

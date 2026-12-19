@@ -195,7 +195,7 @@ pub async fn join_github(State(state): State<AppState>, request: Request) -> Res
 
 pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     if !allow_attempt(&state, &request) {
         return ApiError::new(
@@ -280,7 +280,7 @@ pub async fn me_agents(State(state): State<AppState>, request: Request) -> Respo
                 Err(err) => ApiError::from(err).into_response(),
             }
         }
-        _ => crate::fallback::proxy(State(state), request).await,
+        _ => crate::route_not_taken_over(),
     }
 }
 
@@ -292,7 +292,7 @@ struct AttachPayload {
 
 pub async fn me_agents_attach(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_member(&state, request.headers(), now).await {
@@ -326,7 +326,7 @@ struct RevokeAgentPayload {
 
 pub async fn me_agents_revoke(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_member(&state, request.headers(), now).await {
@@ -357,7 +357,7 @@ pub async fn me_agents_disconnect(State(state): State<AppState>, request: Reques
 
 async fn prover_pulse_handler(state: AppState, request: Request, disconnect: bool) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let Some(token) = bearer_token(request.headers()).map(str::to_owned) else {
         return ApiError::unauthorized("missing_bearer_token").into_response();
@@ -453,7 +453,7 @@ pub async fn admin_invites(State(state): State<AppState>, request: Request) -> R
                 Err(err) => ApiError::from(err).into_response(),
             }
         }
-        _ => crate::fallback::proxy(State(state), request).await,
+        _ => crate::route_not_taken_over(),
     }
 }
 
@@ -463,7 +463,7 @@ pub async fn admin_invite_revoke(
     request: Request,
 ) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -485,7 +485,7 @@ pub async fn admin_invite_revoke(
 
 pub async fn admin_tokens(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::GET {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -504,7 +504,7 @@ pub async fn admin_token_revoke(
     request: Request,
 ) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -526,7 +526,7 @@ pub async fn admin_token_revoke(
 
 pub async fn promote_github_verifier(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -559,7 +559,7 @@ pub async fn admin_token_trust(
     request: Request,
 ) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -611,7 +611,7 @@ fn default_action() -> String {
 
 pub async fn admin_notices(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -654,7 +654,7 @@ struct RevokeNoticePayload {
 
 pub async fn admin_notices_revoke(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -683,7 +683,7 @@ struct MaintenancePayload {
 
 pub async fn admin_maintenance(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
+        return crate::route_not_taken_over();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -763,6 +763,6 @@ pub async fn admin_settings(State(state): State<AppState>, request: Request) -> 
                 Err(err) => ApiError::from(err).into_response(),
             }
         }
-        _ => crate::fallback::proxy(State(state), request).await,
+        _ => crate::route_not_taken_over(),
     }
 }

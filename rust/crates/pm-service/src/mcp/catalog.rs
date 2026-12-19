@@ -1,7 +1,5 @@
-//! MCP tool catalog, role-based visibility pruning, and per-tool Rust/Python routing
-//! strictly aligned with `docs/INTERFACE_CONTRACT.md` §3 and `proofmesh/rpc.py`.
-
-use std::collections::BTreeSet;
+//! MCP tool catalog and role-based visibility pruning
+//! aligned with `docs/INTERFACE_CONTRACT.md` §3.
 
 /// Supported MCP protocol versions (newest first).
 pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -42,11 +40,8 @@ pub const PROVER_TOOLS: &[&str] = &[
     "get_lease_status",
 ];
 
-/// 21 Planner MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 18 Planner MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PLANNER_TOOLS: &[&str] = &[
-    "run_red_team_audit",
-    "get_metacognition_report",
-    "reflect_route",
     "review_replan_proposal",
     "set_node_dispatch",
     "resolve_failure_aggregate",
@@ -65,121 +60,10 @@ pub const PLANNER_TOOLS: &[&str] = &[
     "get_merged_proof",
     "get_leaderboard",
     "get_task_credits",
-];
-
-/// 10 Research/Exploration MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
-pub const RESEARCH_TOOLS: &[&str] = &[
-    "list_exploration",
-    "claim_next_exploration",
-    "claim_exploration",
-    "read_exploration_context",
-    "guide_exploration_node",
-    "renew_exploration",
-    "publish_exploration",
-    "check_exploration",
-    "submit_exploration_candidate",
-    "apply_exploration_candidate",
-];
-
-/// 5 Research-Planner MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
-pub const RESEARCH_PLANNER_TOOLS: &[&str] = &[
-    "resume_exploration",
-    "close_exploration",
-    "delegate_exploration",
-    "review_exploration_candidate",
-    "resolve_exploration",
-];
-
-/// 8 Scoped research tools = `RESEARCH_TOOLS \ {claim_exploration, claim_next_exploration}`.
-pub const SCOPED_RESEARCH_TOOLS: &[&str] = &[
-    "list_exploration",
-    "read_exploration_context",
-    "guide_exploration_node",
-    "renew_exploration",
-    "publish_exploration",
-    "check_exploration",
-    "submit_exploration_candidate",
-    "apply_exploration_candidate",
 ];
 
 /// 2 Admin MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const ADMIN_TOOLS: &[&str] = &["publish_global_notice", "revoke_global_notice"];
-
-/// Cold/analytical domains strictly forbidden from Phase 3 Rust rewrite (#312 / #348):
-/// ALWAYS transparently routed to Python Host Fallback.
-pub const COLD_FALLBACK_TOOLS: &[&str] = &[
-    "reflect_route",
-    "run_red_team_audit",
-    "get_metacognition_report",
-    "list_exploration",
-    "claim_next_exploration",
-    "claim_exploration",
-    "read_exploration_context",
-    "guide_exploration_node",
-    "renew_exploration",
-    "publish_exploration",
-    "check_exploration",
-    "submit_exploration_candidate",
-    "apply_exploration_candidate",
-    "resume_exploration",
-    "close_exploration",
-    "delegate_exploration",
-    "review_exploration_candidate",
-    "resolve_exploration",
-];
-
-/// 45 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
-/// executed by Rust `McpService`.
-///
-/// The Host adds submit_skeleton and submit_refinement only when the
-/// native verification runner is wired. Other callers keep the safe default.
-pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
-    "get_decomposition_guide",
-    "get_model_tiers",
-    "list_failure_history",
-    "list_global_notices",
-    "acknowledge_global_notice",
-    "publish_global_notice",
-    "revoke_global_notice",
-    "propose_replan",
-    "list_replan_proposals",
-    "review_replan_proposal",
-    "claim_node",
-    "claim_next_node",
-    "renew_lease",
-    "get_lease_status",
-    "list_open_nodes",
-    "list_active_leases",
-    "save_checkpoint",
-    "report_failure",
-    "verify_draft",
-    "submit_proof",
-    "get_verification_job",
-    "post_note",
-    "list_notes",
-    "report_presence",
-    "get_task_overview",
-    "get_allowed_import_signatures",
-    "search_task_imports",
-    "search_toolkit_catalog",
-    "search_verified_lemmas",
-    "list_tasks",
-    "get_task_summary",
-    "get_merged_proof",
-    "get_leaderboard",
-    "get_task_credits",
-    "get_dispatch_queue",
-    "get_cluster_verifiers",
-    "create_task",
-    "update_task_policy",
-    "set_node_guidance",
-    "set_node_routing",
-    "set_node_dispatch",
-    "force_release_node",
-    "resolve_failure_aggregate",
-    "replan_node",
-    "review_count_counterexample",
-];
 
 pub const FAILURE_CLASSES: &[&str] = &[
     "STATEMENT_FALSE",
@@ -199,74 +83,8 @@ pub const NOTE_KINDS: &[&str] = &[
     "planner_broadcast",
 ];
 
-/// Exploration tool visibility mode for `tools/list`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ExplorationDiscovery {
-    #[default]
-    Disabled,
-    Inbox,
-    Resolve,
-    Enabled,
-}
-
-/// Per-tool routing target for `POST /mcp` `tools/call`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpToolRoute {
-    NativeRust,
-    FallbackPython,
-}
-
-/// Configurable per-tool routing table enforcing the `#348` cold-domain fallback red line.
-#[derive(Debug, Clone)]
-pub struct McpRoutingPolicy {
-    native_tools: BTreeSet<String>,
-}
-
-impl Default for McpRoutingPolicy {
-    fn default() -> Self {
-        Self::new(DEFAULT_NATIVE_RUST_TOOLS.iter().copied())
-    }
-}
-
-impl McpRoutingPolicy {
-    pub fn new<'a>(tools: impl IntoIterator<Item = &'a str>) -> Self {
-        let native_tools = tools
-            .into_iter()
-            .filter(|name| !is_cold_fallback_tool(name))
-            .map(str::to_string)
-            .collect();
-        Self { native_tools }
-    }
-
-    /// Disable all native tools (instant one-switch rollback to Python Host).
-    pub fn fallback_all() -> Self {
-        Self {
-            native_tools: BTreeSet::new(),
-        }
-    }
-
-    pub fn route(&self, tool_name: &str) -> McpToolRoute {
-        if is_cold_fallback_tool(tool_name) {
-            return McpToolRoute::FallbackPython;
-        }
-        if self.native_tools.contains(tool_name) {
-            McpToolRoute::NativeRust
-        } else {
-            McpToolRoute::FallbackPython
-        }
-    }
-}
-
 pub fn is_known_tool(name: &str) -> bool {
-    PROVER_TOOLS.contains(&name)
-        || PLANNER_TOOLS.contains(&name)
-        || RESEARCH_TOOLS.contains(&name)
-        || RESEARCH_PLANNER_TOOLS.contains(&name)
-        || ADMIN_TOOLS.contains(&name)
-}
-
-pub fn is_cold_fallback_tool(name: &str) -> bool {
-    COLD_FALLBACK_TOOLS.contains(&name)
+    PROVER_TOOLS.contains(&name) || PLANNER_TOOLS.contains(&name) || ADMIN_TOOLS.contains(&name)
 }
 
 pub fn is_prover_tool(name: &str) -> bool {
@@ -274,54 +92,25 @@ pub fn is_prover_tool(name: &str) -> bool {
 }
 
 pub fn is_planner_tool(name: &str) -> bool {
-    PLANNER_TOOLS.contains(&name) || RESEARCH_PLANNER_TOOLS.contains(&name)
+    PLANNER_TOOLS.contains(&name)
 }
 
 pub fn is_admin_tool(name: &str) -> bool {
     ADMIN_TOOLS.contains(&name)
 }
 
-pub fn is_scoped_research_tool(name: &str) -> bool {
-    SCOPED_RESEARCH_TOOLS.contains(&name)
-}
-
-/// Compute visible MCP tool names for a caller role aligned with `proofmesh/rpc.py::tools_for_role`.
+/// Compute visible MCP tool names for a caller role.
 pub fn tools_for_role(
     role: &str,
     allow_agent_approve_replan: bool,
-    exploration: ExplorationDiscovery,
     can_create_tasks: bool,
 ) -> Vec<&'static str> {
-    if role == "research_handoff" {
-        return vec!["list_exploration", "publish_exploration"];
-    }
-    if role == "research_session" {
-        let mut scoped: Vec<&'static str> = SCOPED_RESEARCH_TOOLS.to_vec();
-        scoped.push("get_decomposition_guide");
-        scoped.sort_unstable();
-        return scoped;
-    }
-
     let mut names: Vec<&'static str> = PROVER_TOOLS.to_vec();
     if role == "admin" {
         names.extend_from_slice(ADMIN_TOOLS);
     }
     if matches!(role, "planner" | "admin") {
         names.extend_from_slice(PLANNER_TOOLS);
-    }
-    match exploration {
-        ExplorationDiscovery::Disabled => {}
-        ExplorationDiscovery::Inbox => names.push("list_exploration"),
-        ExplorationDiscovery::Resolve => {
-            names.push("list_exploration");
-            names.push("resolve_exploration");
-        }
-        ExplorationDiscovery::Enabled => {
-            names.extend_from_slice(RESEARCH_TOOLS);
-            if matches!(role, "planner" | "admin") {
-                names.extend_from_slice(RESEARCH_PLANNER_TOOLS);
-            }
-        }
     }
     if !can_create_tasks && !matches!(role, "planner" | "admin") {
         names.retain(|n| *n != "create_task");

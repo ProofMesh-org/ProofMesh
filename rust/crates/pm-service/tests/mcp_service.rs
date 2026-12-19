@@ -4,11 +4,7 @@ use pm_data::mock::{MockNodeWriteRepo, MockProofNode, MockProofTask, MockWorkerJ
 use pm_service::{
     auth::AuthContext,
     mcp::{
-        catalog::{
-            tools_for_role, ExplorationDiscovery, McpRoutingPolicy, McpToolRoute, ADMIN_TOOLS,
-            COLD_FALLBACK_TOOLS, DEFAULT_NATIVE_RUST_TOOLS, PLANNER_TOOLS, PROVER_TOOLS,
-            RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS, SCOPED_RESEARCH_TOOLS,
-        },
+        catalog::{is_known_tool, tools_for_role, ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS},
         skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source},
         submission_payload_digest, validate_token_usage, McpConfig, McpOutcome, McpService,
         McpSession,
@@ -46,102 +42,47 @@ fn tool_json(reply: &Value) -> Value {
 #[test]
 fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
     assert_eq!(PROVER_TOOLS.len(), 27);
-    assert_eq!(PLANNER_TOOLS.len(), 21);
-    assert_eq!(RESEARCH_TOOLS.len(), 10);
-    assert_eq!(RESEARCH_PLANNER_TOOLS.len(), 5);
-    assert_eq!(SCOPED_RESEARCH_TOOLS.len(), 8);
+    assert_eq!(PLANNER_TOOLS.len(), 18);
     assert_eq!(ADMIN_TOOLS.len(), 2);
 
-    let prover = tools_for_role("prover", false, ExplorationDiscovery::Disabled, true);
+    let prover = tools_for_role("prover", false, true);
     assert_eq!(prover.len(), 27);
     assert!(prover.contains(&"search_verified_lemmas"));
     assert!(!prover.contains(&"create_task"));
     assert!(!prover.contains(&"publish_global_notice"));
 
     // Planner always has full mathematical & proposal adjudication tools regardless of flags.
-    let planner = tools_for_role("planner", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(planner.len(), 27 + 21);
+    let planner = tools_for_role("planner", false, true);
+    assert_eq!(planner.len(), 27 + 18);
     assert!(planner.contains(&"review_replan_proposal"));
     assert!(planner.contains(&"create_task"));
 
     // Planner keeps create_task and review_replan_proposal even when legacy flags are false.
-    let planner_all = tools_for_role("planner", true, ExplorationDiscovery::Enabled, false);
+    let planner_all = tools_for_role("planner", true, false);
     assert!(planner_all.contains(&"create_task"));
     assert!(planner_all.contains(&"review_replan_proposal"));
-    assert!(planner_all.contains(&"delegate_exploration"));
 
     // Admin sees prover + planner + admin tools.
-    let admin = tools_for_role("admin", true, ExplorationDiscovery::Disabled, true);
-    assert_eq!(admin.len(), 27 + 21 + 2);
+    let admin = tools_for_role("admin", true, true);
+    assert_eq!(admin.len(), 27 + 18 + 2);
     assert!(admin.contains(&"publish_global_notice"));
     for retired in [
         "check_route_barriers",
         "search_success_cases",
         "validate_parity_promotion",
+        "reflect_route",
+        "run_red_team_audit",
+        "get_metacognition_report",
+        "list_exploration",
+        "delegate_exploration",
     ] {
         assert!(!admin.contains(&retired));
-        assert!(!DEFAULT_NATIVE_RUST_TOOLS.contains(&retired));
+        assert!(!is_known_tool(retired));
     }
-
-    // Research session sees SCOPED_TOOLS (8) + get_decomposition_guide = 9.
-    let scoped = tools_for_role(
-        "research_session",
-        false,
-        ExplorationDiscovery::Enabled,
-        true,
-    );
-    assert_eq!(scoped.len(), 9);
-    assert!(scoped.contains(&"get_decomposition_guide"));
-    assert!(!scoped.contains(&"claim_exploration"));
-
-    // Research handoff sees only list_exploration & publish_exploration.
-    let handoff = tools_for_role(
-        "research_handoff",
-        false,
-        ExplorationDiscovery::Enabled,
-        true,
-    );
-    assert_eq!(handoff, vec!["list_exploration", "publish_exploration"]);
-}
-
-#[test]
-fn cold_domains_always_route_to_python_fallback() {
-    // Even if someone attempts to force-add cold tools into native policy, they remain Fallback.
-    let policy = McpRoutingPolicy::new(
-        COLD_FALLBACK_TOOLS
-            .iter()
-            .copied()
-            .chain(["claim_node", "renew_lease"]),
-    );
-    for cold in COLD_FALLBACK_TOOLS {
-        assert_eq!(
-            policy.route(cold),
-            McpToolRoute::FallbackPython,
-            "{cold} must never run natively in Phase 3"
-        );
-    }
-    assert_eq!(policy.route("claim_node"), McpToolRoute::NativeRust);
-    assert_eq!(
-        McpRoutingPolicy::fallback_all().route("claim_node"),
-        McpToolRoute::FallbackPython
-    );
-
-    // Soundness guard: submit_skeleton and submit_refinement stay FallbackPython by default
-    // until Lean L1 glue verification / axiom audit is wired upstream of commit_decomposition.
-    let default_policy = McpRoutingPolicy::default();
-    assert_eq!(
-        default_policy.route("submit_skeleton"),
-        McpToolRoute::FallbackPython
-    );
-    assert_eq!(
-        default_policy.route("submit_refinement"),
-        McpToolRoute::FallbackPython
-    );
-    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 45);
 }
 
 #[tokio::test]
-async fn jsonrpc_protocol_errors_rbac_and_fallback_routing() {
+async fn jsonrpc_protocol_errors_and_rbac() {
     let svc = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
     let prover = McpSession::from_auth(auth_for("ada", "prover"));
     let now = 1_000.0;
@@ -207,29 +148,27 @@ async fn jsonrpc_protocol_errors_rbac_and_fallback_routing() {
     let forbid_planner = unwrap_reply(
         svc.dispatch(
             &prover,
-            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "reflect_route", "arguments": {}}}),
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "create_task", "arguments": {}}}),
             now,
         )
         .await,
     );
     assert_eq!(forbid_planner["error"]["code"], -32003);
 
-    // Planner calling cold tool `reflect_route` routes cleanly to FallbackPython!
+    // Planner calling retired tool `reflect_route` is rejected as unknown (-32602).
     let planner = McpSession::from_auth(auth_for("lead", "planner"));
-    assert_eq!(
+    let retired = unwrap_reply(
         svc.dispatch(
             &planner,
             &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "reflect_route", "arguments": {"task_id": "t1"}}}),
             now,
         )
         .await,
-        McpOutcome::FallbackPython {
-            tool_name: "reflect_route".into()
-        }
     );
+    assert_eq!(retired["error"]["code"], -32602);
 
-    // #952: save_checkpoint with partial_code, helpers, note or tokens_used now runs natively
-    // instead of routing to FallbackPython (returning a native node-not-found tool error here).
+    // #952: save_checkpoint with partial_code, helpers, note or tokens_used runs natively
+    // (returning a native node-not-found tool error here).
     for field in ["partial_code", "helpers", "note", "tokens_used"] {
         let mut args = json!({"node_id": "n1", "agent_id": "ada:1"});
         args[field] = if field == "tokens_used" {
@@ -738,9 +677,9 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
     let admin = McpSession::from_auth(auth_for("root", "admin"));
     let now = 5_000.0;
 
-    // Under default routing, unverified decomposition tools MUST fall back to Python Host.
+    // Under default config (`native_decomposition: false`), decomposition tools return ServiceUnavailable.
     for tool in ["submit_skeleton", "submit_refinement"] {
-        assert_eq!(
+        let reply = unwrap_reply(
             default_svc
                 .dispatch(
                     &ada,
@@ -751,20 +690,20 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
                     now,
                 )
                 .await,
-            McpOutcome::FallbackPython {
-                tool_name: tool.into()
-            }
+        );
+        assert_eq!(reply["result"]["isError"], true, "{tool}: {reply}");
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("native decomposition"),
+            "{tool}: {reply}"
         );
     }
 
-    // Opt-in policy enables testing the native decomposition primitives in isolation.
+    // Opt-in flag enables testing the native decomposition primitives in isolation.
     let opt_in_config = McpConfig {
-        routing: McpRoutingPolicy::new(
-            DEFAULT_NATIVE_RUST_TOOLS
-                .iter()
-                .copied()
-                .chain(["submit_skeleton", "submit_refinement"]),
-        ),
+        native_decomposition: true,
         ..Default::default()
     };
     let svc = McpService::new(repo.clone(), opt_in_config);
@@ -1117,12 +1056,7 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
         );
     });
     let opt_in = McpConfig {
-        routing: McpRoutingPolicy::new(
-            DEFAULT_NATIVE_RUST_TOOLS
-                .iter()
-                .copied()
-                .chain(["submit_skeleton"]),
-        ),
+        native_decomposition: true,
         ..Default::default()
     };
     let svc = McpService::new(repo, opt_in);

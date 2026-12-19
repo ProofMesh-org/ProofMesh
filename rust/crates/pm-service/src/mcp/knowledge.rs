@@ -171,10 +171,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     /// and the HTTP `GET /api/toolkit/search` route (#416 E). `args` carries
     /// the same keys as the MCP tool arguments (query, task_id, kind, stage,
     /// only_importable, limit, offset) with JSON-typed values.
-    pub async fn toolkit_catalog_search(
-        &self,
-        args: &Value,
-    ) -> Result<ToolkitSearchOutcome, DomainError> {
+    pub async fn toolkit_catalog_search(&self, args: &Value) -> Result<Value, DomainError> {
         reject_embedded_credentials(args)?;
         let query = required_str(args, "query")?;
         let task_id = optional_nonempty_str(args, "task_id")?
@@ -196,16 +193,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let offset = optional_i64(args, "offset")?.unwrap_or(0);
         ToolkitCatalog::validate_search(query, kind, stage, limit, offset)?;
         filters.validate()?;
-        if self.config.routing.route("search_toolkit_catalog") == McpToolRoute::FallbackPython {
-            return Ok(ToolkitSearchOutcome::RequiresUpstream);
-        }
         if !self.config.toolkit_catalog.available {
-            return Ok(ToolkitSearchOutcome::Local(
-                self.config.toolkit_catalog.unavailable(task_id),
-            ));
-        }
-        if task_id.is_some() && self.config.forward_scoped_toolkit {
-            return Ok(ToolkitSearchOutcome::RequiresUpstream);
+            return Ok(self.config.toolkit_catalog.unavailable(task_id));
         }
         let task_scope = match task_id {
             Some(tid) => Some(
@@ -266,6 +255,5 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 offset,
                 &filters,
             )
-            .map(ToolkitSearchOutcome::Local)
     }
 }

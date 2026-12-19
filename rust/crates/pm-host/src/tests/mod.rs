@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::response::Response;
 use axum::Router;
 use http_body_util::BodyExt;
 use pm_router::{ReadService, RouteGroup};
@@ -43,12 +42,10 @@ fn unwired_config() -> HostConfig {
     HostConfig {
         bind: "127.0.0.1:0".parse().expect("bind"),
         database_url: None,
-        fallback_upstream: None,
         trust_proxy_hops: 0,
         routes: RouteGroup::PHASE_ONE.into_iter().collect(),
         timeout: Duration::from_secs(5),
         traffic: Default::default(),
-        fallback_timeout: None,
         public_live_cache: Duration::from_secs(2),
         l1_sandbox: "remote".to_string(),
         unsafe_host_l1: false,
@@ -92,8 +89,6 @@ fn unwired_config() -> HostConfig {
         background_tasks: false,
         worker_stale_window: Duration::from_secs(90),
         job_lease_ttl: Duration::from_secs(60),
-        mcp_fallback_all: false,
-        native_verification: false,
         signature_index: None,
         toolkit_catalog: None,
         mcp_lease_ttl: Duration::from_secs(1800),
@@ -359,77 +354,6 @@ async fn call(
     (status, headers, bytes.to_vec())
 }
 
-async fn spawn_upstream() -> String {
-    let app = Router::new().fallback(|request: axum::extract::Request| async move {
-        let path = request.uri().path().to_string();
-        let query = request.uri().query().unwrap_or_default().to_string();
-        let method = request.method().as_str().to_string();
-        let probe = request
-            .headers()
-            .get("x-probe")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
-            .await
-            .expect("upstream body");
-        let payload = serde_json::json!({
-            "method": method,
-            "path": path,
-            "query": query,
-            "body_len": bytes.len(),
-            "probe": probe,
-        });
-        Response::builder()
-            .status(StatusCode::IM_A_TEAPOT)
-            .header("x-upstream", "python")
-            .header("set-cookie", "a=1")
-            .header("set-cookie", "b=2")
-            // Expires values contain a comma; a merging proxy would corrupt them.
-            .header("set-cookie", "c=3; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
-            .header("content-type", "application/json")
-            .body(Body::from(payload.to_string()))
-            .expect("upstream response")
-    });
-    spawn(app).await
-}
-
-async fn spawn_redirecting_upstream() -> String {
-    use axum::routing::get;
-    let app = Router::new()
-        .route(
-            "/start",
-            get(|| async {
-                Response::builder()
-                    .status(StatusCode::FOUND)
-                    .header("location", "/elsewhere")
-                    .body(Body::empty())
-                    .expect("redirect response")
-            }),
-        )
-        .route(
-            "/elsewhere",
-            get(|| async {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .body(Body::from("landed"))
-                    .expect("landing response")
-            }),
-        );
-    spawn(app).await
-}
-
-async fn spawn_slow_upstream() -> String {
-    let app = Router::new().fallback(|| async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        Response::builder()
-            .status(StatusCode::OK)
-            .body(Body::from("late"))
-            .expect("slow response")
-    });
-    spawn(app).await
-}
-
 async fn spawn(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -441,68 +365,39 @@ async fn spawn(app: Router) -> String {
     format!("http://{addr}")
 }
 
-fn proxy_config(upstream: String, routes: BTreeSet<RouteGroup>) -> HostConfig {
-    let mut config = unwired_config();
-    config.fallback_upstream = Some(upstream);
-    config.routes = routes;
-    config
-}
-
 #[test]
 fn native_decomposition_requires_the_worker_runner() {
-    use pm_service::mcp::catalog::McpToolRoute;
     let mut host = unwired_config();
     host.background_tasks = true;
     assert!(!host.runs_native_verification());
+    assert!(!load_mcp_config(&host).unwrap().native_decomposition);
     host.database_url = Some("postgresql:///proofmesh".into());
-    host.mcp_fallback_all = true;
+    host.background_tasks = false;
     assert!(!host.runs_native_verification());
-    host.mcp_fallback_all = false;
-    for (background, upstream, expected) in [
-        (false, None, McpToolRoute::FallbackPython),
-        (true, None, McpToolRoute::NativeRust),
-        (
-            true,
-            Some("http://127.0.0.1:8765"),
-            McpToolRoute::FallbackPython,
-        ),
-    ] {
-        host.background_tasks = background;
-        host.fallback_upstream = upstream.map(str::to_owned);
-        let config = load_mcp_config(&host).unwrap();
-        for name in ["submit_skeleton", "submit_refinement"] {
-            assert_eq!(config.routing.route(name), expected);
-        }
-    }
-    host.native_verification = true;
-    assert_eq!(
-        load_mcp_config(&host)
-            .unwrap()
-            .routing
-            .route("submit_refinement"),
-        McpToolRoute::NativeRust
-    );
+    assert!(!load_mcp_config(&host).unwrap().native_decomposition);
+    host.background_tasks = true;
+    assert!(host.runs_native_verification());
+    assert!(load_mcp_config(&host).unwrap().native_decomposition);
+
+    assert!(HostConfig::from_lookup(lookup(&[
+        ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+        ("PROOFMESH_RUST_NATIVE_VERIFICATION", "1"),
+    ]))
+    .is_err());
+    assert!(HostConfig::from_lookup(lookup(&[
+        ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+        ("PROOFMESH_RUST_BACKGROUND_TASKS", "1"),
+        ("PROOFMESH_RUST_NATIVE_VERIFICATION", "1"),
+    ]))
+    .is_ok());
 }
 
 #[test]
-fn catalog_routing_requires_configured_dependencies() {
-    use pm_service::mcp::catalog::McpToolRoute;
+fn catalog_loading_rejects_missing_signature_index() {
     let mut host = unwired_config();
-    let config = load_mcp_config(&host).unwrap();
-    for tool in [
-        "get_task_overview",
-        "get_allowed_import_signatures",
-        "search_task_imports",
-    ] {
-        assert_eq!(config.routing.route(tool), McpToolRoute::FallbackPython);
-    }
+    assert!(load_mcp_config(&host).is_ok());
     host.signature_index = Some("missing-signatures.json".into());
     assert!(load_mcp_config(&host).is_err());
-    host.mcp_fallback_all = true;
-    assert_eq!(
-        load_mcp_config(&host).unwrap().routing.route("claim_node"),
-        McpToolRoute::FallbackPython
-    );
 }
 
 #[test]
@@ -672,35 +567,6 @@ fn member_tokens_are_parsed_strictly() {
 }
 
 #[test]
-fn fallback_deadline_defaults_and_can_be_disabled() {
-    let with = |extra: &[(&str, &str)]| {
-        let mut pairs: Vec<(&str, &str)> = vec![
-            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
-            ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
-        ];
-        pairs.extend_from_slice(extra);
-        HostConfig::from_lookup(lookup(&pairs))
-    };
-    assert_eq!(
-        with(&[]).expect("default").fallback_timeout,
-        Some(DEFAULT_FALLBACK_TIMEOUT)
-    );
-    assert_eq!(
-        with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "0")])
-            .expect("disabled")
-            .fallback_timeout,
-        None
-    );
-    assert_eq!(
-        with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "60")])
-            .expect("custom")
-            .fallback_timeout,
-        Some(Duration::from_secs(60))
-    );
-    assert!(with(&[("PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS", "soon")]).is_err());
-}
-
-#[test]
 fn python_roster_is_accepted_and_validated() {
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
@@ -797,8 +663,6 @@ fn invalid_configuration_is_rejected_instead_of_silently_degrading() {
         ("PROOFMESH_RUST_TIMEOUT_SECS", "0"),
         ("PROOFMESH_RUST_TIMEOUT_SECS", "abc"),
         ("PROOFMESH_RUST_BIND", "not-a-socket"),
-        ("PROOFMESH_FALLBACK_UPSTREAM", "ftp://127.0.0.1:8080"),
-        ("PROOFMESH_FALLBACK_UPSTREAM", "http://127.0.0.1:8080?x=1"),
     ];
     for (key, value) in rejected {
         let result = HostConfig::from_lookup(lookup(&[
@@ -820,31 +684,6 @@ fn invalid_configuration_is_rejected_instead_of_silently_degrading() {
 
 #[test]
 fn loopback_and_public_guards_are_enforced() {
-    let remote = HostConfig::from_lookup(lookup(&[
-        ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
-        ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
-        (
-            "PROOFMESH_FALLBACK_UPSTREAM",
-            "http://python-host.internal:8080",
-        ),
-    ]));
-    assert!(remote.is_err());
-
-    let allowed = HostConfig::from_lookup(lookup(&[
-        ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
-        ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
-        (
-            "PROOFMESH_FALLBACK_UPSTREAM",
-            "http://python-host.internal:8080",
-        ),
-        ("PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM", "1"),
-    ]))
-    .expect("config");
-    assert_eq!(
-        allowed.fallback_upstream.as_deref(),
-        Some("http://python-host.internal:8080")
-    );
-
     let public = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
         ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
@@ -902,170 +741,9 @@ async fn routes_outside_the_route_set_fall_back() {
 }
 
 #[tokio::test]
-async fn fallback_forwards_method_query_body_and_safe_headers() {
-    let upstream = spawn_upstream().await;
-    let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    let router = build_host_router(&config).await.expect("router");
-    let post = Request::builder()
-        .method("POST")
-        .uri("/mcp?probe=1")
-        .header("content-type", "application/json")
-        .header("x-probe", "keep")
-        .header("host", "attacker.example")
-        .header("transfer-encoding", "chunked")
-        .body(Body::from(r#"{"a":1}"#))
-        .expect("request");
-    let (status, headers, body) = call(router, post).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(
-        headers
-            .get("x-upstream")
-            .and_then(|value| value.to_str().ok()),
-        Some("python")
-    );
-    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
-    assert_eq!(payload["method"], "POST");
-    assert_eq!(payload["path"], "/mcp");
-    assert_eq!(payload["query"], "probe=1");
-    assert_eq!(payload["body_len"], 7);
-    assert_eq!(payload["probe"], "keep");
-}
-
-#[tokio::test]
-async fn fallback_keeps_multi_value_response_headers() {
-    let upstream = spawn_upstream().await;
-    let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    let router = build_host_router(&config).await.expect("router");
-    let (_, headers, _) = call(router, request("/api/tasks")).await;
-    let cookies: Vec<String> = headers
-        .get_all("set-cookie")
-        .iter()
-        .map(|value| value.to_str().unwrap().to_string())
-        .collect();
-    assert_eq!(
-        cookies,
-        vec![
-            "a=1".to_string(),
-            "b=2".to_string(),
-            "c=3; Expires=Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn fallback_does_not_follow_upstream_redirects() {
-    let upstream = spawn_redirecting_upstream().await;
-    let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    let router = build_host_router(&config).await.expect("router");
-    // A follow-through would land on `/elsewhere` and answer 200, so
-    // asserting the passthrough 302 proves the redirect was not followed.
-    let (status, headers, _) = call(router, request("/start")).await;
-    assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(
-        headers
-            .get("location")
-            .and_then(|value| value.to_str().ok()),
-        Some("/elsewhere")
-    );
-}
-
-#[tokio::test]
-async fn fallback_preserves_upstream_bad_gateway() {
-    let upstream =
-        spawn(Router::new().fallback(|| async { (StatusCode::BAD_GATEWAY, "gateway response") }))
-            .await;
-    let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    let router = build_host_router(&config).await.expect("router");
-    let (status, _, body) = call(router, request("/api/tasks")).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(body, b"gateway response");
-}
-
-#[tokio::test]
-async fn fallback_times_out_slow_upstreams() {
-    let upstream = spawn_slow_upstream().await;
-    let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    // The fallback path carries its own deadline; the native deadline no
-    // longer applies to forwarded requests.
-    config.timeout = Duration::from_millis(50);
-    config.fallback_timeout = Some(Duration::from_millis(50));
-    let router = build_host_router(&config).await.expect("router");
-    let (status, _, body) = call(router, request("/api/tasks")).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
-    assert_eq!(payload["error"], "upstream_timeout");
-}
-
-#[tokio::test]
-async fn fallback_without_a_deadline_keeps_long_calls_alive() {
-    let upstream = spawn_slow_upstream().await;
-    let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    // A short native deadline must not leak into the forwarded path.
-    config.timeout = Duration::from_millis(10);
-    config.fallback_timeout = None;
-    let router = build_host_router(&config).await.expect("router");
-    let (status, _, _) = call(router, request("/api/tasks")).await;
-    assert_eq!(status, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn fallback_forwards_large_request_bodies() {
-    let upstream = spawn_upstream().await;
-    let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    let router = build_host_router(&config).await.expect("router");
-    let payload = vec![b'x'; 1024 * 1024];
-    let post = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .body(Body::from(payload))
-        .expect("request");
-    let (status, _, body) = call(router, post).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    let echoed: serde_json::Value = serde_json::from_slice(&body).expect("json");
-    assert_eq!(echoed["body_len"], 1024 * 1024);
-}
-
-#[tokio::test]
-async fn fallback_rejects_bodies_above_the_forwarded_limit() {
-    let upstream = spawn_upstream().await;
-    let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    config.timeout = Duration::from_secs(60);
-    let router = build_host_router(&config).await.expect("router");
-    let oversized = vec![b'x'; crate::fallback::MAX_REQUEST_BODY + 1];
-    let post = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .body(Body::from(oversized))
-        .expect("request");
-    let (status, _, body) = call(router, post).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
-    assert_eq!(payload["error"], "request_body_too_large");
-}
-
-#[tokio::test]
-async fn fallback_forwards_a_body_at_the_forwarded_limit() {
-    let upstream = spawn_upstream().await;
-    let mut config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
-    config.timeout = Duration::from_secs(60);
-    let router = build_host_router(&config).await.expect("router");
-    let exact = vec![b'x'; crate::fallback::MAX_REQUEST_BODY];
-    let post = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .body(Body::from(exact))
-        .expect("request");
-    let (status, _, body) = call(router, post).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    let echoed: serde_json::Value = serde_json::from_slice(&body).expect("json");
-    assert_eq!(echoed["body_len"], crate::fallback::MAX_REQUEST_BODY);
-}
-
-#[tokio::test]
 // The route set is parsed at startup; this pins "the set decides which
 // handler serves", not runtime hot-switching.
 async fn route_set_decides_which_handler_serves() {
-    let upstream = spawn_upstream().await;
     let taken_over = {
         let mut config = unwired_config();
         config.routes = [RouteGroup::Health].into_iter().collect();
@@ -1074,14 +752,15 @@ async fn route_set_decides_which_handler_serves() {
     let (status, _, _) = call(taken_over, request("/api/health")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    let all_fallback = {
+    let disabled = {
         let mut config = unwired_config();
         config.routes = BTreeSet::new();
-        config.fallback_upstream = Some(upstream);
         build_host_router(&config).await.expect("router")
     };
-    let (status, _, _) = call(all_fallback, request("/api/health")).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    let (status, _, body) = call(disabled, request("/api/health")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(payload["error"], "route_not_taken_over");
 }
 
 #[tokio::test]
@@ -1397,16 +1076,13 @@ async fn verifier_control_plane_end_to_end_and_route_toggle_rollback() {
     use pm_data::mock::MockVerificationJob;
     use pm_domain::{DbMetricsSnapshot, HealthPolicyConfig, VerificationJobBucket};
     use pm_router::{
-        build_router, AppState, FallbackHandler, MetricsService, RouterTelemetry,
-        VerifierControlService,
+        build_router, AppState, MetricsService, RouterTelemetry, VerifierControlService,
     };
     use pm_service::auth::AuthService;
     use pm_service::VerifierService;
 
     use crate::background::HostTelemetry;
-    use crate::fallback::{ProxyFallback, Upstream};
 
-    let upstream = spawn_upstream().await;
     let mut config = unwired_config();
     config.member_tokens = vec![
         StaticMemberToken {
@@ -1488,8 +1164,6 @@ async fn verifier_control_plane_end_to_end_and_route_toggle_rollback() {
     ));
     let metrics_svc: Arc<dyn MetricsService> = control.clone();
     let verifier_ctrl: Arc<dyn VerifierControlService> = control;
-    let fallback: Arc<dyn FallbackHandler> =
-        Arc::new(ProxyFallback::new(Upstream::parse(&upstream).expect("url")));
 
     // 1. Phase 2 enabled (`verifiers,metrics`): full worker lifecycle served natively in Rust.
     let enabled_app = build_router(
@@ -1497,7 +1171,6 @@ async fn verifier_control_plane_end_to_end_and_route_toggle_rollback() {
             .with_metrics_service(Some(metrics_svc.clone()))
             .with_verifier_service(Some(verifier_ctrl.clone()))
             .with_telemetry(router_telemetry.clone())
-            .with_fallback(Some(fallback.clone()))
             .with_routes(
                 [RouteGroup::Verifiers, RouteGroup::Metrics]
                     .into_iter()
@@ -1592,16 +1265,15 @@ async fn verifier_control_plane_end_to_end_and_route_toggle_rollback() {
     assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 2"));
     assert!(text.contains("proofmesh_rust_http_requests_total "));
 
-    // 2. Rollback: dropping `verifiers` forwards `/api/verifiers/heartbeat` to Python upstream.
+    // 2. Disabling `verifiers` leaves `/api/verifiers/heartbeat` unregistered (404).
     let rolled_back_app = build_router(
         AppState::new(read_service)
             .with_metrics_service(Some(metrics_svc))
             .with_verifier_service(Some(verifier_ctrl))
             .with_telemetry(router_telemetry)
-            .with_fallback(Some(fallback))
             .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
     );
-    let hb_fallback = Request::builder()
+    let hb_disabled = Request::builder()
         .method("POST")
         .uri("/api/verifiers/heartbeat")
         .header(header::AUTHORIZATION, "Bearer tok-verifier")
@@ -1609,13 +1281,9 @@ async fn verifier_control_plane_end_to_end_and_route_toggle_rollback() {
         .body(Body::from(
             serde_json::json!({"worker_id": "w-e2e", "backend": "lean"}).to_string(),
         ))
-        .expect("hb fallback req");
-    let (status, headers, _) = call(rolled_back_app, hb_fallback).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(
-        headers.get("x-upstream").and_then(|v| v.to_str().ok()),
-        Some("python")
-    );
+        .expect("hb disabled req");
+    let (status, _, _) = call(rolled_back_app, hb_disabled).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -1676,294 +1344,12 @@ async fn background_reclaimer_reclaims_expired_job_and_shuts_down_gracefully() {
 }
 
 #[tokio::test]
-async fn host_mcp_discovers_exploration_from_authenticated_fallback() {
-    use axum::http::header;
-    use pm_domain::ProverInstanceRecord;
-    use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
-    use pm_service::auth::{sha256_bearer, AuthService, StaticMember, StaticTokenConfig};
-    use pm_service::mcp::McpConfig;
-    use pm_service::McpService;
-    use serde_json::{json, Value};
-    use std::sync::atomic::{AtomicU8, Ordering};
-
-    struct ExplorationUpstream(AtomicU8);
-
-    #[async_trait::async_trait]
-    impl FallbackHandler for ExplorationUpstream {
-        async fn forward(&self, req: Request<Body>) -> Response {
-            let token = req.headers()[header::AUTHORIZATION]
-                .to_str()
-                .unwrap()
-                .to_owned();
-            if token == "Bearer pmx_replay" {
-                assert_eq!(req.headers()[header::ACCEPT_ENCODING], "gzip");
-                return Response::new(req.into_body());
-            }
-            assert_eq!(req.headers()[header::ACCEPT_ENCODING], "identity");
-            let bytes = req.into_body().collect().await.unwrap().to_bytes();
-            let rpc: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(rpc["method"], "tools/list");
-            if token == "Bearer pmx_denied" {
-                return Response::new(Body::from(
-                    r#"{"jsonrpc":"2.0","id":"catalog","error":{"code":-32003,"message":"denied"}}"#,
-                ));
-            }
-            let tool = |name| {
-                json!({
-                    "name": name, "description": " ",
-                    "inputSchema": {"type": "object", "required": ["work_id"]}
-                })
-            };
-            let tools = match token.as_str() {
-                "Bearer pmx_scoped" => {
-                    vec![tool("list_exploration"), tool("publish_exploration")]
-                }
-                "Bearer planner-key" | "Bearer prover-key" => match self.0.load(Ordering::SeqCst) {
-                    0 => vec![tool("claim_node")],
-                    1 => vec![
-                        tool("claim_node"),
-                        tool("list_exploration"),
-                        tool("resolve_exploration"),
-                    ],
-                    2 => vec![
-                        // A newer host's complete schema must survive enrichment.
-                        json!({"name":"claim_next_exploration", "description":"Lease by work ID.",
-                                "inputSchema":{"type":"object","properties":{"work_id":{"type":"integer"}},
-                                               "required":["work_id"]}}),
-                        json!({"name":"delegate_exploration","inputSchema":{
-                                "type":"object","properties":{"directions":{"type":"array"}},
-                                "required":["directions"]}}),
-                        json!({"name":"submit_exploration_candidate","inputSchema":{
-                        "type":"object","required":["child_specs"],"properties":{
-                            "child_specs":{"type":"array","items":{"type":"object","properties":{
-                                "depends_on":{"type":"array","items":{}}
-                            }}}
-                        }}}),
-                        tool("upstream_only"),
-                    ],
-                    _ => return Response::builder().status(503).body(Body::empty()).unwrap(),
-                },
-                _ => panic!("unexpected upstream credential"),
-            };
-            let body = json!({
-                "jsonrpc": "2.0", "id": rpc["id"],
-                "result": {"tools": tools, "_meta": {"revision": 3}},
-            })
-            .to_string();
-            Response::builder()
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CONTENT_ENCODING, "identity")
-                .header(header::CONTENT_LENGTH, body.len())
-                .header(header::ETAG, "upstream")
-                .body(Body::from(body))
-                .unwrap()
-        }
-    }
-
-    let mut tokens = StaticTokenConfig::default();
-    for (key, member, role) in [
-        ("planner-key", "Planner", "planner"),
-        ("prover-key", "Prover", "prover"),
-    ] {
-        tokens.members.insert(
-            key.into(),
-            StaticMember {
-                member_id: member.into(),
-                roles: vec![role.into()],
-            },
-        );
-    }
-    let info = runtime_info(&unwired_config());
-    let auth_repo = pm_data::MockRepo::new(info);
-    auth_repo.seed(|state| {
-        state.prover_instances.insert(
-            sha256_bearer("pm_inst_fixture"),
-            ProverInstanceRecord {
-                member_id: "Prover".into(),
-                agent_id: "Prover:1".into(),
-                enabled: true,
-                issuer_hash: Some(sha256_bearer("prover-key")),
-                last_seen_at: Some(pm_router::now_seconds()),
-                ..Default::default()
-            },
-        );
-    });
-    let auth = Arc::new(AuthService::new(auth_repo, tokens));
-    let mcp = Arc::new(McpService::new(
-        pm_data::MockNodeWriteRepo::new(),
-        McpConfig::default(),
-    ));
-    let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
-        auth,
-        mcp,
-        Arc::new(pm_service::AdminSettingsService::new(
-            pm_data::MockPlannerRepo::new(),
-            true,
-        )),
-    ));
-    let upstream = Arc::new(ExplorationUpstream(AtomicU8::new(0)));
-    let state = AppState::new(mock_registry_service(
-        Duration::ZERO,
-        HealthExtras {
-            l1_sandbox: "remote".into(),
-            unsafe_host_l1: false,
-            metacognition: false,
-        },
-    ))
-    .with_mcp_service(Some(host_mcp))
-    .with_routes(RouteGroup::ALL.into_iter().collect());
-    let app = build_router(state.clone().with_fallback(Some(upstream.clone())));
-    let list = |app, token| async move {
-        let request = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT_ENCODING, "gzip")
-            .body(Body::from(
-                r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
-            ))
-            .unwrap();
-        let (status, headers, body) = call(app, request).await;
-        assert_eq!(status, StatusCode::OK);
-        let reply: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(reply["id"], "catalog");
-        if token == "pmx_scoped" {
-            assert_eq!(reply["result"]["_meta"]["revision"], 3);
-            assert!(!headers.contains_key(header::ETAG));
-            if let Some(len) = headers.get(header::CONTENT_LENGTH) {
-                assert_eq!(len, body.len().to_string().as_str());
-            }
-        }
-        let tools = reply["result"]["tools"].as_array().unwrap();
-        for tool in tools {
-            assert!(
-                tool["description"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()),
-                "{tool}"
-            );
-            let input = &tool["inputSchema"];
-            for key in input["required"].as_array().unwrap() {
-                assert!(
-                    input["properties"].get(key.as_str().unwrap()).is_some(),
-                    "{tool}"
-                );
-            }
-        }
-        tools.clone()
-    };
-    let find = |tools: Vec<Value>, name: &str| tools.into_iter().find(|tool| tool["name"] == name);
-
-    let disabled = list(app.clone(), "planner-key").await;
-    assert!(find(disabled.clone(), "claim_node").is_some());
-    assert!(find(disabled.clone(), "list_exploration").is_none());
-
-    upstream.0.store(1, Ordering::SeqCst);
-    let inbox = list(app.clone(), "planner-key").await;
-    assert!(find(inbox.clone(), "list_exploration").is_some());
-    assert!(find(inbox.clone(), "resolve_exploration").is_some());
-    assert!(find(inbox, "claim_next_exploration").is_none());
-
-    upstream.0.store(2, Ordering::SeqCst);
-    let planner = list(app.clone(), "planner-key").await;
-    assert_eq!(
-        find(planner.clone(), "claim_next_exploration").unwrap()["inputSchema"]["required"],
-        json!(["work_id"]),
-    );
-    assert_eq!(
-        find(planner.clone(), "claim_next_exploration").unwrap()["description"],
-        "Lease by work ID."
-    );
-    let delegate = find(planner.clone(), "delegate_exploration").unwrap();
-    assert_eq!(
-        delegate["inputSchema"]["properties"]["directions"]["items"]["type"],
-        "string"
-    );
-    let candidate = find(planner.clone(), "submit_exploration_candidate").unwrap();
-    let child = &candidate["inputSchema"]["properties"]["child_specs"]["items"];
-    assert_eq!(child["properties"]["depends_on"]["items"]["type"], "string");
-    assert_eq!(child["required"], json!(["node_id", "statement"]));
-    assert!(find(planner, "upstream_only").is_none());
-    let prover = list(app.clone(), "prover-key").await;
-    assert!(find(prover.clone(), "claim_next_exploration").is_some());
-    assert!(find(prover, "delegate_exploration").is_none());
-
-    let scoped = list(app.clone(), "pmx_scoped").await;
-    assert_eq!(scoped.len(), 2);
-    assert_eq!(
-        find(scoped.clone(), "list_exploration").unwrap()["inputSchema"]["required"],
-        json!(["work_id"])
-    );
-    let publish = find(scoped, "publish_exploration").unwrap();
-    assert_eq!(
-        publish["inputSchema"]["properties"]["category"]["enum"],
-        json!(["handoff"])
-    );
-    assert!(publish["inputSchema"]["required"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("category")));
-    // Scope authentication remains upstream. Only the discovery reply
-    // may be rewritten, never a tool call, error or non-JSON body.
-    for (token, raw) in [
-        (
-            "pmx_replay",
-            r#"{ "jsonrpc":"2.0", "id":1, "method":"tools/call" }"#,
-        ),
-        ("pmx_replay", "invalid JSON"),
-        (
-            "pmx_denied",
-            r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
-        ),
-    ] {
-        let request = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT_ENCODING, "gzip")
-            .body(Body::from(raw))
-            .unwrap();
-        let (status, _, body) = call(app.clone(), request).await;
-        assert_eq!(status, StatusCode::OK);
-        if token == "pmx_denied" {
-            let denied: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(denied["error"]["code"], -32003);
-            assert!(denied.get("result").is_none());
-        } else {
-            assert_eq!(body, raw.as_bytes());
-        }
-    }
-    let instance = list(app.clone(), "pm_inst_fixture").await;
-    assert!(find(instance.clone(), "claim_node").is_some());
-    assert!(find(instance, "claim_next_exploration").is_none());
-
-    upstream.0.store(3, Ordering::SeqCst);
-    assert_eq!(list(app, "planner-key").await, disabled);
-    assert_eq!(list(build_router(state), "planner-key").await, disabled);
-}
-
-#[tokio::test]
 async fn admin_settings_surface_end_to_end_with_cas_and_restore() {
     use axum::http::header;
     use pm_data::MockPlannerRepo;
-    use pm_router::{build_router, AppState, FallbackHandler, SettingsControlService};
+    use pm_router::{build_router, AppState, SettingsControlService};
     use pm_service::auth::{StaticMember, StaticTokenConfig};
     use pm_service::AdminSettingsService;
-
-    struct UpstreamEcho;
-
-    #[async_trait::async_trait]
-    impl FallbackHandler for UpstreamEcho {
-        async fn forward(&self, req: Request<Body>) -> Response {
-            Response::builder()
-                .status(StatusCode::IM_A_TEAPOT)
-                .header("x-upstream", "python")
-                .body(Body::from(req.uri().path().to_string()))
-                .expect("upstream echo")
-        }
-    }
 
     let mut cfg = StaticTokenConfig {
         host_token: Some("tok-host".to_string()),
@@ -2008,7 +1394,6 @@ async fn admin_settings_surface_end_to_end_with_cas_and_restore() {
     let app = build_router(
         AppState::new(read_service.clone())
             .with_settings_service(Some(host_settings))
-            .with_fallback(Some(Arc::new(UpstreamEcho)))
             .with_routes([RouteGroup::AdminControl].into_iter().collect()),
     );
 
@@ -2077,14 +1462,12 @@ async fn admin_settings_surface_end_to_end_with_cas_and_restore() {
 
     // Without a wired settings service the route fails closed with 503.
     let unwired_app = build_router(
-        AppState::new(read_service)
-            .with_fallback(Some(Arc::new(UpstreamEcho)))
-            .with_routes([RouteGroup::AdminControl].into_iter().collect()),
+        AppState::new(read_service).with_routes([RouteGroup::AdminControl].into_iter().collect()),
     );
     let (status, _, _) = call(unwired_app, get("tok-admin")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    // Dropping the AdminControl group hands the path back to the Python proxy.
+    // Dropping the AdminControl group leaves the route unregistered (404).
     let rolled_back_app = build_router(
         AppState::new(mock_registry_service(
             Duration::from_secs(2),
@@ -2094,39 +1477,21 @@ async fn admin_settings_surface_end_to_end_with_cas_and_restore() {
                 metacognition: false,
             },
         ))
-        .with_fallback(Some(Arc::new(UpstreamEcho)))
         .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
     );
-    let (status, headers, _) = call(rolled_back_app, get("tok-admin")).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(
-        headers.get("x-upstream").and_then(|v| v.to_str().ok()),
-        Some("python")
-    );
+    let (status, _, _) = call(rolled_back_app, get("tok-admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn toolkit_search_rest_route_serves_native_and_hands_off_scoped_queries() {
+async fn toolkit_search_rest_route_serves_native_and_validates_scoped_queries() {
     use axum::http::header;
     use pm_data::mock::nodes::MockProofTask;
     use pm_data::MockNodeWriteRepo;
     use pm_data::MockPlannerRepo;
-    use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
+    use pm_router::{build_router, AppState, McpControlService};
     use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
     use pm_service::McpService;
-
-    struct Echo;
-
-    #[async_trait::async_trait]
-    impl FallbackHandler for Echo {
-        async fn forward(&self, req: Request<Body>) -> Response {
-            Response::builder()
-                .status(StatusCode::IM_A_TEAPOT)
-                .header("x-upstream", "python")
-                .body(Body::from(req.uri().path().to_string()))
-                .expect("echo")
-        }
-    }
 
     let mut cfg = StaticTokenConfig {
         host_token: Some("tok-host".to_string()),
@@ -2219,14 +1584,9 @@ async fn toolkit_search_rest_route_serves_native_and_hands_off_scoped_queries() 
         assert_eq!(kit["reuse_mode"], "reference_or_request_import");
     }
     assert_eq!(
-        call(app, req("query=sieve&task_id=absent")).await.0,
+        call(app.clone(), req("query=sieve&task_id=absent")).await.0,
         StatusCode::NOT_FOUND
     );
-    deployment.fallback_upstream = Some("http://127.0.0.1:1".into());
-    let app = build_router(state(&deployment).with_fallback(Some(Arc::new(Echo))));
-    let (status, headers, _) = call(app.clone(), req(scoped)).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(headers["x-upstream"], "python");
     for bad in [
         "task_id=bad%0Aname",
         "task_id=%20",
@@ -2250,7 +1610,7 @@ async fn toolkit_search_rest_route_serves_native_and_hands_off_scoped_queries() 
         StatusCode::BAD_REQUEST
     );
     deployment.toolkit_catalog = None;
-    let unavailable = build_router(state(&deployment).with_fallback(Some(Arc::new(Echo))));
+    let unavailable = build_router(state(&deployment));
     let (status, _, body) = call(unavailable, req(scoped)).await;
     assert_eq!(status, StatusCode::OK);
     let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2259,43 +1619,14 @@ async fn toolkit_search_rest_route_serves_native_and_hands_off_scoped_queries() 
 }
 
 #[tokio::test]
-async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
+async fn host_mcp_and_planner_routes_execute_end_to_end() {
     use axum::http::header;
     use pm_data::mock::nodes::{MockProofNode, MockProofTask};
     use pm_data::MockNodeWriteRepo;
     use pm_data::MockPlannerRepo;
-    use pm_router::{
-        build_router, AppState, FallbackHandler, McpControlService, PlannerControlService,
-    };
+    use pm_router::{build_router, AppState, McpControlService, PlannerControlService};
     use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
     use pm_service::{McpService, PlannerWriteService};
-
-    struct UpstreamEcho;
-
-    #[async_trait::async_trait]
-    impl FallbackHandler for UpstreamEcho {
-        async fn forward(&self, req: Request<Body>) -> Response {
-            let path = req.uri().path().to_string();
-            let bytes = req
-                .into_body()
-                .collect()
-                .await
-                .expect("upstream body")
-                .to_bytes();
-            Response::builder()
-                .status(StatusCode::IM_A_TEAPOT)
-                .header("x-upstream", "python")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "path": path,
-                        "body": String::from_utf8_lossy(&bytes),
-                    })
-                    .to_string(),
-                ))
-                .expect("upstream echo")
-        }
-    }
 
     let mut cfg = StaticTokenConfig {
         host_token: Some("tok-host".to_string()),
@@ -2356,7 +1687,7 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
                 },
             );
         });
-    let mut deployment = HostConfig::from_lookup(lookup(&[
+    let deployment = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
         (
             "PROOFMESH_IMPORT_SIGNATURE_INDEX",
@@ -2374,7 +1705,6 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         ),
     ]))
     .expect("deployment configuration");
-    deployment.fallback_upstream = Some("http://127.0.0.1:1".into());
     let mcp_svc = Arc::new(McpService::new(
         node_repo,
         load_mcp_config(&deployment).unwrap(),
@@ -2415,7 +1745,6 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         AppState::new(read_service)
             .with_mcp_service(Some(host_mcp))
             .with_planner_service(Some(host_planner))
-            .with_fallback(Some(Arc::new(UpstreamEcho)))
             .with_routes(RouteGroup::ALL.into_iter().collect()),
     );
 
@@ -2426,15 +1755,27 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
             "sieve-kit",
         ),
         (
+            "search_toolkit_catalog",
+            serde_json::json!({"task_id":"task-1", "query":"sieve"}),
+            "sieve-kit",
+        ),
+        (
             "search_task_imports",
             serde_json::json!({"task_id":"task-1", "query":"hostSignature"}),
             "hostSignature",
         ),
     ] {
-        let req = Request::post("/mcp").header(header::AUTHORIZATION, "Bearer tok-ada")
-                .header(header::CONTENT_TYPE, "application/json").body(Body::from(serde_json::json!({
-                    "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":args}
-                }).to_string())).unwrap();
+        let req = Request::post("/mcp")
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":name,"arguments":args}
+                })
+                .to_string(),
+            ))
+            .unwrap();
         let (status, _, body) = call(app.clone(), req).await;
         assert_eq!(status, StatusCode::OK);
         let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2448,31 +1789,45 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         );
     }
 
-    for (name, token, args) in [
-        (
-            "get_task_overview",
-            "tok-plan",
-            serde_json::json!({"task_id":"task-1"}),
-        ),
-        (
-            "get_allowed_import_signatures",
-            "tok-ada",
-            serde_json::json!({"task_id":"pinned"}),
-        ),
-        (
-            "search_toolkit_catalog",
-            "tok-ada",
-            serde_json::json!({"task_id":"task-1", "query":"sieve"}),
-        ),
-    ] {
-        let req = Request::post("/mcp").header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::CONTENT_TYPE, "application/json").body(Body::from(serde_json::json!({
-                    "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":args}
-                }).to_string())).unwrap();
-        let (status, headers, _) = call(app.clone(), req).await;
-        assert_eq!(status, StatusCode::IM_A_TEAPOT, "{name}");
-        assert_eq!(headers["x-upstream"], "python");
-    }
+    // Native get_task_overview succeeds for unpinned tasks.
+    let overview_req = Request::post("/mcp")
+        .header(header::AUTHORIZATION, "Bearer tok-plan")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "get_task_overview", "arguments": {"task_id": "task-1"}}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, body) = call(app.clone(), overview_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rpc["result"]["isError"], false);
+    let overview: serde_json::Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(overview["task_id"], "task-1");
+
+    // Pinned tasks without a matching signature index report a tool error natively.
+    let pinned_req = Request::post("/mcp")
+        .header(header::AUTHORIZATION, "Bearer tok-ada")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "get_allowed_import_signatures",
+                    "arguments": {"task_id": "pinned"}
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, body) = call(app.clone(), pinned_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rpc["result"]["isError"], true);
 
     // 1. Native MCP claim_node -> post_note -> list_notes -> verify_draft -> REST poll.
     let claim_req = Request::builder()
@@ -2543,8 +1898,8 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
     assert_eq!(polled["job_id"], job_id);
     assert_eq!(polled["status"], "QUEUED");
 
-    // 3. Cold-domain MCP tool (`list_exploration`) replays body to Python upstream.
-    let cold_req = Request::builder()
+    // 3. Retired exploration tools are rejected with JSON-RPC -32602.
+    let retired_req = Request::builder()
         .method("POST")
         .uri("/mcp")
         .header(header::AUTHORIZATION, "Bearer tok-ada")
@@ -2558,18 +1913,11 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
             })
             .to_string(),
         ))
-        .expect("cold req");
-    let (status, headers, body) = call(app.clone(), cold_req).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    assert_eq!(
-        headers.get("x-upstream").and_then(|v| v.to_str().ok()),
-        Some("python")
-    );
-    let upstream_echo: serde_json::Value = serde_json::from_slice(&body).expect("echo json");
-    assert!(upstream_echo["body"]
-        .as_str()
-        .expect("body")
-        .contains("list_exploration"));
+        .expect("retired req");
+    let (status, _, body) = call(app.clone(), retired_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let rpc: serde_json::Value = serde_json::from_slice(&body).expect("rpc json");
+    assert_eq!(rpc["error"]["code"], -32602);
 
     // 4. Planner create_task -> update_task_policy -> set_node_guidance & routing.
     let create_req = || {
@@ -2710,14 +2058,12 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         );
     }
 
-    let (status, _, body) = call(
+    let (status, _, _) = call(
         app.clone(),
         catalogue_post("tok-host", serde_json::json!({"child_specs": []})),
     )
     .await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
-    let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(echoed["body"], r#"{"child_specs":[]}"#);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     for method in ["HEAD", "PUT"] {
         let request = Request::builder()
@@ -2726,7 +2072,7 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
             .body(Body::empty())
             .unwrap();
         let (status, _, _) = call(app.clone(), request).await;
-        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     let rolled_back_app = build_router(
@@ -2738,11 +2084,10 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
                 metacognition: false,
             },
         ))
-        .with_routes([RouteGroup::Runtime].into_iter().collect())
-        .with_fallback(Some(Arc::new(UpstreamEcho))),
+        .with_routes([RouteGroup::Runtime].into_iter().collect()),
     );
     let (status, _, _) = call(rolled_back_app, catalogue_get(Some("tok-host"))).await;
-    assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Wrong task_id on node route -> 404.
     let wrong_task_req = Request::builder()

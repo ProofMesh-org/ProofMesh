@@ -5,13 +5,7 @@
 //! - `GET /api/admin/goldbach/catalogue` (`200 OK`)
 //! - `POST /api/admin/goldbach/catalogue` (`201 Created`)
 //! - `POST /api/admin/goldbach/catalogue/{task_id}` (`200 OK`)
-//!
-//! Requests carrying Python-only features (such as Lean L1 decomposed task
-//! creation with `child_specs`/`glue_proof`/`shared_prelude`/`overlay_pins`, or
-//! `exploration_*` task policy fields) transparently replay their buffered body
-//! to the Python Host fallback when configured.
 
-use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -184,50 +178,9 @@ fn task_metadata_json(meta: &TaskPolicyMetadata) -> Value {
     })
 }
 
-fn create_task_needs_python_fallback(map: &Map<String, Value>) -> bool {
-    let non_null = |key: &str| map.get(key).is_some_and(|v| !v.is_null());
-    let non_empty_str = |key: &str| {
-        map.get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-    };
-    let non_empty_arr = |key: &str| {
-        map.get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-    };
-    non_null("child_specs")
-        || non_null("glue_proof")
-        || non_null("glue_helpers")
-        || non_null("overlay_pins")
-        || non_empty_str("helpers")
-        || non_empty_str("shared_prelude")
-        || non_empty_arr("shared_child_ids")
-}
-
-fn update_policy_needs_python_fallback(map: &Map<String, Value>) -> bool {
-    [
-        "exploration_enabled",
-        "exploration_active_limit",
-        "exploration_draft_limit",
-    ]
-    .iter()
-    .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
-}
-
-async fn read_buffered_object(
-    request: Request,
-) -> Result<
-    (
-        axum::http::request::Parts,
-        axum::body::Bytes,
-        Map<String, Value>,
-    ),
-    ApiError,
-> {
+async fn read_buffered_object(request: Request) -> Result<Map<String, Value>, ApiError> {
     check_json_content_type(request.headers())?;
-    let (parts, body) = request.into_parts();
-    let bytes = axum::body::to_bytes(body, MAX_PLANNER_BODY_BYTES)
+    let bytes = axum::body::to_bytes(request.into_body(), MAX_PLANNER_BODY_BYTES)
         .await
         .map_err(|_| ApiError::payload_too_large("request too large"))?;
     let parsed: Value =
@@ -235,7 +188,7 @@ async fn read_buffered_object(
     let Value::Object(map) = parsed else {
         return Err(ApiError::bad_request("expected JSON object"));
     };
-    Ok((parts, bytes, map))
+    Ok(map)
 }
 
 async fn handle_create_task_inner(state: AppState, request: Request) -> Response {
@@ -256,16 +209,12 @@ async fn handle_create_task_inner(state: AppState, request: Request) -> Response
         Err(err) => return ApiError::from(err).into_response(),
     };
 
-    let (parts, bytes, map) = match read_buffered_object(request).await {
-        Ok(tuple) => tuple,
+    let map = match read_buffered_object(request).await {
+        Ok(map) => map,
         Err(err) => return err.into_response(),
     };
     if let Err(err) = reject_unknown_keys(&map, CREATE_TASK_ALLOWED_KEYS) {
         return err.into_response();
-    }
-    if create_task_needs_python_fallback(&map) && state.fallback().is_some() {
-        let rebuilt = Request::from_parts(parts, Body::from(bytes));
-        return crate::fallback::proxy(State(state), rebuilt).await;
     }
 
     let input = match parse_create_task_input(&map, planner.default_backend()) {
@@ -303,7 +252,7 @@ fn parse_create_task_input(
         || map.get("overlay_pins").is_some_and(|v| !v.is_null())
     {
         return Err(ApiError::bad_request(
-            "decomposed or overlay task creation requires Python fallback upstream",
+            "decomposed or overlay task creation is not supported",
         ));
     }
     match map.get("shared_child_ids") {
@@ -433,36 +382,25 @@ pub async fn update_task_policy(
         Ok(actor) => actor,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    let (parts, bytes, map) = match read_buffered_object(request).await {
-        Ok(tuple) => tuple,
+    let map = match read_buffered_object(request).await {
+        Ok(map) => map,
         Err(err) => return err.into_response(),
     };
     if let Err(err) = reject_unknown_keys(&map, UPDATE_POLICY_ALLOWED_KEYS) {
         return err.into_response();
     }
-    if update_policy_needs_python_fallback(&map) {
+    if [
+        "exploration_enabled",
+        "exploration_active_limit",
+        "exploration_draft_limit",
+    ]
+    .iter()
+    .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
+    {
         // Reject the entire update before applying any accompanying native fields.
-        if state.fallback().is_none() {
-            return ApiError::not_implemented("exploration_policy_unsupported")
-                .with_message("Exploration settings require a configured Python Host fallback")
-                .into_response();
-        }
-        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-            let ev =
-                CheckpointEvent::new("router", "planner_policy", "planner.policy_or_notice.done")
-                    .outcome(CheckpointOutcome::Fallback)
-                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-                    .task_id(Some(task_id.as_str()))
-                    .member_id(actor.member_id.as_deref())
-                    .detail_kv("action", json!("update_task_policy"))
-                    .detail_kv("route", json!("fallback"));
-            tracing::info!(
-                target: CHECKPOINT_TARGET,
-                checkpoint_json = %ev.to_json_line()
-            );
-        }
-        let rebuilt = Request::from_parts(parts, Body::from(bytes));
-        return crate::fallback::proxy(State(state), rebuilt).await;
+        return ApiError::not_implemented("exploration_policy_unsupported")
+            .with_message("Exploration settings are not supported")
+            .into_response();
     }
 
     let owner_planner = match map.get("owner_planner") {
@@ -560,8 +498,8 @@ pub async fn catalogue_policy(
     if !is_goldbach_gap_id(&task_id) {
         return ApiError::not_found("not found").into_response();
     }
-    let (_, _, map) = match read_buffered_object(request).await {
-        Ok(tuple) => tuple,
+    let map = match read_buffered_object(request).await {
+        Ok(map) => map,
         Err(err) => return err.into_response(),
     };
     if let Err(err) = reject_unknown_keys(&map, CATALOGUE_POLICY_ALLOWED_KEYS) {
@@ -671,8 +609,8 @@ pub async fn set_node_guidance(
         Ok(actor) => actor,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    let (_, _, map) = match read_buffered_object(request).await {
-        Ok(tuple) => tuple,
+    let map = match read_buffered_object(request).await {
+        Ok(map) => map,
         Err(err) => return err.into_response(),
     };
     if let Err(err) = reject_unknown_keys(&map, &["guidance"]) {
@@ -728,8 +666,8 @@ pub async fn set_node_routing(
         Ok(actor) => actor,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    let (_, _, map) = match read_buffered_object(request).await {
-        Ok(tuple) => tuple,
+    let map = match read_buffered_object(request).await {
+        Ok(map) => map,
         Err(err) => return err.into_response(),
     };
     if let Err(err) = reject_unknown_keys(&map, &["difficulty", "min_tier", "preferred_tier"]) {
@@ -777,8 +715,8 @@ pub async fn force_release_node(
         Ok(actor) => actor,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    let (_, _, map) = match read_buffered_object(request).await {
-        Ok(tuple) => tuple,
+    let map = match read_buffered_object(request).await {
+        Ok(map) => map,
         Err(err) => return err.into_response(),
     };
     if let Err(err) = reject_unknown_keys(&map, &["reason"]) {
@@ -899,8 +837,8 @@ pub async fn gateway_report(State(state): State<AppState>, request: Request) -> 
     if auth.instance_enabled.is_some() || !auth.planner() {
         return ApiError::forbidden("planner role required").into_response();
     }
-    let (_parts, _bytes, map) = match read_buffered_object(request).await {
-        Ok(tuple) => tuple,
+    let map = match read_buffered_object(request).await {
+        Ok(map) => map,
         Err(err) => return err.into_response(),
     };
     match planner.goldbach_report(Value::Object(map)).await {

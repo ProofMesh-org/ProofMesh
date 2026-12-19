@@ -223,30 +223,15 @@ pub async fn request_context(
     }
     let started = Instant::now();
 
-    // Native handlers keep the short deadline; forwarded requests and `POST /mcp`
-    // (which may transparently fall back to Python for cold/analytical tools or
-    // `pmx_*` delegation) use the fallback deadline so long calls are not cut off
-    // mid-flight.
-    let native = state.serves_natively(request.method(), &path);
-    let may_proxy_long = state.fallback().is_some()
-        && request.method() == axum::http::Method::POST
-        && path == "/mcp";
-    let deadline = if native && !may_proxy_long {
-        Some(state.timeout())
-    } else {
-        state.fallback_timeout()
-    };
+    let limit = state.timeout();
     // #806 review: the maintenance probe is charged against the request
-    // deadline AND clamped to PROBE_LIMIT so long route/fallback deadlines
-    // (30s-300s) cannot hold the refresh lock and head-of-line block the host.
-    let probe_deadline = started
-        + deadline.map_or(MaintenanceGate::PROBE_LIMIT, |limit| {
-            limit.min(MaintenanceGate::PROBE_LIMIT)
-        });
+    // deadline AND clamped to PROBE_LIMIT so long route deadlines cannot hold
+    // the refresh lock and head-of-line block the host.
+    let probe_deadline = started + limit.min(MaintenanceGate::PROBE_LIMIT);
 
     // #806: emergency maintenance gate. Runs before routing/timeout so every
-    // native and forwarded endpoint (including /mcp, /api/* and /api/health)
-    // answers 503 host_maintenance; only the admin toggle is exempt.
+    // endpoint (including /mcp, /api/* and /api/health) answers 503
+    // host_maintenance; only the admin toggle is exempt.
     if !maintenance_exempt(&method, &path) && state.host_maintenance_enabled(probe_deadline).await {
         state.telemetry().record(started.elapsed());
         return decorate(
@@ -262,33 +247,19 @@ pub async fn request_context(
         path = %path
     );
     let mut timed_out = false;
-    let response = match deadline {
-        Some(limit) => {
-            // Handler only gets what is left after the maintenance probe.
-            let remaining = limit.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
+    // Handler only gets what is left after the maintenance probe.
+    let remaining = limit.saturating_sub(started.elapsed());
+    let response = if remaining.is_zero() {
+        timed_out = true;
+        ApiError::service_unavailable("request_timeout").into_response()
+    } else {
+        match tokio::time::timeout(remaining, next.run(request).instrument(req_span)).await {
+            Ok(response) => response,
+            Err(_) => {
                 timed_out = true;
-                if native {
-                    ApiError::service_unavailable("request_timeout").into_response()
-                } else {
-                    ApiError::bad_gateway("upstream_timeout").into_response()
-                }
-            } else {
-                match tokio::time::timeout(remaining, next.run(request).instrument(req_span)).await
-                {
-                    Ok(response) => response,
-                    Err(_) if native => {
-                        timed_out = true;
-                        ApiError::service_unavailable("request_timeout").into_response()
-                    }
-                    Err(_) => {
-                        timed_out = true;
-                        ApiError::bad_gateway("upstream_timeout").into_response()
-                    }
-                }
+                ApiError::service_unavailable("request_timeout").into_response()
             }
         }
-        None => next.run(request).instrument(req_span).await,
     };
 
     let elapsed = started.elapsed();
@@ -310,8 +281,6 @@ pub async fn request_context(
             CheckpointOutcome::Error
         } else if status_code == 409 {
             CheckpointOutcome::Conflict
-        } else if !native && status_code == 404 {
-            CheckpointOutcome::Fallback
         } else {
             CheckpointOutcome::Ok
         };
@@ -319,14 +288,12 @@ pub async fn request_context(
             .outcome(outcome)
             .elapsed_ms(elapsed.as_secs_f64() * 1000.0)
             .request_id(request_id.clone())
-            .anomaly_if(timed_out && native, "request_timeout")
-            .anomaly_if(timed_out && !native, "upstream_timeout")
+            .anomaly_if(timed_out, "request_timeout")
             .anomaly_if(status_code >= 500, "http_5xx")
-            .anomaly_if(!native && status_code == 404, "fallback_404")
             .detail_kv("method", serde_json::json!(method))
             .detail_kv("path", serde_json::json!(path))
             .detail_kv("status", serde_json::json!(status_code))
-            .detail_kv("native", serde_json::json!(native));
+            .detail_kv("native", serde_json::json!(true));
         tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
     }
 
