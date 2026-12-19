@@ -378,7 +378,10 @@ pub(super) async fn enqueue_verification_job(
                 .bind(&synced.record.job_id)
                 .fetch_one(&mut *tx)
                 .await?;
-            let record = decode_public_verification_job(&requeued)?;
+            let mut record = decode_public_verification_job(&requeued)?;
+            if repo.native_verification {
+                super::runner::dispatch(&mut tx, req, &mut record).await?;
+            }
             emit_notify(
                 &mut tx,
                 &repo.notify_channel,
@@ -397,7 +400,7 @@ pub(super) async fn enqueue_verification_job(
                     .job_id(Some(record.job_id.as_str()))
                     .member_id(Some(req.member_id.as_str()))
                     .transition(Some("FAILED"), Some("QUEUED"))
-                    .anomaly("enqueue_no_worker_bridge")
+                    .detail_kv("native_worker", json!(repo.native_verification))
                     .detail_kv("operation", json!(record.operation))
                     .detail_kv("requeued", json!(true))
                     .detail_kv("replayed", json!(false));
@@ -444,10 +447,17 @@ pub(super) async fn enqueue_verification_job(
     if let Some(cached_json) =
         check_receipt_replay(&mut tx, &receipt_key, &req.request_digest).await?
     {
-        let ok = serde_json::from_str::<Value>(&cached_json)
-            .ok()
-            .and_then(|v| v.get("ok").and_then(Value::as_bool))
-            .unwrap_or(false);
+        // Direct proof commits store a bare CommitVerifiedProofOutcome. Restore
+        // the public result envelope without changing a persisted worker verdict.
+        let receipt = serde_json::from_str::<Value>(&cached_json).unwrap_or(Value::Null);
+        let (ok, result_json) = if req.operation == "submit_proof"
+            && receipt.get("ok").is_none()
+            && receipt["status"] == "VERIFIED"
+        {
+            (true, json!({"ok": true, "commit": receipt}).to_string())
+        } else {
+            (receipt["ok"] == true, cached_json)
+        };
         let job_status = if ok { "DONE" } else { "FAILED" };
         let inserted = sqlx::query(INSERT_PUBLIC_VERIFICATION_JOB)
             .bind(&req.operation)
@@ -463,9 +473,10 @@ pub(super) async fn enqueue_verification_job(
             .bind(Option::<&str>::None)
             .bind(i32::from(req.explicit_submission))
             .bind(job_status)
-            .bind(Some(cached_json.as_str()))
+            .bind(Some(result_json.as_str()))
             .fetch_one(&mut *tx)
             .await?;
+        // Only the public job was missing. A settled receipt needs no execution.
         let record = decode_public_verification_job(&inserted)?;
         tx.commit().await?;
         return Ok(record);
@@ -535,7 +546,10 @@ pub(super) async fn enqueue_verification_job(
         .fetch_one(&mut *tx)
         .await?;
 
-    let record = decode_public_verification_job(&inserted)?;
+    let mut record = decode_public_verification_job(&inserted)?;
+    if repo.native_verification {
+        super::runner::dispatch(&mut tx, req, &mut record).await?;
+    }
     emit_notify(
         &mut tx,
         &repo.notify_channel,
@@ -554,7 +568,7 @@ pub(super) async fn enqueue_verification_job(
             .job_id(Some(record.job_id.as_str()))
             .member_id(Some(req.member_id.as_str()))
             .transition(None::<&str>, Some("QUEUED"))
-            .anomaly("enqueue_no_worker_bridge")
+            .detail_kv("native_worker", json!(repo.native_verification))
             .detail_kv("operation", json!(record.operation))
             .detail_kv("requeued", json!(false))
             .detail_kv("replayed", json!(false));
@@ -608,9 +622,16 @@ pub(super) async fn commit_verified_proof(
     repo: &PgRepositories,
     req: &CommitVerifiedProofRequest,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
-    let started = Instant::now();
-    let mut tx = repo.pool.begin_read_write().await?;
+    let tx = repo.pool.begin_read_write().await?;
+    commit_in_transaction(repo, req, tx).await
+}
 
+pub(super) async fn commit_in_transaction(
+    repo: &PgRepositories,
+    req: &CommitVerifiedProofRequest,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<CommitVerifiedProofOutcome, DataError> {
+    let started = Instant::now();
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at
          FROM nodes WHERE node_id = $1 FOR UPDATE",
@@ -757,7 +778,10 @@ pub(super) async fn commit_verified_proof(
             .submission_id(req.submission_id.as_deref())
             .member_id(Some(req.member_key.as_str()))
             .transition(Some("LEASED"), Some("VERIFIED"))
-            .anomaly_if(req.submission_id.is_some(), "submission_attempt_left_open")
+            .anomaly_if(
+                !repo.native_verification && req.submission_id.is_some(),
+                "submission_attempt_left_open",
+            )
             .detail_kv("merge_version", json!(outcome.merge_version))
             .detail_kv("task_ready_for_merge", json!(outcome.task_ready_for_merge))
             .detail_kv("replayed", json!(false));

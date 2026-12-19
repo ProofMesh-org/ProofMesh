@@ -10,6 +10,7 @@
 //!   `prover_instances` draining/concurrency, `max_active_leases_per_member`, and
 //!   `KEEP_TIER_CHANGED`).
 
+use super::runner;
 use super::{
     capped_expiry, check_receipt_replay, current_schedule_policy, decode_claimed_lease,
     decode_json_vec, insert_receipt_with_kept, schedule_permits_task, ReceiptKey, CAS_CLAIM_NODE,
@@ -41,6 +42,55 @@ pub(super) async fn commit_decomposition(
     repo: &PgRepositories,
     req: &CommitDecompositionRequest,
 ) -> Result<CommitDecompositionOutcome, DataError> {
+    let started = Instant::now();
+    let mut request = req.clone();
+    loop {
+        let (job_id, epoch, version) = match attempt(repo, &request).await? {
+            Attempt::Committed(outcome) => return Ok(*outcome),
+            Attempt::Pending {
+                job_id,
+                epoch,
+                version,
+            } => (job_id, epoch, version),
+        };
+        // No open transaction or pooled connection during compilation.
+        request.lease_epoch = Some(epoch);
+        request.expected_version = Some(version);
+        loop {
+            if started.elapsed().as_secs() >= 20 {
+                return Err(DataError::Unavailable(format!(
+                    "glue verification pending ({job_id}); retry the same submission"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let pending: bool = sqlx::query_scalar(
+                "SELECT status IN ('QUEUED','CLAIMED') FROM verification_jobs WHERE job_id=$1",
+            )
+            .bind(&job_id)
+            .fetch_one(repo.pool.pool())
+            .await?;
+            if !pending {
+                break;
+            }
+        }
+        request.now = req.now + started.elapsed().as_secs_f64();
+        // Re-acquire the graph locks and rebuild the obligation before committing.
+    }
+}
+
+enum Attempt {
+    Committed(Box<CommitDecompositionOutcome>),
+    Pending {
+        job_id: String,
+        epoch: i32,
+        version: i32,
+    },
+}
+
+async fn attempt(
+    repo: &PgRepositories,
+    req: &CommitDecompositionRequest,
+) -> Result<Attempt, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
@@ -112,7 +162,7 @@ pub(super) async fn commit_decomposition(
                 .map_err(|e| DataError::Decode(format!("corrupt decomp receipt: {e}")))?;
             replayed.replayed = true;
             tx.commit().await?;
-            return Ok(replayed);
+            return Ok(Attempt::Committed(Box::new(replayed)));
         }
     }
 
@@ -207,6 +257,57 @@ pub(super) async fn commit_decomposition(
         }
     }
 
+    let mut parent_imports = req.parent_imports.clone();
+    if repo.native_verification {
+        let children: Vec<_> = req
+            .children
+            .iter()
+            .map(|child| (child.node_id.clone(), child.statement.clone()))
+            .collect();
+        let obligation = runner::obligation(
+            &mut tx,
+            &req.parent_node_id,
+            &req.glue_proof,
+            &req.glue_helpers,
+            &req.parent_imports,
+            &children,
+            &unique_shared,
+        )
+        .await?;
+        let allowed: String =
+            sqlx::query_scalar("SELECT allowed_imports FROM tasks WHERE task_id=$1")
+                .bind(&parent.task_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let allowed = decode_json_vec(&allowed)?;
+        let mut ids = BTreeSet::new();
+        for child in &req.children {
+            if !ids.insert(&child.node_id)
+                || child.node_id == req.parent_node_id
+                || seen_shared.contains(&child.node_id)
+                || parent.depends_on.contains(&child.node_id)
+            {
+                return Err(DataError::Conflict("duplicate or shadowed child".into()));
+            }
+            if child
+                .imports
+                .iter()
+                .any(|m| !allowed.contains(m) && !obligation.imports.contains(m))
+            {
+                return Err(DataError::Conflict("child import is not allowed".into()));
+            }
+        }
+        if let Some(job_id) = verify_glue(&mut tx, req, parent, &obligation).await? {
+            tx.commit().await?;
+            return Ok(Attempt::Pending {
+                job_id,
+                epoch: parent.lease_epoch,
+                version: parent.version,
+            });
+        }
+        parent_imports = obligation.imports;
+    }
+
     // 6. Insert new children, shared edges, and transition parent to DECOMPOSED.
     let mut seen_children = BTreeSet::new();
     let mut child_effective_tiers: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -267,7 +368,7 @@ pub(super) async fn commit_decomposition(
             .await?;
     }
 
-    let parent_imports_json = serde_json::to_string(&req.parent_imports)
+    let parent_imports_json = serde_json::to_string(&parent_imports)
         .map_err(|e| DataError::Decode(format!("encode parent imports: {e}")))?;
     let updated_parent = sqlx::query(DECOMPOSE_PARENT_NODE)
         .bind(&parent_imports_json)
@@ -475,7 +576,91 @@ pub(super) async fn commit_decomposition(
             checkpoint_json = %ev.to_json_line()
         );
     }
-    Ok(outcome)
+    Ok(Attempt::Committed(Box::new(outcome)))
+}
+
+/// Called under the parent lock. Concurrent requests reuse an existing
+/// execution only when the lease, request and generated Lean input agree.
+async fn verify_glue(
+    db: &mut sqlx::PgConnection,
+    req: &CommitDecompositionRequest,
+    parent: &LockedDecompRow,
+    obligation: &runner::Obligation,
+) -> Result<Option<String>, DataError> {
+    let id = req.submission_id.as_deref().unwrap_or("implicit");
+    let digest = req.request_digest.as_deref().unwrap_or_default();
+    let previous = sqlx::query(
+        "SELECT job_id,status,attempts,result_json,submission_request_digest,
+        source,expected_signature,audit_target,required_imports
+        FROM verification_jobs
+        WHERE submission_operation=$1 AND submission_member_id=$2 AND submission_agent_id=$3
+          AND node_id=$4 AND submission_lease_epoch=$5 AND submission_id=$6
+          AND kind='L1' AND backend='lean' AND trust_tier='AUTHORITATIVE' AND allow_sorry=0
+          AND starts_with(job_id,'native_')
+        ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&req.operation)
+    .bind(&req.member_key)
+    .bind(&req.agent_id)
+    .bind(&req.parent_node_id)
+    .bind(parent.lease_epoch)
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some(row) = previous {
+        let same_request = row.try_get::<&str, _>("submission_request_digest")? == digest;
+        if !same_request && req.submission_id.is_some() {
+            return Err(DataError::Conflict(
+                "submission_id reused with different content".into(),
+            ));
+        }
+        if same_request
+            && row.try_get::<&str, _>("source")? == obligation.source
+            && row.try_get::<&str, _>("expected_signature")? == obligation.signature
+            && row.try_get::<&str, _>("audit_target")? == obligation.target
+            && decode_json_vec(row.try_get("required_imports")?)? == obligation.required
+        {
+            let verdict = row
+                .try_get::<Option<&str>, _>("result_json")?
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .unwrap_or_default();
+            match row.try_get::<&str, _>("status")? {
+                "QUEUED" | "CLAIMED" => return Ok(Some(row.try_get("job_id")?)),
+                "DONE" if runner::passed(&verdict) => return Ok(None),
+                // The verifier owns execution retries and tier escalation. A FAILED
+                // verdict may still describe a retryable error after exhausting the
+                // budget. Only replace expired work that no worker ever attempted.
+                "EXPIRED" if row.try_get::<i32, _>("attempts")? == 0 => (),
+                "EXPIRED" => {
+                    return Err(DataError::Conflict(
+                        "glue verification expired after execution".into(),
+                    ))
+                }
+                _ => {
+                    return Err(DataError::Conflict(format!(
+                        "glue verification failed: {}",
+                        verdict["errors"]
+                    )))
+                }
+            }
+        }
+    }
+    let id = runner::queue(
+        db,
+        obligation,
+        runner::Submission {
+            operation: &req.operation,
+            member: &req.member_key,
+            agent: &req.agent_id,
+            node: &req.parent_node_id,
+            epoch: parent.lease_epoch,
+            id,
+            digest,
+            now: req.now,
+        },
+    )
+    .await?;
+    Ok(Some(id))
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "

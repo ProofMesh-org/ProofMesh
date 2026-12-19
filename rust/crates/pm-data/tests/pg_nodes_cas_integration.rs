@@ -2327,3 +2327,418 @@ async fn postgres_claims_follow_shared_edges() {
     admin.close().await;
     result.unwrap();
 }
+
+#[tokio::test]
+async fn native_verification_replays_receipts_without_dispatch() {
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_receipts_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let config = PgPoolConfig::new(&dsn).with_schema(&schema);
+    bootstrap::migrate(&config).await;
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let repo = PgRepositories::new(pool.clone()).with_native_verification(true);
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('native','Demo','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+         VALUES ('native','leaf','OPEN','True','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "leaf".into(),
+            agent_id: "ada:1".into(),
+            member_key: "ada".into(),
+            lease_ttl_seconds: 600.,
+            initial_activity_ttl_seconds: 300.,
+            now: 100.,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let req = EnqueueVerificationJobRequest {
+        operation: "submit_proof".into(),
+        node_id: "leaf".into(),
+        agent_id: "ada:1".into(),
+        member_id: "ada".into(),
+        authenticated_member: Some("ada".into()),
+        lease_epoch: Some(lease.lease_epoch),
+        submission_id: Some("proof".into()),
+        explicit_submission: true,
+        request_digest: "digest".into(),
+        request_json: r#"{"proof_body":"by trivial"}"#.into(),
+        now: 102.,
+        ..Default::default()
+    };
+
+    // A direct commit releases the lease and stores a receipt without a public job.
+    let committed = repo
+        .commit_verified_proof(&CommitVerifiedProofRequest {
+            node_id: req.node_id.clone(),
+            agent_id: req.agent_id.clone(),
+            member_key: req.member_id.clone(),
+            lease_epoch: lease.lease_epoch,
+            expected_version: lease.version,
+            proof_body: "by trivial".into(),
+            submission_id: req.submission_id.clone(),
+            request_digest: Some(req.request_digest.clone()),
+            now: 101.,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let job = repo.enqueue_verification_job(&req).await.unwrap();
+    assert_eq!(job.status, "DONE");
+    assert!(!job.pending);
+    let result: serde_json::Value =
+        serde_json::from_str(job.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["commit"], serde_json::json!(committed));
+    assert_eq!(repo.enqueue_verification_job(&req).await.unwrap(), job);
+
+    // An explicit verdict takes precedence over a status field and is preserved.
+    let failed = r#"{"ok":false,"status":"VERIFIED","errors":["failed"]}"#;
+    sqlx::query(
+        "INSERT INTO submission_receipts(operation,member_id,agent_id,node_id,lease_epoch,
+         submission_id,request_digest,result_json)
+         VALUES ('submit_proof','ada','ada:1','leaf',$1,'failed','digest',$2)",
+    )
+    .bind(lease.lease_epoch)
+    .bind(failed)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let rejected = repo
+        .enqueue_verification_job(&EnqueueVerificationJobRequest {
+            submission_id: Some("failed".into()),
+            ..req
+        })
+        .await
+        .unwrap();
+    assert_eq!(rejected.status, "FAILED");
+    assert!(!rejected.pending);
+    assert_eq!(rejected.result_json.as_deref(), Some(failed));
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_jobs")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+    assert!(!repo.settle_native_verification(103.).await.unwrap());
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn native_verification_survives_restart_and_fences_stale_proofs() {
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_native_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    );
+    let config = PgPoolConfig::new(&dsn).with_schema(&schema);
+    bootstrap::migrate(&config).await;
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let repo = PgRepositories::new(pool.clone()).with_native_verification(true);
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('native','Demo','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    for (node, operation, status) in [
+        ("draft", "verify_draft", "DONE"),
+        ("proof", "submit_proof", "DONE"),
+        ("stale", "submit_proof", "FAILED"),
+        ("unchecked", "submit_proof", "FAILED"),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('native',$1,'OPEN','True','[]')",
+        )
+        .bind(node)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let lease = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: node.into(),
+                agent_id: "ada:1".into(),
+                member_key: "ada".into(),
+                lease_ttl_seconds: 600.,
+                initial_activity_ttl_seconds: 300.,
+                now: 100.,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let req = EnqueueVerificationJobRequest {
+            operation: operation.into(),
+            node_id: node.into(),
+            agent_id: "ada:1".into(),
+            member_id: "ada".into(),
+            authenticated_member: Some("ada".into()),
+            instance_session: None,
+            caller_role: Some("prover".into()),
+            lease_epoch: Some(lease.lease_epoch),
+            submission_id: Some("sub_native".into()),
+            explicit_submission: true,
+            request_digest: "native_test".into(),
+            request_json: r#"{"proof_body":"by trivial","helpers":""}"#.into(),
+            lease_ttl_seconds: 600.,
+            now: 101.,
+        };
+        let job = repo.enqueue_verification_job(&req).await.unwrap();
+        assert_eq!(job.status, "RUNNING");
+        assert_eq!(
+            repo.enqueue_verification_job(&req).await.unwrap().job_id,
+            job.job_id
+        );
+        assert!(!repo.settle_native_verification(102.).await.unwrap());
+        let report = serde_json::json!({"ok":true,"compiler_checked":node!="unchecked","guard_ok":true,"backend":"lean"});
+        let (tier, source, target): (String, String, String) = sqlx::query_as(
+            "UPDATE verification_jobs SET status='DONE',result_json=$2
+            WHERE node_id=$1 RETURNING trust_tier,source,COALESCE(audit_target,'')",
+        )
+        .bind(node)
+        .bind(report.to_string())
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            tier,
+            if node == "draft" {
+                "DRAFT"
+            } else {
+                "AUTHORITATIVE"
+            }
+        );
+        assert!(source.contains("theorem goal"));
+        if node == "draft" {
+            assert!(target.is_empty());
+        } else {
+            assert_eq!(target, format!("ProofMesh.Node_{node}.goal"));
+        }
+        if node == "stale" {
+            sqlx::query("UPDATE nodes SET lease_epoch=lease_epoch+1 WHERE node_id=$1")
+                .bind(node)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        let restarted = PgRepositories::new(pool.clone());
+        assert!(restarted.settle_native_verification(103.).await.unwrap());
+        assert!(!restarted.settle_native_verification(104.).await.unwrap());
+        let public = repo
+            .get_verification_job(&job.job_id, 105.)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(public.status, status);
+        let actual: String = sqlx::query_scalar("SELECT status FROM nodes WHERE node_id=$1")
+            .bind(node)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            actual,
+            if node == "proof" {
+                "VERIFIED"
+            } else {
+                "LEASED"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_glue_waits_for_authoritative_worker_and_rechecks_lease() {
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_native_glue_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    );
+    let config = PgPoolConfig::new(&dsn).with_schema(&schema);
+    bootstrap::migrate(&config).await;
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let repo = PgRepositories::new(pool.clone()).with_native_verification(true);
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('glue','Demo','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    for node in [
+        "split",
+        "refine",
+        "reject",
+        "revoked",
+        "exhausted",
+        "escalate",
+        "expired",
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('glue',$1,'OPEN','True','[]')",
+        )
+        .bind(node)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let lease = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: node.into(),
+                agent_id: "ada:1".into(),
+                member_key: "ada".into(),
+                lease_ttl_seconds: 600.,
+                initial_activity_ttl_seconds: 300.,
+                now: 100.,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let skeleton = node == "split";
+        let request = CommitDecompositionRequest {
+            operation: if skeleton {
+                "submit_skeleton"
+            } else {
+                "submit_refinement"
+            }
+            .into(),
+            parent_node_id: node.into(),
+            agent_id: "ada:1".into(),
+            member_key: "ada".into(),
+            lease_epoch: Some(lease.lease_epoch),
+            submission_id: Some("sub_glue".into()),
+            request_digest: Some("test_glue".into()),
+            glue_proof: format!("by exact {node}_1"),
+            children: (1..=if skeleton { 1 } else { 2 })
+                .map(|i| ChildNodeSpec {
+                    node_id: format!("{node}_{i}"),
+                    statement: "True".into(),
+                    difficulty: "normal".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            now: 101.,
+            ..Default::default()
+        };
+        let worker = async {
+            let job = loop {
+                let id:Option<String>=sqlx::query_scalar("SELECT job_id FROM verification_jobs
+                    WHERE node_id=$1 AND trust_tier='AUTHORITATIVE' AND kind='L1' AND allow_sorry=0
+                    AND audit_target IS NOT NULL AND expected_signature IS NOT NULL AND status='QUEUED'")
+                    .bind(node).fetch_optional(pool.pool()).await.unwrap();
+                if let Some(id) = id {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM nodes WHERE parent_node_id=$1")
+                    .bind(node)
+                    .fetch_one(pool.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0);
+            if node == "revoked" {
+                sqlx::query("UPDATE nodes SET lease_epoch=lease_epoch+1 WHERE node_id=$1")
+                    .bind(node)
+                    .execute(pool.pool())
+                    .await
+                    .unwrap();
+            }
+            if matches!(node, "exhausted" | "escalate" | "expired") {
+                let receipt = serde_json::json!({
+                    "ok":false, "retryable":true, "execution_class":"RESOURCE_LIMIT",
+                    "errors":["resource exhausted"]
+                });
+                sqlx::query(
+                    "UPDATE verification_jobs SET status=$2, result_json=$3,
+                     attempts=CASE WHEN $4 THEN 1 ELSE max_attempts END WHERE job_id=$1",
+                )
+                .bind(job)
+                .bind(if node == "expired" {
+                    "EXPIRED"
+                } else {
+                    "FAILED"
+                })
+                .bind(receipt.to_string())
+                .bind(node == "escalate")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+                return;
+            }
+            let receipt = serde_json::json!({"ok":true,"compiler_checked":true,"guard_ok":node!="reject","backend":"lean"});
+            sqlx::query(
+                "UPDATE verification_jobs SET status='DONE',result_json=$2 WHERE job_id=$1",
+            )
+            .bind(job)
+            .bind(receipt.to_string())
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(repo.commit_decomposition(&request), worker)
+        })
+        .await
+        .unwrap();
+        if matches!(node, "exhausted" | "escalate" | "expired") {
+            // Repeating the submission must not allocate a fresh attempt budget.
+            assert!(matches!(
+                repo.commit_decomposition(&request).await,
+                Err(DataError::Conflict(_))
+            ));
+            let jobs: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM verification_jobs WHERE node_id=$1")
+                    .bind(node)
+                    .fetch_one(pool.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(jobs, 1);
+        }
+        let success = matches!(node, "split" | "refine");
+        if success {
+            assert_eq!(result.unwrap().status, "DECOMPOSED");
+            assert!(repo.commit_decomposition(&request).await.unwrap().replayed);
+        } else {
+            assert!(matches!(result, Err(DataError::Conflict(_))));
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes WHERE parent_node_id=$1")
+            .bind(node)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            count,
+            if success {
+                request.children.len() as i64
+            } else {
+                0
+            }
+        );
+    }
+}

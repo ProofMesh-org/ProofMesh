@@ -131,10 +131,8 @@ pub const COLD_FALLBACK_TOOLS: &[&str] = &[
 /// 45 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
 /// executed by Rust `McpService`.
 ///
-/// NOTE: `submit_skeleton` and `submit_refinement` intentionally remain routed to
-/// `McpToolRoute::FallbackPython` by default until Lean L1 glue verification, static
-/// guards, and axiom auditing are wired upstream of `NodeWriteRepository::commit_decomposition`.
-/// The native commit primitives remain testable via explicit `McpRoutingPolicy::new(...)` opt-in.
+/// The Host adds submit_skeleton and submit_refinement only when the
+/// native verification runner is wired. Other callers keep the safe default.
 pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "get_decomposition_guide",
     "get_model_tiers",

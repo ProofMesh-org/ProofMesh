@@ -47,8 +47,9 @@ pub(crate) async fn build_with_github(
                 .await
                 .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
-            let repositories =
-                PgRepositories::new(pool.clone()).with_notify_channel(channel.clone());
+            let repositories = PgRepositories::new(pool.clone())
+                .with_notify_channel(channel.clone())
+                .with_native_verification(config.runs_native_verification());
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
@@ -107,6 +108,28 @@ pub(crate) async fn build_with_github(
             let (queue_wakeup, background) = if config.background_tasks {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
+                // Always drain previously dispatched native jobs, including after
+                // switching back to a compatibility upstream.
+                let runner = repositories.clone();
+                let mut stop = shutdown_rx.clone();
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = stop.changed() => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                        }
+                        for _ in 0..32 {
+                            match runner.settle_native_verification(now_seconds()).await {
+                                Ok(true) => (),
+                                Ok(false) => break,
+                                Err(error) => {
+                                    tracing::warn!(%error, "native verification settlement failed");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }));
                 // LISTEN pins a connection until shutdown. A single-slot pool
                 // must remain available for requests and timer-driven sweeps.
                 let queue_wakeup = if config.pg_max_connections > 1 {

@@ -625,6 +625,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let mut expanded =
                     expand_skeleton(skeleton_proof, default_difficulty, &imports, &id_prefix)?;
                 check_scoped_fragment(&expanded.glue, "skeleton_proof", false)?;
+                for child in &expanded.children {
+                    check_scoped_fragment(&child.statement, "skeleton hole", false)?;
+                }
 
                 if let Some(deps_val) = args.get("hole_dependencies").filter(|v| !v.is_null()) {
                     let Some(deps_map) = deps_val.as_object() else {

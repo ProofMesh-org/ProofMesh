@@ -48,13 +48,19 @@ pub(crate) use nodes::{
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
+    pub(crate) native_verification: bool,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
+            native_verification: false,
         }
+    }
+    pub fn with_native_verification(mut self, enabled: bool) -> Self {
+        self.native_verification = enabled;
+        self
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();

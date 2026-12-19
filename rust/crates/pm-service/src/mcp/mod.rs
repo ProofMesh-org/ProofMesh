@@ -789,6 +789,7 @@ fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| DomainError::BadRequest("child_spec.statement is required".into()))?;
+        check_scoped_fragment(statement, "child_spec.statement", false)?;
         let difficulty = obj
             .get("difficulty")
             .and_then(Value::as_str)

@@ -849,17 +849,25 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
     if let Some(path) = &config.toolkit_catalog {
         mcp.toolkit_catalog = Arc::new(ToolkitCatalog::from_path(path)?);
     }
-    mcp.routing =
-        McpRoutingPolicy::new(DEFAULT_NATIVE_RUST_TOOLS.iter().copied().filter(
-            |tool| match *tool {
+    // Only advertise native decomposition when the PG repository dispatches
+    // authoritative L1 checks. Mixed deployments can opt into the runner.
+    let native_glue = config.runs_native_verification();
+    let glue_tools = ["submit_skeleton", "submit_refinement"];
+    let extra = if native_glue { &glue_tools[..] } else { &[] };
+    mcp.routing = McpRoutingPolicy::new(
+        DEFAULT_NATIVE_RUST_TOOLS
+            .iter()
+            .chain(extra)
+            .copied()
+            .filter(|tool| match *tool {
                 // The upstream still owns task-specific verifier and compiler coverage.
                 "get_task_overview" => false,
                 "get_allowed_import_signatures" | "search_task_imports" => {
                     config.signature_index.is_some()
                 }
                 _ => true,
-            },
-        ));
+            }),
+    );
     Ok(mcp)
 }
 
