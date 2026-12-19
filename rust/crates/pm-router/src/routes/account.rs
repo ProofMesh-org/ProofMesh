@@ -462,7 +462,7 @@ pub async fn admin_invite_revoke(
     Path(invite_id): Path<String>,
     request: Request,
 ) -> Response {
-    if request.method() != Method::POST {
+    if request.method() != Method::POST || invite_id.is_empty() {
         return crate::route_not_taken_over();
     }
     let now = now_seconds();
@@ -503,7 +503,7 @@ pub async fn admin_token_revoke(
     Path(token_id): Path<String>,
     request: Request,
 ) -> Response {
-    if request.method() != Method::POST {
+    if request.method() != Method::POST || token_id.is_empty() {
         return crate::route_not_taken_over();
     }
     let now = now_seconds();
@@ -558,7 +558,7 @@ pub async fn admin_token_trust(
     Path(token_id): Path<String>,
     request: Request,
 ) -> Response {
-    if request.method() != Method::POST {
+    if request.method() != Method::POST || token_id.is_empty() {
         return crate::route_not_taken_over();
     }
     let now = now_seconds();

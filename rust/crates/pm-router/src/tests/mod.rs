@@ -3541,9 +3541,11 @@ async fn phase_four_routes_require_opt_in_and_enforce_rbac() {
     for path in [
         "/api/admin/invites/a/b/revoke",
         "/api/admin/tokens/a/b/trust",
+        "/api/admin/tokens//revoke",
     ] {
-        let (status, _, _) = call(app.clone(), post_json(path, Some("admin"), json!({}))).await;
+        let (status, _, body) = call(app.clone(), post_json(path, Some("admin"), json!({}))).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(json(&body)["error"], "route_not_taken_over", "{path}");
     }
     let (status, _, _) = call(app.clone(), post_json(promotion, Some("member"), json!({}))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

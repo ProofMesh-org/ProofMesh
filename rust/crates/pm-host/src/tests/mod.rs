@@ -385,11 +385,36 @@ fn native_decomposition_requires_the_worker_runner() {
     ]))
     .is_err());
     assert!(HostConfig::from_lookup(lookup(&[
+        ("PROOFMESH_RUST_ALLOW_UNWIRED", "1"),
+        ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+        ("PROOFMESH_RUST_BACKGROUND_TASKS", "1"),
+        ("PROOFMESH_RUST_NATIVE_VERIFICATION", "1"),
+    ]))
+    .is_err());
+    assert!(HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
         ("PROOFMESH_RUST_BACKGROUND_TASKS", "1"),
         ("PROOFMESH_RUST_NATIVE_VERIFICATION", "1"),
     ]))
     .is_ok());
+    assert!(HostConfig::from_lookup(lookup(&[
+        ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+        ("PROOFMESH_RUST_BACKGROUND_TASKS", "1"),
+        ("PROOFMESH_RUST_NATIVE_VERIFICATION", "  "),
+    ]))
+    .is_ok());
+    for raw in ["0", "false", "no", "off", "enabled"] {
+        let err = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_BACKGROUND_TASKS", "1"),
+            ("PROOFMESH_RUST_NATIVE_VERIFICATION", raw),
+        ]))
+        .expect_err("disabling or invalid native verification flag must be rejected");
+        assert!(
+            err.contains("PROOFMESH_RUST_NATIVE_VERIFICATION"),
+            "unexpected error for {raw:?}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -1672,9 +1697,22 @@ async fn host_mcp_and_planner_routes_execute_end_to_end() {
             );
             st.tasks.insert("pinned".into(), MockProofTask {
                 task_id: "pinned".into(),
+                allowed_imports: vec!["Custom.Frozen".into()],
                 trusted_module_versions: serde_json::json!({"modules":{"Custom.Frozen":{"signature_index_path":"not-loaded.json"}}}).to_string(),
                 ..Default::default()
             });
+            st.nodes.insert(
+                "pinned-node".to_string(),
+                MockProofNode {
+                    node_id: "pinned-node".to_string(),
+                    task_id: "pinned".to_string(),
+                    statement: "theorem pinned_t : True".to_string(),
+                    imports: vec!["Custom.Frozen".into()],
+                    status: "OPEN".to_string(),
+                    version: 1,
+                    ..Default::default()
+                },
+            );
             st.nodes.insert(
                 "node-1".to_string(),
                 MockProofNode {
@@ -1789,7 +1827,7 @@ async fn host_mcp_and_planner_routes_execute_end_to_end() {
         );
     }
 
-    // Native get_task_overview succeeds for unpinned tasks.
+    // Native get_task_overview succeeds for unpinned tasks and uses the deployment index.
     let overview_req = Request::post("/mcp")
         .header(header::AUTHORIZATION, "Bearer tok-plan")
         .header(header::CONTENT_TYPE, "application/json")
@@ -1808,6 +1846,35 @@ async fn host_mcp_and_planner_routes_execute_end_to_end() {
     let overview: serde_json::Value =
         serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(overview["task_id"], "task-1");
+    assert_eq!(
+        overview["solvability"]["signature_index_revision"],
+        "host-test"
+    );
+
+    // Pinned tasks must not inherit the deployment signature index in get_task_overview.
+    let pinned_overview_req = Request::post("/mcp")
+        .header(header::AUTHORIZATION, "Bearer tok-plan")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "get_task_overview", "arguments": {"task_id": "pinned"}}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, body) = call(app.clone(), pinned_overview_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rpc["result"]["isError"], false);
+    let pinned_overview: serde_json::Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(pinned_overview["task_id"], "pinned");
+    let solv = &pinned_overview["solvability"];
+    assert!(solv["signature_index_revision"].is_null());
+    assert_eq!(solv["signature_index_ready"], false);
+    assert_eq!(solv["modules"][0]["name"], "Custom.Frozen");
+    assert_eq!(solv["modules"][0]["signature_index_ready"], false);
 
     // Pinned tasks without a matching signature index report a tool error natively.
     let pinned_req = Request::post("/mcp")

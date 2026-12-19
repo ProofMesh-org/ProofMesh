@@ -633,13 +633,36 @@ impl HostConfig {
                 }
             },
         };
-        if flag(&lookup, "PROOFMESH_RUST_NATIVE_VERIFICATION")
-            && (!background_tasks || database_url.is_none())
+        if let Some(value) = lookup("PROOFMESH_RUST_NATIVE_VERIFICATION")
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty())
         {
-            return Err(
-                "PROOFMESH_RUST_NATIVE_VERIFICATION requires PostgreSQL and background tasks"
-                    .into(),
-            );
+            match value.as_str() {
+                "1" | "true" | "yes" | "on" => {
+                    if !background_tasks || database_url.is_none() {
+                        return Err(
+                            "PROOFMESH_RUST_NATIVE_VERIFICATION requires PostgreSQL and \
+                             background tasks"
+                                .into(),
+                        );
+                    }
+                }
+                "0" | "false" | "no" | "off" => {
+                    return Err(
+                        "PROOFMESH_RUST_NATIVE_VERIFICATION cannot be disabled: native \
+                         verification is always enabled when PostgreSQL and background tasks are \
+                         enabled (Python fallback has been removed; set \
+                         PROOFMESH_RUST_BACKGROUND_TASKS=0 to disable background tasks instead)"
+                            .into(),
+                    );
+                }
+                _ => {
+                    return Err(format!(
+                        "invalid PROOFMESH_RUST_NATIVE_VERIFICATION {value:?}; \
+                         expected 1/0, true/false, yes/no or on/off"
+                    ));
+                }
+            }
         }
         // A database deployment can authenticate member tokens and GitHub
         // sessions enrolled in PostgreSQL, so static credentials are optional
