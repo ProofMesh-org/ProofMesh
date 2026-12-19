@@ -10,11 +10,11 @@ mod sql;
 mod verdict;
 
 use sql::*;
+use verdict::{decode_public_job_row, decode_public_verification_job, PublicJobRow};
 pub(crate) use verdict::{
     is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
     is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
 };
-use verdict::{decode_public_job_row, decode_public_verification_job, PublicJobRow};
 
 use super::{
     capped_expiry, check_receipt_replay, current_schedule_policy, insert_receipt, ReceiptKey,

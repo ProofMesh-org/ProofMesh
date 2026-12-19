@@ -16,13 +16,13 @@ mod parsing;
 #[cfg(test)]
 mod tests;
 
+use parsing::traffic_config;
 pub(crate) use parsing::{
     apply_tier_alias, flag, is_loopback_host, load_python_member_tokens, normalize_model_form,
     override_pattern, parse_member_tier_rules, parse_member_tokens, parse_python_tokens,
     parse_routes, parse_tier_rules, runtime_info, token_config, valid_member_id,
     valid_override_pattern, valid_role, TIER_ALIASES,
 };
-use parsing::traffic_config;
 
 pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
