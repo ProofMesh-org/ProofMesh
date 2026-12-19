@@ -9,7 +9,7 @@ use pm_data::{
     DataError, PgPoolConfig, PgPoolHandle, PgRepositories, PlannerWriteRepository,
 };
 use pm_domain::{PlannerActor, UpdateTaskPolicyDbParams, CATALOGUE_PAUSE_TAG};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -41,19 +41,18 @@ async fn seed_failures(pool: &PgPoolHandle, node_id: &str, class: &str, times: u
 
 async fn setup() -> Option<(PgPoolHandle, PgPoolHandle, String)> {
     let dsn = test_dsn()?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_breaker_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
+    // Parallel fixtures can observe the same clock tick. Only tear down a
+    // schema we created exclusively, never reuse another fixture's schema.
+    let schema: String =
+        sqlx::query_scalar("SELECT 'pm_breaker_' || replace(gen_random_uuid()::text, '-', '')")
+            .fetch_one(admin.pool())
+            .await
+            .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
         .await
         .unwrap();
     let pool = PgPoolHandle::connect(&PgPoolConfig {
@@ -82,6 +81,24 @@ async fn teardown(pool: PgPoolHandle, admin: PgPoolHandle, schema: String) {
         .await
         .unwrap();
     admin.close().await;
+}
+
+#[tokio::test]
+async fn parallel_breaker_fixtures_survive_independent_teardown() {
+    let (first, second) = tokio::join!(setup(), setup());
+    let (Some((pool, admin, schema)), Some((other, owner, name))) = (first, second) else {
+        return;
+    };
+    assert_ne!(schema, name);
+    teardown(other, owner, name).await;
+    let (active, nodes): (String, i64) =
+        sqlx::query_as("SELECT current_schema()::text, count(*) FROM nodes")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(active, schema);
+    assert_eq!(nodes, 0);
+    teardown(pool, admin, schema).await;
 }
 
 #[tokio::test]
