@@ -1,0 +1,1011 @@
+"""Cross-repo end-to-end regression for #886 (P0-A): ProofMesh + Bench-725 + Bench-Lean4.
+
+Runs real, independent OS processes with zero compile-time dependency from
+ProofMesh on either workbench repository and zero database credentials passed
+to either workbench process:
+
+1. Verifies pinned commits and byte-exact bench.json manifests against
+   ``tests/cross_repo/workbenches-v1.json`` and ProofMesh fixtures.
+2. Migrates an empty PostgreSQL 16 database and starts standalone ``pm-host``
+   with ``PROOFMESH_RUST_ROUTES=health,runtime,projects``.
+3. Binds ``parity-725`` and ``lean4-proof`` into projects ``alpha`` and ``beta``.
+4. Runs ``ProofMesh-Bench-725`` (``pm-parity-lab``) as an isolated process,
+   checks deterministic excerpt & SHA-256 digests, submits with 24-way
+   concurrent replay (concurrency=8), tests ``409 request_id_conflict``,
+   ``403 self_review_forbidden``, and non-author acceptance.
+5. Creates referenced Lean work with 24-way concurrent replay, verifies
+   ``OPEN / unverified / numerical``, verifies cross-project ``beta`` 404
+   isolation, and pauses ``parity-725``.
+6. Runs ``ProofMesh-Bench-Lean4`` (``expand_skeleton`` + ``assemblable_set``)
+   as an isolated process after verifying the fetched source report SHA-256,
+   claims the Lean work as ``Ada``, and submits the ``decomposition`` planning
+   draft with 24-way concurrent replay, verifying ``SUBMITTED / pending / unverified``.
+7. Restarts ``pm-host`` without ``projects`` (verifying local ``404`` and zero
+   legacy fallback hits), restarts with ``projects`` (verifying state and
+   receipt replay), and runs explicit 1-byte tamper negative checks.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PIN_FILE = ROOT / "tests/cross_repo/workbenches-v1.json"
+
+
+class CrossRepoMismatchError(RuntimeError):
+    """Raised when a pinned input, manifest, excerpt, or state invariant diverges."""
+
+    def __init__(self, step: str, detail: str) -> None:
+        self.step = step
+        self.detail = detail
+        super().__init__(f"[{step}] {detail}")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_pin(pin_path: Path = DEFAULT_PIN_FILE) -> dict[str, Any]:
+    return json.loads(pin_path.read_text(encoding="utf-8"))
+
+
+def verify_manifest_bytes(
+    *,
+    bench_key: str,
+    actual_bytes: bytes,
+    expected_fixture_bytes: bytes,
+    expected_sha256: str,
+    expected_bench_id: str,
+    expected_version: str,
+) -> dict[str, Any]:
+    step = f"manifest/{bench_key}"
+    actual_sha = sha256_bytes(actual_bytes)
+    if actual_sha != expected_sha256:
+        raise CrossRepoMismatchError(
+            step,
+            f"manifest sha256 mismatch: expected {expected_sha256}, got {actual_sha}",
+        )
+    if actual_bytes != expected_fixture_bytes:
+        raise CrossRepoMismatchError(
+            step,
+            "bench.json bytes diverge from pinned ProofMesh fixture",
+        )
+    manifest = json.loads(actual_bytes.decode("utf-8"))
+    if manifest.get("schema_version") != 1:
+        raise CrossRepoMismatchError(step, f"unexpected schema_version: {manifest.get('schema_version')!r}")
+    if manifest.get("bench_id") != expected_bench_id:
+        raise CrossRepoMismatchError(step, f"unexpected bench_id: {manifest.get('bench_id')!r}")
+    if manifest.get("version") != expected_version:
+        raise CrossRepoMismatchError(step, f"unexpected version: {manifest.get('version')!r}")
+    for kind, meta in manifest.get("delivery_kinds", {}).items():
+        if meta.get("auto_accept_on_verify_pass", False) is not False:
+            raise CrossRepoMismatchError(
+                step,
+                f"delivery kind {kind!r} must keep auto_accept_on_verify_pass false/omitted",
+            )
+    return manifest
+
+
+def format_725_excerpt(raw_report: dict[str, Any], excerpt_keys: list[str]) -> bytes:
+    excerpt: dict[str, Any] = {}
+    for key in excerpt_keys:
+        if key == "samples":
+            rows = raw_report.get("rows")
+            if isinstance(rows, list):
+                excerpt["samples"] = [row["N"] for row in rows]
+            else:
+                excerpt["samples"] = raw_report["samples"]
+        else:
+            excerpt[key] = raw_report[key]
+    return (json.dumps(excerpt, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def verify_report_excerpt(
+    *,
+    actual_bytes: bytes,
+    expected_fixture_bytes: bytes,
+    expected: dict[str, Any],
+) -> dict[str, Any]:
+    step = "report/parity-725"
+    actual_sha = sha256_bytes(actual_bytes)
+    if actual_sha != expected["content_sha256"]:
+        raise CrossRepoMismatchError(
+            step,
+            f"excerpt content_sha256 mismatch: expected {expected['content_sha256']}, got {actual_sha}",
+        )
+    if actual_bytes != expected_fixture_bytes:
+        raise CrossRepoMismatchError(
+            step,
+            "generated excerpt bytes diverge from pinned bench-725-report.json",
+        )
+    parsed = json.loads(actual_bytes.decode("utf-8"))
+    for field in ("config_sha256", "report_sha256", "samples", "rough_control_verdict", "proof_status"):
+        if parsed.get(field) != expected[field]:
+            raise CrossRepoMismatchError(
+                step,
+                f"field {field!r} mismatch: expected {expected[field]!r}, got {parsed.get(field)!r}",
+            )
+    return parsed
+
+
+def run_tamper_negative_checks(
+    pin: dict[str, Any],
+    manifest_725_bytes: bytes,
+    report_725_bytes: bytes,
+) -> dict[str, str]:
+    """Prove 1-byte tampering of a manifest or report excerpt fails with step context."""
+    b725 = pin["bench_725"]
+    fixture_manifest = (ROOT / b725["pm_manifest_fixture"]).read_bytes()
+    fixture_report = (ROOT / b725["pm_report_fixture"]).read_bytes()
+
+    tampered_manifest = bytearray(manifest_725_bytes)
+    tampered_manifest[0] ^= 0x20
+    try:
+        verify_manifest_bytes(
+            bench_key="parity-725",
+            actual_bytes=bytes(tampered_manifest),
+            expected_fixture_bytes=fixture_manifest,
+            expected_sha256=b725["manifest_sha256"],
+            expected_bench_id=b725["bench_id"],
+            expected_version=b725["manifest_version"],
+        )
+    except CrossRepoMismatchError as exc:
+        if exc.step != "manifest/parity-725":
+            raise AssertionError(f"unexpected tamper step: {exc.step}") from exc
+        manifest_step = exc.step
+    else:
+        raise AssertionError("1-byte manifest tamper unexpectedly passed verification")
+
+    tampered_report = bytearray(report_725_bytes)
+    tampered_report[-2] ^= 0x01
+    try:
+        verify_report_excerpt(
+            actual_bytes=bytes(tampered_report),
+            expected_fixture_bytes=fixture_report,
+            expected=b725["expected"],
+        )
+    except CrossRepoMismatchError as exc:
+        if exc.step != "report/parity-725":
+            raise AssertionError(f"unexpected tamper step: {exc.step}") from exc
+        report_step = exc.step
+    else:
+        raise AssertionError("1-byte report tamper unexpectedly passed verification")
+
+    return {
+        "manifest_1byte_tamper_detected_step": manifest_step,
+        "report_1byte_tamper_detected_step": report_step,
+    }
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def start_fallback_trap(stack: ExitStack) -> tuple[str, list[str]]:
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            hits.append(f"GET {self.path}")
+            self.send_response(418)
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            hits.append(f"POST {self.path}")
+            self.send_response(418)
+            self.end_headers()
+
+        def do_PUT(self) -> None:  # noqa: N802
+            hits.append(f"PUT {self.path}")
+            self.send_response(418)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    stack.callback(server.server_close)
+    stack.callback(server.shutdown)
+    return f"http://127.0.0.1:{port}", hits
+
+
+def docker_postgres(stack: ExitStack) -> str:
+    container = subprocess.check_output(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-d",
+            "-p",
+            "127.0.0.1::5432",
+            "-e",
+            "POSTGRES_HOST_AUTH_METHOD=trust",
+            "postgres:16-alpine",
+        ],
+        text=True,
+    ).strip()
+    stack.callback(
+        subprocess.run,
+        ["docker", "stop", "-t", "2", container],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(60):
+        probe = subprocess.run(
+            ["docker", "exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode == 0:
+            host_port = subprocess.check_output(
+                ["docker", "port", container, "5432/tcp"], text=True
+            ).strip().splitlines()[0]
+            return f"postgresql://postgres@{host_port}/postgres"
+        time.sleep(1)
+    raise RuntimeError("PostgreSQL 16 container did not become ready in time")
+
+
+def start_pm_host(
+    *,
+    host_bin: Path,
+    dsn: str,
+    routes: str,
+    fallback_url: str,
+    secret: str,
+    schema: str | None = None,
+) -> tuple[subprocess.Popen[str], str]:
+    port = free_port()
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PROOFMESH_DATABASE_URL": dsn,
+        "PROOFMESH_RUST_BIND": f"127.0.0.1:{port}",
+        "PROOFMESH_RUST_ROUTES": routes,
+        "PROOFMESH_RUST_BACKGROUND_TASKS": "0",
+        "PROOFMESH_RUST_BACKEND": "mock",
+        "PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS": "true",
+        "PROOFMESH_FALLBACK_UPSTREAM": fallback_url,
+        "PROOFMESH_RUST_HOST_TOKEN": f"Host-{secret}",
+        "PROOFMESH_RUST_MEMBER_TOKENS": (
+            f"Plan:Plan-{secret}:planner;"
+            f"Author:Author-{secret}:planner;"
+            f"Ada:Ada-{secret}:prover;"
+            f"Worker:Worker-{secret}:verifier;"
+            f"Admin:Admin-{secret}:admin"
+        ),
+        "RUST_LOG": "warn",
+    }
+    if schema:
+        env["PROOFMESH_RUST_PG_SCHEMA"] = schema
+    proc = subprocess.Popen(
+        [str(host_bin)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=5)
+            raise RuntimeError(f"pm-host exited early ({proc.returncode}): {out}\n{err}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return proc, f"http://127.0.0.1:{port}/api/v4/projects"
+        except OSError:
+            time.sleep(0.05)
+    proc.kill()
+    proc.wait()
+    raise RuntimeError("pm-host did not bind within 20s")
+
+
+def stop_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def http_call(
+    base_url: str,
+    secret: str,
+    actor: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    expected_status: int = 200,
+) -> dict[str, Any]:
+    headers: dict[str, str] = {}
+    if actor:
+        headers["Authorization"] = f"Bearer {actor}-{secret}"
+    data: bytes | None = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=15) as resp:
+            status = resp.status
+            cache_control = resp.headers.get("Cache-Control", "")
+            raw = resp.read().decode("utf-8")
+    except HTTPError as err:
+        status = err.code
+        cache_control = err.headers.get("Cache-Control", "")
+        raw = err.read().decode("utf-8")
+    if status != expected_status:
+        raise CrossRepoMismatchError(
+            f"http/{method} {path}",
+            f"actor={actor} expected HTTP {expected_status}, got {status}: {raw}",
+        )
+    if 200 <= status < 300 and cache_control.lower() != "no-store":
+        raise CrossRepoMismatchError(
+            f"http/{method} {path}",
+            f"expected Cache-Control: no-store, got {cache_control!r}",
+        )
+    return json.loads(raw)
+
+
+def concurrent_post(
+    base_url: str,
+    secret: str,
+    actor: str,
+    path: str,
+    body: dict[str, Any],
+    total: int,
+    workers: int,
+) -> dict[str, Any]:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(http_call, base_url, secret, actor, "POST", path, body, 200)
+            for _ in range(total)
+        ]
+        results = [f.result() for f in futures]
+    first = results[0]
+    for idx, item in enumerate(results[1:], start=1):
+        if item != first:
+            raise CrossRepoMismatchError(
+                f"concurrency/{path}",
+                f"replay #{idx} diverged from first receipt: {item!r} != {first!r}",
+            )
+    return first
+
+
+def run_bench_725_process(bench_725: Path, pin: dict[str, Any]) -> bytes:
+    b725 = pin["bench_725"]
+    manifest_toml = bench_725 / "rust/Cargo.toml"
+    fixture = bench_725 / b725["fixture"]
+    # Scrub PM database credentials and member secrets from the workbench environment.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("PROOFMESH_")
+    }
+    cmd = [
+        "cargo",
+        "run",
+        "-q",
+        "--locked",
+        "--manifest-path",
+        str(manifest_toml),
+        "-p",
+        "pm-parity-lab",
+        "--",
+        "run",
+        str(fixture),
+        *b725["args"],
+    ]
+    out = subprocess.check_output(cmd, env=env, text=True)
+    raw_report = json.loads(out)
+    return format_725_excerpt(raw_report, b725["excerpt_keys"])
+
+
+LEAN4_DRIVER_MAIN = r'''
+use bench_lean4::assembly::{assemblable_set, AssemblyNode};
+use bench_lean4::skeleton::expand_skeleton;
+use std::env;
+use std::io::{self, Read};
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn main() {
+    let prefix = env::args().nth(1).expect("skeleton prefix");
+    let mut src = String::new();
+    io::stdin().read_to_string(&mut src).expect("read skeleton");
+    let expanded = expand_skeleton(&src, "chore", &["Init".into()], &prefix)
+        .expect("expand_skeleton failed");
+    assert!(!expanded.glue.contains("sorry"), "glue still contains sorry");
+
+    let empty_deps: Vec<String> = Vec::new();
+    let mut nodes_open = vec![AssemblyNode {
+        node_id: "root",
+        parent_node_id: None,
+        depends_on: &empty_deps,
+        status: "DECOMPOSED",
+        shared_children: vec![],
+        has_assembly_body: true,
+    }];
+    for child in &expanded.children {
+        nodes_open.push(AssemblyNode {
+            node_id: &child.node_id,
+            parent_node_id: Some("root"),
+            depends_on: &empty_deps,
+            status: "OPEN",
+            shared_children: vec![],
+            has_assembly_body: true,
+        });
+    }
+    let open_ready = assemblable_set(&nodes_open);
+    assert!(open_ready.is_empty(), "root must not assemble while children are OPEN");
+
+    let mut nodes_verified = vec![AssemblyNode {
+        node_id: "root",
+        parent_node_id: None,
+        depends_on: &empty_deps,
+        status: "DECOMPOSED",
+        shared_children: vec![],
+        has_assembly_body: true,
+    }];
+    for child in &expanded.children {
+        nodes_verified.push(AssemblyNode {
+            node_id: &child.node_id,
+            parent_node_id: Some("root"),
+            depends_on: &empty_deps,
+            status: "VERIFIED",
+            shared_children: vec![],
+            has_assembly_body: true,
+        });
+    }
+    let verified_ready = assemblable_set(&nodes_verified);
+    assert_eq!(
+        verified_ready.len(),
+        expanded.children.len() + 1,
+        "root must become assemblable once every child is VERIFIED"
+    );
+
+    let children_json: Vec<String> = expanded
+        .children
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"hole_name\":{},\"node_id\":{},\"statement\":{}}}",
+                esc(c.hole_name.as_deref().unwrap_or("")),
+                esc(&c.node_id),
+                esc(&c.statement)
+            )
+        })
+        .collect();
+    let ready_json: Vec<String> = verified_ready.iter().map(|id| esc(id)).collect();
+    println!(
+        "{{\"assemblable_when_open\":[],\"assemblable_when_verified\":[{}],\"children\":[{}],\"glue\":{}}}",
+        ready_json.join(","),
+        children_json.join(","),
+        esc(&expanded.glue)
+    );
+}
+'''
+
+
+def run_bench_lean4_process(bench_lean4: Path, pin: dict[str, Any]) -> dict[str, Any]:
+    lean_cfg = pin["bench_lean4"]
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("PROOFMESH_")
+    }
+    with tempfile.TemporaryDirectory(prefix="pm-lean4-driver-") as tmpdir:
+        drv = Path(tmpdir)
+        (drv / "src").mkdir()
+        lean_path = bench_lean4.resolve().as_posix()
+        (drv / "Cargo.toml").write_text(
+            (
+                "[package]\n"
+                'name = "lean4-p0a-driver"\n'
+                'version = "0.1.0"\n'
+                'edition = "2021"\n\n'
+                "[dependencies]\n"
+                f'bench-lean4 = {{ path = "{lean_path}" }}\n'
+            ),
+            encoding="utf-8",
+        )
+        (drv / "src/main.rs").write_text(LEAN4_DRIVER_MAIN, encoding="utf-8")
+        out = subprocess.check_output(
+            [
+                "cargo",
+                "run",
+                "-q",
+                "--offline",
+                "--manifest-path",
+                str(drv / "Cargo.toml"),
+                "--",
+                lean_cfg["skeleton_prefix"],
+            ],
+            input=lean_cfg["skeleton_source"],
+            env=env,
+            text=True,
+        )
+    return json.loads(out)
+
+
+def verify_git_pin(repo_dir: Path, expected_commit: str, label: str, allow_unpinned: bool) -> str:
+    actual = subprocess.check_output(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True
+    ).strip()
+    if not allow_unpinned and actual != expected_commit:
+        raise CrossRepoMismatchError(
+            f"git-pin/{label}",
+            f"expected HEAD {expected_commit}, got {actual}",
+        )
+    return actual
+
+
+def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
+    pin = load_pin(Path(args.pin_file))
+    b725 = pin["bench_725"]
+    blean = pin["bench_lean4"]
+    bench_725 = Path(args.bench_725).resolve()
+    bench_lean4 = Path(args.bench_lean4).resolve()
+    host_bin = Path(args.host).resolve()
+    if not host_bin.is_file():
+        raise FileNotFoundError(f"pm-host binary not found: {host_bin}")
+
+    # Step 1: Verify pinned commits & byte-exact manifests.
+    pin_725_sha = verify_git_pin(bench_725, b725["commit"], "bench-725", args.allow_unpinned)
+    pin_lean_sha = verify_git_pin(bench_lean4, blean["commit"], "bench-lean4", args.allow_unpinned)
+
+    manifest_725_bytes = (bench_725 / b725["manifest_path"]).read_bytes()
+    manifest_lean_bytes = (bench_lean4 / blean["manifest_path"]).read_bytes()
+    manifest_725 = verify_manifest_bytes(
+        bench_key="parity-725",
+        actual_bytes=manifest_725_bytes,
+        expected_fixture_bytes=(ROOT / b725["pm_manifest_fixture"]).read_bytes(),
+        expected_sha256=b725["manifest_sha256"],
+        expected_bench_id=b725["bench_id"],
+        expected_version=b725["manifest_version"],
+    )
+    manifest_lean = verify_manifest_bytes(
+        bench_key="lean4-proof",
+        actual_bytes=manifest_lean_bytes,
+        expected_fixture_bytes=(ROOT / blean["pm_manifest_fixture"]).read_bytes(),
+        expected_sha256=blean["manifest_sha256"],
+        expected_bench_id=blean["bench_id"],
+        expected_version=blean["manifest_version"],
+    )
+    print("[1/8] Pinned commits & bench.json manifests verified.", flush=True)
+
+    # Step 2: Run Bench-725 as an isolated process before touching PM.
+    report_725_bytes = run_bench_725_process(bench_725, pin)
+    report_725 = verify_report_excerpt(
+        actual_bytes=report_725_bytes,
+        expected_fixture_bytes=(ROOT / b725["pm_report_fixture"]).read_bytes(),
+        expected=b725["expected"],
+    )
+    report_725_text = report_725_bytes.decode("utf-8")
+    print("[2/8] Isolated Bench-725 probe produced exact deterministic excerpt.", flush=True)
+
+    with ExitStack() as stack:
+        dsn = args.database_url or docker_postgres(stack)
+        fallback_url, fallback_hits = start_fallback_trap(stack)
+
+        # Step 3: Migrate empty PG16 and start standalone pm-host.
+        migrate_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PROOFMESH_DATABASE_URL": dsn,
+        }
+        if args.schema:
+            migrate_env["PROOFMESH_RUST_PG_SCHEMA"] = args.schema
+        subprocess.run([str(host_bin), "--migrate"], env=migrate_env, check=True)
+        secret = secrets.token_hex(8)
+        proc, base = start_pm_host(
+            host_bin=host_bin,
+            dsn=dsn,
+            routes="health,runtime,projects",
+            fallback_url=fallback_url,
+            secret=secret,
+            schema=args.schema,
+        )
+        stack.callback(stop_proc, proc)
+        print("[3/8] PostgreSQL 16 migrated & standalone pm-host started.", flush=True)
+
+        # Step 4: Dual projects & dual bindings (alpha & beta).
+        alpha_req = {"project_id": "alpha", "title": "Alpha Cross-Repo Pilot", "members": ["Author", "Ada", "Worker"]}
+        beta_req = {"project_id": "beta", "title": "Beta Isolation Project", "members": ["Author"]}
+        assert http_call(base, secret, "Plan", "POST", "", alpha_req)["owner_id"] == "Plan"
+        assert http_call(base, secret, "Plan", "POST", "", beta_req)["owner_id"] == "Plan"
+        for proj in ("alpha", "beta"):
+            http_call(
+                base,
+                secret,
+                "Plan",
+                "PUT",
+                f"/{proj}/benches/parity-725",
+                {"expected_revision": 0, "enabled": True, "manifest": manifest_725},
+            )
+            http_call(
+                base,
+                secret,
+                "Plan",
+                "PUT",
+                f"/{proj}/benches/lean4-proof",
+                {"expected_revision": 0, "enabled": True, "manifest": manifest_lean},
+            )
+        print("[4/8] Projects alpha & beta created with dual workbench bindings.", flush=True)
+
+        # Step 5: Probe work -> claim -> 24x concurrent submit -> conflict -> self-review 403 -> Plan accept.
+        http_call(
+            base,
+            secret,
+            "Plan",
+            "POST",
+            "/alpha/work",
+            {
+                "work_id": "probe",
+                "bench_id": "parity-725",
+                "manifest_version": b725["manifest_version"],
+                "kind": "hypothesis_probe",
+                "title": "Run reflection_small explore probe up to 1006",
+                "spec": {
+                    "max_n": 1006,
+                    "split": "explore",
+                    "config_sha256": report_725["config_sha256"],
+                },
+            },
+        )
+        claim_probe = http_call(
+            base,
+            secret,
+            "Author",
+            "POST",
+            "/alpha/work/probe/claim",
+            {"work_version": 1, "expected_epoch": 0},
+        )
+        assert claim_probe["lease_epoch"] == 1
+        submit_probe_body = {
+            "work_version": 1,
+            "lease_epoch": 1,
+            "request_id": "p0a-probe-req-1",
+            "kind": "probe_report",
+            "input_fingerprint": f"sha256:{report_725['config_sha256']}",
+            "config_sha256": report_725["config_sha256"],
+            "evidence_level": "numerical",
+            "content": report_725_text,
+        }
+        probe_receipt = concurrent_post(
+            base,
+            secret,
+            "Author",
+            "/alpha/work/probe/deliveries",
+            submit_probe_body,
+            total=pin["concurrency"]["requests"],
+            workers=pin["concurrency"]["workers"],
+        )
+        assert probe_receipt["content_sha256"] == b725["expected"]["content_sha256"]
+        probe_delivery_id = probe_receipt["delivery_id"]
+
+        # Same request_id with 1-byte different content must 409.
+        conflict_body = dict(submit_probe_body, content=report_725_text + " ")
+        conflict_resp = http_call(
+            base,
+            secret,
+            "Author",
+            "POST",
+            "/alpha/work/probe/deliveries",
+            conflict_body,
+            expected_status=409,
+        )
+        assert conflict_resp["error"] == "request_id_conflict"
+
+        # Self-review forbidden.
+        self_rev = http_call(
+            base,
+            secret,
+            "Author",
+            "POST",
+            f"/alpha/deliveries/{probe_delivery_id}/review",
+            {"version": 1, "decision": "accepted", "note": "self-review must fail"},
+            expected_status=403,
+        )
+        assert self_rev["error"] == "self_review_forbidden"
+
+        # Non-author acceptance by Plan.
+        review_resp = http_call(
+            base,
+            secret,
+            "Plan",
+            "POST",
+            f"/alpha/deliveries/{probe_delivery_id}/review",
+            {
+                "version": 1,
+                "decision": "accepted",
+                "note": "Accepted negative finding record for Lean follow-up.",
+            },
+        )
+        assert review_resp["review_status"] == "accepted"
+        assert review_resp["reviewer_id"] == "Plan"
+        print("[5/8] Probe 24x concurrent replay, conflict guard, and non-author review verified.", flush=True)
+
+        # Step 6: Cross-bench Lean work creation (24x concurrent) + isolation + pause parity-725.
+        theorem_body = {
+            "work_id": "theorem",
+            "bench_id": "lean4-proof",
+            "manifest_version": blean["manifest_version"],
+            "kind": "theorem_node",
+            "title": "Sample gap decomposition follow-up",
+            "spec": {
+                "target": "sample_gap_parity",
+                "samples": [1000, 1002],
+                "note": "Synthetic cross-repo reference; does not solve the analytic gap.",
+            },
+            "source": {"delivery_id": probe_delivery_id, "version": 1},
+        }
+        theorem_receipt = concurrent_post(
+            base,
+            secret,
+            "Plan",
+            "/alpha/work",
+            theorem_body,
+            total=pin["concurrency"]["requests"],
+            workers=pin["concurrency"]["workers"],
+        )
+        assert theorem_receipt["work_id"] == "theorem"
+
+        theorem_initial = http_call(base, secret, "Ada", "GET", "/alpha/work/theorem")
+        assert theorem_initial["status"] == "OPEN"
+        assert theorem_initial["verification_status"] == "unverified"
+        assert theorem_initial["source"]["delivery_id"] == probe_delivery_id
+        assert theorem_initial["source"]["version"] == 1
+        assert theorem_initial["source"]["evidence_level"] == "numerical"
+        assert theorem_initial["source"]["content_sha256"] == b725["expected"]["content_sha256"]
+        assert theorem_initial["source"]["reviewer_id"] == "Plan"
+
+        # Cross-project beta isolation (read & reference both 404).
+        assert (
+            http_call(
+                base, secret, "Author", "GET", f"/beta/deliveries/{probe_delivery_id}", expected_status=404
+            )["error"]
+            == "project_resource_not_found"
+        )
+        assert (
+            http_call(
+                base, secret, "Plan", "POST", "/beta/work", theorem_body, expected_status=404
+            )["error"]
+            == "project_resource_not_found"
+        )
+
+        # Pause parity-725 in alpha; new parity-725 work must fail, Lean work continues.
+        pause_resp = http_call(
+            base,
+            secret,
+            "Plan",
+            "PUT",
+            "/alpha/benches/parity-725",
+            {"expected_revision": 1, "enabled": False},
+        )
+        assert pause_resp["revision"] == 2 and pause_resp["enabled"] is False
+        paused_err = http_call(
+            base,
+            secret,
+            "Plan",
+            "POST",
+            "/alpha/work",
+            {
+                "work_id": "probe-2",
+                "bench_id": "parity-725",
+                "manifest_version": b725["manifest_version"],
+                "kind": "hypothesis_probe",
+                "title": "Blocked while paused",
+                "spec": {"max_n": 1006},
+            },
+            expected_status=409,
+        )
+        assert paused_err["error"] == "bench_paused"
+        print("[6/8] Referenced Lean work created (OPEN/unverified/numerical), beta isolated, 725 paused.", flush=True)
+
+        # Step 7: Ada reads source delivery, verifies SHA-256, runs isolated Bench-Lean4 process, submits draft.
+        fetched_source = http_call(base, secret, "Ada", "GET", f"/alpha/deliveries/{probe_delivery_id}")
+        assert fetched_source["review_status"] == "accepted"
+        assert fetched_source["verification_status"] == "unverified"
+        assert sha256_bytes(fetched_source["content"].encode("utf-8")) == b725["expected"]["content_sha256"]
+
+        lean4_plan = run_bench_lean4_process(bench_lean4, pin)
+        child_ids = [c["node_id"] for c in lean4_plan["children"]]
+        if child_ids != blean["expected_children"]:
+            raise CrossRepoMismatchError(
+                "lean4/expand_skeleton",
+                f"expected children {blean['expected_children']}, got {child_ids}",
+            )
+        draft_payload = {
+            "source_delivery_sha256": fetched_source["content_sha256"],
+            "source_evidence_level": fetched_source["evidence_level"],
+            "children": lean4_plan["children"],
+            "glue": lean4_plan["glue"],
+            "assemblable_when_open": lean4_plan["assemblable_when_open"],
+            "assemblable_when_verified": lean4_plan["assemblable_when_verified"],
+        }
+        draft_text = json.dumps(draft_payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+        draft_sha = sha256_bytes(draft_text.encode("utf-8"))
+        draft_config_sha = sha256_bytes(blean["skeleton_source"].encode("utf-8"))
+
+        claim_theorem = http_call(
+            base,
+            secret,
+            "Ada",
+            "POST",
+            "/alpha/work/theorem/claim",
+            {"work_version": 1, "expected_epoch": 0},
+        )
+        assert claim_theorem["lease_epoch"] == 1
+
+        submit_draft_body = {
+            "work_version": 1,
+            "lease_epoch": 1,
+            "request_id": "p0a-lean4-draft-1",
+            "kind": "decomposition",
+            "input_fingerprint": f"sha256:{fetched_source['content_sha256']}",
+            "config_sha256": draft_config_sha,
+            "evidence_level": "planning_draft",
+            "content": draft_text,
+        }
+        draft_receipt = concurrent_post(
+            base,
+            secret,
+            "Ada",
+            "/alpha/work/theorem/deliveries",
+            submit_draft_body,
+            total=pin["concurrency"]["requests"],
+            workers=pin["concurrency"]["workers"],
+        )
+        assert draft_receipt["content_sha256"] == draft_sha
+        draft_delivery_id = draft_receipt["delivery_id"]
+
+        theorem_after = http_call(base, secret, "Ada", "GET", "/alpha/work/theorem")
+        assert theorem_after["status"] == "SUBMITTED"
+        assert theorem_after["verification_status"] == "unverified"
+        assert theorem_after["delivery_id"] == draft_delivery_id
+        assert theorem_after["source"]["evidence_level"] == "numerical"
+
+        fetched_draft = http_call(base, secret, "Plan", "GET", f"/alpha/deliveries/{draft_delivery_id}")
+        assert fetched_draft["review_status"] == "pending"
+        assert fetched_draft["verification_status"] == "unverified"
+        assert fetched_draft["content_sha256"] == draft_sha
+        print("[7/8] Isolated Bench-Lean4 expanded 2 sample gaps & submitted planning draft (SUBMITTED/pending/unverified).", flush=True)
+
+        # Step 8: Disable projects route -> local 404 & 0 fallback hits -> re-enable & verify replay.
+        stop_proc(proc)
+        proc_off, base_off = start_pm_host(
+            host_bin=host_bin,
+            dsn=dsn,
+            routes="health,runtime",
+            fallback_url=fallback_url,
+            secret=secret,
+            schema=args.schema,
+        )
+        stack.callback(stop_proc, proc_off)
+        disabled_resp = http_call(base_off, secret, "Plan", "GET", "/alpha", expected_status=404)
+        assert disabled_resp["error"] == "project_route_not_found"
+        assert not fallback_hits, f"project requests leaked to fallback: {fallback_hits}"
+
+        stop_proc(proc_off)
+        proc_on, base_on = start_pm_host(
+            host_bin=host_bin,
+            dsn=dsn,
+            routes="health,runtime,projects",
+            fallback_url=fallback_url,
+            secret=secret,
+            schema=args.schema,
+        )
+        stack.callback(stop_proc, proc_on)
+        restored_work = http_call(base_on, secret, "Ada", "GET", "/alpha/work/theorem")
+        assert restored_work["status"] == "SUBMITTED"
+        assert restored_work["delivery_id"] == draft_delivery_id
+        replayed_draft = http_call(base_on, secret, "Ada", "POST", "/alpha/work/theorem/deliveries", submit_draft_body)
+        assert replayed_draft == draft_receipt
+        assert not fallback_hits, f"project requests leaked to fallback after restore: {fallback_hits}"
+
+    tamper_results = run_tamper_negative_checks(pin, manifest_725_bytes, report_725_bytes)
+    print("[8/8] Route rollback/restore & 1-byte tamper negative checks passed.", flush=True)
+
+    summary = {
+        "schema_version": 1,
+        "issue": pin["issue"],
+        "stage": pin["stage"],
+        "pins": {
+            "bench_725": pin_725_sha,
+            "bench_lean4": pin_lean_sha,
+            "manifest_725_sha256": sha256_bytes(manifest_725_bytes),
+            "manifest_lean4_sha256": sha256_bytes(manifest_lean_bytes),
+        },
+        "probe": {
+            "content_sha256": probe_receipt["content_sha256"],
+            "config_sha256": report_725["config_sha256"],
+            "report_sha256": report_725["report_sha256"],
+            "samples": report_725["samples"],
+            "rough_control_verdict": report_725["rough_control_verdict"],
+            "evidence_level": "numerical",
+            "review_status": review_resp["review_status"],
+            "reviewer_id": review_resp["reviewer_id"],
+            "verification_status": fetched_source["verification_status"],
+        },
+        "theorem": {
+            "status_initial": theorem_initial["status"],
+            "status_after_draft": theorem_after["status"],
+            "verification_status": theorem_after["verification_status"],
+            "source_evidence_level": theorem_after["source"]["evidence_level"],
+            "lean4_children": child_ids,
+            "lean4_draft_sha256": draft_sha,
+            "lean4_draft_review_status": fetched_draft["review_status"],
+        },
+        "checks": {
+            "concurrent_replays_per_stage": pin["concurrency"]["requests"],
+            "concurrency_workers": pin["concurrency"]["workers"],
+            "cross_project_beta_404": True,
+            "pause_725_blocks_new_work": True,
+            "route_disable_404_zero_fallback": True,
+            "route_restore_replay_consistent": True,
+            **tamper_results,
+        },
+    }
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run #886 P0-A cross-repo workbench regression.")
+    parser.add_argument("--host", required=True, help="Path to compiled pm-host binary")
+    parser.add_argument("--bench-725", required=True, help="Path to ProofMesh-Bench-725 checkout")
+    parser.add_argument("--bench-lean4", required=True, help="Path to ProofMesh-Bench-Lean4 checkout")
+    parser.add_argument("--database-url", help="Empty PostgreSQL 16 DSN (starts docker postgres:16-alpine if omitted)")
+    parser.add_argument("--schema", help="Optional PostgreSQL schema for pm-host")
+    parser.add_argument("--pin-file", default=str(DEFAULT_PIN_FILE), help="Path to versioned cross-repo pin JSON")
+    parser.add_argument("--output-json", help="Optional path to write redacted deterministic summary JSON")
+    parser.add_argument("--allow-unpinned", action="store_true", help="Skip strict git rev-parse HEAD equality check")
+    args = parser.parse_args(argv)
+
+    summary = run_e2e(args)
+    rendered = json.dumps(summary, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+    if args.output_json:
+        Path(args.output_json).write_text(rendered, encoding="utf-8")
+    print(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

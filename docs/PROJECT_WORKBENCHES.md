@@ -81,6 +81,20 @@ cargo run -q --locked --manifest-path "$lab/rust/Cargo.toml" -p pm-parity-lab --
 
 样例的 `input_fingerprint` 取 `sha256:<config_sha256>`，其中 `config_sha256` 按研究台规范化换行后的输入计算。`report_sha256` 是研究台内部的完整报告摘要，PM 回执里的 `content_sha256` 是本次提交的节选正文（含末尾 LF）的摘要。该实验记录了负面结果，接受报告只表示认可这份记录。
 
+### 三仓跨仓联调回归（P0-A）
+
+版本化三仓固定输入（725 与 Lean 4 提交号、清单摘要与期望报告摘要）位于 [tests/cross_repo/workbenches-v1.json](../tests/cross_repo/workbenches-v1.json)。单命令回归脚本 [scripts/e2e_project_workbenches.py](../scripts/e2e_project_workbenches.py) 会在空 PostgreSQL 16 上依次完成迁移、双绑定、独立进程运行 725 与 Lean 4、24 路并发重放、非作者复核、引用建单、暂停源台、路由关闭/恢复以及 1 字节清单/正文篡改负向检测：
+
+```bash
+cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
+python3 scripts/e2e_project_workbenches.py \
+  --host rust/target/debug/pm-host \
+  --bench-725 ../ProofMesh-Bench-725 \
+  --bench-lean4 ../ProofMesh-Bench-Lean4
+```
+
+独立跨仓 CI 见 [.github/workflows/workbench-cross-repo.yml](../.github/workflows/workbench-cross-repo.yml)（常规主仓 CI 仍保持零外部研究台编译依赖）。
+
 ## 暂停、回滚与恢复
 
 1. **暂停单个研究台**前先 GET 项目。若 `parity-725` 的 `revision` 为 1，所有者向 `/{p}/benches/parity-725` PUT `{"expected_revision":1,"enabled":false}`。新建和认领返回 409 `bench_paused`。已有有效租约仍可提交，历史引用仍可读，其他绑定照常工作。若最新修订号为 2，PUT `{"expected_revision":2,"enabled":true}` 即可恢复。

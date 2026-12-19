@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "issue": "ProofMesh-org/ProofMesh#886",
+  "stage": "P0-A",
+  "roles": {
+    "owner_planner": "Plan",
+    "experiment_author": "Author",
+    "lean_prover": "Ada",
+    "verifier_only": "Worker",
+    "admin_outsider": "Admin"
+  },
+  "concurrency": {
+    "requests": 24,
+    "workers": 8
+  },
+  "bench_725": {
+    "repo": "ProofMesh-org/ProofMesh-Bench-725",
+    "commit": "86e38ff78014d2fa58d3cff36f1db1d92acf30df",
+    "bench_id": "parity-725",
+    "manifest_version": "0.1.0",
+    "manifest_path": "bench.json",
+    "pm_manifest_fixture": "rust/crates/pm-host/tests/fixtures/bench-725.json",
+    "pm_report_fixture": "rust/crates/pm-host/tests/fixtures/bench-725-report.json",
+    "manifest_sha256": "83a88e4efb9beff87cf95e81f02116edd6c0e79c30c6b7c9b9293247d71c3a05",
+    "fixture": "rust/crates/pm-parity-lab/tests/fixtures/reflection_small.v02.json",
+    "args": [
+      "--max-n",
+      "1006",
+      "--split",
+      "explore",
+      "--timeout-secs",
+      "10"
+    ],
+    "excerpt_keys": [
+      "candidate_id",
+      "config_sha256",
+      "control_precondition_match",
+      "deduction",
+      "missing_inputs",
+      "proof_status",
+      "report_sha256",
+      "rough_control_verdict",
+      "samples",
+      "source_sha256",
+      "split"
+    ],
+    "expected": {
+      "config_sha256": "820f66619a2f0fdf94a934d4c3fd8c2aa7caa6f56d21c855d893798a18db3ad3",
+      "report_sha256": "8e75d81f666469bf9bef0a2d605094e681310cce349cfc5ee815964553a58890",
+      "content_sha256": "9c846cfe9838ba1c04a3791244a5c127b7b07f12963d24c2bb188cb9bca7ad31",
+      "samples": [
+        1000,
+        1002,
+        1004,
+        1006
+      ],
+      "rough_control_verdict": "negative_finding",
+      "proof_status": "numerical"
+    }
+  },
+  "bench_lean4": {
+    "repo": "ProofMesh-org/ProofMesh-Bench-Lean4",
+    "commit": "03231ed828957f711d64b8578b6a936b7ca99ab5",
+    "bench_id": "lean4-proof",
+    "manifest_version": "0.1.0",
+    "manifest_path": "bench.json",
+    "pm_manifest_fixture": "rust/crates/pm-host/tests/fixtures/bench-lean4.json",
+    "manifest_sha256": "121a585cdb378a2e12ceca8f25d62edcf9e48e889b6b3518299f67572c65de27",
+    "skeleton_prefix": "sample_gap",
+    "skeleton_source": "by\n  -- Synthetic sample-gap planning draft for #886 P0-A cross-repo check.\n  have h_gap_1000 : (1000 : Nat) % 2 = 0 := by sorry\n  have h_gap_1002 : (1002 : Nat) % 2 = 0 := by sorry\n  exact And.intro h_gap_1000 h_gap_1002\n",
+    "expected_children": [
+      "sample_gap_1",
+      "sample_gap_2"
+    ]
+  }
+}
