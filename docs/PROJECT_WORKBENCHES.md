@@ -81,6 +81,22 @@ cargo run -q --locked --manifest-path "$lab/rust/Cargo.toml" -p pm-parity-lab --
 
 样例的 `input_fingerprint` 取 `sha256:<config_sha256>`，其中 `config_sha256` 按研究台规范化换行后的输入计算。`report_sha256` 是研究台内部的完整报告摘要，PM 回执里的 `content_sha256` 是本次提交的节选正文（含末尾 LF）的摘要。该实验记录了负面结果，接受报告只表示认可这份记录。
 
+## 用两个独立研究台进程复现（#886 P0-A）
+
+在 Linux x86_64 或 WSL 上准备 Bash、Git、tar、jq、Rust 1.88+ 和 PostgreSQL 16（含 `pg_virtualenv`）。从 PM 根目录运行。默认从同级 `ProofMesh-Bench-725`、`ProofMesh-Bench-Lean4` 的 Git 对象读取[锁定提交和参数](../rust/crates/pm-host/tests/fixtures/bench-scenario.json)，忽略两台的工作区修改。缺少同级仓库时在命令末尾加 `--fetch`，匿名获取两个公开提交。已缓存 Cargo 依赖时可用 `CARGO_NET_OFFLINE=true` 配合同级仓库离线复跑。
+
+```bash
+bash scripts/workbenches/run.sh > /tmp/workbenches.json
+```
+
+[独立 CI 作业](../.github/workflows/project-workbenches.yml) 使用同一入口和 `--fetch`，只读检出当前待测 PM。常规工作区测试继续用内置夹具。脚本比对两份清单，构建两个独立程序，在临时 PG16 中执行迁移、PG 测试和 [Host HTTP 测试](../rust/crates/pm-host/tests/project_workbenches/cross_repo.rs)。Host 只监听回环地址，后台任务关闭。研究台进程不接收数据库或成员凭据。
+
+1. `Plan` 为 alpha、beta 各绑定两台。`Author` 在 alpha 认领工作，725 运行 `explore` 探针。节选须与夹具逐字节一致，`Plan` 以非作者身份模拟接受负面实验记录。
+2. `Plan` 引用该交付版本创建 Lean 工作并暂停 alpha 的 725。`Ada` 看到 `OPEN / unverified`，认领后从来源核对原文、摘要、证据等级和复核记录。Lean 台仅展开两个样本间距子目标，检查父节点还不能拼装。
+3. 报告、引用建单和规划交付各重放 24 次，每轮并发 8 次。每组回执须一致，每个工作只有一次创建、认领和交付事件。Lean 工作提交后为 `SUBMITTED`，草案为 `pending / unverified`。原报告保持 `accepted / numerical / unverified`。全程未运行 Lean 编译或证明验证。
+
+标准错误流显示构建和测试日志。标准输出和 CI 制品 `workbenches.json` 只含三仓版本、清单及交付摘要、参数、来源、状态和测试计数，不含随机交付 ID、时间或凭据。`pm_dirty=true` 表示本地还测试了未提交的改动。相同输入的两次结果可用 `cmp` 比对。改动任一清单夹具或报告节选的一个字节应分别在 `bench.json` 检查或 `725 excerpt bytes` 检查失败。
+
 ## 暂停、回滚与恢复
 
 1. **暂停单个研究台**前先 GET 项目。若 `parity-725` 的 `revision` 为 1，所有者向 `/{p}/benches/parity-725` PUT `{"expected_revision":1,"enabled":false}`。新建和认领返回 409 `bench_paused`。已有有效租约仍可提交，历史引用仍可读，其他绑定照常工作。若最新修订号为 2，PUT `{"expected_revision":2,"enabled":true}` 即可恢复。

@@ -14,6 +14,9 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
+#[path = "project_workbenches/cross_repo.rs"]
+mod cross_repo;
+
 // Pinned bench.json snapshots, so CI needs neither sibling checkout.
 // ProofMesh-Bench-725 @ 86e38ff78014d2fa58d3cff36f1db1d92acf30df
 const PROBE: &str = include_str!("fixtures/bench-725.json");
@@ -441,6 +444,12 @@ async fn exercise(dsn: String, schema: String) {
 
 #[tokio::test]
 async fn project_workbenches_over_http() {
+    with_schema(exercise).await;
+}
+
+async fn with_schema<F: std::future::Future<Output = ()> + Send + 'static>(
+    scenario: fn(String, String) -> F,
+) {
     let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
             env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
@@ -457,7 +466,7 @@ async fn project_workbenches_over_http() {
         .execute(admin.pool())
         .await
         .unwrap();
-    let result = tokio::spawn(exercise(dsn, schema.clone())).await;
+    let result = tokio::spawn(scenario(dsn, schema.clone())).await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
         .await

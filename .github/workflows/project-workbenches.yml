@@ -1,0 +1,45 @@
+name: Project workbenches
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/project-workbenches.yml'
+      - '.gitattributes'
+      - 'scripts/workbenches/**'
+      - 'proofmesh/schema/**'
+      - 'rust/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workbenches-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-repo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Ensure PostgreSQL 16 and pg_virtualenv are available
+        run: |
+          if ! command -v pg_virtualenv || ! test -x /usr/lib/postgresql/16/bin/postgres; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-16
+          fi
+      - name: Run this PM candidate with the pinned public benches
+        run: bash scripts/workbenches/run.sh --fetch > "$RUNNER_TEMP/workbenches.json"
+      - name: Preserve only the deterministic, redacted result
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-workbenches
+          path: ${{ runner.temp }}/workbenches.json
+          if-no-files-found: error
