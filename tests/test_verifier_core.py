@@ -746,7 +746,9 @@ def test_thread_exhaustion_retries_once_in_original_slot(tmp_path, monkeypatch, 
     assert result.ok == second_ok
     if not second_ok:
         assert not result.compiler_checked
-        assert result.execution_class == "ENV_FAULT" and result.retryable
+        assert not result.counts_toward_job_outcome
+        assert result.execution_class == "RESOURCE_LIMIT" and result.retryable
+    assert worker.l1_pids_limit == 256
 
 
 @pytest.mark.parametrize("cores,source_error", [(1, False), (12, True)])
