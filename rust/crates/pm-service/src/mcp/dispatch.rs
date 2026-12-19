@@ -199,7 +199,17 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             },
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
-            Err(NativeToolError::Domain(err)) => tool_error(rpc_id, err.to_string()),
+            Err(NativeToolError::Domain(err)) => {
+                // Internal errors may carry storage/provider detail; log it
+                // and keep the MCP tool error a stable machine-readable code
+                // (#807 review). Business errors keep their validated text.
+                if let DomainError::Internal(detail) = &err {
+                    tracing::error!(target: "proofmesh.mcp", error = %detail, "internal MCP tool error");
+                    tool_error(rpc_id, "internal_error")
+                } else {
+                    tool_error(rpc_id, err.to_string())
+                }
+            }
         }
     }
 

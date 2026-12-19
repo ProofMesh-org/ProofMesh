@@ -107,6 +107,12 @@ impl From<DomainError> for ApiError {
             DomainError::SelfcheckRetired => StatusCode::CONFLICT,
             DomainError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
+        if let DomainError::Internal(detail) = &value {
+            // Internal/database details stay in the log; the client only gets
+            // a stable machine-readable code (#807).
+            tracing::error!(target: "proofmesh.api", error = %detail, "internal API error");
+            return Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
         Self::new(status, value.to_string())
     }
 }
@@ -221,5 +227,33 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(payload["error"], "route_not_taken_over");
         assert!(payload.get("message").is_none());
+    }
+}
+
+#[cfg(test)]
+mod error_sanitization_tests {
+    use super::*;
+
+    #[test]
+    fn internal_errors_return_stable_code_without_details() {
+        let api = ApiError::from(DomainError::Internal(
+            "error returned from database: duplicate key value violates unique constraint \"tasks_pkey\""
+                .into(),
+        ));
+        assert_eq!(api.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(api.code(), "internal_error");
+        assert!(!api.code().contains("duplicate key"));
+        assert!(!api.code().contains("constraint"));
+    }
+
+    #[test]
+    fn validated_business_conflict_and_not_found_messages_pass_through() {
+        let conflict = ApiError::from(DomainError::Conflict("stale lease".into()));
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(conflict.code(), "stale lease");
+
+        let missing = ApiError::from(DomainError::NotFound("task t1".into()));
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.code(), "task t1");
     }
 }
