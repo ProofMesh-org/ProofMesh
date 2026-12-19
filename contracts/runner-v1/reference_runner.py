@@ -32,6 +32,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 U64_MAX = 18_446_744_073_709_551_615
 MAX_JOB_FILE_BYTES = 1_048_576
+MAX_JSON_DEPTH = 128
 MAX_DIAGNOSTICS_LEN = 16_384
 MAX_ARTIFACTS = 128
 MAX_ARTIFACT_BYTES = 1_073_741_824
@@ -159,13 +160,54 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _check_utf8_encodable(text: str) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"lone UTF-16 surrogate not allowed in JSON string: {exc}") from exc
+
+
+def _validate_json_tree(root: Any, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Iteratively reject lone UTF-16 surrogates and excessive JSON nesting depth."""
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds maximum {max_depth}")
+        if isinstance(item, str):
+            _check_utf8_encodable(item)
+        elif isinstance(item, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum {max_depth}")
+            for k, v in item.items():
+                if isinstance(k, str):
+                    _check_utf8_encodable(k)
+                stack.append((v, next_depth))
+        elif isinstance(item, list):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum {max_depth}")
+            for elem in item:
+                stack.append((elem, next_depth))
+
+
 def loads_strict_json(text: str) -> Any:
-    """Parse JSON while rejecting NaN/Infinity constants and duplicate keys."""
-    return json.loads(
+    """Parse JSON while rejecting NaN/Infinity, duplicate keys, lone surrogates, and deep nesting."""
+    doc = json.loads(
         text,
         parse_constant=_reject_json_constant,
         object_pairs_hook=_reject_duplicate_keys,
     )
+    _validate_json_tree(doc)
+    return doc
+
+
+def _read_bounded_bytes(path: Path, max_bytes: int) -> tuple[bytes, bool]:
+    """Read at most max_bytes + 1 bytes to prevent unbounded memory allocation."""
+    with path.open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+    return data, len(data) > max_bytes
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -234,6 +276,10 @@ def validate_job(doc: Any) -> list[str]:
     errors: list[str] = []
     if not isinstance(doc, dict):
         return ["job must be a JSON object"]
+    try:
+        _validate_json_tree(doc)
+    except ValueError as exc:
+        return [str(exc)]
 
     unknown = sorted(set(doc.keys()) - JOB_ALLOWED_KEYS)
     if unknown:
@@ -307,6 +353,10 @@ def validate_result(doc: Any, *, verify_digest: bool = True) -> list[str]:
     errors: list[str] = []
     if not isinstance(doc, dict):
         return ["result must be a JSON object"]
+    try:
+        _validate_json_tree(doc)
+    except ValueError as exc:
+        return [str(exc)]
 
     unknown = sorted(set(doc.keys()) - RESULT_ALLOWED_KEYS)
     if unknown:
@@ -478,10 +528,11 @@ def validate_result(doc: Any, *, verify_digest: bool = True) -> list[str]:
 
 
 def _truncate_diagnostics(text: str) -> str:
-    if len(text) <= MAX_DIAGNOSTICS_LEN:
-        return text
+    safe = text.encode("utf-8", errors="replace").decode("utf-8")
+    if len(safe) <= MAX_DIAGNOSTICS_LEN:
+        return safe
     suffix = "... [truncated]"
-    return text[: MAX_DIAGNOSTICS_LEN - len(suffix)] + suffix
+    return safe[: MAX_DIAGNOSTICS_LEN - len(suffix)] + suffix
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -835,22 +886,15 @@ def _finalize_result(
     return result
 
 
-def _write_artifacts(
-    artifacts_dir: Path,
+def _build_artifact_descriptors(
     pending: list[tuple[str, bytes, str]],
-) -> tuple[list[dict[str, Any]], list[Path]]:
-    base_dir = artifacts_dir.resolve()
-    base_dir.mkdir(parents=True, exist_ok=True)
+) -> tuple[list[dict[str, Any]], int]:
     descriptors: list[dict[str, Any]] = []
-    written_paths: list[Path] = []
+    total_bytes = 0
     for name, data, media_type in sorted(pending, key=lambda item: item[0]):
         if not ARTIFACT_NAME_RE.match(name) or len(name) > 255:
             raise RuntimeError(f"unsafe artifact path rejected: {name!r}")
-        target = (base_dir / name).resolve()
-        if not target.is_relative_to(base_dir):
-            raise RuntimeError(f"artifact path escaped artifacts_dir: {name!r}")
-        _atomic_write_bytes(target, data)
-        written_paths.append(target)
+        total_bytes += len(data)
         descriptors.append(
             {
                 "name": name,
@@ -859,7 +903,72 @@ def _write_artifacts(
                 "media_type": media_type,
             }
         )
-    return descriptors, written_paths
+    return descriptors, total_bytes
+
+
+def _write_artifacts(
+    artifacts_dir: Path,
+    pending: list[tuple[str, bytes, str]],
+) -> list[Path]:
+    if artifacts_dir.is_symlink():
+        raise RuntimeError(f"artifacts_dir must not be a symlink: {artifacts_dir}")
+    if artifacts_dir.exists() and not artifacts_dir.is_dir():
+        raise RuntimeError(f"artifacts_dir is not a directory: {artifacts_dir}")
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    if artifacts_dir.is_symlink():
+        raise RuntimeError(f"artifacts_dir must not be a symlink: {artifacts_dir}")
+    base_dir = artifacts_dir.resolve(strict=True)
+    if base_dir.is_symlink() or not base_dir.is_dir():
+        raise RuntimeError(f"resolved artifacts_dir is not a real directory: {base_dir}")
+
+    ordered = sorted(pending, key=lambda item: item[0])
+    # Phase 1: validate every component from base_dir to target without following symlinks.
+    validated_targets: list[tuple[Path, bytes]] = []
+    for name, data, _ in ordered:
+        if not ARTIFACT_NAME_RE.match(name) or len(name) > 255:
+            raise RuntimeError(f"unsafe artifact path rejected: {name!r}")
+        parts = name.split("/")
+        current = base_dir
+        for idx, part in enumerate(parts):
+            current = current / part
+            if current.is_symlink():
+                raise RuntimeError(f"symlink rejected in artifact path: {name!r}")
+            is_last = idx == len(parts) - 1
+            if not is_last:
+                if current.exists() and not current.is_dir():
+                    raise RuntimeError(f"non-directory component in artifact path: {name!r}")
+            else:
+                if current.exists() and current.is_dir():
+                    raise RuntimeError(f"artifact target is an existing directory: {name!r}")
+        resolved_target = current.resolve(strict=False)
+        if resolved_target == base_dir or not resolved_target.is_relative_to(base_dir):
+            raise RuntimeError(f"artifact path escaped artifacts_dir: {name!r}")
+        validated_targets.append((current, data))
+
+    # Phase 2: create missing subdirectories safely (re-checking symlinks) and write atomically.
+    written_paths: list[Path] = []
+    for target, data in validated_targets:
+        rel_parts = target.relative_to(base_dir).parts
+        cur = base_dir
+        for part in rel_parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise RuntimeError(f"symlink rejected in artifact parent: {cur}")
+            if not cur.exists():
+                cur.mkdir()
+            if cur.is_symlink() or not cur.is_dir():
+                raise RuntimeError(f"artifact parent is not a real directory: {cur}")
+        if target.is_symlink():
+            raise RuntimeError(f"symlink rejected at artifact target: {target}")
+        resolved_parent = target.parent.resolve(strict=True)
+        if resolved_parent != base_dir and not resolved_parent.is_relative_to(base_dir):
+            raise RuntimeError(f"artifact parent escaped artifacts_dir: {target}")
+        resolved_target = target.resolve(strict=False)
+        if resolved_target == base_dir or not resolved_target.is_relative_to(base_dir):
+            raise RuntimeError(f"artifact target escaped artifacts_dir: {target}")
+        _atomic_write_bytes(target, data)
+        written_paths.append(target)
+    return written_paths
 
 
 def execute_job_file(
@@ -901,7 +1010,7 @@ def execute_job_file(
         return exit_code
 
     try:
-        raw_bytes = job_path.read_bytes()
+        raw_bytes, size_exceeded = _read_bounded_bytes(job_path, MAX_JOB_FILE_BYTES)
     except OSError as exc:
         return emit_error(
             job_id="invalid-job",
@@ -914,7 +1023,7 @@ def execute_job_file(
         )
 
     raw_sha = sha256_bytes(raw_bytes)
-    if len(raw_bytes) > MAX_JOB_FILE_BYTES:
+    if size_exceeded:
         return emit_error(
             job_id="invalid-job",
             runner_kind="unknown",
@@ -927,7 +1036,7 @@ def execute_job_file(
 
     try:
         doc = loads_strict_json(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, UnicodeEncodeError, ValueError, RecursionError) as exc:
         return emit_error(
             job_id="invalid-job",
             runner_kind="unknown",
@@ -966,7 +1075,18 @@ def execute_job_file(
             exit_code=EXIT_INVALID_INPUT,
         )
 
-    config_sha256 = compute_config_sha256(doc)
+    try:
+        config_sha256 = compute_config_sha256(doc)
+    except (UnicodeEncodeError, ValueError, RecursionError) as exc:
+        return emit_error(
+            job_id=safe_job_id,
+            runner_kind=safe_runner_kind,
+            failure_class="invalid_input",
+            config_sha256=raw_sha,
+            diagnostics=f"failed to canonicalize job config: {exc}",
+            provenance=provenance,
+            exit_code=EXIT_INVALID_INPUT,
+        )
     deadline = started + float(doc["timeout_secs"])
     max_output_bytes = int(doc["resource_limits"]["max_output_bytes"])
     runner_kind = doc["runner_kind"]
@@ -1026,24 +1146,22 @@ def execute_job_file(
         )
 
     artifact_descriptors: list[dict[str, Any]] = []
-    written_paths: list[Path] = []
     artifact_total_bytes = 0
     if artifacts_dir is not None and pending_artifacts:
-        artifact_total_bytes = sum(len(data) for _, data, _ in pending_artifacts)
-        if artifact_total_bytes > max_output_bytes:
+        try:
+            artifact_descriptors, artifact_total_bytes = _build_artifact_descriptors(
+                pending_artifacts
+            )
+        except RuntimeError as exc:
             return emit_error(
                 job_id=safe_job_id,
                 runner_kind=runner_kind,
-                failure_class="resource_limit",
+                failure_class="environment",
                 config_sha256=config_sha256,
-                diagnostics=(
-                    f"combined artifacts ({artifact_total_bytes} bytes) exceed "
-                    f"max_output_bytes ({max_output_bytes})"
-                ),
+                diagnostics=f"artifact preparation failed: {exc}",
                 provenance=provenance,
                 exit_code=EXIT_INFRA_FAULT,
             )
-        artifact_descriptors, written_paths = _write_artifacts(artifacts_dir, pending_artifacts)
 
     result = _finalize_result(
         job_id=safe_job_id,
@@ -1061,12 +1179,8 @@ def execute_job_file(
         summary=summary,
     )
     result_bytes = _format_json_lf(result)
+    # Enforce combined artifact + result output budget BEFORE touching artifacts_dir on disk.
     if artifact_total_bytes + len(result_bytes) > max_output_bytes:
-        for path in written_paths:
-            try:
-                path.unlink()
-            except OSError:
-                pass
         return emit_error(
             job_id=safe_job_id,
             runner_kind=runner_kind,
@@ -1080,6 +1194,20 @@ def execute_job_file(
             exit_code=EXIT_INFRA_FAULT,
         )
 
+    if artifacts_dir is not None and pending_artifacts:
+        try:
+            _write_artifacts(artifacts_dir, pending_artifacts)
+        except (OSError, RuntimeError) as exc:
+            return emit_error(
+                job_id=safe_job_id,
+                runner_kind=runner_kind,
+                failure_class="environment",
+                config_sha256=config_sha256,
+                diagnostics=f"failed to write artifacts: {exc}",
+                provenance=provenance,
+                exit_code=EXIT_INFRA_FAULT,
+            )
+
     _atomic_write_bytes(out_path, result_bytes)
     if verdict in ("passed", "not_run"):
         return EXIT_OK
@@ -1090,29 +1218,42 @@ def execute_job_file(
 
 def _cmd_validate_job(path: Path) -> int:
     try:
-        raw = path.read_bytes()
+        raw, size_exceeded = _read_bounded_bytes(path, MAX_JOB_FILE_BYTES)
+        if size_exceeded:
+            print(
+                f"INVALID job ({path}): file exceeds maximum size {MAX_JOB_FILE_BYTES} bytes",
+                file=sys.stderr,
+            )
+            return EXIT_INVALID_INPUT
         doc = loads_strict_json(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        errors = validate_job(doc)
+        if errors:
+            print(f"INVALID job ({path}): {'; '.join(errors)}", file=sys.stderr)
+            return EXIT_INVALID_INPUT
+        digest = compute_config_sha256(doc)
+    except (OSError, UnicodeDecodeError, UnicodeEncodeError, ValueError, RecursionError) as exc:
         print(f"INVALID job ({path}): {exc}", file=sys.stderr)
         return EXIT_INVALID_INPUT
-    errors = validate_job(doc)
-    if errors:
-        print(f"INVALID job ({path}): {'; '.join(errors)}", file=sys.stderr)
-        return EXIT_INVALID_INPUT
-    print(f"OK: {path} (config_sha256={compute_config_sha256(doc)})")
+    print(f"OK: {path} (config_sha256={digest})")
     return EXIT_OK
 
 
 def _cmd_validate_result(path: Path, skip_digest: bool) -> int:
     try:
-        raw = path.read_bytes()
+        raw, size_exceeded = _read_bounded_bytes(path, MAX_JOB_FILE_BYTES)
+        if size_exceeded:
+            print(
+                f"INVALID result ({path}): file exceeds maximum size {MAX_JOB_FILE_BYTES} bytes",
+                file=sys.stderr,
+            )
+            return EXIT_INVALID_INPUT
         doc = loads_strict_json(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        errors = validate_result(doc, verify_digest=not skip_digest)
+        if errors:
+            print(f"INVALID result ({path}): {'; '.join(errors)}", file=sys.stderr)
+            return EXIT_INVALID_INPUT
+    except (OSError, UnicodeDecodeError, UnicodeEncodeError, ValueError, RecursionError) as exc:
         print(f"INVALID result ({path}): {exc}", file=sys.stderr)
-        return EXIT_INVALID_INPUT
-    errors = validate_result(doc, verify_digest=not skip_digest)
-    if errors:
-        print(f"INVALID result ({path}): {'; '.join(errors)}", file=sys.stderr)
         return EXIT_INVALID_INPUT
     print(
         f"OK: {path} (verdict={doc['verdict']}, result_sha256={doc['result_sha256']})"
@@ -1150,7 +1291,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
 

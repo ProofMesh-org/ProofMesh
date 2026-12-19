@@ -11,6 +11,7 @@ import copy
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -162,9 +163,14 @@ def _eval_schema(
     return errors
 
 
-def _validate_with_schema(instance: Any, schema: dict[str, Any]) -> list[str]:
+def _validate_with_schema(
+    instance: Any,
+    schema: dict[str, Any],
+    *,
+    check_jsonschema_parity: bool = True,
+) -> list[str]:
     errors = _eval_schema(instance, schema, schema)
-    if importlib.util.find_spec("jsonschema") is not None:
+    if check_jsonschema_parity and importlib.util.find_spec("jsonschema") is not None:
         from jsonschema import Draft202012Validator  # type: ignore[import-not-found]
 
         validator = Draft202012Validator(schema)
@@ -176,11 +182,15 @@ def _validate_with_schema(instance: Any, schema: dict[str, Any]) -> list[str]:
 
 
 def _run_cli(*args: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
     return subprocess.run(
         [sys.executable, str(RUNNER_PATH), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
+        env=env,
         timeout=timeout,
     )
 
@@ -529,7 +539,16 @@ def test_artifact_path_traversal_and_unsafe_names_rejected(bad_name: str):
 
     res = _load_json(EXAMPLES_DIR / "probe-result.json")
     res["artifacts"][0]["name"] = bad_name
-    assert _validate_with_schema(res, result_schema) != []
+    # Python's jsonschema uses re.search where '$' matches before trailing '\n',
+    # whereas ECMA-262 '$' and reference_runner.py reject trailing '\n'.
+    assert (
+        _validate_with_schema(
+            res,
+            result_schema,
+            check_jsonschema_parity=not bad_name.endswith("\n"),
+        )
+        != []
+    )
     assert runner.validate_result(res, verify_digest=False) != []
 
 
@@ -697,3 +716,226 @@ def test_resource_limit_max_output_bytes_returns_exit_3(tmp_path: Path):
     assert doc["artifacts"] == []
     if art_dir.exists():
         assert list(art_dir.iterdir()) == []
+
+
+def test_combined_output_limit_prevents_artifact_write_or_clobber(tmp_path: Path):
+    runner = _load_runner_module()
+    result_schema = _load_json(RESULT_SCHEMA_PATH)
+
+    # probe-report.json for [1000, 1006] is 850 bytes (<= 1200 alone),
+    # while combined artifact + result.json (~2200 bytes) exceeds 1200.
+    job = _load_json(EXAMPLES_DIR / "probe-job.json")
+    job["job_id"] = "job-probe-combined-cap"
+    job["resource_limits"]["max_output_bytes"] = 1200
+    job_path = tmp_path / "combined-cap-job.json"
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+
+    # Case 1: non-existent artifacts_dir must not be created at all.
+    out_fresh = tmp_path / "combined-fresh-result.json"
+    fresh_art_dir = tmp_path / "fresh-artifacts"
+    proc_fresh = _run_cli(
+        "--job", str(job_path), "--out", str(out_fresh), "--artifacts-dir", str(fresh_art_dir)
+    )
+    assert proc_fresh.returncode == 3
+    doc_fresh = _load_json(out_fresh)
+    assert _validate_with_schema(doc_fresh, result_schema) == []
+    assert runner.validate_result(doc_fresh, verify_digest=True) == []
+    assert doc_fresh["ok"] is False
+    assert doc_fresh["verdict"] == "infra_fault"
+    assert doc_fresh["failure_class"] == "resource_limit"
+    assert doc_fresh["artifacts"] == []
+    assert not fresh_art_dir.exists()
+
+    # Case 2: pre-existing artifact file must NOT be clobbered or unlinked.
+    existing_art_dir = tmp_path / "existing-artifacts"
+    existing_art_dir.mkdir()
+    sentinel = existing_art_dir / "probe-report.json"
+    sentinel.write_bytes(b"ORIGINAL_SENTINEL\n")
+    out_existing = tmp_path / "combined-existing-result.json"
+    proc_existing = _run_cli(
+        "--job",
+        str(job_path),
+        "--out",
+        str(out_existing),
+        "--artifacts-dir",
+        str(existing_art_dir),
+    )
+    assert proc_existing.returncode == 3
+    doc_existing = _load_json(out_existing)
+    assert doc_existing["verdict"] == "infra_fault"
+    assert doc_existing["failure_class"] == "resource_limit"
+    assert sentinel.read_bytes() == b"ORIGINAL_SENTINEL\n"
+
+
+def test_lone_surrogate_json_returns_exit_2_invalid_input(tmp_path: Path):
+    runner = _load_runner_module()
+    result_schema = _load_json(RESULT_SCHEMA_PATH)
+
+    job_text = (
+        '{"schema_version":1,"job_id":"job-surrogate","runner_kind":"lab_probe",'
+        '"timeout_secs":10,"resource_limits":{"max_memory_mb":256,"max_cpus":1,'
+        '"max_output_bytes":65536,"network":"none"},'
+        '"params":{"mode":"even_goldbach_range","start_even":1000,"end_even":1002,'
+        '"note":"\\ud800"}}'
+    )
+    job_path = tmp_path / "surrogate-job.json"
+    job_path.write_text(job_text, encoding="utf-8")
+    out_path = tmp_path / "surrogate-result.json"
+
+    proc = _run_cli("--job", str(job_path), "--out", str(out_path))
+    assert proc.returncode == 2, proc.stderr
+    doc = _load_json(out_path)
+    assert _validate_with_schema(doc, result_schema) == []
+    assert runner.validate_result(doc, verify_digest=True) == []
+    assert doc["ok"] is False
+    assert doc["verdict"] == "infra_fault"
+    assert doc["failure_class"] == "invalid_input"
+    assert doc["trusted_execution"] is False
+
+    # --validate-job and --validate-result must also exit 2 instead of crashing.
+    proc_vj = _run_cli("--validate-job", str(job_path))
+    assert proc_vj.returncode == 2
+
+    res_text = json.dumps(_load_json(EXAMPLES_DIR / "probe-result.json")).replace(
+        "execution-only", "bad-\\ud800-diag"
+    )
+    bad_res_path = tmp_path / "surrogate-bad-result.json"
+    bad_res_path.write_text(res_text, encoding="utf-8")
+    proc_vr = _run_cli("--validate-result", str(bad_res_path))
+    assert proc_vr.returncode == 2
+
+    # In-process validator rejects lone surrogates too.
+    in_mem_job = _load_json(EXAMPLES_DIR / "probe-job.json")
+    in_mem_job["params"]["bad"] = "\ud800"
+    assert runner.validate_job(in_mem_job) != []
+
+
+def test_deeply_nested_json_returns_exit_2_invalid_input(tmp_path: Path):
+    runner = _load_runner_module()
+    result_schema = _load_json(RESULT_SCHEMA_PATH)
+
+    deep_raw = "[" * 5000 + "]" * 5000
+    deep_path = tmp_path / "deep-5000.json"
+    deep_path.write_text(deep_raw, encoding="utf-8")
+    out_path = tmp_path / "deep-5000-result.json"
+
+    proc = _run_cli("--job", str(deep_path), "--out", str(out_path))
+    assert proc.returncode == 2, proc.stderr
+    doc = _load_json(out_path)
+    assert _validate_with_schema(doc, result_schema) == []
+    assert runner.validate_result(doc, verify_digest=True) == []
+    assert doc["ok"] is False
+    assert doc["verdict"] == "infra_fault"
+    assert doc["failure_class"] == "invalid_input"
+    assert doc["trusted_execution"] is False
+
+    assert _run_cli("--validate-job", str(deep_path)).returncode == 2
+    assert _run_cli("--validate-result", str(deep_path)).returncode == 2
+
+
+def test_oversized_files_bounded_read_returns_exit_2(tmp_path: Path):
+    runner = _load_runner_module()
+    result_schema = _load_json(RESULT_SCHEMA_PATH)
+
+    oversized = tmp_path / "oversized.json"
+    oversized.write_bytes(b" " * (runner.MAX_JOB_FILE_BYTES + 32))
+    out_path = tmp_path / "oversized-result.json"
+
+    proc = _run_cli("--job", str(oversized), "--out", str(out_path))
+    assert proc.returncode == 2
+    doc = _load_json(out_path)
+    assert _validate_with_schema(doc, result_schema) == []
+    assert runner.validate_result(doc, verify_digest=True) == []
+    assert doc["verdict"] == "infra_fault"
+    assert doc["failure_class"] == "invalid_input"
+
+    assert _run_cli("--validate-job", str(oversized)).returncode == 2
+    assert _run_cli("--validate-result", str(oversized)).returncode == 2
+
+
+def test_symlink_in_artifacts_dir_returns_exit_3_environment(tmp_path: Path):
+    runner = _load_runner_module()
+    result_schema = _load_json(RESULT_SCHEMA_PATH)
+
+    probe_target = tmp_path / "symlink-probe-target.txt"
+    probe_target.write_bytes(b"DO_NOT_TOUCH\n")
+    probe_link = tmp_path / "symlink-probe-link.txt"
+    try:
+        os.symlink(probe_target, probe_link)
+    except (OSError, NotImplementedError):
+        pytest.skip("OS does not permit symlink creation in this environment")
+    probe_link.unlink()
+
+    job_path = EXAMPLES_DIR / "probe-job.json"
+
+    # Case 1: pre-existing file symlink inside artifacts_dir pointing outside.
+    art_dir_file = tmp_path / "art-file-link"
+    art_dir_file.mkdir()
+    outside_secret = tmp_path / "outside-secret.json"
+    outside_secret.write_bytes(b"DO_NOT_TOUCH\n")
+    link_artifact = art_dir_file / "probe-report.json"
+    os.symlink(outside_secret, link_artifact)
+
+    out_1 = tmp_path / "symlink-res-1.json"
+    proc_1 = _run_cli(
+        "--job", str(job_path), "--out", str(out_1), "--artifacts-dir", str(art_dir_file)
+    )
+    assert proc_1.returncode == 3, proc_1.stderr
+    doc_1 = _load_json(out_1)
+    assert _validate_with_schema(doc_1, result_schema) == []
+    assert runner.validate_result(doc_1, verify_digest=True) == []
+    assert doc_1["ok"] is False
+    assert doc_1["verdict"] == "infra_fault"
+    assert doc_1["failure_class"] == "environment"
+    assert doc_1["artifacts"] == []
+    assert outside_secret.read_bytes() == b"DO_NOT_TOUCH\n"
+    assert link_artifact.is_symlink()
+
+    # Case 2: intra-dir symlink pointing to "." (must not write into parent dir).
+    art_dir_dot = tmp_path / "art-dot-link"
+    art_dir_dot.mkdir()
+    os.symlink(".", art_dir_dot / "probe-report.json", target_is_directory=True)
+    before_parent = {p.name for p in tmp_path.iterdir()}
+
+    out_2 = tmp_path / "symlink-res-2.json"
+    proc_2 = _run_cli(
+        "--job", str(job_path), "--out", str(out_2), "--artifacts-dir", str(art_dir_dot)
+    )
+    assert proc_2.returncode == 3, proc_2.stderr
+    doc_2 = _load_json(out_2)
+    assert _validate_with_schema(doc_2, result_schema) == []
+    assert doc_2["verdict"] == "infra_fault"
+    assert doc_2["failure_class"] == "environment"
+    after_parent = {p.name for p in tmp_path.iterdir()}
+    assert after_parent - before_parent == {"symlink-res-2.json"}
+
+    # Case 3: artifacts_dir itself is a symlink.
+    real_dir = tmp_path / "real-art-dir"
+    real_dir.mkdir()
+    symlink_dir = tmp_path / "symlink-art-dir"
+    os.symlink(real_dir, symlink_dir, target_is_directory=True)
+
+    out_3 = tmp_path / "symlink-res-3.json"
+    proc_3 = _run_cli(
+        "--job", str(job_path), "--out", str(out_3), "--artifacts-dir", str(symlink_dir)
+    )
+    assert proc_3.returncode == 3, proc_3.stderr
+    doc_3 = _load_json(out_3)
+    assert _validate_with_schema(doc_3, result_schema) == []
+    assert doc_3["verdict"] == "infra_fault"
+    assert doc_3["failure_class"] == "environment"
+    assert list(real_dir.iterdir()) == []
+
+    # Case 4: intermediate directory symlink inside artifacts_dir (intra-dir).
+    art_dir_nested = tmp_path / "art-nested-link"
+    art_dir_nested.mkdir()
+    real_sub = art_dir_nested / "real_sub"
+    real_sub.mkdir()
+    os.symlink(real_sub, art_dir_nested / "sub", target_is_directory=True)
+    try:
+        runner._write_artifacts(art_dir_nested, [("sub/report.json", b"{}\n", "application/json")])
+    except RuntimeError as exc:
+        assert "symlink" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError for intermediate directory symlink")
+    assert list(real_sub.iterdir()) == []
