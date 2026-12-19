@@ -5,6 +5,7 @@
 //! Phase 4 Planner control-plane route is expressed here as an object-safe
 //! trait implemented in the composition root (`pm-host`).
 
+use crate::LiveResponse;
 use async_trait::async_trait;
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
@@ -20,7 +21,6 @@ use pm_domain::{
     WorkerHeartbeatInput, WorkerHeartbeatResponse,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
-use pm_service::live::LiveSnapshot;
 use pm_service::mcp::{McpOutcome, McpSession};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -55,7 +55,7 @@ pub trait ReadService: Send + Sync {
         host_started_at: Option<f64>,
         online_window_seconds: f64,
         sections: pm_service::live::LiveSections,
-    ) -> Result<LiveSnapshot, DomainError>;
+    ) -> Result<LiveResponse, DomainError>;
 
     /// Cross-task leaderboard for `GET /api/leaderboard` (#416 E).
     async fn leaderboard(&self, now: f64, online_window_seconds: f64)
