@@ -3,12 +3,13 @@ use pm_data::{
     DataError, PgPoolConfig, PgPoolHandle,
 };
 use pm_domain::goldbach_sync::{Decision, Source, Tier, Update};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "pg_goldbach_sync/outbox.rs"]
 mod outbox;
 #[path = "pg_goldbach_sync/recovery.rs"]
 mod recovery;
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 #[tokio::test]
 async fn independent_sync_checkpoints_and_priority_selection() {
@@ -29,20 +30,10 @@ async fn isolated_schema<F: std::future::Future<Output = ()> + 'static>(
     // Limit parallel schemas without serializing writers inside each scenario.
     static SCHEMAS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let _permit = SCHEMAS.acquire().await.unwrap();
-    let schema = format!(
-        "pm_sync_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_sync").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let task = local.spawn_local(case(config));
