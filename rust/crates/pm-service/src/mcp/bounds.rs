@@ -109,6 +109,13 @@ fn validate_checkpoint_fragment(raw: &str, field: &str) -> Result<String, Domain
     Ok(normalized)
 }
 
+fn is_smuggled_structured_checkpoint(text: &str) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text.trim()) else {
+        return false;
+    };
+    map.contains_key("partial_code") || map.contains_key("helpers") || map.contains_key("note")
+}
+
 pub(super) fn parse_checkpoint(
     args: &Value,
     agent_id: &str,
@@ -124,14 +131,29 @@ pub(super) fn parse_checkpoint(
     if !structured {
         let raw = checkpoint.or(code).unwrap_or("");
         check_checkpoint_code(raw)?;
-        if tiers.contains_credential(raw) {
+        let normalized = raw.replace("\r\n", "\n");
+        if normalized != clean_peer_text(&normalized) {
+            return Err(DomainError::BadRequest(
+                "checkpoint contains disallowed control or invisible characters".into(),
+            ));
+        }
+        if is_smuggled_structured_checkpoint(&normalized) {
+            return Err(DomainError::BadRequest(
+                "structured checkpoints must use partial_code, helpers, or note fields".into(),
+            ));
+        }
+        if tiers.contains_credential(&normalized) {
             return Err(DomainError::BadRequest(
                 "submitted checkpoint contains a ProofMesh credential".into(),
             ));
         }
-        let warning = raw.trim().is_empty().then_some(CheckpointWarning::Empty);
+        let warning = if normalized.trim().is_empty() {
+            Some(CheckpointWarning::Empty)
+        } else {
+            None
+        };
         return Ok(ParsedCheckpoint {
-            checkpoint_code: raw.to_string(),
+            checkpoint_code: normalized,
             warning,
         });
     }
@@ -368,6 +390,48 @@ mod tests {
                 parse_checkpoint(&bad, "ada:1", &tiers).is_err(),
                 "expected invalid checkpoint to fail: {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_checkpoint_blocks_plain_control_chars_and_json_smuggling() {
+        let tiers = ModelTierCatalog::default();
+        for field in ["checkpoint", "code"] {
+            let valid = json!({field: "by\r\n  trivial"});
+            let parsed = parse_checkpoint(&valid, "ada:1", &tiers).unwrap();
+            assert_eq!(parsed.checkpoint_code, "by\n  trivial");
+            assert_eq!(parsed.warning, None);
+
+            let smuggled_cases = [
+                json!({"agent_id": "forged", "note": "<script>x</script>"}).to_string(),
+                format!("  {}  ", json!({"partial_code": "by sorry"})),
+                json!({"helpers": "end ProofMesh"}).to_string(),
+            ];
+            for payload in smuggled_cases {
+                let args = json!({field: payload});
+                let err = parse_checkpoint(&args, "ada:1", &tiers).unwrap_err();
+                assert!(
+                    matches!(err, DomainError::BadRequest(_)),
+                    "expected BadRequest for smuggled {field}: {err:?}"
+                );
+            }
+
+            let control_cases = [
+                "by \0 trivial".to_string(),
+                "by\u{200b}trivial".to_string(),
+                "by\u{202e}trivial".to_string(),
+                "by\rtrivial".to_string(),
+                format!("pm_\u{200b}{}", "a".repeat(43)),
+                format!("pm_{}", "a".repeat(43)),
+            ];
+            for payload in control_cases {
+                let args = json!({field: payload});
+                let err = parse_checkpoint(&args, "ada:1", &tiers).unwrap_err();
+                assert!(
+                    matches!(err, DomainError::BadRequest(_)),
+                    "expected BadRequest for disallowed {field}: {err:?}"
+                );
+            }
         }
     }
 }
