@@ -10,8 +10,8 @@ use pm_data::{
     RuntimeSettingsRepository, TaskRepository, VerifierWorkerRepository,
 };
 use pm_domain::{
-    CreateTaskInput, DomainError, PlannerActor, SetNodeDispatchInput, SetNodeRoutingInput,
-    TaskQuery, UpdateTaskPolicyInput,
+    CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, SetNodeDispatchInput,
+    SetNodeRoutingInput, TaskQuery, UpdateTaskPolicyInput,
 };
 use serde_json::{json, Value};
 
@@ -526,6 +526,34 @@ where
                         .review_count_counterexample(&actor(session), args, now)
                         .await?
                 })
+            }
+            "review_replan_proposal" => {
+                let proposal_id = required(args, "proposal_id")?.to_string();
+                let decision = required(args, "decision")?;
+                match decision {
+                    "approve" => Err(DomainError::ServiceUnavailable(
+                        "native review_replan_proposal approval requires upstream Lean \
+                         verification and transactional apply"
+                            .into(),
+                    )),
+                    "reject" => {
+                        let input = RejectReplanProposalInput {
+                            proposal_id,
+                            review_note: optional_string(args, "review_note")?.unwrap_or_default(),
+                            small_case: optional_string(args, "small_case")?.unwrap_or_default(),
+                            counterexample: optional_string(args, "counterexample")?
+                                .unwrap_or_default(),
+                        };
+                        Ok(json!(
+                            crate::planner::PlannerWriteService::new(self.repo.clone())
+                                .reject_replan_proposal(&actor(session), input, now)
+                                .await?
+                        ))
+                    }
+                    _ => Err(DomainError::BadRequest(
+                        "decision must be approve or reject".into(),
+                    )),
+                }
             }
             _ => Err(DomainError::BadRequest("unknown planner tool".into())),
         }

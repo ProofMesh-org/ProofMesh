@@ -641,3 +641,65 @@ async fn health_and_notice_query_contract() {
         .unwrap();
     assert_eq!(page, json!({"notices":[],"next_cursor":42}));
 }
+
+#[tokio::test]
+async fn compact_inventory_preserves_the_dashboard_and_ignores_client_counts() {
+    for (modules, l2) in [(0, 0), (2, 0), (0, 3), (1, 2)] {
+        let mut caps = json!({
+            "toolchain":"lean", "kinds":["L1","L2","AXIOMS"], "protocol_version":1,
+            "modules":vec!["Mathlib";modules], "l2_modules":vec!["Std";l2],
+            "module_builds":{"Mathlib":"v1"}, "cached_overlays":(0..11).collect::<Vec<_>>(),
+            "module_count":999, "l2_module_count":999,"cached_overlay_count":999
+        });
+        let worker = VerifierWorkerRecord {
+            worker_id: "demo".into(),
+            backend: "lean".into(),
+            trusted: true,
+            last_heartbeat_at: 98.,
+            max_concurrency: 3,
+            capabilities_json: caps.to_string(),
+            ..Default::default()
+        };
+        let seed = |w| {
+            let db = repo();
+            db.seed(|s| s.verifiers.push(w));
+            LiveService::new(db.clone(), db, &config(), Default::default())
+        };
+        let baseline = seed(worker.clone());
+        let counts = LiveInventoryCounts::from_capabilities(&caps);
+        for key in ["modules", "l2_modules", "module_builds"] {
+            caps.as_object_mut().unwrap().remove(key);
+        }
+        caps["cached_overlays"].as_array_mut().unwrap().truncate(8);
+        let projected = seed(VerifierWorkerRecord {
+            capabilities_json: caps.to_string(),
+            live_inventory: Some(counts),
+            ..worker
+        });
+        for public in [true, false] {
+            let who = member("planner", "Bo");
+            let raw = baseline
+                .cluster_live(&who, 100., public, None, 10.)
+                .await
+                .unwrap();
+            let reduced = projected
+                .cluster_live(&who, 100., public, None, 10.)
+                .await
+                .unwrap();
+            assert_eq!(raw.etag, reduced.etag);
+            assert_eq!(
+                serde_json::to_vec(&raw.payload).unwrap(),
+                serde_json::to_vec(&reduced.payload).unwrap()
+            );
+            let row = &reduced.payload["leaderboards"]["verifiers"][0];
+            if public {
+                assert!(row.get("cached_overlays").is_none());
+            } else {
+                assert_eq!(row["module_count"], modules);
+                assert_eq!(row["l2_module_count"], l2);
+                assert_eq!(row["cached_overlay_count"], 11);
+                assert_eq!(row["cached_overlays"], json!([0, 1, 2, 3, 4, 5, 6, 7]));
+            }
+        }
+    }
+}

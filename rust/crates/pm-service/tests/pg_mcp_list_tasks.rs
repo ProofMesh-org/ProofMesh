@@ -342,6 +342,82 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
             .unwrap();
     assert_eq!(row.0, "REJECTED");
     assert_eq!(winner["reviewed_by"], row.1);
+
+    // MCP-level regression checks: validation errors never mask as "internal_error",
+    // publish_global_notice enforces scheduling/secret invariants, and replan_node
+    // rejects keep_children & externally shared descendants.
+    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let service = McpService::new(
+        repo.clone(),
+        McpConfig::default().with_planner_tools(planner),
+    );
+    let admin = McpSession::from_auth(AuthContext {
+        member_id: Some("Admin".into()),
+        primary_role: Some("admin".into()),
+        roles: BTreeSet::from(["admin".to_string()]),
+        ..Default::default()
+    });
+    let call_mcp = async |name: &str, args: serde_json::Value| {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":args}});
+        let McpOutcome::Reply(resp) = service.dispatch(&admin, &req, 100.).await else {
+            panic!("expected native MCP reply")
+        };
+        resp["result"].clone()
+    };
+    let secret = format!("pmi_{}", "a".repeat(24));
+    for bad in [
+        json!({"request_key":"k1","body":"pause","audience":"human","action":"pause"}),
+        json!({"request_key":"k2","body":"pause","audience":"agent","action":"pause","task_id":"r"}),
+        json!({"request_key":"k3","body":secret,"audience":"agent"}),
+    ] {
+        let res = call_mcp("publish_global_notice", bad.clone()).await;
+        assert_eq!(res["isError"], true, "{bad} => {res}");
+        assert_ne!(res["content"][0]["text"], "internal_error", "{res}");
+    }
+    let bad_rev = call_mcp(
+        "review_replan_proposal",
+        json!({"proposal_id":"p","decision":"maybe"}),
+    )
+    .await;
+    assert_eq!(bad_rev["isError"], true, "{bad_rev}");
+    assert_ne!(bad_rev["content"][0]["text"], "internal_error", "{bad_rev}");
+
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports) VALUES
+         ('r','child','n','OPEN','True','[]'),
+         ('r','ext',NULL,'DECOMPOSED','True','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('r','ext','child')")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let keep_err = call_mcp(
+        "replan_node",
+        json!({"node_id":"n","keep_children":["child"]}),
+    )
+    .await;
+    assert_eq!(keep_err["isError"], true, "{keep_err}");
+    assert!(
+        keep_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("upstream Lean verifier"),
+        "{keep_err}"
+    );
+    let shared_err = call_mcp("replan_node", json!({"node_id":"n"})).await;
+    assert_eq!(shared_err["isError"], true, "{shared_err}");
+    assert!(
+        shared_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("shared by an active parent"),
+        "{shared_err}"
+    );
+
     pool.close().await;
     cleanup.finish().await;
 }

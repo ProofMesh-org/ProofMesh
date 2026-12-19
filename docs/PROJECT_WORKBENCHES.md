@@ -125,7 +125,24 @@ python3 scripts/e2e_project_workbenches.py \
 
 每次运行，PM 都为来源交付生成新的 UUID。脚本先核对两份草案的原始字节摘要和 `source.delivery_id`，再仅将该编号替换为全零 UUID，比对固定的模板摘要。子目标、胶水、来源正文摘要和末尾换行均参与比对。实际提交及核对回执使用原文。
 
-加入 `--output-json <文件>` 可保存去敏结果。CI 将同一文件作为 `workbench-cross-repo` 构件保留 14 天。跨次比对时请核对 `pins.pm_checkout`、输入清单、三个外部仓库的版本和两份模板摘要。原始草案摘要随交付编号变化。PM 提交号只标识检出版本，本地复现时请从该版本重新构建 Host。
+CI 用同一份 Host 和三个固定版本的外部仓库，在两个空 PostgreSQL 16 数据库各跑一遍。每轮都检查工作事件的种类和顺序、来源字段以及路由恢复后重放的回执与工作快照。两份去敏 JSON 保存到 `workbench-cross-repo` 构件，保留 14 天。若比对失败，已生成的结果仍会上传。
+
+本地复跑时，请从同一 PM 检出版本按上面的命令构建 Host，准备两个不同的空库。把连接串分别放入 `FIRST_TEST_DSN` 和 `SECOND_TEST_DSN`，只用于本次测试。也可以两次都省略 `--database-url`，由脚本为每轮启动独立的临时容器。
+
+```bash
+common=(
+  --host rust/target/debug/pm-host
+  --bench-725 ../ProofMesh-Bench-725
+  --bench-lean4 ../ProofMesh-Bench-Lean4
+  --verifier ../ProofMesh-Verifier
+)
+python3 scripts/e2e_project_workbenches.py "${common[@]}" \
+  --database-url "$FIRST_TEST_DSN" --output-json first.json
+python3 scripts/e2e_project_workbenches.py "${common[@]}" \
+  --database-url "$SECOND_TEST_DSN" --compare-with first.json --output-json second.json
+```
+
+`--compare-with` 要求固定版本、干净的外部工作区和离线 Verifier。每轮先验证草案，再跨轮比较全部字段。仅在比较时剔除 `theorem.lean4_draft_sha256` 和 `theorem.lean4_leaf_draft_sha256`，两份原文摘要仍保存在各轮结果中。两份模板摘要、PM 检出版本、三个外部提交、证据等级和离线结果均须一致。草案保持 `pending / unverified`，离线 `not_run` 不代表证明通过。
 
 独立跨仓 CI 见 [.github/workflows/workbench-cross-repo.yml](../.github/workflows/workbench-cross-repo.yml)（常规主仓 CI 仍保持零外部研究台编译依赖）。
 

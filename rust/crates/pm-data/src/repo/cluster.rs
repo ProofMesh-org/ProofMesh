@@ -17,6 +17,16 @@ pub trait ClusterRepository: Send + Sync {
         now: f64,
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError>;
+    /// Only contributions, task totals and online members are read by the two
+    /// leaderboard consumers. Other repositories may use the full projection.
+    async fn leaderboard_projection(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.live_projection_with_details(now, online_window_seconds, false, false)
+            .await
+    }
     async fn online_projection(
         &self,
         now: f64,
@@ -107,9 +117,22 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds).await?;
+        let value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
         tx.commit().await?;
         Ok(value)
+    }
+    async fn leaderboard_projection(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
+        raw.tasks = tasks::summaries(&mut tx, now, &TaskListFilter::default()).await?;
+        raw.totals = ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *tx).await?)?;
+        raw.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
+        tx.commit().await?;
+        Ok(raw)
     }
     async fn online_projection(
         &self,
@@ -117,7 +140,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let mut raw = presence(&mut tx, now, online_window_seconds).await?;
+        let mut raw = presence(&mut tx, now, online_window_seconds, &self.live_cache).await?;
         raw.capacity.host = super::capacity::host(&mut tx).await?;
         tx.commit().await?;
         Ok(raw)
@@ -130,13 +153,13 @@ impl ClusterRepository for PgRepositories {
         task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let mut value = snapshot(&mut tx, now, online_window_seconds).await?;
+        let mut value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
         value.telemetry = super::telemetry::load(&mut tx).await?;
         if private {
             value.recent_notes = super::telemetry::notes(&mut tx).await?;
         }
         value.capacity = super::capacity::fetch(&mut tx, now, private).await?;
-        value.contributions = super::contribution::load(&mut tx).await?;
+        value.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
         if task_details {
             (value.task_nodes, value.task_failures) =
                 tasks::live_details(&mut tx, now, &value.tasks, private).await?;
@@ -262,6 +285,7 @@ async fn snapshot(
     db: &mut PgConnection,
     now: f64,
     window: f64,
+    cache: &live_cache::LiveCache,
 ) -> Result<ClusterLiveRaw, DataError> {
     Ok(ClusterLiveRaw {
         usage: usage(db, now).await?,
@@ -271,11 +295,22 @@ async fn snapshot(
         totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
-        ..presence(db, now, window).await?
+        ..presence(db, now, window, cache).await?
     })
 }
 
 async fn presence(
+    db: &mut PgConnection,
+    now: f64,
+    window: f64,
+    cache: &live_cache::LiveCache,
+) -> Result<ClusterLiveRaw, DataError> {
+    let mut raw = member_presence(db, now, window).await?;
+    raw.verifiers = cache.workers(db).await?;
+    Ok(raw)
+}
+
+async fn member_presence(
     db: &mut PgConnection,
     now: f64,
     window: f64,
@@ -288,7 +323,6 @@ async fn presence(
         researchers,
         presence: list(db, sqlx::query(PRESENCE).bind(now - window)).await?,
         active_leases: list(db, sqlx::query(ACTIVE_LEASES).bind(now)).await?,
-        verifiers: list(db, sqlx::query(VERIFIERS)).await?,
         ..Default::default()
     })
 }
@@ -475,15 +509,6 @@ LEFT JOIN contribution_sessions s ON s.node_id = n.node_id AND s.lease_epoch = n
 LEFT JOIN member_presence p ON p.member_key = s.member_key
 WHERE n.status = 'LEASED' AND n.lease_expires_at > $1
 ORDER BY n.node_id";
-
-const VERIFIERS: &str = "
-SELECT worker_id, trusted, member_id, backend, worker_version, max_concurrency, active_jobs,
-    capabilities AS capabilities_json, last_heartbeat_at, memory_tier, available_memory_bytes,
-    hardware, hardware_at,
-    jobs_completed, jobs_failed, jobs_failed_env, jobs_failed_resource, jobs_failed_transport,
-    total_compile_ms, cooldown_until, manual_cooldown_until
-FROM verifier_workers
-ORDER BY worker_id";
 
 const RECENT_VERIFICATIONS: &str = "
 SELECT v.run_id, v.node_id, n.task_id, v.tier, v.backend, v.ok, v.guard_ok, v.duration_ms,

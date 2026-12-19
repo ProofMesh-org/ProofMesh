@@ -241,6 +241,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 | "resolve_failure_aggregate"
                 | "replan_node"
                 | "review_count_counterexample"
+                | "review_replan_proposal"
         ) {
             let backend = self.config.planner_tools.as_ref().ok_or_else(|| {
                 NativeToolError::Domain(DomainError::ServiceUnavailable(
@@ -692,7 +693,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         keep_child_id,
                         keep_fallback: keep_fallback.to_string(),
                         allowed_tiers: Vec::new(),
-                        max_active_leases_per_member: self.config.max_active_leases_per_member,
+                        max_active_leases_per_member: if session.auth.planner()
+                            && !session.is_instance()
+                        {
+                            None
+                        } else {
+                            self.config.max_active_leases_per_member
+                        },
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         input_tokens,
@@ -762,7 +769,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         keep_child_id: None,
                         keep_fallback: "rollback".into(),
                         allowed_tiers: Vec::new(),
-                        max_active_leases_per_member: self.config.max_active_leases_per_member,
+                        max_active_leases_per_member: if session.auth.planner()
+                            && !session.is_instance()
+                        {
+                            None
+                        } else {
+                            self.config.max_active_leases_per_member
+                        },
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         input_tokens,

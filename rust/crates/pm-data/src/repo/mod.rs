@@ -5,6 +5,7 @@ mod capacity;
 mod cluster;
 mod contribution;
 mod goldbach;
+mod live_cache;
 mod metrics;
 mod nodes;
 mod patrol;
@@ -49,6 +50,7 @@ pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
     pub(crate) native_verification: bool,
+    live_cache: std::sync::Arc<live_cache::LiveCache>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
@@ -56,6 +58,7 @@ impl PgRepositories {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             native_verification: false,
+            live_cache: Default::default(),
         }
     }
     pub fn with_native_verification(mut self, enabled: bool) -> Self {

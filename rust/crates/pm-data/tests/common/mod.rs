@@ -88,6 +88,13 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
     let snapshot = repo.cluster_live_snapshot(100., 10.).await.unwrap();
     let public = repo.live_projection(100., 10., false).await.unwrap();
     let private = repo.live_projection(100., 10., true).await.unwrap();
+    let board = repo.leaderboard_projection(100., 10.).await.unwrap();
+    assert_eq!(board.presence, public.presence);
+    assert_eq!(board.active_leases, public.active_leases);
+    assert_eq!(board.researchers, public.researchers);
+    assert_eq!(board.tasks, public.tasks);
+    assert_eq!(board.totals, public.totals);
+    assert_eq!(board.contributions, public.contributions);
     let online = repo.online_projection(100., 10.).await.unwrap();
     assert_eq!(online.presence, public.presence);
     assert_eq!(online.active_leases, public.active_leases);
@@ -207,6 +214,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             max_concurrency: 2,
             active_jobs: 1,
             capabilities_json: "{}".into(),
+            live_inventory: None,
             last_heartbeat_at: 92.,
             memory_tier: "16g".into(),
             available_memory_bytes: Some(5000000000),

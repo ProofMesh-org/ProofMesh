@@ -388,7 +388,7 @@ where
         if let Some(channel) = &self.archive_channel {
             if let Ok(guard) = channel.tx.lock() {
                 if let Some(tx) = guard.as_ref() {
-                    if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(line) {
+                    if tx.try_send(line).is_err() {
                         let count = channel.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                         if count == 1 || count.is_multiple_of(1000) {
                             eprintln!("pm_archive diagnostic_queue_dropped count={count}");

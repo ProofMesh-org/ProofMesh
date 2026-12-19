@@ -353,6 +353,8 @@ fn project_cached_gap(
                 | "imports"
                 | "statement"
                 | "proved"
+                | "resolved"
+                | "refutation"
                 | "status"
                 | "answer_review"
                 | "claims_closed"
@@ -361,8 +363,13 @@ fn project_cached_gap(
         )
     });
 
+    let empty_status = gap
+        .get("status")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty());
     if !inactive
         && published == ExternalState::Open
+        && empty_status
         && ExternalState::parse(gap) == Some(ExternalState::Unknown)
     {
         gap["proved"] = json!(false);
@@ -380,6 +387,19 @@ fn cache_only_infers_open_from_affirmative_publication() {
         (json!({}), false, Unknown, Unknown),
         (json!({}), true, Open, Unknown),
         (json!({"proved":true}), true, Open, Solved),
+        (
+            json!({"proved":false,"refutation":true}),
+            true,
+            Solved,
+            Solved,
+        ),
+        (
+            json!({"proved":false,"resolved":true}),
+            true,
+            Solved,
+            Solved,
+        ),
+        (json!({"resolved":true}), true, Solved, Solved),
         (json!({"status":"closed"}), true, Solved, Solved),
     ] {
         project_cached_gap(&mut gap, inactive, published).unwrap();

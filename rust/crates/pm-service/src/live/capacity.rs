@@ -55,11 +55,11 @@ fn status(legacy: bool, check: &Value, now: f64) -> &'static str {
     }
 }
 
-fn shared_ready(caps: &Value, field: &str) -> bool {
+fn shared_ready(caps: &Value, count: usize) -> bool {
     caps["toolchain"]
         .as_str()
         .is_some_and(|s| !s.trim().is_empty())
-        && caps[field].as_array().is_some_and(|m| !m.is_empty())
+        && count > 0
 }
 
 // Older Lean workers only implement the L2 protocol. The version must be a full release.
@@ -139,6 +139,7 @@ impl<'a> Capacity<'a> {
         let dispatchable =
             dispatchable && (!participant || (!legacy && ready("L1") && ready("L1_MATHLIB")));
         let mut paths = BTreeMap::new();
+        let inventory = w.inventory_counts(caps);
         let l1_ok = supports_l1(w, caps);
         for kind in ["L1", "L2", "AXIOMS"] {
             let declared = caps["kinds"]
@@ -147,10 +148,10 @@ impl<'a> Capacity<'a> {
             if !declared || (kind != "L2" && !l1_ok) {
                 continue;
             }
-            let (path, field, build) = if kind == "L2" {
-                ("L2", "l2_modules", "BUILD_L2")
+            let (path, field, build, modules) = if kind == "L2" {
+                ("L2", "l2_modules", "BUILD_L2", inventory.l2_modules)
             } else {
-                ("L1", "modules", "BUILD_L1")
+                ("L1", "modules", "BUILD_L1", inventory.modules)
             };
             paths.insert(path, health(path));
             if !dispatchable || !ready(path) {
@@ -159,7 +160,7 @@ impl<'a> Capacity<'a> {
             if backend == "mock"
                 || own
                 || (participant && kind != "L2")
-                || shared_ready(caps, field)
+                || shared_ready(caps, modules)
             {
                 self.add(kind, free);
             }
@@ -192,7 +193,7 @@ impl<'a> Capacity<'a> {
             && backend == "lean"
             && paths.contains_key("L1")
             && mathlib_ready
-            && (own || participant || shared_ready(caps, "modules"))
+            && (own || participant || shared_ready(caps, inventory.modules))
         {
             self.add("L1_MATHLIB", free);
         }

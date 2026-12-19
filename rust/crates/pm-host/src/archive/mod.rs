@@ -243,8 +243,10 @@ impl Archive {
     fn ensure_active(&mut self) -> io::Result<&mut Active> {
         if self.active.is_none() {
             let active = Active::new(&self.dir, self.next_seq, self.newest)?;
+            self.faulted = true;
             self.directory.sync_all()?;
             self.active = Some(active);
+            self.faulted = false;
         }
         Ok(self.active.as_mut().expect("active segment initialized"))
     }

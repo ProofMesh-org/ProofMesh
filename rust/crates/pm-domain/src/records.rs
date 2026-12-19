@@ -93,6 +93,9 @@ pub struct VerifierWorkerRecord {
     pub max_concurrency: i32,
     pub active_jobs: i32,
     pub capabilities_json: String,
+    /// Derived from stored arrays, never supplied by a heartbeat JSON property.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_inventory: Option<LiveInventoryCounts>,
     pub last_heartbeat_at: f64,
     pub memory_tier: String,
     pub available_memory_bytes: Option<i64>,
@@ -106,6 +109,31 @@ pub struct VerifierWorkerRecord {
     pub total_compile_ms: i64,
     pub cooldown_until: Option<f64>,
     pub manual_cooldown_until: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveInventoryCounts {
+    pub modules: usize,
+    pub l2_modules: usize,
+    pub overlays: usize,
+}
+
+impl LiveInventoryCounts {
+    pub fn from_capabilities(caps: &serde_json::Value) -> Self {
+        let len = |field: &str| caps[field].as_array().map_or(0, Vec::len);
+        Self {
+            modules: len("modules"),
+            l2_modules: len("l2_modules"),
+            overlays: len("cached_overlays"),
+        }
+    }
+}
+
+impl VerifierWorkerRecord {
+    pub fn inventory_counts(&self, caps: &serde_json::Value) -> LiveInventoryCounts {
+        self.live_inventory
+            .unwrap_or_else(|| LiveInventoryCounts::from_capabilities(caps))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
