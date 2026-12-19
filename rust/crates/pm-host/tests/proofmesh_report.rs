@@ -526,6 +526,133 @@ async fn report_tick_freezes_the_request_body_across_retries() {
         items[0]["frozen_request_body"].as_str().is_some(),
         "the frozen body must be persisted in staging"
     );
+    assert_eq!(
+        items[0]["frozen_uid_members"],
+        json!([[101, "m-a"], [102, "m-b"]]),
+        "the frozen body must persist its stable UID -> member mapping"
+    );
+
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn report_tick_persists_by_desk_and_receipt_key() {
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_report_desk_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+
+    setting(&pool, "goldbach_report_enabled", json!({"enabled": true})).await;
+    setting(&pool, "internal_score_ledger", json!({"enabled": true})).await;
+    for (uid, login, member) in [(101i64, "alice", "m-a"), (102, "bob", "m-b")] {
+        sqlx::query(
+            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at, legacy_blocked) \
+             VALUES($1,$2,$3,'[]',0,0)",
+        )
+        .bind(uid)
+        .bind(login)
+        .bind(member)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+    let item = |desk: &str| {
+        json!({
+            "receipt_key": "sub-shared",
+            "task_id": format!("L-{desk}"),
+            "ratio_vector": {"m-a": 0.5, "m-b": 0.5},
+            "captured_at": 1.0,
+            "confirmed": false,
+            "confirmed_points": 0.0,
+            "desk": desk,
+            "gap": "L-g1",
+            "run_id": 42,
+            "version": 1,
+            "total_points": 100.0,
+            "reported": false,
+            "report_attempts": 0,
+            "report_stuck": false,
+        })
+    };
+    setting(
+        &pool,
+        "problem_pass_staging",
+        json!({"schema_version": 2, "captured_at": 1.0, "items": [item("D1"), item("D2")]}),
+    )
+    .await;
+
+    let ledger = PgRepositories::new(pool.clone());
+    let client = reqwest::Client::new();
+    let (base_url, rx) = spawn_receiver(vec![
+        json!({"status": "pending"}),
+        json!({"status": "pending"}),
+    ]);
+    pm_host::proofmesh_report::report_tick(
+        &pool,
+        &ledger,
+        &client,
+        &base_url,
+        b"transport-test-secret",
+        101,
+        1_700_000_100.,
+    )
+    .await
+    .unwrap();
+    let first: Value = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second: Value = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for sent in [&first, &second] {
+        let body: Value = serde_json::from_str(sent["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["submission_id"], "sub-shared");
+    }
+
+    let doc = staging(&pool).await;
+    let items = doc["items"].as_array().unwrap();
+    for desk in ["D1", "D2"] {
+        let stored = items
+            .iter()
+            .find(|entry| entry["desk"] == desk)
+            .expect("staged desk row");
+        assert_eq!(
+            stored["report_attempts"],
+            json!(1),
+            "each desk row must persist its own retry state"
+        );
+        let frozen = stored["frozen_request_body"]
+            .as_str()
+            .expect("each desk row must persist its frozen body");
+        let body: Value = serde_json::from_str(frozen).unwrap();
+        assert_eq!(body["desk"], desk);
+        assert_eq!(body["submission_id"], "sub-shared");
+        assert_eq!(
+            stored["frozen_uid_members"],
+            json!([[101, "m-a"], [102, "m-b"]]),
+            "each desk row must persist its frozen UID mapping"
+        );
+    }
 
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

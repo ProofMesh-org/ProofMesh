@@ -51,15 +51,18 @@ pub struct StagedProblemPass {
     pub captured_at: f64,
     /// True once a confirmed score has been drained into the ledger.
     pub confirmed: bool,
-    /// Points actually appended at confirmation (0 when unsplitable).
+    /// Points actually appended at confirmation (0 when unsplitable). After a
+    /// receiver `reversed` verdict this keeps the last posted settlement's
+    /// amount as history while the ledger rows plus reversals net to zero.
     pub confirmed_points: f64,
-    /// The verdict that settled this batch: `posted`, `no_credit` or
-    /// `manual`. Absent in older documents (treated as unknown, compared
-    /// against the recorded ledger rows instead).
+    /// The verdict that settled this batch: `posted`, `reversed`,
+    /// `no_credit` or `manual`. Absent in older documents (treated as
+    /// unknown, compared against the recorded ledger rows instead).
     #[serde(default)]
     pub confirmed_verdict: Option<String>,
-    /// Per-UID awards recorded when the batch settled (`posted`) or an empty
-    /// list for `no_credit`; absent in older documents.
+    /// Per-UID awards recorded when the batch settled (`posted`), kept as
+    /// history when later `reversed`, or an empty list for `no_credit`;
+    /// absent in older documents.
     #[serde(default)]
     pub confirmed_awards: Option<Vec<(u64, f64)>>,
     // --- transport (S2 v2) optional payload fields; absent in v1 staging docs ---
@@ -83,6 +86,11 @@ pub struct StagedProblemPass {
     /// and in items that have not been sent yet.
     #[serde(default)]
     pub frozen_request_body: Option<String>,
+    /// Stable `uid -> member_id` mapping captured when `frozen_request_body`
+    /// is first frozen. A later roster unbinding or rename must not lose the
+    /// attribution required to settle or reverse the receiver verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_uid_members: Option<Vec<(u64, String)>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -224,6 +232,7 @@ pub fn stage_new_passes(
             report_attempts: 0,
             report_stuck: false,
             frozen_request_body: None,
+            frozen_uid_members: None,
         });
     }
     out
@@ -467,7 +476,7 @@ pub async fn confirm_problem_pass(
     total_points: f64,
     now: f64,
 ) -> Result<usize, DataError> {
-    if desk.is_empty() {
+    if desk.is_empty() || desk.contains(':') {
         return Err(DataError::Query("invalid batch desk".into()));
     }
     if !total_points.is_finite() || total_points < 0. {
@@ -901,6 +910,7 @@ mod tests {
             report_attempts: 0,
             report_stuck: false,
             frozen_request_body: None,
+            frozen_uid_members: None,
         };
         assert!(reportable(&item));
         item.run_id = None;
