@@ -22,7 +22,7 @@
 "crates/pm-data/src/repo/planner.rs" = 1103
 "crates/pm-data/src/repo/verifier_jobs.rs" = 1099
 "crates/pm-host/src/background.rs" = 1265
-"crates/pm-host/src/config.rs" = 1375
+"crates/pm-host/src/config.rs" = 1409
 "crates/pm-router/src/routes/verifiers.rs" = 1115
 "crates/pm-service/src/account/device.rs" = 1544
 "crates/pm-service/src/account/mod.rs" = 1638

@@ -833,6 +833,16 @@ pub(crate) fn parse_routes(
             }
             return Err(format!("invalid {source} {raw:?}; empty route name"));
         }
+        // A staging host can still have the former research branch's opt-in
+        // setting. Drop only those exact spellings, never enable defaults.
+        if matches!(part, "research-closeout" | "closeout") {
+            tracing::warn!(
+                source,
+                route = part,
+                "ignoring retired route group; remove it from the Host environment"
+            );
+            continue;
+        }
         routes.insert(RouteGroup::parse(part)?);
     }
     Ok(routes)
@@ -1245,6 +1255,30 @@ pub(crate) fn token_config(config: &HostConfig) -> StaticTokenConfig {
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[test]
+    fn retired_routes_do_not_change_the_configured_takeover_set() {
+        for source in ["PROOFMESH_RUST_ROUTES", "PROOFMESH_RUST_TAKEOVER"] {
+            let config = |routes: &str| {
+                HostConfig::from_lookup(|key| match key {
+                    "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+                    name if name == source => Some(routes.into()),
+                    _ => None,
+                })
+            };
+            for old in ["research-closeout", "closeout"] {
+                let routes = format!("health, {old}, runtime,live, {old},");
+                assert_eq!(
+                    config(&routes).unwrap().routes,
+                    config("health,runtime,live").unwrap().routes
+                );
+                assert!(config(old).unwrap().routes.is_empty());
+            }
+            assert!(config("health,closeout,typo").is_err());
+            assert!(config("research-closeout-extra").is_err());
+            assert!(config("health,,closeout").is_err());
+        }
+    }
 
     #[test]
     fn device_flow_requires_a_matching_login_reader() {

@@ -1078,6 +1078,29 @@ async fn routes_outside_the_route_set_fall_back() {
 }
 
 #[tokio::test]
+async fn retired_closeout_requests_never_reach_a_legacy_upstream() {
+    let app = build_router(state_with(&[]).with_fallback(Some(Arc::new(StubFallback))));
+    for path in [
+        "/api/research/closeout",
+        "/api/research/closeout/",
+        "/api/research/closeout/deliveries/decision?probe=1",
+    ] {
+        for method in ["GET", "POST"] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let (status, headers, _) = call(app.clone(), req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!headers.contains_key("x-upstream"));
+        }
+    }
+    let (status, _, _) = call(app, request("/api/research/closeout-other")).await;
+    assert_eq!(status, StatusCode::IM_A_TEAPOT);
+}
+
+#[tokio::test]
 async fn an_injected_fallback_handles_un_taken_over_routes() {
     let state = state_with(&[RouteGroup::Runtime]).with_fallback(Some(Arc::new(StubFallback)));
     let app = build_router(state);
