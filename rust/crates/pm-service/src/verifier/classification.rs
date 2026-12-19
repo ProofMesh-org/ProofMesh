@@ -23,6 +23,7 @@ const RESOURCE_MARKERS: &[&str] = &[
     "timeout expired",
     "time limit exceeded",
     "resourcelimit",
+    "failed to create thread",
 ];
 
 static OOM_PATTERN: LazyLock<Regex> =
@@ -249,6 +250,7 @@ mod tests {
             "out of memory",
             "exit 137",
             "timed out after",
+            "failed to create thread",
         ] {
             let report = VerifyResultReport {
                 guard_ok: true,
@@ -293,5 +295,27 @@ mod tests {
         let outcome = classify_verify_result(&report);
         assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
         assert!(outcome.retryable && outcome.confirmed_oom);
+    }
+
+    #[test]
+    fn thread_exhaustion_classifies_as_non_oom_resource_limit() {
+        let diag = "libc++abi: terminating due to uncaught exception of type lean::exception: \
+                    failed to create thread: Resource temporarily unavailable\n";
+        let report = VerifyResultReport {
+            ok: false,
+            guard_ok: true,
+            compiler_checked: false,
+            backend: "lean".into(),
+            diagnostic: diag.into(),
+            errors: vec![diag.into()],
+            lean_error_digest: diag.trim().into(),
+            ..Default::default()
+        };
+        let outcome = classify_verify_result(&report);
+        assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+        assert!(outcome.retryable);
+        assert!(!outcome.counts_toward_job_outcome);
+        assert!(!outcome.confirmed_oom);
+        assert!(!is_confirmed_oom(&report));
     }
 }

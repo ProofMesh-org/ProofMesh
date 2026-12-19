@@ -813,7 +813,7 @@ class Verifier(VerificationChecks):
     def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None,
                  l1_timeout=None, l2_timeout=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None, *,
                  tier=None, l1_sandbox=None, l1_image=None, l1_memory_limit=None, l2_memory_limit=None,
-                 l1_pids_limit=64, l1_cpus=2, l2_cpus=L2_CPUS,
+                 l1_pids_limit=256, l1_cpus=2, l2_cpus=L2_CPUS,
                  unsafe_host_l1=False, require_l1_sandbox=False, allow_unsafe_host_env=True, compile_lock_path=None):
         self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
         self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
@@ -859,7 +859,7 @@ class Verifier(VerificationChecks):
                                 else os.getenv("PROOFMESH_L2_MEMORY_LIMIT", L2_MEMORY_LIMIT))
         if not re.fullmatch(r"[0-9]+[gGmM]", self.l2_memory_limit) or not self.l2_memory_limit[:-1].strip("0"):
             raise ValueError("l2_memory_limit must be a positive size such as 12g or 4096m")
-        self.l1_pids_limit = configured_timeout(l1_pids_limit, "l1_pids_limit", 64)
+        self.l1_pids_limit = configured_timeout(l1_pids_limit, "l1_pids_limit", 256)
         self.l1_cpus = configured_timeout(l1_cpus, "l1_cpus", 2)
         self.l2_cpus = configured_timeout(l2_cpus, "l2_cpus", L2_CPUS)
         # PROOFMESH_UNSAFE_HOST_L1 stays available for direct single-operator construction such as a
