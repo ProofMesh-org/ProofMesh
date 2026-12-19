@@ -86,13 +86,18 @@ fn mask(text: &str, literals: bool) -> Result<String, BundleError> {
         } else if raw[i] == b'\''
             && !text[..i].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '\''))
         {
-            let value = rest[1..].strip_prefix('\\').unwrap_or(&rest[1..]);
-            let len = value.chars().next().ok_or(Shape)?.len_utf8();
-            if !value[len..].starts_with('\'') {
+            let mut literal = rest[1..].chars();
+            let payload = match literal.next() {
+                Some('\\') => literal.next(),
+                Some('\'') => None,
+                other => other,
+            };
+            if payload.is_some_and(|p| p != '\n') && literal.next() == Some('\'') {
+                i = text.len() - literal.as_str().len();
+            } else {
                 i += 1;
                 continue;
             }
-            i = text.len() - value.len() + len + 1;
         } else {
             i += rest.chars().next().unwrap().len_utf8();
             continue;
@@ -106,10 +111,22 @@ fn mask(text: &str, literals: bool) -> Result<String, BundleError> {
     String::from_utf8(out).map_err(|_| Shape)
 }
 fn theorem(body: &str, name: &str) -> bool {
-    body.lines().any(|line| {
-        line.strip_prefix("theorem ")
-            .and_then(|s| s.strip_prefix(name))
-            .is_some_and(|tail| tail.trim_start().starts_with(':'))
+    let prefix = format!("theorem {name}");
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        if let Some(rest) = body[offset..].strip_prefix(&prefix) {
+            if rest.trim_start().starts_with(':') {
+                return true;
+            }
+        }
+        offset += line.len();
+    }
+    false
+}
+fn contains_word(text: &str, word: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(pos, _)| {
+        !text[..pos].ends_with(is_word) && !text[pos + word.len()..].starts_with(is_word)
     })
 }
 fn nested_namespace(body: &str) -> bool {
@@ -205,7 +222,7 @@ pub fn submission_sources(
         let (commands, tail) = commands.split_once(&closing).ok_or(Shape)?;
         if !theorem(commands, "goal")
             || nested_namespace(commands)
-            || commands.contains("proofMeshRootFrozenContract")
+            || contains_word(commands, "proofMeshRootFrozenContract")
         {
             return Err(Shape);
         }
