@@ -18,8 +18,9 @@ use crate::verifier::{
     health::{aggregate_pool_metrics, compute_worker_health_status, is_worker_dispatch_healthy},
     validation::{
         effective_worker_kinds, eligible_memory_tiers, validate_capabilities, validate_capacity,
-        validate_claim_filters, validate_cooldown_params, validate_lease_ttl,
-        validate_worker_identity, validate_worker_version, worker_update_available,
+        validate_claim_filters, validate_cooldown_params, validate_heartbeat_capabilities,
+        validate_lease_ttl, validate_worker_identity, validate_worker_version,
+        worker_update_available,
     },
 };
 use pm_data::{
@@ -174,7 +175,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             &input.memory_tier,
             input.available_memory_bytes,
         )?;
-        let caps = validate_capabilities(&input.capabilities_json)?;
+        let caps = validate_heartbeat_capabilities(&input.capabilities_json)?;
         let sanitized_hardware = caps
             .hardware
             .as_ref()

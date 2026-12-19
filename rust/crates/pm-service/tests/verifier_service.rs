@@ -5,7 +5,7 @@ use pm_data::{
     DataError, MockVerifierRepo, VerifierWorkerRepository,
 };
 use pm_domain::*;
-use pm_service::VerifierService;
+use pm_service::{verifier::validation::MAX_CAPABILITIES_BYTES, VerifierService};
 
 fn trusted_caller(member: &str) -> WorkerCaller {
     WorkerCaller {
@@ -451,6 +451,96 @@ async fn heartbeat_validates_roles_protocol_version_and_sanitizes_capabilities()
             .await,
         Err(DomainError::BadRequest(_))
     ));
+}
+
+#[tokio::test]
+async fn heartbeat_drops_unknown_capabilities_and_rejects_oversized_payload() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 1_000.0;
+    let caller = trusted_caller("alice");
+
+    let req = heartbeat_req(
+        "w-bounded",
+        "2.14.0",
+        r#"{"protocol_version":2,"kinds":["L1"],"unknown_blob":{"nested":["drop"]}}"#,
+    );
+    svc.record_heartbeat(&caller, &req, now)
+        .await
+        .expect("valid heartbeat");
+    let stored = repo.get_worker("w-bounded", now).await.unwrap().unwrap();
+    let caps: serde_json::Value = serde_json::from_str(&stored.capabilities_json).unwrap();
+    assert_eq!(caps["protocol_version"].as_u64(), Some(2));
+    assert!(caps.get("unknown_blob").is_none());
+
+    let oversized = format!(
+        r#"{{"protocol_version":2,"unknown_blob":"{}"}}"#,
+        "x".repeat(MAX_CAPABILITIES_BYTES)
+    );
+    let req = heartbeat_req("w-oversized", "2.14.0", &oversized);
+    assert!(matches!(
+        svc.record_heartbeat(&caller, &req, now).await,
+        Err(DomainError::BadRequest(message)) if message.contains("exceeds")
+    ));
+    assert!(repo.get_worker("w-oversized", now).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn heartbeat_rejects_oversized_known_fields_and_nested_objects() {
+    use serde_json::json;
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 1_000.0;
+    let caller = trusted_caller("alice");
+
+    // A draft verifier used to fit a ~6 MiB string in a known field below the
+    // heartbeat byte cap; the field itself must now be bounded before storage
+    // and before any self-check challenge echoes it back.
+    let oversized_toolchain = format!(
+        r#"{{"protocol_version":2,"toolchain":"{}"}}"#,
+        "a".repeat(6 * 1024 * 1024)
+    );
+    assert!(matches!(
+        svc.record_heartbeat(
+            &caller,
+            &heartbeat_req("w-big-toolchain", "2.14.0", &oversized_toolchain),
+            now,
+        )
+        .await,
+        Err(DomainError::BadRequest(message)) if message.contains("toolchain")
+    ));
+    assert!(repo
+        .get_worker("w-big-toolchain", now)
+        .await
+        .unwrap()
+        .is_none());
+
+    let invalid_caps = [
+        json!({"protocol_version": 2, "memory_pressure": {"paused": false, "unknown": "x"}}),
+        json!({"protocol_version": 2, "memory_pressure": {"paused": false, "available_bytes": -1}}),
+        json!({"protocol_version": 2, "overlay_profiles": {"OTHER": "x"}}),
+        json!({
+            "protocol_version": 2,
+            "cached_overlays": vec![format!("A@{}", "a".repeat(64)); 257]
+        }),
+        json!({"protocol_version": 2, "mathlib_rev": "a".repeat(257)}),
+    ];
+    for (index, caps) in invalid_caps.into_iter().enumerate() {
+        let worker = format!("w-invalid-caps-{index}");
+        assert!(
+            matches!(
+                svc.record_heartbeat(
+                    &caller,
+                    &heartbeat_req(&worker, "2.14.0", &caps.to_string()),
+                    now,
+                )
+                .await,
+                Err(DomainError::BadRequest(_))
+            ),
+            "capability fixture {index} must be rejected"
+        );
+        assert!(repo.get_worker(&worker, now).await.unwrap().is_none());
+    }
 }
 
 #[tokio::test]
