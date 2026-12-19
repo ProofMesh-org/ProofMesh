@@ -1,3 +1,5 @@
+use pm_router::TrafficMode;
+
 use super::*;
 
 #[test]

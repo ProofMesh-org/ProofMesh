@@ -122,8 +122,8 @@ pub(crate) fn json_response(payload: &Value) -> Response {
     json_bytes(body)
 }
 
-fn json_bytes(body: Vec<u8>) -> Response {
-    let mut response = Response::new(Body::from(body));
+fn json_bytes(body: impl Into<Body>) -> Response {
+    let mut response = Response::new(body.into());
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -138,10 +138,18 @@ fn json_bytes(body: Vec<u8>) -> Response {
 /// Serializes `payload` with a validator and answers `304` on a matching
 /// `If-None-Match`, mirroring `reply_snapshot` in the Python Host.
 pub(crate) fn conditional_response(payload: &Value, etag: &str, headers: &HeaderMap) -> Response {
+    conditional_body(etag, headers, || json_response(payload))
+}
+
+fn conditional_body(
+    etag: &str,
+    headers: &HeaderMap,
+    render: impl FnOnce() -> Response,
+) -> Response {
     if etag_matches_headers(headers, etag) {
         return not_modified(etag);
     }
-    let mut response = json_response(payload);
+    let mut response = render();
     if response.status().is_success() {
         insert_validator_headers(&mut response, etag);
     }

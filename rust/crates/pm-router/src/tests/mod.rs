@@ -109,7 +109,7 @@ impl ReadService for StubService {
         _host_started_at: Option<f64>,
         _online_window_seconds: f64,
         sections: pm_service::live::LiveSections,
-    ) -> Result<LiveSnapshot, DomainError> {
+    ) -> Result<LiveResponse, DomainError> {
         if let Some(error) = &self.live_error {
             return Err(error.clone());
         }
@@ -117,7 +117,8 @@ impl ReadService for StubService {
             return Ok(LiveSnapshot {
                 etag: weak_etag(b"badge"),
                 payload: json!({"online":{"total_nodes":0,"window_seconds":300}}),
-            });
+            }
+            .into());
         }
         let payload = json!({
             "runtime": {"service": SERVICE_NAME},
@@ -133,7 +134,8 @@ impl ReadService for StubService {
         Ok(LiveSnapshot {
             etag: weak_etag(b"live-fixture"),
             payload,
-        })
+        }
+        .into())
     }
 
     async fn leaderboard(

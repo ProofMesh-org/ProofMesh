@@ -3,14 +3,14 @@
 //! Credentials are checked before the query string so anonymous callers get
 //! `401` even with a malformed query, matching the Python Host's ordering.
 
+use crate::LiveResponse;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use pm_service::auth::ReadRoute;
-use pm_service::live::LiveSnapshot;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
-use crate::routes::{conditional_response, json_response};
+use crate::routes::{conditional_body, json_bytes, json_response};
 use crate::traffic::Query;
 use crate::AppState;
 
@@ -190,6 +190,9 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     }
 }
 
-fn snapshot_response(snapshot: &LiveSnapshot, headers: &axum::http::HeaderMap) -> Response {
-    conditional_response(&snapshot.payload, &snapshot.etag, headers)
+fn snapshot_response(snapshot: &LiveResponse, headers: &axum::http::HeaderMap) -> Response {
+    conditional_body(&snapshot.etag, headers, || match snapshot.json_bytes() {
+        Ok(bytes) => json_bytes(bytes),
+        Err(error) => ApiError::from(error).into_response(),
+    })
 }
