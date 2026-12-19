@@ -452,6 +452,12 @@ fn proxy_config(upstream: String, routes: BTreeSet<RouteGroup>) -> HostConfig {
 fn native_decomposition_requires_the_worker_runner() {
     use pm_service::mcp::catalog::McpToolRoute;
     let mut host = unwired_config();
+    host.background_tasks = true;
+    assert!(!host.runs_native_verification());
+    host.database_url = Some("postgresql:///proofmesh".into());
+    host.mcp_fallback_all = true;
+    assert!(!host.runs_native_verification());
+    host.mcp_fallback_all = false;
     for (background, upstream, expected) in [
         (false, None, McpToolRoute::FallbackPython),
         (true, None, McpToolRoute::NativeRust),

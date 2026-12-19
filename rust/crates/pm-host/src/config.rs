@@ -143,7 +143,10 @@ pub struct HostConfig {
 
 impl HostConfig {
     pub fn runs_native_verification(&self) -> bool {
-        self.background_tasks && (self.fallback_upstream.is_none() || self.native_verification)
+        self.database_url.is_some()
+            && self.background_tasks
+            && !self.mcp_fallback_all
+            && (self.fallback_upstream.is_none() || self.native_verification)
     }
 
     /// Reads the configuration from the process environment.
