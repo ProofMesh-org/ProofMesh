@@ -1,3 +1,5 @@
+> 历史记录。双 Host 对拍程序已于 #880 清理，旧命令仅适用于 v3.3.0。当前单机压测使用 pm-bench 的 read_load。
+
 # #317 Phase 1 读热面切流验收 runbook（Go/No-Go 门禁）
 
 本 runbook 是 #317（Phase 1 闭环验收）的操作面：灰度切流前把 Python Host 与 Rust Host

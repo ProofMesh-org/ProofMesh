@@ -102,6 +102,9 @@ const CRATES: &[&str] = &[
 ];
 
 fn runtime_file(path: &str) -> bool {
+    if path.contains("/tests/") || path.ends_with("/tests.rs") {
+        return false;
+    }
     if matches!(
         path,
         "deploy/Dockerfile.verifier" | "deploy/verifier/Dockerfile"

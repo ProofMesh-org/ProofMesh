@@ -1,14 +1,9 @@
-//! Black-box read-path load & parity tooling for the phase-one hot routes (#317).
+//! Black-box read-path load tooling for the phase-one hot routes (#317).
 //!
 //! The crate only speaks HTTP to a running ProofMesh Host: it links no internal
 //! layer and no database driver. `read_load` drives concurrent GETs against the
-//! six phase-one read routes and reports qps / p50 / p95 / p99 per route; the
-//! parity harness (next slice) reuses the route table and response-shape checks
-//! pinned by the `check-host-contract` tool (#326).
-//!
+//! six phase-one read routes and reports qps / p50 / p95 / p99 per route.
 //! @author 署名：406464 — 大肥鱼 @ DeepSeek Harness
-
-pub mod parity;
 
 /// One phase-one read route as pinned by the #326 contract suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

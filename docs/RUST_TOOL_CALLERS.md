@@ -103,7 +103,7 @@ Six of the 24 test modules appear in the first table. Four directly load a scrip
 | DB load benchmark prepares a schema the same way | [`pm_db_load`](../rust/crates/pm-data/src/bin/pm_db_load.rs#L84) and the [queue benchmark test](../rust/crates/pm-data/tests/pg_queue_integration.rs#L1417) reach [`bootstrap_canonical_schema`](../rust/crates/pm-data/src/bench.rs#L151). |
 | Optional executor comparisons | [`guard.rs`](../rust/crates/pm-executor/tests/guard.rs#L26) uses `PM_GUARD_REFERENCE_PYTHON` when set. [`baseline.rs`](../rust/crates/pm-executor/tests/baseline.rs#L149) and [`lean_parity.rs`](../rust/crates/pm-executor/tests/lean_parity.rs#L12) require real Lean/Lake and the Python verifier and are ignored by default. |
 
-[`parity_run`](../rust/crates/pm-bench/src/bin/parity_run.rs#L118) compares already running Hosts over HTTP. It launches no interpreter. The [old parity harness](317-acceptance-report.md#L12) and [earlier matrix measurement](compat-matrix.md#L39) describe historical scripts.
+The retired cross-Host comparison tool is archived in v3.3.0. Use pm-bench read_load for single-Host load measurements.
 
 ## Recheck from the repository root
 

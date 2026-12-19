@@ -1,0 +1,49 @@
+# #880 tracks each oversized file and mock below. Remove its entry when split.
+# #881 requires RFC review for any expansion. Topic counts cover existing catalog metadata.
+
+[members]
+"tools/pm-tools" = 1
+"crates/pm-domain" = 1
+"crates/pm-worker" = 1
+"crates/pm-executor" = 1
+"crates/pm-data" = 1
+"crates/pm-service" = 1
+"crates/pm-router" = 1
+"crates/pm-host" = 1
+"crates/pm-bench" = 1
+"tools/pm-schema-bundle" = 1
+"tools/pm-sqlite-import" = 1
+
+[lines]
+"crates/pm-data/src/mock/account.rs" = 1562
+"crates/pm-data/src/mock/nodes.rs" = 1914
+"crates/pm-data/src/repo/nodes/claim.rs" = 1251
+"crates/pm-data/src/repo/nodes/verification.rs" = 1227
+"crates/pm-data/src/repo/planner.rs" = 1103
+"crates/pm-data/src/repo/verifier_jobs.rs" = 1099
+"crates/pm-host/src/background.rs" = 1265
+"crates/pm-host/src/config.rs" = 1375
+"crates/pm-router/src/routes/verifiers.rs" = 1115
+"crates/pm-service/src/account/device.rs" = 1544
+"crates/pm-service/src/account/mod.rs" = 1638
+"crates/pm-service/src/dispatch.rs" = 1084
+"crates/pm-service/src/mcp/toolkit.rs" = 1986
+"crates/pm-service/src/phase_one_tests.rs" = 1178
+"crates/pm-service/src/verifier/mod.rs" = 1188
+"crates/pm-worker/src/inventory.rs" = 1069
+
+[mock]
+"crates/pm-data/src/mock/account.rs" = 1562
+"crates/pm-data/src/mock/mod.rs" = 632
+"crates/pm-data/src/mock/nodes.rs" = 1914
+"crates/pm-data/src/mock/patrol.rs" = 289
+"crates/pm-data/src/mock/planner.rs" = 592
+"crates/pm-data/src/mock/queue.rs" = 943
+"crates/pm-data/src/mock/verifier_workers.rs" = 702
+
+[topic]
+"crates/pm-router/src/routes/mcp.rs" = 1
+"crates/pm-service/src/mcp/knowledge.rs" = 2
+"crates/pm-service/src/mcp/tool_schema.rs" = 3
+"crates/pm-service/src/mcp/toolkit.rs" = 27
+"crates/pm-service/src/mcp/toolkit_ops.rs" = 3

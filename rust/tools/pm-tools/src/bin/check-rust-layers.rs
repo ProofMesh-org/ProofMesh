@@ -199,7 +199,119 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
             }
         }
     }
+    architecture(root, &mut errors)?;
     Ok(errors)
+}
+
+fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
+    let policy = root.join("architecture.toml");
+    let limits: Table = if policy.exists() {
+        toml::from_str(&fs::read_to_string(&policy).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{}: {e}", policy.display()))?
+    } else {
+        Table::new()
+    };
+    let cap = |key: &str, path: &str| {
+        limits
+            .get(key)
+            .and_then(|t| t.get(path))
+            .and_then(|n| n.as_integer())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    };
+    let topic = Regex::new(r"(?i)parity|vaughan|liouville|goldbach[_-]barrier|pm[_-](success[_-]miner|barrier[_-]ledger)").unwrap();
+    let workspace_path = root.join("Cargo.toml");
+    if !workspace_path.is_file() {
+        return Ok(());
+    }
+    let workspace: Table =
+        toml::from_str(&fs::read_to_string(workspace_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if let Some(members) = workspace
+        .get("workspace")
+        .and_then(|t| t.get("members"))
+        .and_then(|m| m.as_array())
+    {
+        for member in members.iter().filter_map(|m| m.as_str()) {
+            if topic.is_match(member)
+                || (limits.contains_key("members") && cap("members", member) == 0)
+            {
+                errors.push(format!(
+                    "unapproved workspace member {member} (architecture RFC required)"
+                ));
+            }
+        }
+    }
+    for base in ["crates", "tools"] {
+        let dir = root.join(base);
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let dir = entry.map_err(|e| e.to_string())?.path();
+            let src = dir.join("src");
+            if !src.is_dir() {
+                continue;
+            }
+            let core = base == "crates";
+            if core {
+                let manifest = dir.join("Cargo.toml");
+                if !manifest.is_file() {
+                    continue;
+                }
+                let table: Table =
+                    toml::from_str(&fs::read_to_string(&manifest).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
+                for dep in production_deps(&table) {
+                    let package = table
+                        .get("dependencies")
+                        .and_then(|t| t.get(dep))
+                        .and_then(|d| d.get("package"))
+                        .and_then(|p| p.as_str())
+                        .unwrap_or(dep);
+                    if topic.is_match(dep) || topic.is_match(package) {
+                        errors.push(format!(
+                            "{}: research dependency {package}",
+                            manifest.display()
+                        ));
+                    }
+                }
+            }
+            let mut files = Vec::new();
+            source_files(&src, &mut files).map_err(|e| e.to_string())?;
+            files.sort();
+            for file in files {
+                let path = file
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if path.contains("/tests/") || path.ends_with("/tests.rs") {
+                    continue;
+                }
+                let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+                let n = text.lines().count();
+                let limit = cap("lines", &path).max(1000);
+                if n > limit {
+                    errors.push(format!("{path}: {n} lines exceeds {limit} (#880)"));
+                }
+                if (path.contains("/mock/") || path.ends_with("/mock.rs")) && n > cap("mock", &path)
+                {
+                    errors.push(format!("{path}: new or expanded mock repository"));
+                }
+                if core {
+                    let count = text
+                        .lines()
+                        .map(|l| topic.find_iter(l.split("//").next().unwrap()).count())
+                        .sum::<usize>();
+                    if count > cap("topic", &path) || topic.is_match(&path) {
+                        errors.push(format!("{path}: research logic belongs in an external lab"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn self_test() -> Result<(), Box<dyn std::error::Error>> {
