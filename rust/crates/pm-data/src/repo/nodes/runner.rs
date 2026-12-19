@@ -59,7 +59,25 @@ pub(super) async fn obligation(
     let task_id: String = row.try_get("task_id")?;
     let allowed = strings(row.try_get("allowed_imports")?)?;
     let mut imports = strings(row.try_get("imports")?)?;
-    for module in extra {
+    let mut hypotheses = Vec::new();
+    let deps = strings(row.try_get("depends_on")?)?;
+    let mut inherited = Vec::new();
+    for id in deps.iter().chain(shared) {
+        let (statement, modules) = sqlx::query_as::<_, (String, String)>(
+            "SELECT statement,imports FROM nodes WHERE node_id=$1 AND task_id=$2 AND status<>'PRUNED'",
+        )
+        .bind(id)
+        .bind(&task_id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or_else(|| DataError::Conflict(format!("missing hypothesis {id}")))?;
+        inherited.extend(strings(&modules)?);
+        hypotheses.push((id.clone(), statement));
+    }
+    hypotheses.extend_from_slice(children);
+    // Hypotheses must typecheck in the same environment as the target.
+    // Apply the same allowlist and build pins to inherited and explicit imports.
+    for module in extra.iter().chain(&inherited) {
         if !imports.contains(module) {
             if !allowed.contains(module) {
                 return Err(DataError::Conflict(format!("import not allowed: {module}")));
@@ -109,20 +127,6 @@ pub(super) async fn obligation(
             "section\nnamespace ProofMesh.Shared\n{prelude}\nend ProofMesh.Shared\nend\n"
         ));
     }
-    let mut hypotheses = Vec::new();
-    let deps = strings(row.try_get("depends_on")?)?;
-    for id in deps.iter().chain(shared) {
-        let statement = sqlx::query_scalar::<_, String>(
-            "SELECT statement FROM nodes WHERE node_id=$1 AND task_id=$2 AND status<>'PRUNED'",
-        )
-        .bind(id)
-        .bind(&task_id)
-        .fetch_optional(&mut *db)
-        .await?
-        .ok_or_else(|| DataError::Conflict(format!("missing hypothesis {id}")))?;
-        hypotheses.push((id.clone(), statement));
-    }
-    hypotheses.extend_from_slice(children);
     if !node.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(DataError::Conflict("invalid Lean node identifier".into()));
     }

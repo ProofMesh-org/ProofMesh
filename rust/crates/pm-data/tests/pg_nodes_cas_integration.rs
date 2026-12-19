@@ -2861,6 +2861,20 @@ async fn enqueue_native_proof(
     .execute(pool.pool())
     .await
     .unwrap();
+    if node == "inherited" {
+        sqlx::query(
+            r#"INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('native','dep','VERIFIED','True','["Main","Mathlib","Main"]')"#,
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(r#"UPDATE nodes SET depends_on='["dep"]' WHERE node_id=$1"#)
+            .bind(node)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+    }
     let lease = repo
         .claim_node(&ClaimNodeRequest {
             node_id: node.into(),
@@ -3014,6 +3028,14 @@ async fn native_required_imports_route_by_name_and_exact_build() {
             vec![pin.as_str()],
         ),
         (
+            "inherited",
+            vec![],
+            "mixed",
+            vec!["none", "math", "build", "wrong"],
+            vec![pin.as_str(), "Mathlib"],
+            vec![pin.as_str()],
+        ),
+        (
             "strict",
             vec!["Mathlib.X"],
             "pinned_math",
@@ -3023,6 +3045,16 @@ async fn native_required_imports_route_by_name_and_exact_build() {
         ),
     ] {
         enqueue_native_proof(&pool, &repo, node, &imports).await;
+        if node == "inherited" {
+            let source: String =
+                sqlx::query_scalar("SELECT source FROM verification_jobs WHERE node_id=$1")
+                    .bind(node)
+                    .fetch_one(pool.pool())
+                    .await
+                    .unwrap();
+            assert!(source.starts_with("import Main\nimport Mathlib\nsection"));
+            assert!(source.contains("theorem goal (dep : (True))"));
+        }
         for id in misses {
             assert!(
                 repo.claim_verification_job(&claim(id))
