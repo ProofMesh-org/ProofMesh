@@ -101,7 +101,10 @@ pub(super) fn parse_failure_evidence(args: &Value) -> Result<FailureEvidence, Do
     };
     Ok(FailureEvidence {
         model_family,
-        strategy_fingerprint: get("strategy_fingerprint", MAX_FAILURE_STRATEGY_FINGERPRINT_CHARS)?,
+        strategy_fingerprint: get(
+            "strategy_fingerprint",
+            MAX_FAILURE_STRATEGY_FINGERPRINT_CHARS,
+        )?,
         tried_approach: get("tried_approach", MAX_FAILURE_TRIED_APPROACH_CHARS)?,
         lean_error_digest: get("lean_error_digest", MAX_FAILURE_LEAN_ERROR_DIGEST_CHARS)?,
         verifiable_fact: get("verifiable_fact", MAX_FAILURE_VERIFIABLE_FACT_CHARS)?,
