@@ -1,6 +1,6 @@
 //! Input bounds and sanitization for MCP claim attribution, checkpoint aliases,
 //! and failure evidence fields (#803, #805).
-use super::{clean_planner_text, optional_present_str, optional_str};
+use super::{clean_planner_text, optional_present_str, optional_str, required_str};
 use pm_domain::DomainError;
 use serde_json::Value;
 
@@ -126,6 +126,36 @@ pub(super) fn parse_failure_evidence(args: &Value) -> Result<FailureEvidence, Do
         verifiable_fact: get("verifiable_fact", MAX_FAILURE_VERIFIABLE_FACT_CHARS)?,
         recommended_action: get("recommended_action", MAX_FAILURE_RECOMMENDED_ACTION_CHARS)?,
     })
+}
+
+pub(super) fn post_note_fields(
+    args: &Value,
+) -> Result<(String, Option<String>, String), DomainError> {
+    let task_id = required_str(args, "task_id")?;
+    if task_id.len() > 512 {
+        return Err(DomainError::BadRequest("task_id exceeds 512 bytes".into()));
+    }
+    let node_id = optional_present_str(args, "node_id")?
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    if node_id.as_deref().is_some_and(|v| v.len() > 512) {
+        return Err(DomainError::BadRequest("node_id exceeds 512 bytes".into()));
+    }
+    // ARCHITECTURE.md: every note body is stripped of control and invisible
+    // characters, then bounded to 2048 UTF-8 bytes (#804).
+    let content = clean_planner_text(required_str(args, "content")?);
+    if content.trim().is_empty() {
+        return Err(DomainError::BadRequest(
+            "note content must be a non-empty string".into(),
+        ));
+    }
+    if content.len() > 2048 {
+        return Err(DomainError::BadRequest(
+            "note content exceeds 2048 bytes".into(),
+        ));
+    }
+    Ok((task_id.to_string(), node_id, content))
 }
 
 #[cfg(test)]

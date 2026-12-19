@@ -662,11 +662,7 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 ## 紧急关站与恢复
 
-在 Host 本机运行 `proofmesh maintenance on --db "$PROOFMESH_DATABASE_URL"`，其中 DSN 与
-`proofmesh serve --db` 指向同一个数据库。随后到达的 HTTP 请求（含 MCP、API 和健康检查）
-直接收到 HTTP 503 与 JSON 错误 `host_maintenance`。已进入处理流程的请求可继续完成。
-维护开关保存在 `host_maintenance` 表里，随数据库持久，重启后仍然生效。
-使用 `proofmesh maintenance status --db "$PROOFMESH_DATABASE_URL"` 检查状态，恢复时运行 `proofmesh maintenance off --db "$PROOFMESH_DATABASE_URL"`。
+管理员向 `POST /api/admin/maintenance` 提交 `{"enabled":true}` 开启紧急关站（请求头带管理员 Bearer 令牌）；随后到达的 HTTP 请求（含 MCP、API 和健康检查）直接收到 HTTP 503 与 JSON 错误 `host_maintenance`。已进入处理流程的请求可继续完成。维护开关保存在 `host_maintenance` 表里，随数据库持久，重启后仍然生效。Host 进程内缓存读取结果 2 秒；管理员经同一入口提交 `{"enabled":false}` 解除维护时立即生效，维护期间仅该入口保持可达。响应包含当前的 `enabled` 与 `updated_at`。
 成员客户端的 `proofmesh-mcp-stdio --url ...` 会把该状态返回为 JSON-RPC `-32012`，并在
 `error.data` 中保留 `host_maintenance`。
 

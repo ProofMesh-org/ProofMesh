@@ -41,6 +41,13 @@ impl<R: AccountAdminRepository> AdminControlService<R> {
             .map_err(DataError::into_domain)
     }
 
+    pub async fn maintenance_enabled(&self) -> Result<bool, DomainError> {
+        self.repo
+            .maintenance_enabled()
+            .await
+            .map_err(DataError::into_domain)
+    }
+
     pub async fn publish_notice(
         &self,
         input: PublishNoticeInput,

@@ -234,7 +234,8 @@ fn contract(name: &str, upstream: bool) -> Contract {
         "post_note" => (
             "Post a note to a task or node. Planner broadcasts require planner privileges.",
             &["task_id","content"], json!({
-                "task_id":nonempty(), "content":bounded(4096), "node_id":{"type":"string"},
+                "task_id":bounded(512), "content":bounded(2048),
+                "node_id":{"type":"string","maxLength":512},
                 "kind":{"type":"string","enum":NOTE_KINDS,"default":"proof_idea"},
             }),
         ),

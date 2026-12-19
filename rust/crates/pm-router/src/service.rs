@@ -591,6 +591,13 @@ pub trait AccountControlService: Send + Sync {
         enabled: bool,
         now: f64,
     ) -> Result<MaintenanceState, DomainError>;
+
+    /// Read-only probe of the emergency `host_maintenance` switch used by the
+    /// router gate. Unwired account services have no storage to be in
+    /// maintenance, so the default answers `false` (#806).
+    async fn maintenance_enabled(&self) -> Result<bool, DomainError> {
+        Ok(false)
+    }
 }
 
 /// Fail-closed default used when Phase 4 services are not wired.

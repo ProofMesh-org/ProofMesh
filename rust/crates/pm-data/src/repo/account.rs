@@ -35,6 +35,12 @@ pub trait AccountAdminRepository: Send + Sync {
     async fn set_maintenance(&self, enabled: bool, now: f64)
         -> Result<MaintenanceState, DataError>;
 
+    /// Read-only probe of the emergency `host_maintenance` switch (#806).
+    /// Defaults to off for lightweight repositories without maintenance state.
+    async fn maintenance_enabled(&self) -> Result<bool, DataError> {
+        Ok(false)
+    }
+
     // Prover instances (/api/me/agents/*)
     async fn prover_snapshot_raw(
         &self,
@@ -584,6 +590,14 @@ impl AccountAdminRepository for PgRepositories {
             enabled,
             updated_at: now,
         })
+    }
+
+    async fn maintenance_enabled(&self) -> Result<bool, DataError> {
+        let enabled: Option<i32> =
+            sqlx::query_scalar("SELECT enabled FROM host_maintenance WHERE singleton = 1")
+                .fetch_optional(self.pool.pool())
+                .await?;
+        Ok(enabled.unwrap_or(0) != 0)
     }
 
     async fn prover_snapshot_raw(

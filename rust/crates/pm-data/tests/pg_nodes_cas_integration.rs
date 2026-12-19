@@ -13,6 +13,10 @@
 mod bootstrap;
 #[path = "pg_nodes_cas_integration/member_quota.rs"]
 mod member_quota;
+#[path = "pg_nodes_cas_integration/native_glue.rs"]
+mod native_glue;
+#[path = "pg_nodes_cas_integration/native_verification.rs"]
+mod native_verification;
 use pm_data::{
     queue_channel_for_schema, DataError, McpReadRepository, NodeWriteRepository, PgPoolConfig,
     PgPoolHandle, PgQueueNotifier, PgRepositories, TaskRepository, VerifierQueueRepository,
@@ -2328,7 +2332,88 @@ async fn postgres_claims_follow_shared_edges() {
     result.unwrap();
 }
 
-#[path = "pg_nodes_cas_integration/native_glue.rs"]
-mod native_glue;
-#[path = "pg_nodes_cas_integration/native_verification.rs"]
-mod native_verification;
+/// #804: `post_note` enforces the per-task 500-note cap and node/task
+/// ownership in the same write transaction (PG16 regression).
+#[tokio::test]
+async fn postgres_post_note_quota_and_node_ownership() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!(
+        "pm_note804_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .expect("connect test schema");
+    let repo = PgRepositories::new(pool.clone());
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, priority) \
+         VALUES ('nt1','Nt.Task','True','[]','lean',10),('nt2','Nt.Task2','True','[]','lean',10)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed tasks");
+    sqlx::query(
+        "INSERT INTO nodes(task_id, node_id, status, statement, imports) \
+         VALUES ('nt1','nn1','OPEN','True','[]'),('nt2','nn2','OPEN','True','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed nodes");
+
+    let req = |node: Option<&str>, content: &str| PostNoteRequest {
+        task_id: "nt1".into(),
+        node_id: node.map(str::to_string),
+        author_member: "ada".into(),
+        author_role: "prover".into(),
+        kind: "proof_idea".into(),
+        authority: "member".into(),
+        content: content.into(),
+        now: 1_700_000_000.,
+    };
+
+    // A node_id owned by another task is rejected before any insert.
+    let cross = repo.post_note(&req(Some("nn2"), "cross")).await;
+    assert!(matches!(cross, Err(DataError::NotFound(_))), "{cross:?}");
+
+    // At the cap boundary the next note is rejected and the row count stays 500.
+    sqlx::query(
+        "INSERT INTO task_notes(task_id, node_id, author_member, author_role, kind, authority, content, created_at) \
+         SELECT 'nt1', NULL, 'ada', 'prover', 'proof_idea', 'member', 'n', 1 FROM generate_series(1, 500)",
+    )
+    .execute(pool.pool())
+    .await
+    .expect("seed 500 notes");
+    let over = repo.post_note(&req(Some("nn1"), "one too many")).await;
+    assert!(matches!(over, Err(DataError::Conflict(_))), "{over:?}");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM task_notes WHERE task_id='nt1'")
+        .fetch_one(pool.pool())
+        .await
+        .expect("count nt1 notes");
+    assert_eq!(count, 500);
+
+    // The cap is per task: a sibling task still accepts notes.
+    let mut sibling = req(None, "sibling");
+    sibling.task_id = "nt2".into();
+    repo.post_note(&sibling).await.expect("sibling note");
+    let sibling_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_notes WHERE task_id='nt2'")
+            .fetch_one(pool.pool())
+            .await
+            .expect("count nt2 notes");
+    assert_eq!(sibling_count, 1);
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(pool.pool())
+        .await
+        .expect("drop test schema");
+}

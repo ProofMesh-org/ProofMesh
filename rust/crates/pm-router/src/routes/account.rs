@@ -694,12 +694,20 @@ pub async fn admin_maintenance(State(state): State<AppState>, request: Request) 
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
+    // Hold the in-process admin lock across the database write and the cache
+    // update: two concurrent toggles can no longer interleave commit/cache
+    // order and leave the cache disagreeing with the persisted switch.
+    let _admin_guard = state.lock_maintenance_admin().await;
     match state
         .account_service()
         .set_maintenance(&auth, body.enabled, now)
         .await
     {
-        Ok(m) => ok_json(&m),
+        Ok(m) => {
+            // Make the new switch value visible to the gate immediately.
+            state.remember_maintenance(m.enabled);
+            ok_json(&m)
+        }
         Err(err) => ApiError::from(err).into_response(),
     }
 }

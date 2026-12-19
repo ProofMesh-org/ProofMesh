@@ -667,6 +667,10 @@ where
         require_admin_role(auth)?;
         self.admin.set_maintenance(enabled, now).await
     }
+
+    async fn maintenance_enabled(&self) -> Result<bool, DomainError> {
+        self.admin.maintenance_enabled().await
+    }
 }
 
 /// Verifies `schema_migrations` at startup against the embedded SQL bundle.

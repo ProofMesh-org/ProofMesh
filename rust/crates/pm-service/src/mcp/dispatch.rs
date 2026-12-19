@@ -790,13 +790,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 Ok(json!(outcome))
             }
             "post_note" => {
-                let task_id = required_str(args, "task_id")?;
-                let content = required_str(args, "content")?;
-                if content.len() > 4096 {
-                    return Err(
-                        DomainError::BadRequest("note content exceeds 4096 bytes".into()).into(),
-                    );
-                }
+                let (task_id, node_id, content) = bounds::post_note_fields(args)?;
                 let kind = optional_str(args, "kind").unwrap_or("proof_idea");
                 if !NOTE_KINDS.contains(&kind) {
                     return Err(DomainError::BadRequest("invalid note kind".into()).into());
@@ -825,13 +819,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let note = self
                     .repo
                     .post_note(&PostNoteRequest {
-                        task_id: task_id.to_string(),
-                        node_id: optional_str(args, "node_id").map(str::to_string),
+                        task_id,
+                        node_id,
                         author_member,
                         author_role,
                         kind: kind.to_string(),
                         authority: authority.to_string(),
-                        content: content.to_string(),
+                        content,
                         now,
                     })
                     .await

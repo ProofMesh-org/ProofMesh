@@ -766,12 +766,12 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             if ids.len() > 32 {
                 ids.sort_unstable();
                 let oldest = ids[ids.len() - 32];
+                let nid = &req.node_id;
+                let keep = |n: &str, id: i64| n != nid || id >= oldest;
                 state
                     .negative_cache_entries
-                    .retain(|row| row.node_id != req.node_id || row.id >= oldest);
-                state
-                    .failures
-                    .retain(|(id, row)| row.node_id != req.node_id || *id >= oldest);
+                    .retain(|r| keep(&r.node_id, r.id));
+                state.failures.retain(|(id, r)| keep(&r.node_id, *id));
             }
 
             let out = ReportFailureOutcome {
@@ -818,6 +818,17 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             if !state.tasks.contains_key(&req.task_id) {
                 return Err(DataError::NotFound(format!("task {}", req.task_id)));
             }
+            if let Some(id) = req.node_id.as_deref() {
+                let owner = state.nodes.get(id).map(|n| n.task_id.as_str());
+                if owner != Some(req.task_id.as_str()) {
+                    let msg = format!("node {id} does not belong to task {}", req.task_id);
+                    return Err(DataError::NotFound(msg));
+                }
+            }
+            let notes = &state.notes;
+            if notes.iter().filter(|n| n.task_id == req.task_id).count() >= 500 {
+                return Err(DataError::Conflict("task note limit reached (500)".into()));
+            }
             state.next_note_id += 1;
             let rec = TaskNoteRecord {
                 note_id: state.next_note_id,
@@ -836,25 +847,16 @@ impl NodeWriteRepository for MockNodeWriteRepo {
     }
 
     async fn list_notes(&self, query: &ListNotesQuery) -> Result<Vec<TaskNoteRecord>, DataError> {
+        let (wn, wk) = (query.node_id.as_deref(), query.kind.as_deref());
+        let cap = query.limit.clamp(1, 200) as usize;
         self.with_state(|state| {
-            Ok(state
-                .notes
-                .iter()
-                .filter(|n| {
-                    n.task_id == query.task_id
-                        && n.note_id > query.after_note_id
-                        && match query.node_id.as_deref() {
-                            Some(target) => n.node_id.as_deref() == Some(target),
-                            None => true,
-                        }
-                        && match query.kind.as_deref() {
-                            Some(kind) => n.kind == kind,
-                            None => true,
-                        }
-                })
-                .take(query.limit.clamp(1, 200) as usize)
-                .cloned()
-                .collect())
+            let iter = state.notes.iter().filter(|n| {
+                n.task_id == query.task_id
+                    && n.note_id > query.after_note_id
+                    && wn.is_none_or(|t| n.node_id.as_deref() == Some(t))
+                    && wk.is_none_or(|k| n.kind == k)
+            });
+            Ok(iter.take(cap).cloned().collect())
         })
     }
 

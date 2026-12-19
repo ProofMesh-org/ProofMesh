@@ -3995,3 +3995,180 @@ async fn save_checkpoint_checkpoint_aliases_are_bounded() {
     );
     assert_ne!(accepted["result"]["isError"], true, "{accepted}");
 }
+
+// #804: post_note cleans control/invisible characters, limits the body to the
+// documented 2048 UTF-8 bytes and 512-byte identifiers, rejects non-string
+// node_id, and the repo rejects a node_id that belongs to another task.
+#[tokio::test]
+async fn post_note_cleans_and_bounds_content_and_rejects_cross_task_node() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        for (tid, nid, seq) in [("t1", "n1", 1), ("t2", "n2", 2)] {
+            s.tasks.insert(
+                tid.into(),
+                MockProofTask {
+                    task_id: tid.into(),
+                    priority: 50,
+                    ..Default::default()
+                },
+            );
+            s.nodes.insert(
+                nid.into(),
+                MockProofNode {
+                    node_id: nid.into(),
+                    task_id: tid.into(),
+                    statement: "theorem goal : True := by sorry".into(),
+                    seq,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+    let post = |id: i64, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "post_note", "arguments": args
+        }})
+    };
+
+    // Control / invisible characters are stripped before the 2048-byte check.
+    let cleaned = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &post(
+                1,
+                json!({"task_id": "t1", "node_id": "n1", "content": "try\u{200B} omega\u{0007}"}),
+            ),
+            now + 10.0,
+        )
+        .await,
+    ));
+    assert_eq!(cleaned["content"], "try omega");
+
+    // Non-string node_id must be rejected as BadRequest instead of treated as None.
+    let non_string_node = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &post(
+                10,
+                json!({"task_id": "t1", "node_id": 123, "content": "hi"}),
+            ),
+            now + 15.0,
+        )
+        .await,
+    );
+    assert_eq!(
+        non_string_node["result"]["isError"], true,
+        "{non_string_node}"
+    );
+
+    // Exactly 2048 bytes is accepted; 2049 is rejected.
+    let ok = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &post(2, json!({"task_id": "t1", "content": "a".repeat(2048)})),
+            now + 20.0,
+        )
+        .await,
+    );
+    assert_ne!(ok["result"]["isError"], true, "{ok}");
+    let rejected = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &post(3, json!({"task_id": "t1", "content": "a".repeat(2049)})),
+            now + 30.0,
+        )
+        .await,
+    );
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+
+    // A node owned by another task is rejected in the repo.
+    let cross = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &post(
+                4,
+                json!({"task_id": "t1", "node_id": "n2", "content": "cross-task"}),
+            ),
+            now + 40.0,
+        )
+        .await,
+    );
+    assert_eq!(cross["result"]["isError"], true, "{cross}");
+
+    // Oversize identifiers are rejected before the repo call.
+    let long_id = "x".repeat(513);
+    let bad_task = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &post(5, json!({"task_id": long_id, "content": "hi"})),
+            now + 50.0,
+        )
+        .await,
+    );
+    assert_eq!(bad_task["result"]["isError"], true, "{bad_task}");
+    let bad_node = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &post(
+                6,
+                json!({"task_id": "t1", "node_id": long_id, "content": "hi"}),
+            ),
+            now + 60.0,
+        )
+        .await,
+    );
+    assert_eq!(bad_node["result"]["isError"], true, "{bad_node}");
+
+    // Only the two accepted notes landed on t1.
+    let listed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                "name": "list_notes", "arguments": {"task_id": "t1"}
+            }}),
+            now + 70.0,
+        )
+        .await,
+    ));
+    assert_eq!(listed["notes"].as_array().unwrap().len(), 2);
+}
+
+// #804: the per-task 500-note cap applies to the task only.
+#[tokio::test]
+async fn post_note_enforces_500_per_task_cap() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        for tid in ["t1", "t2"] {
+            s.tasks.insert(
+                tid.into(),
+                MockProofTask {
+                    task_id: tid.into(),
+                    priority: 50,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+    let request = |task: &str| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "post_note", "arguments": {"task_id": task, "content": "note"}
+        }})
+    };
+    for i in 0..500 {
+        let reply = unwrap_reply(svc.dispatch(&prover, &request("t1"), now + i as f64).await);
+        assert_ne!(reply["result"]["isError"], true, "note {i} must land");
+    }
+    let over = unwrap_reply(svc.dispatch(&prover, &request("t1"), now + 600.0).await);
+    assert_eq!(over["result"]["isError"], true, "{over}");
+    let sibling = unwrap_reply(svc.dispatch(&prover, &request("t2"), now + 601.0).await);
+    assert_ne!(
+        sibling["result"]["isError"], true,
+        "sibling task must stay open"
+    );
+}
