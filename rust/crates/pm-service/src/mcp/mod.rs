@@ -11,7 +11,10 @@ pub mod skeleton;
 mod tool_schema;
 pub use tool_schema::complete_research_catalog;
 pub mod toolkit;
+mod toolkit_annotate;
 pub mod toolkit_ops;
+mod toolkit_preconditions;
+mod toolkit_validate;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::live::tiers::{normalize_harness, normalize_model_id};

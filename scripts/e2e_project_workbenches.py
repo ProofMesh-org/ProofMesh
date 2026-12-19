@@ -424,11 +424,38 @@ def run_bench_725_process(bench_725: Path, pin: dict[str, Any]) -> bytes:
     return format_725_excerpt(raw_report, b725["excerpt_keys"])
 
 
+def run_bench_725_delivery_recovery_tests(bench_725: Path) -> None:
+    manifest_toml = bench_725 / "rust/Cargo.toml"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("PROOFMESH_")
+    }
+    subprocess.run(
+        [
+            "cargo",
+            "test",
+            "--locked",
+            "--manifest-path",
+            str(manifest_toml),
+            "-p",
+            "pm-parity-daemon",
+            "--test",
+            "delivery_recovery",
+        ],
+        env=env,
+        check=True,
+    )
+
+
 LEAN4_DRIVER_MAIN = r'''
-use bench_lean4::assembly::{assemblable_set, AssemblyNode};
-use bench_lean4::skeleton::expand_skeleton;
+use bench_lean4::planning::{
+    build_decomposition_draft, build_leaf_draft, check_draft_replay, check_receipt_work_version,
+    verify_source, DecompositionDraftInput, LeafDraftInput, ReplayOutcome, SourceDelivery,
+    SourceRef,
+};
 use std::env;
-use std::io::{self, Read};
+use std::fs;
 
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -447,62 +474,94 @@ fn esc(s: &str) -> String {
     out
 }
 
+fn req_env(key: &str) -> String {
+    env::var(key).unwrap_or_else(|_| panic!("missing env {key}"))
+}
+
 fn main() {
-    let prefix = env::args().nth(1).expect("skeleton prefix");
-    let mut src = String::new();
-    io::stdin().read_to_string(&mut src).expect("read skeleton");
-    let expanded = expand_skeleton(&src, "chore", &["Init".into()], &prefix)
-        .expect("expand_skeleton failed");
-    assert!(!expanded.glue.contains("sorry"), "glue still contains sorry");
+    let prefix = req_env("LEAN4_SKELETON_PREFIX");
+    let skeleton_source = fs::read_to_string(req_env("LEAN4_SKELETON_FILE"))
+        .expect("read skeleton file");
+    let source_content = fs::read_to_string(req_env("LEAN4_SOURCE_CONTENT_FILE"))
+        .expect("read source content file");
+    let delivery_id = req_env("LEAN4_SOURCE_DELIVERY_ID");
+    let expected_sha = req_env("LEAN4_SOURCE_SHA256");
 
-    let empty_deps: Vec<String> = Vec::new();
-    let mut nodes_open = vec![AssemblyNode {
-        node_id: "root",
-        parent_node_id: None,
-        depends_on: &empty_deps,
-        status: "DECOMPOSED",
-        shared_children: vec![],
-        has_assembly_body: true,
-    }];
-    for child in &expanded.children {
-        nodes_open.push(AssemblyNode {
-            node_id: &child.node_id,
-            parent_node_id: Some("root"),
-            depends_on: &empty_deps,
-            status: "OPEN",
-            shared_children: vec![],
-            has_assembly_body: true,
-        });
-    }
-    let open_ready = assemblable_set(&nodes_open);
-    assert!(open_ready.is_empty(), "root must not assemble while children are OPEN");
+    let source_delivery = SourceDelivery {
+        project_id: "alpha".into(),
+        work_id: "probe".into(),
+        delivery_id: delivery_id.clone(),
+        version: 1,
+        review_status: req_env("LEAN4_SOURCE_REVIEW_STATUS"),
+        verification_status: req_env("LEAN4_SOURCE_VERIFICATION_STATUS"),
+        evidence_level: req_env("LEAN4_SOURCE_EVIDENCE_LEVEL"),
+        content: source_content,
+        content_sha256: expected_sha.clone(),
+    };
+    let expected_ref = SourceRef {
+        project_id: "alpha".into(),
+        delivery_id,
+        version: 1,
+        expected_content_sha256: expected_sha,
+    };
 
-    let mut nodes_verified = vec![AssemblyNode {
-        node_id: "root",
-        parent_node_id: None,
-        depends_on: &empty_deps,
-        status: "DECOMPOSED",
-        shared_children: vec![],
-        has_assembly_body: true,
-    }];
-    for child in &expanded.children {
-        nodes_verified.push(AssemblyNode {
-            node_id: &child.node_id,
-            parent_node_id: Some("root"),
-            depends_on: &empty_deps,
-            status: "VERIFIED",
-            shared_children: vec![],
-            has_assembly_body: true,
-        });
-    }
-    let verified_ready = assemblable_set(&nodes_verified);
-    assert_eq!(
-        verified_ready.len(),
-        expanded.children.len() + 1,
-        "root must become assemblable once every child is VERIFIED"
+    let verified = verify_source(&source_delivery, &expected_ref)
+        .expect("verify_source failed on accepted live delivery");
+    assert_eq!(verified.evidence_level, "numerical");
+
+    // 1-byte tamper negative check inside Bench-Lean4 source verification.
+    let mut tampered = source_delivery.clone();
+    tampered.content.push(' ');
+    assert!(
+        verify_source(&tampered, &expected_ref).is_err(),
+        "tampered source content must fail verify_source"
     );
 
-    let children_json: Vec<String> = expanded
+    let draft = build_decomposition_draft(&DecompositionDraftInput {
+        project_id: "alpha".into(),
+        work_id: "theorem".into(),
+        work_version: 1,
+        lease_epoch: 1,
+        request_id: "p0e-lean4-draft-1".into(),
+        prefix,
+        difficulty: "chore".into(),
+        imports: vec!["Init".into()],
+        skeleton_source,
+        source: Some(verified.clone()),
+    })
+    .expect("build_decomposition_draft failed");
+    assert_eq!(draft.kind, "decomposition");
+    assert_eq!(draft.evidence_level, "planning_draft");
+    assert_eq!(draft.verification_status, "unverified");
+    assert!(draft.content.ends_with('\n'));
+    assert_eq!(
+        check_draft_replay(&draft, &draft).expect("replay check"),
+        ReplayOutcome::IdenticalReplay
+    );
+
+    check_receipt_work_version(1, 1).expect("matching work_version passes");
+    assert!(
+        check_receipt_work_version(1, 2).is_err(),
+        "stale work_version must be rejected"
+    );
+
+    let leaf = build_leaf_draft(&LeafDraftInput {
+        project_id: "alpha".into(),
+        work_id: "theorem".into(),
+        work_version: 1,
+        lease_epoch: 1,
+        request_id: "p0e-lean4-leaf-1".into(),
+        frozen_statement: "theorem sample_gap_1 : (1000 : Nat) % 2 = 0".into(),
+        imports: vec!["Init".into()],
+        proof_body: "by decide".into(),
+        source: Some(verified),
+    })
+    .expect("build_leaf_draft failed");
+    assert_eq!(leaf.kind, "leaf_proof");
+    assert_eq!(leaf.evidence_level, "candidate_proof");
+    assert_eq!(leaf.verification_status, "unverified");
+
+    let children_json: Vec<String> = draft
         .children
         .iter()
         .map(|c| {
@@ -514,18 +573,27 @@ fn main() {
             )
         })
         .collect();
-    let ready_json: Vec<String> = verified_ready.iter().map(|id| esc(id)).collect();
     println!(
-        "{{\"assemblable_when_open\":[],\"assemblable_when_verified\":[{}],\"children\":[{}],\"glue\":{}}}",
-        ready_json.join(","),
+        "{{\"children\":[{}],\"config_sha256\":{},\"content\":{},\"content_sha256\":{},\"evidence_level\":{},\"input_fingerprint\":{},\"leaf_draft_sha256\":{},\"verification_status\":{}}}",
         children_json.join(","),
-        esc(&expanded.glue)
+        esc(&draft.config_sha256),
+        esc(&draft.content),
+        esc(&draft.content_sha256),
+        esc(draft.evidence_level),
+        esc(&draft.input_fingerprint),
+        esc(&leaf.content_sha256),
+        esc(draft.verification_status),
     );
 }
 '''
 
 
-def run_bench_lean4_process(bench_lean4: Path, pin: dict[str, Any]) -> dict[str, Any]:
+def run_bench_lean4_process(
+    bench_lean4: Path,
+    pin: dict[str, Any],
+    fetched_source: dict[str, Any],
+    source_delivery_id: str,
+) -> dict[str, Any]:
     lean_cfg = pin["bench_lean4"]
     env = {
         k: v
@@ -539,7 +607,7 @@ def run_bench_lean4_process(bench_lean4: Path, pin: dict[str, Any]) -> dict[str,
         (drv / "Cargo.toml").write_text(
             (
                 "[package]\n"
-                'name = "lean4-p0a-driver"\n'
+                'name = "lean4-p0e-driver"\n'
                 'version = "0.1.0"\n'
                 'edition = "2021"\n\n'
                 "[dependencies]\n"
@@ -548,6 +616,22 @@ def run_bench_lean4_process(bench_lean4: Path, pin: dict[str, Any]) -> dict[str,
             encoding="utf-8",
         )
         (drv / "src/main.rs").write_text(LEAN4_DRIVER_MAIN, encoding="utf-8")
+        skeleton_file = drv / "skeleton.lean"
+        skeleton_file.write_text(lean_cfg["skeleton_source"], encoding="utf-8")
+        source_file = drv / "source.json"
+        source_file.write_text(fetched_source["content"], encoding="utf-8")
+        env.update(
+            {
+                "LEAN4_SKELETON_PREFIX": lean_cfg["skeleton_prefix"],
+                "LEAN4_SKELETON_FILE": str(skeleton_file),
+                "LEAN4_SOURCE_CONTENT_FILE": str(source_file),
+                "LEAN4_SOURCE_DELIVERY_ID": source_delivery_id,
+                "LEAN4_SOURCE_SHA256": fetched_source["content_sha256"],
+                "LEAN4_SOURCE_REVIEW_STATUS": fetched_source["review_status"],
+                "LEAN4_SOURCE_VERIFICATION_STATUS": fetched_source["verification_status"],
+                "LEAN4_SOURCE_EVIDENCE_LEVEL": fetched_source["evidence_level"],
+            }
+        )
         out = subprocess.check_output(
             [
                 "cargo",
@@ -556,14 +640,180 @@ def run_bench_lean4_process(bench_lean4: Path, pin: dict[str, Any]) -> dict[str,
                 "--offline",
                 "--manifest-path",
                 str(drv / "Cargo.toml"),
-                "--",
-                lean_cfg["skeleton_prefix"],
             ],
-            input=lean_cfg["skeleton_source"],
             env=env,
             text=True,
         )
     return json.loads(out)
+
+
+def run_verifier_offline_checks(
+    verifier_dir: Path,
+    pin: dict[str, Any],
+    live_envelopes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("PROOFMESH_")
+    }
+    manifest = verifier_dir / "Cargo.toml"
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "-q",
+            "--locked",
+            "--manifest-path",
+            str(manifest),
+            "--bin",
+            "pm-verifier-contract",
+        ],
+        env=env,
+        check=True,
+    )
+    bin_path = verifier_dir / "target/debug/pm-verifier-contract"
+    if not bin_path.is_file():
+        bin_path = verifier_dir / "target/debug/pm-verifier-contract.exe"
+    if not bin_path.is_file():
+        raise FileNotFoundError(f"pm-verifier-contract binary not found under {verifier_dir}")
+
+    vcfg = pin["verifier"]
+    for key in ("example_725", "example_lean4"):
+        raw = (verifier_dir / vcfg[key]).read_text(encoding="utf-8")
+        out = subprocess.check_output([str(bin_path)], input=raw, env=env, text=True)
+        parsed = json.loads(out)
+        if parsed.get("execution") != "not_run" or parsed.get("verdict") is not None:
+            raise CrossRepoMismatchError(
+                f"verifier/preview/{key}",
+                f"offline preview returned unexpected payload: {parsed!r}",
+            )
+
+    settled_requests: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="pm-verifier-e2e-") as tmpdir:
+        state_dir = Path(tmpdir)
+        clock = 100
+        for envelope in live_envelopes:
+            req_id = envelope["request_id"]
+            cap = envelope["capability"]
+            enq = json.loads(
+                subprocess.check_output(
+                    [str(bin_path), "enqueue", "--state-dir", str(state_dir)],
+                    input=json.dumps(envelope),
+                    env=env,
+                    text=True,
+                )
+            )
+            assert enq["status"] == "enqueued" and enq["request_id"] == req_id
+
+            claimed = json.loads(
+                subprocess.check_output(
+                    [
+                        str(bin_path),
+                        "claim",
+                        "--state-dir",
+                        str(state_dir),
+                        "--worker",
+                        "e2e-offline-worker",
+                        "--now",
+                        str(clock),
+                        "--ttl",
+                        "30",
+                        "--capability",
+                        cap,
+                    ],
+                    env=env,
+                    text=True,
+                )
+            )
+            assert claimed["status"] == "claimed"
+            lease = claimed["lease"]
+            assert len(lease["lease_id"]) == 22 and lease["lease_id"].startswith("lease-")
+
+            clock += 5
+            renewed = json.loads(
+                subprocess.check_output(
+                    [
+                        str(bin_path),
+                        "renew",
+                        "--state-dir",
+                        str(state_dir),
+                        "--request-id",
+                        req_id,
+                        "--lease-id",
+                        lease["lease_id"],
+                        "--worker",
+                        "e2e-offline-worker",
+                        "--now",
+                        str(clock),
+                        "--ttl",
+                        "30",
+                    ],
+                    env=env,
+                    text=True,
+                )
+            )
+            assert renewed["status"] == "renewed"
+
+            # Offline mode must reject forged passed receipts and never persist trusted_executor.
+            clock += 5
+            forged_pass = {
+                **envelope,
+                "lease_id": lease["lease_id"],
+                "worker_id": "e2e-offline-worker",
+                "epoch": lease["epoch"],
+                "attempt": lease["attempt"],
+                "outcome": "passed",
+                "trusted": True,
+            }
+            denied = subprocess.run(
+                [str(bin_path), "complete", "--state-dir", str(state_dir), "--now", str(clock)],
+                input=json.dumps(forged_pass),
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            if denied.returncode == 0:
+                raise CrossRepoMismatchError(
+                    f"verifier/offline-reject/{req_id}",
+                    "offline verifier accepted a forged passed verdict",
+                )
+            queue_text = (state_dir / "queue.json").read_text(encoding="utf-8")
+            if "trusted_executor" in queue_text:
+                raise CrossRepoMismatchError(
+                    f"verifier/trust-leak/{req_id}",
+                    "trusted_executor leaked into queue.json",
+                )
+
+            clock += 1
+            not_run_receipt = {
+                **envelope,
+                "lease_id": lease["lease_id"],
+                "worker_id": "e2e-offline-worker",
+                "epoch": lease["epoch"],
+                "attempt": lease["attempt"],
+                "outcome": "not_run",
+                "trusted": False,
+            }
+            done = json.loads(
+                subprocess.check_output(
+                    [str(bin_path), "complete", "--state-dir", str(state_dir), "--now", str(clock)],
+                    input=json.dumps(not_run_receipt),
+                    env=env,
+                    text=True,
+                )
+            )
+            assert done["status"] == "completed"
+            assert done["receipt"]["outcome"] == "not_run"
+            assert done["receipt"]["content_sha256"] == envelope["content_sha256"]
+            settled_requests.append(req_id)
+            clock += 10
+
+    return {
+        "offline_examples_verified": True,
+        "forged_passed_rejected_offline": True,
+        "settled_not_run_requests": settled_requests,
+    }
 
 
 def verify_git_pin(repo_dir: Path, expected_commit: str, label: str, allow_unpinned: bool) -> str:
@@ -591,6 +841,13 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
     # Step 1: Verify pinned commits & byte-exact manifests.
     pin_725_sha = verify_git_pin(bench_725, b725["commit"], "bench-725", args.allow_unpinned)
     pin_lean_sha = verify_git_pin(bench_lean4, blean["commit"], "bench-lean4", args.allow_unpinned)
+    pin_verifier_sha: str | None = None
+    verifier_dir: Path | None = None
+    if args.verifier:
+        verifier_dir = Path(args.verifier).resolve()
+        pin_verifier_sha = verify_git_pin(
+            verifier_dir, pin["verifier"]["commit"], "verifier", args.allow_unpinned
+        )
 
     manifest_725_bytes = (bench_725 / b725["manifest_path"]).read_bytes()
     manifest_lean_bytes = (bench_lean4 / blean["manifest_path"]).read_bytes()
@@ -612,8 +869,9 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
     )
     print("[1/8] Pinned commits & bench.json manifests verified.", flush=True)
 
-    # Step 2: Run Bench-725 as an isolated process before touching PM.
+    # Step 2: Run Bench-725 as an isolated process (+ P0-B delivery/recovery suite) before touching PM.
     report_725_bytes = run_bench_725_process(bench_725, pin)
+    run_bench_725_delivery_recovery_tests(bench_725)
     report_725 = verify_report_excerpt(
         actual_bytes=report_725_bytes,
         expected_fixture_bytes=(ROOT / b725["pm_report_fixture"]).read_bytes(),
@@ -846,24 +1104,17 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert fetched_source["verification_status"] == "unverified"
         assert sha256_bytes(fetched_source["content"].encode("utf-8")) == b725["expected"]["content_sha256"]
 
-        lean4_plan = run_bench_lean4_process(bench_lean4, pin)
+        lean4_plan = run_bench_lean4_process(bench_lean4, pin, fetched_source, probe_delivery_id)
         child_ids = [c["node_id"] for c in lean4_plan["children"]]
         if child_ids != blean["expected_children"]:
             raise CrossRepoMismatchError(
                 "lean4/expand_skeleton",
                 f"expected children {blean['expected_children']}, got {child_ids}",
             )
-        draft_payload = {
-            "source_delivery_sha256": fetched_source["content_sha256"],
-            "source_evidence_level": fetched_source["evidence_level"],
-            "children": lean4_plan["children"],
-            "glue": lean4_plan["glue"],
-            "assemblable_when_open": lean4_plan["assemblable_when_open"],
-            "assemblable_when_verified": lean4_plan["assemblable_when_verified"],
-        }
-        draft_text = json.dumps(draft_payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
-        draft_sha = sha256_bytes(draft_text.encode("utf-8"))
-        draft_config_sha = sha256_bytes(blean["skeleton_source"].encode("utf-8"))
+        draft_text = lean4_plan["content"]
+        draft_sha = lean4_plan["content_sha256"]
+        assert sha256_bytes(draft_text.encode("utf-8")) == draft_sha
+        draft_config_sha = lean4_plan["config_sha256"]
 
         claim_theorem = http_call(
             base,
@@ -878,11 +1129,11 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         submit_draft_body = {
             "work_version": 1,
             "lease_epoch": 1,
-            "request_id": "p0a-lean4-draft-1",
+            "request_id": "p0e-lean4-draft-1",
             "kind": "decomposition",
-            "input_fingerprint": f"sha256:{fetched_source['content_sha256']}",
+            "input_fingerprint": lean4_plan["input_fingerprint"],
             "config_sha256": draft_config_sha,
-            "evidence_level": "planning_draft",
+            "evidence_level": lean4_plan["evidence_level"],
             "content": draft_text,
         }
         draft_receipt = concurrent_post(
@@ -942,7 +1193,38 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert not fallback_hits, f"project requests leaked to fallback after restore: {fallback_hits}"
 
     tamper_results = run_tamper_negative_checks(pin, manifest_725_bytes, report_725_bytes)
-    print("[8/8] Route rollback/restore & 1-byte tamper negative checks passed.", flush=True)
+    verifier_summary: dict[str, Any] | None = None
+    if verifier_dir is not None:
+        live_envelopes = [
+            {
+                "schema_version": 1,
+                "request_id": "e2e-verify-725-1",
+                "project_id": "alpha",
+                "bench_id": "parity-725",
+                "manifest_version": b725["manifest_version"],
+                "work_id": "probe",
+                "work_version": 1,
+                "delivery_id": probe_delivery_id,
+                "capability": "lab725:holdout-check",
+                "environment_id": "e2e-offline-v1",
+                "content_sha256": probe_receipt["content_sha256"],
+            },
+            {
+                "schema_version": 1,
+                "request_id": "e2e-verify-lean4-1",
+                "project_id": "alpha",
+                "bench_id": "lean4-proof",
+                "manifest_version": blean["manifest_version"],
+                "work_id": "theorem",
+                "work_version": 1,
+                "delivery_id": draft_delivery_id,
+                "capability": "lean4:l1-glue",
+                "environment_id": "e2e-offline-v1",
+                "content_sha256": draft_sha,
+            },
+        ]
+        verifier_summary = run_verifier_offline_checks(verifier_dir, pin, live_envelopes)
+    print("[8/8] Route rollback/restore, verifier offline checks & 1-byte tamper checks passed.", flush=True)
 
     summary = {
         "schema_version": 1,
@@ -951,6 +1233,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         "pins": {
             "bench_725": pin_725_sha,
             "bench_lean4": pin_lean_sha,
+            "verifier": pin_verifier_sha,
             "manifest_725_sha256": sha256_bytes(manifest_725_bytes),
             "manifest_lean4_sha256": sha256_bytes(manifest_lean_bytes),
         },
@@ -964,6 +1247,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             "review_status": review_resp["review_status"],
             "reviewer_id": review_resp["reviewer_id"],
             "verification_status": fetched_source["verification_status"],
+            "p0b_delivery_recovery_passed": True,
         },
         "theorem": {
             "status_initial": theorem_initial["status"],
@@ -972,8 +1256,10 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             "source_evidence_level": theorem_after["source"]["evidence_level"],
             "lean4_children": child_ids,
             "lean4_draft_sha256": draft_sha,
+            "lean4_leaf_draft_sha256": lean4_plan["leaf_draft_sha256"],
             "lean4_draft_review_status": fetched_draft["review_status"],
         },
+        "verifier": verifier_summary,
         "checks": {
             "concurrent_replays_per_stage": pin["concurrency"]["requests"],
             "concurrency_workers": pin["concurrency"]["workers"],
@@ -992,6 +1278,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", required=True, help="Path to compiled pm-host binary")
     parser.add_argument("--bench-725", required=True, help="Path to ProofMesh-Bench-725 checkout")
     parser.add_argument("--bench-lean4", required=True, help="Path to ProofMesh-Bench-Lean4 checkout")
+    parser.add_argument("--verifier", help="Optional path to ProofMesh-Verifier checkout")
     parser.add_argument("--database-url", help="Empty PostgreSQL 16 DSN (starts docker postgres:16-alpine if omitted)")
     parser.add_argument("--schema", help="Optional PostgreSQL schema for pm-host")
     parser.add_argument("--pin-file", default=str(DEFAULT_PIN_FILE), help="Path to versioned cross-repo pin JSON")

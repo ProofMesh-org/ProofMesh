@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "issue": "ProofMesh-org/ProofMesh#886",
-  "stage": "P0-A",
+  "stage": "P0-E",
   "roles": {
     "owner_planner": "Plan",
     "experiment_author": "Author",
@@ -15,7 +15,7 @@
   },
   "bench_725": {
     "repo": "ProofMesh-org/ProofMesh-Bench-725",
-    "commit": "86e38ff78014d2fa58d3cff36f1db1d92acf30df",
+    "commit": "5722febe20156601c9c127e9296152acf62f65bf",
     "bench_id": "parity-725",
     "manifest_version": "0.1.0",
     "manifest_path": "bench.json",
@@ -60,7 +60,7 @@
   },
   "bench_lean4": {
     "repo": "ProofMesh-org/ProofMesh-Bench-Lean4",
-    "commit": "03231ed828957f711d64b8578b6a936b7ca99ab5",
+    "commit": "43c8231bf3cd30be82ca959be3c430908d7f1486",
     "bench_id": "lean4-proof",
     "manifest_version": "0.1.0",
     "manifest_path": "bench.json",
@@ -72,5 +72,11 @@
       "sample_gap_1",
       "sample_gap_2"
     ]
+  },
+  "verifier": {
+    "repo": "ProofMesh-org/ProofMesh-Verifier",
+    "commit": "2e91352201ef066ff48f759256e298572887ccc3",
+    "example_725": "examples/parity-725.json",
+    "example_lean4": "examples/lean4-proof.json"
   }
 }

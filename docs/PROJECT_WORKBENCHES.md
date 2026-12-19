@@ -81,16 +81,17 @@ cargo run -q --locked --manifest-path "$lab/rust/Cargo.toml" -p pm-parity-lab --
 
 样例的 `input_fingerprint` 取 `sha256:<config_sha256>`，其中 `config_sha256` 按研究台规范化换行后的输入计算。`report_sha256` 是研究台内部的完整报告摘要，PM 回执里的 `content_sha256` 是本次提交的节选正文（含末尾 LF）的摘要。该实验记录了负面结果，接受报告只表示认可这份记录。
 
-### 三仓跨仓联调回归（P0-A）
+### 四仓跨仓联调回归（P0-E）
 
-版本化三仓固定输入（725 与 Lean 4 提交号、清单摘要与期望报告摘要）位于 [tests/cross_repo/workbenches-v1.json](../tests/cross_repo/workbenches-v1.json)。单命令回归脚本 [scripts/e2e_project_workbenches.py](../scripts/e2e_project_workbenches.py) 会在空 PostgreSQL 16 上依次完成迁移、双绑定、独立进程运行 725 与 Lean 4、24 路并发重放、非作者复核、引用建单、暂停源台、路由关闭/恢复以及 1 字节清单/正文篡改负向检测：
+版本化跨仓固定输入（725、Lean 4 与独立 Verifier 提交号、清单摘要与期望报告摘要）位于 [tests/cross_repo/workbenches-v1.json](../tests/cross_repo/workbenches-v1.json)。单命令回归脚本 [scripts/e2e_project_workbenches.py](../scripts/e2e_project_workbenches.py) 会在空 PostgreSQL 16 上依次完成迁移、双绑定、独立进程运行 725（含 `delivery_recovery` 预写 outbox 与两类崩溃点补偿回归）与 Lean 4（含 `verify_source` / `build_decomposition_draft` / `build_leaf_draft` / `check_receipt_work_version` 守卫）、24 路并发重放、非作者复核、引用建单、暂停源台、独立 `ProofMesh-Verifier` 离线队列与反伪造通过检查、路由关闭/恢复以及 1 字节清单/正文篡改负向检测：
 
 ```bash
 cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
 python3 scripts/e2e_project_workbenches.py \
   --host rust/target/debug/pm-host \
   --bench-725 ../ProofMesh-Bench-725 \
-  --bench-lean4 ../ProofMesh-Bench-Lean4
+  --bench-lean4 ../ProofMesh-Bench-Lean4 \
+  --verifier ../ProofMesh-Verifier
 ```
 
 独立跨仓 CI 见 [.github/workflows/workbench-cross-repo.yml](../.github/workflows/workbench-cross-repo.yml)（常规主仓 CI 仍保持零外部研究台编译依赖）。

@@ -60,6 +60,11 @@ def test_cross_repo_pin_matches_pm_fixtures_byte_for_byte():
     assert report["rough_control_verdict"] == "negative_finding"
     assert report["proof_status"] == "numerical"
 
+    assert pin["stage"] == "P0-E"
+    for key in ("bench_725", "bench_lean4", "verifier"):
+        commit = pin[key]["commit"]
+        assert len(commit) == 40 and all(c in "0123456789abcdef" for c in commit), f"invalid {key} commit: {commit}"
+
 
 def test_cross_repo_tamper_checks_identify_exact_step():
     e2e = _load_e2e_module()
