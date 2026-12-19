@@ -1,17 +1,76 @@
 //! #642: patrol queue/digest/review/run slice — urgency ordering, digest
 //! discipline (pending only, no repeat reminders), review marking and run
-//! dedupe, exercised through `PatrolService` over `MockPatrolRepo`.
+//! dedupe, exercised through `PatrolService` over real PostgreSQL 16
+//! (`PgRepositories`).
 
 use std::sync::Arc;
 
-use pm_data::{MockPatrolRepo, PatrolRepository};
-use pm_domain::patrol::{
-    PatrolCandidateRecord, PatrolReviewState, PatrolSnapshotInput, PatrolStatusChange,
-    PatrolTaskRow,
-};
+use pm_data::{PatrolRepository, PgPoolConfig, PgPoolHandle, PgRepositories};
+use pm_domain::patrol::{PatrolCandidateRecord, PatrolReviewState, PatrolStatusChange};
 use pm_domain::DomainError;
 use pm_service::auth::AuthContext;
 use pm_service::patrol::{PatrolQueueQuery, PatrolReviewInput, PatrolService};
+
+struct Cleanup {
+    admin: PgPoolHandle,
+    pool: PgPoolHandle,
+    schema: String,
+}
+
+impl Cleanup {
+    async fn finish(self) {
+        self.pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(self.admin.pool())
+            .await
+            .unwrap();
+        self.admin.close().await;
+    }
+}
+
+fn test_dsn() -> Option<String> {
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
+
+async fn fixture() -> Option<(PgPoolHandle, PgRepositories, Cleanup)> {
+    let dsn = test_dsn()?;
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("pm_patrol_q_{suffix}");
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let cleanup = Cleanup {
+        admin,
+        pool: pool.clone(),
+        schema,
+    };
+    Some((pool, repo, cleanup))
+}
 
 fn auth() -> AuthContext {
     AuthContext {
@@ -57,8 +116,35 @@ fn record(
     }
 }
 
-async fn seed(repo: &MockPatrolRepo, records: Vec<PatrolCandidateRecord>) {
-    repo.upsert_patrol_batch(&records, 0.0).await.unwrap();
+async fn seed(pool: &PgPoolHandle, records: Vec<PatrolCandidateRecord>) {
+    for record in records {
+        let depends_on = serde_json::to_string(&record.depends_on).unwrap();
+        let status_history = serde_json::to_string(&record.status_history).unwrap();
+        sqlx::query(
+            "INSERT INTO patrol_candidates \
+             (task_id, node_id, status_class, statement, merged_source, merge_version, \
+              depends_on, first_seen_at, last_seen_at, seen_count, status_history, \
+              review_state, review_note, reviewed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        )
+        .bind(&record.task_id)
+        .bind(&record.node_id)
+        .bind(&record.status_class)
+        .bind(&record.statement)
+        .bind(&record.merged_source)
+        .bind(record.merge_version)
+        .bind(depends_on)
+        .bind(record.first_seen_at)
+        .bind(record.last_seen_at)
+        .bind(record.seen_count)
+        .bind(status_history)
+        .bind(record.review_state.as_str())
+        .bind(&record.review_note)
+        .bind(record.reviewed_at)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
 }
 
 fn task_ids(payload: &serde_json::Value) -> Vec<String> {
@@ -72,9 +158,11 @@ fn task_ids(payload: &serde_json::Value) -> Vec<String> {
 
 #[tokio::test]
 async fn queue_orders_by_status_class_then_pending_then_recency() {
-    let repo = MockPatrolRepo::new();
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
     seed(
-        &repo,
+        &pool,
         vec![
             record(
                 "t-gp-old",
@@ -182,6 +270,7 @@ async fn queue_orders_by_status_class_then_pending_then_recency() {
         .await
         .unwrap();
     assert_eq!(task_ids(&payload), ["t-m-a", "t-m-b"]);
+    cleanup.finish().await;
 }
 
 #[tokio::test]
@@ -198,9 +287,11 @@ async fn queue_query_rejects_invalid_values() {
 
 #[tokio::test]
 async fn digest_alerts_only_pending_and_counts_all_states() {
-    let repo = MockPatrolRepo::new();
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
     seed(
-        &repo,
+        &pool,
         vec![
             record(
                 "t-pending",
@@ -264,13 +355,16 @@ async fn digest_alerts_only_pending_and_counts_all_states() {
     let first = &digest["alerts"][0];
     assert!(first.get("member_id").is_none());
     assert!(first.get("author").is_none());
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn digest_skips_repeat_verification_without_upgrade() {
-    let repo = MockPatrolRepo::new();
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
     seed(
-        &repo,
+        &pool,
         vec![
             // Low-impact class seen 3x with no status change: the no-repeat
             // reminder rule applies here (issue #642 item 5).
@@ -329,13 +423,16 @@ async fn digest_skips_repeat_verification_without_upgrade() {
     assert_eq!(upgrades[0]["task_id"], "t-upgraded");
     assert_eq!(upgrades[0]["from"], "preflight_passed");
     assert_eq!(upgrades[0]["to"], "merged");
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn marking_reviewed_removes_candidate_from_digest_alerts() {
-    let repo = Arc::new(MockPatrolRepo::new());
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
     seed(
-        &repo,
+        &pool,
         vec![record(
             "t-one",
             "",
@@ -347,7 +444,7 @@ async fn marking_reviewed_removes_candidate_from_digest_alerts() {
         )],
     )
     .await;
-    let svc = PatrolService::new(repo.clone());
+    let svc = PatrolService::new(Arc::new(repo.clone()));
     let digest = svc.patrol_digest(&auth()).await.unwrap();
     assert_eq!(task_ids(&digest["alerts"]), ["t-one"]);
 
@@ -371,15 +468,25 @@ async fn marking_reviewed_removes_candidate_from_digest_alerts() {
     assert_eq!(digest["alerts"].as_array().unwrap().len(), 0);
     assert_eq!(digest["counts"]["pending"], 0);
     assert_eq!(digest["counts"]["reviewed"], 1);
-    let stored = repo.get("t-one", "").unwrap();
+    let stored = repo
+        .list_patrol_candidates()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.task_id == "t-one" && c.node_id.is_empty())
+        .unwrap();
     assert_eq!(stored.review_state, PatrolReviewState::Reviewed);
     assert_eq!(stored.review_note, "already covered");
     assert_eq!(stored.reviewed_at, Some(50.0));
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn review_of_missing_candidate_is_not_found() {
-    let svc = PatrolService::new(Arc::new(MockPatrolRepo::new()));
+    let Some((_pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
+    let svc = PatrolService::new(Arc::new(repo));
     let error = svc
         .patrol_review(
             &PatrolReviewInput {
@@ -393,20 +500,21 @@ async fn review_of_missing_candidate_is_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(error, DomainError::NotFound(_)));
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn patrol_run_dedupes_on_rerun() {
-    let repo = MockPatrolRepo::with_snapshot(PatrolSnapshotInput {
-        tasks: vec![PatrolTaskRow {
-            task_id: "L-merged".to_string(),
-            frozen_statement: "stmt-L-merged".to_string(),
-            status: "MERGED".to_string(),
-            merged_source: None,
-            merge_version: None,
-        }],
-        nodes: Vec::new(),
-    });
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, status) \
+         VALUES ('L-merged', 'Mod.Merged', 'stmt-L-merged', '[]', 'lean', 'MERGED')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
     let svc = PatrolService::new(Arc::new(repo.clone()));
 
     let first = svc.patrol_run(100.0).await.unwrap();
@@ -420,10 +528,13 @@ async fn patrol_run_dedupes_on_rerun() {
     assert_eq!(second["total"], 1);
     assert_eq!(second["new_candidates"].as_array().unwrap().len(), 0);
     assert_eq!(second["reappeared"], 1);
-    assert_eq!(repo.len(), 1);
-    let stored = repo.get("L-merged", "").unwrap();
-    assert_eq!(stored.seen_count, 2);
-    assert_eq!(stored.last_seen_at, 200.0);
+    let stored = repo.list_patrol_candidates().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].task_id, "L-merged");
+    assert!(stored[0].node_id.is_empty());
+    assert_eq!(stored[0].seen_count, 2);
+    assert_eq!(stored[0].last_seen_at, 200.0);
+    cleanup.finish().await;
 }
 
 #[tokio::test]
@@ -445,9 +556,11 @@ async fn queue_limit_is_capped_and_shape_carries_no_raw_source() {
         200
     );
 
-    let repo = MockPatrolRepo::new();
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
     seed(
-        &repo,
+        &pool,
         vec![record(
             "t-shape",
             "",
@@ -467,4 +580,5 @@ async fn queue_limit_is_capped_and_shape_carries_no_raw_source() {
     let first = &queue[0];
     assert_eq!(first["has_merged_source"], serde_json::Value::Bool(false));
     assert!(first.get("merged_source").is_none());
+    cleanup.finish().await;
 }

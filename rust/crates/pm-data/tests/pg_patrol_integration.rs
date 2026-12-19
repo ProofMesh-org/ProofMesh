@@ -1,7 +1,7 @@
 //! #642: Real PostgreSQL 16 integration contract for the result patrol
 //! repository — snapshot, dedupe upsert, status-upgrade history, review
-//! recording, and unknown-candidate NotFound. Mirrors the mock contract in
-//! `mock/patrol.rs` but exercises the production `PgRepositories` SQL.
+//! recording, and unknown-candidate NotFound against production
+//! `PgRepositories` SQL.
 
 use pm_data::{
     queue_channel_for_schema, DataError, PatrolRepository, PgPoolConfig, PgPoolHandle,
