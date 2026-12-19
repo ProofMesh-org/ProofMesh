@@ -280,7 +280,7 @@ pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
     now: f64,
 ) -> Result<Value, DomainError> {
     let raw = repo
-        .live_projection_with_details(now, 90.0, false, false)
+        .leaderboard_projection(now, 90.0)
         .await
         .map_err(DataError::into_domain)?;
     let report = contribution::aggregate(&raw.contributions, &online_members(&raw), &[], true)?;
@@ -452,7 +452,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     ) -> Result<Value, DomainError> {
         let raw = self
             .repo
-            .live_projection_with_details(now, online_window_seconds, false, false)
+            .leaderboard_projection(now, online_window_seconds)
             .await
             .map_err(DataError::into_domain)?;
         let report = contribution::aggregate(

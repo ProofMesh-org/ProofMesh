@@ -5,6 +5,7 @@ mod capacity;
 mod cluster;
 mod contribution;
 mod goldbach;
+mod live_cache;
 mod metrics;
 mod nodes;
 mod patrol;
@@ -48,12 +49,14 @@ pub(crate) use nodes::{
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
+    live_cache: std::sync::Arc<live_cache::LiveCache>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
+            live_cache: Default::default(),
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {

@@ -164,17 +164,14 @@ pub(super) fn project<R, S: SystemRepository>(
         let health = lanes.worker(w, &caps, backend, now, active, !public)?;
         if !public {
             row.as_object_mut().unwrap().extend(health);
-            for (field, count) in [
-                ("modules", "module_count"),
-                ("l2_modules", "l2_module_count"),
-            ] {
-                row[count] = json!(caps[field].as_array().map_or(0, Vec::len));
-            }
+            let counts = w.inventory_counts(&caps);
+            row["module_count"] = json!(counts.modules);
+            row["l2_module_count"] = json!(counts.l2_modules);
             let overlays = caps["cached_overlays"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            row["cached_overlay_count"] = json!(overlays.len());
+            row["cached_overlay_count"] = json!(counts.overlays);
             row["cached_overlays"] = json!(overlays.iter().take(8).collect::<Vec<_>>());
         }
         workers.push(row);

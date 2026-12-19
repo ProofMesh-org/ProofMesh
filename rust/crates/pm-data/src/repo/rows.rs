@@ -113,6 +113,7 @@ impl DecodeRow for VerifierWorkerRecord {
             max_concurrency: row.try_get("max_concurrency")?,
             active_jobs: row.try_get("active_jobs")?,
             capabilities_json: row.try_get("capabilities_json")?,
+            live_inventory: None,
             last_heartbeat_at: row.try_get("last_heartbeat_at")?,
             memory_tier: row.try_get("memory_tier")?,
             available_memory_bytes: row.try_get("available_memory_bytes")?,

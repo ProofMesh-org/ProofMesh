@@ -1,7 +1,10 @@
 use super::*;
 use sqlx::{postgres::PgRow, Row};
 
-pub(super) async fn load(db: &mut PgConnection) -> Result<ContributionInputs, DataError> {
+pub(super) async fn load(
+    db: &mut PgConnection,
+    cache: &live_cache::LiveCache,
+) -> Result<ContributionInputs, DataError> {
     // Migration 5 adds both attribution columns atomically. Probe the schema once
     // per snapshot so pre-migration reads do not have to serialize whole event rows.
     let attributed: bool = sqlx::query_scalar(
@@ -21,8 +24,7 @@ pub(super) async fn load(db: &mut PgConnection) -> Result<ContributionInputs, Da
         FROM exploration_events e JOIN explorations w USING(work_id) ORDER BY e.event_id"
     );
     Ok(ContributionInputs {
-        nodes: list(db, sqlx::query("SELECT node_id,parent_node_id,version,status,difficulty,contributor,model_id,harness,
-            statement,verified_body,verified_helpers,glue_proof,glue_helpers FROM nodes ORDER BY seq,node_id")).await?,
+        nodes: cache.nodes(db).await?,
         sessions: list(db, sqlx::query("SELECT task_id,node_id,node_version,member_key,model_id,harness,active_seconds,
             verify_calls,compile_ms,saved_checkpoint,reported_input_tokens::text,reported_output_tokens::text,
             reported_total_tokens::text,outcome FROM contribution_sessions ORDER BY session_id")).await?,
@@ -42,10 +44,7 @@ impl DecodeRow for ContributionNode {
             model_id: row.try_get("model_id")?,
             harness: row.try_get("harness")?,
             statement: row.try_get("statement")?,
-            verified_body: row.try_get("verified_body")?,
-            verified_helpers: row.try_get("verified_helpers")?,
-            glue_proof: row.try_get("glue_proof")?,
-            glue_helpers: row.try_get("glue_helpers")?,
+            ..Default::default()
         })
     }
 }

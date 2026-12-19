@@ -24,6 +24,23 @@ pub struct ContributionNode {
     pub verified_helpers: String,
     pub glue_proof: Option<String>,
     pub glue_helpers: String,
+    /// Present when a read projection has replaced both source strings by their count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof_lines: Option<usize>,
+}
+
+/// Shared by the database projection and in-memory contribution reports.
+pub fn count_proof_lines(text: &str) -> usize {
+    text.split([
+        '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+        '\u{2029}',
+    ])
+    .filter(|line| {
+        !line
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{1f}')
+            .is_empty()
+    })
+    .count()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -144,18 +144,6 @@ fn known_names(names: BTreeSet<&str>) -> Vec<&str> {
     }
     known
 }
-fn line_count(text: &str) -> usize {
-    text.split([
-        '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
-        '\u{2029}',
-    ])
-    .filter(|line| {
-        !line
-            .trim_matches(|c: char| c.is_whitespace() || c == '\u{1f}')
-            .is_empty()
-    })
-    .count()
-}
 fn research_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -206,7 +194,10 @@ pub(super) fn aggregate(
             .unwrap_or("unknown");
         let (person, model, harness) =
             groups.record(canonical_member(author), &n.model_id, harness);
-        person.lines += line_count(proof.unwrap_or_default()) + line_count(helpers);
+        person.lines += n.proof_lines.unwrap_or_else(|| {
+            pm_domain::count_proof_lines(proof.unwrap_or_default())
+                + pm_domain::count_proof_lines(helpers)
+        });
         for group in [&mut person.counts, model, harness] {
             if n.status == "VERIFIED" {
                 group.verified_leaves += 1;
@@ -650,5 +641,38 @@ mod tests {
         let text = rep.leaderboards.to_string();
         assert!(!text.contains(&long_harness));
         assert!(!text.contains(&long_model));
+    }
+
+    #[test]
+    fn counted_sources_have_the_same_report_as_inline_proofs() {
+        let delimiters = [
+            '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+            '\u{2029}',
+        ];
+        let text = delimiters
+            .iter()
+            .map(|c| format!("a{c}\u{1f}\u{2003}{c}"))
+            .collect::<String>();
+        assert_eq!(pm_domain::count_proof_lines(&text), delimiters.len());
+        let mut leaf = node("leaf", Some("root"), "Ada", "VERIFIED", "leaf");
+        leaf.verified_body = Some(text.clone());
+        leaf.verified_helpers = "helper\n".into();
+        let mut root = node("root", None, "Bo", "DECOMPOSED", "root");
+        root.glue_proof = None;
+        root.glue_helpers = text;
+        let mut inputs = ContributionInputs {
+            nodes: vec![root, leaf],
+            ..Default::default()
+        };
+        let raw = report(&inputs);
+        inputs.nodes[0].glue_helpers.clear();
+        inputs.nodes[0].proof_lines = Some(10);
+        inputs.nodes[1].verified_helpers.clear();
+        inputs.nodes[1].verified_body = None;
+        inputs.nodes[1].proof_lines = Some(11);
+        let from_counts = report(&inputs);
+        assert_eq!(from_counts.outcomes["verified_lines"], 21);
+        assert_eq!(from_counts.outcomes, raw.outcomes);
+        assert_eq!(from_counts.leaderboards, raw.leaderboards);
     }
 }
