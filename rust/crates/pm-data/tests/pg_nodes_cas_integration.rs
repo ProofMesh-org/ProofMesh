@@ -3047,3 +3047,191 @@ async fn native_required_imports_route_by_name_and_exact_build() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn native_glue_replays_real_queue_completion() {
+    let Some(dsn) = test_dsn() else { return };
+    for case in ["refine", "quorum", "implicit", "changed", "legacy"] {
+        check_glue_completion(&dsn, case).await;
+    }
+}
+
+async fn check_glue_completion(dsn: &str, case: &str) {
+    let schema = format!(
+        "pm_native_glue_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    );
+    let config = PgPoolConfig::new(dsn).with_schema(&schema);
+    bootstrap::migrate(&config).await;
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let channel = queue_channel_for_schema(Some(&schema));
+    let repo = PgRepositories::new(pool.clone())
+        .with_native_verification(true)
+        .with_notify_channel(channel.clone());
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('glue','Demo','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let node = "refine";
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('glue',$1,'OPEN','True','[]')",
+    )
+    .bind(node)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: node.into(),
+            agent_id: "ada:1".into(),
+            member_key: "ada".into(),
+            lease_ttl_seconds: 600.,
+            initial_activity_ttl_seconds: 300.,
+            now: 100.,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let request = CommitDecompositionRequest {
+        operation: "submit_refinement".into(),
+        parent_node_id: node.into(),
+        agent_id: "ada:1".into(),
+        member_key: "ada".into(),
+        lease_epoch: Some(lease.lease_epoch),
+        submission_id: (case != "implicit").then(|| "sub_glue".into()),
+        request_digest: (case != "implicit").then(|| "test_glue".into()),
+        glue_proof: format!("by exact {node}_1"),
+        children: (1..=2)
+            .map(|i| ChildNodeSpec {
+                node_id: format!("{node}_{i}"),
+                statement: "True".into(),
+                difficulty: "normal".into(),
+                ..Default::default()
+            })
+            .collect(),
+        now: 101.,
+        ..Default::default()
+    };
+    let mut listener = PgQueueNotifier::connect(&pool, &channel, Duration::from_secs(4))
+        .await
+        .unwrap();
+    let worker = async {
+        // The transaction must be visible as soon as the worker is woken.
+        let event = listener
+            .wait_for_event()
+            .await
+            .unwrap()
+            .expect("glue wakeup");
+        let job = event.payload.strip_prefix("verification_queued:").unwrap();
+        let queued: String = sqlx::query_scalar("SELECT job_id FROM verification_jobs
+                WHERE node_id=$1 AND trust_tier='AUTHORITATIVE' AND kind='L1' AND allow_sorry=0
+                AND audit_target IS NOT NULL AND expected_signature IS NOT NULL AND status='QUEUED'")
+                .bind(node).fetch_one(pool.pool()).await.unwrap();
+        assert_eq!(job, queued);
+        if case == "legacy" {
+            sqlx::query("UPDATE verification_jobs SET source_sha256=NULL WHERE job_id=$1")
+                .bind(job)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        if case == "changed" {
+            // Same target and signature, different generated source.
+            sqlx::query("UPDATE tasks SET shared_prelude='def extra := 0' WHERE task_id='glue'")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        // Only Lean compilation is simulated. The worker uses the actual queue API.
+        let receipt =
+            serde_json::json!({"ok":true,"compiler_checked":true,"guard_ok":true,"backend":"lean"});
+        let voters = if case == "quorum" {
+            sqlx::query("UPDATE verification_jobs SET required_replicas=2 WHERE job_id=$1")
+                .bind(job)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            2
+        } else {
+            1
+        };
+        for worker in ["ada", "bob"].iter().copied().take(voters) {
+            sqlx::query("INSERT INTO verifier_workers(worker_id,trusted,member_id,backend,max_concurrency,capabilities,last_heartbeat_at) VALUES($1,1,$1,'lean',4,'{}',100.)")
+            .bind(worker).execute(pool.pool()).await.unwrap();
+            let j = repo
+                .claim_verification_job(&ClaimVerificationJobRequest {
+                    caller_trusted: true,
+                    worker_id: worker.into(),
+                    worker_member_id: Some(worker.into()),
+                    backend: "lean".into(),
+                    kinds: vec!["L1".into()],
+                    lease_ttl_seconds: 60.,
+                    now: 102.,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(j.job_id, job);
+            repo.complete_verification_job(&CompleteVerificationJobRequest {
+                job_id: j.job_id,
+                worker_id: worker.into(),
+                lease_epoch: j.lease_epoch,
+                terminal_status: VerificationTerminalStatus::Done,
+                result_json: Some(receipt.to_string()),
+                completion_digest: None,
+                execution_class: None,
+                retryable: None,
+                counts_toward_job_outcome: Some(true),
+                now: 103.,
+            })
+            .await
+            .unwrap();
+        }
+        let db: (String, i32) =
+            sqlx::query_as("SELECT status,length(source) FROM verification_jobs")
+                .fetch_one(pool.pool())
+                .await
+                .unwrap();
+        assert_eq!(db, ("DONE".into(), 0));
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(repo.commit_decomposition(&request), worker)
+    })
+    .await
+    .unwrap();
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_jobs")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(jobs, 1);
+    if matches!(case, "changed" | "legacy") {
+        assert!(matches!(result,Err(DataError::Conflict(msg)) if msg.contains("inputs changed")));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    } else {
+        let committed = result.unwrap();
+        assert_eq!(committed.status, "DECOMPOSED");
+        assert_eq!(committed.children.len(), 2);
+        if case != "implicit" {
+            let replay = repo.commit_decomposition(&request).await.unwrap();
+            assert!(replay.replayed);
+            assert_eq!(committed.children, replay.children);
+        }
+    }
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+}

@@ -188,8 +188,8 @@ pub(super) async fn queue(
         job_id,kind,backend,status,source,expected_signature,audit_target,allowed_imports,
         requires_mathlib,required_imports,required_modules,trust_tier,preferred_member_id,created_at,task_id,node_id,
         submission_operation,submission_member_id,submission_agent_id,submission_lease_epoch,
-        submission_id,submission_request_digest,expires_at,allow_sorry)
-        VALUES('native_' || gen_random_uuid()::text,'L1','lean','QUEUED',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$10+1800,$19)
+        submission_id,submission_request_digest,expires_at,allow_sorry,source_sha256)
+        VALUES('native_' || gen_random_uuid()::text,'L1','lean','QUEUED',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$10+1800,$19,encode(sha256(convert_to($1,'UTF8')),'hex'))
         RETURNING job_id")
         .bind(&job.source)
         .bind(&job.signature)

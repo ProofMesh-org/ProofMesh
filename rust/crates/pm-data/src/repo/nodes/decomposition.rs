@@ -597,7 +597,7 @@ async fn verify_glue(
     let digest = req.request_digest.as_deref().unwrap_or_default();
     let previous = sqlx::query(
         "SELECT job_id,status,attempts,result_json,submission_request_digest,
-        source,expected_signature,audit_target,required_imports,required_modules
+        source,source_sha256,expected_signature,audit_target,required_imports,required_modules
         FROM verification_jobs
         WHERE submission_operation=$1 AND submission_member_id=$2 AND submission_agent_id=$3
           AND node_id=$4 AND submission_lease_epoch=$5 AND submission_id=$6
@@ -622,8 +622,19 @@ async fn verify_glue(
         }
         let imports = decode_json_vec(row.try_get("required_imports")?)?;
         let builds = decode_json_vec(row.try_get("required_modules")?)?;
+        // Completed jobs discard source. An old row without a digest is
+        // reusable only while its original bytes are still available.
+        let source = row.try_get::<&str, _>("source")?;
+        let source_matches = match row.try_get::<Option<&str>, _>("source_sha256")? {
+            Some(hash) => {
+                use sha2::{Digest, Sha256};
+                (source.is_empty() || source == obligation.source)
+                    && hash == format!("{:x}", Sha256::digest(obligation.source.as_bytes()))
+            }
+            None => !source.is_empty() && source == obligation.source,
+        };
         if same_request
-            && row.try_get::<&str, _>("source")? == obligation.source
+            && source_matches
             && row.try_get::<&str, _>("expected_signature")? == obligation.signature
             && row.try_get::<&str, _>("audit_target")? == obligation.target
             && builds == obligation.required_modules
