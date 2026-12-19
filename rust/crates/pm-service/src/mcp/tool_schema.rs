@@ -2,9 +2,9 @@
 //! together. Never advertise an unknown tool as a zero-argument function.
 
 use super::catalog::{McpRoutingPolicy, McpToolRoute, FAILURE_CLASSES, NOTE_KINDS};
-use super::promotion_gate::{PARITY_CLASSES, REPRESENTATION_KINDS, SHIFT_REGIMES};
 use super::signatures::{DEFAULT_RESULTS, MAX_QUERY_BYTES, MAX_RESULTS};
 use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
+use super::toolkit::{PARITY_CLASSES, REPRESENTATION_KINDS, SHIFT_REGIMES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
 use serde_json::{json, Value};
@@ -120,35 +120,6 @@ fn retained_ids() -> Value {
     json!({"type":"array","maxItems":8,"items":nonempty()})
 }
 
-fn promotion_candidate() -> Value {
-    let digest = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
-    json!({
-        "type":"object",
-        "required":["candidate_id","family_id","parity_class","source_sha256",
-                    "config_sha256","report_sha256","missing_inputs"],
-        "properties":{
-            "candidate_id":nonempty(), "family_id":family_id(),
-            "parity_class":{"type":"string","enum":PARITY_CLASSES},
-            "shift_regime":{"type":"string","enum":SHIFT_REGIMES},
-            "representation_kind":{"type":"string","enum":REPRESENTATION_KINDS},
-            "source_sha256":digest, "config_sha256":digest, "report_sha256":digest,
-            "lean_reduction_skeleton":nonempty(), "route_description":nonempty(),
-            "missing_inputs":{"type":"array","items":{
-                "type":"object","required":["text","tier","isolated"],"properties":{
-                    "text":nonempty(),
-                    "tier":{"type":"string","enum":[
-                        "R0_classical_established","R1_known_local_reduction",
-                        "R2_open_or_unproved_conjecture","insufficient_evidence",
-                        "R0ClassicalEstablished","R1KnownLocalReduction",
-                        "R2OpenOrUnprovedConjecture","InsufficientEvidence"
-                    ]},
-                    "isolated":{"type":"boolean"}
-                }
-            }}
-        }
-    })
-}
-
 pub(super) fn definition(name: &str, session: &McpSession, routing: &McpRoutingPolicy) -> Value {
     let upstream = routing.route(name) == McpToolRoute::FallbackPython;
     let (description, required, mut properties) = contract(name, upstream);
@@ -186,11 +157,6 @@ pub(super) fn definition(name: &str, session: &McpSession, routing: &McpRoutingP
     let mut schema = json!({"type":"object","properties":properties,"required":required});
     if session.research_work_id.is_some() || session.handoff_only {
         research::scope_schema(name, &mut schema, session.handoff_only);
-    }
-    // A root anyOf next to type/properties fails strict Gemini adapters.
-    // Document the alternatives on the tool, keeping each property singly typed.
-    if matches!(name, "check_route_barriers" | "validate_parity_promotion") {
-        schema["minProperties"] = json!(1);
     }
     json!({"name":name,"description":description,"inputSchema":schema})
 }
@@ -302,38 +268,6 @@ fn contract(name: &str, upstream: bool) -> Contract {
                 "shift_regime":{"type":"string","enum":SHIFT_REGIMES},
                 "representation_kind":{"type":"string","enum":REPRESENTATION_KINDS},
                 "target_shift_regime":{"type":"string","enum":SHIFT_REGIMES},
-            }),
-        ),
-        "search_success_cases" => (
-            "Read-only search over indexed successful Lean theorem/lemma cases. Filter by keywords, technique fingerprints, proof role or a built-in target obstacle profile; exclude_grh=true returns only unconditional cases. Cases are technique-transfer leads, never proof authority or importable modules.",
-            &[], json!({
-                "query":{"type":"string","maxLength":pm_success_miner::SEARCH_QUERY_MAX_BYTES,
-                    "description":"Optional keyword filter; every term must match names, signatures, files, techniques, roles or imports."},
-                "techniques":{"type":"array","maxItems":20,
-                    "items":{"type":"string","enum":pm_success_miner::TECHNIQUES},
-                    "description":"Every listed technique fingerprint must be present."},
-                "exclude_grh":{"type":"boolean","default":false,
-                    "description":"When true only unconditional cases are returned; GRH/RH/EH cases are dropped."},
-                "proof_role":{"type":"string","enum":pm_success_miner::PROOF_ROLES},
-                "target_profile":{"type":"string","enum":pm_success_miner::TARGET_PROFILES},
-                "limit":{"type":"integer","minimum":1,"maximum":pm_success_miner::SEARCH_LIMIT_MAX as i64,
-                    "default":pm_success_miner::SEARCH_LIMIT_DEFAULT as i64},
-                "offset":{"type":"integer","minimum":0,"default":0},
-            }),
-        ),
-        "check_route_barriers" => (
-            "Check the failure ledger for route barriers. Supply route_description or route_id (alias family_id), or both.",
-            &[], json!({
-                "route_description":bounded(4096), "route_id":family_id(), "family_id":family_id(),
-                "parity_class":{"type":"string","enum":PARITY_CLASSES},
-                "shift_regime":{"type":"string","enum":SHIFT_REGIMES},
-            }),
-        ),
-        "validate_parity_promotion" => (
-            "Check promotion eligibility without promoting. Supply exactly one of candidate (object) or candidate_json (JSON text), up to 65536 UTF-8 bytes. Legacy JSON text in candidate is also accepted.",
-            &[], json!({
-                "candidate":promotion_candidate(), "candidate_json":bounded(65536),
-                "active_task_family_ids":{"type":"array","items":family_id(),"maxItems":256},
             }),
         ),
         "search_verified_lemmas" => (

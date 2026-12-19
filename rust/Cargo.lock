@@ -1137,14 +1137,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "pm-barrier-ledger"
-version = "3.3.0"
-dependencies = [
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "pm-bench"
 version = "3.3.0"
 dependencies = [
@@ -1214,24 +1206,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pm-parity-daemon"
-version = "3.3.0"
-dependencies = [
- "pm-barrier-ledger",
- "pm-parity-lab",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "pm-parity-lab"
-version = "3.3.0"
-dependencies = [
- "pm-barrier-ledger",
-]
-
-[[package]]
 name = "pm-router"
 version = "3.3.0"
 dependencies = [
@@ -1268,11 +1242,8 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "hmac",
- "pm-barrier-ledger",
  "pm-data",
  "pm-domain",
- "pm-parity-lab",
- "pm-success-miner",
  "pm-worker",
  "regex-automata",
  "reqwest",
@@ -1297,15 +1268,6 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "pm-success-miner"
-version = "3.3.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]

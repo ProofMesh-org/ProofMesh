@@ -613,10 +613,7 @@ async fn mcp_required_arguments_cover_the_full_default_catalog() {
             | "list_global_notices"
             | "get_model_tiers"
             | "get_dispatch_queue"
-            | "list_exploration"
-            | "check_route_barriers"
-            | "validate_parity_promotion"
-            | "search_success_cases" => &[],
+            | "list_exploration" => &[],
             "report_presence" => &["model_id", "harness"],
             "post_note" => &["task_id", "content"],
             "list_notes"

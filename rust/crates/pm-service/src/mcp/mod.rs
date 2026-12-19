@@ -4,7 +4,6 @@
 pub mod catalog;
 pub mod planner_tools;
 pub use planner_tools::{PlannerToolsBackend, RepositoryPlannerTools};
-pub mod promotion_gate;
 mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
@@ -39,70 +38,10 @@ use pm_domain::{
     ReportPresenceRequest, SaveCheckpointRequest, SearchVerifiedLemmasQuery,
     TaskFailureClassRecord, TaskOverviewBundle, TaskSolvability, TaskSummaryRecord, HOST_VERSION,
 };
-pub use pm_success_miner::SuccessIndex as SuccessCaseIndex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-
-/// Environment variable that points `search_success_cases` at a full corpus index
-/// built by `pm-success-miner index`.  Without it the curated built-in fixture is served.
-pub const SUCCESS_CASE_INDEX_ENV: &str = "PM_SUCCESS_CORPUS_INDEX";
-
-/// Read-only success-case corpus served by the `search_success_cases` MCP tool.
-///
-/// The index is loaded once when [`McpConfig`] is constructed: from
-/// `PM_SUCCESS_CORPUS_INDEX` when set (falling back to the built-in fixture with a
-/// warning when that file cannot be loaded), otherwise from the built-in fixture.
-#[derive(Debug, Clone)]
-pub struct SuccessCaseCorpus {
-    pub index: Arc<pm_success_miner::SuccessIndex>,
-    /// `builtin_fixture` or `env:PM_SUCCESS_CORPUS_INDEX`.
-    pub source: String,
-    pub warning: Option<String>,
-}
-
-impl SuccessCaseCorpus {
-    pub fn builtin() -> Self {
-        Self {
-            index: Arc::new(pm_success_miner::SuccessIndex::builtin()),
-            source: "builtin_fixture".to_string(),
-            warning: None,
-        }
-    }
-
-    pub fn from_path(path: &std::path::Path) -> Result<Self, String> {
-        let index = pm_success_miner::SuccessIndex::from_path(path)?;
-        Ok(Self {
-            index: Arc::new(index),
-            source: format!("env:{SUCCESS_CASE_INDEX_ENV}"),
-            warning: None,
-        })
-    }
-
-    pub fn from_env_or_builtin() -> Self {
-        match std::env::var(SUCCESS_CASE_INDEX_ENV) {
-            Ok(value) if !value.trim().is_empty() => {
-                match Self::from_path(std::path::Path::new(value.trim())) {
-                    Ok(corpus) => corpus,
-                    Err(_) => {
-                        let mut corpus = Self::builtin();
-                        corpus.warning = Some(format!(
-                            "{SUCCESS_CASE_INDEX_ENV} could not be loaded; serving the built-in fixture index"
-                        ));
-                        corpus
-                    }
-                }
-            }
-            _ => Self::builtin(),
-        }
-    }
-
-    /// Canonical JSON of the built-in fixture index (used by tests and docs).
-    pub fn builtin_index_json() -> String {
-        pm_success_miner::SuccessIndex::builtin().to_canonical_json()
-    }
-}
 
 /// Authenticated MCP session context derived from `AuthContext` + optional delegation scope.
 #[derive(Debug, Clone, Default)]
@@ -215,7 +154,6 @@ pub struct McpConfig {
     pub model_tiers: ModelTierCatalog,
     pub signature_index: Arc<SignatureIndex>,
     pub toolkit_catalog: Arc<ToolkitCatalog>,
-    pub success_cases: Arc<SuccessCaseCorpus>,
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
     pub forward_scoped_toolkit: bool,
@@ -249,7 +187,6 @@ impl Default for McpConfig {
             model_tiers: ModelTierCatalog::default(),
             signature_index: Arc::new(SignatureIndex::empty()),
             toolkit_catalog: Arc::new(ToolkitCatalog::empty_unavailable()),
-            success_cases: Arc::new(SuccessCaseCorpus::from_env_or_builtin()),
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
             forward_scoped_toolkit: false,
@@ -266,21 +203,6 @@ impl McpConfig {
 
     pub fn with_toolkit_catalog(mut self, catalog: Arc<ToolkitCatalog>) -> Self {
         self.toolkit_catalog = catalog;
-        self
-    }
-
-    /// Use an explicit success-case index instead of the environment/built-in resolution.
-    pub fn with_success_case_index(mut self, index: Arc<pm_success_miner::SuccessIndex>) -> Self {
-        self.success_cases = Arc::new(SuccessCaseCorpus {
-            index,
-            source: "explicit".to_string(),
-            warning: None,
-        });
-        self
-    }
-
-    pub fn with_success_cases(mut self, corpus: Arc<SuccessCaseCorpus>) -> Self {
-        self.success_cases = corpus;
         self
     }
 
@@ -3043,8 +2965,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 ToolkitSearchOutcome::Local(result) => Ok(result),
                 ToolkitSearchOutcome::RequiresUpstream => Err(NativeToolError::RequiresUpstream),
             },
-            "check_route_barriers" => Ok(self.check_route_barriers_tool(args)?),
-            "validate_parity_promotion" => Ok(self.validate_parity_promotion_tool(args)?),
             "search_verified_lemmas" => self
                 .search_verified_lemmas(args)
                 .await
@@ -3219,160 +3139,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             }
         }
         Ok(build_payload(&results, truncated_by_budget))
-    }
-
-    /// Read-only route barrier check (`check_route_barriers`), available to all
-    /// authenticated roles.  Uses the shared exact-ID / whole-token /
-    /// parity-shift-scoped failure-ledger matcher and never mutates state.
-    pub fn check_route_barriers_tool(&self, args: &Value) -> Result<Value, DomainError> {
-        const MAX_ROUTE_DESCRIPTION_BYTES: usize = 4096;
-        reject_embedded_credentials(args)?;
-        let route_description = optional_nonempty_str(args, "route_description")?;
-        let route_id = match optional_nonempty_str(args, "route_id")? {
-            Some(value) => Some(value),
-            None => optional_nonempty_str(args, "family_id")?,
-        };
-        let parity_class = optional_nonempty_str(args, "parity_class")?;
-        let shift_regime = optional_nonempty_str(args, "shift_regime")?;
-        if route_description.is_none() && route_id.is_none() {
-            return Err(DomainError::BadRequest(
-                "route_description or route_id is required".into(),
-            ));
-        }
-        if let Some(description) = route_description {
-            if description.len() > MAX_ROUTE_DESCRIPTION_BYTES {
-                return Err(DomainError::BadRequest(format!(
-                    "route_description must be 1 to {MAX_ROUTE_DESCRIPTION_BYTES} UTF-8 bytes"
-                )));
-            }
-        }
-        if let Some(route_id) = route_id {
-            if !promotion_gate::is_valid_identifier(route_id) {
-                return Err(DomainError::BadRequest("invalid route_id".into()));
-            }
-        }
-        if let Some(parity_class) = parity_class {
-            if !promotion_gate::is_valid_parity_class(parity_class) {
-                return Err(DomainError::BadRequest("invalid parity_class".into()));
-            }
-        }
-        if let Some(shift_regime) = shift_regime {
-            if !promotion_gate::is_valid_shift_regime(shift_regime) {
-                return Err(DomainError::BadRequest("invalid shift_regime".into()));
-            }
-        }
-        let mut query = promotion_gate::RouteBarrierQuery::new(route_description.unwrap_or(""));
-        query.family_id = route_id.map(str::to_string);
-        query.parity_class = parity_class.map(str::to_string);
-        query.shift_regime = shift_regime.map(str::to_string);
-        let report = promotion_gate::check_route_barriers_default(&query);
-        Ok(report.to_json())
-    }
-
-    /// Read-only promotion validation (`validate_parity_promotion`, Planner/Admin
-    /// only).  Runs `parse_promotion_candidate` + `evaluate_promotion_candidate`
-    /// against the shared ledger; R2 hollow reductions and InsufficientEvidence
-    /// return `promoted: false` with machine-readable rejection codes.  This
-    /// tool never promotes, registers, or writes anything.
-    pub fn validate_parity_promotion_tool(&self, args: &Value) -> Result<Value, DomainError> {
-        const MAX_CANDIDATE_BYTES: usize = 64 * 1024;
-        reject_embedded_credentials(args)?;
-        let raw = match (args.get("candidate"), args.get("candidate_json")) {
-            (Some(Value::String(text)), None) => {
-                if text.trim().is_empty() {
-                    return Err(DomainError::BadRequest(
-                        "candidate must be a non-empty JSON string".into(),
-                    ));
-                }
-                text.clone()
-            }
-            (Some(Value::Object(_)), None) => args
-                .get("candidate")
-                .map(Value::to_string)
-                .unwrap_or_default(),
-            (Some(Value::Null), Some(Value::String(text))) | (None, Some(Value::String(text))) => {
-                if text.trim().is_empty() {
-                    return Err(DomainError::BadRequest(
-                        "candidate_json must be a non-empty JSON string".into(),
-                    ));
-                }
-                text.clone()
-            }
-            (None, None) => {
-                return Err(DomainError::BadRequest("candidate is required".into()));
-            }
-            _ => {
-                return Err(DomainError::BadRequest(
-                    "provide exactly one of candidate (JSON object or string) or candidate_json (string)"
-                        .into(),
-                ));
-            }
-        };
-        if raw.len() > MAX_CANDIDATE_BYTES {
-            return Err(DomainError::BadRequest(format!(
-                "candidate must be 1 to {MAX_CANDIDATE_BYTES} UTF-8 bytes"
-            )));
-        }
-        let active_ids = optional_str_list(args, "active_task_family_ids")?;
-        if active_ids.len() > 256 {
-            return Err(DomainError::BadRequest(
-                "active_task_family_ids supports at most 256 ids".into(),
-            ));
-        }
-        let mut active = BTreeSet::new();
-        for id in active_ids {
-            if !promotion_gate::is_valid_identifier(&id) {
-                return Err(DomainError::BadRequest(
-                    "invalid active_task_family_ids entry".into(),
-                ));
-            }
-            active.insert(id);
-        }
-        let ledger = promotion_gate::default_failure_ledger();
-        let outcome = match promotion_gate::parse_promotion_candidate(&raw) {
-            Err(reasons) => json!({
-                "promoted": false,
-                "allowed": false,
-                "candidate_id": Value::Null,
-                "family_id": Value::Null,
-                "tier": promotion_gate::ReachabilityTier::InsufficientEvidence.as_str(),
-                "rejection_codes": reasons.clone(),
-                "blocked_reasons": reasons,
-                "barrier_hits": [],
-                "uniformity_warning": Value::Null,
-                "candidate_parsed": false,
-                "read_only": true,
-                "ledger_pinned_commit": ledger.pinned_commit.clone(),
-                "ledger_snapshot_sha256": promotion_gate::LEDGER_SNAPSHOT_SHA256,
-            }),
-            Ok(candidate) => {
-                let decision =
-                    promotion_gate::evaluate_promotion_candidate(&candidate, &active, ledger);
-                let promoted = decision.allowed
-                    && decision.tier != promotion_gate::ReachabilityTier::InsufficientEvidence;
-                let barrier_hits: Vec<Value> = decision
-                    .barrier_hits
-                    .iter()
-                    .map(promotion_gate::BarrierHit::to_json)
-                    .collect();
-                json!({
-                    "promoted": promoted,
-                    "allowed": decision.allowed,
-                    "candidate_id": decision.candidate_id,
-                    "family_id": decision.family_id,
-                    "tier": decision.tier.as_str(),
-                    "rejection_codes": decision.blocked_reasons.clone(),
-                    "blocked_reasons": decision.blocked_reasons,
-                    "barrier_hits": barrier_hits,
-                    "uniformity_warning": decision.uniformity_warning,
-                    "candidate_parsed": true,
-                    "read_only": true,
-                    "ledger_pinned_commit": ledger.pinned_commit.clone(),
-                    "ledger_snapshot_sha256": promotion_gate::LEDGER_SNAPSHOT_SHA256,
-                })
-            }
-        };
-        Ok(outcome)
     }
 
     /// Toolkit catalog search shared by the `search_toolkit_catalog` MCP tool

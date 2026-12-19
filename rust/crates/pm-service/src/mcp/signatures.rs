@@ -112,10 +112,63 @@ fn is_valid_revision(rev: &str) -> bool {
 }
 
 /// Detect embedded local filesystem paths while ignoring mathematical fractions like `/2`.
-/// Delegates to the shared `pm-barrier-ledger` implementation so the promotion
-/// gate and catalog validators cannot drift.
+/// Rejects machine-local path references in exported metadata.
 pub fn contains_local_path(value: &str) -> bool {
-    pm_barrier_ledger::contains_local_path(value)
+    if value.contains("file://") {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    for index in 0..len {
+        let at_boundary = index == 0
+            || bytes[index - 1].is_ascii_whitespace()
+            || matches!(bytes[index - 1], b'(' | b'"' | b'\'' | b'=');
+        if !at_boundary {
+            continue;
+        }
+        // Windows drive path: `C:\...` or `C:/...`
+        if index + 3 < len
+            && bytes[index].is_ascii_alphabetic()
+            && bytes[index + 1] == b':'
+            && matches!(bytes[index + 2], b'\\' | b'/')
+            && !bytes[index + 3].is_ascii_whitespace()
+        {
+            return true;
+        }
+        // UNC path: `\\host\share`
+        if index + 2 < len
+            && bytes[index] == b'\\'
+            && bytes[index + 1] == b'\\'
+            && !bytes[index + 2].is_ascii_whitespace()
+        {
+            let rest = &value[index + 2..];
+            let token = rest.split(char::is_whitespace).next().unwrap_or("");
+            if token.contains('\\') {
+                return true;
+            }
+        }
+        // POSIX absolute path: `/dir/...` (not `//`) or `/file.ext`
+        if bytes[index] == b'/'
+            && index + 1 < len
+            && !bytes[index + 1].is_ascii_whitespace()
+            && bytes[index + 1] != b'/'
+        {
+            let rest = &value[index + 1..];
+            let token = rest.split(char::is_whitespace).next().unwrap_or("");
+            if let Some((first_segment, _)) = token.split_once('/') {
+                if !first_segment.is_empty() {
+                    return true;
+                }
+            }
+            if [".lean", ".json", ".md", ".toml", ".txt", ".yaml", ".yml"]
+                .iter()
+                .any(|extension| token.ends_with(extension))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn minimal_signature(row: &SignatureDecl) -> Value {

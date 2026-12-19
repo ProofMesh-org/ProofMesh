@@ -122,17 +122,17 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 `RESEARCH_TOOLS` 等常量）。协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
 `verifier` / `trusted_verifier` / `draft_verifier` 角色不可访问 MCP（JSON-RPC -32003）。
 
-- **PROVER_TOOLS（29）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
+- **PROVER_TOOLS（27）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
   report_presence, propose_replan, list_replan_proposals, get_model_tiers, post_note, list_notes,
-  get_allowed_import_signatures, search_task_imports, search_toolkit_catalog, search_success_cases,
-  check_route_barriers, search_verified_lemmas, list_failure_history, list_open_nodes,
+  get_allowed_import_signatures, search_task_imports, search_toolkit_catalog,
+  search_verified_lemmas, list_failure_history, list_open_nodes,
   list_active_leases, claim_next_node, claim_node, verify_draft, submit_proof, get_verification_job,
   submit_skeleton, submit_refinement, save_checkpoint, report_failure, renew_lease, get_lease_status
-- **PLANNER_TOOLS（22）**：run_red_team_audit, get_metacognition_report, reflect_route,
+- **PLANNER_TOOLS（21）**：run_red_team_audit, get_metacognition_report, reflect_route,
   review_replan_proposal, set_node_dispatch, resolve_failure_aggregate, set_node_routing,
   get_cluster_verifiers, get_dispatch_queue, update_task_policy, get_task_summary, list_tasks,
   get_task_overview, create_task, review_count_counterexample, replan_node, force_release_node,
-  set_node_guidance, get_merged_proof, get_leaderboard, get_task_credits, validate_parity_promotion
+  set_node_guidance, get_merged_proof, get_leaderboard, get_task_credits
 - **RESEARCH_TOOLS（10）**：list_exploration, claim_next_exploration, claim_exploration,
   read_exploration_context, guide_exploration_node, renew_exploration, publish_exploration,
   check_exploration, submit_exploration_candidate, apply_exploration_candidate
@@ -145,22 +145,7 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 
 `tools/list` 为每个工具返回非空的 `description` 和对象类型的 `inputSchema`。仅 `get_decomposition_guide`、`get_leaderboard`、`get_cluster_verifiers` 没有参数。必填键必须在同层 `properties` 中声明，所有数组（包括嵌套数组）都要用 `items` 指明元素类型。`propose_replan.child_specs` 与 `submit_exploration_candidate.child_specs` 共用子节点结构，`keep_children` 和 `shared_child_ids` 均填写字符串节点 ID。
 
-工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 及其 `research` 子模块维护。兼容服务决定可见的探索工具，Rust 保留其有效声明并补齐缺失或无效的元数据。每个属性使用单一类型。跨字段约束见工具说明，例如 `check_route_barriers` 需要路线描述或 ID，`validate_parity_promotion` 的对象 `candidate` 和文本 `candidate_json` 二选一。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service --test mcp_schema_contract`。
-
-### 只读成功证明案例检索（`search_success_cases`）
-
-`search_success_cases` 属于 `PROVER_TOOLS`，因此所有非验证者成员角色（Prover / Planner / Admin）均可见；Researcher 复用 Prover 权限，因此同样可用；实例凭据按既有规则只能调用 Prover 工具，因此也可调用；受限研究会话（`research_session`）与移交会话（`research_handoff`）不暴露该工具。工具只读：不写任务、租约、失败记录、笔记或工具包，也不执行任何网络请求或 Python 回退。参数：
-
-- `query`（可选字符串，≤256 UTF-8 字节）：按字母数字切词后全部词都须命中（子串、大小写不敏感），匹配 `decl_name` / `qualified_name` / `namespace` / `file_path` / `signature_excerpt` / 技法标签 / `proof_role` / `corpus_source` / `imports`；空串表示不按关键词过滤。非字母数字组成的非空查询返回 400。
-- `techniques`（可选数组，≤20 项）：每项必须是 20 个技法指纹之一，语义为“同时具备全部列出技法”；未知技法返回 400。
-- `exclude_grh`（可选布尔，默认 `false`）：为 `true` 时只返回 `unconditional=true` 的案例；这些案例的 `assumes_grh`、`assumes_rh`、`assumes_eh` 必为 `false`（零泄漏）。
-- `proof_role`（可选）：9 类证明角色之一（`identity_regroup` / `l2_energy_bound` / `sieve_lower_bound` / `sieve_upper_bound` / `exponential_sum_cancellation` / `reflected_correlation` / `distribution_level` / `obstruction_certificate` / `helper_lemma`）。
-- `target_profile`（可选）：`strong_goldbach_reflected_parity` / `blue_linnik_short_shift_minor_arc` / `harman_bilinear_sieve_improvement` 之一。给出后只保留至少命中一个画像技法（coverage > 0）的案例，并按画像分数（技法覆盖 × 无条件兼容性 × 跨题共现显著度）降序排列；其余情况按关键词名命中、技法数、案例 ID 稳定排序。
-- `limit`（默认 10，允许 1–50）、`offset`（默认 0，非负 63 位整数）。`next_offset` 在还有下一页时给出下一页偏移，否则为 `null`。
-
-响应为 JSON 对象：`available: true`、`read_only: true`、`index_source`（`builtin_fixture` 或 `env:PM_SUCCESS_CORPUS_INDEX`）、`using_builtin_fixture`、`load_warning`、`index_sha256`（索引规范 SHA-256）、`schema_version`、`generator`、`generator_version`、`corpus`（全部语料统计）、`assumptions`、`filters`（含 `query` / `techniques` / `exclude_grh` / `proof_role` / `target_profile` 回显）、`target_profile`、`total_matches`、`returned`、`next_offset`、`limit`、`offset`、`cases`、`policy`、`hint`。`cases` 每项是案例字段（`id` / `file_path`（相对路径）/ `corpus_source` / `namespace` / `decl_name` / `qualified_name` / `kind` / `line_no` / `signature_excerpt` / `imports` / `unconditional` / `assumes_grh` / `assumes_rh` / `assumes_eh` / `techniques` / `proof_role`）加上 `rank`、`score`（仅排序启发式，不是证明质量分）、`matched_techniques` 与 `matched_query_terms`。
-
-索引来源：Host 构造 `McpConfig` 时读取环境变量 `PM_SUCCESS_CORPUS_INDEX`（由 `pm-success-miner index` 生成的规范 JSON，≤256 MiB，加载时校验 `canonical_sha256` 与 `schema_version`）；未设置或加载失败时回退到内置精选夹具索引（10 个成功文件、16 条案例，其中 13 条无条件、3 条条件；1 个 `sorry` 文件与 1 个自定义 `axiom` 文件被排除），加载失败时响应带 `load_warning`。内置夹具的 `index_source` 为 `builtin_fixture`，Env 加载为 `env:PM_SUCCESS_CORPUS_INDEX`。返回的案例只是技法迁移线索，永远不是证明权威或可导入模块；在目标题中复用前必须在 Lean 中重新验证。
+工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 及其 `research` 子模块维护。兼容服务决定可见的探索工具，Rust 保留其有效声明并补齐缺失或无效的元数据。每个属性使用单一类型。跨字段约束见工具说明。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service --test mcp_schema_contract`。
 
 ## 4. 计数语义
 

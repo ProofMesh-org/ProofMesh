@@ -3,10 +3,6 @@ resolver = "2"
 members = [
     "tools/pm-tools",
     "crates/pm-domain",
-    "crates/pm-barrier-ledger",
-    "crates/pm-parity-lab",
-    "crates/pm-parity-daemon",
-    "crates/pm-success-miner",
     "crates/pm-worker",
     "crates/pm-executor",
     "crates/pm-data",
@@ -26,10 +22,8 @@ license = "MIT"
 
 [workspace.dependencies]
 pm-domain = { path = "crates/pm-domain" }
-pm-barrier-ledger = { path = "crates/pm-barrier-ledger" }
 pm-data = { path = "crates/pm-data" }
 pm-service = { path = "crates/pm-service" }
-pm-success-miner = { path = "crates/pm-success-miner" }
 pm-router = { path = "crates/pm-router" }
 async-trait = "0.1"
 axum = "0.8"

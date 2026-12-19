@@ -6,16 +6,12 @@ use std::collections::BTreeSet;
 /// Supported MCP protocol versions (newest first).
 pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
-pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposition_guide \
-    and check_route_barriers (351-entry frontier failure ledger) to avoid known dead ends. \
-    Call search_toolkit_catalog (with only_importable=true for Lean imports and Schema v2 \
-    filters: family_id/parity_class/shift_regime/representation_kind) for relevant kits and \
-    route barriers. Planners must call validate_parity_promotion before promoting parity \
-    research routes. Use a barrier ID to find related literature when available. Treat papers \
-    as leads, never Lean axioms. Establish the mathematical route, test boundaries and \
-    counterexamples, require strict Lean checks, and record difficulty and routing.";
+pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposition_guide. \
+    Check task failure history and search_toolkit_catalog for relevant references. \
+    Treat papers as leads, never Lean axioms. Establish the mathematical route, test boundaries \
+    and counterexamples, require strict Lean checks, and record difficulty and routing.";
 
-/// 29 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 27 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PROVER_TOOLS: &[&str] = &[
     "get_decomposition_guide",
     "list_global_notices",
@@ -29,8 +25,6 @@ pub const PROVER_TOOLS: &[&str] = &[
     "get_allowed_import_signatures",
     "search_task_imports",
     "search_toolkit_catalog",
-    "search_success_cases",
-    "check_route_barriers",
     "search_verified_lemmas",
     "list_failure_history",
     "list_open_nodes",
@@ -48,7 +42,7 @@ pub const PROVER_TOOLS: &[&str] = &[
     "get_lease_status",
 ];
 
-/// 22 Planner MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 21 Planner MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PLANNER_TOOLS: &[&str] = &[
     "run_red_team_audit",
     "get_metacognition_report",
@@ -71,7 +65,6 @@ pub const PLANNER_TOOLS: &[&str] = &[
     "get_merged_proof",
     "get_leaderboard",
     "get_task_credits",
-    "validate_parity_promotion",
 ];
 
 /// 10 Research/Exploration MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
@@ -135,7 +128,7 @@ pub const COLD_FALLBACK_TOOLS: &[&str] = &[
     "resolve_exploration",
 ];
 
-/// 48 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
+/// 45 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
 /// executed by Rust `McpService`.
 ///
 /// NOTE: `submit_skeleton` and `submit_refinement` intentionally remain routed to
@@ -171,9 +164,6 @@ pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "get_allowed_import_signatures",
     "search_task_imports",
     "search_toolkit_catalog",
-    "search_success_cases",
-    "check_route_barriers",
-    "validate_parity_promotion",
     "search_verified_lemmas",
     "list_tasks",
     "get_task_summary",

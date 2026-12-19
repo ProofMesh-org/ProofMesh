@@ -1,10 +1,6 @@
 //! Deterministic, offline search over an operator-built toolkit snapshot
 //! (`search_toolkit_catalog`), including reference-only research records.
 
-use super::promotion_gate::{
-    check_route_barriers_default, is_lowercase_sha256, is_valid_parity_class,
-    is_valid_representation_kind, is_valid_shift_regime, BarrierHit, RouteBarrierQuery,
-};
 use super::signatures::{
     contains_local_path, in_scope, is_valid_module_name, json_bytes, signature_index_ready,
     tokenize_needle, SignatureIndex, MAX_QUERY_BYTES, MAX_RESULTS, PAGE_BYTES,
@@ -14,13 +10,48 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
+pub const PARITY_CLASSES: [&str; 5] = [
+    "parity_blind",
+    "breaks_fixed_shift",
+    "breaks_reflected_hN",
+    "level_of_dist_gt_half",
+    "harman_type_ii",
+];
+
+pub const SHIFT_REGIMES: [&str; 4] = ["fixed_h", "averaged_h", "sparse_N", "reflected_all_even_N"];
+
+pub const REPRESENTATION_KINDS: [&str; 6] = [
+    "dirichlet_conv",
+    "fourier",
+    "ramanujan_sum",
+    "bilinear_matrix",
+    "divisor_slice",
+    "spectral_trace",
+];
+
+pub fn is_valid_parity_class(value: &str) -> bool {
+    PARITY_CLASSES.contains(&value)
+}
+
+pub fn is_valid_shift_regime(value: &str) -> bool {
+    SHIFT_REGIMES.contains(&value)
+}
+
+pub fn is_valid_representation_kind(value: &str) -> bool {
+    REPRESENTATION_KINDS.contains(&value)
+}
+
+pub fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub const SCHEMA_VERSION: i64 = 1;
 pub const SCHEMA_VERSION_V2: i64 = 2;
 pub const MAX_ENTRIES: usize = 2048;
 pub const MAX_STRING_BYTES: usize = 4096;
-/// Maximum failure-ledger hits echoed by `search_toolkit_catalog` (the
-/// dedicated `check_route_barriers` tool returns the full radar report).
-const SEARCH_BARRIER_HIT_LIMIT: usize = 6;
 pub const CATALOG_POLICY: &str = "This offline snapshot is reference material. \
 Lean compilation remains the correctness authority. Import a module only when \
 importable_in_task=true; direct_import also requires observed verifier_ready=true. \
@@ -1690,20 +1721,6 @@ impl ToolkitCatalog {
         } else {
             Value::Null
         };
-        // Failure-ledger radar for the same route query / parity / shift filters.
-        // Kept compact (top hits only) because search responses are capped at PAGE_BYTES.
-        let barrier_hits: Vec<Value> = {
-            let mut route_query = RouteBarrierQuery::new(query);
-            route_query.family_id = filters.family_id.clone();
-            route_query.parity_class = filters.parity_class.clone();
-            route_query.shift_regime = filters.shift_regime.clone();
-            check_route_barriers_default(&route_query)
-                .barrier_hits
-                .iter()
-                .take(SEARCH_BARRIER_HIT_LIMIT)
-                .map(BarrierHit::to_json)
-                .collect()
-        };
         let mut result = json!({
             "available": true,
             "schema_version": self.schema_version,
@@ -1716,7 +1733,6 @@ impl ToolkitCatalog {
             "entries": [],
             "next_offset": Value::Null,
             "uniformity_warning": uniformity_warning.clone(),
-            "barrier_hits": barrier_hits.clone(),
         });
         let total = annotated.len();
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
@@ -1747,7 +1763,6 @@ impl ToolkitCatalog {
                 "entries": candidate_entries,
                 "next_offset": cursor,
                 "uniformity_warning": uniformity_warning.clone(),
-                "barrier_hits": barrier_hits.clone(),
             });
             let mut chosen = entry_val;
             if json_bytes(&candidate) > PAGE_BYTES {
@@ -1767,7 +1782,6 @@ impl ToolkitCatalog {
                     "entries": [chosen.clone()],
                     "next_offset": cursor,
                     "uniformity_warning": uniformity_warning.clone(),
-                    "barrier_hits": barrier_hits.clone(),
                 });
             }
             if json_bytes(&candidate) > PAGE_BYTES {

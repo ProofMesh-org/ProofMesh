@@ -131,11 +131,6 @@ fn five_merged_kits_have_exact_importable_hits_and_zero_leakage() {
             assert!(entry["path"]
                 .as_str()
                 .is_some_and(|path| path.ends_with(&format!("{id}.lean"))));
-            assert_eq!(
-                result["barrier_hits"].as_array().map(Vec::len).unwrap_or(0),
-                0,
-                "exact kit lookup must not report barrier hits ({id})"
-            );
         }
     }
 
@@ -439,7 +434,6 @@ fn full_snapshot_evidence_harness() {
                 "non_kit_count": non_kit,
                 "first": hit_summary(entry),
                 "returned_ids": entries.iter().map(|entry| entry["id"].clone()).collect::<Vec<_>>(),
-                "barrier_hits": result["barrier_hits"].as_array().map(Vec::len).unwrap_or(0),
                 "uniformity_warning": result["uniformity_warning"],
             }));
         }
