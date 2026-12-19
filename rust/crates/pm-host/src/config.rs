@@ -18,8 +18,8 @@ mod tests;
 
 use parsing::traffic_config;
 pub(crate) use parsing::{
-    flag, is_loopback_host, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens,
-    parse_routes, parse_tier_rules, runtime_info, token_config,
+    flag, is_loopback_host, load_python_member_tokens, parse_member_tier_rules,
+    parse_member_tokens, parse_routes, parse_tier_rules, runtime_info, token_config,
 };
 
 pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
