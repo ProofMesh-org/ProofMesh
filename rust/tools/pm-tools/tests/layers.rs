@@ -178,9 +178,16 @@ fn architecture_gate_enforces_budgets_and_topics() {
         fs::write(root.join("crates/pm-service/src/lib.rs"), sample).unwrap();
         let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
         assert_eq!(code, 1, "expected topic block for: {sample}");
-        assert!(stderr.contains("research logic belongs in an external lab"), "{stderr}");
+        assert!(
+            stderr.contains("research logic belongs in an external lab"),
+            "{stderr}"
+        );
     }
-    fs::write(root.join("crates/pm-service/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(
+        root.join("crates/pm-service/src/lib.rs"),
+        "pub fn ok() {}\n",
+    )
+    .unwrap();
 
     // Oversized production file (> 1000 lines) is blocked.
     let big = "pub fn a() {}\n".repeat(1001);
@@ -192,8 +199,15 @@ fn architecture_gate_enforces_budgets_and_topics() {
 
     // New unapproved mock repository file is blocked.
     fs::create_dir_all(root.join("crates/pm-data/src/mock")).unwrap();
-    fs::write(root.join("crates/pm-data/src/mock/new.rs"), "pub struct M;\n").unwrap();
+    fs::write(
+        root.join("crates/pm-data/src/mock/new.rs"),
+        "pub struct M;\n",
+    )
+    .unwrap();
     let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
     assert_eq!(code, 1);
-    assert!(stderr.contains("new or expanded mock repository"), "{stderr}");
+    assert!(
+        stderr.contains("new or expanded mock repository"),
+        "{stderr}"
+    );
 }
