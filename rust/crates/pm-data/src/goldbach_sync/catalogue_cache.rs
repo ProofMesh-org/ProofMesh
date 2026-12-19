@@ -387,8 +387,18 @@ fn cache_only_infers_open_from_affirmative_publication() {
         (json!({}), false, Unknown, Unknown),
         (json!({}), true, Open, Unknown),
         (json!({"proved":true}), true, Open, Solved),
-        (json!({"proved":false,"refutation":true}), true, Solved, Solved),
-        (json!({"proved":false,"resolved":true}), true, Solved, Solved),
+        (
+            json!({"proved":false,"refutation":true}),
+            true,
+            Solved,
+            Solved,
+        ),
+        (
+            json!({"proved":false,"resolved":true}),
+            true,
+            Solved,
+            Solved,
+        ),
         (json!({"resolved":true}), true, Solved, Solved),
         (json!({"status":"closed"}), true, Solved, Solved),
     ] {
