@@ -147,3 +147,45 @@ def test_proxy_gzip_context_close_discards_a_partially_read_response():
     assert source.closed
     with pytest.raises(ValueError):
         decoded.read(1)
+
+
+def test_build_opener_does_not_shadow_caller_https_or_http_handlers():
+    import ssl
+    import urllib.request
+    from proofmesh.http_transport import KeepAliveHTTPSHandler, build_opener
+
+    ctx = ssl.create_default_context()
+    custom_https = KeepAliveHTTPSHandler(context=ctx)
+    opener = build_opener(custom_https)
+    https_handlers = [h for h in opener.handle_open["https"] if isinstance(h, urllib.request.HTTPSHandler)]
+    assert https_handlers == [custom_https]
+
+    plain_https = urllib.request.HTTPSHandler(context=ctx)
+    opener2 = build_opener(plain_https)
+    https_handlers2 = [h for h in opener2.handle_open["https"] if isinstance(h, urllib.request.HTTPSHandler)]
+    assert https_handlers2 == [plain_https]
+
+
+def test_is_gzip_encoded_checks_all_content_encoding_headers():
+    import email.message
+    from proofmesh.http_transport import _is_gzip_encoded
+
+    single = email.message.Message()
+    single.add_header("Content-Encoding", "gzip")
+    assert _is_gzip_encoded(single)
+
+    stacked = email.message.Message()
+    stacked.add_header("Content-Encoding", "gzip")
+    stacked.add_header("Content-Encoding", "deflate")
+    assert not _is_gzip_encoded(stacked)
+
+
+def test_worker_read_error_body_catches_incomplete_read():
+    import http.client
+    from proofmesh.worker import _read_error_body
+
+    class TruncatedError:
+        def read(self, _n):
+            raise http.client.IncompleteRead(b"partial", 10)
+
+    assert _read_error_body(TruncatedError()) == ""

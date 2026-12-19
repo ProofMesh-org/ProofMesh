@@ -28,10 +28,13 @@ async fn isolated_schema<F: std::future::Future<Output = ()> + 'static>(
     // Full schema migrations and DROP CASCADE each hold hundreds of PG locks.
     // Limit parallel schemas without serializing writers inside each scenario.
     static SCHEMAS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let _permit = SCHEMAS.acquire().await.unwrap();
+    let seq = NEXT_SCHEMA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let schema = format!(
-        "pm_sync_{}_{}",
+        "pm_sync_{}_{}_{}",
         std::process::id(),
+        seq,
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

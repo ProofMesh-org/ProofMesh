@@ -58,3 +58,19 @@ async fn disabled_web_login_stays_native() {
         assert_eq!(json(&body)["error"], "GitHub login is disabled");
     }
 }
+
+#[tokio::test]
+async fn discovery_does_not_trust_request_authority() {
+    let app = build_router(state_with(&[RouteGroup::Mcp]));
+    let req = Request::get("/.well-known/oauth-authorization-server")
+        .header("host", "untrusted.invalid:65536")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = call(app, req).await;
+    assert_eq!(status, 200);
+    assert!(!json(&body)["issuer"]
+        .as_str()
+        .unwrap()
+        .contains("untrusted.invalid"));
+}

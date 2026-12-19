@@ -518,7 +518,10 @@ fn full_snapshot_evidence_harness() {
     }
     assert_eq!(leakage_total, 0, "only_importable leakage must be zero");
 
-    // ---- negative controls: GRH-assuming kit and fixed-shift target warning ----
+    // ---- GRH dependency is a label, not a usability rejection; fixed-shift
+    // target warnings remain.  GRH/RH are Lean-proved in this project
+    // (`Main`/`ResearchSupport.GRH`), so `assumes_grh=true` must not produce a
+    // "searchable != usable" warning.
     let grh = loaded
         .search(
             "MajorArcGRH",
@@ -541,10 +544,11 @@ fn full_snapshot_evidence_harness() {
         .unwrap()
         .iter()
         .any(|value| value == "assumes_GRH"));
-    let grh_warning = grh_entry["usability_warning"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    assert!(
+        grh_entry["usability_warning"].is_null(),
+        "GRH dependency must not become a usability warning: {:?}",
+        grh_entry["usability_warning"]
+    );
     let target_filters = ToolkitSearchFilters {
         target_shift_regime: Some("reflected_all_even_N".into()),
         ..Default::default()
@@ -564,13 +568,10 @@ fn full_snapshot_evidence_harness() {
             &target_filters,
         )
         .expect("GRH target search");
-    let grh_target_warning = grh_target["entries"][0]["usability_warning"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
     assert!(
-        grh_target_warning.contains("assumes GRH"),
-        "targeted search must warn on GRH hit: {grh_target_warning}"
+        grh_target["entries"][0]["usability_warning"].is_null(),
+        "GRH dependency must not become a usability warning under a large-shift target: {:?}",
+        grh_target["entries"][0]["usability_warning"]
     );
     let fixed_target = loaded
         .search_with_filters(
@@ -632,8 +633,9 @@ fn full_snapshot_evidence_harness() {
             "only_importable_zero_leakage": leakage_total == 0,
             "precondition_fields_present_on_all_nine": true,
             "all_nine_unconditional_and_grh_free": true,
-            "grh_hit_warning_without_target": grh_warning,
-            "grh_hit_warning_with_unconditional_target": grh_target_warning,
+            "grh_dependency_label_no_warning": grh_entry["usability_warning"].is_null(),
+            "grh_hit_warning_without_target": grh_entry["usability_warning"],
+            "grh_hit_warning_with_unconditional_target": grh_target["entries"][0]["usability_warning"],
             "fixed_shift_hit_warning_with_large_shift_target": fixed_warning,
             "finite_only_hit_has_no_fixed_shift_warning": finite_only_target["entries"][0]["usability_warning"].is_null(),
         },
@@ -864,8 +866,9 @@ fn nine_merged_kits_have_exact_hits_preconditions_and_zero_leakage() {
             .any(|value| value.as_str() == Some("requires_inner_bound_input"))));
 
     // Usability warnings: with an unconditional / large-reflected-shift target,
-    // a GRH tool and a fixed-shift-only kit are flagged; a finite-only
-    // unconditional kit is not.  Without the target no warning is emitted.
+    // a fixed-shift-only kit is flagged; a finite-only unconditional kit is
+    // not. GRH/RH are proved locally, so a GRH dependency label is NOT a
+    // usability warning.  Without the target no warning is emitted.
     let target = ToolkitSearchFilters {
         target_shift_regime: Some("reflected_all_even_N".into()),
         ..Default::default()
@@ -893,8 +896,11 @@ fn nine_merged_kits_have_exact_hits_preconditions_and_zero_leakage() {
         .unwrap()
         .iter()
         .any(|value| value.as_str() == Some("assumes_GRH")));
-    let grh_warning = grh_hit["usability_warning"].as_str().expect("GRH warning");
-    assert!(grh_warning.contains("assumes GRH"), "{grh_warning}");
+    assert!(
+        grh_hit["usability_warning"].is_null(),
+        "GRH dependency must not become a usability warning: {:?}",
+        grh_hit["usability_warning"]
+    );
 
     let fixed = loaded
         .search_with_filters(
@@ -962,4 +968,102 @@ fn nine_merged_kits_have_exact_hits_preconditions_and_zero_leakage() {
         .is_some_and(|list| list
             .iter()
             .any(|value| value.as_str() == Some("reference_only"))));
+}
+
+#[test]
+fn eh_and_mixed_eh_grh_hits_still_warn_while_pure_grh_does_not() {
+    let raw = json!({
+        "schema_version": 2,
+        "revision": "b".repeat(40),
+        "source_repo": "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+        "lean_toolchain": "leanprover/lean4:v4.36.0",
+        "mathlib_rev": null,
+        "entries": [
+            {
+                "kind": "kit",
+                "id": "EHOnlyKit",
+                "stage": "verify",
+                "summary": "Finite interface assuming Elliott-Halberstam.",
+                "import": "GoldbachCircleToolkit.EHOnlyKit"
+            },
+            {
+                "kind": "kit",
+                "id": "EHGRHKit",
+                "stage": "verify",
+                "summary": "Finite interface assuming GRH and Elliott-Halberstam.",
+                "import": "GoldbachCircleToolkit.EHGRHKit"
+            },
+            {
+                "kind": "kit",
+                "id": "GRHOnlyKit",
+                "stage": "verify",
+                "summary": "Finite interface assuming GRH.",
+                "import": "GoldbachCircleToolkit.GRHOnlyKit"
+            }
+        ]
+    })
+    .to_string();
+    let loaded = ToolkitCatalog::from_json_str(&raw).expect("minimal EH/GRH catalog");
+    let filters = ToolkitSearchFilters {
+        target_shift_regime: Some("reflected_all_even_N".into()),
+        ..Default::default()
+    };
+    for (id, expected_grh, expected_eh, expected_warning) in [
+        ("EHOnlyKit", false, true, true),
+        ("EHGRHKit", true, true, true),
+        ("GRHOnlyKit", true, false, false),
+    ] {
+        let result = loaded
+            .search_with_filters(
+                id,
+                None,
+                None,
+                &SignatureIndex::default(),
+                None,
+                None,
+                None,
+                true,
+                10,
+                0,
+                &filters,
+            )
+            .expect("EH/GRH search");
+        let entry = result["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .expect("entry present");
+        assert_eq!(entry["assumes_grh"], json!(expected_grh), "{id}");
+        assert_eq!(entry["unconditional"], json!(false), "{id}");
+        let preconditions = entry["preconditions"].as_array().unwrap();
+        assert_eq!(
+            preconditions
+                .iter()
+                .any(|value| value.as_str() == Some("assumes_GRH")),
+            expected_grh,
+            "{id} GRH precondition"
+        );
+        assert_eq!(
+            preconditions
+                .iter()
+                .any(|value| value.as_str() == Some("assumes_EH")),
+            expected_eh,
+            "{id} EH precondition"
+        );
+        if expected_warning {
+            let warning = entry["usability_warning"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{id} must still warn for unproved EH"));
+            assert!(
+                warning.contains("not marked unconditional"),
+                "{id}: {warning}"
+            );
+        } else {
+            assert!(
+                entry["usability_warning"].is_null(),
+                "{id} pure GRH must not be warned as unusable"
+            );
+        }
+    }
 }

@@ -333,6 +333,32 @@ fn confirmation_write_failure_preserves_the_pre_send_fence() {
     assert!(listener.accept().is_err());
 }
 
+#[test]
+fn definitive_host_409_rejection_releases_completion_journal_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = open(&base, &path);
+    let mut l = lease(3);
+    thread::scope(|s| {
+        let sender = s.spawn(|| host.complete(&mut l, report()));
+        let (_, _, mut socket) = read_request(&listener);
+        let body = r#"{"error":"lease expired"}"#;
+        write!(
+            socket,
+            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        assert_eq!(sender.join().unwrap(), Err(Error::Status(409)));
+    });
+    assert_eq!(l.state(Instant::now()), State::Lost);
+    assert!(host.pending_completions(WORKER).unwrap().is_empty());
+}
+
 #[cfg(target_os = "linux")]
 #[path = "draft_roundtrip.rs"]
 mod draft_roundtrip;

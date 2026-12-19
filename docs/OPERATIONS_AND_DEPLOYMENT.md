@@ -2,6 +2,10 @@
 
 本文汇总 Host 实时大屏、两档自由组合邀请码、L1 沙箱安全边界、分布式验证池、客户端热升级、团队部署以及 Goldbach 协作边界。日常证明与调度工作流见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)，角色上手见[五分钟角色指南](ROLE_GUIDES.md)。
 
+> [!WARNING]
+> 本文保留的 `proofmesh serve`、`proofmesh verifier-worker` 等 `proofmesh` CLI 示例属于历史 Python Engine `2.14.0`（清理前提交 [`d5cd8cf`](https://github.com/ProofMesh-org/ProofMesh/tree/d5cd8cf6d7ba554a85d2e77cdfd0425d8bea4862)）的兼容部署。当前发行版的 `pyproject.toml` 不再安装该入口，不能直接执行这些命令。
+> 当前 Host 部署请使用 [pm-host 服务配置](../deploy/pm-host.service.example)；v3 新成员及 Verifier 使用[成员接入](MEMBER_ONBOARDING.md)。历史准入部署须单独核对兼容服务、数据库与 Worker 版本。
+
 ## 查询流量与限流
 
 Rust Host 默认使用 `PROOFMESH_TRAFFIC_MODE=observe`。先在 staging 观察一个覆盖峰值和空闲的周期，
@@ -313,7 +317,7 @@ sha256sum "$LAKE_PROJECT/lake-manifest.json"
 }
 ```
 
-启动 Host 和成员 Worker。私有 registry 的登录由 Worker 宿主机负责。
+以下 `proofmesh serve` / `proofmesh verifier-worker --admission` 是上述历史 Python Engine `2.14.0` 的私有基线准入示例，需要该兼容版本提供 Host 准入路由。[v3 参与者容器](MEMBER_ONBOARDING.md#verifier)共享草稿时不使用该参数。私有 registry 的登录由 Worker 宿主机负责。
 
 ```sh
 proofmesh serve --verifier-mode remote --verifier-backend lean --verifier-admission-policy policy.json
@@ -324,7 +328,9 @@ proofmesh verifier-worker --url "$BASE" --admission
 
 ### Goldbach 团队基线与 tier 准入
 
-v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后处理共享草稿，详见[验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。升级参与者基础镜像时同步核对 pm-service 的 verifier/validation.rs 中的 Lean 工具链和 Mathlib 修订号。先部署支持共享草稿的 Host，再发布配套 Worker 和安装包。旧 Host 不会确认共享能力，Compose 会保持未就绪。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
+v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后处理共享草稿，详见[验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。下文保留历史 Python Engine `2.14.0` 的 `proofmesh` CLI 与 Goldbach 团队基线准入流程；需要对应兼容 Host 和 Worker，不适用于当前 v3 安装包。
+
+升级参与者基础镜像时同步核对 pm-service 的 verifier/validation.rs 中的 Lean 工具链和 Mathlib 修订号。先部署支持共享草稿的 Host，再发布配套 Worker 和安装包。旧 Host 不会确认共享能力，Compose 会保持未就绪。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
 
 1. 从 Goldbach 的公开检出按提交导出干净的 `lean/` 构建上下文。启用 Goldbach 构建时，[Verifier Dockerfile](../deploy/Dockerfile.verifier) 校验 Lean 版本与 Lake 锁文件，预热 Mathlib，构建官方 `grh_show_term` 的 `GRH` 目标及 `checklemma`。需要的公开社区模块通过空格分隔的 `COMMUNITY_TARGETS` 随团队镜像预编译。Linux amd64 和 arm64 使用对应的 Lean 发布校验和。
 
@@ -530,13 +536,22 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 
 ## Caddy 与 pm-host 的同域部署
 
-同机部署时，Caddy 接收公网 HTTPS，并为集群快照、Verifier 列表、任务列表与详情、调度队列和排行榜启用 Zstandard 和 gzip 协商压缩。将 [pm-host.service.example](../deploy/pm-host.service.example)、[pm-host.env.example](../deploy/pm-host.env.example) 和 [Caddyfile.example](../deploy/Caddyfile.example) 配套使用。服务单元读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`；启动前准备已迁移的 PostgreSQL 16 数据库和 Host 凭据。
+同机部署时，Caddy 接收公网 HTTPS，并在站点启用 Zstandard 和 gzip 协商压缩。将 [pm-host.service.example](../deploy/pm-host.service.example)、[pm-host.env.example](../deploy/pm-host.env.example) 和 [Caddyfile.example](../deploy/Caddyfile.example) 配套使用。服务单元读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`；启动前准备已迁移的 PostgreSQL 16 数据库和 Host 凭据。
 
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |
 | `/api/*`、`/mcp`、GitHub 登录和账户 JSON、Client 下载 | `127.0.0.1:8788`，对应环境样例的 `PROOFMESH_RUST_BIND` | 使用测试成员凭据请求 `/api/health`；确认 `/client-bundle.json` 对应待发布的版本 |
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`，可用 `PROOFMESH_WEB_UPSTREAM` 指向实际 Web 服务 | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics` | Caddy 直接响应 404 | 本机采集器直连 `http://127.0.0.1:8788/metrics`，按 Host 配置认证 |
+
+**公网压缩要求。** 外部客户端须在 `Accept-Encoding` 中明确接受 gzip 或 zstd（权重大于零），并按响应的 `Content-Encoding` 解压。以下请求缺少支持的编码时，Caddy 在转发前返回 429 和 `Retry-After: 60`。仅等待重试无法解决编码不兼容，切换前应先升级旧客户端和自写脚本。
+
+- `GET /api/*`（保留 `/api/health` 和 `/api/runtime` 探针），以及 `GET /mcp`。
+- `POST /mcp` 的所有工具调用，以及 `POST /api/verifiers/{jobs,builds,certificates}/claim`。Verifier 的心跳、续租和完成回执继续放行。
+
+模板按直连地址豁免 IPv4 和 IPv6 回环请求。若另有公网 IP 入口，同步应用相同规则。自检经公网回源时优先让探针支持 gzip，必要时仅在部署配置中将本机专用地址加入 `uncompressed` 的豁免列表。若前置代理从回环地址连接 Caddy，应在最外层执行拦截。
+
+从外部请求 `/api/cluster/live?public=1`，分别发送 `Accept-Encoding: identity`、`br`、`gzip;q=0` 验证 429，再用 `gzip` 和 `zstd` 核对 200 与实际编码。小响应可能无需压缩。
 
 `pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。
 

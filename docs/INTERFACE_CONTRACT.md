@@ -102,6 +102,8 @@ Rust `pm-host` 原生处理下列网页和账号路由，无需 Python fallback 
 - 凭据边界：instance credential 仅限其 Prover session；named Prover member token 必需；
   verifier role 可访问 Worker 端点及健康、节点池、公开快照等明确允许的查询；越权一律 403。
 
+`jobs/claim` 的 `claim_id` 是幂等键：响应丢失后带同一 `claim_id` 重试返回已租出的同一作业，不重复占用槽位、不增加尝试次数、也不延长租约；租约已过期则不再重放。
+
 模块清单过大时，Worker 在每次心跳的 `capabilities.inventory_batch` 中携带同一 `id`（32 位小写十六进制）和 `total`，按从 0 开始的 `index` 顺序发送。Host 暂存中间页，响应顶层的 `inventory_batch` 为已接收的批次 ID；Worker 核对后再发送下一页。最后一页提交完整清单后返回正常心跳响应。上传期间继续使用上一次完整清单。单页心跳可省略批次字段。
 
 ### 2.6 动态子路由（regex 全匹配）
@@ -153,7 +155,7 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 
 - `query`（可选字符串，≤256 UTF-8 字节）：按字母数字切词后全部词都须命中（子串、大小写不敏感），匹配 `decl_name` / `qualified_name` / `namespace` / `file_path` / `signature_excerpt` / 技法标签 / `proof_role` / `corpus_source` / `imports`；空串表示不按关键词过滤。非字母数字组成的非空查询返回 400。
 - `techniques`（可选数组，≤20 项）：每项必须是 20 个技法指纹之一，语义为“同时具备全部列出技法”；未知技法返回 400。
-- `exclude_grh`（可选布尔，默认 `false`）：为 `true` 时只返回 `unconditional=true` 的案例；这些案例的 `assumes_grh`、`assumes_rh`、`assumes_eh` 必为 `false`（零泄漏）。
+- `exclude_grh`（可选布尔，默认 `false`）：为 `true` 时只返回 `unconditional=true` 的案例；这些案例的 `assumes_grh`、`assumes_rh`、`assumes_eh` 必为 `false`（零泄漏）。RH/GRH 已在 Goldbach 主干完成 Lean 证明，因此默认不排除 GRH 案例；该参数只用于显式请求 GRH-free 视角。
 - `proof_role`（可选）：9 类证明角色之一（`identity_regroup` / `l2_energy_bound` / `sieve_lower_bound` / `sieve_upper_bound` / `exponential_sum_cancellation` / `reflected_correlation` / `distribution_level` / `obstruction_certificate` / `helper_lemma`）。
 - `target_profile`（可选）：`strong_goldbach_reflected_parity` / `blue_linnik_short_shift_minor_arc` / `harman_bilinear_sieve_improvement` 之一。给出后只保留至少命中一个画像技法（coverage > 0）的案例，并按画像分数（技法覆盖 × 无条件兼容性 × 跨题共现显著度）降序排列；其余情况按关键词名命中、技法数、案例 ID 稳定排序。
 - `limit`（默认 10，允许 1–50）、`offset`（默认 0，非负 63 位整数）。`next_offset` 在还有下一页时给出下一页偏移，否则为 `null`。
@@ -283,7 +285,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-summa
 
 `GET /api/me/agents?activity=1` 在已有活动响应上增加可选 `goldbach_points`。仅当前成员经核验的 GitHub UID 可以看到对应回执。整数 `solve` 与 `heartbeat` 分别累计本站同步的过题分和保底分。可选 `last` 给出最近一次分配变动的 gap 和 points，`report` 给出最近报备的 desk、gap、next_bonus_at 或 error。到账数据来自同步回执，最终以主站个人榜为准。
 
-网关从官方 status 首次观察到 accepted 且核对 verdict、提交编号与运行编号时，在写入 accepted 的同一 PostgreSQL 事务中冻结贡献输入。上传回执、kernel_verified 和他人过题均不触发。每个 desk 和 submission_id 对应唯一批次。同步进程先持久化权重再发送，不重算历史榜单。未绑定成员保留在分母，后续按 github_members 补领。主站自行确认首解、并发份额或共享奖池，未结算时延迟重试。等待结算期间保留已确认金额。posted 必须覆盖请求中的全部 UID，金额须为非负整数。no_credit 以空 awards 明确撤销。主站撤销或更正后按新旧回执差额更新个人记录。
+网关从官方 status 首次观察到 accepted 且核对 verdict、提交编号与运行编号时，在写入 accepted 的同一 PostgreSQL 事务中冻结贡献输入。上传回执、kernel_verified 和他人过题均不触发。每个 desk 和 submission_id 对应唯一批次。同步进程先持久化权重再发送，不重算历史榜单。未绑定成员保留在分母，后续按 github_members 补领。主站自行确认首解、并发份额或共享奖池，未结算时延迟重试。等待结算期间保留已确认金额。posted 必须覆盖请求中的全部 UID，金额须为非负整数。no_credit 以空 awards 明确撤销。reversed 对本地已入账的该批次逐笔追加 reversal 事件使净额归零并保留上次结算金额作为历史；冲销只匹配该批次精确的 desk、submission_id 与成员结算键（含更正代次），不会命中 subject 恰好相同的其他 desk 手工确认批次。首次发送时固化 UID 到成员 ID 的映射，之后成员解绑或改名仍按该映射归属与冲销；之后如收到更正后的 posted，按新旧回执净差额重新结算该批次。
 
 主站仅通过 HTTPS 接收两个服务端 POST。签名头为 X-PM-Time（Unix 秒）和 X-PM-Signature（对 POST、路径、时间和原始 JSON 正文以换行分隔的内容计算 HMAC-SHA256，十六进制）。普通成员不持有服务凭据。
 

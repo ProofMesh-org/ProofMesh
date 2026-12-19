@@ -176,15 +176,39 @@ pub async fn report_tick_with_stop(
     }
 }
 
+/// Resolve the member id of every UID in a frozen request body against the
+/// roster captured at freeze time. Returns `None` unless every member maps.
+fn uid_members_for_body(body: &str, roster: &Roster) -> Option<Vec<(u64, String)>> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let members = value.get("members")?.as_array()?;
+    if members.is_empty() {
+        return None;
+    }
+    let uid_to_member: std::collections::BTreeMap<u64, &str> = roster
+        .iter()
+        .map(|(member, (uid, _))| (*uid, member.as_str()))
+        .collect();
+    let mut mapping = Vec::with_capacity(members.len());
+    for member in members {
+        let uid = member.get("uid")?.as_u64()?;
+        let member_id = uid_to_member.get(&uid)?;
+        mapping.push((uid, (*member_id).to_string()));
+    }
+    Some(mapping)
+}
+
 /// Persist one item's transport-state fields, reloading the latest staging
 /// document so ledger-applied confirmed state is never clobbered (T2).
+#[allow(clippy::too_many_arguments)]
 async fn persist_item_state(
     pool: &PgPoolHandle,
+    desk: Option<&str>,
     receipt_key: &str,
     reported: bool,
     attempts: u32,
     stuck: bool,
     frozen_body: Option<&str>,
+    frozen_uid_members: Option<&[(u64, String)]>,
 ) -> Result<bool, DataError> {
     for _ in 0..3 {
         let mut snapshot = load_staging_snapshot(pool).await?;
@@ -192,7 +216,7 @@ async fn persist_item_state(
             .doc
             .items
             .iter_mut()
-            .find(|item| item.receipt_key == receipt_key)
+            .find(|item| item.receipt_key == receipt_key && item.desk.as_deref() == desk)
         else {
             return Ok(false);
         };
@@ -201,6 +225,9 @@ async fn persist_item_state(
         item.report_stuck = stuck;
         if let Some(body) = frozen_body {
             item.frozen_request_body = Some(body.to_string());
+        }
+        if let Some(mapping) = frozen_uid_members {
+            item.frozen_uid_members = Some(mapping.to_vec());
         }
         if save_staging_cas(pool, &snapshot.doc, snapshot.version).await? {
             return Ok(true);
@@ -275,6 +302,7 @@ async fn report_tick_inner(
         // on every retry, so a roster that grew in the meantime cannot rebuild
         // a different body and trip the receiver's (desk, submission_id) conflict.
         let mut frozen_body = original.frozen_request_body.clone();
+        let mut frozen_uid_members = original.frozen_uid_members.clone();
         if attempts >= MAX_REPORT_ATTEMPTS {
             stuck = true;
             changed = true;
@@ -312,17 +340,25 @@ async fn report_tick_inner(
                 Ok(body) => {
                     frozen_body = Some(body.clone());
                     changed = true;
+                    if frozen_uid_members.is_none() {
+                        if let Some(mapping) = uid_members_for_body(&body, &roster) {
+                            frozen_uid_members = Some(mapping);
+                            changed = true;
+                        }
+                    }
                     // Persist the frozen body BEFORE the first send so a crash
                     // after the receiver succeeds cannot lose it and force a
                     // re-send with a different body (review: persist-then-send).
                     if original.frozen_request_body.is_none() {
                         let _ = persist_item_state(
                             pool,
+                            Some(&identity.desk),
                             &original.receipt_key,
                             reported,
                             attempts,
                             stuck,
                             Some(&body),
+                            frozen_uid_members.as_deref(),
                         )
                         .await;
                     }
@@ -461,11 +497,13 @@ async fn report_tick_inner(
         if changed {
             match persist_item_state(
                 pool,
+                original.desk.as_deref(),
                 &original.receipt_key,
                 reported,
                 attempts,
                 stuck,
                 frozen_body.as_deref(),
+                frozen_uid_members.as_deref(),
             )
             .await
             {
@@ -562,7 +600,29 @@ pub fn spawn_proofmesh_report_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::receiver_origin;
+    use super::{receiver_origin, uid_members_for_body};
+    use pm_data::goldbach_report::Roster;
+
+    #[test]
+    fn frozen_uid_members_require_every_body_uid_to_map() {
+        let roster: Roster = [
+            ("m-a".to_string(), (101, "alice".to_string())),
+            ("m-b".to_string(), (102, "bob".to_string())),
+        ]
+        .into_iter()
+        .collect();
+        let both = r#"{"members":[{"uid":101},{"uid":102}]}"#;
+        assert_eq!(
+            uid_members_for_body(both, &roster),
+            Some(vec![(101, "m-a".to_string()), (102, "m-b".to_string())])
+        );
+        let partial: Roster = [("m-a".to_string(), (101, "alice".to_string()))]
+            .into_iter()
+            .collect();
+        assert_eq!(uid_members_for_body(both, &partial), None);
+        assert_eq!(uid_members_for_body(r#"{"members":[]}"#, &roster), None);
+        assert_eq!(uid_members_for_body("{bad", &Roster::new()), None);
+    }
 
     #[test]
     fn receiver_origin_accepts_https_and_literal_loopback() {

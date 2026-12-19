@@ -88,7 +88,15 @@ def exercise(url, token, db, proxy, author):
     with db.transaction() as conn:
         notice = broadcasts.publish(conn, "host", "maintenance", "Maintenance notice")
     for method in ("initialize", "tools/list"):
-        feed = rpc(method)["_meta"]["proofmesh/broadcasts"]
+        # Broadcast attachment is best-effort under the router's read budget; retry briefly on CI I/O jitter.
+        deadline = time.monotonic() + 5
+        reply = rpc(method)
+        while "proofmesh/broadcasts" not in (reply.get("_meta") or {}) and time.monotonic() < deadline:
+            time.sleep(0.1)
+            reply = rpc(method)
+        meta = reply.get("_meta") or {}
+        assert "proofmesh/broadcasts" in meta, (method, sorted(reply))
+        feed = meta["proofmesh/broadcasts"]
         assert [row["id"] for row in feed["notices"]] == [notice["id"]]
         assert "request_key" not in feed["notices"][0]
     assert call("acknowledge_global_notice", notice_id=notice["id"]) == {"acknowledged": notice["id"]}
@@ -236,7 +244,8 @@ def run(args, stack):
                PROOFMESH_RUST_HOST_TOKEN=secrets.token_urlsafe(32), PROOFMESH_RUST_GITHUB_LOGIN="1",
                PROOFMESH_RUST_GITHUB_ENFORCED="1", PROOFMESH_OPEN_REGISTRATION="1", PROOFMESH_RUST_ROUTES="health,runtime,tasks,mcp,verifiers",
                PROOFMESH_RUST_BACKEND="lean", PROOFMESH_RUST_L1_SANDBOX="remote",
-               PROOFMESH_FALLBACK_UPSTREAM=f"http://127.0.0.1:{srv.server_port}", RUST_LOG="error")
+               PROOFMESH_FALLBACK_UPSTREAM=f"http://127.0.0.1:{srv.server_port}",
+               RUST_LOG="error,pm_router::routes=warn")
     subprocess.run([args.host, "--migrate"], check=True, env=env)
     host = stack.enter_context(subprocess.Popen([args.host], env=env))
     stack.callback(host.terminate)

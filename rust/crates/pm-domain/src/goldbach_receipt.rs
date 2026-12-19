@@ -140,7 +140,17 @@ pub fn reconcile_observation(
     now: f64,
     observation: Observation<'_>,
 ) -> Option<Recovery> {
+    if !now.is_finite() || now < 0. || outbox["schema_version"].as_u64() != Some(1) {
+        return None;
+    }
     let entry = outbox["entries"].get(key)?;
+    let task = entry["task_id"].as_str()?;
+    if entry["action"] != "submit"
+        || entry["idempotency_key"] != key
+        || submit_key(task, entry["artifact_sha256"].as_str()?)? != key
+    {
+        return None;
+    }
     let state = entry["state"].as_str()?;
     if !matches!(
         state,
@@ -148,7 +158,6 @@ pub fn reconcile_observation(
     ) {
         return recover(outbox, jobs, key, now);
     }
-    let task = entry["task_id"].as_str()?;
     let job = jobs["jobs"].get(task)?;
     let blocked = state == "FAILED_TERMINAL";
     if blocked {
@@ -164,6 +173,7 @@ pub fn reconcile_observation(
             return None;
         }
     }
+    let payload = &entry["payload"];
     let Observation { status, requested } = observation;
     let account = job["account"].as_str()?;
     if status["gap"] != task
@@ -173,7 +183,17 @@ pub fn reconcile_observation(
         || (!blocked && job["state"] != "submitting")
         || entry["remote_ref"] != ""
         || entry["attempts"].as_u64()? == 0
+        || job["outbox_key"] != key
+        || job["outbox_uuid"] != entry["submission_uuid"]
+        || entry["submission_uuid"].as_str()?.trim().is_empty()
+        || payload["head"].as_str()?.trim().is_empty()
+        || payload["head"] != job["head"]
+        || payload["version"].as_u64().is_none()
+        || payload["version"] != job["version"]
+        || !matches!(payload["submit_format"].as_str()?, "source" | "kproof")
+        || payload["submit_format"] != job["submit_format"]
         || now < entry["updated_at"].as_f64()?
+        || now < job["updated"].as_f64()?
     {
         return None;
     }

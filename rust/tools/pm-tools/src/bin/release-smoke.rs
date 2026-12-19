@@ -185,6 +185,16 @@ fn check_report(report: Option<Value>) -> Result<bool, String> {
     Ok(steps["claim"]["claimed_job"].as_bool() == Some(true))
 }
 
+async fn cleanup_container(name: &str) {
+    let mut cmd = Command::new("docker");
+    cmd.args(["rm", "-f", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let _ = timeout(Duration::from_secs(5), cmd.status()).await;
+}
+
 async fn run_probe(opts: &Args, token: &str) -> Result<bool, String> {
     let mut env_file = tempfile::Builder::new()
         .prefix("proofmesh-smoke-")
@@ -197,7 +207,7 @@ async fn run_probe(opts: &Args, token: &str) -> Result<bool, String> {
     getrandom::getrandom(&mut random).map_err(|_| "cannot generate worker ID")?;
     let id = format!("release-smoke-{}", hex::encode(random));
     let mut child = Command::new("docker")
-        .args(["run", "--rm", "--env-file"])
+        .args(["run", "--rm", "--name", &id, "--env-file"])
         .arg(env_file.path())
         .arg(format!("{}@{}", opts.image, opts.digest))
         .args([
@@ -235,10 +245,12 @@ async fn run_probe(opts: &Args, token: &str) -> Result<bool, String> {
         Ok(Ok(status)) => status,
         Ok(Err(reason)) => {
             let _ = child.kill().await;
+            cleanup_container(&id).await;
             return Err(reason.into());
         }
         Err(_) => {
             let _ = child.kill().await;
+            cleanup_container(&id).await;
             return Err(format!("probe timed out after {}s", opts.timeout));
         }
     };

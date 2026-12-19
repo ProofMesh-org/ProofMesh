@@ -46,6 +46,37 @@ impl Verdict {
     }
 }
 
+fn frozen_type_expr(signature: &str) -> Option<String> {
+    let normalized = signature.replace("\r\n", "\n");
+    let rest = normalized.strip_prefix("theorem ")?;
+    let name = rest.split_whitespace().next()?;
+    let after_name = rest.strip_prefix(name)?.trim_start();
+    let mut depth = 0usize;
+    let mut colon_pos = None;
+    for (idx, ch) in after_name.char_indices() {
+        match ch {
+            '(' | '[' | '{' | '⦃' => depth += 1,
+            ')' | ']' | '}' | '⦄' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 && !after_name[idx..].starts_with(":=") => {
+                colon_pos = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let idx = colon_pos?;
+    let binders = after_name[..idx].trim();
+    let ty = after_name[idx + 1..].trim();
+    if ty.is_empty() {
+        return None;
+    }
+    if binders.is_empty() {
+        Some(format!("({ty})"))
+    } else {
+        Some(format!("(∀ {binders}, ({ty}))"))
+    }
+}
+
 fn frozen<'a>(visible: &str, signature: &'a str) -> Option<&'a str> {
     let name = signature
         .strip_prefix("theorem ")?
@@ -312,6 +343,7 @@ impl Verifier<'_> {
             }
             targets.push(target);
         }
+        let mut frozen_types = Vec::with_capacity(module.signatures.len());
         for signature in module.signatures {
             if !signature
                 .strip_prefix("theorem ")
@@ -321,6 +353,9 @@ impl Verifier<'_> {
             {
                 return finish(false, false, Some(EnvFault), "invalid frozen signature");
             }
+            let Some(type_expr) = frozen_type_expr(signature) else {
+                return finish(false, false, Some(EnvFault), "invalid frozen signature");
+            };
             let Some(name) = frozen(&visible, signature) else {
                 return finish(
                     true,
@@ -333,6 +368,7 @@ impl Verifier<'_> {
                 return finish(false, false, Some(EnvFault), "duplicate audit target");
             }
             targets.push(name);
+            frozen_types.push(type_expr);
         }
         let Some(qualified) = crate::scope::resolve(&visible, &targets) else {
             return finish(
@@ -343,6 +379,12 @@ impl Verifier<'_> {
             );
         };
         let targets = qualified.iter().map(String::as_str).collect::<Vec<_>>();
+        let frozen_checks: Vec<(&str, String)> =
+            if matches!(mode, Check::Environment | Check::Axioms(_)) {
+                Vec::new()
+            } else {
+                targets.iter().copied().zip(frozen_types).collect()
+            };
         #[cfg(target_os = "linux")]
         let _reader = match crate::workspace_lock(
             self.workspace_lock,
@@ -443,6 +485,7 @@ impl Verifier<'_> {
             stop,
             Some(version),
             audit,
+            &frozen_checks,
             if lean_path.is_some() { None } else { self.lake },
             lean_path,
         );

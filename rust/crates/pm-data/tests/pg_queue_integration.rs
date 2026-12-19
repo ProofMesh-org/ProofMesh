@@ -2045,3 +2045,151 @@ async fn postgres_claim_matches_worker_required_imports() {
     admin.close().await;
     result.unwrap();
 }
+
+/// #413 §2: `claim_id` is the worker's idempotency key. A claim whose response was lost is
+/// retried with the same `claim_id`; the Host must hand back the job it already leased
+/// instead of claiming a second one and orphaning the first until its lease expires.
+#[tokio::test]
+async fn postgres_claim_verification_job_replays_the_same_claim_id() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping claim_id replay contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!(
+        "pm_claimid_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let dsn_for_task = dsn.clone();
+    let schema_for_task = schema.clone();
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task))
+                .await;
+            let pool = PgPoolHandle::connect(&PgPoolConfig {
+                max_connections: 4,
+                acquire_timeout: Duration::from_secs(10),
+                statement_timeout: Some(Duration::from_secs(15)),
+                ..PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task)
+            })
+            .await
+            .unwrap();
+            let repo = PgRepositories::new(pool.clone())
+                .with_notify_channel(queue_channel_for_schema(Some(&schema_for_task)));
+
+            sqlx::query(
+                "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
+                 VALUES ('worker-replay', 1, 'ada', 'lean', 2, 100.0)",
+            )
+            .execute(pool.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at)
+                 VALUES ('job-replay-1', 'L1', 'lean', 'QUEUED', 'first', 100.0),
+                        ('job-replay-2', 'L1', 'lean', 'QUEUED', 'second', 101.0),
+                        ('job-replay-3', 'L1', 'lean', 'QUEUED', 'third', 102.0)",
+            )
+            .execute(pool.pool())
+            .await
+            .unwrap();
+
+            let claim = |claim_id: &str, now: f64| ClaimVerificationJobRequest {
+                caller_trusted: true,
+                worker_id: "worker-replay".into(),
+                worker_member_id: Some("ada".into()),
+                backend: "lean".into(),
+                kinds: vec!["L1".into()],
+                claim_id: Some(claim_id.into()),
+                lease_ttl_seconds: 60.0,
+                now,
+                ..Default::default()
+            };
+
+            let first = repo
+                .claim_verification_job(&claim("claim-a", 200.0))
+                .await
+                .unwrap()
+                .expect("first claim");
+            let replay = repo
+                .claim_verification_job(&claim("claim-a", 201.0))
+                .await
+                .unwrap()
+                .expect("a retried claim_id must return the job it already leased");
+            assert_eq!(
+                replay.job_id, first.job_id,
+                "a retried claim_id must return the job it already leased"
+            );
+            assert_eq!(
+                replay.lease_epoch, first.lease_epoch,
+                "replay must not advance the lease epoch"
+            );
+            assert_eq!(
+                replay.attempts, first.attempts,
+                "replay must not burn another attempt"
+            );
+            assert_eq!(
+                replay.lease_expires_at, first.lease_expires_at,
+                "replay must not extend the lease"
+            );
+
+            let (claimed, active_jobs, attempt_rows): (i64, i32, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM verification_jobs WHERE status = 'CLAIMED'),
+                        (SELECT active_jobs FROM verifier_workers WHERE worker_id = 'worker-replay'),
+                        (SELECT count(*) FROM verification_attempts WHERE job_id = $1)",
+            )
+            .bind(&first.job_id)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                (claimed, active_jobs, attempt_rows),
+                (1, 1, 1),
+                "replay must not claim a second job, double-count the slot, or open a second attempt"
+            );
+
+            // A different claim_id is a new request and takes the next job.
+            let second = repo
+                .claim_verification_job(&claim("claim-b", 202.0))
+                .await
+                .unwrap()
+                .expect("second claim");
+            assert_ne!(second.job_id, first.job_id);
+
+            // An expired lease is no longer owned by the claim_id.
+            let stale = repo
+                .claim_verification_job(&claim("claim-a", 400.0))
+                .await
+                .unwrap();
+            assert!(
+                stale.as_ref().map(|job| job.job_id.as_str()) != Some(first.job_id.as_str()),
+                "an expired lease must not be replayed"
+            );
+            pool.close().await;
+        }))
+        .await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}

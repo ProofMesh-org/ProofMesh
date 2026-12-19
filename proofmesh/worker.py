@@ -68,7 +68,7 @@ def _read_error_body(exc):
     """Read a bounded, decoded error body from an HTTPError; empty when unreadable."""
     try:
         return exc.read(PROBE_ERROR_BODY_BYTES).decode("utf-8", "replace").strip()
-    except (OSError, ValueError):
+    except TRANSPORT_ERRORS:
         return ""
 
 
@@ -277,8 +277,10 @@ class VerifierWorker:
         except HTTPError as exc:
             # Keep the Host's own error text: the compatibility probe and operator
             # diagnostics quote it, and it is gone once the connection closes.
-            exc.probe_body = _read_error_body(exc)
-            exc.close()
+            try:
+                exc.probe_body = _read_error_body(exc)
+            finally:
+                exc.close()
             raise
 
     def _post(self, path, payload, timeout=10):
@@ -1103,9 +1105,9 @@ class VerifierWorker:
         keeper.start()
         try:
             if build_job:
-                completion = self._module_build_result(job)
+                completion = self._module_build_result(job, lease_lost)
             elif certificate_job:
-                completion = self._certificate_result(job)
+                completion = self._certificate_result(job, lease_lost)
             else:
                 completion = self._verification_result(job, lease_lost)
             if lease_lost.is_set():
@@ -1185,14 +1187,17 @@ class VerifierWorker:
             with self._lock:
                 self._active -= 1
 
-    def _module_build_result(self, job):
+    def _module_build_result(self, job, lease_lost=None):
         try:
             policy = AdmissionPolicy(self.baseline_policy)
             if job["baseline_id"] != policy.baseline_id:
                 raise ValueError("module build does not match the configured worker baseline")
             # The single-container model publishes into the local Lake tree; the
             # old docker-commit image path belongs to DEL-19.
-            self.verifier.build_module(job["module"], job.get("image"), policy.baseline)
+            with ExitStack() as stack:
+                if lease_lost is not None:
+                    stack.enter_context(compile_lease(lease_lost, job.get("remaining_seconds")))
+                self.verifier.build_module(job["module"], job.get("image"), policy.baseline)
             with self._lock:
                 self._selfcheck_result = None
                 self._selfcheck_due = 0
@@ -1244,11 +1249,13 @@ class VerifierWorker:
         return {"result": payload, "environment_fingerprint": confirmed,
                 "environment_verified": confirmed is not None}
 
-    def _certificate_result(self, job):
+    def _certificate_result(self, job, lease_lost=None):
         try:
             if goldbach.digest(job["source"].encode("utf-8")) != job["source_sha256"]:
                 raise ValueError("certificate source digest does not match the job")
             with ExitStack() as stack:
+                if lease_lost is not None:
+                    stack.enter_context(compile_lease(lease_lost, job.get("remaining_seconds")))
                 stack.enter_context(self.verifier.workspace_reader())
                 paths, _ = self._job_overlays({**job, "kind": "L1"}, stack, certificate=True)
                 result = goldbach.certificate(self.verifier, job["source"], job["module"], job["statement"],

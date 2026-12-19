@@ -54,14 +54,19 @@ impl PublicReader {
         })
     }
 }
+const MAX_RETRY_AFTER_SECS: f64 = 3600.0;
+
 fn retry_at(raw: &str, now: f64) -> f64 {
+    let raw = raw.trim();
     if let Ok(seconds) = raw.parse::<u64>() {
-        return now + seconds.max(1) as f64;
+        return now + (seconds.max(1) as f64).min(MAX_RETRY_AFTER_SECS);
     }
     httpdate::parse_http_date(raw)
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(now + 60., |d| d.as_secs_f64().max(now + 1.))
+        .map_or(now + 60., |d| {
+            d.as_secs_f64().clamp(now + 1., now + MAX_RETRY_AFTER_SECS)
+        })
 }
 #[async_trait]
 impl Reader for PublicReader {
@@ -298,6 +303,11 @@ mod tests {
         assert_eq!(retry_at("Thu, 01 Jan 1970 00:01:30 GMT", 10.), 90.);
         assert_eq!(retry_at("bad", 10.), 70.);
         assert_eq!(retry_at("0", 10.), 11.);
+        assert_eq!(retry_at("9999999999", 10.), 10. + MAX_RETRY_AFTER_SECS);
+        assert_eq!(
+            retry_at("Thu, 01 Jan 2099 00:00:00 GMT", 10.),
+            10. + MAX_RETRY_AFTER_SECS
+        );
     }
     #[test]
     fn restrict_public_reader_origin() {

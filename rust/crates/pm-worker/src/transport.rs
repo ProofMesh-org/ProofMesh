@@ -225,9 +225,23 @@ impl Host {
         };
         // SQLite contention may have consumed the remaining lease interval.
         if Instant::now() >= lease.deadline() {
+            if let Some((journal, ticket)) = journal_ticket {
+                journal.release(ticket)?;
+            }
+            lease.abort_completion();
             return Err(Error::NotReady);
         }
-        let reply = self.post(&["jobs", &lease.job().job_id, "complete"], &body)?;
+        let reply = match self.post(&["jobs", &lease.job().job_id, "complete"], &body) {
+            Ok(reply) => reply,
+            Err(Error::Status(code @ (400 | 403 | 404 | 409))) => {
+                if let Some((journal, ticket)) = journal_ticket {
+                    journal.release(ticket)?;
+                }
+                lease.abort_completion();
+                return Err(Error::Status(code));
+            }
+            Err(error) => return Err(error),
+        };
         if reply["ok"] != true {
             return Err(Error::InvalidReply);
         }
