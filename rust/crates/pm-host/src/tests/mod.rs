@@ -198,9 +198,14 @@ async fn anonymous_live_snapshot_cache_shares_misses_and_refreshes_once() {
         });
     }
     let mut misses = 0;
+    let mut first = None;
     while let Some(reply) = requests.join_next().await {
         let (item, hit) = reply.unwrap();
         assert_eq!(item.etag, snapshot(1).etag);
+        let bytes = item.json_bytes().unwrap();
+        let original = first.get_or_insert_with(|| bytes.clone());
+        assert_eq!(bytes.as_ptr(), original.as_ptr());
+        assert_eq!(bytes.as_ref(), br#"{"online":{"total_nodes":1}}"#);
         misses += usize::from(!hit);
     }
     assert_eq!(misses, 1);
@@ -216,6 +221,29 @@ async fn anonymous_live_snapshot_cache_expires_from_completion() {
     let (newer, hit) = cache.get_or_load(async { Ok(snapshot(2)) }).await.unwrap();
     assert!(!hit);
     assert_eq!(newer.etag, snapshot(2).etag);
+}
+
+#[tokio::test]
+async fn anonymous_live_expiry_changes_bytes_even_when_weak_etag_matches() {
+    let cache = SnapshotCache::new(Duration::from_millis(10));
+    let view = |time| {
+        let payload = serde_json::json!({"runtime":{"server_time":time}});
+        LiveSnapshot {
+            etag: pm_service::live::snapshot_etag(&payload, true),
+            payload,
+        }
+    };
+    let (first, _) = cache.get_or_load(async { Ok(view(1)) }).await.unwrap();
+    let retained = first.json_bytes().unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let (next, hit) = cache.get_or_load(async { Ok(view(2)) }).await.unwrap();
+    assert!(!hit);
+    assert_eq!(first.etag, next.etag);
+    assert_eq!(retained.as_ref(), br#"{"runtime":{"server_time":1}}"#);
+    assert_eq!(
+        next.json_bytes().unwrap().as_ref(),
+        br#"{"runtime":{"server_time":2}}"#
+    );
 }
 
 #[tokio::test]
@@ -244,7 +272,9 @@ async fn anonymous_live_snapshot_cache_never_shares_member_responses() {
             .cluster_live(auth, now, public, None, 90., full)
             .await
             .unwrap();
-        assert_eq!(live.payload["runtime"]["server_time"], expected);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&live.json_bytes().unwrap()).unwrap();
+        assert_eq!(payload["runtime"]["server_time"], expected);
     }
     let online = service
         .cluster_live(
@@ -257,8 +287,9 @@ async fn anonymous_live_snapshot_cache_never_shares_member_responses() {
         )
         .await
         .unwrap();
-    assert!(online.payload.get("runtime").is_none());
-    assert!(online.payload.get("online").is_some());
+    let payload: serde_json::Value = serde_json::from_slice(&online.json_bytes().unwrap()).unwrap();
+    assert!(payload.get("runtime").is_none());
+    assert!(payload.get("online").is_some());
     assert!(service
         .cluster_live(&anon, 104., false, None, 90., full)
         .await

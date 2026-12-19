@@ -33,8 +33,8 @@ use pm_domain::{
 };
 use pm_router::{
     build_router, now_seconds, AccountControlService, AppState, DeviceFlowControlService,
-    FallbackHandler, McpAuthOutcome, McpControlService, MetricsService, PlannerControlService,
-    ReadService, RouterTelemetry, RuntimeFlags, SettingsControlService,
+    FallbackHandler, LiveResponse, McpAuthOutcome, McpControlService, MetricsService,
+    PlannerControlService, ReadService, RouterTelemetry, RuntimeFlags, SettingsControlService,
     UnwiredAccountControlService, UnwiredDeviceFlowService, VerifierControlService,
 };
 use pm_service::account::sha256_hex;
@@ -86,7 +86,7 @@ pub(crate) struct SnapshotCache {
 
 struct SnapshotLoad {
     completed: std::time::Instant,
-    value: Result<LiveSnapshot, DomainError>,
+    value: Result<LiveResponse, DomainError>,
 }
 
 impl SnapshotCache {
@@ -103,9 +103,9 @@ impl SnapshotCache {
     pub(crate) async fn get_or_load(
         &self,
         load: impl std::future::Future<Output = Result<LiveSnapshot, DomainError>>,
-    ) -> Result<(LiveSnapshot, bool), DomainError> {
+    ) -> Result<(LiveResponse, bool), DomainError> {
         if self.ttl.is_zero() {
-            return load.await.map(|snapshot| (snapshot, false));
+            return load.await.map(|snapshot| (snapshot.into(), false));
         }
         let cell = {
             let mut slot = self.slot.lock().expect("live cache");
@@ -120,7 +120,7 @@ impl SnapshotCache {
         let cached = cell
             .get_or_init(|| async {
                 hit = false;
-                let value = load.await;
+                let value = load.await.and_then(LiveResponse::shared);
                 SnapshotLoad {
                     completed: std::time::Instant::now(),
                     value,
@@ -242,7 +242,7 @@ impl ReadService for UnwiredReadService {
         _host_started_at: Option<f64>,
         _online_window_seconds: f64,
         _sections: pm_service::live::LiveSections,
-    ) -> Result<LiveSnapshot, DomainError> {
+    ) -> Result<LiveResponse, DomainError> {
         Err(unwired())
     }
 
