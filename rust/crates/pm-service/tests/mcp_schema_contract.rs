@@ -480,7 +480,9 @@ async fn mcp_planner_bounds_notice_cursors_and_dispatch_wire_types_match_handler
         assert_eq!(schema(name)["required"], json!(["notice_id"]));
     }
     let queue = &schema("get_dispatch_queue")["properties"];
-    assert!(queue.get("required_tags").is_none());
+    assert_eq!(queue["required_tags"]["type"], "array");
+    assert_eq!(queue["required_tags"]["items"]["type"], "string");
+    assert_eq!(queue["required_tags"]["items"]["minLength"], 1);
     assert_eq!(queue["limit"]["type"], "string");
     assert_eq!(queue["ready_only"]["type"], "string");
     assert_eq!(queue["ready_only"]["enum"], json!(["true", "false"]));

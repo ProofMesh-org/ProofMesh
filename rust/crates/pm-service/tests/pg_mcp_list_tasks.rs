@@ -162,3 +162,186 @@ async fn native_create_rejects_unchecked_preludes_and_stores_blanks_as_empty() {
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn dispatch_queue_honours_typed_limits_text_clients_and_task_tags() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::query(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,tags) VALUES
+        ('t-alpha','Demo.Alpha','True','[]','lean','["alpha","shared"]'),
+        ('t-beta','Demo.Beta','True','[]','lean','["beta","shared"]')"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES
+        ('t-alpha','a1','OPEN','True','[]'),('t-alpha','a2','OPEN','True','[]'),
+        ('t-beta','b1','OPEN','True','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(r#"UPDATE nodes SET depends_on='["a1"]' WHERE node_id='a2'"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    let repo = PgRepositories::new(pool.clone());
+    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let service = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let session = McpSession::from_auth(AuthContext {
+        member_id: Some("Plan".into()),
+        primary_role: Some("planner".into()),
+        roles: BTreeSet::from(["planner".to_string()]),
+        ..Default::default()
+    });
+    let call = async |mut args: serde_json::Value| {
+        args["model_id"] = json!("gpt-6.2-astra");
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"get_dispatch_queue","arguments":args}});
+        let McpOutcome::Reply(response) =
+            service.dispatch(&session, &request, 1_700_000_000.).await
+        else {
+            panic!("expected native MCP reply")
+        };
+        response["result"].clone()
+    };
+    let parse = |reply: serde_json::Value| {
+        assert_eq!(reply["isError"], false, "{reply}");
+        serde_json::from_str::<serde_json::Value>(reply["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let full = parse(call(json!({})).await);
+    assert_eq!(full["queue"].as_array().unwrap().len(), 3, "{full}");
+    let one = parse(call(json!({"limit":1,"ready_only":false})).await);
+    assert_eq!(one["queue"].as_array().unwrap().len(), 1);
+    let old = parse(call(json!({"limit":"1","ready_only":"false"})).await);
+    assert_eq!(one, old);
+    let ready = parse(call(json!({"ready_only":true})).await);
+    let old_ready = parse(call(json!({"ready_only":"true"})).await);
+    assert_eq!(ready, old_ready);
+    let eligible = ready["queue"].as_array().unwrap();
+    assert_eq!(eligible.len(), 2, "{ready}");
+    assert!(eligible.iter().all(|row| row["node_id"] != "a2"));
+    let beta = parse(call(json!({"required_tags":["shared","beta"]})).await);
+    assert_eq!(beta["active_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(beta["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(beta["queue"][0]["node_id"], "b1");
+    let empty = parse(call(json!({"required_tags":["alpha","beta"]})).await);
+    assert_eq!(empty["queue"], json!([]));
+    for args in [
+        json!({"required_tags":"alpha"}),
+        json!({"required_tags":[" "]}),
+        json!({"required_tags":[1]}),
+        json!({"limit":0}),
+        json!({"limit":1.5}),
+        json!({"ready_only":1}),
+    ] {
+        let response = call(args.clone()).await;
+        assert_eq!(response["isError"], true, "{args} => {response}");
+    }
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn postgres_notice_replay_delivery_acknowledgement_and_revoke_share_one_record() {
+    use pm_data::McpProverRepository;
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let args = json!({"request_key":"demo","audience":"agent","level":"info","body":"New agenda","public":false});
+    let publish = async |now| {
+        repo.prover_notice_call("publish_global_notice", "Plan", &args, now)
+            .await
+            .unwrap()
+    };
+    let first = publish(100.).await;
+    let again = publish(101.).await;
+    assert_eq!(first, again);
+    let id = first["id"].as_i64().unwrap();
+    let list = async |who: &str, now| {
+        repo.prover_notice_call("list_global_notices", who, &json!({"unread":true}), now)
+            .await
+            .unwrap()
+    };
+    let delivered = list("Ada", 102.).await;
+    assert_eq!(delivered["notices"][0]["id"], id);
+    assert_eq!(delivered["next_cursor"], id);
+    let key = json!({"notice_id":id});
+    repo.prover_notice_call("acknowledge_global_notice", "Ada", &key, 103.)
+        .await
+        .unwrap();
+    assert_eq!(list("Ada", 104.).await["notices"], json!([]));
+    assert_eq!(list("Bo", 104.).await["notices"][0]["id"], id);
+    repo.prover_notice_call("revoke_global_notice", "Plan", &key, 105.)
+        .await
+        .unwrap();
+    assert_eq!(list("Bo", 106.).await["notices"], json!([]));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM global_notices WHERE request_key='demo' AND revoked_at IS NOT NULL",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
+    use pm_data::{DataError, McpProverRepository};
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES ('r','Demo.Plan','True','[]','lean')").execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES ('r','n','OPEN','True','[]')").execute(pool.pool()).await.unwrap();
+    let proposal = json!({"target_node_id":"n","glue_proof":"demo","rationale":"fixture"});
+    let outcome = repo
+        .prover_replan_call("propose_replan", "Ada", &proposal, 1.)
+        .await;
+    assert!(
+        matches!(outcome, Err(DataError::Unavailable(_))),
+        "{outcome:?}"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM replan_proposals")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES ('p','r','n','Ada','[]','fixture','test',1,1)").execute(pool.pool()).await.unwrap();
+    let review = async |who: &str, decision: &str| {
+        repo.prover_replan_call(
+            "review_replan_proposal",
+            who,
+            &json!({"proposal_id":"p","decision":decision}),
+            2.,
+        )
+        .await
+    };
+    assert!(matches!(
+        review("Plan", "approve").await,
+        Err(DataError::Unavailable(_))
+    ));
+    let (a, b) = tokio::join!(review("Plan", "reject"), review("Other", "reject"));
+    let winner = match (a, b) {
+        (Ok(w), Err(DataError::Conflict(_))) | (Err(DataError::Conflict(_)), Ok(w)) => w,
+        pair => panic!("one review must commit: {pair:?}"),
+    };
+    let row: (String, String) =
+        sqlx::query_as("SELECT status,reviewed_by FROM replan_proposals WHERE proposal_id='p'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(row.0, "REJECTED");
+    assert_eq!(winner["reviewed_by"], row.1);
+    pool.close().await;
+    cleanup.finish().await;
+}

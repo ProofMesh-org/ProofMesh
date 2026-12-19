@@ -156,13 +156,9 @@ pub fn rank_less(a: &RankParts, b: &RankParts) -> Ordering {
     key(a).cmp(&key(b))
 }
 
-/// Retired `get_dispatch_queue` query inputs, validated.
-///
-/// `required_tags` mirrors a retired quirk: the HTTP route hands
-/// `unique_list` a string where it demands a list, so a present `required_tags`
-/// query value is always a 400; only a programmatic caller could supply tags,
-/// and the queue route has no such caller. The field stays so the shape is
-/// visible to the engine.
+/// Dispatch candidates filtered by task tags and caller capabilities.
+/// The HTTP query parser accepts scalar text only. Native MCP also supplies
+/// a validated list of required tags, which the workbench applies together.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DispatchQuery {
     pub model_family: String,

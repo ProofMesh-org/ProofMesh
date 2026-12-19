@@ -455,14 +455,15 @@ fn contract(name: &str, upstream: bool) -> Contract {
         "get_cluster_verifiers" => (
             "List verifier workers and their current status.", &[], json!({}),
         ),
-        // planner_tools reads these fields as text. DispatchQuery rejects a
-        // present required_tags, even an empty list, on this route.
+        // Keep scalar text for existing tool clients. Only native MCP accepts
+        // a JSON array for the all-of task tag filter.
         "get_dispatch_queue" => (
-            "Inspect dispatch candidates for a model. Pass limit and ready_only as strings.",
+            "Inspect dispatch candidates. Pass limit and ready_only as strings. Tasks must match every required tag.",
             &[], json!({
                 "model_family":model_id(), "model_id":model_id(),
                 "limit":{"type":"string","pattern":"^[1-9][0-9]*$","default":"50"},
                 "ready_only":{"type":"string","enum":["true","false"],"default":"false"},
+                "required_tags":{"type":"array","items":nonempty()},
             }),
         ),
         "create_task" => (
