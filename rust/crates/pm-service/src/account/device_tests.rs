@@ -748,7 +748,8 @@ async fn account_migration_rechecks_deadline_and_preserves_failed_request() {
     assert_eq!(request["roles"], r#"["draft_verifier"]"#);
     assert!(request.get("credential_hash").is_none());
     repo.seed(|s| s.github_legacy_deadline = Some(101.));
-    let review = |action: &str| json!({"action":action,"github_id":42,"request_id":request["request_id"]});
+    let review =
+        |action: &str| json!({"action":action,"github_id":42,"request_id":request["request_id"]});
     assert!(matches!(
         svc.manage("Admin", "", review("approve"), 101.).await,
         Err(DomainError::Forbidden(_))

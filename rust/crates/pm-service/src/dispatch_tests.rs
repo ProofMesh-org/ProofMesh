@@ -50,8 +50,8 @@ fn query_rejects_bad_values_with_retired_messages() {
             "invalid model_family",
         ),
     ] {
-        let error = DispatchQuery::parse(args.0, args.1, args.2, args.3, args.4)
-            .expect_err("must fail");
+        let error =
+            DispatchQuery::parse(args.0, args.1, args.2, args.3, args.4).expect_err("must fail");
         assert!(
             format!("{error:?}").contains(message),
             "{error:?} must contain {message}"

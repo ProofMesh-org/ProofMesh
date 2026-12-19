@@ -2,8 +2,7 @@
 //! (`search_toolkit_catalog`), including reference-only research records.
 
 use super::signatures::{
-    json_bytes, signature_index_ready, tokenize_needle, SignatureIndex, MAX_QUERY_BYTES,
-    MAX_RESULTS, PAGE_BYTES,
+    json_bytes, tokenize_needle, SignatureIndex, MAX_QUERY_BYTES, MAX_RESULTS, PAGE_BYTES,
 };
 use super::toolkit_annotate::{annotate_entry, usability_warning};
 pub use super::toolkit_preconditions::{
@@ -108,7 +107,7 @@ impl Default for ToolkitCatalog {
     }
 }
 
-const V2_ENTRY_FIELDS: [&str; 9] = [
+pub(super) const V2_ENTRY_FIELDS: [&str; 9] = [
     "family_id",
     "parity_class",
     "shift_regime",

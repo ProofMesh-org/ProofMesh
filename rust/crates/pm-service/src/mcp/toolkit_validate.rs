@@ -1,6 +1,7 @@
 use super::signatures::{contains_local_path, is_valid_module_name};
 use super::toolkit::{
     is_valid_id, validate_and_normalize_v2_fields, KNOWN_SHIFT_REGIMES, MAX_STRING_BYTES,
+    V2_ENTRY_FIELDS,
 };
 use super::toolkit_preconditions::attach_usage_preconditions;
 use serde_json::{json, Map, Value};
