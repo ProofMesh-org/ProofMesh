@@ -17,6 +17,8 @@ on:
   push:
     branches: [dev]
     paths:
+      - 'tests/test_cross_repo_pin.py'
+      - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
       - 'scripts/e2e_project_workbenches.py'
       - 'tests/cross_repo/**'
       - 'proofmesh/schema/sql/migrations/0016-project-workbenches.sql'
@@ -113,3 +115,11 @@ jobs:
             cat "$RUNNER_TEMP/cross-repo-summary.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload redacted workbench results
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbench-cross-repo
+          path: ${{ runner.temp }}/cross-repo-summary.json
+          if-no-files-found: error
+          retention-days: 14

@@ -93,6 +93,10 @@ python3 scripts/e2e_project_workbenches.py \
   --bench-lean4 ../ProofMesh-Bench-Lean4
 ```
 
+默认要求两个研究台的 HEAD 与固定版本一致，工作区没有暂存、未暂存或未跟踪的改动（Git 忽略的文件除外）。仅本地排查可用 `--allow-unpinned` 跳过这两项检查。两份清单、报告和完整 Lean 规划草案仍须与固定摘要一致。草案摘要覆盖子目标、胶水和可组装状态，包含末尾的换行符。
+
+加入 `--output-json <文件>` 可保存去敏结果。CI 将同一文件作为 `workbench-cross-repo` 构件保留 14 天。比对时先确认 `pins.pm_checkout`、输入清单摘要及两个研究台版本。PM 提交号只标识检出版本，本地复现时请从该版本重新构建 Host。
+
 独立跨仓 CI 见 [.github/workflows/workbench-cross-repo.yml](../.github/workflows/workbench-cross-repo.yml)（常规主仓 CI 仍保持零外部研究台编译依赖）。
 
 ## 暂停、回滚与恢复

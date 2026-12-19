@@ -575,11 +575,27 @@ def verify_git_pin(repo_dir: Path, expected_commit: str, label: str, allow_unpin
             f"git-pin/{label}",
             f"expected HEAD {expected_commit}, got {actual}",
         )
+    if not allow_unpinned and subprocess.check_output(
+        ["git", "-C", str(repo_dir), "status", "--porcelain=v1", "--untracked-files=all"]
+    ):
+        raise CrossRepoMismatchError(f"git-pin/{label}", "workbench checkout has local changes")
     return actual
 
 
+def verify_lean_draft(draft_bytes: bytes, expected: str) -> str:
+    """Pin the entire draft, including glue, statements and dependency readiness."""
+    digest = sha256_bytes(draft_bytes)
+    if digest != expected:
+        raise CrossRepoMismatchError("draft/lean4-proof", f"expected {expected}, got {digest}")
+    return digest
+
+
 def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
-    pin = load_pin(Path(args.pin_file))
+    if not __debug__:
+        raise RuntimeError("run the regression with Python assertions enabled")
+    pin_path = Path(args.pin_file)
+    pin = load_pin(pin_path)
+    pm_commit = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
     b725 = pin["bench_725"]
     blean = pin["bench_lean4"]
     bench_725 = Path(args.bench_725).resolve()
@@ -862,7 +878,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             "assemblable_when_verified": lean4_plan["assemblable_when_verified"],
         }
         draft_text = json.dumps(draft_payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
-        draft_sha = sha256_bytes(draft_text.encode("utf-8"))
+        draft_sha = verify_lean_draft(draft_text.encode("utf-8"), blean["expected_draft_sha256"])
         draft_config_sha = sha256_bytes(blean["skeleton_source"].encode("utf-8"))
 
         claim_theorem = http_call(
@@ -949,6 +965,9 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         "issue": pin["issue"],
         "stage": pin["stage"],
         "pins": {
+            "pm_checkout": pm_commit,
+            "pin_sha256": sha256_bytes(pin_path.read_bytes()),
+            "require_clean_benches": not args.allow_unpinned,
             "bench_725": pin_725_sha,
             "bench_lean4": pin_lean_sha,
             "manifest_725_sha256": sha256_bytes(manifest_725_bytes),
@@ -971,6 +990,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             "verification_status": theorem_after["verification_status"],
             "source_evidence_level": theorem_after["source"]["evidence_level"],
             "lean4_children": child_ids,
+            "lean4_config_sha256": draft_config_sha,
             "lean4_draft_sha256": draft_sha,
             "lean4_draft_review_status": fetched_draft["review_status"],
         },
@@ -996,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--schema", help="Optional PostgreSQL schema for pm-host")
     parser.add_argument("--pin-file", default=str(DEFAULT_PIN_FILE), help="Path to versioned cross-repo pin JSON")
     parser.add_argument("--output-json", help="Optional path to write redacted deterministic summary JSON")
-    parser.add_argument("--allow-unpinned", action="store_true", help="Skip strict git rev-parse HEAD equality check")
+    parser.add_argument("--allow-unpinned", action="store_true", help="Allow changed workbench commits or working trees for local diagnosis")
     args = parser.parse_args(argv)
 
     summary = run_e2e(args)
