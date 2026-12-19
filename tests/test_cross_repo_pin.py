@@ -175,8 +175,21 @@ def _summary():
             "source_evidence_level": "numerical",
         },
         "verifier": {"offline_examples_verified": True},
-        "checks": {"unique_event_history": True},
+        "checks": {"unique_event_history": True, "lean_pause_and_resume": True},
     }
+
+
+@pytest.mark.parametrize("result", [False, None, 1])
+def test_two_runs_cannot_both_omit_or_skip_lean_pause(result):
+    e2e = _load_e2e_module()
+    first, second = _summary(), _summary()
+    for summary in (first, second):
+        if result is None:
+            del summary["checks"]["lean_pause_and_resume"]
+        else:
+            summary["checks"]["lean_pause_and_resume"] = result
+    with pytest.raises(e2e.CrossRepoMismatchError, match="repeat/checks"):
+        e2e.check_repeat(first, second)
 
 
 def test_compare_clean_runs_saves_both_raw_digests_even_on_drift(tmp_path, monkeypatch):

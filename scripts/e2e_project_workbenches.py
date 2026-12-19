@@ -22,7 +22,8 @@ to either workbench process:
    draft with 24-way concurrent replay, verifying ``SUBMITTED / pending / unverified``.
 7. Restarts ``pm-host`` without ``projects`` (verifying local ``404`` and zero
    legacy fallback hits), restarts with ``projects`` (verifying state and
-   receipt replay), and runs explicit 1-byte tamper negative checks.
+   receipt replay), pauses and resumes Lean with 725 active, and runs explicit
+   1-byte tamper negative checks.
 8. Exercises offline queue receipts if a pinned Verifier checkout is supplied.
 """
 
@@ -31,6 +32,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -859,6 +861,64 @@ def verify_lean_draft(text: str, digest: str, delivery_id: str, expected_templat
     return actual
 
 
+def check_lean_pause(
+    base: str, secret: str, *,
+    new_probe: dict[str, Any], new_theorem: dict[str, Any],
+    theorem: dict[str, Any], source: dict[str, Any], draft: dict[str, Any],
+    submission: dict[str, Any], receipt: dict[str, Any],
+) -> None:
+    """Pause the target bench on the same Host, retaining both sides of the reference."""
+    call = partial(http_call, base, secret)
+
+    def toggle(bench: str, revision: int, enabled: bool) -> None:
+        binding = call(
+            "Plan", "PUT", f"/alpha/benches/{bench}",
+            {"expected_revision": revision, "enabled": enabled},
+        )
+        if binding["revision"] != revision + 1 or binding["enabled"] is not enabled:
+            raise CrossRepoMismatchError("lean-pause/" + bench, "unexpected binding revision or state")
+
+    def history(enabled: bool) -> None:
+        if call("Ada", "POST", "/alpha/work/theorem/deliveries", submission) != receipt:
+            raise CrossRepoMismatchError("lean-pause/replay", "draft replay changed the receipt")
+        if call("Ada", "GET", "/alpha/work/theorem") != dict(theorem, enabled=enabled):
+            raise CrossRepoMismatchError("lean-pause/theorem", "work, reference or events changed")
+        for actor, label, expected in (("Plan", "draft", draft), ("Ada", "source", source)):
+            if call(actor, "GET", f"/alpha/deliveries/{expected['delivery_id']}") != expected:
+                raise CrossRepoMismatchError("lean-pause/" + label, "historical delivery changed")
+
+    toggle("parity-725", 2, True)
+    # The source is already linked to the original theorem. Use independent work
+    # so that only the binding state can block a new creation or claim.
+    independent = {k: v for k, v in new_theorem.items() if k != "source"}
+    call("Plan", "POST", "/alpha/work", dict(independent, work_id="lean-waiting"))
+    toggle("lean4-proof", 1, False)
+    claim = {"work_version": 1, "expected_epoch": 0}
+    waiting = "/alpha/work/lean-waiting/claim"
+    blocked = dict(independent, work_id="lean-blocked")
+    for actor, path, body in (
+        ("Plan", "/alpha/work", blocked),
+        ("Ada", waiting, claim),
+    ):
+        if call(actor, "POST", path, body, expected_status=409)["error"] != "bench_paused":
+            raise CrossRepoMismatchError("lean-pause/block", f"unexpected rejection at {path}")
+    call("Ada", "GET", "/alpha/work/lean-blocked", expected_status=404)
+
+    # Retry the exact creation that was denied while 725 was paused.
+    call("Plan", "POST", "/alpha/work", new_probe)
+    probe_lease = call("Author", "POST", f"/alpha/work/{new_probe['work_id']}/claim", claim)
+    if probe_lease["holder_id"] != "Author" or probe_lease["lease_epoch"] != 1:
+        raise CrossRepoMismatchError("lean-pause/725", "expected the first probe lease")
+    history(False)
+
+    toggle("lean4-proof", 2, True)
+    call("Plan", "POST", "/alpha/work", blocked)
+    lease = call("Ada", "POST", waiting, claim)
+    if lease["holder_id"] != "Ada" or lease["lease_epoch"] != 1:
+        raise CrossRepoMismatchError("lean-pause/resume", "expected the first waiting work lease")
+    history(True)
+
+
 def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
     if not __debug__:
         raise RuntimeError("run the regression with Python assertions enabled")
@@ -1120,22 +1180,15 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             {"expected_revision": 1, "enabled": False},
         )
         assert pause_resp["revision"] == 2 and pause_resp["enabled"] is False
-        paused_err = http_call(
-            base,
-            secret,
-            "Plan",
-            "POST",
-            "/alpha/work",
-            {
-                "work_id": "probe-2",
-                "bench_id": "parity-725",
-                "manifest_version": b725["manifest_version"],
-                "kind": "hypothesis_probe",
-                "title": "Blocked while paused",
-                "spec": {"max_n": 1006},
-            },
-            expected_status=409,
-        )
+        new_probe = {
+            "work_id": "probe-2",
+            "bench_id": "parity-725",
+            "manifest_version": b725["manifest_version"],
+            "kind": "hypothesis_probe",
+            "title": "Blocked while paused",
+            "spec": {"max_n": 1006},
+        }
+        paused_err = http_call(base, secret, "Plan", "POST", "/alpha/work", new_probe, expected_status=409)
         assert paused_err["error"] == "bench_paused"
         print("[6/8] Referenced Lean work created (OPEN/unverified/numerical), beta isolated, 725 paused.", flush=True)
 
@@ -1257,6 +1310,11 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         restored_probe = http_call(base_on, secret, "Author", "GET", "/alpha/work/probe")
         if restored_probe != dict(probe_work, enabled=False):
             raise CrossRepoMismatchError("restore/probe", "replay changed the probe work")
+        check_lean_pause(
+            base_on, secret, new_probe=new_probe, new_theorem=theorem_body,
+            theorem=theorem_after, source=fetched_source, draft=fetched_draft,
+            submission=submit_draft_body, receipt=draft_receipt,
+        )
         assert not fallback_hits, f"project requests leaked to fallback after restore: {fallback_hits}"
 
     tamper_results = run_tamper_negative_checks(pin, manifest_725_bytes, report_725_bytes)
@@ -1339,6 +1397,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             "concurrency_workers": pin["concurrency"]["workers"],
             "cross_project_beta_404": True,
             "pause_725_blocks_new_work": True,
+            "lean_pause_and_resume": True,
             "route_disable_404_zero_fallback": True,
             "route_restore_replay_consistent": True,
             "unique_event_history": True,
@@ -1360,6 +1419,9 @@ def comparable_summary(summary: dict[str, Any]) -> dict[str, Any]:
         or not all(pins.get(k) for k in ("pm_checkout", "bench_725", "bench_lean4", "verifier"))
     ):
         raise CrossRepoMismatchError("repeat/pins", "repeat requires fixed four-repo inputs")
+    checks = summary.get("checks")
+    if not isinstance(checks, dict) or checks.get("lean_pause_and_resume") is not True:
+        raise CrossRepoMismatchError("repeat/checks", "missing Lean target pause and recovery")
     verifier = summary.get("verifier")
     if not isinstance(verifier, dict) or verifier.get("offline_examples_verified") is not True:
         raise CrossRepoMismatchError("repeat/verifier", "missing offline verifier checks")
