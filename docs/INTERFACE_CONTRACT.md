@@ -106,6 +106,8 @@ Rust `pm-host` 原生处理下列网页和账号路由，无需 Python fallback 
 
 模块清单过大时，Worker 在每次心跳的 `capabilities.inventory_batch` 中携带同一 `id`（32 位小写十六进制）和 `total`，按从 0 开始的 `index` 顺序发送。Host 暂存中间页，响应顶层的 `inventory_batch` 为已接收的批次 ID；Worker 核对后再发送下一页。最后一页提交完整清单后返回正常心跳响应。上传期间继续使用上一次完整清单。单页心跳可省略批次字段。
 
+心跳的 `capabilities` 必须是 JSON 对象，序列化后不超过 8 MiB（与 Worker 单次心跳的载荷预算一致）；超过返回 400。Host 只持久化自己认识的顶层 capability 字段，未知字段会被丢弃，已知字符串、嵌套对象与模块名均受独立上限约束。
+
 #### 验证作业的丢包重试（迁移 0017）
 
 - 每次新的 `jobs/claim` 生成一个非空 `claim_id`。未收到响应时，保留该 ID、Worker 身份、准入、实例、过滤和租约参数。只要原租约仍有效，同一 Worker 从任一已升级的 Host 重发都能取回相同作业和 epoch，即使当前槽位已满。返回的 `lease_ttl` 为剩余时间。空领单不占用该 ID。省略 ID 的旧客户端没有领单重放保证。
@@ -151,6 +153,12 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
   review_exploration_candidate, resolve_exploration
 - **SCOPED_TOOLS（8）** = RESEARCH_TOOLS − {claim_exploration, claim_next_exploration}
 - **ADMIN_TOOLS（2）**：publish_global_notice, revoke_global_notice
+
+启用原生验证执行器时，`submit_skeleton` 和 `submit_refinement` 会向受信 Worker 提交 L1 胶水证明。入队事务提交后，监听队列的进程会收到 `verification_queued:<job_id>` 通知。Host 在等待期间释放数据库锁，只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
+
+为便于断线恢复，首次提交就应同时传入 `lease_epoch` 与 `submission_id`，并保存完整请求。`submit_skeleton` 必须提供这两个字段。若 20 秒后作业仍在排队或执行，Host 返回 `glue verification pending` 和内部作业编号。客户端应等待片刻，用原身份、原租约轮次、原提交 ID 和相同参数再次调用原工具。这个调用可能完成拆解。内部编号仅供诊断，不能传给公开证明作业查询接口。
+
+同一提交复用已有执行及尝试次数，只有从未被领取就已过期的作业可以重新入队。成功回执可在租约释放后重放，并返回原子节点标识。同一提交 ID 搭配不同内容会返回冲突。若租约已失效且没有成功回执，请先查阅 `get_lease_status`。
 
 实际可见工具由 `tools/list` 返回，受角色、任务创建策略和探索范围约束。受限研究会话还可读取 `get_decomposition_guide`，仅移交会话只列出 `list_exploration` 和 `publish_exploration`。
 

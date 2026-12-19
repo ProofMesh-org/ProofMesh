@@ -394,6 +394,23 @@ impl Selfcheck {
     }
 }
 
+/// Validate the worker self-check request/result fields before persistence or
+/// claim validation, without consuming them from the caller's map.
+pub(super) fn validate_wire(caps: &Map<String, Value>) -> Result<(), DomainError> {
+    let mut probe = Map::new();
+    for key in [
+        "selfcheck",
+        "selfcheck_start",
+        "selfcheck_running",
+        "selfcheck_instance",
+    ] {
+        if let Some(value) = caps.get(key) {
+            probe.insert(key.to_string(), value.clone());
+        }
+    }
+    Selfcheck::parse(&mut probe).map(|_| ())
+}
+
 fn handoff_passed(worker: &WorkerControlRecord, plan: &Map<String, Value>, result: &Value) -> bool {
     let caps: Value = serde_json::from_str(&worker.capabilities_json).unwrap_or_default();
     let kinds = caps["kinds"].as_array().map(|kinds| {

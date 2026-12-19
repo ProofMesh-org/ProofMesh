@@ -803,26 +803,49 @@ async fn postgres_publish_global_notice_replays_a_prepared_same_key_notice() {
             let mut first = tokio::task::JoinSet::new();
             first.spawn(async move { first_repo.publish_global_notice(&publish(2300.0)).await });
 
-            // Wait until the first publisher holds the idempotency lock and is queued on the
-            // table lock, so the retry starts strictly after it.
-            for _ in 0..50 {
-                let held: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted",
-                )
-                .fetch_one(pool.pool())
-                .await
-                .unwrap();
-                if held > 0 {
-                    break;
+            // Only this schema's blocked INSERT proves that the first publisher
+            // owns the request key. Parallel tests also hold unrelated advisory locks.
+            let publisher_pid: i32 = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(pid) = sqlx::query_scalar(
+                        "SELECT pid FROM pg_locks WHERE relation = 'global_notices'::regclass
+                         AND mode = 'RowExclusiveLock' AND NOT granted",
+                    )
+                    .fetch_optional(pool.pool())
+                    .await
+                    .unwrap()
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            })
+            .await
+            .expect("first publisher blocked on the notice insert");
 
             // The retry's `now` is past `expires_at`, so its own window is already invalid.
             let retry_repo = repo.clone();
             let mut retry = tokio::task::JoinSet::new();
             retry.spawn(async move { retry_repo.publish_global_notice(&publish(2500.0)).await });
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                         WHERE locktype = 'advisory' AND NOT granted
+                         AND $1 = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .bind(publisher_pid)
+                    .fetch_one(pool.pool())
+                    .await
+                    .unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("retry blocked by the first publisher");
 
             blocker.commit().await.unwrap();
 

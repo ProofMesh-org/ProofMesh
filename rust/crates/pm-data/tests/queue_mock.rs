@@ -508,3 +508,49 @@ async fn mock_queue_shares_one_worker_slot_across_all_job_kinds() {
         .is_some());
     assert_eq!(repo.active_jobs("shared-worker"), Some(1));
 }
+
+#[tokio::test]
+async fn mock_mathlib_inventory_does_not_satisfy_build_pins_or_other_modules() {
+    let repo = MockQueueRepo::new();
+    repo.seed(|s| {
+        s.worker_profiles.insert(
+            "math".into(),
+            pm_data::mock::MockWorkerProfile {
+                backend: "lean".into(),
+                capabilities_json: r#"{"mathlib_available":true,"modules":[]}"#.into(),
+            },
+        );
+        for (id, needed) in [
+            ("pin", format!("Mathlib.X@{}", "aa".repeat(32))),
+            ("extension", "MathlibExtra".into()),
+            ("standard", "Mathlib.X".into()),
+        ] {
+            s.verification_jobs.push(MockVerificationJob {
+                job_id: id.into(),
+                required_imports: vec![needed],
+                ..Default::default()
+            });
+        }
+    });
+    let request = ClaimVerificationJobRequest {
+        worker_id: "math".into(),
+        backend: "lean".into(),
+        caller_trusted: true,
+        lease_ttl_seconds: 60.,
+        now: 101.,
+        ..Default::default()
+    };
+    assert_eq!(
+        repo.claim_verification_job(&request)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "standard"
+    );
+    assert!(repo
+        .claim_verification_job(&request)
+        .await
+        .unwrap()
+        .is_none());
+}

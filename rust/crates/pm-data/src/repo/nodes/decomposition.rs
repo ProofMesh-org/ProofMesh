@@ -1,15 +1,17 @@
 //! Atomic parent -> child proof decomposition (`pm-data::repo::nodes::decomposition`).
 //!
 //! Enforces the global acyclic lock-ordering invariant (`nodes (asc) -> tasks`):
-//! - Locks `{parent} U shared_child_ids` in strictly ascending `node_id` order.
-//! - When adding `node_edges` (`!unique_shared.is_empty()`), subsequently locks the
-//!   single `tasks` row (`FOR UPDATE`) before executing the recursive CTE DAG cycle
-//!   check, eliminating concurrent 4-node cycle races under PG READ COMMITTED.
+//! - Locks the parent, shared children and dependency targets in node ID order.
+//! - Locks the task before reading its live graph, both before queueing glue
+//!   and when committing a completed verification under READ COMMITTED.
 //! - Enforces `hole_dependencies` subset validation against parent `depends_on` and
 //!   full `keep_hole` lease governance (`GOLDBACH_STANDBY`, `GLOBAL_SCHEDULE`,
 //!   `prover_instances` draining/concurrency, `max_active_leases_per_member`, and
 //!   `KEEP_TIER_CHANGED`).
 
+mod graph;
+
+use super::runner;
 use super::{
     capped_expiry, check_receipt_replay, current_schedule_policy, decode_claimed_lease,
     decode_json_vec, insert_receipt_with_kept, schedule_permits_task, ReceiptKey, CAS_CLAIM_NODE,
@@ -42,6 +44,63 @@ pub(super) async fn commit_decomposition(
     req: &CommitDecompositionRequest,
 ) -> Result<CommitDecompositionOutcome, DataError> {
     let started = Instant::now();
+    let mut request = req.clone();
+    for child in &mut request.children {
+        // Preserve hypothesis order while removing repeated dependency IDs.
+        let mut seen = BTreeSet::new();
+        child.depends_on.retain(|id| seen.insert(id.clone()));
+    }
+    loop {
+        let (job_id, epoch, version) = match attempt(repo, &request).await? {
+            Attempt::Committed(outcome) => return Ok(*outcome),
+            Attempt::Pending {
+                job_id,
+                epoch,
+                version,
+            } => (job_id, epoch, version),
+        };
+        // No open transaction or pooled connection during compilation.
+        request.lease_epoch = Some(epoch);
+        request.expected_version = Some(version);
+        let mut delay = std::time::Duration::from_millis(250);
+        loop {
+            if started.elapsed().as_secs() >= 20 {
+                return Err(DataError::Unavailable(format!(
+                    "glue verification pending (job_id={job_id}, lease_epoch={epoch}). Retry with the original parameters and submission_id"
+                )));
+            }
+            let remaining = std::time::Duration::from_secs(20).saturating_sub(started.elapsed());
+            tokio::time::sleep(delay.min(remaining)).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(2));
+            let pending: bool = sqlx::query_scalar(
+                "SELECT status IN ('QUEUED','CLAIMED') FROM verification_jobs WHERE job_id=$1",
+            )
+            .bind(&job_id)
+            .fetch_one(repo.pool.pool())
+            .await?;
+            if !pending {
+                break;
+            }
+        }
+        request.now = req.now + started.elapsed().as_secs_f64();
+        // Re-acquire the graph locks and rebuild the obligation before committing.
+    }
+}
+
+enum Attempt {
+    Committed(Box<CommitDecompositionOutcome>),
+    Pending {
+        job_id: String,
+        epoch: i32,
+        version: i32,
+    },
+}
+
+async fn attempt(
+    repo: &PgRepositories,
+    req: &CommitDecompositionRequest,
+) -> Result<Attempt, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
     // A retained child is a new lease. Fence against removal before locking
@@ -58,6 +117,9 @@ pub(super) async fn commit_decomposition(
     lock_set.insert(req.parent_node_id.clone());
     for shared_id in &req.shared_child_ids {
         lock_set.insert(shared_id.clone());
+    }
+    for child in &req.children {
+        lock_set.extend(child.depends_on.iter().cloned());
     }
     let ordered_ids: Vec<String> = lock_set.into_iter().collect();
     let locked_rows = sqlx::query(LOCK_NODES_FOR_DECOMPOSITION)
@@ -112,7 +174,7 @@ pub(super) async fn commit_decomposition(
                 .map_err(|e| DataError::Decode(format!("corrupt decomp receipt: {e}")))?;
             replayed.replayed = true;
             tx.commit().await?;
-            return Ok(replayed);
+            return Ok(Attempt::Committed(Box::new(replayed)));
         }
     }
 
@@ -187,24 +249,59 @@ pub(super) async fn commit_decomposition(
         unique_shared.push(shared_id.clone());
     }
 
-    if !unique_shared.is_empty() {
-        let _: String =
-            sqlx::query_scalar("SELECT task_id FROM tasks WHERE task_id = $1 FOR UPDATE")
+    graph::validate(&mut tx, &parent.task_id, req, &unique_shared).await?;
+
+    let mut parent_imports = req.parent_imports.clone();
+    if repo.native_verification {
+        let children: Vec<_> = req
+            .children
+            .iter()
+            .map(|child| (child.node_id.clone(), child.statement.clone()))
+            .collect();
+        let obligation = runner::obligation(
+            &mut tx,
+            &req.parent_node_id,
+            &req.glue_proof,
+            &req.glue_helpers,
+            &req.parent_imports,
+            &children,
+            &unique_shared,
+        )
+        .await?;
+        let allowed: String =
+            sqlx::query_scalar("SELECT allowed_imports FROM tasks WHERE task_id=$1")
                 .bind(&parent.task_id)
                 .fetch_one(&mut *tx)
                 .await?;
-
-        let creates_cycle: bool = sqlx::query_scalar(SHARED_CHILDREN_CREATE_CYCLE)
-            .bind(&req.parent_node_id)
-            .bind(&parent.task_id)
-            .bind(unique_shared.as_slice())
-            .fetch_one(&mut *tx)
-            .await?;
-        if creates_cycle {
-            return Err(DataError::Conflict(
-                "shared_child_ids would introduce a DAG cycle".into(),
-            ));
+        let allowed = decode_json_vec(&allowed)?;
+        let mut ids = BTreeSet::new();
+        for child in &req.children {
+            if !ids.insert(&child.node_id)
+                || child.node_id == req.parent_node_id
+                || seen_shared.contains(&child.node_id)
+                || parent.depends_on.contains(&child.node_id)
+            {
+                return Err(DataError::Conflict("duplicate or shadowed child".into()));
+            }
+            if child
+                .imports
+                .iter()
+                .any(|m| !allowed.contains(m) && !obligation.imports.contains(m))
+            {
+                return Err(DataError::Conflict("child import is not allowed".into()));
+            }
         }
+        if let Some(job_id) =
+            verify_glue(&mut tx, &repo.notify_channel, req, parent, &obligation).await?
+        {
+            tx.commit().await?;
+            return Ok(Attempt::Pending {
+                job_id,
+                epoch: parent.lease_epoch,
+                version: parent.version,
+            });
+        }
+        parent_imports = obligation.imports;
     }
 
     // 6. Insert new children, shared edges, and transition parent to DECOMPOSED.
@@ -267,7 +364,7 @@ pub(super) async fn commit_decomposition(
             .await?;
     }
 
-    let parent_imports_json = serde_json::to_string(&req.parent_imports)
+    let parent_imports_json = serde_json::to_string(&parent_imports)
         .map_err(|e| DataError::Decode(format!("encode parent imports: {e}")))?;
     let updated_parent = sqlx::query(DECOMPOSE_PARENT_NODE)
         .bind(&parent_imports_json)
@@ -475,7 +572,113 @@ pub(super) async fn commit_decomposition(
             checkpoint_json = %ev.to_json_line()
         );
     }
-    Ok(outcome)
+    Ok(Attempt::Committed(Box::new(outcome)))
+}
+
+/// Called under the parent lock. Concurrent requests reuse an existing
+/// execution only when the lease, request and generated Lean input agree.
+async fn verify_glue(
+    db: &mut sqlx::PgConnection,
+    channel: &str,
+    req: &CommitDecompositionRequest,
+    parent: &LockedDecompRow,
+    obligation: &runner::Obligation,
+) -> Result<Option<String>, DataError> {
+    let id = req.submission_id.as_deref().unwrap_or("implicit");
+    let digest = req.request_digest.as_deref().unwrap_or_default();
+    let previous = sqlx::query(
+        "SELECT job_id,status,attempts,result_json,submission_request_digest,
+        source,source_sha256,expected_signature,audit_target,required_imports,required_modules
+        FROM verification_jobs
+        WHERE submission_operation=$1 AND submission_member_id=$2 AND submission_agent_id=$3
+          AND node_id=$4 AND submission_lease_epoch=$5 AND submission_id=$6
+          AND kind='L1' AND backend='lean' AND trust_tier='AUTHORITATIVE' AND allow_sorry=0
+          AND starts_with(job_id,'native_')
+        ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&req.operation)
+    .bind(&req.member_key)
+    .bind(&req.agent_id)
+    .bind(&req.parent_node_id)
+    .bind(parent.lease_epoch)
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some(row) = previous {
+        let same_request = row.try_get::<&str, _>("submission_request_digest")? == digest;
+        if !same_request && req.submission_id.is_some() {
+            return Err(DataError::Conflict(
+                "submission_id reused with different content".into(),
+            ));
+        }
+        let imports = decode_json_vec(row.try_get("required_imports")?)?;
+        let builds = decode_json_vec(row.try_get("required_modules")?)?;
+        // Completed jobs discard source. An old row without a digest is
+        // reusable only while its original bytes are still available.
+        let source = row.try_get::<&str, _>("source")?;
+        let source_matches = match row.try_get::<Option<&str>, _>("source_sha256")? {
+            Some(hash) => {
+                use sha2::{Digest, Sha256};
+                (source.is_empty() || source == obligation.source)
+                    && hash == format!("{:x}", Sha256::digest(obligation.source.as_bytes()))
+            }
+            None => !source.is_empty() && source == obligation.source,
+        };
+        if same_request
+            && source_matches
+            && row.try_get::<&str, _>("expected_signature")? == obligation.signature
+            && row.try_get::<&str, _>("audit_target")? == obligation.target
+            && builds == obligation.required_modules
+            // Pre-upgrade jobs stored only pins in both columns. Their source
+            // still identifies every bare import, so keep their attempt budget.
+            && (imports == obligation.required_imports || imports == builds)
+        {
+            let verdict = row
+                .try_get::<Option<&str>, _>("result_json")?
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .unwrap_or_default();
+            match row.try_get::<&str, _>("status")? {
+                "QUEUED" | "CLAIMED" => return Ok(Some(row.try_get("job_id")?)),
+                "DONE" if runner::passed(&verdict) => return Ok(None),
+                // The verifier owns execution retries and tier escalation. A FAILED
+                // verdict may still describe a retryable error after exhausting the
+                // budget. Only replace expired work that no worker ever attempted.
+                "EXPIRED" if row.try_get::<i32, _>("attempts")? == 0 => (),
+                "EXPIRED" => {
+                    return Err(DataError::Conflict(
+                        "glue verification expired after execution".into(),
+                    ))
+                }
+                _ => {
+                    return Err(DataError::Conflict(format!(
+                        "glue verification failed: {}",
+                        verdict["errors"]
+                    )))
+                }
+            }
+        } else if req.submission_id.is_some() {
+            return Err(DataError::Conflict(
+                "glue verification inputs changed since the original submission".into(),
+            ));
+        }
+    }
+    let id = runner::queue(
+        db,
+        obligation,
+        runner::Submission {
+            operation: &req.operation,
+            member: &req.member_key,
+            agent: &req.agent_id,
+            node: &req.parent_node_id,
+            epoch: parent.lease_epoch,
+            id,
+            digest,
+            now: req.now,
+        },
+    )
+    .await?;
+    emit_notify(db, channel, &format!("verification_queued:{id}")).await?;
+    Ok(Some(id))
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
@@ -494,24 +697,6 @@ SELECT EXISTS(
       AND count_counterexample IS NOT NULL
       AND count_counterexample::jsonb ->> 'disposition' = 'PENDING'
 )";
-
-const SHARED_CHILDREN_CREATE_CYCLE: &str = "
-WITH RECURSIVE ancestors(nid) AS (
-    SELECT $1::text
-    UNION
-    SELECT p.parent_id
-    FROM ancestors a
-    JOIN (
-        SELECT node_id AS child_id, parent_node_id AS parent_id
-        FROM nodes
-        WHERE task_id = $2 AND parent_node_id IS NOT NULL
-        UNION
-        SELECT child_id, parent_id
-        FROM node_edges
-        WHERE task_id = $2
-    ) p ON p.child_id = a.nid
-)
-SELECT EXISTS(SELECT 1 FROM ancestors WHERE nid = ANY($3))";
 
 const INSERT_CHILD_NODE: &str = "
 INSERT INTO nodes(

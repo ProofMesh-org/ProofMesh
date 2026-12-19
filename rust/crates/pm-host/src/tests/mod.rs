@@ -93,6 +93,7 @@ fn unwired_config() -> HostConfig {
         worker_stale_window: Duration::from_secs(90),
         job_lease_ttl: Duration::from_secs(60),
         mcp_fallback_all: false,
+        native_verification: false,
         signature_index: None,
         toolkit_catalog: None,
         mcp_lease_ttl: Duration::from_secs(1800),
@@ -445,6 +446,42 @@ fn proxy_config(upstream: String, routes: BTreeSet<RouteGroup>) -> HostConfig {
     config.fallback_upstream = Some(upstream);
     config.routes = routes;
     config
+}
+
+#[test]
+fn native_decomposition_requires_the_worker_runner() {
+    use pm_service::mcp::catalog::McpToolRoute;
+    let mut host = unwired_config();
+    host.background_tasks = true;
+    assert!(!host.runs_native_verification());
+    host.database_url = Some("postgresql:///proofmesh".into());
+    host.mcp_fallback_all = true;
+    assert!(!host.runs_native_verification());
+    host.mcp_fallback_all = false;
+    for (background, upstream, expected) in [
+        (false, None, McpToolRoute::FallbackPython),
+        (true, None, McpToolRoute::NativeRust),
+        (
+            true,
+            Some("http://127.0.0.1:8765"),
+            McpToolRoute::FallbackPython,
+        ),
+    ] {
+        host.background_tasks = background;
+        host.fallback_upstream = upstream.map(str::to_owned);
+        let config = load_mcp_config(&host).unwrap();
+        for name in ["submit_skeleton", "submit_refinement"] {
+            assert_eq!(config.routing.route(name), expected);
+        }
+    }
+    host.native_verification = true;
+    assert_eq!(
+        load_mcp_config(&host)
+            .unwrap()
+            .routing
+            .route("submit_refinement"),
+        McpToolRoute::NativeRust
+    );
 }
 
 #[test]

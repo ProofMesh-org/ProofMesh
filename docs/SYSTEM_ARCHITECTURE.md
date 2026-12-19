@@ -37,9 +37,9 @@ ProofMesh Host = rust/crates/pm-host（唯一装配点）
 
 ## 3. Rust / Python 冷热分界
 
-热面（控制面）现由 Rust `pm-host` 提供；冷域（计算与外部集成）留在 Python 的只剩 Worker 闭环与
-Goldbach 外联/网关（见 `AGENTS.md`）。下表是迁移历史：Phase 1–3 的路由已由 `pm-host` 原生提供，
-Phase 4 的账号/管理面与 GitHub OAuth 尚无原生路由，按 fallback 处理。
+Rust `pm-host` 提供 HTTP 和 MCP 控制面。#387 删除了本仓的 Python HTTP Host 源码。
+仍需转发的请求由部署方提供的独立兼容服务处理。路由是否启用取决于
+[`HostConfig`](../rust/crates/pm-host/src/config.rs) 和 [Host 装配](../rust/crates/pm-host/src/wiring.rs)。
 
 | 阶段 | 迁入 Rust 的热面 | 中控单号 |
 | :--- | :--- | :--- |
@@ -47,13 +47,17 @@ Phase 4 的账号/管理面与 GitHub OAuth 尚无原生路由，按 fallback �
 | Phase 1 | 6 条只读热路由 `/api/health`、`/api/runtime`、`/api/cluster/live`、`/api/models/tiers`、`/api/site-notices`、`/api/tasks` + 统一鉴权/ETag，其余透明 fallback（#316 实现已由 #357 合入 `dev`；#317 闭环验收进行中）；独立 `pm-bench` 黑盒压测/对拍 crate（#317，见 §5） | #316 / #317 |
 | Phase 2 | Verifier 写热面：`/api/verifiers/*`、`/metrics`、`SKIP LOCKED` 队列、`LISTEN/NOTIFY`、单活回收（原 #285 已关闭并收编至此） | #346 / #347 |
 | Phase 3 | MCP 核心状态机：`/mcp` 按工具粒度路由/Fallback、`lease_epoch` 乐观锁 CAS、升序行锁 | #348 |
-| Phase 4 | 账号/管理面迁移、Schema 迁移交接、`server.py`/`service.py` 退役（后两者已由 #387 删除，账号/管理面仍按 fallback 处理） | #349 / #387 |
+| Phase 4 | GitHub Web、设备授权、账号管理、邀请和管理员接口均有原生实现。Schema 迁移由 `pm-host --migrate` 执行 | #349 / #387 |
 
-**不提前重写**（Phase 1–3 禁止顺手 Rust 化）：`worker.py`/`verifier.py`（打包为 `worker.pyz`）、
-`goldbach_gateway.py`、`goldbach_sync.py`。
-判断标准：读热面与状态机才迁；编译、分析、外部同步只在 Python 侧演进。
-`reflector.py`、`redteam.py`、`exploration.py` 等冷域分析实现已随 #387 从本仓删除，不再是
-"留在 Python"的对象；`pm-service` 对这些 MCP 工具只保留 fallback 路由。
+### 判断兼容服务的实际职责
+
+- HTTP 路由按组挂载。GitHub 登录、账号、邀请和管理员接口的配置见[部署指南](OPERATIONS_AND_DEPLOYMENT.md#github-登录与旧-token-迁移)。
+- MCP 先按角色和权限列出工具，再按 [Host 路由配置](../rust/crates/pm-host/src/wiring.rs) 和[调用参数](../rust/crates/pm-service/src/mcp/mod.rs)分派。
+  `get_task_overview` 由上游提供。签名查询依赖任务匹配的索引。包含 `partial_code`、`helpers`、`note` 或 `tokens_used` 的 `save_checkpoint` 会转发。
+  [冷域工具清单](../rust/crates/pm-service/src/mcp/catalog.rs)中的探索、反思和审计工具也依赖上游。需要转发却未配置上游时，代理返回 HTTP 404 `route_not_taken_over`。
+- 发布工作流的 [Participant 集成脚本](../scripts/e2e_participant.py) 会启动历史 Python Host 并配置上游。
+  [原生 PG 测试](../scripts/run_native_pg_tests.sh)在无 Python 容器中运行，覆盖范围与成员集成脚本不同。
+- 独立 Worker 负责 Lean 编译和公理检查。Worker 的 Python 运行时随 `worker.pyz` 发布，与兼容 HTTP 服务分开部署。
 
 ## 4. 单一 PostgreSQL 16 Schema 真相源
 

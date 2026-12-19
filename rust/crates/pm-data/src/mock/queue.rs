@@ -283,21 +283,13 @@ impl MockQueueState {
         let Ok(caps) = serde_json::from_str::<serde_json::Value>(&profile.capabilities_json) else {
             return false;
         };
-        let mock_static = caps
-            .get("mock_static_imports")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        if certificate {
-            if profile.backend == "mock" && mock_static {
-                return true;
-            }
-        } else if kind != "L2" && backend == "mock" && profile.backend == "mock" && mock_static {
+        if profile.backend == "mock"
+            && caps["mock_static_imports"] == true
+            && (certificate || (kind != "L2" && backend == "mock"))
+        {
             return true;
         }
-        let separate_cert = certificate
-            && caps
-                .get("certificate_modules")
-                .is_some_and(serde_json::Value::is_array);
+        let separate_cert = certificate && caps["certificate_modules"].is_array();
         let (names_key, builds_key) = if separate_cert {
             ("certificate_modules", "certificate_module_builds")
         } else if !certificate && kind == "L2" {
@@ -311,13 +303,18 @@ impl MockQueueState {
             } else {
                 names_key
             };
-            caps.get(key)
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item.as_str() == Some(needed.as_str()))
-                })
+            caps[key]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|v| v == needed.as_str()))
+                || (!certificate
+                    && kind == "L1"
+                    && backend == "lean"
+                    && !needed.contains('@')
+                    && (needed == "Mathlib" || needed.starts_with("Mathlib."))
+                    && (caps["mathlib_available"] == true
+                        || caps["mathlib_rev"]
+                            .as_str()
+                            .is_some_and(|rev| !rev.is_empty())))
         })
     }
 }

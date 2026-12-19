@@ -35,7 +35,7 @@ HEAD 和 304 只消耗查询单位。即使之前的响应造成字节桶欠费�
 
 ## GitHub 登录与旧 Token 迁移
 
-本节适用于已提供 GitHub 登录和迁移接口的[兼容服务](#两档自由组合邀请与令牌治理)。
+Rust Host 原生提供 GitHub Web 登录。设置 `PROOFMESH_RUST_GITHUB_LOGIN=1` 并配置下表各项。账号绑定和设备撤销通过 `/auth/github/account` 处理。仅 `/auth/github/device/*` 需要在已有的 `PROOFMESH_RUST_ROUTES` 列表中加入 `github-device`。
 
 为每台团队 Host 配置自己的 GitHub App，将用户授权回调 URL 设为 `https://proof.example.org/auth/github/callback`。登录只需要读取当前 GitHub 账号的数字 ID 和用户名，无需授予仓库读写权限。在 Host 进程环境中设置以下值并重启。
 
@@ -179,20 +179,34 @@ proofmesh live --db "$PROOFMESH_DATABASE_URL" --json     # 离线快照
 
 ## 两档自由组合邀请与令牌治理
 
-当前 Rust Host 未挂载邀请签发、兑换和成员令牌管理路由。设置 `PROOFMESH_FALLBACK_UPSTREAM` 指向实现这些接口的兼容服务后，Rust Host 才会把请求转发给该服务。默认未配置兼容上游，这些请求返回 HTTP 404（`route_not_taken_over`）。独立 Web 服务提供页面，后端管理请求仍需上述兼容服务。
+**动态成员。** 在现有 `PROOFMESH_RUST_ROUTES` 列表中加入 `admin-control` 可启用原生邀请签发、令牌管理、公告和设置接口。需要旧版 `POST /api/invites/redeem` 时加入 `invites`。保留现有路由组，避免覆盖其他接口。未挂载的接口由配置的兼容服务处理，无上游时返回 HTTP 404。
 
-**纯 Rust 部署。** 在 Host 的静态名册中配置成员身份，通过 `PROOFMESH_TOKENS_FILE` 指定私有 JSON 文件（POSIX 权限 0600），也可通过 `PROOFMESH_TOKENS` 传入相同 JSON。需要调整静态成员的验证信任时，将对应验证角色改为 `draft_verifier` 或 `trusted_verifier`，保留成员的其他角色。配置有非空 `roles` 数组时，在数组中修改该角色。重启 Rust Host 载入名册。配置格式见[成员身份与角色说明](ARCHITECTURE.md#接口和权限)。
+**静态名册。** 在 Host 的静态名册中配置成员身份，通过 `PROOFMESH_TOKENS_FILE` 指定私有 JSON 文件（POSIX 权限 0600），也可通过 `PROOFMESH_TOKENS` 传入相同 JSON。需要调整静态成员的验证信任时，将对应验证角色改为 `draft_verifier` 或 `trusted_verifier`，保留成员的其他角色。配置有非空 `roles` 数组时，在数组中修改该角色。重启 Rust Host 载入名册。配置格式见[成员身份与角色说明](ARCHITECTURE.md#接口和权限)。
 
-**已接入兼容服务的部署。** Rust Host 与兼容服务使用同一团队的 PostgreSQL 数据库，以共享动态成员身份。使用有管理权限的身份登录团队 Web，打开 `/admin#invite` 签发邀请码。可选两类邀请码，签发后即时生效：
+**通过 Web 邀请成员。** 混合部署中，Rust Host 与兼容服务应使用同一团队的 PostgreSQL 数据库。使用有管理权限的身份登录团队 Web，打开 `/admin#invite` 签发邀请码。可选两类邀请码，签发后即时生效：
 
 1. **无 Planner 权限（`prover`）**：成员兑换时可勾选 `Prover`、`Verifier` 或两者。
 2. **有 Planner 权限（`planner`）**：成员兑换时可组合 `Planner`、`Prover` 和 `Verifier`。
 
 - 管理员可以通过 `GET /api/admin/invites` 列出邀请，`POST /api/admin/invites` 签发邀请，`POST /api/admin/invites/<id>/revoke` 作废邀请。通过 `GET /api/admin/tokens` 列出成员令牌，`POST /api/admin/tokens/<id>/revoke` 吊销动态令牌。授权条件见[自助邀请与动态身份](ARCHITECTURE.md#自助邀请与动态身份)，路径登记见[接口契约](INTERFACE_CONTRACT.md#23-管理admin)。
 - 邀请兑换最多签发 `draft_verifier`。管理员可在「成员令牌列表」选择「设为可信算力」或「取消可信」，也可向 `POST /api/admin/tokens/<id>/trust` 发送 JSON `{"trusted": true}` 或 `{"trusted": false}`，将动态令牌的验证角色升为 `trusted_verifier` 或降为 `draft_verifier`。已签发的可信令牌在调整前继续有效。
-- 通过私密渠道发送团队 HTTPS 邀请链接 `/join#invite?code=…&scope=…`。兼容服务启用 GitHub 登录后，新成员可登录并在 `/account` 使用团队邀请码加入，再运行发行版 Client 安装向导完成设备授权。旧版 `POST /api/invites/redeem` 在兼容服务开始旧令牌迁移后停用。
+- 通过私密渠道发送团队 HTTPS 邀请链接 `/join#invite?code=…&scope=…`。启用 GitHub 登录后，新成员可登录并在 `/account` 使用团队邀请码加入，再运行发行版 Client 安装向导完成设备授权。旧版 `POST /api/invites/redeem` 在兼容服务开始旧令牌迁移后停用。
 - 成员 ID 限制为 1–32 位 ASCII 字母/数字/点/下划线/连字符，忽略大小写永久保留（吊销后仍保留）。
 - 兼容服务中受邀 Planner 建题与后续调优的 priority 默认最高为 80，可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100。Admin 可设 1–100。
+
+## 原生 L1 派发与拆解回滚
+
+在启用前确认所有 Host 共用 PostgreSQL 和部署配置，路由包含 `mcp`、`verifiers`，后台任务已启动，Worker 可领取目标版本及所需模块。先用合成任务核对草稿、正式证明、骨架和细化四条路径。固定 overlay 仍需要兼容执行器。
+
+| 部署方式 | 新请求由谁执行 |
+| --- | --- |
+| 无兼容上游，启用 PostgreSQL、后台任务和原生 MCP | Host 在同一事务中登记公开验证作业和 L1 执行，拆解交给权威 Worker |
+| 保留兼容上游 | 默认沿用兼容执行器。配置 `PROOFMESH_RUST_NATIVE_VERIFICATION=1` 可切换上述四条路径，其他工具按各自路由处理 |
+| 全部 MCP 转发或关闭后台任务 | 不启用原生派发。显式要求原生验证时，Host 拒绝此组合 |
+
+1. **切换前**暂停新提交，记录未完结的公开作业编号和租约轮次。先确认旧执行方完成在途作业，再统一切换。不能同时让两个执行方消费同一批新请求。
+2. **核对结果**时检查公开作业的 `runner` 与内部 L1 作业的对应关系。草稿只需草稿级执行，正式证明和胶水要求权威执行。重复提交已结算的请求不应新增执行。拆解等待超时按[接口契约](INTERFACE_CONTRACT.md)重放原请求。
+3. **回滚**时恢复兼容上游，撤销原生开关并重启 Host。保持后台任务和 Worker 运行，直至原生在途作业结算完成。仅移除开关且不配置上游仍会使用原生路径。保留作业、尝试和回执，回滚无需删表。
 
 ## L1 验证沙箱与公理审计
 

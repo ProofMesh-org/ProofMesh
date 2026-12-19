@@ -13,9 +13,13 @@
 mod bootstrap;
 #[path = "pg_nodes_cas_integration/member_quota.rs"]
 mod member_quota;
+#[path = "pg_nodes_cas_integration/native_glue.rs"]
+mod native_glue;
+#[path = "pg_nodes_cas_integration/native_verification.rs"]
+mod native_verification;
 use pm_data::{
     queue_channel_for_schema, DataError, McpReadRepository, NodeWriteRepository, PgPoolConfig,
-    PgPoolHandle, PgRepositories, TaskRepository,
+    PgPoolHandle, PgQueueNotifier, PgRepositories, TaskRepository, VerifierQueueRepository,
 };
 use pm_domain::*;
 use std::collections::HashSet;
@@ -761,7 +765,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     assert!(skel_replay.replayed);
 
     // 9. Concurrent parent/shared-child decomposition chaos (8 workers overlapping shared nodes,
-    //    ZERO AB-BA deadlocks) + recursive CTE DAG cycle rejection.
+    //    ZERO AB-BA deadlocks) + DAG cycle rejection.
     sqlx::query(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, status, \
          priority, dispatch_enabled)
