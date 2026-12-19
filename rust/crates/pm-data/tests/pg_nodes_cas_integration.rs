@@ -2632,3 +2632,134 @@ async fn native_verification_survives_restart_and_fences_stale_proofs() {
         );
     }
 }
+
+#[tokio::test]
+async fn native_glue_waits_for_authoritative_worker_and_rechecks_lease() {
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_native_glue_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    );
+    let config = PgPoolConfig::new(&dsn).with_schema(&schema);
+    bootstrap::migrate(&config).await;
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let repo = PgRepositories::new(pool.clone()).with_native_verification(true);
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('glue','Demo','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    for node in ["split", "refine", "reject", "revoked"] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('glue',$1,'OPEN','True','[]')",
+        )
+        .bind(node)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let lease = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: node.into(),
+                agent_id: "ada:1".into(),
+                member_key: "ada".into(),
+                lease_ttl_seconds: 600.,
+                initial_activity_ttl_seconds: 300.,
+                now: 100.,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let skeleton = node == "split";
+        let request = CommitDecompositionRequest {
+            operation: if skeleton {
+                "submit_skeleton"
+            } else {
+                "submit_refinement"
+            }
+            .into(),
+            parent_node_id: node.into(),
+            agent_id: "ada:1".into(),
+            member_key: "ada".into(),
+            lease_epoch: Some(lease.lease_epoch),
+            submission_id: Some("sub_glue".into()),
+            request_digest: Some("test_glue".into()),
+            glue_proof: format!("by exact {node}_1"),
+            children: (1..=if skeleton { 1 } else { 2 })
+                .map(|i| ChildNodeSpec {
+                    node_id: format!("{node}_{i}"),
+                    statement: "True".into(),
+                    difficulty: "normal".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            now: 101.,
+            ..Default::default()
+        };
+        let worker = async {
+            let job = loop {
+                let id:Option<String>=sqlx::query_scalar("SELECT job_id FROM verification_jobs
+                    WHERE node_id=$1 AND trust_tier='AUTHORITATIVE' AND kind='L1' AND allow_sorry=0
+                    AND audit_target IS NOT NULL AND expected_signature IS NOT NULL AND status='QUEUED'")
+                    .bind(node).fetch_optional(pool.pool()).await.unwrap();
+                if let Some(id) = id {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM nodes WHERE parent_node_id=$1")
+                    .bind(node)
+                    .fetch_one(pool.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0);
+            if node == "revoked" {
+                sqlx::query("UPDATE nodes SET lease_epoch=lease_epoch+1 WHERE node_id=$1")
+                    .bind(node)
+                    .execute(pool.pool())
+                    .await
+                    .unwrap();
+            }
+            let receipt = serde_json::json!({"ok":true,"compiler_checked":true,"guard_ok":node!="reject","backend":"lean"});
+            sqlx::query(
+                "UPDATE verification_jobs SET status='DONE',result_json=$2 WHERE job_id=$1",
+            )
+            .bind(job)
+            .bind(receipt.to_string())
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(repo.commit_decomposition(&request), worker)
+        })
+        .await
+        .unwrap();
+        let success = matches!(node, "split" | "refine");
+        if success {
+            assert_eq!(result.unwrap().status, "DECOMPOSED");
+            assert!(repo.commit_decomposition(&request).await.unwrap().replayed);
+        } else {
+            assert!(matches!(result, Err(DataError::Conflict(_))));
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes WHERE parent_node_id=$1")
+            .bind(node)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            count,
+            if success {
+                request.children.len() as i64
+            } else {
+                0
+            }
+        );
+    }
+}

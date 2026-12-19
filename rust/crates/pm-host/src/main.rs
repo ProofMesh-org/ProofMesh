@@ -641,6 +641,36 @@ mod tests {
     }
 
     #[test]
+    fn native_decomposition_requires_the_worker_runner() {
+        use pm_service::mcp::catalog::McpToolRoute;
+        let mut host = unwired_config();
+        for (background, upstream, expected) in [
+            (false, None, McpToolRoute::FallbackPython),
+            (true, None, McpToolRoute::NativeRust),
+            (
+                true,
+                Some("http://127.0.0.1:8765"),
+                McpToolRoute::FallbackPython,
+            ),
+        ] {
+            host.background_tasks = background;
+            host.fallback_upstream = upstream.map(str::to_owned);
+            let config = load_mcp_config(&host).unwrap();
+            for name in ["submit_skeleton", "submit_refinement"] {
+                assert_eq!(config.routing.route(name), expected);
+            }
+        }
+        host.native_verification = true;
+        assert_eq!(
+            load_mcp_config(&host)
+                .unwrap()
+                .routing
+                .route("submit_refinement"),
+            McpToolRoute::NativeRust
+        );
+    }
+
+    #[test]
     fn catalog_routing_requires_configured_dependencies() {
         use pm_service::mcp::catalog::McpToolRoute;
         let mut host = unwired_config();

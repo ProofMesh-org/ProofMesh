@@ -129,14 +129,14 @@ pub(super) async fn obligation(
     }
     let target = proposition(row.try_get("statement")?);
     signature.push_str(&format!(" : {target}"));
-    if !helpers.trim().is_empty() {
+    if !helpers.trim().is_empty() || !frozen.is_empty() {
         source.push_str(&format!("private abbrev proofMeshFrozenType : Prop :=\n  {frozen}{target}\nsection ProofMeshHelpers\n{helpers}\n"));
     }
     source.push_str(&format!(
         "{signature} :=\n  {}\n",
         body.replace('\n', "\n  ")
     ));
-    if !helpers.trim().is_empty() {
+    if !helpers.trim().is_empty() || !frozen.is_empty() {
         source.push_str("end ProofMeshHelpers\nexample : proofMeshFrozenType := @goal\n");
     }
     source.push_str(&format!("end {namespace}\nend\n"));

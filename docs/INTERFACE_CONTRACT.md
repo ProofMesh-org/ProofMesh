@@ -143,6 +143,8 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 - **SCOPED_TOOLS（8）** = RESEARCH_TOOLS − {claim_exploration, claim_next_exploration}
 - **ADMIN_TOOLS（2）**：publish_global_notice, revoke_global_notice
 
+启用原生验证执行器时，`submit_skeleton` 和 `submit_refinement` 会向受信 Worker 提交 L1 胶水证明，等待期间释放数据库锁。只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时，Host 才写入拆解。等待超过 20 秒会返回 `glue verification pending`，客户端可使用相同参数和提交 ID 重试，复用已入队的作业。正式提交前可用 `tools/list` 查看当前路由支持的参数。
+
 实际可见工具由 `tools/list` 返回，受角色、任务创建策略和探索范围约束。受限研究会话还可读取 `get_decomposition_guide`，仅移交会话只列出 `list_exploration` 和 `publish_exploration`。
 
 `tools/list` 为每个工具返回非空的 `description` 和对象类型的 `inputSchema`。仅 `get_decomposition_guide`、`get_leaderboard`、`get_cluster_verifiers` 没有参数。必填键必须在同层 `properties` 中声明，所有数组（包括嵌套数组）都要用 `items` 指明元素类型。`propose_replan.child_specs` 与 `submit_exploration_candidate.child_specs` 共用子节点结构，`keep_children` 和 `shared_child_ids` 均填写字符串节点 ID。
