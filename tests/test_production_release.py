@@ -1,4 +1,5 @@
 """Production invariants, with a disposable filesystem and no deployment access."""
+import gzip
 import io
 import json
 import os
@@ -39,6 +40,41 @@ def test_cluster_gate_retries_only_one_timeout(monkeypatch):
         receive.check_cluster(origin)
     with pytest.raises(json.JSONDecodeError):
         receive.check_cluster(origin)
+
+
+@linux
+def test_fetch_requests_and_decompresses_gzip(monkeypatch):
+    seen = []
+
+    class FakeResponse(io.BytesIO):
+        def __init__(self, url, data, encoding=None):
+            super().__init__(data)
+            self.url = url
+            self.headers = {"Content-Encoding": encoding} if encoding else {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    replies = iter([
+        (gzip.compress(b'{"ok":true}'), "gzip"),
+        (b"plain-bytes", None),
+    ])
+
+    def fake_urlopen(request, timeout):
+        seen.append((request.full_url, request.get_header("Accept-encoding"), timeout))
+        data, encoding = next(replies)
+        return FakeResponse(request.full_url, data, encoding)
+
+    monkeypatch.setattr(receive, "urlopen", fake_urlopen)
+    assert receive.fetch("https://host.test/api/cluster/live?public=1", timeout=12) == b'{"ok":true}'
+    assert receive.fetch("https://host.test/api/runtime", timeout=5) == b"plain-bytes"
+    assert seen == [
+        ("https://host.test/api/cluster/live?public=1", "gzip", 12),
+        ("https://host.test/api/runtime", "gzip", 5),
+    ]
 
 
 def test_production_contract():

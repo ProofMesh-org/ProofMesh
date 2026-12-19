@@ -182,6 +182,64 @@ async fn model_tiers_drive_both_native_claim_paths_for_the_authenticated_member(
 }
 
 #[tokio::test]
+async fn max_active_leases_per_member_enforced_for_claim_node_and_claim_next_node() {
+    use pm_data::mock::{MockProofNode, MockProofTask};
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                status: "ACTIVE".into(),
+                dispatch_enabled: true,
+                ..Default::default()
+            },
+        );
+        for (idx, id) in ["n1", "n2"].iter().enumerate() {
+            s.nodes.insert(
+                (*id).into(),
+                MockProofNode {
+                    task_id: "t1".into(),
+                    node_id: (*id).into(),
+                    seq: idx as i64 + 1,
+                    version: 1,
+                    status: "OPEN".into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let config = McpConfig {
+        max_active_leases_per_member: Some(1),
+        ..McpConfig::default()
+    };
+    let service = McpService::new(repo, config);
+    let call = |slot: &str, name: &str, arguments: Value| {
+        let mut prover = session("ada", "prover");
+        prover.auth.agent_id = Some(format!("ada:{slot}"));
+        prover.auth.instance_enabled = Some(true);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                            "params":{"name":name,"arguments":arguments}});
+        let service = &service;
+        async move { reply(service.dispatch(&prover, &request, 10.).await)["result"].clone() }
+    };
+    let first = call("s1", "claim_node", json!({"node_id":"n1"})).await;
+    assert_eq!(first["isError"], false, "{first}");
+    let blocked_direct = call("s2", "claim_node", json!({"node_id":"n2"})).await;
+    assert_eq!(blocked_direct["isError"], true);
+    assert!(blocked_direct["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("LEASE_LIMIT_REACHED"));
+    let blocked_next = call("s2", "claim_next_node", json!({})).await;
+    assert_eq!(blocked_next["isError"], true);
+    assert!(blocked_next["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("LEASE_LIMIT_REACHED"));
+}
+
+#[tokio::test]
 async fn model_tiers_keep_defaults_and_validate_explicit_model_ids() {
     let service = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
     let prover = session("ada", "prover");

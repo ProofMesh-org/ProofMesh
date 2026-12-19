@@ -26,7 +26,7 @@
 
 HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
 
-默认不设会话时限和草稿验证次数上限。认领时可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000）。Token 预算暂停，旧客户端传入的 `token_budget` 会被忽略。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。异步验证回执在与 worker 终态同步时，只有本回执自己的租约仍是 `LEASED`、`claimed_by` 是提交者、`lease_epoch` 未前进且租约未过期，才重算 `budget`；节点已释放、已被他人或同一成员重新领取、已被 planner 预留、或租约已过期时，回执不再携带该字段。
+默认不设会话时限和草稿验证次数上限。认领时可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000）。Token 预算暂停，旧客户端传入的 `token_budget` 会被忽略。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算；原地接管（过期租约或 planner 强制接管）同样开启新一轮并清空上一任的预算。异步验证回执在与 worker 终态同步时，只有本回执自己的租约仍是 `LEASED`、`claimed_by` 是提交者、`lease_epoch` 未前进且租约未过期，才重算 `budget`；节点已释放、已被他人或同一成员重新领取、已被 planner 预留、或租约已过期时，回执不再携带该字段。
 
 ## 成员提供的 Prover 实例
 
@@ -554,7 +554,9 @@ depends only on `serde`, `serde_json` and `sha2` (already in the workspace lock)
   disjunction. Detection is conservative: a declaration is flagged when the signature
   mentions the assumption in a hypothesis or conclusion position (for example
   `riemannHypothesis : RiemannHypothesis` is flagged `assumes_rh`). Proof bodies and
-  comments never trigger flags.
+  comments never trigger flags. **RH and GRH are already Lean-proved in the Goldbach main
+  site (`Main` / `New.grh` and `ResearchSupport.GRH`); these flags are dependency/import-planning
+  labels, not a claim that the assumption is unproved.**
 - Twenty analytic-number-theory technique fingerprints are recognised from whole-word
   evidence in the declaration block plus its enclosing namespace and module path:
   `vaughan_decomp`, `heath_brown_decomp`, `harman_buchstab`, `selberg_sieve`,
@@ -579,13 +581,18 @@ depends only on `serde`, `serde_json` and `sha2` (already in the workspace lock)
 `mine --index <index.json> --target <profile|profile.json> [--exclude-grh] [--top <N>]
 --out <report.json>` evaluates a target obstacle profile. Built-in profiles are
 `strong_goldbach_reflected_parity`, `blue_linnik_short_shift_minor_arc` and
-`harman_bilinear_sieve_improvement`; custom profiles use the same JSON schema. The
+`harman_bilinear_sieve_improvement`; custom profiles use the same JSON schema. Built-in
+profiles default to `default_exclude_grh=false`, because GRH/RH are proved locally; the
+`--exclude-grh` CLI flag (and the optional profile field) provides an explicit GRH-free
+view. The
 report scores every eligible case by
 `technique_coverage × unconditional_compatibility × cooccurrence_salience` (coverage is the
 weighted fraction of profile techniques present; compatibility is `1.0` for unconditional
 cases and `0.4 × 0.8^GRH × 0.7^RH × 0.6^EH` otherwise; salience is `1 + 0.1 ×` the mean
 over matched techniques of the weighted `ln(1 + co-occurrence count)` against the other
-profile techniques). It then audits the migration gap: for every profile requirement it
+profile techniques). The compatibility term is a ranking preference for cases whose
+statements do not carry those labels, not a statement that GRH/RH are unproved. It then
+audits the migration gap: for every profile requirement it
 separates unconditional support from conditional-only support, lists
 `reusable_components` (covered requirements with evidence case ids) and
 `missing_bridge_lemmas` (requirement id, bridge lemma, blocked route, conditional evidence),
@@ -621,7 +628,9 @@ and returns a deterministic JSON payload: echoed filters, `total_matches`/`retur
 `next_offset`, ranked cases with the full case record plus `rank`, heuristic `score`,
 `matched_techniques` and `matched_query_terms`, corpus/assumption statistics, policy and
 hint. With `exclude_grh=true` only unconditional cases are considered, so returned cases
-always have `assumes_grh=false`, `assumes_rh=false` and `assumes_eh=false`. The MCP layer
+always have `assumes_grh=false`, `assumes_rh=false` and `assumes_eh=false`; this is an
+optional GRH-free view, not the default (RH/GRH are proved locally, so their dependency
+labels do not exclude a case). The MCP layer
 already dispatches native tools through the existing `POST /mcp` handler in `pm-router`
 (which also performs authentication, delegation scoping and the compatibility-host
 fallback), so no router-side code change was needed.

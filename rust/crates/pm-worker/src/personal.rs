@@ -124,12 +124,20 @@ impl<'a> Personal<'a> {
         {
             self.checked = None;
         }
-        let reply = self.heartbeat(None)?;
+        let mut reply = self.heartbeat(None)?;
         if self.reg.pressure.paused() || reply["broadcasts"]["schedule"]["mode"] == "pause" {
             return Ok(Outcome::Paused);
         }
         if self.checked.is_none() || !self.reg.ready {
-            self.checked = None;
+            if self.checked.take().is_some() {
+                // Re-send heartbeat with selfcheck_start=true so the Host
+                // issues/extends a fresh challenge window before we compile.
+                reply = self.heartbeat(None)?;
+                if self.reg.pressure.paused() || reply["broadcasts"]["schedule"]["mode"] == "pause"
+                {
+                    return Ok(Outcome::Paused);
+                }
+            }
             let challenge = &reply["selfcheck_challenge"];
             let plan = challenge["environments"]
                 .as_object()
@@ -171,8 +179,14 @@ impl<'a> Personal<'a> {
             let mut result = json!({"id":id,"checks":{}});
             let mut passed = true;
             for &(path, imports) in paths {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(Outcome::Paused);
+                }
                 let before = Instant::now();
                 let measured = self.verifier.check_environment(imports, stop);
+                if stop.load(Ordering::Acquire) {
+                    return Ok(Outcome::Paused);
+                }
                 passed &= measured.is_ok();
                 result["checks"][path] = json!({"ok":measured.is_ok(),"execution_class":measured.as_ref().err().map(|e|e.as_str()),"duration_ms":before.elapsed().as_millis() as u64,"local_environment_id":identity,"lean_version":measured.as_ref().ok(),"reported_toolchain":toolchain});
             }

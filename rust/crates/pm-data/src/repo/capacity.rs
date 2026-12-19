@@ -36,9 +36,9 @@ pub(super) async fn has_slot(
     now: f64,
 ) -> Result<bool, DataError> {
     const AVAILABLE: &str = concat!(
-        "SELECT w.active_jobs < w.max_concurrency AND (",
+        "SELECT w.active_jobs < LEAST(w.max_concurrency, 1024) AND (",
         live_leases!(),
-        ") < w.max_concurrency FROM verifier_workers w WHERE w.worker_id = $2"
+        ") < LEAST(w.max_concurrency, 1024) FROM verifier_workers w WHERE w.worker_id = $2"
     );
     Ok(sqlx::query_scalar(AVAILABLE)
         .bind(now)

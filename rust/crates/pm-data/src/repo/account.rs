@@ -1653,7 +1653,8 @@ impl AccountAdminRepository for PgRepositories {
                 )
                 .execute(&mut *tx)
                 .await?;
-                if roles.is_none() {
+                let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
+                if removed {
                     sqlx::query("DELETE FROM github_sessions WHERE github_id=$1")
                         .bind(uid)
                         .execute(&mut *tx)
@@ -1670,6 +1671,47 @@ impl AccountAdminRepository for PgRepositories {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| DataError::NotFound("not found".into()))?;
+                if removed {
+                    sqlx::query(
+                        "UPDATE oauth_tokens SET revoked_at=$2
+                         WHERE member_id=$1 AND revoked_at IS NULL",
+                    )
+                    .bind(&member)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE oauth_authorization_codes SET consumed_at=$2
+                         WHERE member_id=$1 AND consumed_at IS NULL",
+                    )
+                    .bind(&member)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if removed {
+                    // Bare and member-prefixed agents need not have an instance.
+                    sqlx::query(
+                        "WITH locked AS (
+                        SELECT node_id FROM nodes WHERE status='LEASED' AND
+                          (claimed_by=$1 OR strpos(claimed_by,$1 || ':')=1)
+                        ORDER BY node_id FOR UPDATE)
+                        UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL
+                        WHERE node_id IN (SELECT node_id FROM locked)",
+                    )
+                    .bind(&member)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE contribution_sessions SET outcome='RELEASED',ended_at=$2,
+                        active_seconds=GREATEST(0.0,last_activity_at-started_at)
+                        WHERE member_key=$1 AND outcome='ACTIVE'",
+                    )
+                    .bind(&member)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 let devices: Vec<String> = sqlx::query_scalar(
                     "DELETE FROM github_devices WHERE github_id=$1 RETURNING token_hash",
                 )
@@ -1678,6 +1720,17 @@ impl AccountAdminRepository for PgRepositories {
                 .await?;
                 for hash in devices {
                     release_issuer(&mut tx, &hash, now).await?;
+                }
+                let remaining_agents: Vec<String> = sqlx::query_scalar(
+                    "SELECT agent_id FROM prover_instances
+                     WHERE member_id=$1
+                     ORDER BY slot ASC FOR UPDATE",
+                )
+                .bind(&member)
+                .fetch_all(&mut *tx)
+                .await?;
+                for agent_id in remaining_agents {
+                    release_prover_agent_tx(&mut tx, &agent_id, now).await?;
                 }
                 sqlx::query(
                     "UPDATE prover_instances
@@ -1688,7 +1741,7 @@ impl AccountAdminRepository for PgRepositories {
                 .execute(&mut *tx)
                 .await?;
                 Some((
-                    if roles.is_some() { "roles" } else { "remove" },
+                    if removed { "remove" } else { "roles" },
                     Some(uid),
                     Some(member),
                 ))

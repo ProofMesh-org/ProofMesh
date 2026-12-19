@@ -48,6 +48,9 @@ pub struct ClaimNodeRequest {
     /// legacy repository callers; native Prover requests always supply a list.
     #[serde(default)]
     pub allowed_tiers: Vec<String>,
+    /// Optional per-member active lease cap enforced atomically on claim.
+    #[serde(default)]
+    pub max_active_leases_per_member: Option<i64>,
 }
 
 impl ClaimNodeRequest {
@@ -73,6 +76,9 @@ pub struct ClaimNextNodeRequest {
     pub lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     pub now: f64,
+    /// Optional per-member active lease cap enforced atomically on claim.
+    #[serde(default)]
+    pub max_active_leases_per_member: Option<i64>,
 }
 
 /// Request to renew an active node lease with optimistic epoch fencing.

@@ -160,8 +160,10 @@ pub fn export(
     let mut paths_out = Vec::new();
     let mut dependencies = Vec::new();
     let mut remaining = 64 * 1024 * 1024;
+    let deps_dir = root.join("deps");
+    fs::create_dir(&deps_dir).map_err(|_| EnvFault)?;
     for dep in list {
-        let file = root.join(format!("{dep}.kproof"));
+        let file = deps_dir.join(format!("{dep}.kproof"));
         budget.invoke(
             &checker,
             &[

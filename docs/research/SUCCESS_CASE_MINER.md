@@ -50,8 +50,8 @@ pm-success-miner mine --index <index.json> --target <profile|profile.json> \
   - `RH`（大小写敏感）或 `RiemannHypothesis` / `RHHypothesis` / `RiemannHypothesisAxiom`；
   - `EH`（大小写敏感）或 `ElliottHalberstam` / `ElliottHalberstamConjecture` / `EHConjecture` / `EHAxiom` / `EHHypothesis`。
 - `unconditional = !(grh || rh || eh)`；`conditional = !unconditional`。
-- 语义是**保守**的：只要签名（假设或结论位置）出现上述记号就标条件。例如 `theorem riemannHypothesis : RiemannHypothesis`（证明 RH 的结论）和 `rh_of_half_plane : RiemannHypothesis` 会被标为 `assumes_rh`；反过来证明体里的 `GoldbachGRHWindow`、`hGRH` 参数名、注释里的 `GRH` 不会触发（按完整组件匹配）。当前语料没有节级 `variable (hGRH : GRH)`，因此签名级检测不会漏掉变量带入的假设；若未来语料使用变量，这是已知局限。
-- 因此 `exclude_grh=true` 是零泄漏的保守过滤：返回案例必满足 `unconditional=true` 且三个假设标记均为 `false`。
+- 语义是**保守**的：只要签名（假设或结论位置）出现上述记号就标依赖标签。例如 `theorem riemannHypothesis : RiemannHypothesis`（证明 RH 的结论）和 `rh_of_half_plane : RiemannHypothesis` 会被标为 `assumes_rh`；反过来证明体里的 `GoldbachGRHWindow`、`hGRH` 参数名、注释里的 `GRH` 不会触发（按完整组件匹配）。当前语料没有节级 `variable (hGRH : GRH)`，因此签名级检测不会漏掉变量带入的假设；若未来语料使用变量，这是已知局限。
+- **RH/GRH 已在 Goldbach 主干完成 Lean 证明**（`Main` / `New.grh`、`ResearchSupport.GRH`）；因此 `assumes_grh` / `assumes_rh` 是依赖/导入闭包标签，不是「未证假设」或排除理由。`exclude_grh=true` 仍是可显式选择的 GRH-free 视角过滤（返回案例必满足 `unconditional=true` 且三个假设标记均为 `false`），但不再作为默认值或正确性红线。
 
 ### 3.4 20 类技法指纹与 9 类证明角色
 
@@ -117,16 +117,16 @@ pm-success-miner mine --index <index.json> --target <profile|profile.json> \
 
 ### 5.1 目标画像
 
-- `strong_goldbach_reflected_parity`：强哥猜大位移反射奇偶障碍（无 GRH）。6 条需求：`REQ-REFLECTED-CORRELATION`（`gcd_slice_reflection` + 角色 `reflected_correlation`）、`REQ-VAUGHAN-BILINEAR`（`vaughan_decomp` + `bilinear_dispersion`）、`REQ-LARGE-SIEVE-L2`（`large_sieve` + 角色 `l2_energy_bound`）、`REQ-MINOR-ARC-ENERGY`（`minor_arc_energy` + `halasz_montgomery` + 角色 `l2_energy_bound`）、`REQ-MAJOR-ARC-DISTRIBUTION`（`siegel_walfisz_major_arc`）、`REQ-MOBIUS-PARITY`（`mobius_inversion` + `gcd_slice_reflection`）。
-- `blue_linnik_short_shift_minor_arc`：短移位 Linnik 次弧联合峰值（无 GRH）。7 条需求：`REQ-MINOR-ARC-JOINT-PEAK`（`minor_arc_energy` + `halasz_montgomery` + `l2_energy_bound`）、`REQ-SHORT-SHIFT-VAUGHAN`、`REQ-BILINEAR-VARIANCE`、`REQ-SCHUR-L2`、`REQ-REFLECTED-GCD`、`REQ-EXPANDER-SPECTRAL`、`REQ-SMOOTH-SUPPORT`。
-- `harman_bilinear_sieve_improvement`：Harman 双线性/三线性筛常数推进（无 GRH）。6 条需求：`REQ-HARMAN-BUCHSTAB-UPPER`（`harman_buchstab` + `selberg_sieve` + `sieve_upper_bound`）、`REQ-BILINEAR-DISPERSION-CONST`、`REQ-TRILINEAR-DISPERSION`（当前语料 0 支撑）、`REQ-DECOMPOSITION-COMPARISON`、`REQ-SELBERG-LOWER-WITNESS`、`REQ-SMOOTH-WEIGHT`。
+- `strong_goldbach_reflected_parity`：强哥猜大位移反射奇偶障碍；RH/GRH 已证可用，显式需要 GRH-free 时才用 `--exclude-grh`。6 条需求：`REQ-REFLECTED-CORRELATION`（`gcd_slice_reflection` + 角色 `reflected_correlation`）、`REQ-VAUGHAN-BILINEAR`（`vaughan_decomp` + `bilinear_dispersion`）、`REQ-LARGE-SIEVE-L2`（`large_sieve` + 角色 `l2_energy_bound`）、`REQ-MINOR-ARC-ENERGY`（`minor_arc_energy` + `halasz_montgomery` + 角色 `l2_energy_bound`）、`REQ-MAJOR-ARC-DISTRIBUTION`（`siegel_walfisz_major_arc`）、`REQ-MOBIUS-PARITY`（`mobius_inversion` + `gcd_slice_reflection`）。
+- `blue_linnik_short_shift_minor_arc`：短移位 Linnik 次弧联合峰值；RH/GRH 已证可用，显式需要 GRH-free 时才用 `--exclude-grh`。7 条需求：`REQ-MINOR-ARC-JOINT-PEAK`（`minor_arc_energy` + `halasz_montgomery` + `l2_energy_bound`）、`REQ-SHORT-SHIFT-VAUGHAN`、`REQ-BILINEAR-VARIANCE`、`REQ-SCHUR-L2`、`REQ-REFLECTED-GCD`、`REQ-EXPANDER-SPECTRAL`、`REQ-SMOOTH-SUPPORT`。
+- `harman_bilinear_sieve_improvement`：Harman 双线性/三线性筛常数推进；RH/GRH 已证可用，显式需要 GRH-free 时才用 `--exclude-grh`。6 条需求：`REQ-HARMAN-BUCHSTAB-UPPER`（`harman_buchstab` + `selberg_sieve` + `sieve_upper_bound`）、`REQ-BILINEAR-DISPERSION-CONST`、`REQ-TRILINEAR-DISPERSION`（当前语料 0 支撑）、`REQ-DECOMPOSITION-COMPARISON`、`REQ-SELBERG-LOWER-WITNESS`、`REQ-SMOOTH-WEIGHT`。
 - 自定义画像 JSON 字段：`name`, `title`, `obstacle`, `target_shift_regime`, `default_exclude_grh`, `techniques: [{technique, weight}]`, `requirements: [{id, description, bridge_lemma, techniques, proof_role?, weight, blocked_route}]`, `supportive_keywords`；未知字段 / 未知技法 / 重复 ID / 非正权重会被拒绝。
-- `--exclude-grh` 与画像的 `default_exclude_grh` 取或；三个内置画像默认排除 GRH/RH/EH。
+- `--exclude-grh` 与画像的 `default_exclude_grh` 取或；三个内置画像的 `default_exclude_grh` 现为 `false`（GRH/RH 已在本地证明，只作依赖标签；显式 `--exclude-grh` 仍可得到 GRH-free 视角）。
 
 ### 5.2 评分与迁移缺口
 
 - `technique_coverage` = 案例命中的画像技法权重和 / 画像总权重（0..1）。
-- `unconditional_compatibility` = 无条件案例 1.0；否则 `0.4 × 0.8^GRH × 0.7^RH × 0.6^EH`；`exclude_grh` 下条件案例直接不参与 Top-K。
+- `unconditional_compatibility` = 无条件案例 1.0；否则 `0.4 × 0.8^GRH × 0.7^RH × 0.6^EH`；这是排序偏好，不是「GRH 未证」的判断；`exclude_grh=true` 下带条件标签的案例才不参与 Top-K（默认 false，GRH/RH 标签案例可正常进入榜单）。
 - `cooccurrence_salience` = `1 + 0.1 ×` 命中技法 `t` 的加权平均：对每个其他画像技法 `u`，取 `weight(u) × ln(1 + 语料中同时含 t 与 u 的案例数)`，再除以这些权重之和，最后对命中技法取平均（下界 1.0）。
 - `score = technique_coverage × unconditional_compatibility × cooccurrence_salience`，六位小数取整；同分按案例 ID 升序。
 - 需求审计：对每条需求，在所有带该需求技法（且角色匹配）的案例中区分无条件支撑与条件支撑；`status ∈ {covered_unconditionally, conditional_only, missing}`。
@@ -135,7 +135,7 @@ pm-success-miner mine --index <index.json> --target <profile|profile.json> \
 - 每个 Top-K 案例附带自身迁移缺口：满足的需求 ID（`reusable_components`）、缺失需求 ID（`missing_bridge_lemmas`）、需求权重满足比例与单案例 `R0`（满足全部）/`R1`（无条件且满足至少一条）/`R2`。
 - 特攻工具提案：对缺失桥梁按（技法集合 + 角色）分组（相同签名的多条需求合并为一条提案，提升“覆盖受阻路线数”）；统计语料中带该组合的案例数 `cooccurrence_count`、无条件/条件部分支撑与 Top-3 证据 ID；`priority_score = blocked_route_weight × (1 + 0.25 × (blocked_route_coverage − 1)) × (1 + ln(1 + cooccurrence_count))`；给出 `reachability_if_built` 与理由。按 `priority_score` 降序、提案 ID 升序。
 
-### 5.3 真实语料挖掘结果（`--exclude-grh --top 15`）
+### 5.3 真实语料挖掘结果（显式 `--exclude-grh --top 15` 的 GRH-free 视角；当前默认已不排除 GRH）
 
 两个目标画像都落在 **`R1`**，且缺失的是同一条组合需求：
 
@@ -176,27 +176,26 @@ Top-5 案例（强哥猜画像）：`GoldbachCircleToolkit.small_q_minorArc_scal
 
 ```powershell
 # 1) 构建
-cargo +stable-x86_64-pc-windows-gnu build --release -p pm-success-miner --offline
+cargo build --release -p pm-success-miner --offline
 # 2) 全量索引（4,350 文件）
-& D:\哥德巴赫\scratch\r6_target_e2\release\pm-success-miner.exe index `
-  --corpus-root 'D:\哥德巴赫\数学\哥德巴赫猜想\goldbach-w2\lean\Conjectures' `
-  --corpus-root 'D:\哥德巴赫\数学\哥德巴赫猜想\goldbach-w2\lean\ResearchSupport' `
-  --corpus-root 'D:\哥德巴赫\数学\哥德巴赫猜想\toolkit-fork\lean' `
-  --out 'D:\哥德巴赫\scratch\dsh_725_round6_results\success_corpus_index.json'
-# 3) 两个目标画像（无 GRH，Top-15）
-& D:\哥德巴赫\scratch\r6_target_e2\release\pm-success-miner.exe mine `
-  --index 'D:\哥德巴赫\scratch\dsh_725_round6_results\success_corpus_index.json' `
+& target\release\pm-success-miner index `
+  --corpus-root '<corpus-root>/goldbach-w2/lean/Conjectures' `
+  --corpus-root '<corpus-root>/goldbach-w2/lean/ResearchSupport' `
+  --corpus-root '<corpus-root>/toolkit-fork/lean' `
+  --out '<out-dir>/success_corpus_index.json'
+# 3) 两个目标画像（显式 GRH-free 视角，Top-15；默认已不排除 GRH）
+& target\release\pm-success-miner mine `
+  --index '<out-dir>/success_corpus_index.json' `
   --target strong_goldbach_reflected_parity --exclude-grh --top 15 `
-  --out 'D:\哥德巴赫\scratch\dsh_725_round6_results\success_corpus_mine_strong_goldbach_reflected_parity.json'
-& D:\哥德巴赫\scratch\r6_target_e2\release\pm-success-miner.exe mine `
-  --index 'D:\哥德巴赫\scratch\dsh_725_round6_results\success_corpus_index.json' `
+  --out '<out-dir>/success_corpus_mine_strong_goldbach_reflected_parity.json'
+& target\release\pm-success-miner mine `
+  --index '<out-dir>/success_corpus_index.json' `
   --target blue_linnik_short_shift_minor_arc --exclude-grh --top 15 `
-  --out 'D:\哥德巴赫\scratch\dsh_725_round6_results\success_corpus_mine_blue_linnik_short_shift_minor_arc.json'
+  --out '<out-dir>/success_corpus_mine_blue_linnik_short_shift_minor_arc.json'
 # 4) 真实全量索引通过 MCP（ignored smoke）
-$env:PM_SUCCESS_CORPUS_INDEX='D:\哥德巴赫\scratch\dsh_725_round6_results\success_corpus_index.json'
-$env:PATH="C:\Users\Administrator\.cargo\bin;$env:PATH"
-cargo +stable-x86_64-pc-windows-gnu test -p pm-service --test mcp_service real_corpus_env_index_smoke --offline -- --ignored --exact --nocapture
+$env:PM_SUCCESS_CORPUS_INDEX='<out-dir>/success_corpus_index.json'
+cargo test -p pm-service --test mcp_service real_corpus_env_index_smoke --offline -- --ignored --exact --nocapture
 Remove-Item Env:PM_SUCCESS_CORPUS_INDEX
 ```
 
-证据文件（`D:\哥德巴赫\scratch\dsh_725_round6_results\`）：`success_corpus_index.json`、`success_corpus_mine_strong_goldbach_reflected_parity.json`、`success_corpus_mine_blue_linnik_short_shift_minor_arc.json`、`success_corpus_report.md`、`success_corpus_hashes.txt`、`r6_success_index_stdout.log` / `r6_success_index_measure.json`、`r6_success_mine_strong_*`、`r6_success_mine_blue_*`。
+证据文件（`<out-dir>/`）：`success_corpus_index.json`、`success_corpus_mine_strong_goldbach_reflected_parity.json`、`success_corpus_mine_blue_linnik_short_shift_minor_arc.json`、`success_corpus_report.md`、`success_corpus_hashes.txt`、`r6_success_index_stdout.log` / `r6_success_index_measure.json`、`r6_success_mine_strong_*`、`r6_success_mine_blue_*`。

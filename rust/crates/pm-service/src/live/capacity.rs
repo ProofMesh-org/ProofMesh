@@ -55,11 +55,23 @@ fn status(legacy: bool, check: &Value, now: f64) -> &'static str {
     }
 }
 
+pub(super) fn module_count(caps: &Value, field: &str) -> usize {
+    let count_key = if field == "l2_modules" {
+        pm_domain::LIVE_L2_MODULE_COUNT_KEY
+    } else {
+        pm_domain::LIVE_MODULE_COUNT_KEY
+    };
+    caps[count_key]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_else(|| caps[field].as_array().map_or(0, Vec::len))
+}
+
 fn shared_ready(caps: &Value, field: &str) -> bool {
     caps["toolchain"]
         .as_str()
         .is_some_and(|s| !s.trim().is_empty())
-        && caps[field].as_array().is_some_and(|m| !m.is_empty())
+        && module_count(caps, field) > 0
 }
 
 // Older Lean workers only implement the L2 protocol. The version must be a full release.

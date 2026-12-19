@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
 import fcntl
+import gzip
 import http.client
 import json
 import os
@@ -13,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 BASE = Path("/opt/proofmesh/production")
 PUBLIC = "https://proofmesh.goldbach.tech"
@@ -132,10 +133,15 @@ def switch(link, target):
 
 
 def fetch(url, *, timeout=5):
-    with urlopen(url, timeout=timeout) as response:
+    request = Request(url, headers={"Accept-Encoding": "gzip"})
+    with urlopen(request, timeout=timeout) as response:
         if response.url != url:
             raise ValueError("unexpected redirect")
-        return response.read()
+        body = response.read()
+        encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+        if encoding in ("gzip", "x-gzip"):
+            body = gzip.decompress(body)
+        return body
 
 
 def check_github(origin):

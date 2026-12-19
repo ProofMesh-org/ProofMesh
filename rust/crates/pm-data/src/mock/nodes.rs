@@ -386,6 +386,27 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             {
                 return Err(DataError::Conflict("node not ready for claim".into()));
             }
+            if !req.planner_override {
+                if let Some(limit) = req.max_active_leases_per_member {
+                    let prefix = format!("{}:", req.member_key);
+                    let active_count = state
+                        .nodes
+                        .values()
+                        .filter(|n| {
+                            n.status == "LEASED"
+                                && n.lease_expires_at.is_some_and(|e| e > req.now)
+                                && n.claimed_by
+                                    .as_deref()
+                                    .is_some_and(|c| c == req.member_key || c.starts_with(&prefix))
+                        })
+                        .count() as i64;
+                    if active_count >= limit {
+                        return Err(DataError::Conflict(
+                            "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
+                        ));
+                    }
+                }
+            }
 
             let entry = state.nodes.get_mut(&req.node_id).unwrap();
             let expiry = req.now + req.lease_ttl_seconds;
@@ -394,6 +415,13 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             } else {
                 (req.now + req.initial_activity_ttl_seconds).min(expiry)
             };
+            if expired || active_takeover {
+                // `LEASED -> LEASED` never fires `clear_participant_budget`: the new
+                // participant must not inherit the previous round's budget.
+                entry.session_deadline_at = None;
+                entry.max_verify_attempts = None;
+                entry.verify_attempts_used = 0;
+            }
             entry.status = "LEASED".into();
             entry.claimed_by = Some(req.agent_id.clone());
             entry.lease_expires_at = Some(expiry);
@@ -410,6 +438,25 @@ impl NodeWriteRepository for MockNodeWriteRepo {
         self.with_state(|state| {
             if state.schedule.mode == "pause" {
                 return Ok(None);
+            }
+            if let Some(limit) = req.max_active_leases_per_member {
+                let prefix = format!("{}:", req.member_key);
+                let active_count = state
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        n.status == "LEASED"
+                            && n.lease_expires_at.is_some_and(|e| e > req.now)
+                            && n.claimed_by
+                                .as_deref()
+                                .is_some_and(|c| c == req.member_key || c.starts_with(&prefix))
+                    })
+                    .count() as i64;
+                if active_count >= limit {
+                    return Err(DataError::Conflict(
+                        "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
+                    ));
+                }
             }
             let mut candidates: Vec<(i32, i64, String)> = Vec::new();
             for node in state.nodes.values() {

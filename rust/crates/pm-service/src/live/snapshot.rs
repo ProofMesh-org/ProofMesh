@@ -141,7 +141,7 @@ pub(super) fn project<R, S: SystemRepository>(
                 ("modules", "module_count"),
                 ("l2_modules", "l2_module_count"),
             ] {
-                row[count] = json!(caps[field].as_array().map_or(0, Vec::len));
+                row[count] = json!(super::capacity::module_count(&caps, field));
             }
             let overlays = caps["cached_overlays"]
                 .as_array()

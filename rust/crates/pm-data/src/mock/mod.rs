@@ -378,6 +378,13 @@ impl ClusterRepository for MockRepo {
         now: f64,
         query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError> {
+        Ok(self.notice_feed_with_schedule(now, query).await?.0)
+    }
+    async fn notice_feed_with_schedule(
+        &self,
+        now: f64,
+        query: &NoticeFeedQuery,
+    ) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
         self.read(|s| {
             let state = s.schedule(now);
             let mut notices: Vec<_> = s
@@ -411,7 +418,7 @@ impl ClusterRepository for MockRepo {
                 100
             };
             notices.truncate(limit);
-            notices
+            (notices, state)
         })
     }
     async fn cluster_live_snapshot(

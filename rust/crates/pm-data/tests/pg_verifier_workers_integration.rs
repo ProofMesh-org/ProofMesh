@@ -83,6 +83,115 @@ async fn postgres_verifier_worker_repository_contract() {
     assert_eq!(rec.hardware_at, Some(now));
     assert!(rec.trusted);
 
+    // Upgrade reconciliation: legacy rows may carry a stale `active_jobs`
+    // (including the old client-reported value) and an out-of-range
+    // `max_concurrency`. A heartbeat rebuilds the count from the three queues'
+    // CLAIMED rows and clamps the concurrency cap.
+    sqlx::query(
+        "UPDATE verifier_workers SET active_jobs = 4, max_concurrency = 4096
+         WHERE worker_id = 'w-pg-1'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let reconciled = repo
+        .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
+            worker_id: "w-pg-1".into(),
+            member_id: Some("alice".into()),
+            trusted: true,
+            backend: "lean".into(),
+            worker_version: "2.14.0".into(),
+            max_concurrency: 4096,
+            active_jobs: 4,
+            memory_tier: "16g".into(),
+            available_memory_bytes: Some(16_000_000_000),
+            capabilities_json: r#"{"protocol_version":2,"kinds":["L1","L2"]}"#.into(),
+            hardware: None,
+            hardware_at: None,
+            now: now + 0.25,
+        })
+        .await
+        .expect("heartbeat reconciles legacy active slots");
+    assert_eq!(reconciled.active_jobs, 0);
+    assert_eq!(reconciled.max_concurrency, 1024);
+
+    sqlx::query("UPDATE verifier_workers SET max_concurrency = 4 WHERE worker_id = 'w-pg-1'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at,
+                worker_id, lease_epoch, lease_expires_at, attempts, max_attempts)
+         VALUES ('vj_dirty', 'L1', 'lean', 'CLAIMED', 'src', $1, 'w-pg-1', 1, $1 + 100.0, 1, 3)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO module_build_jobs(build_key, module, backend, status, worker_id,
+                lease_epoch, lease_expires_at, created_at, updated_at)
+         VALUES ('build_dirty', 'M', 'lean', 'CLAIMED', 'w-pg-1', 1, $1 + 100.0, $1, $1)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+         VALUES ('task_dirty', 'M', 'statement', '[]', 'lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO certificate_jobs(task_id, merge_version, source_sha256, baseline_id,
+                baseline_json, status, created_at, worker_id, worker_admission, lease_epoch,
+                lease_expires_at)
+         VALUES ('task_dirty', 1, 'sha', 'base', '{}', 'CLAIMED', $1, 'w-pg-1', 'adm', 1, $1 + 100.0)",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE verifier_workers SET active_jobs = 0 WHERE worker_id = 'w-pg-1'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let preserved = repo
+        .upsert_worker_heartbeat(&UpsertWorkerHeartbeat {
+            worker_id: "w-pg-1".into(),
+            member_id: Some("alice".into()),
+            trusted: true,
+            backend: "lean".into(),
+            worker_version: "2.14.0".into(),
+            max_concurrency: 4,
+            active_jobs: 0,
+            memory_tier: "16g".into(),
+            available_memory_bytes: Some(16_000_000_000),
+            capabilities_json: r#"{"protocol_version":2,"kinds":["L1","L2"]}"#.into(),
+            hardware: None,
+            hardware_at: None,
+            now: now + 0.5,
+        })
+        .await
+        .expect("heartbeat preserves server active slots");
+    assert_eq!(preserved.active_jobs, 3);
+    sqlx::query("UPDATE verification_jobs SET status = 'DONE' WHERE job_id = 'vj_dirty'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE module_build_jobs SET status = 'DONE' WHERE build_key = 'build_dirty'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE certificate_jobs SET status = 'READY' WHERE task_id = 'task_dirty'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let drained = repo.get_worker("w-pg-1", now + 0.6).await.unwrap().unwrap();
+    assert_eq!(drained.active_jobs, 0);
+
     // A reclaimer racing an upload must skip the owner's staging area. Once the
     // heartbeat releases the lock, each tick removes at most 256 expired pages.
     sqlx::query("INSERT INTO verifier_inventory_parts(worker_id,batch_id,part,total,backend,trusted,inventory,expires_at)

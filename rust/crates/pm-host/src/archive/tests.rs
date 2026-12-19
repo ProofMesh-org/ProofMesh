@@ -125,16 +125,17 @@ fn restart_between_seal_and_successor_preserves_hour_boundary() {
     fs::rename(d.0.join(segment_name(1)), &sealed).unwrap();
     let original = fs::read(&sealed).unwrap();
     let mut a = open();
-    assert_eq!((a.active.seq, a.active.bytes), (2, 0));
+    let active = a.active.as_ref().unwrap();
+    assert_eq!((active.seq, active.bytes), (2, 0));
     a.append_at(marker(2, false).as_bytes(), 0).unwrap();
     drop(a);
 
     let mut a = open();
     a.maintain_at(last).unwrap();
-    assert_eq!(a.active.seq, 2);
+    assert_eq!(a.active.as_ref().unwrap().seq, 2);
     a.maintain_at(HOUR).unwrap();
     a.maintain_at(HOUR).unwrap();
-    assert_eq!((a.sealed.len(), a.active.seq), (2, 3));
+    assert_eq!((a.sealed.len(), a.active.as_ref().unwrap().seq), (2, 3));
     a.append_at(marker(3, false).as_bytes(), HOUR).unwrap();
     assert_eq!(fs::read(&sealed).unwrap(), original);
     let records = rows(&d.0);
@@ -182,7 +183,10 @@ fn retention_uses_local_commit_time_after_rollback_and_across_utc_days() {
     assert_eq!(ids(&d.0), BTreeSet::from([4]));
     a.maintain_at(DAY * 2 + GRACE).unwrap();
     assert!(ids(&d.0).is_empty());
-    assert!(d.0.join(segment_name(a.active.seq)).exists());
+    assert!(d
+        .0
+        .join(segment_name(a.active.as_ref().unwrap().seq))
+        .exists());
 }
 
 #[test]
@@ -309,8 +313,13 @@ fn archive_crash_child() {
     }
     a.append_at(marker(1, false).as_bytes(), 1).unwrap();
     a.append_at(marker(2, false).as_bytes(), 2).unwrap();
-    a.active.file.write_all(b"{\"incomplete\":").unwrap();
-    a.active.file.sync_data().unwrap();
+    a.active
+        .as_mut()
+        .unwrap()
+        .file
+        .write_all(b"{\"incomplete\":")
+        .unwrap();
+    a.active.as_mut().unwrap().file.sync_data().unwrap();
     println!("ARCHIVE_CHILD_READY");
     io::stdout().flush().unwrap();
     let mut byte = [0];
@@ -872,4 +881,42 @@ async fn exercise_results(pool: &pm_data::PgPoolHandle) {
         .unwrap(),
         0
     );
+}
+
+#[test]
+fn trailing_slash_symlink_is_rejected_and_reserve_drains_fifo_in_one_segment() {
+    use std::os::unix::fs::symlink;
+    let target = Temp::new();
+    let link_parent = Temp::new();
+    let link = link_parent.0.join("alias");
+    symlink(&target.0, &link).unwrap();
+    let with_slash = PathBuf::from(format!("{}/", link.display()));
+    assert!(Archive::open(&with_slash, DEFAULT_BUDGET).is_err());
+
+    let d = Temp::new();
+    let opts = || Archive::open_with(&d.0, 4096 + 4000, 2000, 2).unwrap();
+    let mut a = opts();
+    let mut next = 1;
+    while a.append_at(marker(next, false).as_bytes(), 10).unwrap() == Receipt::Stored {
+        next += 1;
+    }
+    assert_eq!(
+        a.append_at(marker(100, true).as_bytes(), 20).unwrap(),
+        Receipt::Reserved
+    );
+    assert_eq!(
+        a.append_at(marker(101, true).as_bytes(), 21).unwrap(),
+        Receipt::Reserved
+    );
+    drop(a);
+    let mut a = opts();
+    assert!(no_space(&a.maintain_at(DAY).unwrap_err()));
+    a.maintain_at(DAY + GRACE + 11).unwrap();
+    // Both reserved events from the same hour drain into ONE sealed segment in FIFO order.
+    assert_eq!(a.sealed.len(), 1);
+    let drained: Vec<u64> = rows(&d.0)
+        .into_iter()
+        .map(|row| u64::from_str_radix(row["event_id"].as_str().unwrap(), 16).unwrap())
+        .collect();
+    assert_eq!(drained, vec![100, 101]);
 }

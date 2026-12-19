@@ -209,6 +209,46 @@ async fn heartbeat_pages_acknowledge_then_publish_complete_inventory() {
 }
 
 #[tokio::test]
+async fn heartbeat_inventory_digest_reuses_or_requests_resync() {
+    use serde_json::{json, Value};
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let full = heartbeat_req("w-dig", "2.14.0", r#"{"modules":["A","B"]}"#);
+    let first = svc.record_heartbeat(&caller, &full, 100.0).await.unwrap();
+    let digest = first.selfcheck["inventory_digest"]
+        .as_str()
+        .expect("inventory_digest")
+        .to_string();
+    assert!(digest.starts_with("sha256:"));
+
+    let slim_caps = json!({"inventory_digest": digest, "toolchain": "v4"}).to_string();
+    let slim = heartbeat_req("w-dig", "2.14.0", &slim_caps);
+    let second = svc.record_heartbeat(&caller, &slim, 110.0).await.unwrap();
+    assert_eq!(second.selfcheck["inventory_digest"], digest);
+    let stored = repo.get_worker("w-dig", 110.0).await.unwrap().unwrap();
+    let caps: Value = serde_json::from_str(&stored.capabilities_json).unwrap();
+    assert_eq!(caps["modules"], json!(["A", "B"]));
+    assert_eq!(caps["toolchain"], "v4");
+
+    let stale_digest = format!("sha256:{}", "00".repeat(32));
+    let stale_caps = json!({"inventory_digest": stale_digest}).to_string();
+    let stale = heartbeat_req("w-dig", "2.14.0", &stale_caps);
+    let third = svc.record_heartbeat(&caller, &stale, 120.0).await.unwrap();
+    assert_eq!(third.selfcheck["inventory_sync_required"], true);
+    let after = repo.get_worker("w-dig", 120.0).await.unwrap().unwrap();
+    let after_caps: Value = serde_json::from_str(&after.capabilities_json).unwrap();
+    assert_eq!(after_caps["modules"], json!(["A", "B"]));
+
+    let both = json!({"inventory_digest": digest, "modules": ["A"]}).to_string();
+    let err = svc
+        .record_heartbeat(&caller, &heartbeat_req("w-dig", "2.14.0", &both), 130.0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::BadRequest(_)));
+}
+
+#[tokio::test]
 async fn worker_can_claim_after_publishing_more_than_one_page_of_modules() {
     use serde_json::json;
     let repo = MockVerifierRepo::new();
@@ -676,6 +716,60 @@ async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
     ));
 }
 
+/// #413 §2: `claim_id` is the worker's idempotency key. A claim whose response was lost is
+/// retried with the same `claim_id`; the Host must hand back the leased job instead of
+/// claiming a second one — including when the slot cap would reject a new claim.
+#[tokio::test]
+async fn retried_claim_id_returns_the_leased_job_instead_of_a_second_claim() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 3_000.0;
+    let alice = trusted_caller("alice");
+
+    let mut hb = heartbeat_req("w-replay", "2.14.0", r#"{"protocol_version":2}"#);
+    hb.memory_tier = "8g".into();
+    hb.max_concurrency = 1;
+    svc.record_heartbeat(&alice, &hb, now).await.unwrap();
+
+    repo.seed_queue(|q| {
+        for (job_id, seq) in [("vj_first", 1), ("vj_second", 2)] {
+            q.verification_jobs.push(MockVerificationJob {
+                job_id: job_id.into(),
+                memory_tier: "8g".into(),
+                created_at: now,
+                seq,
+                ..Default::default()
+            });
+        }
+    });
+
+    let claim = ClaimJobInput {
+        worker_id: "w-replay".into(),
+        backend: "lean".into(),
+        claim_id: Some("claim-replay".into()),
+        ..Default::default()
+    };
+
+    let first = svc
+        .claim_verification_job(&alice, &claim, now)
+        .await
+        .unwrap()
+        .expect("first claim");
+    assert_eq!(first.job_id, "vj_first");
+
+    // The response was lost and the worker retries with the same claim_id while its only
+    // slot is already taken.
+    let replay = svc
+        .claim_verification_job(&alice, &claim, now + 1.0)
+        .await
+        .unwrap()
+        .expect("a retried claim_id must return the job it already leased");
+    assert_eq!(replay.job_id, first.job_id);
+    assert_eq!(replay.lease_epoch, first.lease_epoch);
+    assert_eq!(replay.attempts, first.attempts);
+    assert_eq!(replay.lease_expires_at, first.lease_expires_at);
+}
+
 #[tokio::test]
 async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown() {
     let repo = MockVerifierRepo::new();
@@ -1012,6 +1106,22 @@ async fn nested_oom_does_not_retry_below_the_maximum_tier_without_escalation() {
         assert!(outcome.confirmed_oom);
         repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, expected));
     }
+
+    // One non-voting OOM report cannot decide a quorum job.
+    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    repo.seed_queue(|q| q.verification_jobs[0].required_replicas = 2);
+    input.report.ok = false;
+    input.report.resource_limits = Some(serde_json::Map::from_iter([(
+        "compile_cgroup_oom_kill".into(),
+        serde_json::json!(1),
+    )]));
+    let outcome = svc
+        .complete_verification_job(&caller, &input, 101.0)
+        .await
+        .unwrap();
+    assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+    assert!(outcome.confirmed_oom);
+    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "QUEUED"));
 }
 
 #[tokio::test]
@@ -1834,4 +1944,116 @@ async fn claim_certificate_job_matches_worker_required_imports() {
         .unwrap()
         .expect("worker advertising certificate_modules + builds must claim cert job");
     assert_eq!(claimed.task_id, "task-cert-req");
+}
+
+#[tokio::test]
+async fn heartbeat_preserves_server_active_jobs_and_caps_worker_concurrency() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 8_000.0;
+    let caller = trusted_caller("alice");
+
+    // An oversized heartbeat is normalized to the cap so legacy workers can
+    // reach repository-side reconciliation instead of being rejected forever.
+    let mut oversized = heartbeat_req("w-too-wide", "2.14.0", r#"{"protocol_version":2}"#);
+    oversized.max_concurrency = 4_096;
+    oversized.active_jobs = 4_096;
+    svc.record_heartbeat(&caller, &oversized, now)
+        .await
+        .unwrap();
+    let normalized = repo.get_worker("w-too-wide", now).await.unwrap().unwrap();
+    assert_eq!(normalized.max_concurrency, 1_024);
+    assert_eq!(normalized.active_jobs, 0);
+
+    // A legacy row already stored above the cap is repairable by its next
+    // heartbeat even when the worker still reports the old configuration.
+    let mut legacy = heartbeat_req("w-legacy-wide", "2.14.0", r#"{"protocol_version":2}"#);
+    legacy.max_concurrency = 2;
+    svc.record_heartbeat(&caller, &legacy, now).await.unwrap();
+    repo.seed_workers(|state| {
+        if let Some(worker) = state.workers.get_mut("w-legacy-wide") {
+            worker.max_concurrency = 4_096;
+            worker.active_jobs = 4_096;
+        }
+    });
+    repo.seed_queue(|queue| {
+        if let Some(slot) = queue.workers.get_mut("w-legacy-wide") {
+            slot.max_concurrency = 4_096;
+            slot.active_jobs = 4_096;
+        }
+    });
+    let mut legacy_retry = heartbeat_req("w-legacy-wide", "2.14.0", r#"{"protocol_version":2}"#);
+    legacy_retry.max_concurrency = 4_096;
+    legacy_retry.active_jobs = 4_096;
+    svc.record_heartbeat(&caller, &legacy_retry, now + 0.5)
+        .await
+        .unwrap();
+    let repaired = repo
+        .get_worker("w-legacy-wide", now + 0.5)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired.max_concurrency, 1_024);
+    assert_eq!(repaired.active_jobs, 0);
+
+    let mut invalid = heartbeat_req("w-invalid", "2.14.0", r#"{"protocol_version":2}"#);
+    invalid.max_concurrency = 0;
+    assert!(matches!(
+        svc.record_heartbeat(&caller, &invalid, now).await,
+        Err(DomainError::BadRequest(_))
+    ));
+
+    let mut max_wide = heartbeat_req("w-max-wide", "2.14.0", r#"{"protocol_version":2}"#);
+    max_wide.max_concurrency = 1_024;
+    svc.record_heartbeat(&caller, &max_wide, now).await.unwrap();
+
+    let mut slots = heartbeat_req("w-slots", "2.14.0", r#"{"protocol_version":2}"#);
+    slots.max_concurrency = 2;
+    svc.record_heartbeat(&caller, &slots, now).await.unwrap();
+    repo.seed_queue(|queue| {
+        for index in 0..3 {
+            queue.verification_jobs.push(MockVerificationJob {
+                job_id: format!("cap-{index}"),
+                priority: 10 - index,
+                created_at: now,
+                seq: i64::from(index) + 1,
+                ..Default::default()
+            });
+        }
+    });
+    let claim = ClaimJobInput {
+        worker_id: "w-slots".into(),
+        backend: "lean".into(),
+        ..Default::default()
+    };
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .is_some());
+
+    // A delayed heartbeat reporting zero busy slots cannot reset the server's
+    // authoritative count or open extra capacity.
+    let mut idle = heartbeat_req("w-slots", "2.14.0", r#"{"protocol_version":2}"#);
+    idle.max_concurrency = 2;
+    idle.active_jobs = 0;
+    svc.record_heartbeat(&caller, &idle, now + 1.0)
+        .await
+        .unwrap();
+    let record = repo
+        .get_worker("w-slots", now + 1.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.active_jobs, 2);
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now + 1.0)
+        .await
+        .unwrap()
+        .is_none());
 }

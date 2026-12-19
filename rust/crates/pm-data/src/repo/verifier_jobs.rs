@@ -10,7 +10,7 @@
 use super::{verifier_workers::lock_claim_instance, *};
 use crate::notify::emit_notify;
 use async_trait::async_trait;
-use sqlx::{types::Json, Row};
+use sqlx::{postgres::PgRow, types::Json, PgConnection, Row};
 
 fn stale_lease(kind: &str) -> DataError {
     DataError::Conflict(format!("stale or mismatched {kind} lease"))
@@ -21,6 +21,56 @@ fn replica_voter_id(member_id: Option<&str>, worker_id: &str) -> String {
         .filter(|member| !member.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("worker:{worker_id}"))
+}
+
+fn decode_claimed_verification_job(row: &PgRow) -> Result<ClaimedVerificationJob, DataError> {
+    Ok(ClaimedVerificationJob {
+        job_id: row.try_get("job_id")?,
+        kind: row.try_get("kind")?,
+        backend: row.try_get("backend")?,
+        job_class: row.try_get("job_class")?,
+        memory_tier: row.try_get("memory_tier")?,
+        source: row.try_get("source")?,
+        expected_signature: row.try_get("expected_signature")?,
+        allow_sorry: row.try_get::<i32, _>("allow_sorry")? != 0,
+        target_module: row.try_get("target_module")?,
+        allowed_imports: row.try_get::<Json<Vec<String>>, _>("allowed_imports")?.0,
+        required_imports: row.try_get::<Json<Vec<String>>, _>("required_imports")?.0,
+        required_modules: row.try_get::<Json<Vec<String>>, _>("required_modules")?.0,
+        overlay_modules: row.try_get::<Json<Vec<String>>, _>("overlay_modules")?.0,
+        overlay_profile: row.try_get("overlay_profile")?,
+        audit_target: row.try_get("audit_target")?,
+        task_id: row.try_get("task_id")?,
+        node_id: row.try_get("node_id")?,
+        worker_id: row.try_get("worker_id")?,
+        lease_epoch: row.try_get("lease_epoch")?,
+        lease_expires_at: row.try_get("lease_expires_at")?,
+        attempts: row.try_get("attempts")?,
+        max_attempts: row.try_get("max_attempts")?,
+        priority: row.try_get("priority")?,
+        trust_tier: row.try_get("trust_tier")?,
+    })
+}
+
+/// `claim_id` is the worker's idempotency key: a claim whose response was lost is retried
+/// with the same key and must not take a second job. The replay needs no free slot, so it
+/// runs before the capacity check.
+async fn replay_claimed_job(
+    db: &mut PgConnection,
+    req: &ClaimVerificationJobRequest,
+) -> Result<Option<ClaimedVerificationJob>, DataError> {
+    let Some(claim_id) = req.claim_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let row = sqlx::query(SELECT_CLAIMED_JOB_BY_CLAIM_ID)
+        .bind(&req.worker_id)
+        .bind(claim_id)
+        .bind(req.now)
+        .fetch_optional(db)
+        .await?;
+    row.as_ref()
+        .map(decode_claimed_verification_job)
+        .transpose()
 }
 
 async fn lock_claim_slot(
@@ -43,6 +93,16 @@ pub trait VerifierQueueRepository: Send + Sync {
         &self,
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError>;
+
+    /// Replay of an idempotent claim: the job this `claim_id` already leased, if any.
+    async fn find_claimed_verification_job(
+        &self,
+        _worker_id: &str,
+        _claim_id: &str,
+        _now: f64,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        Ok(None)
+    }
 
     async fn heartbeat_verification_job(&self, req: &HeartbeatJobRequest)
         -> Result<f64, DataError>;
@@ -90,7 +150,18 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        if !lock_claim_slot(&mut tx, &req.worker_id, req.instance_id.as_deref(), req.now).await? {
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
+        // Checked under the worker row lock and before the slot cap: a replay of an
+        // idempotent claim needs no free slot.
+        if let Some(job) = replay_claimed_job(&mut tx, req).await? {
+            tx.commit().await?;
+            return Ok(Some(job));
+        }
+        // A separate statement sees the leases committed by a concurrent claimant
+        // while we waited for the worker row lock.
+        if !capacity::has_slot(&mut tx, &req.worker_id, req.now).await? {
             return Ok(None);
         }
         let expires_at = req.now + req.lease_ttl_seconds;
@@ -118,32 +189,7 @@ impl VerifierQueueRepository for PgRepositories {
         };
 
         let created_at: f64 = row.try_get("created_at")?;
-        let job = ClaimedVerificationJob {
-            job_id: row.try_get("job_id")?,
-            kind: row.try_get("kind")?,
-            backend: row.try_get("backend")?,
-            job_class: row.try_get("job_class")?,
-            memory_tier: row.try_get("memory_tier")?,
-            source: row.try_get("source")?,
-            expected_signature: row.try_get("expected_signature")?,
-            allow_sorry: row.try_get::<i32, _>("allow_sorry")? != 0,
-            target_module: row.try_get("target_module")?,
-            allowed_imports: row.try_get::<Json<Vec<String>>, _>("allowed_imports")?.0,
-            required_imports: row.try_get::<Json<Vec<String>>, _>("required_imports")?.0,
-            required_modules: row.try_get::<Json<Vec<String>>, _>("required_modules")?.0,
-            overlay_modules: row.try_get::<Json<Vec<String>>, _>("overlay_modules")?.0,
-            overlay_profile: row.try_get("overlay_profile")?,
-            audit_target: row.try_get("audit_target")?,
-            task_id: row.try_get("task_id")?,
-            node_id: row.try_get("node_id")?,
-            worker_id: row.try_get("worker_id")?,
-            lease_epoch: row.try_get("lease_epoch")?,
-            lease_expires_at: row.try_get("lease_expires_at")?,
-            attempts: row.try_get("attempts")?,
-            max_attempts: row.try_get("max_attempts")?,
-            priority: row.try_get("priority")?,
-            trust_tier: row.try_get("trust_tier")?,
-        };
+        let job = decode_claimed_verification_job(&row)?;
 
         let wait_seconds = (req.now - created_at).max(0.0);
         let retry = i32::from(job.attempts > 1);
@@ -171,6 +217,23 @@ impl VerifierQueueRepository for PgRepositories {
         .await?;
         tx.commit().await?;
         Ok(Some(job))
+    }
+
+    async fn find_claimed_verification_job(
+        &self,
+        worker_id: &str,
+        claim_id: &str,
+        now: f64,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        let row = sqlx::query(SELECT_CLAIMED_JOB_BY_CLAIM_ID)
+            .bind(worker_id)
+            .bind(claim_id)
+            .bind(now)
+            .fetch_optional(self.pool.pool())
+            .await?;
+        row.as_ref()
+            .map(decode_claimed_verification_job)
+            .transpose()
     }
 
     async fn heartbeat_verification_job(
@@ -651,6 +714,22 @@ const INCREMENT_WORKER_ACTIVE_JOBS: &str = "
 UPDATE verifier_workers
 SET active_jobs = LEAST(max_concurrency, active_jobs + 1)
 WHERE worker_id = $1";
+
+const SELECT_CLAIMED_JOB_BY_CLAIM_ID: &str = "
+SELECT job_id, kind, backend, job_class, memory_tier, source,
+       expected_signature, allow_sorry, target_module, task_id, node_id,
+       allowed_imports::jsonb AS allowed_imports, required_imports::jsonb AS required_imports,
+       required_modules::jsonb AS required_modules, overlay_modules::jsonb AS overlay_modules,
+       overlay_profile, audit_target,
+       worker_id, lease_epoch, lease_expires_at, attempts, max_attempts,
+       priority, trust_tier, created_at
+FROM verification_jobs
+WHERE worker_id = $1
+  AND claim_id = $2
+  AND status = 'CLAIMED'
+  AND lease_expires_at > $3
+ORDER BY seq DESC
+LIMIT 1";
 
 const CLAIM_VERIFICATION_JOB: &str = "
 WITH candidate AS (

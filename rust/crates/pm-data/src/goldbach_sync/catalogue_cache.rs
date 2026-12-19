@@ -166,6 +166,7 @@ impl Plan<'_> {
                 continue;
             };
             let detail = Detail::parse(&id, &gap).ok_or_else(invalid)?;
+            gap["module"] = json!(detail.module);
             let contract = frozen_contract(&gap)?;
             if let Some(registered) = item
                 .registered
@@ -203,21 +204,7 @@ impl Plan<'_> {
             {
                 return Err(invalid());
             }
-            // Do not store raw discovery rows or arbitrary public detail fields.
-            gap.as_object_mut().ok_or_else(invalid)?.retain(|k, _| {
-                matches!(
-                    k.as_str(),
-                    "id" | "module"
-                        | "file"
-                        | "imports"
-                        | "statement"
-                        | "answer_review"
-                        | "claims_closed"
-                        | "depth"
-                        | "grace_period"
-                )
-            });
-            gap["module"] = json!(detail.module);
+            project_cached_gap(&mut gap, inactive, published)?;
             let revision = match &item.metadata["statement_sha256"] {
                 Value::Null => None,
                 Value::String(s) if s.trim().is_empty() => None,
@@ -350,4 +337,52 @@ pub(crate) async fn check_host(
         return Err(invalid());
     }
     Ok(())
+}
+
+fn project_cached_gap(
+    gap: &mut Value,
+    inactive: bool,
+    published: ExternalState,
+) -> Result<(), DataError> {
+    // Do not store raw discovery rows or arbitrary public detail fields.
+    gap.as_object_mut().ok_or_else(invalid)?.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "id" | "module"
+                | "file"
+                | "imports"
+                | "statement"
+                | "proved"
+                | "status"
+                | "answer_review"
+                | "claims_closed"
+                | "depth"
+                | "grace_period"
+        )
+    });
+
+    if !inactive
+        && published == ExternalState::Open
+        && ExternalState::parse(gap) == Some(ExternalState::Unknown)
+    {
+        gap["proved"] = json!(false);
+    }
+    Ok(())
+}
+
+#[test]
+fn cache_only_infers_open_from_affirmative_publication() {
+    use ExternalState::*;
+    for (mut gap, inactive, published, expected) in [
+        (json!({"proved":false}), false, Unknown, Open),
+        (json!({"status":"open"}), false, Unknown, Open),
+        (json!({}), false, Open, Open),
+        (json!({}), false, Unknown, Unknown),
+        (json!({}), true, Open, Unknown),
+        (json!({"proved":true}), true, Open, Solved),
+        (json!({"status":"closed"}), true, Solved, Solved),
+    ] {
+        project_cached_gap(&mut gap, inactive, published).unwrap();
+        assert_eq!(ExternalState::parse(&gap), Some(expected));
+    }
 }

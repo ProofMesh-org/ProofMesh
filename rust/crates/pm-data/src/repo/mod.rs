@@ -30,6 +30,8 @@ pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 pub use tasks::TaskRepository;
 pub use verifier_jobs::VerifierQueueRepository;
 pub use verifier_workers::{
@@ -42,16 +44,37 @@ pub(crate) use nodes::{
     is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedRow<T> {
+    pub(crate) ctid: String,
+    pub(crate) xmin: String,
+    pub(crate) bytes: i64,
+    pub(crate) value: T,
+}
+impl<T> CachedRow<T> {
+    pub(crate) fn matches(&self, ctid: &str, xmin: &str, bytes: i64) -> bool {
+        self.ctid == ctid && self.xmin == xmin && self.bytes == bytes
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LiveReadCache {
+    pub(crate) verifier_caps: Mutex<HashMap<String, CachedRow<String>>>,
+    pub(crate) node_lines: Mutex<HashMap<String, CachedRow<usize>>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
+    pub(crate) live_cache: Arc<LiveReadCache>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
+            live_cache: Arc::default(),
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {

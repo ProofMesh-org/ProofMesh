@@ -8,14 +8,27 @@
     }
 }
 
+# Match external callers without an explicit, positive gzip or zstd quality.
+(uncompressed) {
+    not remote_ip 127.0.0.1 ::1
+    not header_regexp {args[0]} Accept-Encoding "(?i)(^|,)[[:space:]]*(gzip|zstd)[[:space:]]*(;[[:space:]]*q[[:space:]]*=[[:space:]]*(1([.]0{0,3})?|0[.]([1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9]))[[:space:]]*)?(,|$)"
+}
+
+(requireCompression) {
+    header Content-Type application/json
+    header Vary Accept-Encoding
+    header Cache-Control no-store
+    header Retry-After 60
+    respond `{"error":"compression required","hint":"Send Accept-Encoding: gzip or zstd and decode the response."}` 429
+}
+
 # If you also serve an IP or alias host alongside {$PROOFMESH_DOMAIN}, redirect it
 # to https://{$PROOFMESH_DOMAIN}{uri} here so browser sessions and __Host- cookies
 # stay on the canonical OAuth origin configured in PROOFMESH_ORIGIN.
 {$PROOFMESH_DOMAIN} {
     # Optional response-byte accounting. Set PROOFMESH_TRAFFIC_LOG first.
     # import traffic.caddy
-    @polling path /api/cluster/live /api/verifiers /api/tasks /api/tasks/* /api/dispatch/queue /api/leaderboard
-    encode @polling zstd gzip
+    encode zstd gzip
     # Engine and Web listen on loopback in this same-host example.
     # Keep the public origin intact when forwarding browser and OAuth requests.
     @redeem path /api/invites/redeem
@@ -30,6 +43,25 @@
         max_size 16777216
     }
     route {
+        @uncompressedReads {
+            method GET
+            path /api/* /mcp
+            not path /api/health /api/runtime
+            import uncompressed reads
+        }
+        handle @uncompressedReads {
+            import requireCompression
+        }
+        # Keep heartbeats and completion receipts for in-flight jobs reachable.
+        @uncompressedRPC {
+            method POST
+            path /mcp /api/verifiers/jobs/claim /api/verifiers/builds/claim /api/verifiers/certificates/claim
+            import uncompressed rpc
+        }
+        handle @uncompressedRPC {
+            import requireCompression
+        }
+
         # Scrape the Engine listener directly from the host.
         respond /metrics 404
         # The default matches pm-host.env.example. Override this address in the
