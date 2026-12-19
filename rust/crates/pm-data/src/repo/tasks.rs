@@ -185,7 +185,12 @@ pub(super) async fn summaries(
         .bind(&filter.managed_member);
     let rows = query.fetch_all(db).await.map_err(|e| match &e {
         sqlx::Error::Database(db) if matches!(db.code().as_deref(), Some("22P02" | "22023")) => {
-            DataError::Decode(e.to_string())
+            // Corrupt task JSON (tags / co_planners) reaches workbench and the
+            // native MCP list_tasks. Keep the PostgreSQL detail in the
+            // internal log only; the wire-facing error is a fixed string
+            // (#807 review).
+            tracing::warn!(target: "proofmesh.data", error = %e, "task summary JSON conversion failed");
+            DataError::Decode("decode failed".into())
         }
         _ => e.into(),
     })?;

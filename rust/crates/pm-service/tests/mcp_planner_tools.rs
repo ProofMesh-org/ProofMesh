@@ -124,3 +124,64 @@ async fn planner_tool_calls_stay_native_and_preserve_arguments() {
         assert!(text.contains(tool), "{tool}: {text}");
     }
 }
+
+struct InternalFailureBackend;
+
+#[async_trait]
+impl PlannerToolsBackend for InternalFailureBackend {
+    async fn call(
+        &self,
+        _session: &McpSession,
+        tool: &str,
+        _args: &Value,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        if tool == "list_tasks" {
+            Err(DomainError::Internal(
+                "error returned from database: invalid input syntax for type json (SQLSTATE 22P02)"
+                    .into(),
+            ))
+        } else {
+            Err(DomainError::NotFound("task missing".into()))
+        }
+    }
+}
+
+// #807 review: Internal detail never reaches an MCP tool response; business
+// NotFound text is still passed through to the caller.
+#[tokio::test]
+async fn planner_tool_internal_errors_are_sanitized_at_the_mcp_boundary() {
+    let config = McpConfig::default().with_planner_tools(Arc::new(InternalFailureBackend));
+    let service = McpService::new(MockNodeWriteRepo::new(), config);
+    let planner = McpSession::from_auth(auth("planner"));
+    let internal = reply(
+        service
+            .dispatch(
+                &planner,
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks","arguments":{}}}),
+                1.0,
+            )
+            .await,
+    );
+    assert_eq!(internal["result"]["isError"], true);
+    let text = internal["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "internal_error");
+    assert!(!text.contains("database"));
+    assert!(!text.contains("json"));
+    assert!(!text.contains("22P02"));
+
+    let business = reply(
+        service
+            .dispatch(
+                &planner,
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_task_summary","arguments":{"task_id":"missing"}}}),
+                1.0,
+            )
+            .await,
+    );
+    assert_eq!(business["result"]["isError"], true);
+    assert_eq!(
+        business["result"]["content"][0]["text"].as_str().unwrap(),
+        "task missing"
+    );
+}
