@@ -4,7 +4,9 @@ use pm_data::{
     ProjectRepository,
 };
 use pm_domain::{
-    projects::{Claim, Decision, NewWork, ProjectAction as Action, Review, Source, Submission},
+    projects::{
+        Claim, Decision, NewWork, ProjectAction as Action, ProjectPage, Review, Source, Submission,
+    },
     DomainError,
 };
 use serde_json::{json, Value};
@@ -206,6 +208,66 @@ fn one_winner(a: Result<Value, DomainError>, b: Result<Value, DomainError>) -> V
     }
 }
 
+fn available() -> Action {
+    Action::ListWork {
+        page: ProjectPage::new(20, None).unwrap(),
+        claimable_only: true,
+    }
+}
+
+fn submissions(after: Option<String>, pending_only: bool) -> Action {
+    Action::ListDeliveries {
+        page: ProjectPage::new(1, after).unwrap(),
+        pending_only,
+    }
+}
+
+#[tokio::test]
+async fn discovery_pages_filter_members_before_the_limit_and_do_not_write() {
+    let Some(f) = Fixture::setup("discovery").await else {
+        return;
+    };
+    f.init().await;
+    for (key, owner) in [("a-hidden", "other"), ("next", "a"), ("z-hidden", "other")] {
+        let create = Action::Create {
+            title: key.into(),
+            members: vec![],
+        };
+        f.repo
+            .project_action(key, owner, &create, Duration::from_secs(600))
+            .await
+            .unwrap();
+    }
+    let first = f
+        .repo
+        .list_projects("a", &ProjectPage::new(1, None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        json!({"items":[{"project_id":"demo","owner_id":"owner","title":"Demo"}],"next_after":"demo"})
+    );
+    let after = first["next_after"].as_str().unwrap().to_string();
+    let next = f
+        .repo
+        .list_projects("a", &ProjectPage::new(1, Some(after)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(next["items"][0]["project_id"], "next");
+    assert_eq!(next["next_after"], Value::Null);
+    for op in [available(), submissions(None, false)] {
+        assert!(matches!(
+            f.run("other", op).await,
+            Err(DomainError::NotFound(_))
+        ));
+    }
+    let visible = f.run("a", available()).await.unwrap();
+    assert_eq!(visible["items"][0]["work_id"], "experiment");
+    assert_eq!(visible["items"][0]["lease_epoch"], 0);
+    assert_eq!(f.count("work.claimed").await, 0);
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn concurrent_claim_expiry_and_receipt_replay() {
     let Some(f) = Fixture::setup("race").await else {
@@ -218,6 +280,7 @@ async fn concurrent_claim_expiry_and_receipt_replay() {
     let next = if first == "a" { "b" } else { "a" };
     assert_eq!(winner["lease_epoch"], 1);
     assert_eq!(f.count("work.claimed").await, 1);
+    assert_eq!(f.run(next, available()).await.unwrap()["items"], json!([]));
     // Expiry is lazy and must fence even the previous holder before reclaim.
     sqlx::query("UPDATE pm_work_items SET expires_at=clock_timestamp()-interval '1 second'")
         .execute(f.pool.pool())
@@ -233,6 +296,10 @@ async fn concurrent_claim_expiry_and_receipt_replay() {
         .unwrap();
     assert_eq!(open["status"], "OPEN");
     assert!(open["holder_id"].is_null());
+    let expired = f.run(next, available()).await.unwrap();
+    assert_eq!(expired["items"][0]["status"], "OPEN");
+    assert_eq!(expired["items"][0]["lease_epoch"], 1);
+    assert_eq!(f.count("work.claimed").await, 1);
     assert_eq!(f.run(next, claim(1, 1)).await.unwrap()["lease_epoch"], 2);
     for (actor, version, epoch) in [(first, 1, 1), (first, 1, 2), (next, 1, 1), (next, 2, 2)] {
         assert!(matches!(
@@ -311,6 +378,26 @@ async fn stale_manifest_and_review_fences_survive_revisions() {
     let next = f.run("a", submit(2, 2, "r2", "second")).await.unwrap();
     assert_eq!(next["version"], 2);
     let latest = next["delivery_id"].as_str().unwrap();
+    let pending = f.run("owner", submissions(None, true)).await.unwrap();
+    assert_eq!(pending["items"][0]["delivery_id"], latest);
+    assert_eq!(pending["items"][0]["is_current"], true);
+    assert_eq!(pending["items"][0]["manifest_version"], "v1");
+    assert_eq!(pending["next_after"], Value::Null);
+    let first = f.run("b", submissions(None, false)).await.unwrap();
+    let cursor = first["next_after"].as_str().unwrap();
+    assert_eq!(first["items"][0]["delivery_id"], cursor);
+    let second = f
+        .run("b", submissions(Some(cursor.into()), false))
+        .await
+        .unwrap();
+    assert_eq!(second["next_after"], Value::Null);
+    let mut seen = Vec::new();
+    for item in [&first["items"][0], &second["items"][0]] {
+        assert_eq!(item["is_current"], item["version"] == 2);
+        seen.push(item["version"].as_i64().unwrap());
+    }
+    seen.sort();
+    assert_eq!(seen, [1, 2]);
     let (a, b) = tokio::join!(
         f.run("owner", review(latest, 2, Decision::Accepted)),
         f.run("b", review(latest, 2, Decision::NeedsRevision))
@@ -402,7 +489,17 @@ async fn maintenance_and_dispatch_controls_apply_to_project_work() {
     .execute(db)
     .await
     .unwrap();
-    for op in [Action::Inspect, claim(1, 0)] {
+    let page = ProjectPage::new(20, None).unwrap();
+    assert_eq!(
+        f.repo.list_projects("owner", &page).await,
+        Err(DomainError::ServiceUnavailable("host_maintenance".into()))
+    );
+    for op in [
+        Action::Inspect,
+        claim(1, 0),
+        available(),
+        submissions(None, true),
+    ] {
         assert_eq!(
             f.run("a", op).await,
             Err(DomainError::ServiceUnavailable("host_maintenance".into()))
@@ -430,6 +527,11 @@ async fn maintenance_and_dispatch_controls_apply_to_project_work() {
         .execute(db)
         .await
         .unwrap();
+        let items = f.run("a", available()).await.unwrap();
+        assert_eq!(
+            items["items"].as_array().unwrap().len(),
+            usize::from(mode == "normal")
+        );
         if mode != "normal" {
             assert_eq!(
                 f.run("a", claim(1, 0)).await,

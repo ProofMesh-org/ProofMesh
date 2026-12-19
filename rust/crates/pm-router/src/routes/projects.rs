@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
 };
 use pm_domain::{
-    projects::{Binding, Claim, NewWork, ProjectAction, Review, Submission},
+    projects::{Binding, Claim, NewWork, ProjectAction, ProjectPage, Review, Submission},
     DomainError,
 };
 use pm_service::{
@@ -28,13 +28,14 @@ pub(crate) fn router(enabled: bool) -> Router<AppState> {
     if !enabled {
         return app;
     }
-    app.route("/", post(create_project))
+    app.route("/", get(list_projects).post(create_project))
         .route("/{project}", get(project))
         .route("/{project}/benches/{bench}", put(bind))
-        .route("/{project}/work", post(create_work))
+        .route("/{project}/work", get(list_work).post(create_work))
         .route("/{project}/work/{work}", get(work))
         .route("/{project}/work/{work}/claim", post(claim))
         .route("/{project}/work/{work}/deliveries", post(submit))
+        .route("/{project}/deliveries", get(list_deliveries))
         .route("/{project}/deliveries/{delivery}", get(delivery))
         .route("/{project}/deliveries/{delivery}/review", post(review))
         .layer(DefaultBodyLimit::max(128 * 1024))
@@ -63,14 +64,21 @@ fn public_error(error: DomainError) -> ApiError {
 impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let caller = Caller::authenticated(parts, state).await?;
+        if parts.uri.query().is_some() {
+            return Err(ApiError::bad_request("unexpected_query"));
+        }
+        Ok(caller)
+    }
+}
+
+impl Caller {
+    async fn authenticated(parts: &Parts, state: &AppState) -> Result<Self, ApiError> {
         let auth = state
             .service()
             .authorize(credentials(&parts.headers), ReadRoute::Tasks, now_seconds())
             .await
             .map_err(public_error)?;
-        if parts.uri.query().is_some() {
-            return Err(ApiError::bad_request("unexpected_query"));
-        }
         let api = state
             .projects
             .clone()
@@ -111,6 +119,10 @@ impl Caller {
             .execute(&self.auth, project, action)
             .await
             .map_err(public_error)?;
+        self.respond(data)
+    }
+
+    fn respond(self, data: serde_json::Value) -> Reply {
         let response = ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response();
         if matches!(self.method, Method::GET | Method::HEAD) {
             Ok(self
@@ -120,6 +132,84 @@ impl Caller {
             Ok(response)
         }
     }
+}
+
+// Only the three collection reads accept a query. Detail reads and writes
+// continue to use the strict Caller extractor, even on a shared route.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    limit: Option<u16>,
+    after: Option<String>,
+    claimable: Option<bool>,
+    pending: Option<bool>,
+}
+
+struct Listing {
+    caller: Caller,
+    page: ProjectPage,
+    claimable: Option<bool>,
+    pending: Option<bool>,
+}
+
+impl FromRequestParts<AppState> for Listing {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let caller = Caller::authenticated(parts, state).await?;
+        let axum::extract::Query(q) =
+            axum::extract::Query::<ListQuery>::try_from_uri(&parts.uri)
+                .map_err(|_| ApiError::bad_request("invalid_project_query"))?;
+        let page = ProjectPage::new(q.limit.unwrap_or(20), q.after).map_err(public_error)?;
+        Ok(Listing {
+            caller,
+            page,
+            claimable: q.claimable,
+            pending: q.pending,
+        })
+    }
+}
+
+async fn list_projects(list: Listing) -> Reply {
+    if list.claimable.is_some() || list.pending.is_some() {
+        return Err(ApiError::bad_request("invalid_project_query"));
+    }
+    let c = list.caller;
+    let data = c
+        .api
+        .list_projects(&c.auth, list.page)
+        .await
+        .map_err(public_error)?;
+    c.respond(data)
+}
+
+async fn list_work(list: Listing, Path(p): Path<String>) -> Reply {
+    if list.pending.is_some() {
+        return Err(ApiError::bad_request("invalid_project_query"));
+    }
+    list.caller
+        .run(
+            &p,
+            ProjectAction::ListWork {
+                page: list.page,
+                claimable_only: list.claimable.unwrap_or(false),
+            },
+        )
+        .await
+}
+
+async fn list_deliveries(list: Listing, Path(p): Path<String>) -> Reply {
+    if list.claimable.is_some() {
+        return Err(ApiError::bad_request("invalid_project_query"));
+    }
+    list.caller
+        .run(
+            &p,
+            ProjectAction::ListDeliveries {
+                page: list.page,
+                pending_only: list.pending.unwrap_or(false),
+            },
+        )
+        .await
 }
 
 #[derive(Deserialize)]

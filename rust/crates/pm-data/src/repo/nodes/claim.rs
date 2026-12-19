@@ -182,7 +182,6 @@ pub(super) async fn claim_node(
                 lease.lease_expires_at > init_deadline + 1.0,
                 "init_deadline_uncapped",
             )
-            .anomaly_if(expired_lease, "expired_takeover_budget_risk")
             .detail_kv("mode", json!("claim_node"))
             .detail_kv("expired_lease", json!(expired_lease))
             .detail_kv("next_expiry", json!(next_expiry))

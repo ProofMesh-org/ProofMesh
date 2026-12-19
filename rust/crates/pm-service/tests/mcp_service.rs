@@ -17,6 +17,9 @@ use pm_service::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[path = "mcp_service/takeover.rs"]
+mod takeover;
+
 fn auth_for(member: &str, role: &str) -> AuthContext {
     AuthContext {
         member_id: Some(member.into()),

@@ -14,6 +14,9 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
+#[path = "project_workbenches/discovery.rs"]
+mod discovery;
+
 // Pinned bench.json snapshots, so CI needs neither sibling checkout.
 // ProofMesh-Bench-725 @ 86e38ff78014d2fa58d3cff36f1db1d92acf30df
 const PROBE: &str = include_str!("fixtures/bench-725.json");
@@ -26,6 +29,9 @@ const REPORTS: &str = "/alpha/work/probe/deliveries";
 const REPORT: &str = include_str!("fixtures/bench-725-report.json");
 const CONTENT_SHA256: &str = "9c846cfe9838ba1c04a3791244a5c127b7b07f12963d24c2bb188cb9bca7ad31";
 const CONFIG_SHA256: &str = "820f66619a2f0fdf94a934d4c3fd8c2aa7caa6f56d21c855d893798a18db3ad3";
+
+#[path = "project_workbenches/third_manifest.rs"]
+mod third_manifest;
 
 struct Host {
     child: Child,
@@ -349,7 +355,18 @@ async fn review_and_link(host: &Host, id: &str) {
         host.post("Plan", "/alpha/work", &theorem, 409).await["error"],
         "source_already_linked"
     );
-    let work = host.get("Ada", "/alpha/work/theorem", 200).await;
+    let available = host.get("Ada", "/alpha/work?claimable=true", 200).await;
+    let target = &available["items"][0];
+    assert_eq!(target["work_id"], "theorem");
+    assert_eq!(target["source_delivery_id"], id);
+    assert_eq!(target["source_version"], 1);
+    let detail = format!("/alpha/work/{}", target["work_id"].as_str().unwrap());
+    let work = host.get("Ada", &detail, 200).await;
+    let source = format!(
+        "/alpha/deliveries/{}",
+        target["source_delivery_id"].as_str().unwrap()
+    );
+    assert_eq!(host.get("Ada", &source, 200).await["content"], REPORT);
     assert_eq!(work["status"], "OPEN");
     assert_eq!(work["verification_status"], "unverified");
     assert_eq!(work["events"].as_array().unwrap().len(), 1);
@@ -379,6 +396,7 @@ async fn exercise(dsn: String, schema: String) {
     upstream.set_nonblocking(true).unwrap();
     let host = Host::start(&dsn, &schema, "health,projects", &upstream, true).await;
     let manifest = serde_json::from_str(PROBE).unwrap();
+    discovery::exercise(&host, &manifest).await;
     projects(&host, &manifest).await;
     pause_and_upgrade(&host, &manifest).await;
     let sample: Value = serde_json::from_str(REPORT).unwrap();
@@ -388,6 +406,7 @@ async fn exercise(dsn: String, schema: String) {
         "evidence_level":sample["proof_status"],"content":REPORT});
     let receipt = deliver(&host, &report).await;
     review_and_link(&host, receipt["delivery_id"].as_str().unwrap()).await;
+    third_manifest::exercise(&host).await;
     drop(host);
 
     let disabled = Host::start(&dsn, &schema, "none", &upstream, false).await;
@@ -396,6 +415,12 @@ async fn exercise(dsn: String, schema: String) {
         "project_route_not_found"
     );
     disabled.post("Plan", "", &json!({}), 404).await;
+    for path in ["?limit=1", "/alpha/work", "/alpha/deliveries?pending=true"] {
+        assert_eq!(
+            disabled.get("Ada", path, 404).await["error"],
+            "project_route_not_found"
+        );
+    }
     drop(disabled);
     assert_eq!(upstream.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 

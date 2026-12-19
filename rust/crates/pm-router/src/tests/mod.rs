@@ -3494,6 +3494,31 @@ async fn exploration_policy_requires_fallback_before_any_native_update() {
 }
 
 #[tokio::test]
+async fn native_create_rejects_mistyped_decomposition_fields() {
+    let app = build_router(
+        state_with(&RouteGroup::ALL)
+            .with_planner_service(Some(Arc::new(StubPlanner)))
+            .with_fallback(Some(Arc::new(EchoFallback))),
+    );
+    let input = json!({"module_name":"Demo.Task","frozen_statement":"theorem t : True",
+        "helpers":"","shared_child_ids":[]});
+    for (key, value) in [
+        ("helpers", json!(["helper"])),
+        ("helpers", json!(1)),
+        ("shared_child_ids", json!("child")),
+        ("shared_child_ids", json!(false)),
+    ] {
+        let mut body = input.clone();
+        body[key] = value;
+        let (status, _, _) =
+            call(app.clone(), post_json("/api/tasks", Some("planner"), body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}");
+    }
+    let (status, _, _) = call(app, post_json("/api/tasks", Some("planner"), input)).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
     let app = build_router(
         state_with(&RouteGroup::ALL)

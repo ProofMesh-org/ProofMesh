@@ -20,6 +20,9 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 
+#[path = "pg_nodes_cas_integration/takeover.rs"]
+mod takeover;
+
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
     match std::env::var("PROOFMESH_DATABASE_URL") {

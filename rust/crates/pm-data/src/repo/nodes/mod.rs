@@ -724,6 +724,9 @@ INSERT INTO submission_receipts(
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id) DO NOTHING";
 
+// SET expressions see the previous row. A LEASED -> LEASED takeover skips
+// clear_participant_budget, while an OPEN node (including a kept child)
+// must retain any preconfigured budget. Renewal uses a separate UPDATE.
 pub(super) const CAS_CLAIM_NODE: &str = "
 UPDATE nodes
 SET status = 'LEASED',
@@ -734,6 +737,10 @@ SET status = 'LEASED',
     harness_version = $5,
     lease_expires_at = $6,
     initial_activity_deadline_at = $7,
+    session_deadline_at = CASE WHEN status = 'LEASED' THEN NULL ELSE session_deadline_at END,
+    max_verify_attempts = CASE WHEN status = 'LEASED' THEN NULL ELSE max_verify_attempts END,
+    token_budget = CASE WHEN status = 'LEASED' THEN NULL ELSE token_budget END,
+    verify_attempts_used = CASE WHEN status = 'LEASED' THEN 0 ELSE verify_attempts_used END,
     lease_epoch = lease_epoch + 1
 WHERE node_id = $8
   AND version = $9
