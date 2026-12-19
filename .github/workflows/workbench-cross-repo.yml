@@ -1,0 +1,115 @@
+name: Workbench Cross-Repo E2E (#886 P0-A)
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - 'scripts/e2e_project_workbenches.py'
+      - 'tests/cross_repo/**'
+      - 'tests/test_cross_repo_pin.py'
+      - 'docs/PROJECT_WORKBENCHES.md'
+      - 'proofmesh/schema/sql/migrations/0016-project-workbenches.sql'
+      - 'rust/crates/pm-domain/src/projects.rs'
+      - 'rust/crates/pm-data/src/repo/projects/**'
+      - 'rust/crates/pm-service/src/projects.rs'
+      - 'rust/crates/pm-router/src/routes/projects.rs'
+      - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
+      - '.github/workflows/workbench-cross-repo.yml'
+  push:
+    branches: [dev]
+    paths:
+      - 'scripts/e2e_project_workbenches.py'
+      - 'tests/cross_repo/**'
+      - 'proofmesh/schema/sql/migrations/0016-project-workbenches.sql'
+      - 'rust/crates/pm-domain/src/projects.rs'
+      - 'rust/crates/pm-data/src/repo/projects/**'
+      - 'rust/crates/pm-service/src/projects.rs'
+      - 'rust/crates/pm-router/src/routes/projects.rs'
+      - '.github/workflows/workbench-cross-repo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workbench-cross-repo-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-repo-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: proofmesh
+          POSTGRES_PASSWORD: proofmesh
+          POSTGRES_DB: proofmesh
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U proofmesh -d proofmesh"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout ProofMesh
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned sibling commits from tests/cross_repo/workbenches-v1.json
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          pin = json.loads(Path("tests/cross_repo/workbenches-v1.json").read_text(encoding="utf-8"))
+          print(f"bench_725_repo={pin['bench_725']['repo']}")
+          print(f"bench_725_commit={pin['bench_725']['commit']}")
+          print(f"bench_lean4_repo={pin['bench_lean4']['repo']}")
+          print(f"bench_lean4_commit={pin['bench_lean4']['commit']}")
+          PY
+
+      - name: Checkout pinned ProofMesh-Bench-725
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.bench_725_repo }}
+          ref: ${{ steps.pins.outputs.bench_725_commit }}
+          path: _benches/ProofMesh-Bench-725
+          persist-credentials: false
+
+      - name: Checkout pinned ProofMesh-Bench-Lean4
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.bench_lean4_repo }}
+          ref: ${{ steps.pins.outputs.bench_lean4_commit }}
+          path: _benches/ProofMesh-Bench-Lean4
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache ProofMesh cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: pm-host-cross-repo
+
+      - name: Build standalone pm-host binary
+        run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
+
+      - name: Run three-repo end-to-end workbench regression
+        run: |
+          python3 scripts/e2e_project_workbenches.py \
+            --host rust/target/debug/pm-host \
+            --bench-725 _benches/ProofMesh-Bench-725 \
+            --bench-lean4 _benches/ProofMesh-Bench-Lean4 \
+            --database-url postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh \
+            --output-json "$RUNNER_TEMP/cross-repo-summary.json"
+          {
+            echo "### Cross-Repo Workbench E2E Summary (#886 P0-A)"
+            echo '```json'
+            cat "$RUNNER_TEMP/cross-repo-summary.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
