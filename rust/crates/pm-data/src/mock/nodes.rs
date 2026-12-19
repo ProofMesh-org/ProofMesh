@@ -318,16 +318,31 @@ impl MockNodeWriteRepo {
         }
     }
 
-    fn to_claimed(n: &MockProofNode) -> ClaimedNodeLease {
+    fn start_lease(
+        n: &mut MockProofNode,
+        agent: &str,
+        expiry: f64,
+        initial: Option<f64>,
+    ) -> ClaimedNodeLease {
+        if n.status == "LEASED" {
+            n.session_deadline_at = None;
+            n.max_verify_attempts = None;
+            n.verify_attempts_used = 0;
+        }
+        n.status = "LEASED".into();
+        n.lease_epoch += 1;
+        n.claimed_by = Some(agent.to_owned());
+        n.lease_expires_at = Some(expiry);
+        n.initial_activity_deadline_at = initial;
         ClaimedNodeLease {
             node_id: n.node_id.clone(),
             task_id: n.task_id.clone(),
             version: n.version,
             lease_epoch: n.lease_epoch,
             status: n.status.clone(),
-            claimed_by: n.claimed_by.clone().unwrap_or_default(),
-            lease_expires_at: n.lease_expires_at.unwrap_or(0.0),
-            initial_activity_deadline_at: n.initial_activity_deadline_at,
+            claimed_by: agent.to_owned(),
+            lease_expires_at: expiry,
+            initial_activity_deadline_at: initial,
             statement: n.statement.clone(),
             imports: n.imports.clone(),
             depends_on: n.depends_on.clone(),
@@ -347,12 +362,10 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             let node = state
                 .nodes
                 .get(&req.node_id)
-                .cloned()
                 .ok_or_else(|| DataError::NotFound(format!("node {}", req.node_id)))?;
             let task = state
                 .tasks
                 .get(&node.task_id)
-                .cloned()
                 .ok_or_else(|| DataError::NotFound(format!("task {}", node.task_id)))?;
 
             if !req.planner_override && !Self::schedule_permits(state, &task.task_id) {
@@ -394,12 +407,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             } else {
                 (req.now + req.initial_activity_ttl_seconds).min(expiry)
             };
-            entry.status = "LEASED".into();
-            entry.claimed_by = Some(req.agent_id.clone());
-            entry.lease_expires_at = Some(expiry);
-            entry.initial_activity_deadline_at = Some(init_dl);
-            entry.lease_epoch += 1;
-            Ok(Self::to_claimed(entry))
+            let lease = Self::start_lease(entry, &req.agent_id, expiry, Some(init_dl));
+            Ok(lease)
         })
     }
 
@@ -460,12 +469,8 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             let entry = state.nodes.get_mut(&chosen_id).unwrap();
             let expiry = req.now + req.lease_ttl_seconds;
             let init_dl = (req.now + req.initial_activity_ttl_seconds).min(expiry);
-            entry.status = "LEASED".into();
-            entry.claimed_by = Some(req.agent_id.clone());
-            entry.lease_expires_at = Some(expiry);
-            entry.initial_activity_deadline_at = Some(init_dl);
-            entry.lease_epoch += 1;
-            Ok(Some(Self::to_claimed(entry)))
+            let lease = Self::start_lease(entry, &req.agent_id, expiry, Some(init_dl));
+            Ok(Some(lease))
         })
     }
 
@@ -1524,12 +1529,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                     None
                 };
                 let c_mut = state.nodes.get_mut(keep_id).unwrap();
-                c_mut.status = "LEASED".into();
-                c_mut.lease_epoch += 1;
-                c_mut.claimed_by = Some(req.agent_id.clone());
-                c_mut.lease_expires_at = Some(exp);
-                c_mut.initial_activity_deadline_at = init_dl;
-                Some(Self::to_claimed(c_mut))
+                Some(Self::start_lease(c_mut, &req.agent_id, exp, init_dl))
             } else {
                 None
             };

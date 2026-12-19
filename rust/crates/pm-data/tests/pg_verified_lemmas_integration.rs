@@ -5,7 +5,10 @@
 
 use pm_data::{McpReadRepository, PgPoolConfig, PgPoolHandle, PgRepositories};
 use pm_domain::SearchVerifiedLemmasQuery;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -19,17 +22,10 @@ fn test_dsn() -> Option<String> {
 }
 
 async fn setup_schema(dsn: &str) -> (String, PgPoolHandle, PgRepositories) {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_lemmas_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_lemmas").await;
     admin.close().await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {

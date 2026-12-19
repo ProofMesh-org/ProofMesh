@@ -88,16 +88,52 @@ pub struct Review {
     pub note: String,
 }
 
+/// Collection cursors are exclusive resource IDs in the requested scope.
+/// They never grant membership or point to a stored server-side snapshot.
+#[derive(Debug)]
+pub struct ProjectPage {
+    limit: u16,
+    after: Option<String>,
+}
+
+impl ProjectPage {
+    pub fn new(limit: u16, after: Option<String>) -> Result<Self, DomainError> {
+        if !(1..=50).contains(&limit) || after.as_deref().is_some_and(|key| !id(key)) {
+            return Err(DomainError::BadRequest("invalid_project_query".into()));
+        }
+        Ok(Self { limit, after })
+    }
+
+    pub fn limit(&self) -> u16 {
+        self.limit
+    }
+
+    pub fn after(&self) -> Option<&str> {
+        self.after.as_deref()
+    }
+}
+
 /// A transport chooses the operation. All actor information comes from the Host.
 #[derive(Debug)]
 pub enum ProjectAction {
-    Create { title: String, members: Vec<String> },
+    Create {
+        title: String,
+        members: Vec<String>,
+    },
     Inspect,
     Bind(String, Binding),
     CreateWork(NewWork),
+    ListWork {
+        page: ProjectPage,
+        claimable_only: bool,
+    },
     Work(String),
     Claim(String, Claim),
     Submit(String, Submission),
+    ListDeliveries {
+        page: ProjectPage,
+        pending_only: bool,
+    },
     Delivery(String),
     Review(String, Review),
 }
@@ -155,7 +191,7 @@ impl ProjectAction {
                             .iter()
                             .all(|m| validate_member_id(m).is_ok_and(|valid| valid == *m))
                 }
-                Self::Inspect => true,
+                Self::Inspect | Self::ListWork { .. } | Self::ListDeliveries { .. } => true,
                 Self::Bind(bench, b) => {
                     id(bench)
                         && b.expected_revision >= 0

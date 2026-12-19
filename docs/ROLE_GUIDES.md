@@ -106,7 +106,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var P
 
 【第 2 步：Planner 全流程操作（通过 proofmesh MCP 工具完成）】
 拆题前调用 get_decomposition_guide，核对数学路线、边界反例、Lean 核验和难度路由。
-1. 建题与可控拆分：调用 create_task 冻结原题。你可以在 shared_prelude 写共用定义和引理（位于 ProofMesh.Shared），并用 child_specs 拆成 1–8 个带全新唯一 node_id 的闭合子引理（支持 depends_on 声明前后依赖）以及经 Lean 严格校验的 glue_proof。
+1. 调用 create_task 冻结原题。用原生 MCP 建题时请省略 shared_prelude 或留空。若需要共用声明、初始子题或胶水证明，请使用能通过任务验证后端校验这些输入的上游。
 2. 归属与策略：建题后你自动成为 owner_planner（与其他 Planner 隔离）。用 set_node_guidance 为各节点写权威数学思路；需要时用 update_task_policy 添加 co_planners、调整 priority、tags 或暂停/恢复派发。受邀 Planner 的建题与调优上限默认均为 80（`PROOFMESH_PLANNER_PRIORITY_CAP` 未随 `pm-host` 保留，当前代码中没有对应配置项）；Admin 可设 1–100。
 查看任务概览的 recent_notes 或调用 list_notes，跟进 Prover 的 blocker 和 question。用 post_note(kind="planner_broadcast") 向任务内所有 Prover 发布权威澄清。
 重拆前可按节点、版本、类别或精确指纹调用 list_failure_history；历史记录仅为参考，不参与当前版本失败计数。

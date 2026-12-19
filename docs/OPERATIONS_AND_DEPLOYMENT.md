@@ -25,6 +25,14 @@ HEAD 和 304 只消耗查询单位。即使之前的响应造成字节桶欠费�
 - 成员字节桶每秒补充 256 KiB，所有查询共用的全局桶每秒补充 4 MiB。各桶默认可累积 8 秒额度。单次响应超过容量时，满桶允许通过一次，之后补足所欠额度再放行。鉴权和响应生成在扣费前完成，限流节省响应流量，查询仍会执行。
 - 可选的每日查询预算以 UTC 零点为界，默认关闭。预算和指标只在单个 Host 进程内累计，重启清零。设定时应覆盖最大一次完整查询。认领、续租、验证、提交、Worker 心跳和结果回传均不进入上述桶。
 
+### 核对数据库等待与已取消的看板读取
+
+在隔离 PG16 中运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --lib cancelled_begin_does_not_leave`。设置 `PROOFMESH_DATABASE_URL` 与 `PROOFMESH_REQUIRE_PG_TEST=1`。测试只配置一个池连接，用独立会话短暂持有事务启动所需的测试锁。确认读请求已经到达 PostgreSQL 后取消，再在原后端进程执行写操作，并核对后续读取仍为只读的可重复读事务。
+
+如果上报偶发 500，按 PostgreSQL 后端 PID 对齐 `there is already a transaction in progress`、`cannot execute SELECT FOR UPDATE in a read-only transaction` 与请求时刻。应用切换时排空旧进程及连接池，让新进程建立干净连接。无需改动数据库的默认事务隔离级别。
+
+短期采样可在 Host 的 `RUST_LOG` 中追加 `sqlx::pool::acquire=debug`。SQLx 0.8.6 的 `aquired_after_secs` 是成功获取连接的耗时（秒），包含必要的连接建立和检查。单独统计获取超时，用 `pg_stat_activity` 的 `wait_event_type='Lock'` 抽样锁等待，用 `pg_stat_statements` 的执行耗时核查慢查询。采样后移除该日志选项。对共享数据库使用前后两次统计的差值，避免重置集群计数。
+
 ## GitHub 登录与旧 Token 迁移
 
 本节适用于已提供 GitHub 登录和迁移接口的[兼容服务](#两档自由组合邀请与令牌治理)。

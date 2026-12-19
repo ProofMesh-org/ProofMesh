@@ -347,7 +347,7 @@ def check_lean_source(
                 f'line {line_no}: "{tok}" is not allowed in a proof file (code or comment){hint}'
             )
             findings.append(dict(rule="forbidden-token", line=line_no, token=tok))
-        if _THEOREM_LINE_RE.match(line):
+        if visible is not None and _THEOREM_LINE_RE.match(header_lines[line_no - 1]):
             theorem_count += 1
 
     if require_theorem and theorem_count == 0:

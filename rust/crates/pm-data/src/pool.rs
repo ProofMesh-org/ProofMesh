@@ -105,6 +105,9 @@ impl PgPoolConfig {
             .min_connections(self.min_connections)
             .idle_timeout(self.idle_timeout)
             .acquire_timeout(self.acquire_timeout)
+            // Opt in with RUST_LOG=sqlx::pool::acquire=debug. This records
+            // checkout time independently of query time, without statement text.
+            .acquire_time_level(log::LevelFilter::Debug)
             .after_connect(move |conn, _| {
                 let (schema, timeout) = (schema.clone(), timeout.clone());
                 Box::pin(async move {
@@ -274,10 +277,28 @@ impl PgPoolHandle {
         Ok(())
     }
     pub async fn begin_read_only(&self) -> Result<Transaction<'_, Postgres>, DataError> {
-        Ok(self.pool.begin_with(READ_ONLY_BEGIN).await?)
+        self.begin_transaction(Some(READ_ONLY_BEGIN)).await
     }
     pub async fn begin_read_write(&self) -> Result<Transaction<'_, Postgres>, DataError> {
-        Ok(self.pool.begin().await?)
+        self.begin_transaction(None).await
+    }
+
+    async fn begin_transaction(
+        &self,
+        statement: Option<&'static str>,
+    ) -> Result<Transaction<'static, Postgres>, DataError> {
+        // Waiting for capacity remains cancellable. Only shield the BEGIN
+        // round trip, never the query or the rest of the transaction.
+        let conn = self.pool.acquire().await?;
+        // In SQLx 0.8.6 a cancelled BEGIN may already have reached PostgreSQL
+        // while the driver still records depth zero. Dropping it in that gap
+        // can return a read-only transaction to the pool. Let the driver build
+        // its transaction guard before dropping a cancelled caller's result.
+        let begin = Transaction::begin(conn, statement.map(std::borrow::Cow::Borrowed));
+        tokio::spawn(begin)
+            .await
+            .map_err(|_| DataError::Unavailable("database transaction start interrupted".into()))?
+            .map_err(DataError::from)
     }
     pub fn pool(&self) -> &PgPool {
         &self.pool
@@ -286,3 +307,6 @@ impl PgPoolHandle {
         self.pool.close().await
     }
 }
+
+#[cfg(test)]
+mod tests;

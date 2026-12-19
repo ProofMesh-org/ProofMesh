@@ -116,6 +116,15 @@ async fn existing(db: &mut PgConnection, p: &str, actor: &str, w: &NewWork) -> D
     }
 }
 
+// Project work has no v3 task identity. A project or work with the same
+// name as a focused v3 task must not become eligible by coincidence.
+pub(super) async fn dispatch_allowed(db: &mut PgConnection) -> DbResult<bool> {
+    let now: f64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
+        .fetch_one(&mut *db)
+        .await?;
+    Ok(cluster::policy(db, now).await?.mode == "normal")
+}
+
 pub(super) async fn claim(
     db: &mut PgConnection,
     p: &str,
@@ -143,12 +152,7 @@ pub(super) async fn claim(
         .bind(w)
         .fetch_one(&mut *db)
         .await?;
-    // Project work has no v3 task identity. A project or work with the same
-    // name as a focused v3 task must not become eligible by coincidence.
-    let now: f64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
-        .fetch_one(&mut *db)
-        .await?;
-    if cluster::policy(db, now).await?.mode != "normal" {
+    if !dispatch_allowed(db).await? {
         return Err(conflict("dispatch_restricted"));
     }
     let result: Value = sqlx::query_scalar(

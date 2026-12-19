@@ -269,6 +269,16 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "frozen_statement must not be empty".into(),
             ));
         }
+        // The contract checks a shared prelude through the task's verification backend
+        // before storing it. This control plane cannot run that check, so fail closed
+        // instead of persisting unchecked Lean declarations.
+        if !input.shared_prelude.trim().is_empty() {
+            return Err(DomainError::BadRequest(
+                "shared_prelude requires an upstream that checks it through the task's \
+                 verification backend before storing it"
+                    .into(),
+            ));
+        }
         let tags = compute_updated_task_tags(
             &actor.role,
             &task_id,
@@ -298,7 +308,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             imports: validated_imports,
             backend,
             allowed_imports: permitted.into_iter().collect(),
-            shared_prelude: input.shared_prelude,
+            // The guard above rejects every non-blank prelude, and downstream SQL compares
+            // `tasks.shared_prelude` against the exact empty string, so normalize a blank
+            // input instead of storing it verbatim.
+            shared_prelude: String::new(),
             owner_planner,
             co_planners,
             priority,

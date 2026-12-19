@@ -1,6 +1,6 @@
 //! Input bounds and sanitization for MCP claim attribution, checkpoint aliases,
 //! and failure evidence fields (#803, #805).
-use super::{clean_planner_text, optional_str};
+use super::{clean_planner_text, optional_present_str, optional_str};
 use pm_domain::DomainError;
 use serde_json::Value;
 
@@ -82,6 +82,25 @@ fn sanitize_failure_text(raw: &str, field: &str, max_chars: usize) -> Result<Str
     Ok(cleaned)
 }
 
+/// Equality filters must use the same key that report_failure persists. Keep a
+/// present, empty key distinct from an omitted filter, even after cleaning.
+pub(super) fn failure_fingerprint(args: &Value) -> Result<Option<String>, DomainError> {
+    let Some(raw) = optional_present_str(args, "strategy_fingerprint")? else {
+        return Ok(None);
+    };
+    if raw.contains('\0')
+        || raw
+            .chars()
+            .nth(MAX_FAILURE_STRATEGY_FINGERPRINT_CHARS)
+            .is_some()
+    {
+        return Err(DomainError::BadRequest(format!(
+            "strategy_fingerprint must be at most {MAX_FAILURE_STRATEGY_FINGERPRINT_CHARS} characters without NUL"
+        )));
+    }
+    Ok(Some(clean_planner_text(raw)))
+}
+
 pub(super) struct FailureEvidence {
     pub model_family: String,
     pub strategy_fingerprint: String,
@@ -101,10 +120,7 @@ pub(super) fn parse_failure_evidence(args: &Value) -> Result<FailureEvidence, Do
     };
     Ok(FailureEvidence {
         model_family,
-        strategy_fingerprint: get(
-            "strategy_fingerprint",
-            MAX_FAILURE_STRATEGY_FINGERPRINT_CHARS,
-        )?,
+        strategy_fingerprint: failure_fingerprint(args)?.unwrap_or_default(),
         tried_approach: get("tried_approach", MAX_FAILURE_TRIED_APPROACH_CHARS)?,
         lean_error_digest: get("lean_error_digest", MAX_FAILURE_LEAN_ERROR_DIGEST_CHARS)?,
         verifiable_fact: get("verifiable_fact", MAX_FAILURE_VERIFIABLE_FACT_CHARS)?,
@@ -115,6 +131,32 @@ pub(super) fn parse_failure_evidence(args: &Value) -> Result<FailureEvidence, Do
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn failure_fingerprint_checks_the_raw_key_before_normalization() {
+        for args in [json!({}), json!({"strategy_fingerprint": null})] {
+            assert_eq!(failure_fingerprint(&args).unwrap(), None);
+            assert_eq!(
+                parse_failure_evidence(&args).unwrap().strategy_fingerprint,
+                ""
+            );
+        }
+        let full = "λ".repeat(96);
+        for key in [json!(3), json!("a\0b"), json!(format!("{full}\u{200b}"))] {
+            let args = json!({"strategy_fingerprint":key});
+            assert!(failure_fingerprint(&args).is_err());
+            assert!(parse_failure_evidence(&args).is_err());
+        }
+        for key in ["", " A%_b ", &full] {
+            let args = json!({"strategy_fingerprint":key});
+            assert_eq!(failure_fingerprint(&args).unwrap().as_deref(), Some(key));
+            assert_eq!(
+                parse_failure_evidence(&args).unwrap().strategy_fingerprint,
+                key
+            );
+        }
+    }
 
     #[test]
     fn public_claim_text_clips_and_cleans_historical_values() {

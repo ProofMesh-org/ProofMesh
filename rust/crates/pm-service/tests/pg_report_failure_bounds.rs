@@ -85,11 +85,11 @@ async fn scalar(pool: &PgPool, sql: &str) -> i64 {
         .expect("scalar query")
 }
 
-#[tokio::test]
-async fn postgres_report_failure_rejects_oversized_fields_without_row_growth() {
-    let Some((pool, repo, cleanup)) = fixture("bounds").await else {
-        return;
-    };
+async fn claim_for_report(
+    pool: &PgPoolHandle,
+    svc: &McpService<PgRepositories>,
+    prover: &McpSession,
+) -> i64 {
     sqlx::query(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, priority)
          VALUES ('t805', 'Bounds.Task', 'True', '[]', 'lean', 10)",
@@ -105,13 +105,11 @@ async fn postgres_report_failure_rejects_oversized_fields_without_row_growth() {
     .await
     .expect("seed node");
 
-    let svc = McpService::new(repo, McpConfig::default());
-    let prover = McpSession::from_auth(auth_for("ada", "prover"));
     let now = 2_000.0;
 
     let claimed = tool_json(&unwrap_reply(
         svc.dispatch(
-            &prover,
+            prover,
             &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
                 "name": "claim_node",
                 "arguments": {"node_id": "n805", "agent_id": "ada:2"}
@@ -120,7 +118,18 @@ async fn postgres_report_failure_rejects_oversized_fields_without_row_growth() {
         )
         .await,
     ));
-    let epoch = claimed["lease_epoch"].as_i64().expect("lease epoch");
+    claimed["lease_epoch"].as_i64().expect("lease epoch")
+}
+
+#[tokio::test]
+async fn postgres_report_failure_rejects_oversized_fields_without_row_growth() {
+    let Some((pool, repo, cleanup)) = fixture("bounds").await else {
+        return;
+    };
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let epoch = claim_for_report(&pool, &svc, &prover).await;
+    let now = 2_000.0;
 
     let limits = [
         ("model_family", 160usize),
@@ -197,5 +206,66 @@ async fn postgres_report_failure_rejects_oversized_fields_without_row_growth() {
         );
     }
 
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn postgres_failure_fingerprint_round_trips_through_history_and_cursor() {
+    let Some((pool, repo, cleanup)) = fixture("fingerprint").await else {
+        return;
+    };
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let epoch = claim_for_report(&pool, &svc, &prover).await;
+    let call = async |name: &str, args: Value| {
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":args}}),
+                2_030.0,
+            )
+            .await,
+        );
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        tool_json(&reply)
+    };
+    let original = "f\u{202e}p\u{7}";
+    for fingerprint in [original, "other", "fp", ""] {
+        call(
+            "report_failure",
+            json!({
+                "node_id":"n805", "agent_id":"ada:2", "lease_epoch":epoch,
+                "failure_class":"LOCAL_STUCK", "release":false, "strategy_fingerprint":fingerprint
+            }),
+        )
+        .await;
+    }
+    let history = async |fp: &str, before: Option<i64>| {
+        let mut args = json!({"task_id":"t805","strategy_fingerprint":fp,"limit":1});
+        if let Some(id) = before {
+            args["before_id"] = json!(id);
+        }
+        call("list_failure_history", args).await
+    };
+    let first = history(original, None).await;
+    let id = first["entries"][0]["id"]
+        .as_i64()
+        .expect("original key matches");
+    assert_eq!(history("fp", None).await["entries"][0]["id"], id);
+    assert_eq!(first["next_before_id"], id);
+    let next = history(original, Some(id)).await;
+    assert!(next["entries"][0]["id"].as_i64().unwrap() < id);
+    assert_eq!(next["next_before_id"], Value::Null);
+    assert_eq!(history("FP", None).await["entries"], json!([]));
+    let empty = history("", None).await;
+    assert_eq!(empty["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(empty["next_before_id"], Value::Null);
+    assert_eq!(
+        history("\u{200b}", None).await["entries"][0]["id"],
+        empty["entries"][0]["id"]
+    );
+    let all = call("list_failure_history", json!({"task_id":"t805"})).await;
+    assert_eq!(all["entries"].as_array().unwrap().len(), 4);
     cleanup.finish().await;
 }

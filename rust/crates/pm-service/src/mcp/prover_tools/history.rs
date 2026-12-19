@@ -116,19 +116,12 @@ fn history_query(args: &Value) -> Result<ListFailureHistoryQuery, NativeToolErro
     if failure_class.is_some_and(|class| !FAILURE_CLASSES.contains(&class)) {
         return Err(DomainError::BadRequest("unknown failure_class".into()).into());
     }
-    let fingerprint = optional_present_str(args, "strategy_fingerprint")?;
-    if fingerprint.is_some_and(|v| v.contains('\0') || v.chars().count() > 96) {
-        return Err(DomainError::BadRequest(
-            "strategy_fingerprint must be at most 96 characters without NUL".into(),
-        )
-        .into());
-    }
     Ok(ListFailureHistoryQuery {
         task_id: task_id.into(),
         node_id: node_id.map(String::from),
         version: positive("version")?,
         failure_class: failure_class.map(String::from),
-        strategy_fingerprint: fingerprint.map(String::from),
+        strategy_fingerprint: crate::mcp::bounds::failure_fingerprint(args)?,
         limit,
         before_id: positive("before_id")?,
     })
