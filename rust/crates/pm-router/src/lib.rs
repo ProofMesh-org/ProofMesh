@@ -12,6 +12,7 @@
 mod error;
 mod extract;
 mod fallback;
+mod live_response;
 mod middleware;
 mod routes;
 mod service;
@@ -24,6 +25,7 @@ pub use extract::{
     query_value, query_value_first, session_cookie, weak_etag,
 };
 pub use fallback::{proxy, FallbackHandler};
+pub use live_response::LiveResponse;
 pub use middleware::RouterTelemetry;
 pub use pm_service::oauth::OAuthManager;
 pub use routes::endpoint_directory;

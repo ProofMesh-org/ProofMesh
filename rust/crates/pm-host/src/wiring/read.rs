@@ -71,7 +71,7 @@ where
         host_started_at: Option<f64>,
         online_window_seconds: f64,
         sections: pm_service::live::LiveSections,
-    ) -> Result<LiveSnapshot, DomainError> {
+    ) -> Result<LiveResponse, DomainError> {
         let load = self.registry.live.cluster_live_sections(
             auth,
             now,
@@ -81,7 +81,7 @@ where
             sections,
         );
         if !public || auth.authenticated() {
-            return load.await;
+            return load.await.map(LiveResponse::from);
         }
         // Anonymous variants must never share a validator or a cached body.
         let index = match sections {
