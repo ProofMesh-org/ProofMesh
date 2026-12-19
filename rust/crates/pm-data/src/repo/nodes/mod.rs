@@ -93,73 +93,99 @@ impl McpProverRepository for PgRepositories {
                     .get("request_key")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 128)
                     .ok_or_else(|| DataError::Query("request_key is required".into()))?
                     .to_string();
                 let body = args
                     .get("body")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.len() <= 4096)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 4096)
                     .ok_or_else(|| DataError::Query("body is required".into()))?
                     .to_string();
-                let audience = args
-                    .get("audience")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("agent")
-                    .to_string();
+                let audience = match args.get("audience") {
+                    None | Some(serde_json::Value::Null) => "agent".to_string(),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| DataError::Query("audience must be human or agent".into()))?
+                        .to_string(),
+                };
                 if !matches!(audience.as_str(), "human" | "agent") {
                     return Err(DataError::Query("audience must be human or agent".into()));
                 }
-                let level = args
-                    .get("level")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("info")
-                    .to_string();
+                let level = match args.get("level") {
+                    None | Some(serde_json::Value::Null) => "info".to_string(),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| {
+                            DataError::Query("level must be info, warning, or critical".into())
+                        })?
+                        .to_string(),
+                };
                 if !matches!(level.as_str(), "info" | "warning" | "critical") {
                     return Err(DataError::Query(
                         "level must be info, warning, or critical".into(),
                     ));
                 }
-                let action = args
-                    .get("action")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("inform")
-                    .to_string();
-                if !matches!(action.as_str(), "inform" | "normal" | "pause" | "focus") {
-                    return Err(DataError::Query(
-                        "action must be inform, normal, pause, or focus".into(),
-                    ));
+                let action = match args.get("action") {
+                    None | Some(serde_json::Value::Null) => "inform".to_string(),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| {
+                            DataError::Query(
+                                "action must be inform, normal, pause, or focus".into(),
+                            )
+                        })?
+                        .to_string(),
+                };
+                if !matches!(action.as_str(), "inform" | "normal" | "pause" | "focus")
+                    || (action != "inform" && audience != "agent")
+                {
+                    return Err(DataError::Query("invalid scheduling action".into()));
                 }
-                let public = args
-                    .get("public")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let public = match args.get("public") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| DataError::Query("public must be a boolean".into()))?,
+                };
                 if public && audience != "human" {
                     return Err(DataError::Query(
                         "public notices must target human audience".into(),
                     ));
                 }
-                let task_id = args
-                    .get("task_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if action == "focus" && task_id.is_none() {
+                let task_id = match args.get("task_id") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => {
+                        let raw = v
+                            .as_str()
+                            .ok_or_else(|| DataError::Query("task_id must be a string".into()))?
+                            .trim();
+                        (!raw.is_empty()).then(|| raw.to_string())
+                    }
+                };
+                if task_id.is_some() != (action == "focus") {
                     return Err(DataError::Query("focus notice requires task_id".into()));
+                }
+                if [request_key.as_str(), body.as_str()]
+                    .into_iter()
+                    .chain(task_id.as_deref())
+                    .any(pm_domain::contains_proofmesh_secret)
+                {
+                    return Err(DataError::Query(
+                        "submitted data contains a ProofMesh credential".into(),
+                    ));
                 }
                 let opt_ts = |key: &str| -> Result<Option<f64>, DataError> {
                     match args.get(key) {
                         None | Some(serde_json::Value::Null) => Ok(None),
-                        Some(v) => {
-                            v.as_f64()
-                                .filter(|n| n.is_finite())
-                                .map(Some)
-                                .ok_or_else(|| {
-                                    DataError::Query(format!("{key} must be a finite number"))
-                                })
-                        }
+                        Some(v) => v
+                            .as_f64()
+                            .filter(|n| n.is_finite() && (-1e15..1e15).contains(n))
+                            .map(Some)
+                            .ok_or_else(|| {
+                                DataError::Query(format!("{key} must be a finite Unix time"))
+                            }),
                     }
                 };
                 let notice = <Self as AccountAdminRepository>::publish_global_notice(

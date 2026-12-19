@@ -35,13 +35,18 @@ pub(super) async fn replan_node(
     .fetch_all(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-    // A concurrent decomposition could have committed while we waited for
-    // the parent. Abort instead of extending the lock set out of order.
-    let grew: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_node_id = ANY($1) AND NOT (node_id = ANY($1)))")
-        .bind(&subtree_ids).fetch_one(&mut *tx).await.map_err(map_sqlx)?;
     if subtree_ids.is_empty() {
         return Err(DomainError::NotFound(node_id.into()));
     }
+    // A concurrent decomposition could have committed while we waited for
+    // the parent. Abort instead of extending the lock set out of order.
+    let grew: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_node_id = ANY($1) AND NOT (node_id = ANY($1)))",
+    )
+    .bind(&subtree_ids)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
     if grew || !subtree_ids.iter().any(|id| id == node_id) {
         return Err(DomainError::Conflict(
             "replan subtree changed or missing".into(),
@@ -86,7 +91,17 @@ pub(super) async fn replan_node(
     if replan_count >= 5 {
         return Err(DomainError::Conflict("node replan limit reached".into()));
     }
-    let has_unsupported_payload = args.get("proof_body").is_some_and(|v| !v.is_null())
+    let has_keep_children = match args.get("keep_children") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        Some(_) => {
+            return Err(DomainError::BadRequest(
+                "keep_children must be an array".into(),
+            ));
+        }
+    };
+    let has_unsupported_payload = has_keep_children
+        || args.get("proof_body").is_some_and(|v| !v.is_null())
         || args.get("child_specs").is_some_and(|v| !v.is_null())
         || args.get("glue_proof").is_some_and(|v| !v.is_null());
     if has_unsupported_payload {
@@ -103,6 +118,29 @@ pub(super) async fn replan_node(
         return Err(DomainError::ServiceUnavailable(
             "native statement changes require upstream Lean revalidation".into(),
         ));
+    }
+
+    if !descendant_ids.is_empty() {
+        let externally_shared: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM node_edges e
+                 JOIN nodes p ON p.task_id = e.task_id AND p.node_id = e.parent_id
+                 WHERE e.child_id = ANY($1)
+                   AND NOT (e.parent_id = ANY($2))
+                   AND p.status <> 'PRUNED'
+             )",
+        )
+        .bind(&descendant_ids)
+        .bind(&subtree_ids)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if externally_shared {
+            return Err(DomainError::Conflict(
+                "cannot replan subtree while a descendant is shared by an active parent".into(),
+            ));
+        }
     }
 
     // Close any active contribution sessions on the target node and all pruned descendants.
