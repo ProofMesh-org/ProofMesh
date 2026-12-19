@@ -61,6 +61,11 @@ def test_cross_repo_pin_matches_pm_fixtures_byte_for_byte():
     assert report["rough_control_verdict"] == "negative_finding"
     assert report["proof_status"] == "numerical"
 
+    assert pin["stage"] == "P0-E"
+    for key in ("bench_725", "bench_lean4", "verifier"):
+        commit = pin[key]["commit"]
+        assert len(commit) == 40 and all(c in "0123456789abcdef" for c in commit), f"invalid {key} commit: {commit}"
+
 
 def test_cross_repo_tamper_checks_identify_exact_step():
     e2e = _load_e2e_module()
@@ -88,14 +93,21 @@ def test_cross_repo_tamper_checks_identify_exact_step():
     assert exc.value.step == "manifest/parity-725"
 
 
-def test_lean_draft_detects_changed_content_even_if_children_are_identical():
+def test_lean_draft_only_masks_the_verified_delivery_id():
     e2e = _load_e2e_module()
-    draft = b'{"children":[],"glue":"a"}\n'
-    digest = e2e.sha256_bytes(draft)
-    assert e2e.verify_lean_draft(draft, digest) == digest
-    with pytest.raises(e2e.CrossRepoMismatchError) as exc:
-        e2e.verify_lean_draft(draft.replace(b'"a"', b'"b"'), digest)
-    assert exc.value.step == "draft/lean4-proof"
+    template = '{"children":[],"glue":"a","source":{"delivery_id":"00000000-0000-0000-0000-000000000000"}}\n'
+    expected = e2e.sha256_bytes(template.encode())
+    source_id = "06641096-c668-4133-86e1-6d5d5af62cd2"
+    draft = template.replace("00000000-0000-0000-0000-000000000000", source_id)
+    digest = e2e.sha256_bytes(draft.encode())
+    assert digest != expected
+    assert e2e.verify_lean_draft(draft, digest, source_id, expected) == expected
+    for changed in (draft.replace('"a"', '"b"'), draft.rstrip(), draft.replace(source_id, "wrong")):
+        with pytest.raises(e2e.CrossRepoMismatchError) as exc:
+            e2e.verify_lean_draft(changed, e2e.sha256_bytes(changed.encode()), source_id, expected)
+        assert exc.value.step == "draft/lean4-proof"
+    with pytest.raises(e2e.CrossRepoMismatchError, match="content digest"):
+        e2e.verify_lean_draft(draft, expected, source_id, expected)
 
 
 def test_pinned_checkout_rejects_local_changes(tmp_path):
