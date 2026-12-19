@@ -155,6 +155,7 @@ class Worker(VerifierWorker):
         self.executions = 0
         self._hardware_for_heartbeat = lambda: None
         self.drop = set()
+        self.batch = None
 
     def _post(self, path, payload, timeout=10):
         method = path.rsplit("/", 1)[-1]
@@ -164,7 +165,13 @@ class Worker(VerifierWorker):
             result = super()._post(path, payload, timeout)
             code = 200
             if method == "claim":
-                assert result["job"]["job_id"] == self.expected
+                assigned = result["job"]["job_id"]
+                if self.batch is not None:
+                    # Parallel consumers may acquire the seeded jobs in any order.
+                    assert assigned in self.batch.jobs
+                    self.expected = assigned
+                else:
+                    assert assigned == self.expected
             else:
                 assert result["ok"] is True
         except HTTPError as e:
@@ -189,6 +196,10 @@ class Worker(VerifierWorker):
         return result
 
     def _verification_result(self, job, lease_lost):
+        if self.batch is not None:
+            self.batch.ready.wait()
+            if not self.batch.release.wait(timeout=30):
+                raise TimeoutError("timed out waiting to complete in-flight work")
         self.executions += 1
         assert job["lease_epoch"] == 1 and job["attempts"] == 1
         return {
@@ -205,6 +216,54 @@ class Worker(VerifierWorker):
         self.acks = {}
         self._heartbeat()
         assert self._verification_replay and "heartbeat" in self.acks
+
+
+class Batch:
+    """Hold one real lease per Worker across the event, before sending any result."""
+
+    def __init__(self, lab):
+        self.lab = lab
+        self.workers = [lab.prepare() for _ in range(lab.options.in_flight)]
+        self.jobs = {w.expected for w in self.workers}
+        self.ready = threading.Barrier(len(self.workers) + 1, timeout=15)
+        self.release = threading.Event()
+        self.acks = []
+
+    def process(self, worker):
+        worker.batch = self
+        try:
+            return self.lab.cycle(worker)
+        except BaseException:
+            self.ready.abort()
+            raise
+        finally:
+            worker.batch = None
+
+    def check_leases(self):
+        # Both the slot and the claim must be committed before the event.
+        pairs = {(w.expected, w.worker_id) for w in self.workers}
+        assert {job for job, _ in pairs} == self.jobs
+        assert len(pairs) == len(self.jobs) == len(self.workers)
+        actual = self.lab.db.execute("""
+            SELECT j.job_id, w.worker_id FROM verification_jobs j
+              JOIN verifier_workers w USING (worker_id)
+             WHERE j.status='CLAIMED' AND j.attempts=1 AND j.lease_epoch=1
+               AND w.active_jobs=1""").fetchall()
+        assert len(actual) == len(pairs) and set(actual) == pairs
+
+    @contextlib.contextmanager
+    def hold(self):
+        with concurrent.futures.ThreadPoolExecutor(len(self.workers)) as pool:
+            futures = [pool.submit(self.process, w) for w in self.workers]
+            try:
+                self.ready.wait()
+                self.check_leases()
+                yield
+                self.check_leases()
+            finally:
+                self.release.set()
+                for future in futures:
+                    self.acks.append(future.result())
 
 
 class Lab:
@@ -417,7 +476,9 @@ http://127.0.0.1:{self.front} {{
         self.db.execute("SELECT pg_stat_statements_reset()")
         start_n, start_stats = self.n, len(self.stats)
         start_pool, start_holds = len(self.pool_times), len(self.holds)
-        slot = self.prepare()
+        event_start = len(self.worker_events)
+        pending = Batch(self) if self.options.in_flight else None
+        slot = None if pending else self.prepare()
         extra = threading.Event()
         baseline = threading.Event()
         bg = concurrent.futures.ThreadPoolExecutor(max_workers=24)
@@ -425,26 +486,47 @@ http://127.0.0.1:{self.front} {{
         futures.append(bg.submit(self.db_sample, baseline))
         try:
             time.sleep(0.15)
-            event_start = len(self.worker_events)
-            t0 = now()
-            # For planned rotations the old Host must keep serving until readiness.
-            if mode in ("planned", "failed_candidate"):
-                deploy = (
-                    bg.submit(self.rotate)
-                    if mode == "planned"
-                    else bg.submit(self.spawn, True)
-                )
-                while not deploy.done():
-                    self.cycle(slot)
-                    slot = self.prepare()
-                    time.sleep(0.03)
-                deploy.result()
-            elif mode == "exit":
-                self.active[1].kill()
-                self.active[1].wait(timeout=3)
-            elif mode == "surge":
-                futures.extend(bg.submit(self.poll, extra, True) for _ in range(20))
-            acks = self.cycle(slot)
+            with pending.hold() if pending else contextlib.nullcontext():
+                t0 = now()
+                if mode in ("planned", "failed_candidate"):
+                    deploy = (
+                        bg.submit(self.rotate)
+                        if mode == "planned"
+                        else bg.submit(self.spawn, True)
+                    )
+                    # In serial mode keep probing via the old Host until readiness.
+                    while slot is not None and not deploy.done():
+                        self.cycle(slot)
+                        slot = self.prepare()
+                        time.sleep(0.03)
+                    deploy.result()
+                elif mode == "exit":
+                    self.active[1].kill()
+                    self.active[1].wait(timeout=3)
+                elif mode == "surge":
+                    futures.extend(bg.submit(self.poll, extra, True) for _ in range(20))
+            batch_metrics = {}
+            if pending:
+                # The first claims predate T0. Require a full new batch afterwards.
+                fresh = Batch(self)
+                with fresh.hold():
+                    pass
+                acks = {
+                    key: max(row[key] for row in fresh.acks)
+                    for key in ("heartbeat", "claim", "complete", "persisted")
+                }
+                batch_metrics["in_flight"] = {
+                    "pending_persisted_ms": [
+                        round(1000 * (row["persisted"] - t0), 3)
+                        for row in pending.acks
+                    ],
+                    "fresh_after_ms": [
+                        {k: round(1000 * (v - t0), 3) for k, v in row.items()}
+                        for row in fresh.acks
+                    ],
+                }
+            else:
+                acks = self.cycle(slot)
             confirmed = max(acks.values())
             stable_start = len(self.stats)
             if mode == "exit":
@@ -477,7 +559,9 @@ http://127.0.0.1:{self.front} {{
                  AND dbid=(SELECT oid FROM pg_database WHERE datname=current_database())""").fetchone()
         stats = self.stats[start_stats:]
         events = self.worker_events[event_start:]
-        first_success = next(end for _, end, status in events if status == 200)
+        first_success = next(
+            end for _, end, status in events if status == 200 and end >= t0
+        )
         failures = [
             {"method": event, "status": status, "after_ms": round(1000 * (end - t0), 3)}
             for event, end, status in events
@@ -490,6 +574,7 @@ http://127.0.0.1:{self.front} {{
         pool = summary(self.pool_times[start_pool:])
         assert all(methods[method]["n"] for method in METHODS)
         return {
+            **batch_metrics,
             "mode": mode,
             "trial": index,
             "after_ms": {k: round(1000 * (v - t0), 3) for k, v in acks.items()},
@@ -630,7 +715,16 @@ def main():
     parser.add_argument(
         "--output-json", type=Path, help="save aggregate and per-trial metrics"
     )
+    parser.add_argument(
+        "--in-flight",
+        type=int,
+        default=0,
+        metavar="N",
+        help="hold N distinct Workers across each event, then claim N fresh jobs (1-20)",
+    )
     options = parser.parse_args()
+    if not 0 <= options.in_flight <= 20:
+        parser.error("use 0 for serial mode or 1-20 in-flight Workers")
     if not __debug__ or min(options.rounds, options.observe) <= 0:
         parser.error("enable assertions and use positive counts")
     if not options.host.is_file() or not os.access(options.host, os.X_OK):
