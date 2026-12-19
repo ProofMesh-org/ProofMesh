@@ -1150,6 +1150,7 @@ name = "pm-data"
 version = "3.3.0"
 dependencies = [
  "async-trait",
+ "log",
  "pm-domain",
  "serde",
  "serde_json",
