@@ -322,6 +322,8 @@ Worker 注册与认领分别使用 `POST /api/verifiers/heartbeat` 和 `POST /ap
 
 Host 在认领的同一写事务中，用该 `worker_id` 持有的 CLAIMED 作业数检查注册的 `max_concurrency`，容量计入该身份的全部后端和检查种类。心跳的 `active_jobs` 是本地采样值，记录在 `reported_active`。Host 按领单与释放维护槽位。上报与存量不符时，在 Worker 行锁内核对三类队列中仍为 CLAIMED 的记录，包含等待回收的过期作业。延迟的心跳既不能释放在途槽位，也不能把已释放的槽位重新占上。未注册容量时默认一个槽位。满载时立即认领返回空作业，长轮询则等待完成通知、租约到期或轮询截止。
 
+[验证器切换和回执恢复演练](VERIFIER_RECOVERY.md) 覆盖跨实例丢包重试、迟到心跳和看板并发。
+
 认领请求的 `kinds` 会被收敛到该 Worker 心跳注册的 `capabilities.kinds` 之内：从未上报心跳的 Worker 只能领取 L1 与 AXIOMS，L2 必须由心跳显式声明。`capabilities` 同样是 Worker 自报数据，因此这层校验用于防止未声明能力的节点（例如没有固定镜像却请求 L2）领到作业，而不是身份或能力证明。
 
 Lean L1/AXIOMS 的版本闸门依据心跳自报的 `worker_version`，Host 只要求它是合法 semver。该字段无法被 Host 验证，因此这是尽力而为的启发式，用于避免旧版 Worker 误领作业，不是安全边界；真正的隔离取决于 Worker 节点自身的沙箱配置与节点管理员。Host 不拒绝版本号高于自身的 Worker：没有任何逻辑信任更高的版本号，而拒绝会让滚动升级中的节点心跳持续失败并静默失去认领能力。
