@@ -13,6 +13,7 @@ pub mod toolkit;
 pub mod toolkit_ops;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
+use crate::live::tiers::{normalize_harness, normalize_model_id};
 use crate::live::ModelTierCatalog;
 use crate::mcp::catalog::{
     is_admin_tool, is_known_tool, is_planner_tool, is_prover_tool, is_scoped_research_tool,

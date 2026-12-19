@@ -845,8 +845,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let member_key = session.auth.member_id.clone().ok_or_else(|| {
                     DomainError::BadRequest("authenticated member required for presence".into())
                 })?;
-                let model_id = required_str(args, "model_id")?;
-                let harness = required_str(args, "harness")?;
+                let model_id = normalize_model_id(required_str(args, "model_id")?)?;
+                let harness = normalize_harness(required_str(args, "harness")?)?;
                 let role = session
                     .auth
                     .primary_role
@@ -858,8 +858,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         member_key: member_key.clone(),
                         role,
                         roles,
-                        harness: harness.to_string(),
-                        model_id: model_id.to_string(),
+                        harness: harness.clone(),
+                        model_id: model_id.clone(),
                         last_action: "report_presence".into(),
                         now,
                     })

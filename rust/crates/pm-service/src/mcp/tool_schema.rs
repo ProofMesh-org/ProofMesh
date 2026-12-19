@@ -44,6 +44,11 @@ fn model_id() -> Value {
            "pattern":"^[A-Za-z0-9][A-Za-z0-9 ._:/+-]*$"})
 }
 
+fn harness() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":64,
+           "pattern":"^[A-Za-z0-9][A-Za-z0-9 ._:/+-]*$"})
+}
+
 fn entity_id() -> Value {
     json!({"type":"string","minLength":1,"maxLength":128,
            "pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]*$"})
@@ -224,7 +229,7 @@ fn contract(name: &str, upstream: bool) -> Contract {
         ),
         "report_presence" => (
             "Record the actual model and harness for this member at session start or when the model changes.",
-            &["model_id","harness"], json!({"model_id":nonempty(),"harness":nonempty()}),
+            &["model_id","harness"], json!({"model_id":model_id(),"harness":harness()}),
         ),
         "post_note" => (
             "Post a note to a task or node. Planner broadcasts require planner privileges.",

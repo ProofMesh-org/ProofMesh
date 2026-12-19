@@ -285,9 +285,29 @@ pub(super) fn summary(rules: &TierRules) -> Value {
     })
 }
 
+pub const MAX_MODEL_ID_BYTES: usize = 96;
+pub const MAX_HARNESS_BYTES: usize = 64;
+
+pub fn normalize_harness(raw: &str) -> Result<String, pm_domain::DomainError> {
+    let invalid = || pm_domain::DomainError::BadRequest("invalid harness".into());
+    if raw.len() > MAX_HARNESS_BYTES
+        || raw.chars().any(char::is_control)
+        || !raw
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._:/+-".contains(&b))
+    {
+        return Err(invalid());
+    }
+    Ok(raw.trim().to_owned())
+}
+
 pub fn normalize_model_id(raw: &str) -> Result<String, pm_domain::DomainError> {
     let invalid = || pm_domain::DomainError::BadRequest("invalid model_id".into());
-    if raw.len() > 96
+    if raw.len() > MAX_MODEL_ID_BYTES
         || !raw
             .as_bytes()
             .first()

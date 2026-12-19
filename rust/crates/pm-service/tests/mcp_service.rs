@@ -3602,3 +3602,64 @@ async fn planner_atomic_takeover_and_countdown_free_lease() {
     ));
     assert!(renewed["remaining_seconds"].as_f64().unwrap() >= 86399.0);
 }
+
+#[tokio::test]
+async fn report_presence_bounds_member_reported_model_and_harness() {
+    let repo = MockNodeWriteRepo::new();
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+
+    for (model_id, harness, expected) in [
+        ("a".repeat(97), "codex".to_string(), "invalid model_id"),
+        (
+            "gpt-6.2-astra".to_string(),
+            "h".repeat(65),
+            "invalid harness",
+        ),
+        (
+            "gpt-6.2-astra".to_string(),
+            "bad\nharness".to_string(),
+            "invalid harness",
+        ),
+        (
+            "gpt-6.2-astra".to_string(),
+            "bad\u{0}harness".to_string(),
+            "invalid harness",
+        ),
+        ("-bad".to_string(), "codex".to_string(), "invalid model_id"),
+    ] {
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc":"2.0","id":"presence","method":"tools/call","params":{
+                    "name":"report_presence",
+                    "arguments":{"model_id":model_id,"harness":harness}
+                }}),
+                now,
+            )
+            .await,
+        );
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "expected {expected} in {text}");
+    }
+
+    let model_id = format!("gpt-{}", "a".repeat(92));
+    let harness = "b".repeat(64);
+    let reply = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc":"2.0","id":"presence-ok","method":"tools/call","params":{
+                "name":"report_presence","arguments":{"model_id":model_id,"harness":harness}
+            }}),
+            now,
+        )
+        .await,
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let payload = tool_json(&reply);
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["model_id"].as_str(), Some(model_id.as_str()));
+    assert_eq!(payload["harness"].as_str(), Some(harness.as_str()));
+}

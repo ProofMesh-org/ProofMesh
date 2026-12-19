@@ -19,6 +19,33 @@ pub(super) struct Window {
     pub admin: bool,
 }
 
+const SNAPSHOT_LAST_ACTION_BYTES: usize = 64;
+
+/// Bound legacy/self-reported snapshot text so one stored presence or lease
+/// row cannot amplify every live response. New writes are also validated at
+/// the MCP boundary. Redact before clipping so a credential that crosses the
+/// byte boundary is replaced as a whole instead of leaving a prefix fragment
+/// that the later full-payload redaction can no longer match.
+fn clip_snapshot_text(raw: &str, max_bytes: usize, secrets: &[String]) -> String {
+    let scrubbed = super::scrub(raw, secrets);
+    let mut out = String::new();
+    for ch in scrubbed.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub(super) fn project<R, S: SystemRepository>(
     svc: &LiveService<R, S>,
     raw: ClusterLiveRaw,
@@ -42,16 +69,16 @@ pub(super) fn project<R, S: SystemRepository>(
     for p in &raw.presence {
         if p.roles.iter().any(|r| r == "planner") {
             planner_ids.insert(p.member_key.clone());
-            planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":p.last_action}));
+            planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref())}));
         }
         if p.roles.iter().any(|r| r == "prover") {
-            provers.insert(p.member_key.clone(),json!({"member":p.member_key,"last_seen_at":p.last_seen_at,"last_action":p.last_action,"harness":p.harness,"model_id":p.model_id,"leased_nodes":0}));
+            provers.insert(p.member_key.clone(),json!({"member":p.member_key,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref()),"harness":clip_snapshot_text(&p.harness, super::tiers::MAX_HARNESS_BYTES, svc.secrets.as_ref()),"model_id":clip_snapshot_text(&p.model_id, super::tiers::MAX_MODEL_ID_BYTES, svc.secrets.as_ref()),"leased_nodes":0}));
         }
     }
     for lease in &raw.active_leases {
         if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
             let member = owner.split(':').next().unwrap_or(owner).trim();
-            let p=provers.entry(member.into()).or_insert_with(||json!({"member":member,"last_seen_at":lease.last_seen_at,"last_action":lease.last_action,"model_id":lease.model_id,"harness":lease.harness,"leased_nodes":0}));
+            let p=provers.entry(member.into()).or_insert_with(||json!({"member":member,"last_seen_at":lease.last_seen_at,"last_action":clip_snapshot_text(&lease.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref()),"model_id":clip_snapshot_text(&lease.model_id, super::tiers::MAX_MODEL_ID_BYTES, svc.secrets.as_ref()),"harness":clip_snapshot_text(lease.harness.as_deref().unwrap_or("unknown"), super::tiers::MAX_HARNESS_BYTES, svc.secrets.as_ref()),"leased_nodes":0}));
             p["leased_nodes"] = json!(p["leased_nodes"].as_i64().unwrap_or(0) + 1);
         }
     }
@@ -234,7 +261,9 @@ pub(super) fn project<R, S: SystemRepository>(
         .map(|c| {
             let mut row = json!({
                 "node_id":c.node_id, "task_id":c.task_id, "outcome":c.outcome,
-                "model_id":c.model_id, "harness":c.harness, "ended_at":c.ended_at,
+                "model_id":clip_snapshot_text(&c.model_id, super::tiers::MAX_MODEL_ID_BYTES, svc.secrets.as_ref()),
+                "harness":clip_snapshot_text(&c.harness, super::tiers::MAX_HARNESS_BYTES, svc.secrets.as_ref()),
+                "ended_at":c.ended_at,
                 "reported_total_tokens":c.reported_total_tokens,
             });
             if !public {
