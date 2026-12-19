@@ -529,9 +529,18 @@ pub(super) fn build_task_overview_payload(
                 "lease_expires_at": n.lease_expires_at.filter(|_| leased),
                 "contributor": n.contributor,
                 "model_id": model_id_val,
-                "model_family": n.model_family,
-                "harness": n.harness,
-                "harness_version": n.harness_version,
+                "model_family": n
+                    .model_family
+                    .as_deref()
+                    .map(|v| bounds::public_claim_text(v, bounds::MAX_CLAIM_MODEL_FAMILY_BYTES)),
+                "harness": n
+                    .harness
+                    .as_deref()
+                    .map(|v| bounds::public_claim_text(v, bounds::MAX_CLAIM_HARNESS_BYTES)),
+                "harness_version": bounds::public_claim_text(
+                    &n.harness_version,
+                    bounds::MAX_CLAIM_HARNESS_BYTES,
+                ),
                 "planner_guidance": n.planner_guidance,
                 "assemblable": assemblable.contains(&n.node_id),
                 "deps_ready": deps_ready,

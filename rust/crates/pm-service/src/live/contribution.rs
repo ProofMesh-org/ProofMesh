@@ -78,6 +78,32 @@ fn add_tokens(total: &mut u128, amount: u128) -> Result<(), DomainError> {
     Ok(())
 }
 
+/// Public leaderboard keys (`leaderboards.models` / `leaderboards.harnesses`)
+/// must stay bounded. Historical rows may predate claim-time validation, so
+/// abnormal keys fold into `"other"` instead of inflating the shared snapshot (#803).
+const MAX_PUBLIC_MODEL_BYTES: usize = 96;
+const MAX_PUBLIC_HARNESS_BYTES: usize = 64;
+
+fn valid_public_attribution(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._:/+-".contains(&b))
+}
+
+fn public_attribution_key(value: &str, max_bytes: usize) -> &str {
+    if valid_public_attribution(value, max_bytes) {
+        value
+    } else {
+        "other"
+    }
+}
+
 #[derive(Default)]
 struct Groups<'a> {
     members: BTreeMap<&'a str, Member<'a>>,
@@ -91,19 +117,20 @@ impl<'a> Groups<'a> {
         model: &'a str,
         harness: &'a str,
     ) -> (&mut Member<'a>, &mut Counts, &mut Counts) {
+        let model = public_attribution_key(model, MAX_PUBLIC_MODEL_BYTES);
+        let aggregate_harness = if harness == "unknown" {
+            "other"
+        } else {
+            public_attribution_key(harness, MAX_PUBLIC_HARNESS_BYTES)
+        };
+        let member_harness = public_attribution_key(harness, MAX_PUBLIC_HARNESS_BYTES);
         let person = self.members.entry(member).or_default();
         person.models.insert(model);
-        person.harnesses.insert(harness);
+        person.harnesses.insert(member_harness);
         (
             person,
             self.models.entry(model.to_lowercase()).or_default(),
-            self.harnesses
-                .entry(if harness == "unknown" {
-                    "other"
-                } else {
-                    harness
-                })
-                .or_default(),
+            self.harnesses.entry(aggregate_harness).or_default(),
         )
     }
 }
@@ -572,5 +599,56 @@ mod tests {
         assert_eq!(r.leaderboards["members"][0]["share_pct"], 0.);
         assert_eq!(r.leaderboards["members"][0]["models"], json!(["unknown"]));
         assert_eq!(round(2.675, 2), 2.67);
+    }
+
+    #[test]
+    fn abnormal_attribution_keys_fold_to_other_in_leaderboards() {
+        let long_harness = format!("h{}", "a".repeat(200));
+        let long_model = format!("m{}", "b".repeat(200));
+        let mut solved = node("solved", None, "Ada", "VERIFIED", "P");
+        solved.model_id = long_model.clone();
+        solved.harness = Some(long_harness.clone());
+        let sess = ContributionSession {
+            task_id: "demo".into(),
+            node_id: "solved".into(),
+            member_key: "Bo".into(),
+            node_version: 2,
+            model_id: "bad\u{200B}model".into(),
+            harness: "bad\u{0007}harness".into(),
+            ..Default::default()
+        };
+        let raw = ContributionInputs {
+            nodes: vec![solved],
+            sessions: vec![sess],
+            ..Default::default()
+        };
+        let rep = report(&raw);
+        let harnesses = rep.leaderboards["harnesses"].as_array().unwrap();
+        assert!(
+            harnesses.iter().any(|h| h["harness"] == "other"),
+            "{harnesses:?}"
+        );
+        for h in harnesses {
+            let name = h["harness"].as_str().unwrap();
+            assert!(
+                name.len() <= MAX_PUBLIC_HARNESS_BYTES,
+                "oversize harness key {name}"
+            );
+        }
+        let models = rep.leaderboards["models"].as_array().unwrap();
+        assert!(
+            models.iter().any(|m| m["model_id"] == "other"),
+            "{models:?}"
+        );
+        for m in models {
+            let name = m["model_id"].as_str().unwrap();
+            assert!(
+                name.len() <= MAX_PUBLIC_MODEL_BYTES,
+                "oversize model key {name}"
+            );
+        }
+        let text = rep.leaderboards.to_string();
+        assert!(!text.contains(&long_harness));
+        assert!(!text.contains(&long_model));
     }
 }

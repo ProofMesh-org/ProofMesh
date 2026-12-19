@@ -1,6 +1,7 @@
 //! Phase 3 MCP JSON-RPC 2.0 protocol dispatcher and high-frequency proof control plane
 //! (`pm-service::mcp`, strictly zero SQL / zero HTTP).
 
+mod bounds;
 pub mod catalog;
 pub mod planner_tools;
 pub use planner_tools::{PlannerToolsBackend, RepositoryPlannerTools};
