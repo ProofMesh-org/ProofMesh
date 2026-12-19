@@ -29,7 +29,9 @@ proofmesh/worker_version.py	worker_zipapp	#500/#502	Retire worker.pyz after nati
 scripts/build_worker.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
 scripts/check_image_pull.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
 scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-to-end replacement and rollback evidence
+scripts/e3_vaughan_consumer.py	maintenance_script	#725/#505	Replace the external Lean evidence check with a native Rust/CI verifier or retire it once that job owns the pinned consumer
 tests/test_checkpoint_log.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
+tests/test_e3_vaughan_consumer.py	legacy_test	#725/#505	Move its snapshot and evidence assertions into the native CI or Lean verifier job, then retire the pytest copy
 tests/test_compiler_cleanup.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_goldbach_sources.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_http_transport_replay.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review

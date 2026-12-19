@@ -74,7 +74,8 @@ fi
 chmod 0755 "$stage"
 
 echo "==> Pre-switch check: worker.pyz self-check..."
-worker_ver="$("$VENV_PYTHON" -I "${stage}/worker/worker.pyz" --version)"
+# Even --version executes the staged zipapp. Drop privileges and close the deploy lock.
+worker_ver="$(runuser -u "$SERVICE_USER" -- "$VENV_PYTHON" -I "${stage}/worker/worker.pyz" --version 9>&-)"
 echo "    worker.pyz version=${worker_ver}"
 
 # 2. Run idempotent PostgreSQL 16 schema/migrations with the staged pm-host binary
@@ -88,7 +89,16 @@ su -s /bin/bash "$SERVICE_USER" -c "set -ea; source '${SERVER_ENV}'; source '${H
 
 # 3. Install binary and worker artifacts atomically (never touch /opt/proofmesh/current fallback).
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
-prev_bin="$(readlink -f "${BIN_DIR}/pm-host" 2>/dev/null || true)"
+prev_bin=""
+if [[ -L "${BIN_DIR}/pm-host" && -e "${BIN_DIR}/pm-host" ]]; then
+  resolved_prev_bin="$(readlink -f "${BIN_DIR}/pm-host" 2>/dev/null || true)"
+  if [[ "$resolved_prev_bin" != "${BIN_DIR}/pm-host" ]]; then
+    prev_bin="$resolved_prev_bin"
+  fi
+elif [[ -e "${BIN_DIR}/pm-host" ]]; then
+  echo "Refusing to replace regular file ${BIN_DIR}/pm-host" >&2
+  exit 1
+fi
 target_bin="${BIN_DIR}/pm-host-${short_sha}-${ts}"
 install -o root -g "$SERVICE_GROUP" -m 0755 "${stage}/bin/pm-host" "$target_bin"
 
@@ -113,6 +123,8 @@ rollback() {
     ln -sfn "$prev_bin" "${BIN_DIR}/.pm-host.rollback"
     mv -Tf "${BIN_DIR}/.pm-host.rollback" "${BIN_DIR}/pm-host"
     systemctl restart "$SERVICE_NAME" || true
+  elif [[ -L "${BIN_DIR}/pm-host" && "$(readlink -f "${BIN_DIR}/pm-host" 2>/dev/null || true)" == "$(readlink -f "$target_bin" 2>/dev/null || true)" ]]; then
+    rm -f "${BIN_DIR}/pm-host"
   fi
   rm -f "$target_bin"
   rm -rf "$worker_target"

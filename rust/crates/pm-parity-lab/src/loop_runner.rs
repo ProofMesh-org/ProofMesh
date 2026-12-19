@@ -235,6 +235,7 @@ pub struct LoopRequest {
     pub budget: usize,
     pub max_depth: usize,
     pub scan_n: u32,
+    pub feedback_enabled: bool,
     pub harman_theta: Rational,
     pub harman_alpha1: Rational,
     pub harman_alpha2: Rational,
@@ -260,6 +261,7 @@ impl LoopRequest {
             budget: 8,
             max_depth: 2,
             scan_n: 5_000,
+            feedback_enabled: true,
             harman_theta: Rational::new(1, 2).expect("valid rational"),
             harman_alpha1: Rational::new(1, 3).expect("valid rational"),
             harman_alpha2: Rational::new(1, 2).expect("valid rational"),
@@ -292,6 +294,7 @@ impl LoopRequest {
             budget: 6,
             max_depth: 2,
             scan_n: 2_000,
+            feedback_enabled: true,
             harman_theta: Rational::new(1, 2).expect("valid rational"),
             harman_alpha1: Rational::new(1, 3).expect("valid rational"),
             harman_alpha2: Rational::new(1, 2).expect("valid rational"),
@@ -628,6 +631,7 @@ fn build_task_proposal(
     separator_y: &[i64],
 ) -> LabResult<Json> {
     let config = Json::object(vec![
+        ("config_schema", Json::Int(2)),
         ("target_name", Json::String(request.target_name.clone())),
         ("parity_class", Json::String(request.parity_class.clone())),
         ("shift_regime", Json::String(request.shift_regime.clone())),
@@ -638,6 +642,7 @@ fn build_task_proposal(
         ("rounds", Json::Int(request.rounds as i64)),
         ("budget", Json::Int(request.budget as i64)),
         ("max_depth", Json::Int(request.max_depth as i64)),
+        ("feedback_enabled", Json::Bool(request.feedback_enabled)),
         (
             "dual_target_domain",
             Json::String(request.dual_target_domain.clone()),
@@ -666,7 +671,18 @@ fn build_task_proposal(
                 request
                     .initial_dictionary
                     .iter()
-                    .map(|term| Json::String(term.expr.clone()))
+                    .map(|term| {
+                        Json::object(vec![
+                            ("expr", Json::String(term.expr.clone())),
+                            ("kind", Json::String(term.kind.as_str().into())),
+                            (
+                                "mask",
+                                Json::Array(
+                                    term.mask.iter().map(|&v| Json::Int(i64::from(v))).collect(),
+                                ),
+                            ),
+                        ])
+                    })
                     .collect(),
             ),
         ),
@@ -901,7 +917,7 @@ pub fn run_loop(request: &LoopRequest) -> LabResult<LoopReport> {
     let mut final_task_proposal: Option<Json> = None;
 
     for round_index in 1..=request.rounds {
-        let (used_separator_y, expansion) = if round_index == 1 {
+        let (used_separator_y, expansion) = if round_index == 1 || !request.feedback_enabled {
             (None, None)
         } else if let Some(constraints) = &previous_constraints {
             let used_y = constraints.separator_y.clone();
@@ -1114,6 +1130,26 @@ mod tests {
     }
 
     #[test]
+    fn feedback_disabled_completes_same_rounds_without_separator_expansion() {
+        let mut off = LoopRequest::reflection_default();
+        off.feedback_enabled = false;
+        let on = LoopRequest::reflection_default();
+        assert_eq!(off.rounds, on.rounds);
+        assert_eq!(off.budget, on.budget);
+        let off_report = run_loop(&off).unwrap();
+        let on_report = run_loop(&on).unwrap();
+        assert_eq!(off_report.rounds.len(), 2);
+        assert_eq!(on_report.rounds.len(), 2);
+        assert!(off_report.rounds[1].used_separator_y.is_none());
+        assert!(off_report.rounds[1].expansion.is_none());
+        assert!(off_report.rounds[1].new_items_evaluated.is_empty());
+        assert_eq!(off_report.rounds[1].dictionary_evaluation.score, 0);
+        assert!(on_report.rounds[1].used_separator_y.is_some());
+        assert!(!on_report.rounds[1].new_items_evaluated.is_empty());
+        assert_eq!(on_report.rounds[1].dictionary_evaluation.score, 2);
+    }
+
+    #[test]
     fn clean_route_success_emits_isolated_task_proposal_with_three_digests() {
         let request = LoopRequest::success_default();
         let report = run_loop(&request).unwrap();
@@ -1157,6 +1193,31 @@ mod tests {
         assert_eq!(report.final_status, "success");
         let again = run_loop(&request).unwrap();
         assert_eq!(report.to_json(), again.to_json());
+    }
+
+    #[test]
+    fn dictionary_identity_includes_kind_and_mask() {
+        let digest = |req: &LoopRequest| {
+            run_loop(req)
+                .unwrap()
+                .final_task_proposal
+                .unwrap()
+                .get("config_sha256")
+                .unwrap()
+                .clone()
+        };
+        let mut req = LoopRequest::success_default();
+        let original = digest(&req);
+        req.initial_dictionary[0].mask[0] ^= 1;
+        assert_ne!(original, digest(&req));
+        req.initial_dictionary[0].mask[0] ^= 1;
+        let term = &mut req.initial_dictionary[0];
+        term.kind = if term.kind == TermKind::Short {
+            TermKind::I
+        } else {
+            TermKind::Short
+        };
+        assert_ne!(original, digest(&req));
     }
 
     #[test]

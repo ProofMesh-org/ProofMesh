@@ -26,7 +26,7 @@
 
 HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
 
-默认不设会话时限和草稿验证次数上限。认领时可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000）。Token 预算暂停，旧客户端传入的 `token_budget` 会被忽略。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。异步验证回执在与 worker 终态同步时，只有本回执自己的租约仍是 `LEASED`、`claimed_by` 是提交者、`lease_epoch` 未前进且租约未过期，才重算 `budget`；节点已释放、已被他人或同一成员重新领取、已被 planner 预留、或租约已过期时，回执不再携带该字段。
+默认不设会话时限和草稿验证次数上限。认领时可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000）。Token 预算暂停，旧客户端传入的 `token_budget` 会被忽略。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算；原地接管（过期租约或 planner 强制接管）同样开启新一轮并清空上一任的预算。异步验证回执在与 worker 终态同步时，只有本回执自己的租约仍是 `LEASED`、`claimed_by` 是提交者、`lease_epoch` 未前进且租约未过期，才重算 `budget`；节点已释放、已被他人或同一成员重新领取、已被 planner 预留、或租约已过期时，回执不再携带该字段。
 
 ## 成员提供的 Prover 实例
 
@@ -236,7 +236,7 @@ Windows 上 `lake env lean` 还需要 `git` 在验证子进程的 `PATH` 中。`
 
 **L1 沙箱策略。** 建题、提交证明与重规划在本地 Lean 后端上每次编译前都执行同一项沙箱策略检查：无沙箱且已启用鉴权或邀请码时拒绝编译并提示 `--unsafe-host-l1`；不产生编译的建题（无 `shared_prelude` 且无初始子题）不受该门禁约束。`PROOFMESH_UNSAFE_HOST_L1` 对直接构造的 `Verifier` 仍然生效（例如测试夹具与本地单人运行）；编译远程成员源码的入口（Host 与 Worker）显式传 `allow_unsafe_host_env=False`，因此残留的环境变量无法在那里关闭沙箱要求，只有显式的 `--unsafe-host-l1` 才放行，`--no-unsafe-host-l1` 可覆盖配置文件中的同名字段。含 `token` 或 `unsafe_host_l1` 的 `verifier.json` 必须为 `0600`；配置文件本身必须属于当前用户且不可被组或其他用户写入，其上级目录（配置在 `$HOME` 下时至 `$HOME`，否则只到直接父目录）只需不可被组或其他用户写入，因此 root 拥有的 `0755` 目录仍然可用。
 
-**共享声明与依赖。** 建题时，服务将 `shared_prelude` 放入 `ProofMesh.Shared` 命名空间，通过与任务相同的验证后端检查后入库。每次隔离验证和最终拼装都在导入后使用同一段声明。子题的 `depends_on` 按声明顺序去重，并继承依赖节点的导入。L1 先引入依赖假设，再引入子题假设。服务在写事务中复核依赖图，拒绝环和仍有外部引用的剪枝。
+**共享声明与依赖。** 建题时，服务将 `shared_prelude` 放入 `ProofMesh.Shared` 命名空间，通过与任务相同的验证后端检查后入库；Rust 控制面无法执行该检查，因此对非空 `shared_prelude` 直接返回 `400`，只有能完成该校验的上游才接受它。每次隔离验证和最终拼装都在导入后使用同一段声明。子题的 `depends_on` 按声明顺序去重，并继承依赖节点的导入。L1 先引入依赖假设，再引入子题假设。服务在写事务中复核依赖图，拒绝环和仍有外部引用的剪枝。
 
 **合并。** 所有导入去重排序后放在绝对顶部。按依赖先后为叶子证明和中间胶水生成 `section / namespace ProofMesh.Node_<id> / theorem goal / end`。每个节点通过有类型的局部 `have` 依次绑定已完成的依赖定理和子定理，根定理使用冻结的完整模块名。整文件再次过 guard。返回的 `MERGED` 表示拼装与静态检查完成。静态检查统计直接社区导入，平台的传递闭包仍由官方环境检查。
 
@@ -554,7 +554,9 @@ depends only on `serde`, `serde_json` and `sha2` (already in the workspace lock)
   disjunction. Detection is conservative: a declaration is flagged when the signature
   mentions the assumption in a hypothesis or conclusion position (for example
   `riemannHypothesis : RiemannHypothesis` is flagged `assumes_rh`). Proof bodies and
-  comments never trigger flags.
+  comments never trigger flags. **RH and GRH are already Lean-proved in the Goldbach main
+  site (`Main` / `New.grh` and `ResearchSupport.GRH`); these flags are dependency/import-planning
+  labels, not a claim that the assumption is unproved.**
 - Twenty analytic-number-theory technique fingerprints are recognised from whole-word
   evidence in the declaration block plus its enclosing namespace and module path:
   `vaughan_decomp`, `heath_brown_decomp`, `harman_buchstab`, `selberg_sieve`,
@@ -579,13 +581,18 @@ depends only on `serde`, `serde_json` and `sha2` (already in the workspace lock)
 `mine --index <index.json> --target <profile|profile.json> [--exclude-grh] [--top <N>]
 --out <report.json>` evaluates a target obstacle profile. Built-in profiles are
 `strong_goldbach_reflected_parity`, `blue_linnik_short_shift_minor_arc` and
-`harman_bilinear_sieve_improvement`; custom profiles use the same JSON schema. The
+`harman_bilinear_sieve_improvement`; custom profiles use the same JSON schema. Built-in
+profiles default to `default_exclude_grh=false`, because GRH/RH are proved locally; the
+`--exclude-grh` CLI flag (and the optional profile field) provides an explicit GRH-free
+view. The
 report scores every eligible case by
 `technique_coverage × unconditional_compatibility × cooccurrence_salience` (coverage is the
 weighted fraction of profile techniques present; compatibility is `1.0` for unconditional
 cases and `0.4 × 0.8^GRH × 0.7^RH × 0.6^EH` otherwise; salience is `1 + 0.1 ×` the mean
 over matched techniques of the weighted `ln(1 + co-occurrence count)` against the other
-profile techniques). It then audits the migration gap: for every profile requirement it
+profile techniques). The compatibility term is a ranking preference for cases whose
+statements do not carry those labels, not a statement that GRH/RH are unproved. It then
+audits the migration gap: for every profile requirement it
 separates unconditional support from conditional-only support, lists
 `reusable_components` (covered requirements with evidence case ids) and
 `missing_bridge_lemmas` (requirement id, bridge lemma, blocked route, conditional evidence),
@@ -621,7 +628,9 @@ and returns a deterministic JSON payload: echoed filters, `total_matches`/`retur
 `next_offset`, ranked cases with the full case record plus `rank`, heuristic `score`,
 `matched_techniques` and `matched_query_terms`, corpus/assumption statistics, policy and
 hint. With `exclude_grh=true` only unconditional cases are considered, so returned cases
-always have `assumes_grh=false`, `assumes_rh=false` and `assumes_eh=false`. The MCP layer
+always have `assumes_grh=false`, `assumes_rh=false` and `assumes_eh=false`; this is an
+optional GRH-free view, not the default (RH/GRH are proved locally, so their dependency
+labels do not exclude a case). The MCP layer
 already dispatches native tools through the existing `POST /mcp` handler in `pm-router`
 (which also performs authentication, delegation scoping and the compatibility-host
 fallback), so no router-side code change was needed.

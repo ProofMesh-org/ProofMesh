@@ -94,6 +94,9 @@ pub enum RouteGroup {
     /// `GET /api/goldbach/task-breaker`, the read-only breaker snapshot and
     /// paused-population view.
     TaskBreaker,
+    /// #725 B-batch E1 (#826, #833): server-side closeout delivery ledger
+    /// (`/api/research/closeout/*`).
+    ResearchCloseout,
     Metrics,
     Verifiers,
     Mcp,
@@ -115,7 +118,7 @@ impl RouteGroup {
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
     /// the #642 patrol slice, and the #726 sync-health slice).
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -134,6 +137,7 @@ impl RouteGroup {
         Self::SyncHealth,
         Self::RefluxCongestion,
         Self::TaskBreaker,
+        Self::ResearchCloseout,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -155,6 +159,7 @@ impl RouteGroup {
             Self::SyncHealth => "/api/goldbach/sync-health",
             Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
             Self::TaskBreaker => "/api/goldbach/task-breaker",
+            Self::ResearchCloseout => "/api/research/closeout/deliveries",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -180,6 +185,7 @@ impl RouteGroup {
             Self::SyncHealth => "sync-health",
             Self::RefluxCongestion => "reflux-congestion",
             Self::TaskBreaker => "task-breaker",
+            Self::ResearchCloseout => "research-closeout",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -204,6 +210,7 @@ impl RouteGroup {
             "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
             "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
             "task-breaker" | "goldbach-breaker" => Ok(Self::TaskBreaker),
+            "research-closeout" | "closeout" => Ok(Self::ResearchCloseout),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -231,7 +238,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 18] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 19] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
@@ -260,6 +267,7 @@ pub struct AppState {
     /// Single-flight flag for `POST /api/patrol/run`, scoped to this state
     /// (#687 review: never a process-global static).
     patrol_run_in_flight: Arc<AtomicBool>,
+    research_projects: Arc<pm_service::research_projects::ResearchProjectCatalog>,
 }
 
 impl AppState {
@@ -300,6 +308,9 @@ impl AppState {
             web: None,
             oauth: Arc::new(OAuthManager::new()),
             patrol_run_in_flight: Arc::new(AtomicBool::new(false)),
+            research_projects: Arc::new(
+                pm_service::research_projects::ResearchProjectCatalog::default_725(),
+            ),
         }
     }
 
@@ -343,6 +354,21 @@ impl AppState {
     pub fn with_mcp_service(mut self, mcp: Option<Arc<dyn McpControlService>>) -> Self {
         self.mcp = mcp;
         self
+    }
+
+    /// Wires the versioned read-only research project catalogue (#725 1B).
+    pub fn with_research_projects(
+        mut self,
+        catalog: Arc<pm_service::research_projects::ResearchProjectCatalog>,
+    ) -> Self {
+        self.research_projects = catalog;
+        self
+    }
+
+    pub(crate) fn research_projects(
+        &self,
+    ) -> &pm_service::research_projects::ResearchProjectCatalog {
+        &self.research_projects
     }
     pub fn with_oauth(mut self, oauth: Arc<OAuthManager>) -> Self {
         self.oauth = oauth;
@@ -533,7 +559,25 @@ impl AppState {
             {
                 return true;
             }
+            if self.routes.contains(&RouteGroup::ResearchCloseout)
+                && matches!(
+                    path,
+                    "/api/research/closeout/delivery-blocker"
+                        | "/api/research/closeout/reviews/queue"
+                        | "/api/research/closeout/receipts"
+                        | "/api/research/closeout/aux"
+                        | "/api/research/closeout/subscriptions"
+                        | "/api/research/closeout/inbox"
+                        | "/api/research/closeout/reactivations"
+                        | "/api/research/closeout/summary"
+                )
+            {
+                return true;
+            }
             if self.routes.contains(&RouteGroup::Tasks) {
+                if path == "/api/research/projects" {
+                    return true;
+                }
                 if is_single_segment_suffix(path, "/api/tasks/") {
                     return true;
                 }
@@ -559,6 +603,34 @@ impl AppState {
         if self.routes.contains(&RouteGroup::Patrol)
             && *method == axum::http::Method::POST
             && matches!(path, "/api/patrol/candidates/review" | "/api/patrol/run")
+        {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::ResearchCloseout)
+            && *method == axum::http::Method::POST
+            && matches!(
+                path,
+                "/api/research/closeout/deliveries"
+                    | "/api/research/closeout/deliveries/decision"
+                    | "/api/research/closeout/delivery-blocker"
+                    | "/api/research/closeout/reviews/assign"
+                    | "/api/research/closeout/reviews/release"
+                    | "/api/research/closeout/receipts"
+                    | "/api/research/closeout/receipts/reverse"
+                    | "/api/research/closeout/aux"
+                    | "/api/research/closeout/aux/claim"
+                    | "/api/research/closeout/aux/renew"
+                    | "/api/research/closeout/aux/handoff"
+                    | "/api/research/closeout/aux/submit"
+                    | "/api/research/closeout/aux/cancel"
+                    | "/api/research/closeout/aux/accept"
+                    | "/api/research/closeout/subscriptions"
+                    | "/api/research/closeout/subscriptions/unsubscribe"
+                    | "/api/research/closeout/inbox/ingest"
+                    | "/api/research/closeout/inbox/ack"
+                    | "/api/research/closeout/inbox/escalate"
+                    | "/api/research/closeout/reactivations"
+            )
         {
             return true;
         }
@@ -939,6 +1011,104 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/patrol/run", post_route!(routes::patrol::run));
     }
+    if routes.contains(&RouteGroup::ResearchCloseout) {
+        use routes::research_closeout_ext as ext;
+        app = app
+            .route(
+                "/api/research/closeout/deliveries",
+                axum::routing::get(routes::research_closeout::list_deliveries)
+                    .post(routes::research_closeout::record_delivery),
+            )
+            .route(
+                "/api/research/closeout/deliveries/decision",
+                axum::routing::post(routes::research_closeout::decide_delivery),
+            )
+            .route(
+                "/api/research/closeout/delivery-blocker",
+                axum::routing::get(routes::research_closeout::delivery_blocker)
+                    .post(routes::research_closeout::delivery_blocker_post),
+            )
+            .route(
+                "/api/research/closeout/reviews/assign",
+                axum::routing::post(ext::assign_reviewer),
+            )
+            .route(
+                "/api/research/closeout/reviews/release",
+                axum::routing::post(ext::release_reviewer),
+            )
+            .route(
+                "/api/research/closeout/reviews/queue",
+                axum::routing::get(ext::list_review_queue),
+            )
+            .route(
+                "/api/research/closeout/receipts",
+                axum::routing::get(ext::list_receipts).post(ext::issue_receipt),
+            )
+            .route(
+                "/api/research/closeout/receipts/reverse",
+                axum::routing::post(ext::reverse_receipt),
+            )
+            .route(
+                "/api/research/closeout/aux",
+                axum::routing::get(ext::list_aux).post(ext::create_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/claim",
+                axum::routing::post(ext::claim_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/renew",
+                axum::routing::post(ext::renew_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/handoff",
+                axum::routing::post(ext::handoff_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/submit",
+                axum::routing::post(ext::submit_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/cancel",
+                axum::routing::post(ext::cancel_aux),
+            )
+            .route(
+                "/api/research/closeout/aux/accept",
+                axum::routing::post(ext::accept_aux),
+            )
+            .route(
+                "/api/research/closeout/subscriptions",
+                axum::routing::get(ext::list_subscriptions).post(ext::subscribe),
+            )
+            .route(
+                "/api/research/closeout/subscriptions/unsubscribe",
+                axum::routing::post(ext::unsubscribe),
+            )
+            .route(
+                "/api/research/closeout/inbox",
+                axum::routing::get(ext::list_inbox),
+            )
+            .route(
+                "/api/research/closeout/inbox/ingest",
+                axum::routing::post(ext::ingest_inbox),
+            )
+            .route(
+                "/api/research/closeout/inbox/ack",
+                axum::routing::post(ext::ack_inbox),
+            )
+            .route(
+                "/api/research/closeout/inbox/escalate",
+                axum::routing::post(ext::escalate_inbox),
+            )
+            .route(
+                "/api/research/closeout/reactivations",
+                axum::routing::get(ext::list_reactivations).post(ext::upsert_reactivation),
+            )
+            .route(
+                "/api/research/closeout/summary",
+                axum::routing::get(ext::summary),
+            );
+    }
     if routes.contains(&RouteGroup::SyncHealth) {
         app = app.route(
             "/api/goldbach/sync-health",
@@ -997,6 +1167,10 @@ pub fn build_router(state: AppState) -> Router {
     }
     if has_tasks_read {
         app = app
+            .route(
+                "/api/research/projects",
+                read_route!(routes::projects::handler),
+            )
             .route(
                 "/api/tasks/{task_id}",
                 read_route_with_path!(routes::tasks::overview),
@@ -1267,6 +1441,10 @@ mod tests {
     enum WorkerFeed {
         Empty,
         Notice(Value),
+        Delayed {
+            delay: std::time::Duration,
+            feed: Value,
+        },
         Error,
         Stalled,
     }
@@ -1275,6 +1453,7 @@ mod tests {
         runtime_result: Result<RuntimeInfo, DomainError>,
         live_error: Option<DomainError>,
         worker_feed: WorkerFeed,
+        closeout: Option<Arc<pm_service::research_closeout::ResearchCloseoutService>>,
     }
 
     fn context(member: Option<&str>, role: &str) -> AuthContext {
@@ -1301,6 +1480,7 @@ mod tests {
         ) -> Result<AuthContext, DomainError> {
             let auth = match credentials {
                 Credentials::Bearer("member") => context(Some("Ada"), "prover"),
+                Credentials::Bearer("member2") => context(Some("Bo"), "prover"),
                 Credentials::Bearer("prover-instance") => AuthContext {
                     instance_enabled: Some(true),
                     ..context(Some("Ada"), "prover")
@@ -1443,6 +1623,10 @@ mod tests {
                     assert_eq!(recipient, Some("agent-Vera-1"));
                     Ok(Some(feed.clone()))
                 }
+                WorkerFeed::Delayed { delay, feed } => {
+                    tokio::time::sleep(*delay).await;
+                    Ok(Some(feed.clone()))
+                }
                 WorkerFeed::Error => {
                     assert_eq!(recipient, Some("Vera"));
                     Err(DomainError::ServiceUnavailable(
@@ -1581,6 +1765,68 @@ mod tests {
             }))
         }
 
+        async fn research_closeout_record_delivery(
+            &self,
+            auth: &AuthContext,
+            input: &pm_domain::research_closeout::CloseoutDeliverySubmission,
+            now: f64,
+        ) -> Result<Value, DomainError> {
+            match &self.closeout {
+                Some(service) => service.record_delivery(auth, input, now).await,
+                None => Err(DomainError::ServiceUnavailable(
+                    "research closeout service is not wired".into(),
+                )),
+            }
+        }
+
+        async fn research_closeout_list_deliveries(
+            &self,
+            auth: &AuthContext,
+            query: &pm_domain::research_closeout::CloseoutDeliveryListQuery,
+        ) -> Result<Value, DomainError> {
+            match &self.closeout {
+                Some(service) => service.list_deliveries(auth, query).await,
+                None => Err(DomainError::ServiceUnavailable(
+                    "research closeout service is not wired".into(),
+                )),
+            }
+        }
+
+        async fn research_closeout_delivery_blocker(
+            &self,
+            auth: &AuthContext,
+            query: &pm_domain::research_closeout::CloseoutDeliveryBlockerQuery,
+        ) -> Result<Value, DomainError> {
+            match &self.closeout {
+                Some(service) => service.delivery_blocker(auth, query).await,
+                None => Err(DomainError::ServiceUnavailable(
+                    "research closeout service is not wired".into(),
+                )),
+            }
+        }
+
+        async fn research_closeout_decide_delivery(
+            &self,
+            auth: &AuthContext,
+            input: &pm_domain::research_closeout::CloseoutDeliveryDecision,
+            now: f64,
+        ) -> Result<Value, DomainError> {
+            match &self.closeout {
+                Some(service) => service.decide_delivery(auth, input, now).await,
+                None => Err(DomainError::ServiceUnavailable(
+                    "research closeout service is not wired".into(),
+                )),
+            }
+        }
+
+        fn research_closeout_service(
+            &self,
+        ) -> Result<&pm_service::research_closeout::ResearchCloseoutService, DomainError> {
+            self.closeout.as_deref().ok_or_else(|| {
+                DomainError::ServiceUnavailable("research closeout service is not wired".into())
+            })
+        }
+
         async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
             Ok(json!({
                 "schema_version": 1,
@@ -1708,8 +1954,9 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: None,
             worker_feed: WorkerFeed::Empty,
+            closeout: None,
         });
-        AppState::new(service)
+        AppState::new(service).with_oauth(Arc::new(OAuthManager::in_memory()))
     }
 
     fn state_with(routes: &[RouteGroup]) -> AppState {
@@ -1973,6 +2220,9 @@ mod tests {
         assert_eq!(tasks[0]["open_nodes"], 1);
         let etag = header_text(&headers, "etag");
         assert_weak_etag(&etag);
+        let expected_cc = "public, max-age=3, stale-while-revalidate=10";
+        assert_eq!(headers[header::CACHE_CONTROL], expected_cc);
+        assert_eq!(headers[header::VARY], "Authorization, Cookie");
 
         let conditional = Request::builder()
             .uri("/api/cluster/live?public=1")
@@ -1983,6 +2233,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_MODIFIED);
         assert!(body.is_empty());
         assert_eq!(header_text(&headers, "etag"), etag);
+        assert_eq!(headers[header::CACHE_CONTROL], expected_cc);
 
         let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -2018,22 +2269,24 @@ mod tests {
         let app = build_router(state_with(&[RouteGroup::ClusterLive]));
 
         // A prover without `?public=0` must still receive the private view.
-        let (status, _, body) = call(
+        let (status, headers, body) = call(
             app.clone(),
             request_with_token("/api/cluster/live", "member"),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["public"], false);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
 
         // Verifier-only members get the redacted snapshot, like Python.
-        let (status, _, body) = call(
+        let (status, headers, body) = call(
             app.clone(),
             request_with_token("/api/cluster/live", "verifier"),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["public"], true);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
 
         // Anonymous callers keep the public view unless they ask to be private.
         let (status, _, body) = call(app.clone(), request("/api/cluster/live")).await;
@@ -2049,6 +2302,7 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: Some(DomainError::ServiceUnavailable("dead pool".into())),
             worker_feed: WorkerFeed::Empty,
+            closeout: None,
         });
         let app = build_router(
             AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
@@ -2379,6 +2633,7 @@ mod tests {
             (RouteGroup::Mcp, "mcp"),
             (RouteGroup::Planner, "tasks"),
             (RouteGroup::Patrol, "patrol_candidates"),
+            (RouteGroup::ResearchCloseout, "research_closeout_deliveries"),
         ];
         for (group, key) in expected {
             assert_eq!(
@@ -2924,6 +3179,7 @@ mod tests {
             runtime_result: Ok(runtime_info()),
             live_error: None,
             worker_feed: WorkerFeed::Notice(feed),
+            closeout: None,
         });
         let app = build_router(
             AppState::new(service)
@@ -2951,6 +3207,7 @@ mod tests {
                 runtime_result: Ok(runtime_info()),
                 live_error: None,
                 worker_feed,
+                closeout: None,
             });
             let app = build_router(
                 AppState::new(service)
@@ -2974,6 +3231,55 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(json(&body)["job"]["job_id"], "vj_001");
             assert!(json(&body).get("broadcasts").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_reply_attaches_broadcast_past_100ms_and_omits_when_stalled() {
+        let feed = json!({
+            "notices": [{"id": 1, "body": "Maintenance"}],
+            "next_cursor": 1,
+            "schedule": {"generation": 0, "mode": "normal", "task_id": null, "deadline": null},
+        });
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+
+        for (worker_feed, expect_meta) in [
+            (
+                WorkerFeed::Delayed {
+                    delay: std::time::Duration::from_millis(150),
+                    feed: feed.clone(),
+                },
+                true,
+            ),
+            (WorkerFeed::Stalled, false),
+        ] {
+            let service: Arc<dyn ReadService> = Arc::new(StubService {
+                runtime_result: Ok(runtime_info()),
+                live_error: None,
+                worker_feed,
+                closeout: None,
+            });
+            let app = build_router(
+                AppState::new(service)
+                    .with_routes([RouteGroup::Mcp].into_iter().collect())
+                    .with_mcp_service(Some(Arc::new(StubMcp {
+                        scoped_forward: false,
+                    }))),
+            );
+
+            let (status, _, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                call(app, post_json("/mcp", Some("member"), init.clone())),
+            )
+            .await
+            .expect("optional MCP broadcast lookup blocked the reply");
+            assert_eq!(status, StatusCode::OK);
+            let parsed = json(&body);
+            if expect_meta {
+                assert_eq!(parsed["result"]["_meta"]["proofmesh/broadcasts"], feed);
+            } else {
+                assert!(parsed["result"].get("_meta").is_none());
+            }
         }
     }
 
@@ -5599,4 +5905,65 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(json(&body)["error"], "GitHub device flow is not wired");
     }
+
+    #[tokio::test]
+    async fn research_projects_route_is_task_authorized_and_reports_binding_state() {
+        let app = build_router(state_with(&[RouteGroup::Tasks]));
+        let (status, _, _) = call(app.clone(), request("/api/research/projects")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, body) =
+            call(app, request_with_token("/api/research/projects", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["read_only"], true);
+        assert_eq!(payload["projects"][0]["project_id"], "parity-725");
+        assert_eq!(payload["projects"][0]["binding_status"], "pending");
+        assert!(payload["projects"][0]["claimable_count"].is_null());
+
+        let custom = pm_service::research_projects::ResearchProjectCatalog::from_json_str(
+            &json!({
+                "schema_version": 1,
+                "projects": [{
+                    "project_id": "pilot",
+                    "display_name": "Pilot",
+                    "status": "active",
+                    "version": "v1",
+                    "summary": "two isolated tasks",
+                    "directions": [{"id": "A", "label": "A", "description": "d"}],
+                    "maintainers": [],
+                    "cost_hint": "",
+                    "acceptance": [],
+                    "recent_results": [],
+                    "task_bindings": [
+                        {"task_id": "t1", "authorization_source": "internal-approval-secret-42", "allowed_work_types": ["exploration"], "max_concurrent": 1},
+                        {"task_id": "t2", "authorization_source": "approved", "allowed_work_types": ["proof"], "max_concurrent": 1}
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("valid catalog");
+        let app =
+            build_router(state_with(&[RouteGroup::Tasks]).with_research_projects(Arc::new(custom)));
+        let (status, _, body) =
+            call(app, request_with_token("/api/research/projects", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["projects"][0]["binding_status"], "configured");
+        assert_eq!(
+            payload["projects"][0]["task_bindings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            payload["projects"][0]["task_bindings"][0]["authorization_source"],
+            "redacted"
+        );
+        assert!(!payload.to_string().contains("internal-approval-secret-42"));
+    }
+
+    mod closeout_tests;
 }

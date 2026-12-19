@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "projects": [
+    {
+      "project_id": "parity-725",
+      "display_name": "ProofMesh #725 · Parity-Lab 1218",
+      "status": "active",
+      "version": "2026-12-18",
+      "summary": "围绕强哥德巴赫猜想的两条工程主线：A 大规模组合搜索、绕过奇偶墙；B 发明工具、正面突破奇偶墙。",
+      "directions": [
+        {
+          "id": "A",
+          "label": "大规模组合搜索，绕过奇偶墙",
+          "description": "从 1+1 精确命题反向拆出条件，同时从已有定理正向推导。"
+        },
+        {
+          "id": "B",
+          "label": "发明工具，正面突破奇偶墙",
+          "description": "找出多条路线共有的缺口，提出新统计量、双线性估计或表示并严格检验。"
+        }
+      ],
+      "maintainers": ["ProofMesh 维护者"],
+      "cost_hint": "默认手动单次参与；订阅不启动模型调用。",
+      "acceptance": ["先核对当前身份的工具与任务可见范围", "交付可复核的来源、版本和证据"],
+      "recent_results": [],
+      "task_bindings": []
+    }
+  ]
+}

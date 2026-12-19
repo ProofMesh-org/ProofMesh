@@ -1,6 +1,6 @@
 use pm_data::{
-    MockOAuthRepository, OAuthClientRecord, OAuthCodeRecord, OAuthRepository, OAuthTokenRecord,
-    PgOAuthRepository, PgPoolConfig, PgPoolHandle,
+    OAuthClientRecord, OAuthCodeRecord, OAuthRepository, OAuthTokenRecord, PgOAuthRepository,
+    PgPoolConfig, PgPoolHandle,
 };
 
 fn token(id: &str, refresh: bool) -> OAuthTokenRecord {
@@ -99,13 +99,6 @@ async fn check(repo: &dyn OAuthRepository) {
         .unwrap());
     assert!(repo.resolve("digest-new", 6.).await.unwrap().is_none());
 }
-#[tokio::test]
-async fn mock_oauth_contract() {
-    let repo = MockOAuthRepository::new();
-    seed(&repo).await;
-    check(&repo).await;
-}
-
 #[tokio::test]
 async fn pg_oauth_reconnect_and_failed_pair_rollback() {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {

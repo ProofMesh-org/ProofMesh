@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "kind": "proofmesh.e3.lean_consumer_receipt",
+  "status": "passed",
+  "generated_at": "2026-12-18T10:53:09.266191Z",
+  "engine_commit": "0ad7c2e86cb23b7233d66313560d76662a2bbe76",
+  "manifest_sha256": "26ca754ad3c52a619d25f0bf0507cab343197745e6392f731d15cfda996d7567",
+  "snapshot": {
+    "path": "contracts/closeout/toolkit_snapshot.json",
+    "sha256": "f465370bf25516185fb0d0b1afaa51059e4397368aabfdfc44560eea7dac6980",
+    "revision": "313cf0d620dbe3d68b5f496845ea1b19b77d7eb4",
+    "entry_id": "VaughanHeathBrownKitCore",
+    "entry_imports": [
+      "Mathlib.NumberTheory.ArithmeticFunction.VonMangoldt",
+      "Mathlib.NumberTheory.Divisors",
+      "Mathlib.Tactic"
+    ]
+  },
+  "source": {
+    "repo": "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+    "revision": "313cf0d620dbe3d68b5f496845ea1b19b77d7eb4",
+    "path": "lean/GoldbachCircleToolkit/VaughanHeathBrownKitCore.lean",
+    "sha256": "7cd50c8ac49fe87dbe7b454cf7da0dcf2ea7740c93b499c64d6d04eda2c09da2"
+  },
+  "toolchain": {
+    "declared": "leanprover/lean4:v4.36.0",
+    "observed_version": "4.36.0",
+    "observed_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  },
+  "mathlib": {
+    "revision": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+    "lake_manifest": "lake-manifest.json"
+  },
+  "consumer": {
+    "fixture": "tests/fixtures/e3/VaughanConsumer.lean",
+    "sha256": "9aa118cd08f4bcde1a1dfebfcb7c2e0c0466f6b79de19230e0f817609e540e05",
+    "theorems": [
+      "E3VaughanConsumer.vaughan_identity_consumer",
+      "E3VaughanConsumer.vaughan_finite_sum_three"
+    ]
+  },
+  "main_site_format": {
+    "local_guard": {
+      "accepted": true,
+      "errors": [],
+      "imports": [
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore"
+      ],
+      "theorem_count": 2,
+      "allowed_imports": [
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore"
+      ],
+      "target_module": "Conjectures.Goldbach.E3VaughanConsumer"
+    },
+    "public_checker": {
+      "accepted": true,
+      "repo_commit": "538cf444f24f6ab75e4b318d08375b3fb29efe29",
+      "checker_sha256": "ccc2e928f0cefef5bfe6c3451f145480f3112e616f877b3b4fd5516a43c9995e",
+      "gap_imports": [
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore"
+      ],
+      "note": "static checker only; no lease, upload or acceptance was performed"
+    },
+    "boundary": "Static format only. No main-site lease, upload, proof-tree write or acceptance was performed."
+  },
+  "commands": [
+    {
+      "name": "lean_version",
+      "argv": [
+        "lake",
+        "env",
+        "lean",
+        "--version"
+      ],
+      "cwd": "<mathlib-project>",
+      "exit_code": 0,
+      "elapsed_ms": 5952,
+      "stdout_sha256": "e4cf4bdb1b3f0e23893e26fe7858c82292ade6b9466e70a80dd4e994436d1407",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "compile_toolkit",
+      "argv": [
+        "lake",
+        "env",
+        "lean",
+        "-R",
+        "<work>\\toolkit-src",
+        "-o",
+        "<work>\\build\\GoldbachCircleToolkit\\VaughanHeathBrownKitCore.olean",
+        "<work>\\toolkit-src\\lean\\GoldbachCircleToolkit\\VaughanHeathBrownKitCore.lean"
+      ],
+      "cwd": "<mathlib-project>",
+      "exit_code": 0,
+      "elapsed_ms": 29153,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "compile_consumer",
+      "argv": [
+        "lake",
+        "env",
+        "lean",
+        "<repo>\\tests\\fixtures\\e3\\VaughanConsumer.lean"
+      ],
+      "cwd": "<mathlib-project>",
+      "exit_code": 0,
+      "elapsed_ms": 28470,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "audit_axioms",
+      "argv": [
+        "lake",
+        "env",
+        "lean",
+        "<work>\\E3VaughanConsumerAudit.lean"
+      ],
+      "cwd": "<mathlib-project>",
+      "exit_code": 0,
+      "elapsed_ms": 30142,
+      "stdout_sha256": "6704f682e807756db9a08e39dc376580e96a93067a2baba5b8cccee3b3ecfd6f",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "axioms": {
+    "E3VaughanConsumer.vaughan_identity_consumer": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "E3VaughanConsumer.vaughan_finite_sum_three": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ]
+  },
+  "axiom_lines": [
+    "'E3VaughanConsumer.vaughan_identity_consumer' depends on axioms: [propext, Classical.choice, Quot.sound]",
+    "'E3VaughanConsumer.vaughan_finite_sum_three' depends on axioms: [propext, Classical.choice, Quot.sound]"
+  ],
+  "allowed_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}

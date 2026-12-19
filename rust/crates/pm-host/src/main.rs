@@ -130,7 +130,9 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
         .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
     #[cfg(unix)]
-    checkpoint_layer.start_maintenance();
+    let (archive_maint_tx, archive_maint_rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
+    let archive_maint_handle = checkpoint_layer.start_maintenance(archive_maint_rx);
     #[cfg(unix)]
     let event_archive = match std::env::var("PROOFMESH_EVENT_CONSUMER").as_deref() {
         Ok("1") => Some(
@@ -186,6 +188,13 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     .with_graceful_shutdown(shutdown_signal())
     .await;
     runtime.background.shutdown().await;
+    #[cfg(unix)]
+    {
+        let _ = archive_maint_tx.send(true);
+        if let Some(handle) = archive_maint_handle {
+            let _ = handle.await;
+        }
+    }
     serve_result?;
     Ok(())
 }
@@ -287,8 +296,10 @@ mod tests {
             worker_stale_window: Duration::from_secs(90),
             job_lease_ttl: Duration::from_secs(60),
             mcp_fallback_all: false,
+            native_verification: false,
             signature_index: None,
             toolkit_catalog: None,
+            research_projects_file: None,
             mcp_lease_ttl: Duration::from_secs(1800),
             max_active_leases_per_member: None,
             planner_can_create_tasks: true,

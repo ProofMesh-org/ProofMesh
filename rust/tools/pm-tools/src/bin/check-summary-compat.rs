@@ -241,7 +241,7 @@ async fn run_current(binary: &Path, dsn: &str, schema: &str, reference: &Host<'_
     outcome
 }
 
-async fn run() -> Result<()> {
+async fn run() -> Result<(PathBuf, PathBuf)> {
     let mut args = env::args_os().skip(1);
     let bin = args.next().ok_or(USAGE)?;
     let checkout = PathBuf::from(args.next().unwrap_or_else(|| ".compat-host".into()));
@@ -269,14 +269,29 @@ async fn run() -> Result<()> {
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&db)
         .await?;
-    result
+    result?;
+    Ok((binary, checkout))
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     match run().await {
-        Ok(()) => {
+        Ok((binary, checkout)) => {
             println!("PASS get_task_summary via pm-host and Python fallback");
+            let trace = env::var_os("PROOFMESH_EXPLORATION_TRACE").map(PathBuf::from);
+            match pm_tools::exploration_drill::run(pm_tools::exploration_drill::DrillOptions {
+                pm_host: binary,
+                compat_checkout: checkout,
+                trace,
+            })
+            .await
+            {
+                Ok(summary) => println!("{summary}"),
+                Err(error) => {
+                    eprintln!("check-summary-compat: exploration handoff drill failed: {error}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
             std::process::ExitCode::SUCCESS
         }
         Err(e) => {

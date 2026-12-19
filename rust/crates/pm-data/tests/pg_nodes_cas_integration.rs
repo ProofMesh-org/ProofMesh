@@ -147,6 +147,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
                     lease_ttl_seconds: 600.0,
                     initial_activity_ttl_seconds: 300.0,
                     now: now + step as f64 * 0.01,
+                    max_active_leases_per_member: None,
                 };
                 if let Some(lease) = r.claim_next_node(&req).await.expect("claim_next_node") {
                     assert!(
@@ -1760,6 +1761,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     assert_eq!(rich_bundle.failure_aggregates.len(), 2);
     assert_eq!(rich_bundle.failure_aggregates[0].status, "PAUSED");
 
+    check_member_fence(&pool, &repo, now + 7000.).await;
     // Clean teardown.
     pool.close().await;
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
@@ -2236,44 +2238,6 @@ async fn check_shared_leaf_claims(repo: &impl NodeWriteRepository) {
 }
 
 #[tokio::test]
-async fn mock_claims_follow_shared_edges() {
-    use pm_data::{
-        mock::{MockProofNode, MockProofTask},
-        MockNodeWriteRepo,
-    };
-    let repo = MockNodeWriteRepo::new();
-    repo.seed(|s| {
-        s.tasks.insert(
-            "shared".into(),
-            MockProofTask {
-                task_id: "shared".into(),
-                ..Default::default()
-            },
-        );
-        for (index, id) in ["parent", "child", "pruned-parent", "pruned"]
-            .into_iter()
-            .enumerate()
-        {
-            s.nodes.insert(
-                id.into(),
-                MockProofNode {
-                    node_id: id.into(),
-                    task_id: "shared".into(),
-                    seq: index as i64,
-                    status: if id == "pruned" { "PRUNED" } else { "OPEN" }.into(),
-                    ..Default::default()
-                },
-            );
-        }
-        s.shared_edges
-            .insert(("shared".into(), "parent".into(), "child".into()));
-        s.shared_edges
-            .insert(("shared".into(), "pruned-parent".into(), "pruned".into()));
-    });
-    check_shared_leaf_claims(&repo).await;
-}
-
-#[tokio::test]
 async fn postgres_claims_follow_shared_edges() {
     let Some(dsn) = test_dsn() else {
         return;
@@ -2319,4 +2283,352 @@ async fn postgres_claims_follow_shared_edges() {
         .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+/// #411 §2.3: taking over an expired lease in place (`LEASED -> LEASED`) must start a
+/// fresh participant budget round. `clear_participant_budget` only fires when the node
+/// leaves `LEASED`, so `claim_node` has to reset the per-participant budget columns
+/// itself; otherwise the new prover silently inherits the previous prover's
+/// `session_deadline_at`, `max_verify_attempts`, `token_budget` and already consumed
+/// `verify_attempts_used`.
+#[tokio::test]
+async fn postgres_expired_lease_takeover_resets_participant_budget() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!(
+        "pm_takeover_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+
+    let now = 1_700_000_000.0;
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, priority)
+         VALUES ($1, $2, 'True', '[]', 'lean', 10)",
+    )
+    .bind("task_takeover")
+    .bind("Takeover.Task")
+    .execute(pool.pool())
+    .await
+    .expect("seed task");
+    sqlx::query(
+        "INSERT INTO nodes(task_id, node_id, status, statement, imports)
+         VALUES ($1, $2, 'OPEN', 'True', '[]')",
+    )
+    .bind("task_takeover")
+    .bind("takeover_node")
+    .execute(pool.pool())
+    .await
+    .expect("seed open node");
+
+    let first = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "takeover_node".into(),
+            agent_id: "ada:1".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+            ..Default::default()
+        })
+        .await
+        .expect("claim node");
+
+    // The previous participant burns its whole round: one reserved draft attempt against
+    // a cap of 1, a session deadline and a legacy token budget.
+    sqlx::query(
+        "UPDATE nodes
+         SET max_verify_attempts = 1, session_deadline_at = $1, token_budget = 4096,
+             verify_attempts_used = 1
+         WHERE node_id = 'takeover_node'",
+    )
+    .bind(now + 60.0)
+    .execute(pool.pool())
+    .await
+    .expect("burn previous participant budget");
+
+    // The lease expires before the reclaimer reopens the node.
+    sqlx::query("UPDATE nodes SET lease_expires_at = $1 WHERE node_id = 'takeover_node'")
+        .bind(now + 30.0)
+        .execute(pool.pool())
+        .await
+        .expect("expire lease");
+
+    let second = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "takeover_node".into(),
+            agent_id: "bob:1".into(),
+            member_key: "bob".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now: now + 100.0,
+            ..Default::default()
+        })
+        .await
+        .expect("take over expired lease");
+    assert_eq!(second.lease_epoch, first.lease_epoch + 1);
+
+    let (max_attempts, session_deadline, token_budget, used): (
+        Option<i32>,
+        Option<f64>,
+        Option<i64>,
+        i32,
+    ) = sqlx::query_as(
+        "SELECT max_verify_attempts, session_deadline_at, token_budget, verify_attempts_used
+         FROM nodes WHERE node_id = 'takeover_node'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .expect("read budget columns");
+    assert_eq!(
+        max_attempts, None,
+        "takeover must not inherit max_verify_attempts"
+    );
+    assert_eq!(
+        session_deadline, None,
+        "takeover must not inherit session_deadline_at"
+    );
+    assert_eq!(token_budget, None, "takeover must not inherit token_budget");
+    assert_eq!(
+        used, 0,
+        "takeover must not inherit consumed verify_attempts_used"
+    );
+
+    // The new participant can actually spend its own round.
+    let draft = repo
+        .enqueue_verification_job(&EnqueueVerificationJobRequest {
+            operation: "verify_draft".into(),
+            node_id: "takeover_node".into(),
+            agent_id: "bob:1".into(),
+            member_id: "bob".into(),
+            authenticated_member: Some("bob".into()),
+            instance_session: None,
+            caller_role: Some("prover".into()),
+            lease_epoch: Some(second.lease_epoch),
+            submission_id: Some("sub_takeover_1".into()),
+            explicit_submission: true,
+            request_digest: "takeover_digest_1".into(),
+            request_json: r#"{"proof_body":"by sorry","helpers":""}"#.into(),
+            lease_ttl_seconds: 600.0,
+            now: now + 105.0,
+        })
+        .await
+        .expect("new participant must be able to reserve a draft attempt");
+    assert_eq!(draft.status, "QUEUED");
+
+    pool.close().await;
+}
+
+async fn check_member_fence(pool: &PgPoolHandle, repo: &PgRepositories, now: f64) {
+    use pm_data::AccountAdminRepository;
+    let db = pool.pool();
+    sqlx::query(r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(724,'fixture','Quota','["prover"]',0)"#).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,priority) VALUES('quota','Demo.Quota','True','[]','lean',10)").execute(db).await.unwrap();
+    sqlx::query("INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES('quota','quota_1','OPEN','True','[]'),('quota','quota_2','OPEN','True','[]')").execute(db).await.unwrap();
+    let direct = ClaimNodeRequest {
+        node_id: "quota_1".into(),
+        member_key: "Quota".into(),
+        agent_id: "Quota".into(),
+        max_active_leases_per_member: Some(1),
+        now,
+        lease_ttl_seconds: 600.,
+        initial_activity_ttl_seconds: 300.,
+        ..Default::default()
+    };
+    let next = ClaimNextNodeRequest {
+        task_ids: Some(vec!["quota".into()]),
+        member_key: "Quota".into(),
+        agent_id: "Quota:unregistered".into(),
+        max_active_leases_per_member: Some(1),
+        now,
+        lease_ttl_seconds: 600.,
+        initial_activity_ttl_seconds: 300.,
+        ..Default::default()
+    };
+    let (a, b) = tokio::join!(repo.claim_node(&direct), repo.claim_next_node(&next));
+    let loser = match (a, b) {
+        (Ok(_), Err(e)) | (Err(e), Ok(Some(_))) => e,
+        other => panic!("expected exactly one lease: {other:?}"),
+    };
+    assert!(matches!(loser,DataError::Conflict(msg) if msg.contains("LEASE_LIMIT_REACHED")));
+    repo.manage_github(
+        "admin",
+        GitHubManagement::Membership {
+            uid: 724,
+            roles: None,
+        },
+        &LegacyMembers::default(),
+        now + 1.,
+    )
+    .await
+    .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM contribution_sessions WHERE member_key='Quota' AND outcome='ACTIVE'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM nodes WHERE task_id='quota' AND status='OPEN' AND claimed_by IS NULL",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(open, 2);
+    assert!(
+        matches!(repo.claim_next_node(&next).await,Err(DataError::Conflict(msg)) if msg=="member removed")
+    );
+}
+
+#[tokio::test]
+async fn native_verification_survives_restart_and_fences_stale_proofs() {
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_native_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    );
+    let config = PgPoolConfig::new(&dsn).with_schema(&schema);
+    bootstrap::migrate(&config).await;
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let repo = PgRepositories::new(pool.clone()).with_native_verification(true);
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('native','Demo','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    for (node, operation, status) in [
+        ("draft", "verify_draft", "DONE"),
+        ("proof", "submit_proof", "DONE"),
+        ("stale", "submit_proof", "FAILED"),
+        ("unchecked", "submit_proof", "FAILED"),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('native',$1,'OPEN','True','[]')",
+        )
+        .bind(node)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let lease = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: node.into(),
+                agent_id: "ada:1".into(),
+                member_key: "ada".into(),
+                lease_ttl_seconds: 600.,
+                initial_activity_ttl_seconds: 300.,
+                now: 100.,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let req = EnqueueVerificationJobRequest {
+            operation: operation.into(),
+            node_id: node.into(),
+            agent_id: "ada:1".into(),
+            member_id: "ada".into(),
+            authenticated_member: Some("ada".into()),
+            instance_session: None,
+            caller_role: Some("prover".into()),
+            lease_epoch: Some(lease.lease_epoch),
+            submission_id: Some("sub_native".into()),
+            explicit_submission: true,
+            request_digest: "native_test".into(),
+            request_json: r#"{"proof_body":"by trivial","helpers":""}"#.into(),
+            lease_ttl_seconds: 600.,
+            now: 101.,
+        };
+        let job = repo.enqueue_verification_job(&req).await.unwrap();
+        assert_eq!(job.status, "RUNNING");
+        assert_eq!(
+            repo.enqueue_verification_job(&req).await.unwrap().job_id,
+            job.job_id
+        );
+        assert!(!repo.settle_native_verification(102.).await.unwrap());
+        let report = serde_json::json!({"ok":true,"compiler_checked":node!="unchecked","guard_ok":true,"backend":"lean"});
+        let (tier, source, target): (String, String, String) = sqlx::query_as(
+            "UPDATE verification_jobs SET status='DONE',result_json=$2
+            WHERE node_id=$1 RETURNING trust_tier,source,COALESCE(audit_target,'')",
+        )
+        .bind(node)
+        .bind(report.to_string())
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            tier,
+            if node == "draft" {
+                "DRAFT"
+            } else {
+                "AUTHORITATIVE"
+            }
+        );
+        assert!(source.contains("theorem goal"));
+        if node == "draft" {
+            assert!(target.is_empty());
+        } else {
+            assert_eq!(target, format!("ProofMesh.Node_{node}.goal"));
+        }
+        if node == "stale" {
+            sqlx::query("UPDATE nodes SET lease_epoch=lease_epoch+1 WHERE node_id=$1")
+                .bind(node)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        let restarted = PgRepositories::new(pool.clone());
+        assert!(restarted.settle_native_verification(103.).await.unwrap());
+        assert!(!restarted.settle_native_verification(104.).await.unwrap());
+        let public = repo
+            .get_verification_job(&job.job_id, 105.)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(public.status, status);
+        let actual: String = sqlx::query_scalar("SELECT status FROM nodes WHERE node_id=$1")
+            .bind(node)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            actual,
+            if node == "proof" {
+                "VERIFIED"
+            } else {
+                "LEASED"
+            }
+        );
+    }
 }

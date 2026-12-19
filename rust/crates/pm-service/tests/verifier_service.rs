@@ -209,6 +209,46 @@ async fn heartbeat_pages_acknowledge_then_publish_complete_inventory() {
 }
 
 #[tokio::test]
+async fn heartbeat_inventory_digest_reuses_or_requests_resync() {
+    use serde_json::{json, Value};
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let full = heartbeat_req("w-dig", "2.14.0", r#"{"modules":["A","B"]}"#);
+    let first = svc.record_heartbeat(&caller, &full, 100.0).await.unwrap();
+    let digest = first.selfcheck["inventory_digest"]
+        .as_str()
+        .expect("inventory_digest")
+        .to_string();
+    assert!(digest.starts_with("sha256:"));
+
+    let slim_caps = json!({"inventory_digest": digest, "toolchain": "v4"}).to_string();
+    let slim = heartbeat_req("w-dig", "2.14.0", &slim_caps);
+    let second = svc.record_heartbeat(&caller, &slim, 110.0).await.unwrap();
+    assert_eq!(second.selfcheck["inventory_digest"], digest);
+    let stored = repo.get_worker("w-dig", 110.0).await.unwrap().unwrap();
+    let caps: Value = serde_json::from_str(&stored.capabilities_json).unwrap();
+    assert_eq!(caps["modules"], json!(["A", "B"]));
+    assert_eq!(caps["toolchain"], "v4");
+
+    let stale_digest = format!("sha256:{}", "00".repeat(32));
+    let stale_caps = json!({"inventory_digest": stale_digest}).to_string();
+    let stale = heartbeat_req("w-dig", "2.14.0", &stale_caps);
+    let third = svc.record_heartbeat(&caller, &stale, 120.0).await.unwrap();
+    assert_eq!(third.selfcheck["inventory_sync_required"], true);
+    let after = repo.get_worker("w-dig", 120.0).await.unwrap().unwrap();
+    let after_caps: Value = serde_json::from_str(&after.capabilities_json).unwrap();
+    assert_eq!(after_caps["modules"], json!(["A", "B"]));
+
+    let both = json!({"inventory_digest": digest, "modules": ["A"]}).to_string();
+    let err = svc
+        .record_heartbeat(&caller, &heartbeat_req("w-dig", "2.14.0", &both), 130.0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::BadRequest(_)));
+}
+
+#[tokio::test]
 async fn worker_can_claim_after_publishing_more_than_one_page_of_modules() {
     use serde_json::json;
     let repo = MockVerifierRepo::new();
@@ -676,6 +716,60 @@ async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
     ));
 }
 
+/// #413 §2: `claim_id` is the worker's idempotency key. A claim whose response was lost is
+/// retried with the same `claim_id`; the Host must hand back the leased job instead of
+/// claiming a second one — including when the slot cap would reject a new claim.
+#[tokio::test]
+async fn retried_claim_id_returns_the_leased_job_instead_of_a_second_claim() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 3_000.0;
+    let alice = trusted_caller("alice");
+
+    let mut hb = heartbeat_req("w-replay", "2.14.0", r#"{"protocol_version":2}"#);
+    hb.memory_tier = "8g".into();
+    hb.max_concurrency = 1;
+    svc.record_heartbeat(&alice, &hb, now).await.unwrap();
+
+    repo.seed_queue(|q| {
+        for (job_id, seq) in [("vj_first", 1), ("vj_second", 2)] {
+            q.verification_jobs.push(MockVerificationJob {
+                job_id: job_id.into(),
+                memory_tier: "8g".into(),
+                created_at: now,
+                seq,
+                ..Default::default()
+            });
+        }
+    });
+
+    let claim = ClaimJobInput {
+        worker_id: "w-replay".into(),
+        backend: "lean".into(),
+        claim_id: Some("claim-replay".into()),
+        ..Default::default()
+    };
+
+    let first = svc
+        .claim_verification_job(&alice, &claim, now)
+        .await
+        .unwrap()
+        .expect("first claim");
+    assert_eq!(first.job_id, "vj_first");
+
+    // The response was lost and the worker retries with the same claim_id while its only
+    // slot is already taken.
+    let replay = svc
+        .claim_verification_job(&alice, &claim, now + 1.0)
+        .await
+        .unwrap()
+        .expect("a retried claim_id must return the job it already leased");
+    assert_eq!(replay.job_id, first.job_id);
+    assert_eq!(replay.lease_epoch, first.lease_epoch);
+    assert_eq!(replay.attempts, first.attempts);
+    assert_eq!(replay.lease_expires_at, first.lease_expires_at);
+}
+
 #[tokio::test]
 async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown() {
     let repo = MockVerifierRepo::new();
@@ -1012,6 +1106,22 @@ async fn nested_oom_does_not_retry_below_the_maximum_tier_without_escalation() {
         assert!(outcome.confirmed_oom);
         repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, expected));
     }
+
+    // One non-voting OOM report cannot decide a quorum job.
+    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    repo.seed_queue(|q| q.verification_jobs[0].required_replicas = 2);
+    input.report.ok = false;
+    input.report.resource_limits = Some(serde_json::Map::from_iter([(
+        "compile_cgroup_oom_kill".into(),
+        serde_json::json!(1),
+    )]));
+    let outcome = svc
+        .complete_verification_job(&caller, &input, 101.0)
+        .await
+        .unwrap();
+    assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+    assert!(outcome.confirmed_oom);
+    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "QUEUED"));
 }
 
 #[tokio::test]

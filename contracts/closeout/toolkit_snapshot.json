@@ -1,0 +1,257 @@
+{
+  "snapshot_kind": "toolkit_catalog_v2",
+  "license": "toolkit repository LICENSE (goldbach-grh-circle-toolkit)",
+  "revision": "313cf0d620dbe3d68b5f496845ea1b19b77d7eb4",
+  "source_repo": "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+  "schema_version": 2,
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+  "original_entry_count": 1185,
+  "entries": [
+    {
+      "category": "exponent",
+      "id": "F-EXP-119",
+      "kind": "barrier",
+      "status": "BARRIER",
+      "summary": "External ledger (goldbach-frontier), advisory only. Claim: A short summand, an isolated spectrum norm, numerical signed averages or an integer discriminant analogy supplies an independent lower bound for a reflected same-parity pair. Open: Give a bound for the signed pair on the exceptional targets with its model and error.",
+      "tags": [
+        "reflection",
+        "graph",
+        "local law",
+        "CRT"
+      ],
+      "title": "Fixing a local effect or equality on a sparse support as a parity theorem"
+    },
+    {
+      "category": "exponent",
+      "id": "F-EXP-136",
+      "kind": "barrier",
+      "status": "FALSE",
+      "summary": "External ledger (goldbach-frontier), advisory only. Claim: A feasible W3 dual with zero prime-pair mass requires opposite parities on every rough edge. Open: Price a genuine type-pair count against the whole partner.",
+      "tags": [
+        "W3",
+        "joint dual",
+        "colouring",
+        "parity"
+      ],
+      "title": "Identifying W3's moment adversary with a proper Liouville colouring"
+    },
+    {
+      "category": "single-n",
+      "id": "F-SN-010",
+      "kind": "barrier",
+      "status": "BARRIER",
+      "summary": "External ledger (goldbach-frontier), advisory only. Claim: A first sign saving for μ(N−p) gives Pan's missing bound. Open: Evaluate the low-Ω contributions with their signs; bounds on a typical reflected integer do not price them.",
+      "tags": [
+        "Theorem R",
+        "Chen cap",
+        "Chowla–Goldbach",
+        "Chen"
+      ],
+      "title": "Reflected Möbius or Liouville and Theorem R"
+    },
+    {
+      "category": "single-n",
+      "id": "F-SN-075",
+      "kind": "barrier",
+      "status": "FALSE",
+      "summary": "External ledger (goldbach-frontier), advisory only. Claim: A prime p with λ(N−p)=−1 already yields a Goldbach pair. Open: Bound the semiprime count strictly below the candidate count under identical weights and support.",
+      "tags": [
+        "27",
+        "Liouville sign",
+        "Chen",
+        "candidate set",
+        "Liouville"
+      ],
+      "title": "Unrestricted odd Liouville sign as a prime witness"
+    },
+    {
+      "applicable_shift_regimes": [
+        "all_finite"
+      ],
+      "assumes_grh": false,
+      "id": "HeathBrownIdentityKitCore",
+      "import": "GoldbachCircleToolkit.HeathBrownIdentityKitCore",
+      "imports": [
+        "Mathlib.NumberTheory.ArithmeticFunction.VonMangoldt",
+        "Mathlib.NumberTheory.Divisors",
+        "Mathlib.Tactic",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/HeathBrownIdentityKitCore.lean",
+      "preconditions": [
+        "finite_sum_unconditional"
+      ],
+      "references": [
+        "lean/Examples/HeathBrownIdentityKitCoreDemo.lean",
+        "docs/attribution.d/HeathBrownIdentityKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "sieve-linnik",
+      "summary": "Pure-Mathlib Heath-Brown identity core for the von Mangoldt function on the Dirichlet convolution ring ArithmeticFunction Real: the general K >= 1 decomposition of Lambda into the truncated Mobius powers M_U^j * zeta^(j-1) * log plus the remainder (mu - M_U)^K * zeta^(K-1) * log, explicit K = 2 and K = 3 expansions, support vanishing of the remainder below (U + 1)^K, and the weighted finite-sum decomposition with and without the remainder. The truncated Mobius function is the public trunc of VaughanHeathBrownKitCore; the remainder is the log form (the Lambda form with the factor (-1)^K is false; a numeric counterexample and the correction are documented in the module and attribution shards).",
+      "symbols": [
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_identity",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_k2_identity",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_k3_identity",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_remainder_zero_of_lt",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_remainder_zero_of_lt_log",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_finite_sum",
+        "GoldbachCircleToolkit.HeathBrownIdentity.heath_brown_finite_sum_of_lt"
+      ],
+      "unconditional": true,
+      "usability_warning": null
+    },
+    {
+      "applicable_shift_regimes": [
+        "all_finite"
+      ],
+      "assumes_grh": false,
+      "id": "LargeSieveDispersionKitCore",
+      "import": "GoldbachCircleToolkit.LargeSieveDispersionKitCore",
+      "imports": [
+        "Mathlib.Analysis.Complex.Basic",
+        "Mathlib.Algebra.Order.BigOperators.Ring.Finset",
+        "Mathlib.Algebra.BigOperators.Group.Finset.Basic",
+        "Mathlib.Tactic"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/LargeSieveDispersionKitCore.lean",
+      "preconditions": [
+        "finite_sum_unconditional"
+      ],
+      "references": [
+        "lean/Examples/LargeSieveDispersionKitCoreDemo.lean",
+        "docs/attribution.d/LargeSieveDispersionKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "harmonic",
+      "summary": "Pure-Mathlib finite-dimensional analytic engines for the large sieve and dispersion method: the L2 duality principle for a finite complex matrix and its conjugate transpose, the Schur test with row and column absolute-sum bounds, the Halasz-Montgomery large-values inequality with diagonal/off-diagonal and max-row-sum scalar corollaries, and the bilinear dispersion Cauchy-Schwarz bound with an exact row-energy identity. All statements are finite-sum, unconditional, and assume no analytic hypothesis.",
+      "symbols": [
+        "GoldbachCircleToolkit.LargeSieveDispersion.gramEntry",
+        "GoldbachCircleToolkit.LargeSieveDispersion.largeValueSet",
+        "GoldbachCircleToolkit.LargeSieveDispersion.gramEntry_apply",
+        "GoldbachCircleToolkit.LargeSieveDispersion.mem_largeValueSet",
+        "GoldbachCircleToolkit.LargeSieveDispersion.duality_principle_l2",
+        "GoldbachCircleToolkit.LargeSieveDispersion.schur_test_l2",
+        "GoldbachCircleToolkit.LargeSieveDispersion.halasz_montgomery_large_values",
+        "GoldbachCircleToolkit.LargeSieveDispersion.halasz_montgomery_offdiag_split",
+        "GoldbachCircleToolkit.LargeSieveDispersion.halasz_montgomery_row_max",
+        "GoldbachCircleToolkit.LargeSieveDispersion.halasz_montgomery_diag_offdiag",
+        "GoldbachCircleToolkit.LargeSieveDispersion.bilinear_dispersion_energy_eq",
+        "GoldbachCircleToolkit.LargeSieveDispersion.bilinear_dispersion_bound"
+      ],
+      "unconditional": true,
+      "usability_warning": null
+    },
+    {
+      "applicable_shift_regimes": [
+        "all_finite",
+        "fixed_shift"
+      ],
+      "assumes_grh": false,
+      "id": "ReflectedCorrelationKitCore",
+      "import": "GoldbachCircleToolkit.ReflectedCorrelationKitCore",
+      "imports": [
+        "Mathlib.Algebra.BigOperators.Intervals",
+        "Mathlib.Analysis.SpecialFunctions.Log.Basic",
+        "Mathlib.Data.Nat.Factorization.Divisors",
+        "Mathlib.NumberTheory.ArithmeticFunction.Moebius",
+        "Mathlib.Tactic.Linarith",
+        "Mathlib.Tactic.Ring"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/ReflectedCorrelationKitCore.lean",
+      "preconditions": [
+        "finite_sum_unconditional"
+      ],
+      "references": [
+        "lean/Examples/ReflectedCorrelationKitCoreDemo.lean",
+        "docs/attribution.d/ReflectedCorrelationKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "explicit-bounds",
+      "summary": "Unconditional pure-Mathlib finite identities for reflected correlation sums over (0, N): reflection symmetry, even/odd decomposition with parity-stable reflection, modulo-six residue-class partition and pairing, exact gcd-slice reindexing k = d * m with gcd(m, N/d) = 1, a Möbius inversion expansion of the coprimality indicator, and discrete summation by parts removing a logarithmic weight with an explicit B * log M error bound.",
+      "symbols": [
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum",
+        "GoldbachCircleToolkit.ReflectedCorrelation.sum_reflect_comm",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_comm",
+        "GoldbachCircleToolkit.ReflectedCorrelation.evenPart",
+        "GoldbachCircleToolkit.ReflectedCorrelation.oddPart",
+        "GoldbachCircleToolkit.ReflectedCorrelation.mem_evenPart",
+        "GoldbachCircleToolkit.ReflectedCorrelation.mem_oddPart",
+        "GoldbachCircleToolkit.ReflectedCorrelation.evenPart_reflect_mem",
+        "GoldbachCircleToolkit.ReflectedCorrelation.oddPart_reflect_mem",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_even_odd_split",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_evenPart_comm",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_oddPart_comm",
+        "GoldbachCircleToolkit.ReflectedCorrelation.residueClass",
+        "GoldbachCircleToolkit.ReflectedCorrelation.mem_residueClass",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_partition_mod_six",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_partition_mod",
+        "GoldbachCircleToolkit.ReflectedCorrelation.residueClass_reflect_mem",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_residueClass_reflect",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_mod_six_pairing",
+        "GoldbachCircleToolkit.ReflectedCorrelation.gcdSlice",
+        "GoldbachCircleToolkit.ReflectedCorrelation.coprimeIndex",
+        "GoldbachCircleToolkit.ReflectedCorrelation.coprimeIndex_sum_eq_gcdSlice",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflected_gcd_slice_identity",
+        "GoldbachCircleToolkit.ReflectedCorrelation.divisors_filter_dvd_eq_gcd",
+        "GoldbachCircleToolkit.ReflectedCorrelation.sum_moebius_divisors_eq_ite",
+        "GoldbachCircleToolkit.ReflectedCorrelation.coprime_indicator_eq_sum_moebius_int",
+        "GoldbachCircleToolkit.ReflectedCorrelation.coprime_indicator_eq_sum_moebius",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflectedSum_eq_coprime_indicator",
+        "GoldbachCircleToolkit.ReflectedCorrelation.reflected_coprime_mobius_expansion",
+        "GoldbachCircleToolkit.ReflectedCorrelation.prefixSum",
+        "GoldbachCircleToolkit.ReflectedCorrelation.abel_summation_aux",
+        "GoldbachCircleToolkit.ReflectedCorrelation.abel_summation_reflected_unweight",
+        "GoldbachCircleToolkit.ReflectedCorrelation.abel_summation_reflected_unweight_bound"
+      ],
+      "unconditional": true,
+      "usability_warning": null
+    },
+    {
+      "applicable_shift_regimes": [
+        "all_finite"
+      ],
+      "assumes_grh": false,
+      "id": "VaughanHeathBrownKitCore",
+      "import": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "imports": [
+        "Mathlib.NumberTheory.ArithmeticFunction.VonMangoldt",
+        "Mathlib.NumberTheory.Divisors",
+        "Mathlib.Tactic"
+      ],
+      "kind": "kit",
+      "path": "lean/GoldbachCircleToolkit/VaughanHeathBrownKitCore.lean",
+      "preconditions": [
+        "finite_sum_unconditional"
+      ],
+      "references": [
+        "docs/attribution.d/VaughanHeathBrownKitCore.md"
+      ],
+      "source_kind": "lean",
+      "stage": "verify",
+      "summary": "Pure-Mathlib unconditional Vaughan identity and finite weighted-sum machinery: arithmetic-function Dirichlet-convolution identity, truncation support, finite short/Type I/Type II decomposition, and explicit double-sum reindexings of the Type I divisor sum and the Type II bilinear convolution sum for direct Cauchy-Schwarz / large-sieve use.",
+      "symbols": [
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.trunc",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.trunc_apply_of_le",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.trunc_apply_of_gt",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanShortTerm",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeISum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeI2Sum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeIISum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanShortTerm_eq",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeI_eq",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeI2_eq",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughanTypeII_eq",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_typeI_double_sum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_typeII_double_sum",
+        "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"
+      ],
+      "unconditional": true,
+      "usability_warning": null
+    }
+  ]
+}

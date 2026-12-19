@@ -265,7 +265,26 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 .inventory
                 .retain(|_, upload| upload.first_expiry > req.now);
             let (mut caps, batch) = crate::inventory::parse_page(&req.capabilities_json)?;
-            let paged = batch.is_some();
+            let requested_digest = caps
+                .remove(crate::inventory::INVENTORY_DIGEST_KEY)
+                .and_then(|v| v.as_str().map(str::to_owned));
+            let paged = batch.is_some() || requested_digest.is_some();
+            if let Some(expected_digest) = requested_digest.as_deref() {
+                let stored = state
+                    .workers
+                    .get(&req.worker_id)
+                    .map(|w| w.capabilities_json.as_str());
+                if !crate::inventory::reuse_inventory(&mut caps, stored, expected_digest) {
+                    record.worker_id = req.worker_id.clone();
+                    Self::hydrate_member_cooldown(state, &mut record);
+                    let mut reply = serde_json::Map::new();
+                    reply.insert(
+                        crate::inventory::INVENTORY_SYNC_REQUIRED_KEY.into(),
+                        serde_json::Value::Bool(true),
+                    );
+                    return Ok((record, reply, false));
+                }
+            }
             if let Some(batch) = batch {
                 if let Some(id) = stage_mock_inventory(
                     &mut state.inventory,
@@ -289,9 +308,10 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 }
             }
             crate::inventory::stamp_inventory(&mut caps, &req.backend, req.now);
+            let inventory_digest = crate::inventory::stamp_digest(&mut caps)?;
             let capabilities_json = serde_json::Value::Object(caps).to_string();
             snapshot.published_capabilities_json = paged.then(|| capabilities_json.clone());
-            let change = transition(snapshot)?;
+            let mut change = transition(snapshot)?;
             if change.retired {
                 Self::hydrate_member_cooldown(state, &mut record);
                 return Ok((record, change.response, false));
@@ -346,6 +366,12 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             }
             entry.last_heartbeat_at = req.now;
 
+            if let Some(digest) = inventory_digest {
+                change.response.insert(
+                    crate::inventory::INVENTORY_DIGEST_KEY.into(),
+                    serde_json::Value::String(digest),
+                );
+            }
             let mut out = entry.clone();
             Self::hydrate_member_cooldown(state, &mut out);
             Ok((out, change.response, true))
@@ -450,6 +476,62 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             }
         });
         Ok(found)
+    }
+
+    async fn record_worker_outcome_atomic(
+        &self,
+        update: &RecordWorkerOutcome,
+        policy: &HealthPolicyConfig,
+    ) -> Result<WorkerControlRecord, DataError> {
+        let mut updated = update.clone();
+        if update.execution_class == Some(ExecutionClass::EnvFault) {
+            let decision = self.with_workers(|state| {
+                let Some(worker) = state.workers.get(&update.worker_id) else {
+                    return Ok(None);
+                };
+                let next_streak = worker.env_streak + 1;
+                if next_streak < policy.env_streak {
+                    return Ok(None);
+                }
+                let shift = worker.cooldown_level.clamp(0, 16) as u32;
+                let multiplier = 1_i64.checked_shl(shift).unwrap_or(i64::MAX);
+                let duration = policy
+                    .cooldown_min_seconds
+                    .saturating_mul(multiplier)
+                    .clamp(policy.cooldown_min_seconds, policy.cooldown_max_seconds);
+                let until = update.now + duration as f64;
+                let next_level = worker.cooldown_level.saturating_add(1);
+                let reason = "ENV_FAULT_STREAK".to_string();
+                let payload = serde_json::json!({
+                    "worker_id": worker.worker_id,
+                    "at": update.now,
+                    "event": "WORKER_AUTO_COOLDOWN",
+                    "reason": reason,
+                    "cooldown_until": until,
+                    "previous_cooldown_until": worker.cooldown_until,
+                    "cooldown_level": next_level,
+                    "env_streak": next_streak,
+                });
+                Ok(Some((
+                    until,
+                    reason,
+                    next_level,
+                    NewHealthEvent {
+                        worker_id: worker.worker_id.clone(),
+                        at: update.now,
+                        event: "WORKER_AUTO_COOLDOWN".into(),
+                        payload_json: payload.to_string(),
+                    },
+                )))
+            })?;
+            if let Some((until, reason, level, event)) = decision {
+                updated.auto_cooldown_until = Some(until);
+                updated.auto_cooldown_reason = Some(reason);
+                updated.auto_cooldown_level = Some(level);
+                updated.health_event = Some(event);
+            }
+        }
+        self.record_worker_outcome(&updated).await
     }
 
     async fn record_worker_outcome(
@@ -611,6 +693,17 @@ impl VerifierQueueRepository for MockVerifierRepo {
         }
         self.sync_worker_profile(&req.worker_id);
         self.queue.claim_verification_job(req).await
+    }
+
+    async fn find_claimed_verification_job(
+        &self,
+        worker_id: &str,
+        claim_id: &str,
+        now: f64,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        self.queue
+            .find_claimed_verification_job(worker_id, claim_id, now)
+            .await
     }
 
     async fn heartbeat_verification_job(

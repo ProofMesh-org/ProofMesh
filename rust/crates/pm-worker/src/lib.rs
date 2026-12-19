@@ -126,6 +126,7 @@ pub struct Registration {
     shared_drafts: bool,
     ready: bool,
     retired: bool,
+    pending_claim_id: Option<String>,
     pressure: MemoryPressure,
     #[cfg(target_os = "linux")]
     hardware: hardware::Cache,
@@ -140,6 +141,7 @@ impl Registration {
             shared_drafts: false,
             ready: false,
             retired: false,
+            pending_claim_id: None,
             pressure: MemoryPressure::default(),
             #[cfg(target_os = "linux")]
             hardware: hardware::Cache::default(),
@@ -271,6 +273,9 @@ impl Registration {
         self.draft_claim()
     }
     fn draft_claim(&self) -> Result<Value, Error> {
+        self.draft_claim_with_id(&nonce()?)
+    }
+    pub(crate) fn draft_claim_with_id(&self, claim_id: &str) -> Result<Value, Error> {
         if self.retired {
             return Err(Error::Retired);
         }
@@ -278,8 +283,14 @@ impl Registration {
             return Err(Error::NotReady);
         }
         Ok(
-            json!({"worker_id":self.worker,"instance_id":self.instance,"claim_id":nonce()?,"backend":"lean","only_own":!self.shared_drafts,"wait_seconds":0,"kinds":["L1"],"classes":["SHORT"]}),
+            json!({"worker_id":self.worker,"instance_id":self.instance,"claim_id":claim_id,"backend":"lean","only_own":!self.shared_drafts,"wait_seconds":0,"kinds":["L1"],"classes":["SHORT"]}),
         )
+    }
+    pub(crate) fn pending_claim_id(&self) -> Option<&str> {
+        self.pending_claim_id.as_deref()
+    }
+    pub(crate) fn set_pending_claim_id(&mut self, claim_id: Option<String>) {
+        self.pending_claim_id = claim_id;
     }
 }
 

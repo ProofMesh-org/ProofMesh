@@ -77,6 +77,10 @@ pub enum ReadRoute {
     /// reads it, mirroring the sync-health convention; the route never
     /// mutates state.
     TaskBreaker,
+    /// #725 B-batch E1 (#826, #833): server-side closeout delivery ledger
+    /// (`/api/research/closeout/*`). Authenticated members record and review
+    /// deliveries; verifier-only sessions stay restricted to worker routes.
+    ResearchCloseout,
     Metrics,
 }
 
@@ -176,6 +180,7 @@ impl AuthContext {
                     | ReadRoute::SyncHealth
                     | ReadRoute::RefluxCongestion
                     | ReadRoute::TaskBreaker
+                    | ReadRoute::ResearchCloseout
             )
         {
             return Err(DomainError::Forbidden(

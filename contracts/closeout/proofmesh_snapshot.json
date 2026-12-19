@@ -1,0 +1,186 @@
+{
+  "snapshot_kind": "proofmesh_success_corpus",
+  "license": "ProofMesh project license (see repository LICENSE)",
+  "schema_version": 1,
+  "generator": "pm-success-miner",
+  "generator_version": "3.3.0",
+  "canonical_sha256": "46bd80d893b96c3f51bfe8859569f359a79633c24619aba8b52773833c5924cc",
+  "corpus": {
+    "files_scanned": 4350,
+    "files_indexed": 4350,
+    "files_excluded_sorry": 0,
+    "files_excluded_axiom": 0,
+    "files_unreadable": 0,
+    "bytes_scanned": 94881328,
+    "declarations": 77414,
+    "unconditional_declarations": 77188,
+    "conditional_declarations": 226,
+    "assumes_grh_declarations": 148,
+    "assumes_rh_declarations": 78,
+    "assumes_eh_declarations": 0,
+    "sources": {
+      "goldbach_conjectures": {
+        "files_scanned": 2946,
+        "files_indexed": 2946,
+        "files_excluded_sorry": 0,
+        "files_excluded_axiom": 0,
+        "files_unreadable": 0,
+        "declarations": 63751
+      },
+      "goldbach_research_support": {
+        "files_scanned": 797,
+        "files_indexed": 797,
+        "files_excluded_sorry": 0,
+        "files_excluded_axiom": 0,
+        "files_unreadable": 0,
+        "declarations": 7088
+      },
+      "toolkit": {
+        "files_scanned": 607,
+        "files_indexed": 607,
+        "files_excluded_sorry": 0,
+        "files_excluded_axiom": 0,
+        "files_unreadable": 0,
+        "declarations": 6575
+      }
+    },
+    "technique_counts": {
+      "abel_summation": 643,
+      "bilinear_dispersion": 1085,
+      "character_sum_pv": 3196,
+      "covering_system": 16,
+      "expander_spectral": 66,
+      "gcd_slice_reflection": 711,
+      "halasz_montgomery": 168,
+      "harman_buchstab": 130,
+      "heath_brown_decomp": 63,
+      "kloosterman_weil": 1484,
+      "large_sieve": 749,
+      "minor_arc_energy": 70,
+      "mobius_inversion": 203,
+      "schur_l2_duality": 984,
+      "selberg_sieve": 1187,
+      "siegel_walfisz_major_arc": 2697,
+      "smooth_numbers": 823,
+      "trilinear_dispersion": 0,
+      "vaughan_decomp": 2048,
+      "zero_density": 240
+    },
+    "proof_role_counts": {
+      "distribution_level": 3220,
+      "exponential_sum_cancellation": 4215,
+      "helper_lemma": 55185,
+      "identity_regroup": 2198,
+      "l2_energy_bound": 3192,
+      "obstruction_certificate": 547,
+      "reflected_correlation": 1797,
+      "sieve_lower_bound": 972,
+      "sieve_upper_bound": 6088
+    }
+  },
+  "assumptions": {
+    "unconditional": 77188,
+    "conditional": 226,
+    "assumes_grh": 148,
+    "assumes_rh": 78,
+    "assumes_eh": 0
+  },
+  "entries": [
+    {
+      "id": "sc-6e05108f8dfa7e7a",
+      "file_path": "Cuts/Task99e80d58f6e0903252cdff36.lean",
+      "corpus_source": "goldbach_conjectures",
+      "namespace": "OAI.LargePrimeGaps",
+      "decl_name": "vaughan_typeII_active_mean",
+      "qualified_name": "OAI.LargePrimeGaps.vaughan_typeII_active_mean",
+      "kind": "theorem",
+      "line_no": 42403,
+      "signature_excerpt": "theorem vaughan_typeII_active_mean (Q X U V k : ℕ) (hk : X+1 ≤ 2^k) : primitiveCharacterMean Q (fun _ χ=>‖arithmeticCharacterSum X ((ArithmeticFunction.moebius-...",
+      "imports": [
+        "Mathlib"
+      ],
+      "unconditional": true,
+      "assumes_grh": false,
+      "assumes_rh": false,
+      "assumes_eh": false,
+      "techniques": [
+        "vaughan_decomp",
+        "bilinear_dispersion",
+        "character_sum_pv"
+      ],
+      "proof_role": "sieve_upper_bound"
+    },
+    {
+      "id": "sc-73b22475a124648c",
+      "file_path": "Cuts/Task9b4529426eac8114ab04d19f.lean",
+      "corpus_source": "goldbach_conjectures",
+      "namespace": "OAI.LargePrimeGaps",
+      "decl_name": "vaughan_typeII_active_mean",
+      "qualified_name": "OAI.LargePrimeGaps.vaughan_typeII_active_mean",
+      "kind": "theorem",
+      "line_no": 42399,
+      "signature_excerpt": "theorem vaughan_typeII_active_mean (Q X U V k : ℕ) (hk : X+1 ≤ 2^k) : primitiveCharacterMean Q (fun _ χ=>‖arithmeticCharacterSum X ((ArithmeticFunction.moebius-...",
+      "imports": [
+        "Mathlib"
+      ],
+      "unconditional": true,
+      "assumes_grh": false,
+      "assumes_rh": false,
+      "assumes_eh": false,
+      "techniques": [
+        "vaughan_decomp",
+        "bilinear_dispersion",
+        "character_sum_pv"
+      ],
+      "proof_role": "sieve_upper_bound"
+    },
+    {
+      "id": "sc-0d50144040f3c48d",
+      "file_path": "Goldbach/RoughFifthMass.lean",
+      "corpus_source": "goldbach_conjectures",
+      "namespace": "OAI.LargePrimeGaps",
+      "decl_name": "vaughan_typeII_active_mean",
+      "qualified_name": "OAI.LargePrimeGaps.vaughan_typeII_active_mean",
+      "kind": "theorem",
+      "line_no": 42399,
+      "signature_excerpt": "theorem vaughan_typeII_active_mean (Q X U V k : ℕ) (hk : X+1 ≤ 2^k) : primitiveCharacterMean Q (fun _ χ=>‖arithmeticCharacterSum X ((ArithmeticFunction.moebius-...",
+      "imports": [
+        "Mathlib"
+      ],
+      "unconditional": true,
+      "assumes_grh": false,
+      "assumes_rh": false,
+      "assumes_eh": false,
+      "techniques": [
+        "vaughan_decomp",
+        "bilinear_dispersion",
+        "character_sum_pv"
+      ],
+      "proof_role": "sieve_upper_bound"
+    },
+    {
+      "id": "sc-4e58aa326e0d0e5e",
+      "file_path": "TwinPrimes/UnconditionalShort.lean",
+      "corpus_source": "goldbach_conjectures",
+      "namespace": "OAI.LargePrimeGaps",
+      "decl_name": "vaughan_typeII_active_mean",
+      "qualified_name": "OAI.LargePrimeGaps.vaughan_typeII_active_mean",
+      "kind": "theorem",
+      "line_no": 6180,
+      "signature_excerpt": "theorem vaughan_typeII_active_mean (Q X U V k : ℕ) (hk : X+1 ≤ 2^k) : primitiveCharacterMean Q (fun _ χ=>‖arithmeticCharacterSum X ((ArithmeticFunction.moebius-...",
+      "imports": [
+        "Mathlib"
+      ],
+      "unconditional": true,
+      "assumes_grh": false,
+      "assumes_rh": false,
+      "assumes_eh": false,
+      "techniques": [
+        "vaughan_decomp",
+        "bilinear_dispersion",
+        "character_sum_pv"
+      ],
+      "proof_role": "sieve_upper_bound"
+    }
+  ]
+}

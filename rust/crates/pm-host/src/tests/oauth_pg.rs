@@ -382,3 +382,207 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         json!({"login":null,"bound":false})
     );
 }
+
+#[tokio::test]
+async fn oauth_default_draft_verifier_and_client_error_statuses() {
+    with_schema(check_draft_verifier).await
+}
+
+async fn check_draft_verifier(mut config: HostConfig, fixture: PgPoolConfig) {
+    let pool = migrated_pool(fixture).await;
+    config.github_login = true;
+    config.routes.insert(pm_router::RouteGroup::Mcp);
+    config.github_origin = Some("https://host.test".into());
+    config.github_client_id = Some("app".into());
+    config.github_client_secret = Some("fixture".into());
+    // Default open-registration member role set (C-P0-1 regression).
+    sqlx::query(
+        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+        VALUES(1,'ada','Ada','["prover","draft_verifier"]',1)"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let c = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let url = spawn(
+        crate::wiring::build_with_github(
+            &config,
+            #[cfg(unix)]
+            None,
+            Some(std::sync::Arc::new(Github)),
+        )
+        .await
+        .unwrap()
+        .router,
+    )
+    .await;
+    let reg = c
+        .post(format!("{url}/oauth/register"))
+        .header("content-type", "application/json")
+        .body(json!({"redirect_uris":[CALLBACK]}).to_string())
+        .send()
+        .await
+        .unwrap();
+    let id = body(reg, 201).await["client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let auth = format!("{url}/oauth/authorize");
+    let params = format!(
+        "client_id={id}&redirect_uri={CALLBACK}&code_challenge={CHALLENGE}\
+        &code_challenge_method=S256&state=ok&scope=mcp"
+    );
+    let get = format!("{auth}?response_type=code&{params}");
+    let login = c.get(&get).send().await.unwrap();
+    assert_eq!(login.status(), 302);
+    let cookie = login_web(
+        &c,
+        &url,
+        login.headers()["location"].to_str().unwrap(),
+        &get,
+    )
+    .await;
+
+    let r = c.get(&get).header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let html = r.text().await.unwrap();
+    assert!(html.contains(r#"value="prover""#));
+    assert!(html.contains(r#"value="draft_verifier""#));
+    assert!(!html.contains(r#"value="trusted_verifier""#));
+    let csrf = html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    // Escalation to trusted_verifier must stay blocked with 403.
+    let bad = c
+        .post(&auth)
+        .header("cookie", &cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("{params}&role=trusted_verifier&csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(bad, 403).await["error"], "invalid_role");
+
+    // Default checked submission (prover + draft_verifier) must redirect (302), not 503.
+    let ok = c
+        .post(&auth)
+        .header("cookie", &cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "{params}&role=draft_verifier&role=prover&csrf={csrf}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 302);
+    let loc = Url::parse(ok.headers()["location"].to_str().unwrap()).unwrap();
+    let code = loc
+        .query_pairs()
+        .find_map(|(k, v)| (k == "code").then(|| v.into_owned()))
+        .unwrap();
+    let pair = body(
+        post(
+            &c,
+            &url,
+            "token",
+            format!(
+                "grant_type=authorization_code&client_id={id}&code={code}\
+                &redirect_uri={CALLBACK}&code_verifier={VERIFIER}"
+            ),
+        )
+        .await,
+        200,
+    )
+    .await;
+    tools(&c, &url, &pair, 200).await;
+    let listed = body(
+        c.get(format!("{url}/api/me/oauth-tokens"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(
+        listed["tokens"][0]["roles"],
+        json!(["draft_verifier", "prover"])
+    );
+
+    // scope=trusted_verifier offers no eligible role; scope=verifier maps to draft_verifier.
+    let no_role = c
+        .get(format!(
+            "{auth}?response_type=code&client_id={id}&redirect_uri={CALLBACK}\
+            &code_challenge={CHALLENGE}&code_challenge_method=S256&scope=trusted_verifier"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(no_role, 403).await["error"], "no_eligible_role");
+
+    let v_params = format!(
+        "client_id={id}&redirect_uri={CALLBACK}&code_challenge={CHALLENGE}\
+        &code_challenge_method=S256&scope=verifier"
+    );
+    let v_html = c
+        .get(format!("{auth}?response_type=code&{v_params}"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(v_html.contains(r#"value="draft_verifier""#));
+    let v_csrf = v_html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let v_ok = c
+        .post(&auth)
+        .header("cookie", &cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("{v_params}&role=draft_verifier&csrf={v_csrf}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_ok.status(), 302);
+
+    // Removing the registered client before POST must surface 400 (not 503).
+    sqlx::query("DELETE FROM oauth_tokens WHERE client_id = $1")
+        .bind(&id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM oauth_authorization_codes WHERE client_id = $1")
+        .bind(&id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM oauth_clients WHERE client_id = $1")
+        .bind(&id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let missing_client = c
+        .post(&auth)
+        .header("cookie", &cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("{params}&role=prover&csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(missing_client, 400).await["error"], "invalid_request");
+}

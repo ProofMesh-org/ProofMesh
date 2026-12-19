@@ -59,7 +59,11 @@ impl CompletionJournal {
             CREATE TABLE IF NOT EXISTS worker_completions_v1 (
                 scope TEXT NOT NULL, job TEXT NOT NULL, epoch INTEGER NOT NULL CHECK(epoch>0),
                 report TEXT NOT NULL, confirmed INTEGER NOT NULL CHECK(confirmed IN (0,1)),
-                PRIMARY KEY(scope,job,epoch)) WITHOUT ROWID;",
+                PRIMARY KEY(scope,job,epoch)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS worker_pending_claims_v1 (
+                scope TEXT PRIMARY KEY,
+                claim_id TEXT NOT NULL CHECK(length(claim_id) > 0 AND length(claim_id) <= 128)
+            ) WITHOUT ROWID;",
         )
         .map_err(|_| Error::Journal)?;
         Ok(Self { db: Mutex::new(db) })
@@ -172,6 +176,55 @@ impl CompletionJournal {
         }
         Ok(())
     }
+    pub(crate) fn release(&self, ticket: Ticket) -> Result<(), Error> {
+        let db = self.db.lock().map_err(|_| Error::Journal)?;
+        db.execute(
+            "DELETE FROM worker_completions_v1
+             WHERE scope=?1 AND job=?2 AND epoch=?3 AND report=?4 AND confirmed=0",
+            params![
+                ticket.key.scope,
+                ticket.key.job,
+                ticket.key.epoch,
+                ticket.report
+            ],
+        )
+        .map_err(|_| Error::Journal)?;
+        Ok(())
+    }
+    pub(crate) fn pending_claim(&self, host: &str, worker: &str) -> Result<Option<String>, Error> {
+        let db = self.db.lock().map_err(|_| Error::Journal)?;
+        db.query_row(
+            "SELECT claim_id FROM worker_pending_claims_v1 WHERE scope=?1",
+            params![scope(host, worker)],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| Error::Journal)
+    }
+    pub(crate) fn save_pending_claim(
+        &self,
+        host: &str,
+        worker: &str,
+        claim_id: &str,
+    ) -> Result<(), Error> {
+        let db = self.db.lock().map_err(|_| Error::Journal)?;
+        db.execute(
+            "INSERT INTO worker_pending_claims_v1(scope, claim_id) VALUES (?1, ?2)
+             ON CONFLICT(scope) DO UPDATE SET claim_id=excluded.claim_id",
+            params![scope(host, worker), claim_id],
+        )
+        .map_err(|_| Error::Journal)?;
+        Ok(())
+    }
+    pub(crate) fn clear_pending_claim(&self, host: &str, worker: &str) -> Result<(), Error> {
+        let db = self.db.lock().map_err(|_| Error::Journal)?;
+        db.execute(
+            "DELETE FROM worker_pending_claims_v1 WHERE scope=?1",
+            params![scope(host, worker)],
+        )
+        .map_err(|_| Error::Journal)?;
+        Ok(())
+    }
 }
 pub(crate) struct Ticket {
     key: Key,
@@ -181,4 +234,39 @@ pub(crate) enum Reservation {
     New(Ticket),
     Confirmed,
     Unconfirmed,
+}
+
+#[test]
+fn rejected_completion_releases_only_its_pending_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let journal = CompletionJournal::open(&path).unwrap();
+    let reserve = |epoch| {
+        journal
+            .reserve("fixture", "worker", "job", epoch, &Value::Null)
+            .unwrap()
+    };
+    let Reservation::New(first) = reserve(1) else {
+        panic!()
+    };
+    let Reservation::New(second) = reserve(2) else {
+        panic!()
+    };
+    journal.confirm(first).unwrap();
+    assert!(matches!(reserve(2), Reservation::Unconfirmed));
+    journal.release(second).unwrap();
+    drop(journal);
+    let reopened = CompletionJournal::open(&path).unwrap();
+    assert!(matches!(
+        reopened
+            .reserve("fixture", "worker", "job", 1, &Value::Null)
+            .unwrap(),
+        Reservation::Confirmed
+    ));
+    assert!(matches!(
+        reopened
+            .reserve("fixture", "worker", "job", 2, &Value::Null)
+            .unwrap(),
+        Reservation::New(_)
+    ));
 }

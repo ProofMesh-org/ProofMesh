@@ -151,6 +151,9 @@ fn forbidden(path: &str, line: &str) -> bool {
                 r#"let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());"#
                     | r#"let python = env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());"#
             ) | (
+                "rust/tools/pm-tools/src/exploration_drill.rs",
+                r#"let python = env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());"#
+            ) | (
                 "rust/tools/pm-tools/src/bin/check-verifier-image.rs",
                 r##"r#"ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]"#,"##
                     | r#""python3 -I /opt/proofmesh/worker.pyz --version","#

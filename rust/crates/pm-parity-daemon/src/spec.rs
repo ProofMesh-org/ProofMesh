@@ -336,6 +336,16 @@ impl CampaignSpec {
                         task.task_id, subtask.subtask_id
                     ));
                 }
+                // Result files share the task directory with these daemon artifacts.
+                if ["barrier", "evidence", "task_summary"]
+                    .iter()
+                    .any(|stem| subtask.subtask_id.eq_ignore_ascii_case(stem))
+                {
+                    return Err(format!(
+                        "task '{}': subtask_id '{}' is reserved for a task artifact",
+                        task.task_id, subtask.subtask_id
+                    ));
+                }
                 if !subtask_ids.insert(subtask.subtask_id.clone()) {
                     return Err(format!(
                         "task '{}': duplicate subtask_id '{}'",

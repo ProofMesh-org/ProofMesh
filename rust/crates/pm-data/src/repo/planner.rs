@@ -334,23 +334,69 @@ impl PlannerWriteRepository for PgRepositories {
             .begin_read_write()
             .await
             .map_err(DataError::into_domain)?;
-        let node = sqlx::query(
-            "SELECT n.task_id,n.status,n.version,n.replan_count,n.parent_node_id,
-                    t.owner_planner,t.co_planners
-             FROM nodes n JOIN tasks t ON t.task_id=n.task_id
-             WHERE n.node_id=$1 FOR UPDATE",
+        // Collect and lock target + all descendants in strictly ascending node_id
+        // order BEFORE locking the task row (preserving the global nodes -> tasks
+        // lock hierarchy and preventing AB-BA deadlocks).
+        let subtree_ids: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE descendants AS (
+                 SELECT node_id FROM nodes WHERE node_id = $1
+                 UNION
+                 SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id = d.node_id
+             )
+             SELECT node_id FROM nodes
+             WHERE node_id IN (SELECT node_id FROM descendants)
+             ORDER BY node_id ASC
+             FOR UPDATE",
+        )
+        .bind(node_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        // A concurrent decomposition could have committed while we waited for
+        // the parent. Abort instead of extending the lock set out of order.
+        let grew: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_node_id = ANY($1) AND NOT (node_id = ANY($1)))")
+            .bind(&subtree_ids).fetch_one(&mut *tx).await.map_err(map_sqlx)?;
+        if subtree_ids.is_empty() {
+            return Err(DomainError::NotFound(node_id.into()));
+        }
+        if grew || !subtree_ids.iter().any(|id| id == node_id) {
+            return Err(DomainError::Conflict(
+                "replan subtree changed or missing".into(),
+            ));
+        }
+        let target = sqlx::query(
+            "SELECT task_id, status, version, replan_count, parent_node_id
+             FROM nodes
+             WHERE node_id = $1",
         )
         .bind(node_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?
         .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
-        let owner: Option<String> = node.try_get("owner_planner").map_err(map_sqlx)?;
-        let co_raw: String = node.try_get("co_planners").map_err(map_sqlx)?;
+        let task_id: String = target.try_get("task_id").map_err(map_sqlx)?;
+        let status: String = target.try_get("status").map_err(map_sqlx)?;
+        let version: i32 = target.try_get("version").map_err(map_sqlx)?;
+        let replan_count: i32 = target.try_get("replan_count").map_err(map_sqlx)?;
+        let parent: Option<String> = target.try_get("parent_node_id").map_err(map_sqlx)?;
+
+        let descendant_ids: Vec<String> = subtree_ids
+            .iter()
+            .filter(|id| id.as_str() != node_id)
+            .cloned()
+            .collect();
+
+        let task_row = sqlx::query(
+            "SELECT owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR NO KEY UPDATE",
+        )
+        .bind(&task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| DomainError::NotFound(task_id.clone()))?;
+        let owner: Option<String> = task_row.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_raw: String = task_row.try_get("co_planners").map_err(map_sqlx)?;
         check_can_manage_task(actor, owner.as_deref(), &decode_str_list(&co_raw)?, false)?;
-        let status: String = node.try_get("status").map_err(map_sqlx)?;
-        let version: i32 = node.try_get("version").map_err(map_sqlx)?;
-        let replan_count: i32 = node.try_get("replan_count").map_err(map_sqlx)?;
         if status == "PRUNED" {
             return Err(DomainError::Conflict("cannot replan a pruned node".into()));
         }
@@ -366,7 +412,6 @@ impl PlannerWriteRepository for PgRepositories {
             ));
         }
         if args.get("new_statement").is_some_and(|v| !v.is_null()) {
-            let parent: Option<String> = node.try_get("parent_node_id").map_err(map_sqlx)?;
             if parent.is_none() {
                 return Err(DomainError::BadRequest(
                     "the root statement is frozen and cannot be changed".into(),
@@ -376,20 +421,38 @@ impl PlannerWriteRepository for PgRepositories {
                 "native statement changes require upstream Lean revalidation".into(),
             ));
         }
-        let task_id: String = node.try_get("task_id").map_err(map_sqlx)?;
+
+        // Close any active contribution sessions on the target node and all pruned descendants.
         sqlx::query(
-            "WITH RECURSIVE descendants AS (
-                 SELECT node_id FROM nodes WHERE parent_node_id=$1
-                 UNION ALL
-                 SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id=d.node_id
-             )
-             UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
-             WHERE node_id IN (SELECT node_id FROM descendants) AND status <> 'PRUNED'",
+            "UPDATE contribution_sessions
+             SET outcome = 'FORCE_RELEASED', ended_at = $1,
+                 active_seconds = GREATEST(0.0, last_activity_at - started_at)
+             WHERE node_id = ANY($2) AND outcome = 'ACTIVE'",
         )
-        .bind(node_id)
+        .bind(now)
+        .bind(&subtree_ids)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+
+        // Remove outgoing shared-child edges so the replanned node does not stay
+        // permanently blocked by HAS_ACTIVE_CHILD.
+        sqlx::query("DELETE FROM node_edges WHERE parent_id = ANY($1)")
+            .bind(&subtree_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+
+        if !descendant_ids.is_empty() {
+            sqlx::query(
+                "UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
+                 WHERE node_id = ANY($1) AND status <> 'PRUNED'",
+            )
+            .bind(&descendant_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
         let updated = sqlx::query(
             "UPDATE nodes SET version=version+1,replan_count=replan_count+1,status='OPEN',
                     claimed_by=NULL,lease_expires_at=NULL,glue_proof=NULL,glue_helpers='',
@@ -457,12 +520,14 @@ impl PlannerWriteRepository for PgRepositories {
             .begin_read_write()
             .await
             .map_err(DataError::into_domain)?;
-        let node = sqlx::query("SELECT n.task_id,n.version,n.status,t.owner_planner,t.co_planners FROM nodes n JOIN tasks t ON t.task_id=n.task_id WHERE n.node_id=$1 FOR UPDATE")
-            .bind(node_id).fetch_optional(&mut *tx).await.map_err(map_sqlx)?
-            .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
-        let owner: Option<String> = node.try_get("owner_planner").map_err(map_sqlx)?;
-        let co_raw: String = node.try_get("co_planners").map_err(map_sqlx)?;
-        check_can_manage_task(actor, owner.as_deref(), &decode_str_list(&co_raw)?, false)?;
+        let node =
+            sqlx::query("SELECT task_id,version,status FROM nodes WHERE node_id=$1 FOR UPDATE")
+                .bind(node_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?
+                .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
+        authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&node)).await?;
         let version: i32 = node.try_get("version").map_err(map_sqlx)?;
         let status: String = node.try_get("status").map_err(map_sqlx)?;
         let raw: String = sqlx::query_scalar("SELECT count_counterexample FROM negative_cache WHERE id=$1 AND node_id=$2 AND version=$3 AND count_counterexample IS NOT NULL FOR UPDATE")
@@ -475,24 +540,40 @@ impl PlannerWriteRepository for PgRepositories {
         } else {
             "DISMISSED"
         };
-        let prior = evidence
-            .get("disposition")
-            .and_then(|v| v.as_str())
-            .unwrap_or("PENDING");
-        if prior != "PENDING" && prior != disposition {
-            return Err(DomainError::Conflict(
-                "counterexample was already reviewed".into(),
-            ));
-        }
-        if prior == "PENDING" && decision == "confirm" {
+        let was_pending = {
+            let prior = evidence
+                .get("disposition")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PENDING");
+            if prior != "PENDING" && prior != disposition {
+                return Err(DomainError::Conflict(
+                    "counterexample was already reviewed".into(),
+                ));
+            }
+            prior == "PENDING"
+        };
+        if was_pending && decision == "confirm" {
             if !matches!(status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN") {
                 return Err(DomainError::Conflict(
                     "confirmation requires an unresolved leaf".into(),
                 ));
             }
+            if status == "LEASED" {
+                sqlx::query(
+                    "UPDATE contribution_sessions
+                     SET outcome = 'FORCE_RELEASED', ended_at = $1,
+                         active_seconds = GREATEST(0.0, last_activity_at - started_at)
+                     WHERE node_id = $2 AND outcome = 'ACTIVE'",
+                )
+                .bind(now)
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+            }
             sqlx::query("UPDATE nodes SET status='NEEDS_REPLAN',claimed_by=NULL,lease_expires_at=NULL WHERE node_id=$1").bind(node_id).execute(&mut *tx).await.map_err(map_sqlx)?;
         }
-        if prior == "PENDING" {
+        if was_pending {
             evidence["disposition"] = serde_json::json!(disposition);
             evidence["review_note"] = serde_json::json!(note);
             evidence["reviewed_by"] = serde_json::json!(reviewer);
@@ -505,8 +586,13 @@ impl PlannerWriteRepository for PgRepositories {
                 .map_err(map_sqlx)?;
         }
         tx.commit().await.map_err(map_sqlx)?;
+        let resulting_status = if was_pending && decision == "confirm" {
+            "NEEDS_REPLAN"
+        } else {
+            status.as_str()
+        };
         Ok(
-            serde_json::json!({"node_id":node_id,"version":version,"failure_id":failure_id,"disposition":disposition,"status":if decision == "confirm" {"NEEDS_REPLAN"} else {status.as_str()}}),
+            serde_json::json!({"node_id":node_id,"version":version,"failure_id":failure_id,"disposition":disposition,"status":resulting_status}),
         )
     }
 

@@ -55,6 +55,8 @@ pub struct MockPlannerState {
     pub nodes: BTreeMap<String, MockPlannerNodeRow>,
     pub proposals: BTreeMap<String, MockReplanProposalRow>,
     pub dispatch_events: Vec<MockDispatchEvent>,
+    /// `CreateTaskDbParams` handed to `create_root_task`, in call order.
+    pub created_tasks: Vec<CreateTaskDbParams>,
 }
 
 #[derive(Clone, Default)]
@@ -286,6 +288,7 @@ impl PlannerWriteRepository for MockPlannerRepo {
             dispatch_enabled: params.dispatch_enabled,
         };
         state.tasks.insert(params.task_id.clone(), meta.clone());
+        state.created_tasks.push(params.clone());
         state.nodes.insert(
             params.root_node_id.clone(),
             MockPlannerNodeRow {

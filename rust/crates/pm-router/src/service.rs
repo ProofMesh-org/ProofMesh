@@ -175,6 +175,63 @@ pub trait ReadService: Send + Sync {
         ))
     }
 
+    /// #725 B-batch E1 (#826, #833): record one server-side closeout delivery.
+    async fn research_closeout_record_delivery(
+        &self,
+        _auth: &AuthContext,
+        _input: &pm_domain::research_closeout::CloseoutDeliverySubmission,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "research closeout service is not wired".into(),
+        ))
+    }
+
+    /// #826 E1: list closeout deliveries for a task (member scope for
+    /// non-privileged roles), with keyset pagination.
+    async fn research_closeout_list_deliveries(
+        &self,
+        _auth: &AuthContext,
+        _query: &pm_domain::research_closeout::CloseoutDeliveryListQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "research closeout service is not wired".into(),
+        ))
+    }
+
+    /// #826 E1: advisory duplicate-delivery blocker check for a fingerprint.
+    async fn research_closeout_delivery_blocker(
+        &self,
+        _auth: &AuthContext,
+        _query: &pm_domain::research_closeout::CloseoutDeliveryBlockerQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "research closeout service is not wired".into(),
+        ))
+    }
+
+    /// #826 E1: authorized review / repair / dispute / retract a delivery.
+    async fn research_closeout_decide_delivery(
+        &self,
+        _auth: &AuthContext,
+        _input: &pm_domain::research_closeout::CloseoutDeliveryDecision,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "research closeout service is not wired".into(),
+        ))
+    }
+
+    /// #725 B-batch E1 (#826, #833 §2.7): handle to the closeout service for
+    /// extended E1-B routes.
+    fn research_closeout_service(
+        &self,
+    ) -> Result<&pm_service::research_closeout::ResearchCloseoutService, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "research closeout service is not wired".into(),
+        ))
+    }
+
     /// Goldbach sync health snapshot for `GET /api/goldbach/sync-health`
     /// (#726). Read-only: the discovery loop writes the snapshot, this only
     /// reads it back with rolling-window local counters.

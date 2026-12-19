@@ -72,7 +72,7 @@ pub const PROBES: &[Probe] = &[
 /// One Host's observed response for one route request.
 #[derive(Debug)]
 pub struct View {
-    /// False when the request never reached the Host.
+    /// False when sending the request or reading the response body failed.
     pub reachable: bool,
     /// Transport failure text when [`View::reachable`] is false.
     pub unreachable_reason: Option<String>,
@@ -90,7 +90,7 @@ pub struct View {
 }
 
 impl View {
-    /// Marker for a request that never reached the Host.
+    /// Marker for a transport failure, including a failed body read.
     pub fn unreachable(reason: impl Into<String>) -> Self {
         Self {
             reachable: false,
@@ -400,6 +400,15 @@ mod tests {
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].kind, DiffKind::Unreachable);
         assert!(diffs[0].detail.contains("connection refused"));
+    }
+
+    #[test]
+    fn two_failed_body_reads_break_parity() {
+        let py = View::unreachable("body read failed");
+        let rs = View::unreachable("body read failed");
+        let diffs = compare_views(&py, &rs);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].kind, DiffKind::Unreachable);
     }
 
     #[test]

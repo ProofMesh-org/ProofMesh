@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "description": "Cross-module fixture: E4 closeout_retrieval::batch::Index snapshot shape projected into E3 change events. Fingerprints and revisions are synthetic fixture values, not actual hashes.",
+  "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+  "previous_symbols": [
+    "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity",
+    "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"
+  ],
+  "updated_symbols": [
+    "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity",
+    "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum_v2"
+  ],
+  "previous_snapshot": {
+    "schema_version": 1,
+    "sources": {
+      "toolkit": {
+        "revision": "fixture-rev-1",
+        "state": "complete",
+        "sample": false,
+        "entries": {
+          "unchangedkit": {
+            "fingerprint": "fp-unchanged",
+            "provenance": {
+              "id": "UnchangedKit"
+            }
+          },
+          "vaughanheathbrownkitcore": {
+            "fingerprint": "fp-vaughan-v1",
+            "provenance": {
+              "id": "VaughanHeathBrownKitCore"
+            }
+          }
+        }
+      }
+    },
+    "contents": {
+      "fp-unchanged": {
+        "kind": "kit",
+        "import": "GoldbachCircleToolkit.UnchangedKit",
+        "applicable_shift_regimes": ["all_finite"],
+        "symbols": ["GoldbachCircleToolkit.UnchangedKit.unchanged"]
+      },
+      "fp-vaughan-v1": {
+        "kind": "kit",
+        "import": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+        "applicable_shift_regimes": ["all_finite"],
+        "symbols": [
+          "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity",
+          "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"
+        ]
+      }
+    },
+    "material_class": "research_reference",
+    "direct_import": false
+  },
+  "updated_snapshot": {
+    "schema_version": 1,
+    "sources": {
+      "toolkit": {
+        "revision": "fixture-rev-2",
+        "state": "complete",
+        "sample": false,
+        "entries": {
+          "unchangedkit": {
+            "fingerprint": "fp-unchanged",
+            "provenance": {
+              "id": "UnchangedKit"
+            }
+          },
+          "vaughanheathbrownkitcore": {
+            "fingerprint": "fp-vaughan-v2",
+            "provenance": {
+              "id": "VaughanHeathBrownKitCore"
+            }
+          }
+        }
+      }
+    },
+    "contents": {
+      "fp-unchanged": {
+        "kind": "kit",
+        "import": "GoldbachCircleToolkit.UnchangedKit",
+        "applicable_shift_regimes": ["all_finite"],
+        "symbols": ["GoldbachCircleToolkit.UnchangedKit.unchanged"]
+      },
+      "fp-vaughan-v2": {
+        "kind": "kit",
+        "import": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+        "applicable_shift_regimes": ["all_finite"],
+        "symbols": [
+          "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity",
+          "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum_v2"
+        ]
+      }
+    },
+    "material_class": "research_reference",
+    "direct_import": false
+  },
+  "retracted_snapshot": {
+    "schema_version": 1,
+    "sources": {
+      "toolkit": {
+        "revision": "fixture-rev-3",
+        "state": "complete",
+        "sample": false,
+        "entries": {
+          "unchangedkit": {
+            "fingerprint": "fp-unchanged",
+            "provenance": {
+              "id": "UnchangedKit"
+            }
+          }
+        }
+      }
+    },
+    "contents": {
+      "fp-unchanged": {
+        "kind": "kit",
+        "import": "GoldbachCircleToolkit.UnchangedKit",
+        "applicable_shift_regimes": ["all_finite"],
+        "symbols": ["GoldbachCircleToolkit.UnchangedKit.unchanged"]
+      }
+    },
+    "material_class": "research_reference",
+    "direct_import": false
+  },
+  "routes": [
+    {
+      "project_id": "project-a",
+      "task_id": "task-a",
+      "target_version": 7,
+      "route_id": "route-shared",
+      "entry_id": "VaughanHeathBrownKitCore",
+      "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "revision": "fixture-rev-1",
+      "scopes": ["all_finite"],
+      "declarations": ["GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"],
+      "evidence_ref": "route-evidence:project-a"
+    },
+    {
+      "project_id": "project-b",
+      "task_id": "task-b",
+      "target_version": 9,
+      "route_id": "route-shared",
+      "entry_id": "VaughanHeathBrownKitCore",
+      "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "revision": "fixture-rev-1",
+      "scopes": ["all_finite"],
+      "declarations": ["GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"],
+      "evidence_ref": "route-evidence:project-b"
+    },
+    {
+      "project_id": "project-a",
+      "task_id": "task-a",
+      "target_version": 8,
+      "route_id": "route-identity",
+      "entry_id": "VaughanHeathBrownKitCore",
+      "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "revision": "fixture-rev-1",
+      "scopes": ["all_finite"],
+      "declarations": ["GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity"],
+      "evidence_ref": "route-evidence:identity"
+    },
+    {
+      "project_id": "project-a",
+      "task_id": "task-a",
+      "target_version": 7,
+      "route_id": "route-older-revision",
+      "entry_id": "VaughanHeathBrownKitCore",
+      "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "revision": "fixture-rev-0",
+      "scopes": ["all_finite"],
+      "declarations": ["GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"],
+      "evidence_ref": "route-evidence:old-revision"
+    },
+    {
+      "project_id": "project-a",
+      "task_id": "task-a",
+      "target_version": 7,
+      "route_id": "route-wrong-scope",
+      "entry_id": "VaughanHeathBrownKitCore",
+      "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "revision": "fixture-rev-1",
+      "scopes": ["fixed_shift"],
+      "declarations": ["GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"],
+      "evidence_ref": "route-evidence:wrong-scope"
+    }
+  ],
+  "routes_for_retract": [
+    {
+      "project_id": "project-c",
+      "task_id": "task-c",
+      "target_version": 12,
+      "route_id": "route-retract",
+      "entry_id": "VaughanHeathBrownKitCore",
+      "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "revision": "fixture-rev-2",
+      "scopes": ["all_finite"],
+      "declarations": ["GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity"],
+      "evidence_ref": "route-evidence:retract"
+    },
+    {
+      "project_id": "project-c",
+      "task_id": "task-c",
+      "target_version": 12,
+      "route_id": "route-not-retracted-version",
+      "entry_id": "VaughanHeathBrownKitCore",
+      "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+      "revision": "fixture-rev-1",
+      "scopes": ["all_finite"],
+      "declarations": ["GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity"],
+      "evidence_ref": "route-evidence:retract-old-version"
+    }
+  ]
+}

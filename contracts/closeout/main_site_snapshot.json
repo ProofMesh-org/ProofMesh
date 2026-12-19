@@ -1,0 +1,60 @@
+{
+  "snapshot_kind": "main_site_goldbach_frontier_ledger",
+  "license": "source repository license (goldbach-frontier); see upstream LICENSE",
+  "source_repo": "2batsloverandomartifactromps-dotcom/goldbach-frontier",
+  "pinned_commit": "0a60c0de104087cd91536a95aa969d9b747a2ae6",
+  "pinned_path": "ledger/LEDGER-FAILED-ROUTES.md",
+  "original_entry_count": 351,
+  "entries": [
+    {
+      "id": "F-EXP-119",
+      "name": "Fixing a local effect or equality on a sparse support as a parity theorem",
+      "track": "exponent",
+      "status": "BARRIER",
+      "tags": [
+        "reflection",
+        "graph",
+        "local law"
+      ],
+      "keywords": "053 077080 097 104 2 34 6 a after alone among an analogy and are as average averages bound cancellation characters class-group connectivity constant cross crt diagonal-only discriminant does effect equality error establish exceptional f-exp-007 fixed-field fixing for give graph independent information integer isolated its law laws length local loses lower main-term model norm not numerical of omits on or pair parity permits polynomial-prime primes products proved q02 q05 q06 quadratic referee reflected reflection restricting rf3 same-parity scope see shift shifted shifts short signed sparse spectrum summand supplies support tags targets term the theorem to tri1 with"
+    },
+    {
+      "id": "F-EXP-136",
+      "name": "Identifying W3's moment adversary with a proper Liouville colouring",
+      "track": "exponent",
+      "status": "FALSE",
+      "tags": [
+        "W3",
+        "joint dual",
+        "colouring",
+        "parity"
+      ],
+      "keywords": "10 1didj 3 a a1 adversary against and arithmetic at colouring compositecomposite constrain count density different dual edge equal every exact explicit feasible genuine gives gr1 graph identifying in including joint liouville mass measure mesh moment objects on opposite optimum pair parities parity partner positive price prime-pair proper proved q referee requires rescaling rough s scalar strict tags the type type-pair w3 whole with zero"
+    },
+    {
+      "id": "F-SN-010",
+      "name": "Reflected Mobius or Liouville and Theorem R",
+      "track": "single-n",
+      "status": "BARRIER",
+      "tags": [
+        "Theorem R",
+        "Chen cap",
+        "ChowlaGoldbach"
+      ],
+      "keywords": "1 12 2 3 6 a all also and at bound bounds briefing by cap caps chen chowlagoldbach constant contributions core dilution do evaluate first for full gives integer inverse items its k liouville log low- lower methods missing mobius n needs not np on one or pair-free pan port price proof proved r reflected reflected-prime right s saving shared sign signs small-k summed tags term the their them theorem this trace treating trivially two typical walk with yields"
+    },
+    {
+      "id": "F-SN-075",
+      "name": "Unrestricted odd Liouville sign as a prime witness",
+      "track": "single-n",
+      "status": "FALSE",
+      "tags": [
+        "27",
+        "Liouville sign",
+        "Chen",
+        "candidate set"
+      ],
+      "keywords": "1 27 32 5 a actually already and as at below bias both bound candidate chen classes complement composite composites count even-parity excluding from gap goldbach goldbach-fixed-target-attacks has identical identity in inference is liouville md mean n needs negative np odd on one or p pair parity population prime primes proved same semiprime separating set sides sign specified strictly sufficient support tags target the this under unrestricted weights what window with witness would yields"
+    }
+  ]
+}

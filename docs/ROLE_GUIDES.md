@@ -106,7 +106,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var P
 
 【第 2 步：Planner 全流程操作（通过 proofmesh MCP 工具完成）】
 拆题前调用 get_decomposition_guide，核对数学路线、边界反例、Lean 核验和难度路由。
-1. 建题与可控拆分：调用 create_task 冻结原题。你可以在 shared_prelude 写共用定义和引理（位于 ProofMesh.Shared），并用 child_specs 拆成 1–8 个带全新唯一 node_id 的闭合子引理（支持 depends_on 声明前后依赖）以及经 Lean 严格校验的 glue_proof。
+1. 建题与可控拆分：调用 create_task 冻结原题。shared_prelude、child_specs 与 glue_proof 需要能通过任务验证后端校验的上游；Rust Host 会对非空 shared_prelude 直接返回 400。
 2. 归属与策略：建题后你自动成为 owner_planner（与其他 Planner 隔离）。用 set_node_guidance 为各节点写权威数学思路；需要时用 update_task_policy 添加 co_planners、调整 priority、tags 或暂停/恢复派发。受邀 Planner 的建题与调优上限默认均为 80（`PROOFMESH_PLANNER_PRIORITY_CAP` 未随 `pm-host` 保留，当前代码中没有对应配置项）；Admin 可设 1–100。
 查看任务概览的 recent_notes 或调用 list_notes，跟进 Prover 的 blocker 和 question。用 post_note(kind="planner_broadcast") 向任务内所有 Prover 发布权威澄清。
 重拆前可按节点、版本、类别或精确指纹调用 list_failure_history；历史记录仅为参考，不参与当前版本失败计数。
@@ -147,10 +147,10 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 
 当一条路线卡在某个解析障碍（例如大位移反射奇偶、短移位次弧联合峰值、Harman 双线性/三线性筛常数）时，可先用只读工具 `search_success_cases` 在成功证明语料（`pm-success-miner` 索引的 4,350+ `theorem`/`lemma` 案例）中查找可迁移的技法先例。该工具属于 `PROVER_TOOLS`，Prover / Planner / Admin 均可见可调用，Researcher 复用 Prover 权限因此同样可用，实例凭据也可调用；受限研究会话与移交会话不暴露。它不写任务、租约、失败记录或工具包，也不访问网络。
 
-- 典型调用：`search_success_cases(query="vaughan bilinear", techniques=["vaughan_decomp", "large_sieve"], exclude_grh=true, target_profile="strong_goldbach_reflected_parity", limit=10, offset=0)`。
+- 典型调用：`search_success_cases(query="vaughan bilinear", techniques=["vaughan_decomp", "large_sieve"], exclude_grh=false, target_profile="strong_goldbach_reflected_parity", limit=10, offset=0)`（如需 GRH-free 视角可显式传 `exclude_grh=true`）。
 - 参数：`query`（可选关键词，全部词都须命中声明名、限定名、命名空间、文件路径、签名摘录、技法、角色或 imports）；`techniques`（可选技法数组，须同时具备全部列出技法）；`exclude_grh`（默认 `false`；设为 `true` 时**只返回无条件案例**，`assumes_grh`/`assumes_rh`/`assumes_eh` 必为 `false`，凡签名中出现 GRH/RH/EH 的案例一律排除）；`proof_role`（9 类角色之一）；`target_profile`（`strong_goldbach_reflected_parity` / `blue_linnik_short_shift_minor_arc` / `harman_bilinear_sieve_improvement`，给出后只保留命中画像技法的案例并按画像分数排序）；`limit`（默认 10，上限 50）；`offset`。
 - 返回内容包括 `index_source`（`builtin_fixture` 或 `env:PM_SUCCESS_CORPUS_INDEX`）、`index_sha256`、`corpus` / `assumptions` 统计、`filters` 回显、`total_matches` / `returned` / `next_offset`，以及 `cases`：每条含相对 `file_path`、`corpus_source`、`namespace`、`qualified_name`、`decl_name`、`line_no`、`signature_excerpt`、`imports`、`unconditional` 与三个假设标记、`techniques`、`proof_role`、`rank`、`score`、`matched_techniques`、`matched_query_terms`。`score` 只是排序启发式（技法覆盖 × 无条件兼容性 × 跨题共现显著度），不是证明质量或真值分。
-- 使用红线：返回的案例只是**技法迁移线索**，不是证明权威、不是可导入模块、更不是 Lean 公理；不能把案例中的结论直接当作本题前提，必须回到目标题中在 Lean 内核下重新形式化与验证。无 GRH 目标请始终传 `exclude_grh=true`，并注意 `exclude_grh=false` 时条件案例的 `unconditional_compatibility` 低于无条件案例。内置精选夹具只在未配置 `PM_SUCCESS_CORPUS_INDEX` 时提供小样本演示（响应的 `using_builtin_fixture=true` 与 `hint` 会明确提示）；Host 管理员可离线运行 `pm-success-miner index` 生成全量索引并通过 `PM_SUCCESS_CORPUS_INDEX` 加载。离线挖掘（迁移缺口 `reusable_components` / `missing_bridge_lemmas` / `R0`-`R1`-`R2` 与特攻工具提案表）用 `pm-success-miner mine`，详见 [research/SUCCESS_CASE_MINER.md](research/SUCCESS_CASE_MINER.md)。
+- 使用红线：返回的案例只是**技法迁移线索**，不是证明权威、不是可导入模块、更不是 Lean 公理；不能把案例中的结论直接当作本题前提，必须回到目标题中在 Lean 内核下重新形式化与验证。**RH/GRH 已在 Goldbach 主干完成 Lean 证明**（`Main` / `New.grh`、`ResearchSupport.GRH`），因此 `assumes_grh` / `assumes_rh` 只是依赖标签，默认不再排除 GRH 案例（`exclude_grh` 默认 `false`）；只有明确想要 GRH-free 视角时才传 `exclude_grh=true`，此时较低 `unconditional_compatibility` 只是排序偏好，不是「GRH 不可用」的判断。内置精选夹具只在未配置 `PM_SUCCESS_CORPUS_INDEX` 时提供小样本演示（响应的 `using_builtin_fixture=true` 与 `hint` 会明确提示）；Host 管理员可离线运行 `pm-success-miner index` 生成全量索引并通过 `PM_SUCCESS_CORPUS_INDEX` 加载。离线挖掘（迁移缺口 `reusable_components` / `missing_bridge_lemmas` / `R0`-`R1`-`R2` 与特攻工具提案表）用 `pm-success-miner mine`，详见 [research/SUCCESS_CASE_MINER.md](research/SUCCESS_CASE_MINER.md)。
 
 ### 查看团队贡献
 
@@ -200,10 +200,10 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 ### v3 参与者验证范围
 
-安装时选择 Verifier 后，按回车用 Docker，选 2 复用本机已有环境。两种方式均使用 `draft_verifier`，不自动获得正式验证权限。
+按[成员接入指南](MEMBER_ONBOARDING.md#verifier)选择 Verifier 后，按回车用 Docker，选 2 复用本机已有环境。两种方式均使用 `draft_verifier`，不自动获得正式验证权限。
 
 - 本机环境使用 `--only-own`，仅领取本人草稿。只注册 Verifier 的成员无法自行提交草稿。
-- 官方 Docker 镜像通过 Host 的 Lean 和 Mathlib 自检后，优先领取本人草稿，还能处理同站开放派单课题的基础草稿。其他成员提交的 `verify_draft` 源码可能在你的机器上编译。自检过期、内存不足或节点冷却时暂停派单。
+- Docker 模式使用客户端预设的 `--no-only-own`，请勿添加 `--admission`。Host 确认共享能力并接受 Lean 和 Mathlib 两项自检后，容器优先领取本人草稿，还能处理同站开放派单课题的基础草稿。其他成员提交的 `verify_draft` 源码可能在你的机器上编译。自检过期、内存不足或节点冷却时暂停派单。
 - 正式验证需管理员手动授予 `trusted_verifier` 并使用可信 Worker 接入。参与者 Compose 始终只接草稿。
 
 ### 兼任 Verifier 的成员

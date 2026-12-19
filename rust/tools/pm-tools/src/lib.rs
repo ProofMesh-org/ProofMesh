@@ -1,4 +1,7 @@
 //! Clients and offline tools for ProofMesh operational contracts.
+pub mod closeout_ledger;
+pub mod closeout_retrieval;
+pub mod exploration_drill;
 pub mod host_contract;
 pub mod inspector {
     mod anomalies;

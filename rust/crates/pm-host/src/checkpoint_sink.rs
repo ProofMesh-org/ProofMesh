@@ -10,8 +10,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use pm_domain::checkpoint::{
     redact_checkpoint_text, CHECKPOINT_ENABLED_ENV, CHECKPOINT_PATH_ENV, CHECKPOINT_SLOW_MS_ENV,
@@ -62,9 +62,12 @@ impl CheckpointSinkConfig {
         Self {
             enabled,
             archive_dir: lookup("PROOFMESH_ARCHIVE_DIR")
-                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            archive_budget: lookup("PROOFMESH_ARCHIVE_BUDGET_BYTES"),
+            archive_budget: lookup("PROOFMESH_ARCHIVE_BUDGET_BYTES")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             path,
             slow_ms,
         }
@@ -137,6 +140,36 @@ impl Visit for CheckpointJsonVisitor {
     }
 }
 
+#[cfg(unix)]
+const ARCHIVE_QUEUE_CAPACITY: usize = 1024;
+
+#[cfg(unix)]
+struct ArchiveChannel {
+    tx: Mutex<Option<mpsc::SyncSender<String>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    dropped: AtomicU64,
+}
+
+#[cfg(unix)]
+impl Drop for ArchiveChannel {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+#[cfg(unix)]
+impl ArchiveChannel {
+    fn drain(&self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 /// `tracing_subscriber::Layer` emitting enriched `pm.checkpoint.v1` JSONL lines.
 pub struct CheckpointLayer {
     enabled: Arc<AtomicBool>,
@@ -144,6 +177,8 @@ pub struct CheckpointLayer {
     writer: Option<Mutex<SinkWriter>>,
     #[cfg(unix)]
     pub(crate) archive: Option<Arc<Mutex<pm_host::archive::Archive>>>,
+    #[cfg(unix)]
+    archive_channel: Option<Arc<ArchiveChannel>>,
 }
 
 impl CheckpointLayer {
@@ -171,7 +206,7 @@ impl CheckpointLayer {
             SinkWriter::Stderr
         };
         #[cfg(unix)]
-        let archive = if let Some(dir) = &config.archive_dir {
+        let (archive, archive_channel) = if let Some(dir) = &config.archive_dir {
             let budget = config
                 .archive_budget
                 .as_deref()
@@ -179,11 +214,32 @@ impl CheckpointLayer {
                 .transpose()
                 .map_err(io::Error::other)?
                 .unwrap_or(pm_host::archive::DEFAULT_BUDGET);
-            Some(Arc::new(Mutex::new(pm_host::archive::Archive::open(
-                dir, budget,
-            )?)))
+            let archive = Arc::new(Mutex::new(pm_host::archive::Archive::open(dir, budget)?));
+            let (tx, rx) = mpsc::sync_channel::<String>(ARCHIVE_QUEUE_CAPACITY);
+            let sink = Arc::clone(&archive);
+            let handle = std::thread::Builder::new()
+                .name("pm-archive-writer".into())
+                .spawn(move || {
+                    while let Ok(line) = rx.recv() {
+                        let result = sink
+                            .lock()
+                            .map_err(|_| io::Error::other("archive mutex poisoned"))
+                            .and_then(|mut guard| guard.append(line.as_bytes()));
+                        if let Err(err) = result {
+                            eprintln!("pm_archive append_unconfirmed {err}");
+                        }
+                    }
+                })?;
+            (
+                Some(archive),
+                Some(Arc::new(ArchiveChannel {
+                    tx: Mutex::new(Some(tx)),
+                    worker: Mutex::new(Some(handle)),
+                    dropped: AtomicU64::new(0),
+                })),
+            )
         } else {
-            None
+            (None, None)
         };
         #[cfg(not(unix))]
         if config.archive_dir.is_some() || config.archive_budget.is_some() {
@@ -200,34 +256,50 @@ impl CheckpointLayer {
             writer: config.enabled.then(|| Mutex::new(writer)),
             #[cfg(unix)]
             archive,
+            #[cfg(unix)]
+            archive_channel,
         })
     }
 
     #[cfg(unix)]
-    pub fn start_maintenance(&self) {
-        let Some(archive) = self.archive.as_ref().map(Arc::downgrade) else {
-            return;
-        };
-        tokio::spawn(async move {
+    pub fn start_maintenance(
+        &self,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let archive = self.archive.as_ref().map(Arc::downgrade)?;
+        let channel = self.archive_channel.clone()?;
+        Some(tokio::spawn(async move {
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                ticks.tick().await;
-                let Some(handle) = archive.upgrade() else {
-                    break;
-                };
-                let outcome = tokio::task::spawn_blocking(move || {
-                    handle
-                        .lock()
-                        .map_err(|_| io::Error::other("archive mutex poisoned"))?
-                        .maintain()
-                })
-                .await;
-                if !matches!(outcome, Ok(Ok(()))) {
-                    eprintln!("pm_archive maintenance_failed {outcome:?}");
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticks.tick() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        let Some(handle) = archive.upgrade() else {
+                            break;
+                        };
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            handle
+                                .lock()
+                                .map_err(|_| io::Error::other("archive mutex poisoned"))?
+                                .maintain()
+                        })
+                        .await;
+                        if !matches!(outcome, Ok(Ok(()))) {
+                            eprintln!("pm_archive maintenance_failed {outcome:?}");
+                        }
+                    }
                 }
             }
-        });
+            let _ = tokio::task::spawn_blocking(move || channel.drain()).await;
+        }))
     }
 
     /// Returns a per-layer filter so `CheckpointLayer` only inspects spans and
@@ -311,13 +383,16 @@ where
             }
         }
         #[cfg(unix)]
-        if let Some(archive) = &self.archive {
-            let result = archive
-                .lock()
-                .map_err(|_| io::Error::other("archive mutex poisoned"))
-                .and_then(|mut guard| guard.append(line.as_bytes()));
-            if let Err(err) = result {
-                eprintln!("pm_archive append_unconfirmed {err}");
+        if let Some(channel) = &self.archive_channel {
+            if let Ok(guard) = channel.tx.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(line) {
+                        let count = channel.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count == 1 || count.is_multiple_of(1000) {
+                            eprintln!("pm_archive diagnostic_queue_dropped count={count}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -456,8 +531,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn optional_archive_accepts_enriched_checkpoints_without_legacy_file() {
+    #[tokio::test]
+    async fn optional_archive_accepts_enriched_checkpoints_without_legacy_file() {
         use std::os::unix::fs::DirBuilderExt;
         let directory = std::env::temp_dir().join(format!(
             "pm-archive-layer-{}-{}",
@@ -474,14 +549,20 @@ mod tests {
         let config = CheckpointSinkConfig::from_lookup(|name| {
             (name == "PROOFMESH_ARCHIVE_DIR").then(|| directory.to_string_lossy().into_owned())
         });
-        let subscriber =
-            tracing_subscriber::registry().with(CheckpointLayer::from_config(&config).unwrap());
-        tracing::subscriber::with_default(subscriber, || {
+        let layer = CheckpointLayer::from_config(&config).unwrap();
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let maintenance = layer.start_maintenance(rx).unwrap();
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let dispatch = tracing::Dispatch::new(subscriber);
+        tracing::dispatcher::with_default(&dispatch, || {
             let span = tracing::info_span!("pm_req", request_id = "synthetic-request");
             let _entered = span.enter();
             let event = CheckpointEvent::new("host", "synthetic", "sample");
             tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %event.to_json_line());
         });
+        stop.send(true).unwrap();
+        maintenance.await.unwrap();
+        // Keep the subscriber alive, as in the process-wide tracing registry.
         let path = std::fs::read_dir(&directory)
             .unwrap()
             .map(|e| e.unwrap().path())

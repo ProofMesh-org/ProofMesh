@@ -51,6 +51,7 @@ impl Host {
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Configuration)?;
         authorization.set_sensitive(true);
         let client = Client::builder()
+            .gzip(true)
             .timeout(timeout)
             .redirect(redirect::Policy::none())
             .retry(retry::never())
@@ -156,10 +157,55 @@ impl Host {
     }
     fn request_draft(&self, reg: &mut Registration) -> Result<(Value, Instant), Error> {
         reg.sample_capacity(Instant::now(), local_memory);
-        let body = reg.draft_claim()?;
+        let worker = reg.worker.clone();
+        let claim_id = if let Some(existing) = reg.pending_claim_id() {
+            existing.to_string()
+        } else if let Some(journal) = &self.journal {
+            match journal.pending_claim(self.base.as_str(), &worker)? {
+                Some(existing) => {
+                    reg.set_pending_claim_id(Some(existing.clone()));
+                    existing
+                }
+                None => {
+                    let fresh = crate::nonce()?;
+                    journal.save_pending_claim(self.base.as_str(), &worker, &fresh)?;
+                    reg.set_pending_claim_id(Some(fresh.clone()));
+                    fresh
+                }
+            }
+        } else {
+            let fresh = crate::nonce()?;
+            reg.set_pending_claim_id(Some(fresh.clone()));
+            fresh
+        };
+        let body = reg.draft_claim_with_id(&claim_id)?;
         let sent = Instant::now();
-        let reply = self.post(&["jobs", "claim"], &body)?;
-        Ok((reply, sent))
+        let clear = |reg: &mut Registration| -> Result<(), Error> {
+            reg.set_pending_claim_id(None);
+            if let Some(journal) = &self.journal {
+                journal.clear_pending_claim(self.base.as_str(), &worker)?;
+            }
+            Ok(())
+        };
+        match self.post(&["jobs", "claim"], &body) {
+            Ok(reply) => {
+                clear(reg)?;
+                Ok((reply, sent))
+            }
+            Err(err @ Error::Status(code))
+                if (400..=499).contains(&code) && !matches!(code, 408 | 429) =>
+            {
+                clear(reg)?;
+                Err(err)
+            }
+            Err(err @ Error::InvalidReply) => {
+                // HTTP 200 completed with an unusable payload; retire the claim
+                // nonce rather than replaying against a permanently malformed reply.
+                clear(reg)?;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn claim_draft(
@@ -225,9 +271,23 @@ impl Host {
         };
         // SQLite contention may have consumed the remaining lease interval.
         if Instant::now() >= lease.deadline() {
+            if let Some((journal, ticket)) = journal_ticket {
+                journal.release(ticket)?;
+            }
+            lease.abort_completion();
             return Err(Error::NotReady);
         }
-        let reply = self.post(&["jobs", &lease.job().job_id, "complete"], &body)?;
+        let reply = match self.post(&["jobs", &lease.job().job_id, "complete"], &body) {
+            Ok(reply) => reply,
+            Err(Error::Status(code @ (400 | 403 | 404 | 409))) => {
+                if let Some((journal, ticket)) = journal_ticket {
+                    journal.release(ticket)?;
+                }
+                lease.abort_completion();
+                return Err(Error::Status(code));
+            }
+            Err(error) => return Err(error),
+        };
         if reply["ok"] != true {
             return Err(Error::InvalidReply);
         }
@@ -384,6 +444,84 @@ mod tests {
             );
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn post_advertises_gzip_and_claim_reuses_pending_claim_id_across_transient_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal.sqlite");
+        let host = Host::new(&format!("http://{addr}"), "fixture", Duration::from_secs(5))
+            .unwrap()
+            .with_completion_journal(&journal)
+            .unwrap();
+        let mut reg = Registration::new("w1".into()).unwrap();
+        reg.ready = true;
+
+        let server = std::thread::spawn(move || {
+            let mut seen_ids = Vec::new();
+            for (idx, status) in [429_u16, 503, 200, 403, 200].into_iter().enumerate() {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut len = 0usize;
+                let mut has_gzip = false;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("accept-encoding:") && lower.contains("gzip") {
+                        has_gzip = true;
+                    }
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                assert!(has_gzip, "request {idx} missing Accept-Encoding: gzip");
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf).unwrap();
+                let body: Value = serde_json::from_slice(&buf).unwrap();
+                seen_ids.push(body["claim_id"].as_str().unwrap().to_string());
+                let reply = if status == 200 { "{}" } else { "" };
+                write!(
+                    conn,
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            seen_ids
+        });
+
+        assert_eq!(
+            host.request_draft(&mut reg).unwrap_err(),
+            Error::Status(429)
+        );
+        // Even a fresh Registration recovers the persisted claim_id from SQLite.
+        let mut reg2 = Registration::new("w1".into()).unwrap();
+        reg2.ready = true;
+        assert_eq!(
+            host.request_draft(&mut reg2).unwrap_err(),
+            Error::Status(503)
+        );
+        assert!(host.request_draft(&mut reg2).is_ok());
+        // Deterministic 403 clears the claim_id so the next call generates a fresh one.
+        assert_eq!(
+            host.request_draft(&mut reg2).unwrap_err(),
+            Error::Status(403)
+        );
+        assert!(host.request_draft(&mut reg2).is_ok());
+
+        let ids = server.join().unwrap();
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(ids[1], ids[2]);
+        assert_ne!(ids[2], ids[3]);
+        assert_ne!(ids[3], ids[4]);
     }
 }
 

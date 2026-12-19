@@ -104,6 +104,9 @@ fn modules(package: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
                 .filter(|root| !imports::is_stdlib(root)),
         );
         for dep in parsed.local {
+            if FORBIDDEN.contains(&dep.as_str()) {
+                return Err(format!("Worker closure includes Host-only modules: {dep}").into());
+            }
             if package.join(format!("{dep}.py")).is_file() {
                 pending.push(dep);
             }

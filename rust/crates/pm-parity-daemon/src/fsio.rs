@@ -7,9 +7,12 @@
 //! complete file or the new complete file, never a torn one.
 
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// CRLF-normalised bytes so digests are identical on Windows and Unix checkouts.
 pub fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
@@ -79,22 +82,53 @@ pub fn canonical_sha256(value: &serde_json::Value) -> String {
     sha256_hex(canonical_json(value).as_bytes())
 }
 
-/// Write `bytes` to `path` atomically (temporary sibling + fsync + rename).
+/// Write `bytes` to `path` atomically (unique sibling + fsync + rename).
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir)?;
     }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let temp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
-    {
-        let mut file = File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    let (temp, mut file) = loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
     }
-    fs::rename(&temp, path)?;
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -107,7 +141,7 @@ pub fn atomic_write_json(path: &Path, value: &serde_json::Value) -> io::Result<(
 
 /// Append one JSON line to an append-only JSONL event log and fsync it.
 pub fn append_jsonl(path: &Path, event: &serde_json::Value) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let mut line = serde_json::to_string(event).map_err(io::Error::other)?;

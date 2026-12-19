@@ -98,9 +98,17 @@ pub(super) fn run(
     // syscall and records errno on failure, before any user code is executed.
     unsafe {
         command.pre_exec(move || {
+            let mut current = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_AS, &mut current) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let capped = current.rlim_max.min(limits.address_space_bytes);
             let limit = libc::rlimit {
-                rlim_cur: limits.address_space_bytes,
-                rlim_max: limits.address_space_bytes,
+                rlim_cur: capped,
+                rlim_max: capped,
             };
             if libc::setrlimit(libc::RLIMIT_AS, &limit) < 0 {
                 Err(io::Error::last_os_error())

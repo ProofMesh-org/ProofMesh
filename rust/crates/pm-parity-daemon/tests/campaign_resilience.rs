@@ -253,6 +253,21 @@ fn assert_promotion_redline(state: &Path, expected_requests: usize) {
 }
 
 #[test]
+fn subtask_results_cannot_overwrite_task_artifacts() {
+    for id in ["barrier", "evidence", "task_summary", "Evidence"] {
+        let spec = json!({
+            "schema_version": 1,
+            "campaign_id": "collision",
+            "candidate_budget": 1,
+            "tasks": [clean_task("task", "a", "harman_type_ii", "averaged_h",
+                "bilinear_matrix", vec![dual_rep_subtask(id, 1)])],
+        });
+        let error = pm_parity_daemon::CampaignSpec::parse(&spec.to_string()).unwrap_err();
+        assert!(error.contains("reserved") && error.contains(id), "{error}");
+    }
+}
+
+#[test]
 fn normal_multi_task_campaign_runs_all_subtask_kinds_and_never_promotes() {
     let dir = ScratchDir::new("normal");
     let state = dir.join("state");

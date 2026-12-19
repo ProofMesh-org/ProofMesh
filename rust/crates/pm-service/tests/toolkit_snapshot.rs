@@ -280,6 +280,33 @@ fn publish_snapshot_atomically_replaces_existing_snapshot() {
 }
 
 #[test]
+fn publish_snapshot_rejects_invalid_payload_without_touching_previous() {
+    let tmp = TempDir::new("toolkit_publish_invalid");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let rev = seed_toolkit_repo(&repo);
+    let source_repo = "https://github.com/Crescent12138/goldbach-grh-circle-toolkit";
+    let good = build_snapshot(&repo, &rev, source_repo, true).expect("good snapshot");
+    let out_file = tmp.path().join("out/toolkit-catalog.json");
+    publish_snapshot(&good, &out_file).expect("publish good snapshot");
+    let before = fs::read(&out_file).unwrap();
+
+    let bad = json!({"schema_version": 2, "revision": rev, "entries": "not-an-array"});
+    assert!(publish_snapshot(&bad, &out_file).is_err());
+    assert_eq!(
+        fs::read(&out_file).unwrap(),
+        before,
+        "an invalid candidate must never replace the published snapshot"
+    );
+    let temp_leftovers = fs::read_dir(out_file.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".toolkit-"))
+        .count();
+    assert_eq!(temp_leftovers, 0);
+}
+
+#[test]
 fn build_snapshot_rejects_symlink_in_committed_tree() {
     let tmp = TempDir::new("toolkit_symlink");
     let repo = tmp.path().join("repo");

@@ -231,6 +231,7 @@ where
                             .filter(|node| {
                                 node.status == "OPEN"
                                     && !node.dispatch_paused
+                                    && !node.has_active_shared_children
                                     && !active_parents.contains(&node.node_id)
                             })
                             .count()
@@ -299,13 +300,56 @@ where
             "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
             "get_dispatch_queue" => {
                 let text = |key: &str| args.get(key).and_then(Value::as_str);
-                let query = crate::dispatch::DispatchQuery::parse(
+                let limit_str = match args.get("limit") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(_) => {
+                        return Err(DomainError::BadRequest(
+                            "limit must be a positive integer".into(),
+                        ))
+                    }
+                };
+                let ready_str = match args.get("ready_only") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(b.to_string()),
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(_) => {
+                        return Err(DomainError::BadRequest(
+                            "ready_only must be true or false".into(),
+                        ))
+                    }
+                };
+                let required_tags = match args.get("required_tags") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .ok_or_else(|| {
+                                    DomainError::BadRequest(
+                                        "required_tags must be a list of non-empty strings".into(),
+                                    )
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => {
+                        return Err(DomainError::BadRequest(
+                            "required_tags must be a list".into(),
+                        ))
+                    }
+                };
+                let mut query = crate::dispatch::DispatchQuery::parse(
                     text("model_family"),
-                    args.get("required_tags").map(|_| "present"),
-                    text("limit"),
+                    None,
+                    limit_str.as_deref(),
                     text("model_id"),
-                    text("ready_only"),
+                    ready_str.as_deref(),
                 )?;
+                query.required_tags = required_tags;
                 self.workbench
                     .dispatch_queue(&session.auth, now, &query, &self.backend)
                     .await

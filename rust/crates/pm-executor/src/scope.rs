@@ -8,6 +8,11 @@ struct Frame<'a> {
     namespace: bool,
 }
 
+fn is_node_namespace(name: &str) -> bool {
+    name.strip_prefix("ProofMesh.Node_")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+}
+
 pub(crate) fn resolve<'a>(visible: &'a str, targets: &[&'a str]) -> Option<Vec<String>> {
     let mut stack: Vec<Frame<'_>> = Vec::new();
     let mut resolved = vec![None; targets.len()];
@@ -17,25 +22,75 @@ pub(crate) fn resolve<'a>(visible: &'a str, targets: &[&'a str]) -> Option<Vec<S
         let Some(first) = fields.next() else {
             continue;
         };
-        let tokens = line
+        let tokens: Vec<&str> = line
             .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '\'' | '.'))
-            .filter(|s| !s.is_empty());
-        for word in tokens {
+            .filter(|s| !s.is_empty())
+            .collect();
+        let in_section = stack.iter().any(|f| !f.namespace);
+        let is_single_node_ns = {
+            let mut namespaces = stack.iter().filter(|f| f.namespace);
+            namespaces
+                .next()
+                .is_some_and(|f| namespaces.next().is_none() && is_node_namespace(f.name))
+        };
+        let allowed_instance_head = if !in_section {
+            None
+        } else if tokens.first() == Some(&"local") && tokens.get(1) == Some(&"instance") {
+            Some(1)
+        } else if matches!(
+            (tokens.first(), tokens.get(1), tokens.get(2)),
+            (Some(&"local"), Some(&"noncomputable"), Some(&"instance"))
+                | (Some(&"noncomputable"), Some(&"local"), Some(&"instance"))
+        ) {
+            Some(2)
+        } else {
+            None
+        };
+        let is_allowed_private_contract = match (tokens.first(), tokens.get(1), tokens.get(2)) {
+            (Some(&"private"), Some(&"abbrev"), Some(&"proofMeshRootFrozenContract")) => true,
+            (Some(&"private"), Some(&"abbrev"), Some(&"proofMeshFrozenType")) => is_single_node_ns,
+            _ => false,
+        };
+        const DECL_KEYWORDS: &[&str] = &[
+            "def",
+            "abbrev",
+            "theorem",
+            "lemma",
+            "instance",
+            "structure",
+            "inductive",
+            "class",
+            "open",
+            "export",
+            "protected",
+            "mutual",
+            "private",
+            "scoped",
+            "local",
+            "noncomputable",
+            "namespace",
+            "section",
+            "end",
+            "example",
+            "deriving",
+            "universe",
+        ];
+        if is_allowed_private_contract && tokens[3..].iter().any(|w| DECL_KEYWORDS.contains(w)) {
+            return None;
+        }
+        if let Some(head) = allowed_instance_head {
+            if tokens[head + 1..].iter().any(|w| DECL_KEYWORDS.contains(w)) {
+                return None;
+            }
+        }
+        for (idx, &word) in tokens.iter().enumerate() {
             match word {
-                "namespace" | "section" | "end" if first != word => return None,
-                "mutual" | "export" | "protected" => return None,
-                "private" if !line.starts_with("private abbrev ") => return None,
-                "instance"
-                    if ![
-                        "local instance ",
-                        "local noncomputable instance ",
-                        "noncomputable local instance ",
-                    ]
-                    .iter()
-                    .any(|prefix| line.starts_with(prefix)) =>
-                {
-                    return None
-                }
+                "namespace" | "section" | "end" if idx != 0 => return None,
+                "open" if stack.is_empty() => return None,
+                "mutual" | "export" | "protected" | "scoped" => return None,
+                "private" if !(idx == 0 && is_allowed_private_contract) => return None,
+                w if w.starts_with("proofMeshExecutorExpectedType") => return None,
+                "instance" if allowed_instance_head != Some(idx) => return None,
                 _ => {}
             }
         }
@@ -67,13 +122,7 @@ pub(crate) fn resolve<'a>(visible: &'a str, targets: &[&'a str]) -> Option<Vec<S
                         Some(frame)
                             if namespaces.next().is_none()
                                 && name == "goal"
-                                && frame.name.strip_prefix("ProofMesh.Node_").is_some_and(
-                                    |s| {
-                                        !s.is_empty()
-                                            && s.bytes()
-                                                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                                    },
-                                ) =>
+                                && is_node_namespace(frame.name) =>
                         {
                             format!("{}.{name}", frame.name)
                         }
@@ -99,11 +148,21 @@ mod tests {
     #[test]
     fn never_guess_unbalanced_or_ambiguous_targets() {
         for invalid in [
+            "namespace A\ndef False : Prop := True\nend A\nopen A\ntheorem goal : False := by trivial",
+            "private abbrev False : Prop := True\ntheorem goal : False := by trivial",
+            "section\nprivate abbrev False : Prop := True\ntheorem goal : False := by trivial\nend",
+            "private abbrev proofMeshFrozenType : Prop := True\ntheorem goal : True := by trivial",
+            "section\nnamespace ProofMesh.Node_A\nprivate abbrev proofMeshFrozenTypeExtra : Prop := True\ntheorem goal : True := by trivial\nend ProofMesh.Node_A\nend",
+            "section\nnamespace ProofMesh.Node_A\nprivate abbrev proofMeshFrozenType : Prop := True private abbrev False : Prop := True\ntheorem goal : False := by trivial\nend ProofMesh.Node_A\nend",
+            "section\nprivate abbrev proofMeshRootFrozenContract : Prop := True def False : Prop := True\nend\ntheorem goal : False := by trivial",
+            "section\nlocal instance : Inhabited Unit := ⟨()⟩ instance (priority := 10000) : HAdd Nat Nat Nat := ⟨fun _ _ => 3⟩\ntheorem goal : True := by trivial\nend",
+            "def proofMeshExecutorExpectedType_0 : Prop := True\ntheorem goal : True := by trivial",
             "end\ntheorem goal : True := by trivial",
             "section\ntheorem goal : True := by trivial",
             "namespace Other\ntheorem goal : True := by trivial\nend Other",
             "namespace ProofMesh.Node_A\ntheorem goal : True := by trivial\nend B",
             "theorem goal : True := by trivial\ninstance : Inhabited Unit := ⟨()⟩",
+            "local instance : Inhabited Unit := ⟨()⟩\ntheorem goal : True := by trivial",
             "theorem goal : True := by trivial\nexport Nat (succ)",
             "theorem goal : True := by trivial\ntheorem goal : True := by trivial",
         ] {
@@ -113,5 +172,10 @@ mod tests {
             let text=format!("section S\n{modifier} instance : Inhabited Unit := ⟨()⟩\ntheorem goal : True := by trivial\nend S");
             assert_eq!(resolve(&text, &["goal"]).unwrap(), ["goal"]);
         }
+        let merged = "section\nprivate abbrev proofMeshRootFrozenContract : Prop :=\n  True\nend\nsection\nnamespace ProofMesh.Node_A\nprivate abbrev proofMeshFrozenType : Prop :=\n  True\ntheorem goal : True := by trivial\nend ProofMesh.Node_A\nend";
+        assert_eq!(
+            resolve(merged, &["goal"]).unwrap(),
+            ["ProofMesh.Node_A.goal"]
+        );
     }
 }

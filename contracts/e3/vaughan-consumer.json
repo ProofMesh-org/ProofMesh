@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "kind": "proofmesh.e3.lean_consumer",
+  "snapshot_path": "contracts/closeout/toolkit_snapshot.json",
+  "entry_id": "VaughanHeathBrownKitCore",
+  "entry_kind": "kit",
+  "source_repo": "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+  "source_revision": "313cf0d620dbe3d68b5f496845ea1b19b77d7eb4",
+  "source_path": "lean/GoldbachCircleToolkit/VaughanHeathBrownKitCore.lean",
+  "source_sha256": "7cd50c8ac49fe87dbe7b454cf7da0dcf2ea7740c93b499c64d6d04eda2c09da2",
+  "module": "GoldbachCircleToolkit.VaughanHeathBrownKitCore",
+  "declarations": [
+    "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_identity",
+    "GoldbachCircleToolkit.VaughanHeathBrownKitCore.vaughan_finite_sum"
+  ],
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "lean_version": "4.36.0",
+  "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+  "mathlib_revision": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+  "consumer": {
+    "fixture": "tests/fixtures/e3/VaughanConsumer.lean",
+    "sha256": "9aa118cd08f4bcde1a1dfebfcb7c2e0c0466f6b79de19230e0f817609e540e05",
+    "namespace": "E3VaughanConsumer",
+    "theorems": [
+      "E3VaughanConsumer.vaughan_identity_consumer",
+      "E3VaughanConsumer.vaughan_finite_sum_three"
+    ],
+    "main_site_module": "Conjectures.Goldbach.E3VaughanConsumer",
+    "allowed_imports": [
+      "GoldbachCircleToolkit.VaughanHeathBrownKitCore"
+    ]
+  },
+  "allowed_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}

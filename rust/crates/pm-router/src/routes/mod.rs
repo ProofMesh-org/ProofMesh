@@ -14,7 +14,10 @@ pub mod metrics;
 pub mod oauth;
 pub mod patrol;
 pub mod planner;
+pub mod projects;
 pub mod reflux;
+pub mod research_closeout;
+pub mod research_closeout_ext;
 pub mod runtime;
 pub mod sync;
 pub mod task_breaker;
@@ -30,6 +33,10 @@ use serde_json::{json, Value};
 
 use crate::extract::etag_matches_headers;
 
+/// Bound optional broadcast lookups (including first-delivery receipt inserts)
+/// so a slow database cannot stall an already committed MCP or Worker reply.
+const PENDING_BROADCAST_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A notice read must not fail or stall an already committed MCP or Worker reply.
 async fn pending_broadcasts(
     state: &crate::AppState,
@@ -37,11 +44,14 @@ async fn pending_broadcasts(
     now: f64,
 ) -> Option<Value> {
     let feed = state.service().worker_broadcasts(recipient, now);
-    let feed = match tokio::time::timeout(std::time::Duration::from_millis(100), feed).await {
+    let feed = match tokio::time::timeout(PENDING_BROADCAST_BUDGET, feed).await {
         Ok(Ok(Some(feed))) => feed,
         Ok(Ok(None)) => return None,
         Err(_) => {
-            tracing::warn!("agent broadcast time budget elapsed");
+            tracing::warn!(
+                budget_ms = PENDING_BROADCAST_BUDGET.as_millis() as u64,
+                "agent broadcast time budget elapsed"
+            );
             return None;
         }
         Ok(Err(error)) => {
@@ -70,7 +80,7 @@ async fn pending_broadcasts(
 pub fn endpoint_directory() -> &'static Value {
     static ENDPOINTS: OnceLock<Value> = OnceLock::new();
     ENDPOINTS.get_or_init(|| {
-        json!({
+        let mut map = json!({
             "runtime": "/api/runtime",
             "health": "/api/health",
             "live": "/api/cluster/live",
@@ -84,6 +94,9 @@ pub fn endpoint_directory() -> &'static Value {
             "sync_health": "/api/goldbach/sync-health",
             "reflux_congestion": "/api/goldbach/reflux-congestion",
             "task_breaker": "/api/goldbach/task-breaker",
+            "research_closeout_deliveries": "/api/research/closeout/deliveries",
+            "research_closeout_delivery_decision": "/api/research/closeout/deliveries/decision",
+            "research_closeout_delivery_blocker": "/api/research/closeout/delivery-blocker",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",
@@ -104,7 +117,88 @@ pub fn endpoint_directory() -> &'static Value {
             "auth_github_device_start": "/auth/github/device/start",
             "auth_github_device_poll": "/auth/github/device/poll",
             "auth_github_device_activate": "/auth/github/device/activate",
-        })
+        });
+        if let Some(obj) = map.as_object_mut() {
+            for (k, v) in [
+                (
+                    "research_closeout_review_assign",
+                    "/api/research/closeout/reviews/assign",
+                ),
+                (
+                    "research_closeout_review_release",
+                    "/api/research/closeout/reviews/release",
+                ),
+                (
+                    "research_closeout_review_queue",
+                    "/api/research/closeout/reviews/queue",
+                ),
+                (
+                    "research_closeout_receipts",
+                    "/api/research/closeout/receipts",
+                ),
+                (
+                    "research_closeout_receipt_reverse",
+                    "/api/research/closeout/receipts/reverse",
+                ),
+                ("research_closeout_aux", "/api/research/closeout/aux"),
+                (
+                    "research_closeout_aux_claim",
+                    "/api/research/closeout/aux/claim",
+                ),
+                (
+                    "research_closeout_aux_renew",
+                    "/api/research/closeout/aux/renew",
+                ),
+                (
+                    "research_closeout_aux_handoff",
+                    "/api/research/closeout/aux/handoff",
+                ),
+                (
+                    "research_closeout_aux_submit",
+                    "/api/research/closeout/aux/submit",
+                ),
+                (
+                    "research_closeout_aux_cancel",
+                    "/api/research/closeout/aux/cancel",
+                ),
+                (
+                    "research_closeout_aux_accept",
+                    "/api/research/closeout/aux/accept",
+                ),
+                (
+                    "research_closeout_subscriptions",
+                    "/api/research/closeout/subscriptions",
+                ),
+                (
+                    "research_closeout_subscriptions_unsubscribe",
+                    "/api/research/closeout/subscriptions/unsubscribe",
+                ),
+                ("research_closeout_inbox", "/api/research/closeout/inbox"),
+                (
+                    "research_closeout_inbox_ingest",
+                    "/api/research/closeout/inbox/ingest",
+                ),
+                (
+                    "research_closeout_inbox_ack",
+                    "/api/research/closeout/inbox/ack",
+                ),
+                (
+                    "research_closeout_inbox_escalate",
+                    "/api/research/closeout/inbox/escalate",
+                ),
+                (
+                    "research_closeout_reactivations",
+                    "/api/research/closeout/reactivations",
+                ),
+                (
+                    "research_closeout_summary",
+                    "/api/research/closeout/summary",
+                ),
+            ] {
+                obj.insert(k.to_string(), Value::String(v.to_string()));
+            }
+        }
+        map
     })
 }
 
@@ -134,15 +228,37 @@ fn json_bytes(body: Vec<u8>) -> Response {
     response
 }
 
+const PRIVATE_CACHE_CONTROL: &str = "private, no-cache";
+const PUBLIC_LIVE_CACHE_CONTROL: &str = "public, max-age=3, stale-while-revalidate=10";
+
 /// Serializes `payload` with a validator and answers `304` on a matching
 /// `If-None-Match`, mirroring `reply_snapshot` in the Python Host.
 pub(crate) fn conditional_response(payload: &Value, etag: &str, headers: &HeaderMap) -> Response {
+    conditional_response_with_cache(payload, etag, headers, PRIVATE_CACHE_CONTROL)
+}
+
+/// Like [`conditional_response`], but permits brief shared caching for
+/// strictly anonymous, redacted snapshots.
+pub(crate) fn public_conditional_response(
+    payload: &Value,
+    etag: &str,
+    headers: &HeaderMap,
+) -> Response {
+    conditional_response_with_cache(payload, etag, headers, PUBLIC_LIVE_CACHE_CONTROL)
+}
+
+fn conditional_response_with_cache(
+    payload: &Value,
+    etag: &str,
+    headers: &HeaderMap,
+    cache_control: &'static str,
+) -> Response {
     if etag_matches_headers(headers, etag) {
-        return not_modified(etag);
+        return not_modified(etag, cache_control);
     }
     let mut response = json_response(payload);
     if response.status().is_success() {
-        insert_validator_headers(&mut response, etag);
+        insert_validator_headers(&mut response, etag, cache_control);
     }
     response
 }
@@ -160,24 +276,24 @@ fn validated_json_response(payload: &Value, headers: &HeaderMap) -> Response {
     };
     let etag = crate::weak_etag(&bytes);
     if etag_matches_headers(headers, &etag) {
-        return not_modified(&etag);
+        return not_modified(&etag, PRIVATE_CACHE_CONTROL);
     }
     let mut response = json_bytes(bytes);
-    insert_validator_headers(&mut response, &etag);
+    insert_validator_headers(&mut response, &etag, PRIVATE_CACHE_CONTROL);
     response
 }
 
-fn not_modified(etag: &str) -> Response {
+fn not_modified(etag: &str, cache_control: &'static str) -> Response {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::NOT_MODIFIED;
-    insert_validator_headers(&mut response, etag);
+    insert_validator_headers(&mut response, etag, cache_control);
     response
 }
 
-fn insert_validator_headers(response: &mut Response, etag: &str) {
+fn insert_validator_headers(response: &mut Response, etag: &str, cache_control: &'static str) {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache"),
+        HeaderValue::from_static(cache_control),
     );
     // ETags are generated by `weak_etag`, so an invalid value is a bug rather
     // than user input; never silently drop the validator while still answering 304.

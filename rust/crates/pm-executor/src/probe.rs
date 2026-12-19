@@ -107,6 +107,7 @@ pub(crate) fn execute(
         cancelled,
         expected_version,
         Audit::Strict(&[probe.declaration]),
+        &[],
         None,
         None,
     )
@@ -117,12 +118,222 @@ pub(crate) enum Audit<'a> {
     Template,
 }
 
+fn update_comment_depth(line: &str, depth: &mut usize) {
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if *depth == 0 && c == '-' && chars.peek() == Some(&'-') {
+            break;
+        } else if c == '/' && chars.peek() == Some(&'-') {
+            chars.next();
+            *depth += 1;
+        } else if c == '-' && chars.peek() == Some(&'/') && *depth > 0 {
+            chars.next();
+            *depth -= 1;
+        }
+    }
+}
+
+fn is_shared_namespace_line(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    parts.next() == Some("namespace")
+        && parts.next() == Some("ProofMesh.Shared")
+        && parts.next().is_none()
+}
+
+fn insert_frozen_bindings(
+    source: &str,
+    frozen_checks: &[(&str, String)],
+) -> (String, usize, usize) {
+    if frozen_checks.is_empty() {
+        return (format!("{source}\n"), 0, 0);
+    }
+    let masked = crate::guard::mask_comments(source).unwrap_or_else(|| source.to_owned());
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for chunk in source.split_inclusive('\n') {
+        let end = offset + chunk.len();
+        spans.push((offset, end, chunk));
+        offset = end;
+    }
+    let masked_lines: Vec<&str> = masked.split('\n').collect();
+    let line_count = spans.len().min(masked_lines.len());
+
+    let mut comment_depth = 0usize;
+    let mut after_imports = (0usize, 0usize);
+    let mut pending_import_close = false;
+    let mut scan_idx = 0usize;
+    while scan_idx < line_count {
+        let (_, end, raw) = spans[scan_idx];
+        update_comment_depth(raw, &mut comment_depth);
+        let vis = masked_lines[scan_idx]
+            .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\x1c'..='\x1f'));
+        if vis.is_empty() {
+            if pending_import_close && comment_depth == 0 {
+                after_imports = (end, scan_idx + 1);
+                pending_import_close = false;
+            }
+            scan_idx += 1;
+            continue;
+        }
+        if vis
+            .strip_prefix("import")
+            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+        {
+            if comment_depth == 0 {
+                after_imports = (end, scan_idx + 1);
+                pending_import_close = false;
+            } else {
+                pending_import_close = true;
+            }
+            scan_idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Allow a leading `ProofMesh.Shared` block so frozen signatures referencing
+    // `ProofMesh.Shared.*` elaborate cleanly while still preceding user code.
+    let mut insert = after_imports;
+    let mut non_blank = Vec::new();
+    let mut probe_idx = after_imports.1;
+    while probe_idx < line_count && non_blank.len() < 2 {
+        let vis = masked_lines[probe_idx]
+            .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\x1c'..='\x1f'));
+        if !vis.is_empty() {
+            non_blank.push(vis);
+        }
+        probe_idx += 1;
+    }
+    let shared_wrapper = match non_blank.as_slice() {
+        [first, second] if *first == "section" && is_shared_namespace_line(second) => Some(true),
+        [first, ..] if is_shared_namespace_line(first) => Some(false),
+        _ => None,
+    };
+    if let Some(wrapped) = shared_wrapper {
+        let mut shared_idx = after_imports.1;
+        let mut shared_comment_depth = 0usize;
+        let mut block_depth = 0usize;
+        let mut entered = false;
+        let mut awaiting_outer_end = false;
+        let mut pending_block_close = false;
+        while shared_idx < line_count {
+            let (_, end, raw) = spans[shared_idx];
+            update_comment_depth(raw, &mut shared_comment_depth);
+            let vis = masked_lines[shared_idx]
+                .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\x1c'..='\x1f'));
+            if pending_block_close {
+                if shared_comment_depth == 0 {
+                    insert = (end, shared_idx + 1);
+                    break;
+                }
+                shared_idx += 1;
+                continue;
+            }
+            if awaiting_outer_end {
+                if vis.is_empty() {
+                    shared_idx += 1;
+                    continue;
+                }
+                let mut parts = vis.split_whitespace();
+                if parts.next() == Some("end") && parts.next().is_none() {
+                    if shared_comment_depth == 0 {
+                        insert = (end, shared_idx + 1);
+                        break;
+                    }
+                    pending_block_close = true;
+                    shared_idx += 1;
+                    continue;
+                }
+                // Any non-blank line between `end ProofMesh.Shared` and outer `end` runs in
+                // root scope; keep `insert` at `after_imports`.
+                break;
+            }
+            match vis.split_whitespace().next() {
+                Some("section" | "namespace") => {
+                    entered = true;
+                    block_depth += 1;
+                }
+                Some("end") if entered => {
+                    block_depth = block_depth.saturating_sub(1);
+                    let mut parts = vis.split_whitespace();
+                    let valid_shared_close = parts.next() == Some("end")
+                        && matches!(parts.next(), None | Some("ProofMesh.Shared"))
+                        && parts.next().is_none();
+                    if wrapped && block_depth == 1 {
+                        if !valid_shared_close {
+                            break;
+                        }
+                        awaiting_outer_end = true;
+                    } else if !wrapped && block_depth == 0 {
+                        if !valid_shared_close {
+                            break;
+                        }
+                        if shared_comment_depth == 0 {
+                            insert = (end, shared_idx + 1);
+                            break;
+                        }
+                        pending_block_close = true;
+                    }
+                }
+                _ => {}
+            }
+            shared_idx += 1;
+        }
+    }
+
+    let (insert_byte, insert_after_line) = insert;
+    let mut bindings = String::new();
+    if insert_byte > 0 && !source[..insert_byte].ends_with('\n') {
+        bindings.push('\n');
+    }
+    bindings.push_str("section\nset_option linter.unusedVariables false\n");
+    for (idx, (_, type_expr)) in frozen_checks.iter().enumerate() {
+        bindings.push_str(&format!(
+            "private abbrev proofMeshExecutorExpectedType_{idx} : Prop := {type_expr}\n"
+        ));
+    }
+    bindings.push_str("end\n");
+    let injected_lines = bindings.bytes().filter(|&b| b == b'\n').count();
+    let mut out = String::with_capacity(source.len() + bindings.len() + 1);
+    out.push_str(&source[..insert_byte]);
+    out.push_str(&bindings);
+    out.push_str(&source[insert_byte..]);
+    out.push('\n');
+    (out, insert_after_line, injected_lines)
+}
+
+fn remap_stdin_lines(diagnostic: &str, insert_after_line: usize, injected_lines: usize) -> String {
+    if injected_lines == 0 {
+        return diagnostic.to_owned();
+    }
+    let mut out = String::with_capacity(diagnostic.len());
+    for chunk in diagnostic.split_inclusive('\n') {
+        if let Some(rest) = chunk.strip_prefix("<stdin>:") {
+            if let Some((line_str, tail)) = rest.split_once(':') {
+                if let Ok(line_no) = line_str.parse::<usize>() {
+                    if line_no > insert_after_line + injected_lines {
+                        out.push_str("<stdin>:");
+                        out.push_str(&(line_no - injected_lines).to_string());
+                        out.push(':');
+                        out.push_str(tail);
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(chunk);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_targets(
     probe: &LeanProbe<'_>,
     limits: Limits,
     cancelled: &AtomicBool,
     expected_version: Option<&str>,
     audit: Audit<'_>,
+    frozen_checks: &[(&str, String)],
     lake: Option<&Path>,
     lean_path: Option<&OsStr>,
 ) -> ProbeOutcome {
@@ -148,7 +359,8 @@ pub(crate) fn execute_targets(
     } else {
         ""
     };
-    let mut source = format!("{}\n", probe.source);
+    let (mut source, insert_after_line, injected_lines) =
+        insert_frozen_bindings(probe.source, frozen_checks);
     for name in targets {
         source.push_str("#print axioms ");
         source.push_str(name);
@@ -156,6 +368,15 @@ pub(crate) fn execute_targets(
     }
     if matches!(audit, Audit::Template) {
         source.push_str("#check \"ProofMeshBenchmarkLeanStarted\"\n");
+    }
+    if !frozen_checks.is_empty() {
+        source.push_str("section\nset_option linter.unusedVariables false\n");
+        for (idx, (target, _)) in frozen_checks.iter().enumerate() {
+            source.push_str(&format!(
+                "example : proofMeshExecutorExpectedType_{idx} := {target}\n"
+            ));
+        }
+        source.push_str("end\n");
     }
     source.push_str(version_command);
     let memory = probe.memory_mb.to_string();
@@ -175,6 +396,7 @@ pub(crate) fn execute_targets(
         command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
     }
     command.extend(args);
+    let started = std::time::Instant::now();
     let output = match run_with_path(
         lake.unwrap_or(probe.lean),
         &command,
@@ -187,15 +409,49 @@ pub(crate) fn execute_targets(
         Ok(o) => o,
         Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
     };
-    let diagnostic = String::from_utf8_lossy(&output.diagnostic).into_owned();
+    let diagnostic = remap_stdin_lines(
+        &String::from_utf8_lossy(&output.diagnostic),
+        insert_after_line,
+        injected_lines,
+    );
     // A different or unmeasured compiler cannot produce a definitive Lean
     // verdict for a pinned workspace, even if its process exits with code 1.
-    let version_matches = expected_version.is_none_or(|expected| {
-        let mut measurements = diagnostic
-            .lines()
-            .filter_map(|line| line.strip_prefix("ProofMeshSelfcheckLean:"));
-        measurements.next() == Some(expected) && measurements.next().is_none()
-    });
+    let mut version_measurements = diagnostic
+        .lines()
+        .filter_map(|line| line.strip_prefix("ProofMeshSelfcheckLean:"));
+    let first_version = version_measurements.next();
+    let duplicate_version = version_measurements.next().is_some();
+    let version_matches = expected_version
+        .is_none_or(|expected| first_version == Some(expected) && !duplicate_version);
+    let verify_version_cli = |expected: &str| -> bool {
+        let mut ver_cmd = Vec::new();
+        if lake.is_some() {
+            ver_cmd.extend([OsStr::new("env"), probe.lean.as_os_str()]);
+        }
+        ver_cmd.push(OsStr::new("--version"));
+        let Some(remaining) = limits.timeout.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        let ver_limits = Limits {
+            timeout: remaining.min(std::time::Duration::from_secs(10)),
+            output_bytes: 4096,
+            ..limits
+        };
+        let Ok(out) = run_with_path(
+            lake.unwrap_or(probe.lean),
+            &ver_cmd,
+            probe.directory,
+            b"",
+            ver_limits,
+            cancelled,
+            lean_path,
+        ) else {
+            return false;
+        };
+        matches!(out.termination, Termination::Exited(s) if s.success())
+            && String::from_utf8_lossy(&out.diagnostic)
+                .starts_with(&format!("Lean (version {expected},"))
+    };
     let wrong_compiler = || {
         fail(
             ExecutionClass::EnvFault,
@@ -233,7 +489,11 @@ pub(crate) fn execute_targets(
             }
             let class = if status.code() == Some(1) && has_source_error(&diagnostic) {
                 if !version_matches {
-                    return wrong_compiler();
+                    let verified_on_header_abort =
+                        first_version.is_none() && expected_version.is_some_and(verify_version_cli);
+                    if !verified_on_header_abort {
+                        return wrong_compiler();
+                    }
                 }
                 ExecutionClass::LeanDiag
             } else {
@@ -275,10 +535,10 @@ pub(crate) fn execute_targets(
                     )
                 };
             }
-            if diagnostic
-                .lines()
-                .any(|line| line.contains("declaration uses 'sorry'"))
-            {
+            if diagnostic.lines().any(|line| {
+                line.contains("declaration uses 'sorry'")
+                    || line.contains("declaration uses `sorry`")
+            }) {
                 return fail(ExecutionClass::LeanDiag, diagnostic);
             }
             let mut lines = diagnostic
@@ -316,5 +576,30 @@ pub(crate) fn execute_targets(
             }
             ProbeOutcome::Checked
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::insert_frozen_bindings;
+
+    #[test]
+    fn shared_wrapper_rejects_root_gap_before_outer_end() {
+        let checks = [("goal", "(False)".to_string())];
+        let clean = "import Init\nsection\nnamespace ProofMesh.Shared\ndef ok : Prop := True\nend ProofMesh.Shared\nend\ntheorem goal : False := by trivial";
+        let (out_clean, after_clean, _) = insert_frozen_bindings(clean, &checks);
+        assert_eq!(after_clean, 6);
+        assert!(
+            out_clean.find("end ProofMesh.Shared").unwrap()
+                < out_clean.find("proofMeshExecutorExpectedType_0").unwrap()
+        );
+
+        let gap = "import Init\nsection\nnamespace ProofMesh.Shared\nend ProofMesh.Shared\ndef sneaky : Prop := True\nend\ntheorem goal : False := by trivial";
+        let (out_gap, after_gap, _) = insert_frozen_bindings(gap, &checks);
+        assert_eq!(after_gap, 1);
+        assert!(
+            out_gap.find("proofMeshExecutorExpectedType_0").unwrap()
+                < out_gap.find("namespace ProofMesh.Shared").unwrap()
+        );
     }
 }

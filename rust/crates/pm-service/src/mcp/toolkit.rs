@@ -95,6 +95,9 @@ pub struct ToolkitSearchFilters {
 }
 
 /// Structured usage preconditions statically extracted from a snapshot entry.
+/// GRH/RH are Lean-proved in this project (see `Main`/`New.grh` and
+/// `ResearchSupport.GRH`), so `assumes_grh` / `assumes_GRH` are dependency
+/// labels for import/closure planning, not an unproven-assumption rejection.
 ///
 /// `preconditions` labels currently emitted:
 /// * `finite_sum_unconditional` -- unconditional finite-sum / finite-identity statement;
@@ -465,9 +468,13 @@ pub fn derive_usage_preconditions(entry: &Map<String, Value>) -> UsagePreconditi
     let (grh_code, eh_code) = code_hypothesis_flags(entry);
     let eh_prose = any_eh_assumption(&prose);
     let assumes_eh = eh_prose || eh_code;
-    let assumes_grh = grh_prose || grh_code || assumes_eh;
+    // GRH/RH are proved locally; Elliott-Halberstam is a different, unproved
+    // hypothesis and must remain a separate dependency flag.  Do not fold EH
+    // into assumes_grh (which would make the EH warning unreachable and hide
+    // the distinction in the public metadata).
+    let assumes_grh = grh_prose || grh_code;
     let is_kit = kind == "kit";
-    let unconditional = is_kit && !assumes_grh;
+    let unconditional = is_kit && !assumes_grh && !assumes_eh;
     let all = format!("{prose} {code}");
     let finite_style = all.contains("finite")
         || all.contains("finset")
@@ -480,17 +487,18 @@ pub fn derive_usage_preconditions(entry: &Map<String, Value>) -> UsagePreconditi
         if kind == "research" {
             preconditions.push("numerical_or_experimental".into());
         }
-    } else if assumes_grh {
+    } else if assumes_grh || assumes_eh {
         if grh_prose || grh_code {
             preconditions.push("assumes_GRH".into());
         }
         if assumes_eh {
             preconditions.push("assumes_EH".into());
         }
-        if all.contains("explicit input")
-            || all.contains("input parameter")
-            || all.contains("作为显式输入参数")
-            || all.contains("显式输入")
+        if assumes_grh
+            && (all.contains("explicit input")
+                || all.contains("input parameter")
+                || all.contains("作为显式输入参数")
+                || all.contains("显式输入"))
         {
             preconditions.push("requires_grh_input".into());
         }
@@ -1373,9 +1381,14 @@ fn target_requires_large_reflected_shift(needle: &str, filters: &ToolkitSearchFi
 }
 
 /// Per-hit usability warning (#725 R6-1): a hit is not automatically usable for
-/// the current target.  Warn when an unconditional / GRH-free / large-shift
-/// target hits a GRH-assuming entry, a reference-only record, or a fixed-shift
-/// tool that does not cover large reflected shifts.
+/// the current target.  Warn when an unconditional / large-shift target hits a
+/// reference-only record, a non-GRH conditional entry, or a fixed-shift tool
+/// that does not cover large reflected shifts.
+///
+/// GRH/RH are Lean-proved in this project (`Main`/`New.grh` and
+/// `ResearchSupport.GRH`); `assumes_grh` is therefore a dependency label, not
+/// an unproven-assumption rejection.  A GRH-dependent kit is still usable and
+/// is not given a usability warning merely for carrying that label.
 fn usability_warning(
     entry: &Map<String, Value>,
     needle: &str,
@@ -1392,21 +1405,19 @@ fn usability_warning(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let preconditions = str_list(entry, "preconditions");
+    let assumes_eh = preconditions
+        .iter()
+        .any(|precondition| precondition == "assumes_EH");
     let regimes = str_list(entry, "applicable_shift_regimes");
     let target_unconditional = target_requires_unconditional(needle, filters);
     let target_large = target_requires_large_reflected_shift(needle, filters);
     let mut warnings: Vec<String> = Vec::new();
     if target_unconditional {
-        if assumes_grh {
-            warnings.push(format!(
-                "query target is unconditional/GRH-free but hit '{id}' assumes GRH (preconditions: {}); searchable != usable for the current target",
-                preconditions.join(", ")
-            ));
-        } else if kind != "kit" {
+        if kind != "kit" {
             warnings.push(format!(
                 "query target is unconditional/GRH-free but hit '{id}' is a reference-only {kind} record with no importable Lean theorem; searchable != usable for the current target"
             ));
-        } else if !unconditional {
+        } else if !unconditional && (assumes_eh || !assumes_grh) {
             warnings.push(format!(
                 "query target is unconditional/GRH-free but hit '{id}' is not marked unconditional (preconditions: {}); searchable != usable for the current target",
                 preconditions.join(", ")

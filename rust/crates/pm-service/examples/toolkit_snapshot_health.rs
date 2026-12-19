@@ -1,10 +1,10 @@
-//! Health check for the R5 five-kit Toolkit Schema v2 snapshot (#725 R5-6).
+//! Health check for the nine-kit Toolkit Schema v2 snapshot (#725 R5-6/R6).
 //!
 //! Verifies, through the production `ToolkitCatalog` loader and search path:
 //!
 //! * the snapshot schema version is 2 and its pinned revision is the expected
 //!   toolkit `main` commit;
-//! * each of the five merged parity kits has exactly one exact hit with
+//! * each of the nine merged parity kits has exactly one exact hit with
 //!   `only_importable=true` (and one exact hit without the filter);
 //! * every exact hit is an importable `kit` with the expected module, stage,
 //!   path and symbol count;
@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// `(kit id, expected stage, expected symbol count, expected top-level import)`.
-const KITS: [(&str, &str, usize, &str); 5] = [
+const KITS: [(&str, &str, usize, &str); 9] = [
     (
         "VaughanHeathBrownKitCore",
         "verify",
@@ -58,6 +58,30 @@ const KITS: [(&str, &str, usize, &str); 5] = [
         "harmonic",
         25,
         "GoldbachCircleToolkit.VaughanLargeSieveBridgeKitCore",
+    ),
+    (
+        "HarmanBuchstabSieveKitCore",
+        "sieve-linnik",
+        25,
+        "GoldbachCircleToolkit.HarmanBuchstabSieveKitCore",
+    ),
+    (
+        "TrilinearBilinearDispersionKitCore",
+        "harmonic",
+        8,
+        "GoldbachCircleToolkit.TrilinearBilinearDispersionKitCore",
+    ),
+    (
+        "BombieriVinogradovLevelKitCore",
+        "residue",
+        33,
+        "GoldbachCircleToolkit.BombieriVinogradovLevelKitCore",
+    ),
+    (
+        "SiegelWalfiszMajorArcKitCore",
+        "major-arcs",
+        17,
+        "GoldbachCircleToolkit.SiegelWalfiszMajorArcKitCore",
     ),
 ];
 

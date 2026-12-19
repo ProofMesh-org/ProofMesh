@@ -16,6 +16,10 @@ pub mod mcp;
 pub mod oauth;
 pub mod patrol;
 pub mod planner;
+pub mod research_closeout;
+mod research_closeout_ext;
+pub mod research_loop;
+pub mod research_projects;
 pub mod verifier;
 pub mod workbench;
 pub use account::device::{
@@ -54,6 +58,10 @@ pub struct ServiceRegistry<R, S> {
     /// #726 Goldbach task-breaker slice. `None` when the host did not wire
     /// a breaker repository (mock registries); the router answers 503 then.
     pub task_breaker: Option<std::sync::Arc<dyn pm_data::TaskBreakerRepository>>,
+    /// #725 B-batch E1 (#826, #833) server-side closeout delivery ledger. `None`
+    /// when the host did not wire a closeout repository; the router answers
+    /// 503 then.
+    pub research_closeout: Option<research_closeout::ResearchCloseoutService>,
 }
 impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceRegistry<R, S> {
     pub fn with_import_evidence(
@@ -106,6 +114,32 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         self
     }
 
+    /// Wires the #725 B-batch E1 (#826, #833) closeout delivery ledger. Kept
+    /// separate from [`Self::new`] because `ResearchCloseoutRepository` is an
+    /// independent trait from the registry's base repository bounds.
+    pub fn with_research_closeout(
+        mut self,
+        repo: std::sync::Arc<dyn pm_data::ResearchCloseoutRepository>,
+        projects: std::sync::Arc<research_projects::ResearchProjectCatalog>,
+    ) -> Self {
+        self.research_closeout = Some(research_closeout::ResearchCloseoutService::new(
+            repo, projects,
+        ));
+        self
+    }
+
+    /// Attaches the E1-B extended closeout repository to the configured
+    /// [`research_closeout::ResearchCloseoutService`].
+    pub fn with_research_closeout_extended(
+        mut self,
+        ext: std::sync::Arc<dyn pm_data::ResearchCloseoutExtendedRepository>,
+    ) -> Self {
+        if let Some(service) = self.research_closeout.take() {
+            self.research_closeout = Some(service.with_extended(ext));
+        }
+        self
+    }
+
     pub fn new(
         repo: R,
         system: S,
@@ -121,6 +155,7 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
             sync_health: None,
             reflux_congestion: None,
             task_breaker: None,
+            research_closeout: None,
         }
     }
 }

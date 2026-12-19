@@ -48,7 +48,10 @@ async fn fetch(
                 .get(reqwest::header::ETAG)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let body = response.bytes().await.unwrap_or_default();
+            let body = match response.bytes().await {
+                Ok(body) => body,
+                Err(err) => return View::unreachable(err.to_string()),
+            };
             let parsed = serde_json::from_slice::<serde_json::Value>(&body);
             let body_ok = status == 200
                 && content_type

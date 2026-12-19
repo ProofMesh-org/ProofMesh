@@ -257,6 +257,7 @@ impl DiscoveryRepository for PgRepositories {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl DiscoveryRepository for crate::MockPlannerRepo {
     async fn imported_task_ids(&self, ids: &[&str]) -> Result<BTreeSet<String>, DataError> {

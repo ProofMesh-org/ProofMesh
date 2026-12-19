@@ -7,7 +7,10 @@ use crate::techniques::{is_proof_role, is_technique, TECHNIQUES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const INDEX_SCHEMA_VERSION: u32 = 1;
 pub const INDEX_GENERATOR: &str = "pm-success-miner";
@@ -258,8 +261,25 @@ impl SuccessIndex {
                     .map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
         }
-        std::fs::write(path, bytes)
-            .map_err(|e| format!("write success index {}: {e}", path.display()))
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut name = path
+            .file_name()
+            .ok_or("missing index file name")?
+            .to_owned();
+        name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+        let tmp = path.with_file_name(name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        result.and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("write success index {}: {e}", path.display())
+        })
     }
 
     /// The compact built-in fixture selected when no external index is configured.
@@ -532,6 +552,34 @@ pub struct SearchResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_to_path_replaces_atomically_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("pm-index-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("index.json");
+        let previous = dir.join("previous.json");
+        let old = SuccessIndex::builtin();
+        old.write_to_path(&path).unwrap();
+        // An in-place write would also change this hard link.
+        fs::hard_link(&path, &previous).unwrap();
+        let mut new = old.clone();
+        new.generator_version.push_str("-updated");
+        let new = new.finalize();
+        new.write_to_path(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), new.to_canonical_json());
+        assert_eq!(
+            fs::read_to_string(&previous).unwrap(),
+            old.to_canonical_json()
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        // A trailing separator forces rename to require a directory at the target.
+        assert!(old.write_to_path(&path.join("")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), new.to_canonical_json());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn builtin_index_is_self_verifying_and_deterministic() {

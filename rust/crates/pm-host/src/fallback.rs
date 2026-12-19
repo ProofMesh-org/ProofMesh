@@ -137,7 +137,12 @@ fn percent_decode_path(path: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            let pair = &bytes[index + 1..index + 3];
+            let hex = pair
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+                .then(|| std::str::from_utf8(pair).ok())
+                .flatten();
             if let Some(value) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 out.push(value);
                 index += 3;
@@ -436,5 +441,12 @@ mod tests {
         assert!(forwardable_response_header(&etag));
         let location = HeaderName::from_static("location");
         assert!(forwardable_response_header(&location));
+    }
+
+    #[test]
+    fn percent_decode_path_ignores_signed_hex_escapes() {
+        assert_eq!(percent_decode_path("/a%2Fb"), "/a/b");
+        assert_eq!(percent_decode_path("/a%+1b"), "/a%+1b");
+        assert_eq!(percent_decode_path("/a%-1b"), "/a%-1b");
     }
 }

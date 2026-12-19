@@ -102,3 +102,22 @@ The earlier missing-stage list records the pre-submission state at Round 2; with
 - Sibling merged kits at the same baseline: `LargeSieveDispersionKitCore` (PR #780, merge `3565d1f7fdff99dd9381c9bf1176b5cde9756c31`) and `ReflectedCorrelationKitCore` (PR #781, merge `cf8654ab20f1d8a3180a2a84d544f8990fc24f5f`).
 - Schema v2 snapshot built from cf8654a has 1179 entries (552 kit / 413 barrier / 214 literature). `ToolkitCatalog::search` exact hits 3/3 for the three kits with `only_importable=true`, all `kind=kit`, `reuse_mode=reference_or_request_import`; broad isolation scans returned zero `research_reference` / `literature_caveated` / `barrier_warning` rows. Evidence: `scratch/dsh_725_round4_results/r4_toolkit_snapshot_cf8654a.json` and `r4_pm_service_search.log`.
 - `#print axioms` for the module and demo contains only `[propext, Classical.choice, Quot.sound]`; toolkit `main-guard` and `pr-auto-gate` were SUCCESS on PR #777. ProofMesh CI verifies this record and the end-to-end catalog/initialize tests through `pm-service/tests`; it does not recompile the Lean module (no Lean copy lives here).
+
+## Round 5 — E3 independent consumer (current)
+
+2026-12-18: E3 adds a separate, pinned downstream consumer for this
+REUSE_VERIFIED entry. The reproduction is documented in
+[E3_LEAN_DOWNSTREAM_REUSE.md](E3_LEAN_DOWNSTREAM_REUSE.md): a snapshot-bound
+manifest, a two-theorem consumer fixture, a reproducible verifier and its
+tests. ProofMesh still carries no provider Lean source; the fixture only
+imports `GoldbachCircleToolkit.VaughanHeathBrownKitCore` and calls
+`vaughan_identity` and `vaughan_finite_sum` with a new finite-sum instance.
+
+With Lean `4.36.0` and Mathlib `fc4f59e5`, the pinned module compiled from its
+snapshot revision, both consumer theorems compiled, and the temporary
+`#print axioms` audit reported only
+`[propext, Classical.choice, Quot.sound]`. The Goldbach static guard mirror
+and a supplied public `tools/goldbach.py::local_check_proof` accepted the
+fixture as a format-only check. No main-site lease, upload or acceptance was
+performed; actual import permission for a target task remains a maintainer
+check.

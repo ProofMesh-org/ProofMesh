@@ -104,6 +104,9 @@ jobs:
       - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$env:RUNNER_TEMP\worker-ci"
 
   skeleton-lean:
+    # Checks out the pinned Python compatibility Host (d5cd8cf6), not the PR head.
+    # Run only on main / release checks or manual dispatch rather than every dev PR.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || github.base_ref == 'main'
     runs-on: ubuntu-latest
     services:
       postgres:

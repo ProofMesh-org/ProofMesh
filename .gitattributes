@@ -5,3 +5,11 @@ rust/crates/pm-data/src/schema_bundle.json text eol=lf
 proofmesh/schema/sql/base/tasks/04-node_edges.sql whitespace=-blank-at-eof
 proofmesh/schema/sql/base/verification/16-public_verification_jobs.sql whitespace=-blank-at-eof
 proofmesh/schema/sql/migrations/000[23567]-*.sql whitespace=-blank-at-eol,-blank-at-eof
+# E3 evidence hashes are over LF bytes; keep the fixture and receipts portable on Windows too.
+contracts/e3/** text eol=lf
+docs/research/E3_LEAN_DOWNSTREAM_REUSE.md text eol=lf
+docs/research/e3/** text eol=lf
+scripts/e3_vaughan_consumer.py text eol=lf
+tests/fixtures/e3/** text eol=lf
+tests/test_e3_vaughan_consumer.py text eol=lf
+docs/research/e4_replay.sh text eol=lf

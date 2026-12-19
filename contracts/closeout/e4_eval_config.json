@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "context": {
+    "project_id": "synthetic-e4",
+    "task_id": "toy-reflection",
+    "target_node": "toy-control",
+    "target_version": 1,
+    "work_id": "toy-work",
+    "member_id": "toy-member",
+    "instance_id": "toy-member:e4",
+    "lease_epoch": 1,
+    "event_ref": "synthetic:1"
+  },
+  "holdout_manifest_sha256": "544bfaa99c29a6bce9de16d9b8f3d1d8e9976f2312b904416467410d08137e45",
+  "ablation": {
+    "seed": 725,
+    "rounds": 2,
+    "budget": 8
+  },
+  "max_n": 21000,
+  "max_seconds": 60,
+  "budget": {
+    "max_calls": 2,
+    "max_tokens": 200,
+    "max_cost_micros": 100
+  },
+  "replay_calls": [
+    {
+      "actual_usage": {
+        "tokens": 30,
+        "cost_micros": 5
+      },
+      "estimated_usage": {
+        "tokens": 40,
+        "cost_micros": 8
+      }
+    },
+    {
+      "actual_usage": null,
+      "estimated_usage": {
+        "tokens": 46,
+        "cost_micros": 9
+      }
+    }
+  ],
+  "material_class": "research_reference",
+  "direct_import": false
+}

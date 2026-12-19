@@ -1,7 +1,9 @@
 """Production invariants, with a disposable filesystem and no deployment access."""
+import gzip
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,6 +20,32 @@ sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[1]
 linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux forced SSH command")
+
+
+@linux
+def test_staging_worker_self_check_runs_as_service_user():
+    script = (ROOT / "deploy/proofmesh-host-deploy.sh").read_text()
+    check = script[script.index("worker_ver="):script.index("# 2. Run")]
+    # Exercise the actual shell assignment without requiring root or an installed Worker.
+    harness = """
+        set -euo pipefail
+        SERVICE_USER=proofmesh
+        VENV_PYTHON=probe
+        stage='/fixture stage'
+        probe() { printf '%s\\n' "${role:-receiver}" "$@"; return "$status"; }
+        runuser() {
+            [[ $1 == -u && $3 == -- ]] || return 2
+            local role=$2
+            shift 3
+            "$@"
+        }
+        status=$1
+    """ + check
+    result = subprocess.run(["bash", "-c", harness, "check", "0"], capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == [
+        "    worker.pyz version=proofmesh", "-I", "/fixture stage/worker/worker.pyz", "--version",
+    ]
+    assert subprocess.run(["bash", "-c", harness, "check", "17"]).returncode == 17
 
 
 @linux
@@ -39,6 +67,41 @@ def test_cluster_gate_retries_only_one_timeout(monkeypatch):
         receive.check_cluster(origin)
     with pytest.raises(json.JSONDecodeError):
         receive.check_cluster(origin)
+
+
+@linux
+def test_fetch_requests_and_decompresses_gzip(monkeypatch):
+    seen = []
+
+    class FakeResponse(io.BytesIO):
+        def __init__(self, url, data, encoding=None):
+            super().__init__(data)
+            self.url = url
+            self.headers = {"Content-Encoding": encoding} if encoding else {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    replies = iter([
+        (gzip.compress(b'{"ok":true}'), "gzip"),
+        (b"plain-bytes", None),
+    ])
+
+    def fake_urlopen(request, timeout):
+        seen.append((request.full_url, request.get_header("Accept-encoding"), timeout))
+        data, encoding = next(replies)
+        return FakeResponse(request.full_url, data, encoding)
+
+    monkeypatch.setattr(receive, "urlopen", fake_urlopen)
+    assert receive.fetch("https://host.test/api/cluster/live?public=1", timeout=12) == b'{"ok":true}'
+    assert receive.fetch("https://host.test/api/runtime", timeout=5) == b"plain-bytes"
+    assert seen == [
+        ("https://host.test/api/cluster/live?public=1", "gzip", 12),
+        ("https://host.test/api/runtime", "gzip", 5),
+    ]
 
 
 def test_production_contract():
@@ -359,3 +422,397 @@ def test_github_gate_requires_session_callback_and_public_redirect(monkeypatch):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_refresh_toolkit_snapshot_rollback_restores_healthy_previous_and_rejects_corrupt(tmp_path):
+    """#725 1A/1D: a corrupt previous snapshot must not replace the live one."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required for the shell refresh drill")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    cargo = bin_dir / "cargo"
+    cargo.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+out=""
+snap=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --snapshot) snap="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ -z "$snap" || ! -f "$snap" ]]; then
+  echo "fake cargo: missing snapshot" >&2
+  exit 1
+fi
+if ! grep -q '"revision":"[0-9a-f]\\{40\\}"' "$snap"; then
+  echo "fake cargo: invalid snapshot" >&2
+  exit 1
+fi
+printf '{"ok":true}\\n' > "$out"
+""",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    out = tmp_path / "toolkit-catalog.json"
+    previous = Path(str(out) + ".prev")
+    revision = "a" * 40
+    healthy = json.dumps(
+        {"schema_version": 2, "revision": revision, "entries": []},
+        separators=(",", ":"),
+    )
+    out.write_text(
+        json.dumps(
+            {"schema_version": 2, "revision": "b" * 40, "entries": []},
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    previous.write_text(healthy, encoding="utf-8")
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    script = ROOT / "scripts" / "refresh_toolkit_snapshot.sh"
+    result = subprocess.run(
+        [bash, str(script), "--rollback", str(out)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert out.read_text(encoding="utf-8") == healthy
+    current = out.read_text(encoding="utf-8")
+    previous.write_text("{broken", encoding="utf-8")
+    result = subprocess.run(
+        [bash, str(script), "--rollback", str(out)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert out.read_text(encoding="utf-8") == current
+
+
+@linux
+def test_refresh_toolkit_snapshot_rollback_publishes_validated_candidate(tmp_path):
+    """A concurrent backup update must not change the validated rollback bytes."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required for the shell refresh drill")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    cargo = bin_dir / "cargo"
+    cargo.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+out=""
+snap=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --snapshot) snap="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+expected='{"schema_version":2,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","entries":[]}'
+[[ "$(cat "$snap")" == "$expected" ]] || exit 1
+printf '{"validated":"A"}\\n' > "$out"
+backup="${snap%%.candidate.*}.prev"
+printf '{"schema_version":2,"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","entries":[]}\\n' > "$backup"
+""",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    out = tmp_path / "toolkit-catalog.json"
+    previous = Path(str(out) + ".prev")
+    healthy = '{"schema_version":2,"revision":"' + "a" * 40 + '","entries":[]}\n'
+    previous.write_text(healthy, encoding="utf-8")
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    script = ROOT / "scripts" / "refresh_toolkit_snapshot.sh"
+    result = subprocess.run(
+        [bash, str(script), "--rollback", str(out)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert out.read_text(encoding="utf-8") == healthy
+    health = Path(str(out).replace(".json", "_health.json"))
+    assert health.read_text(encoding="utf-8") == '{"validated":"A"}\n'
+
+
+def _concurrent_fake_cargo(tmp_path):
+    """Fake cargo for two overlapping refresh/rollback invocations."""
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(exist_ok=True)
+    cargo = bin_dir / "cargo"
+    cargo.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+sleep 0.4
+out=""
+snap=""
+revision=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --snapshot) snap="$2"; shift 2 ;;
+    --revision) revision="$2"; shift 2 ;;
+    --expected-revision|--toolkit-dir|--source-repo) shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ -n "$snap" ]]; then
+  [[ -f "$snap" ]] || { echo "fake cargo: missing snapshot" >&2; exit 1; }
+  printf '{"ok":true}\\n' > "$out"
+else
+  printf '{"schema_version":2,"revision":"%s","entries":[]}\\n' "$revision" > "$out"
+fi
+""",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    return bin_dir
+
+
+def test_refresh_toolkit_snapshot_concurrent_rollbacks_use_unique_temp_paths(tmp_path):
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required for the shell refresh drill")
+    bin_dir = _concurrent_fake_cargo(tmp_path)
+    out = tmp_path / "toolkit-catalog.json"
+    previous = Path(str(out) + ".prev")
+    revision = "a" * 40
+    healthy = json.dumps(
+        {"schema_version": 2, "revision": revision, "entries": []},
+        separators=(",", ":"),
+    )
+    out.write_text(
+        json.dumps(
+            {"schema_version": 2, "revision": "b" * 40, "entries": []},
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    previous.write_text(healthy, encoding="utf-8")
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    script = ROOT / "scripts" / "refresh_toolkit_snapshot.sh"
+    processes = [
+        subprocess.Popen(
+            [bash, str(script), "--rollback", str(out)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    results = [process.communicate(timeout=60) for process in processes]
+    assert [process.returncode for process in processes] == [0, 0], results
+    assert out.read_text(encoding="utf-8") == healthy
+    leftovers = [path.name for path in tmp_path.iterdir() if "rollback." in path.name or "candidate." in path.name]
+    assert leftovers == []
+
+
+def test_refresh_toolkit_snapshot_concurrent_refreshes_use_unique_temp_paths(tmp_path):
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required for the shell refresh drill")
+    bin_dir = _concurrent_fake_cargo(tmp_path)
+    git_exe = shutil.which("git")
+    if git_exe is None:
+        pytest.skip("git is required for the refresh drill")
+    out = tmp_path / "toolkit-catalog.json"
+    out.write_text(
+        json.dumps(
+            {"schema_version": 2, "revision": "b" * 40, "entries": []},
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    toolkit_dir = tmp_path / "toolkit"
+    toolkit_dir.mkdir()
+    kits = [
+        "VaughanHeathBrownKitCore",
+        "LargeSieveDispersionKitCore",
+        "ReflectedCorrelationKitCore",
+        "VaughanLargeSieveBridgeKitCore",
+        "HeathBrownIdentityKitCore",
+        "HarmanBuchstabSieveKitCore",
+        "TrilinearBilinearDispersionKitCore",
+        "BombieriVinogradovLevelKitCore",
+        "SiegelWalfiszMajorArcKitCore",
+    ]
+    (toolkit_dir / "docs" / "catalog.d").mkdir(parents=True)
+    (toolkit_dir / "lean" / "GoldbachCircleToolkit").mkdir(parents=True)
+    for kit in kits:
+        (toolkit_dir / "docs" / "catalog.d" / f"{kit}.json").write_text("{}", encoding="utf-8")
+        (toolkit_dir / "lean" / "GoldbachCircleToolkit" / f"{kit}.lean").write_text(
+            "-- fixture\n", encoding="utf-8"
+        )
+    subprocess.run([git_exe, "init", "-q", str(toolkit_dir)], check=True)
+    subprocess.run(
+        [git_exe, "-C", str(toolkit_dir), "add", "."], check=True
+    )
+    subprocess.run(
+        [
+            git_exe, "-C", str(toolkit_dir),
+            "-c", "user.name=Refresh Test", "-c", "user.email=refresh@test.invalid",
+            "commit", "-q", "-m", "fixture nine kits",
+        ],
+        check=True,
+    )
+    subprocess.run([git_exe, "-C", str(toolkit_dir), "branch", "-M", "main"], check=True)
+    revision = subprocess.run(
+        [git_exe, "-C", str(toolkit_dir), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    subprocess.run(
+        [git_exe, "-C", str(toolkit_dir), "remote", "add", "upstream", str(toolkit_dir)],
+        check=True,
+    )
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    env["TOOLKIT_DIR"] = str(toolkit_dir)
+    env["TOOLKIT_REMOTE"] = "upstream"
+    env["TOOLKIT_BRANCH"] = "main"
+    script = ROOT / "scripts" / "refresh_toolkit_snapshot.sh"
+    processes = [
+        subprocess.Popen(
+            [bash, str(script), str(out), revision],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    results = [process.communicate(timeout=60) for process in processes]
+    assert [process.returncode for process in processes] == [0, 0], results
+    live = json.loads(out.read_text(encoding="utf-8"))
+    assert live["revision"] == revision
+    backups = list(tmp_path.glob("toolkit-catalog.json.prev*"))
+    for backup in backups:
+        assert json.loads(backup.read_text(encoding="utf-8"))["schema_version"] == 2
+    leftovers = [
+        path.name
+        for path in tmp_path.iterdir()
+        if ".tmp." in path.name or ".candidate." in path.name or ".rollback." in path.name
+    ]
+    assert leftovers == []
+
+
+def _write_deploy_stub(path: Path, contents: str) -> None:
+    path.write_text(contents)
+    path.chmod(0o755)
+
+
+def _run_failed_staging_deploy(
+    tmp_path: Path, prior_target: Path | None
+) -> tuple[Path, subprocess.CompletedProcess[bytes]]:
+    base_dir = tmp_path / "proofmesh"
+    bin_dir = base_dir / "bin"
+    worker_dir = base_dir / "worker"
+    bin_dir.mkdir(parents=True)
+    (worker_dir / "releases").mkdir(parents=True)
+
+    if prior_target is not None:
+        prior_target.write_text("old pm-host")
+        prior_target.chmod(0o755)
+        (bin_dir / "pm-host").symlink_to(prior_target)
+
+    fake_commands = tmp_path / "fake-commands"
+    fake_commands.mkdir()
+    _write_deploy_stub(
+        fake_commands / "install",
+        """#!/usr/bin/env bash
+set -eu
+source="${@: -2:1}"
+destination="${@: -1}"
+cp "$source" "$destination"
+chmod 0755 "$destination" 2>/dev/null || true
+""",
+    )
+    _write_deploy_stub(fake_commands / "chown", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "su", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "runuser", '#!/bin/sh\nshift 3\nexec "$@"\n')
+    _write_deploy_stub(fake_commands / "systemctl", "#!/bin/sh\nexit 1\n")
+    _write_deploy_stub(fake_commands / "journalctl", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(
+        fake_commands / "python",
+        "#!/bin/sh\nprintf '%s\\n' 'worker-test-version'\n",
+    )
+
+    server_env = tmp_path / "server.env"
+    host_env = tmp_path / "host.env"
+    server_env.write_text("DATABASE_URL=unused\n")
+    host_env.write_text("")
+    fake_python = base_dir / "venv" / "bin" / "python"
+    fake_python.parent.mkdir(parents=True)
+    shutil.copy2(fake_commands / "python", fake_python)
+    fake_python.chmod(0o755)
+
+    archive_root = tmp_path / "archive"
+    (archive_root / "bin").mkdir(parents=True)
+    (archive_root / "worker").mkdir()
+    staged_binary = archive_root / "bin" / "pm-host"
+    staged_binary.write_text("candidate pm-host")
+    staged_binary.chmod(0o755)
+    worker = archive_root / "worker" / "worker.pyz"
+    worker.write_text("candidate worker")
+    (archive_root / "worker" / "worker-bundle.json").write_text("{}\n")
+    (archive_root / "worker" / "worker.pyz.sha256").write_text(
+        subprocess.check_output(["sha256sum", "worker.pyz"], cwd=archive_root / "worker", text=True)
+    )
+    (archive_root / "bin" / "pm-host.sha256").write_text(
+        subprocess.check_output(["sha256sum", "pm-host"], cwd=archive_root / "bin", text=True)
+    )
+    archive = tmp_path / "release.tar.gz"
+    subprocess.run(["tar", "-czf", str(archive), "-C", str(archive_root), "bin", "worker"], check=True)
+
+    deployed_script = tmp_path / "proofmesh-host-deploy.sh"
+    script_text = (ROOT / "deploy" / "proofmesh-host-deploy.sh").read_text()
+    for old, new in {
+        'BASE_DIR="/opt/proofmesh"': f'BASE_DIR={base_dir.as_posix()!r}',
+        'VENV_PYTHON="${BASE_DIR}/venv/bin/python"': 'VENV_PYTHON="${BASE_DIR}/venv/bin/python"',
+        'SERVER_ENV="/etc/proofmesh/server.env"': f'SERVER_ENV={server_env.as_posix()!r}',
+        'HOST_ENV="/etc/proofmesh/pm-host.env"': f'HOST_ENV={host_env.as_posix()!r}',
+    }.items():
+        script_text = script_text.replace(old, new)
+    _write_deploy_stub(deployed_script, script_text)
+
+    result = subprocess.run(
+        [str(deployed_script), "abcdef123456"],
+        input=archive.read_bytes(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PATH": f"{fake_commands}{os.pathsep}{os.environ['PATH']}"},
+        check=False,
+    )
+    return bin_dir / "pm-host", result
+
+
+@linux
+def test_failed_first_install_removes_candidate_symlink(tmp_path):
+    live_link, result = _run_failed_staging_deploy(tmp_path, prior_target=None)
+
+    assert result.returncode != 0
+    assert not live_link.exists()
+    assert not live_link.is_symlink()
+
+
+@linux
+def test_failed_upgrade_restores_previous_binary_symlink(tmp_path):
+    old_binary = tmp_path / "proofmesh" / "bin" / "pm-host-old"
+    live_link, result = _run_failed_staging_deploy(tmp_path, prior_target=old_binary)
+
+    assert result.returncode != 0
+    assert live_link.is_symlink()
+    assert live_link.resolve() == old_binary

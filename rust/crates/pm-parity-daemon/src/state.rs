@@ -231,7 +231,9 @@ impl CheckpointPayload {
             for subtask in &task.subtasks {
                 if subtask.state == STATUS_COMPLETED {
                     self.subtasks_completed += 1;
-                    self.candidate_cost_spent += subtask.candidate_cost;
+                    self.candidate_cost_spent = self
+                        .candidate_cost_spent
+                        .saturating_add(subtask.candidate_cost);
                 }
             }
         }

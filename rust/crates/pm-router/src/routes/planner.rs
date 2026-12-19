@@ -306,23 +306,25 @@ fn parse_create_task_input(
             "decomposed or overlay task creation requires Python fallback upstream",
         ));
     }
-    if map
-        .get("shared_child_ids")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return Err(ApiError::bad_request(
-            "a new task has no existing nodes to use as shared children",
-        ));
+    match map.get("shared_child_ids") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(ids)) if ids.is_empty() => {}
+        Some(Value::Array(_)) => {
+            return Err(ApiError::bad_request(
+                "a new task has no existing nodes to use as shared children",
+            ));
+        }
+        Some(_) => return Err(ApiError::bad_request("shared_child_ids must be a list")),
     }
-    if map
-        .get("helpers")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return Err(ApiError::bad_request(
-            "initial helpers require a glue proof",
-        ));
+    match map.get("helpers") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) if text.trim().is_empty() => {}
+        Some(Value::String(_)) => {
+            return Err(ApiError::bad_request(
+                "initial helpers require a glue proof",
+            ));
+        }
+        Some(_) => return Err(ApiError::bad_request("helpers must be a string")),
     }
 
     let module_name = required_string(map, "module_name")?;
@@ -976,5 +978,34 @@ pub async fn task_certificate(
     {
         Ok(payload) => json_response(&payload),
         Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_create_rejects_mistyped_decomposition_fields() {
+        let body = json!({
+            "module_name": "Fixture",
+            "frozen_statement": "fixture",
+            "helpers": "",
+            "shared_child_ids": []
+        });
+        assert!(parse_create_task_input(body.as_object().unwrap(), "lean").is_ok());
+
+        let statuses = [
+            ("helpers", json!(["helper"])),
+            ("shared_child_ids", json!("child")),
+        ]
+        .map(|(key, value)| {
+            let mut invalid = body.clone();
+            invalid[key] = value;
+            parse_create_task_input(invalid.as_object().unwrap(), "lean")
+                .err()
+                .map(|err| err.into_response().status())
+        });
+        assert_eq!(statuses, [Some(StatusCode::BAD_REQUEST); 2]);
     }
 }

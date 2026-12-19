@@ -234,11 +234,16 @@ pub fn run(options: Options, shared: bool) -> Result<(), Error> {
                     10
                 }
             }
-            Err(Error::Transport | Error::Status(429 | 500..=599) | Error::NotReady)
+            Err(err @ (Error::Transport | Error::Status(429 | 500..=599) | Error::NotReady))
                 if !options.once =>
             {
                 let wait = delay;
                 delay = (delay * 2).min(60);
+                if matches!(err, Error::Status(429)) {
+                    eprintln!(
+                        "pm-worker: HTTP 429 rate-limited (gzip enabled; check proxy Accept-Encoding policy or host rate limit); backing off {wait}s"
+                    );
+                }
                 wait
             }
             Err(e) => return Err(e),

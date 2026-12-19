@@ -535,6 +535,98 @@ async fn notice_feeds_apply_route_audience_privacy_and_time() {
     assert_eq!(agents["next_cursor"], 5);
     assert_eq!(agents["schedule"]["mode"], "normal");
 }
+
+#[tokio::test]
+async fn prover_broadcasts_fetches_notices_and_schedule_in_one_repo_call() {
+    struct SingleCallNoticeRepo(MockRepo);
+
+    #[async_trait::async_trait]
+    impl pm_data::ClusterRepository for SingleCallNoticeRepo {
+        async fn health_check(&self) -> Result<(), DataError> {
+            unimplemented!()
+        }
+        async fn maintenance(&self) -> Result<MaintenanceState, DataError> {
+            unimplemented!()
+        }
+        async fn schedule_policy(&self, _now: f64) -> Result<SchedulePolicyRecord, DataError> {
+            panic!("prover_broadcasts must not open a separate schedule_policy query")
+        }
+        async fn notice_feed(
+            &self,
+            _now: f64,
+            _query: &NoticeFeedQuery,
+        ) -> Result<Vec<SiteNoticeRecord>, DataError> {
+            panic!("prover_broadcasts must use notice_feed_with_schedule")
+        }
+        async fn notice_feed_with_schedule(
+            &self,
+            now: f64,
+            query: &NoticeFeedQuery,
+        ) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
+            self.0.notice_feed_with_schedule(now, query).await
+        }
+        async fn cluster_live_snapshot(
+            &self,
+            _now: f64,
+            _online_window_seconds: f64,
+        ) -> Result<ClusterLiveRaw, DataError> {
+            unimplemented!()
+        }
+        async fn live_projection_with_details(
+            &self,
+            _now: f64,
+            _online_window_seconds: f64,
+            _private: bool,
+            _task_details: bool,
+        ) -> Result<ClusterLiveRaw, DataError> {
+            unimplemented!()
+        }
+        async fn dispatch_tasks(&self, _backend: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
+            unimplemented!()
+        }
+        async fn dispatch_nodes(
+            &self,
+            _task_id: &str,
+            _now: f64,
+        ) -> Result<Vec<DispatchNodeRow>, DataError> {
+            unimplemented!()
+        }
+        async fn negative_cache_families(
+            &self,
+            _task_id: &str,
+        ) -> Result<Vec<(String, String)>, DataError> {
+            unimplemented!()
+        }
+        async fn skeleton_holes(
+            &self,
+            _task_id: &str,
+        ) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
+            unimplemented!()
+        }
+    }
+
+    let db = repo();
+    db.seed(|s| {
+        s.notices.push((
+            SiteNoticeRecord {
+                id: 9,
+                audience: "agent".into(),
+                body: "Maintenance".into(),
+                level: "info".into(),
+                action: "inform".into(),
+                starts_at: 90.,
+                ..Default::default()
+            },
+            None,
+        ));
+    });
+    let svc = LiveService::new(SingleCallNoticeRepo(db), (), &config(), Default::default());
+    let feed = svc.prover_broadcasts("Ada", 100.).await.unwrap();
+    assert_eq!(feed["notices"].as_array().unwrap().len(), 1);
+    assert_eq!(feed["notices"][0]["id"], 9);
+    assert_eq!(feed["next_cursor"], 9);
+    assert_eq!(feed["schedule"]["mode"], "normal");
+}
 #[tokio::test]
 async fn live_task_solvability_requires_only_the_cluster_snapshot() {
     // Erase TaskRepository from the service's type so per-task reads cannot compile.

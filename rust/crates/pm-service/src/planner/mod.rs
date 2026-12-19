@@ -269,6 +269,16 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "frozen_statement must not be empty".into(),
             ));
         }
+        // The contract checks a shared prelude through the task's verification backend
+        // before storing it. This control plane cannot run that check, so fail closed
+        // instead of persisting unchecked Lean declarations.
+        if !input.shared_prelude.trim().is_empty() {
+            return Err(DomainError::BadRequest(
+                "shared_prelude requires an upstream that checks it through the task's \
+                 verification backend before storing it"
+                    .into(),
+            ));
+        }
         let tags = compute_updated_task_tags(
             &actor.role,
             &task_id,
@@ -298,7 +308,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             imports: validated_imports,
             backend,
             allowed_imports: permitted.into_iter().collect(),
-            shared_prelude: input.shared_prelude,
+            // The guard above rejects every non-blank prelude, and downstream SQL compares
+            // `tasks.shared_prelude` against the exact empty string, so normalize a blank
+            // input instead of storing it verbatim.
+            shared_prelude: String::new(),
             owner_planner,
             co_planners,
             priority,
@@ -668,6 +681,61 @@ mod tests {
             ));
         }
         assert_eq!(restarted.planner_permission().await.unwrap(), replacement);
+    }
+
+    #[tokio::test]
+    async fn create_task_rejects_a_shared_prelude_the_rust_host_cannot_check() {
+        let repo = MockPlannerRepo::new();
+        let svc = PlannerWriteService::new(repo.clone());
+        let alice = PlannerActor {
+            role: "planner".into(),
+            member_id: Some("Alice".into()),
+        };
+        let input = CreateTaskInput {
+            task_id: "L-prelude".into(),
+            root_node_id: "r_prelude".into(),
+            module_name: "Conjectures.Demo.Prelude".into(),
+            frozen_statement: "theorem t : True := by sorry".into(),
+            imports: vec!["Mathlib".into()],
+            backend: "lean".into(),
+            allowed_imports: None,
+            shared_prelude: "section\nnamespace ProofMesh.Shared\ndef shared : Nat := 1\nend ProofMesh.Shared\nend".into(),
+            owner_planner: None,
+            co_planners: vec![],
+            priority: 10,
+            tags: vec![],
+            dispatch_enabled: true,
+            catalogue_paused: None,
+        };
+
+        // The documented contract checks a shared prelude through the task's verification
+        // backend before storing it. The Rust control plane cannot, so it must fail closed
+        // instead of persisting unchecked Lean declarations.
+        assert!(matches!(
+            svc.create_task(&alice, input.clone()).await.unwrap_err(),
+            DomainError::BadRequest(_)
+        ));
+
+        // A blank prelude is normalized to the empty string the downstream SQL expects
+        // (`tasks.shared_prelude = ''`), never stored verbatim.
+        for (index, blank_prelude) in ["  \n ", "\u{0b}", "\u{0c}"].into_iter().enumerate() {
+            let mut blank = input.clone();
+            blank.task_id = format!("L-prelude-{index}");
+            blank.root_node_id = format!("r_prelude_{index}");
+            blank.shared_prelude = blank_prelude.into();
+            assert!(svc.create_task(&alice, blank).await.is_ok());
+            let stored = repo.inspect(|state| {
+                state
+                    .created_tasks
+                    .last()
+                    .map(|params| params.shared_prelude.clone())
+                    .unwrap_or_default()
+            });
+            assert_eq!(
+                stored, "",
+                "a blank shared_prelude must be stored as an empty string, not {blank_prelude:?}"
+            );
+        }
     }
 
     #[tokio::test]

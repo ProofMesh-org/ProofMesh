@@ -38,7 +38,7 @@ pub(super) fn supervise<T: Send>(
     if lease.state(now) != State::Running {
         return Err(Error::NotReady);
     }
-    let interval = (lease.deadline.duration_since(now) / 3).max(Duration::from_millis(10));
+    let mut wait = (lease.deadline.duration_since(now) / 3).max(Duration::from_millis(10));
     let deadline = Mutex::new(lease.deadline);
     let cancel = AtomicBool::new(false);
     let (done_tx, done_rx) = mpsc::channel();
@@ -72,7 +72,7 @@ pub(super) fn supervise<T: Send>(
             let _ = done_tx.send(());
             value
         });
-        while let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(interval) {
+        while let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(wait) {
             if cancel.load(Ordering::Acquire) || lease.state(Instant::now()) != State::Running {
                 break;
             }
@@ -80,10 +80,19 @@ pub(super) fn supervise<T: Send>(
             if result.is_ok() {
                 *deadline.lock().unwrap() = lease.deadline;
             }
-            if lease.state(Instant::now()) != State::Running || cancel.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if lease.state(now) != State::Running || cancel.load(Ordering::Acquire) {
                 cancel.store(true, Ordering::Release);
                 break;
             }
+            let remaining = lease.deadline.saturating_duration_since(now);
+            wait = if result.is_ok() {
+                (remaining / 3).max(Duration::from_millis(10))
+            } else {
+                (remaining / 2)
+                    .min(Duration::from_secs(1))
+                    .max(Duration::from_millis(10))
+            };
         }
         let value = worker.join();
         let _ = exit_tx.send(());

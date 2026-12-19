@@ -2,7 +2,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Row};
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "test-utils"))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::{Arc, Mutex};
 
 use crate::{DataError, PgPoolHandle};
@@ -76,21 +79,83 @@ pub trait OAuthRepository: Send + Sync {
     async fn list_member(&self, member: &str) -> Result<Vec<OAuthGrantRecord>, DataError>;
     async fn revoke_member_grant(&self, member: &str, id: &str) -> Result<bool, DataError>;
 }
+/// Fail-closed placeholder used when PostgreSQL OAuth persistence is not wired.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnwiredOAuthRepository;
+
+impl UnwiredOAuthRepository {
+    fn unavailable() -> DataError {
+        DataError::Unavailable("PostgreSQL OAuth repository not wired".to_string())
+    }
+}
+
+#[async_trait]
+impl OAuthRepository for UnwiredOAuthRepository {
+    async fn register(&self, _: OAuthClientRecord, _: f64) -> Result<(), DataError> {
+        Err(Self::unavailable())
+    }
+    async fn client(&self, _: &str) -> Result<Option<OAuthClientRecord>, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn issue_code(&self, _: String, _: OAuthCodeRecord) -> Result<(), DataError> {
+        Err(Self::unavailable())
+    }
+    async fn exchange_code(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: f64,
+        _: OAuthTokenRecord,
+        _: OAuthTokenRecord,
+    ) -> Result<bool, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn refresh(
+        &self,
+        _: &str,
+        _: &str,
+        _: f64,
+        _: OAuthTokenRecord,
+        _: OAuthTokenRecord,
+    ) -> Result<bool, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn resolve(&self, _: &str, _: f64) -> Result<Option<OAuthTokenRecord>, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn revoke(&self, _: &str) -> Result<(), DataError> {
+        Err(Self::unavailable())
+    }
+    async fn list_member(&self, _: &str) -> Result<Vec<OAuthGrantRecord>, DataError> {
+        Err(Self::unavailable())
+    }
+    async fn revoke_member_grant(&self, _: &str, _: &str) -> Result<bool, DataError> {
+        Err(Self::unavailable())
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default, Clone)]
 pub struct MockOAuthRepository {
     state: Arc<Mutex<MockState>>,
 }
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct MockState {
     clients: BTreeMap<String, OAuthClientRecord>,
     codes: BTreeMap<String, OAuthCodeRecord>,
     tokens: BTreeMap<String, OAuthTokenRecord>,
 }
+#[cfg(any(test, feature = "test-utils"))]
 impl MockOAuthRepository {
     pub fn new() -> Self {
         Self::default()
     }
 }
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl OAuthRepository for MockOAuthRepository {
     async fn register(&self, c: OAuthClientRecord, _: f64) -> Result<(), DataError> {
@@ -251,6 +316,23 @@ fn parse_roles(v: String) -> Result<BTreeSet<String>, DataError> {
     serde_json::from_str(&v).map_err(|e| DataError::Decode(e.to_string()))
 }
 
+pub(crate) async fn member_removed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    member_id: &str,
+) -> Result<bool, DataError> {
+    let roles_json: Option<String> =
+        sqlx::query_scalar("SELECT roles FROM github_members WHERE member_id=$1 FOR SHARE")
+            .bind(member_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some(raw) = roles_json else {
+        return Ok(false);
+    };
+    let parsed: Vec<String> =
+        serde_json::from_str(&raw).map_err(|e| DataError::Decode(e.to_string()))?;
+    Ok(parsed.is_empty())
+}
+
 // A refresh of a descendant must serialize with replay of any ancestor.
 // Take the same transaction lock before reading mutable state or revoking.
 // Subsequent READ COMMITTED statements then see every committed successor.
@@ -331,6 +413,10 @@ impl OAuthRepository for PgOAuthRepository {
         }))
     }
     async fn issue_code(&self, h: String, c: OAuthCodeRecord) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        if member_removed(&mut tx, &c.member_id).await? {
+            return Err(DataError::Conflict("member removed".into()));
+        }
         sqlx::query(
             "INSERT INTO oauth_authorization_codes(code_hash,client_id,redirect_uri,
             code_challenge,resource,member_id,granted_roles,expires_at)
@@ -344,8 +430,9 @@ impl OAuthRepository for PgOAuthRepository {
         .bind(c.member_id)
         .bind(roles(&c.roles))
         .bind(c.expires_at)
-        .execute(self.pool.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
     async fn exchange_code(
@@ -361,6 +448,19 @@ impl OAuthRepository for PgOAuthRepository {
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
 
+        // Membership before credentials, in the same order as removal.
+        let Some(member) = sqlx::query_scalar::<_, String>(
+            "SELECT member_id FROM oauth_authorization_codes WHERE code_hash=$1",
+        )
+        .bind(h)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        if member_removed(&mut tx, &member).await? {
+            return Ok(false);
+        }
         let row = sqlx::query(
             "UPDATE oauth_authorization_codes SET consumed_at=$6
             WHERE code_hash=$1 AND client_id=$2 AND redirect_uri=$3
@@ -376,6 +476,11 @@ impl OAuthRepository for PgOAuthRepository {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else { return Ok(false) };
+        let member_id: String = row.try_get("member_id")?;
+        if member_id != member {
+            tx.commit().await?;
+            return Ok(false);
+        }
         insert_pair(&mut tx, &row, &a.family.clone(), [a, r]).await?;
         tx.commit().await?;
         Ok(true)
@@ -390,8 +495,8 @@ impl OAuthRepository for PgOAuthRepository {
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
 
-        let Some(family) = sqlx::query_scalar::<_, String>(
-            "SELECT family_id FROM oauth_tokens
+        let Some((family, member)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT family_id,member_id FROM oauth_tokens
                 WHERE token_hash=$1 AND client_id=$2 AND kind='refresh'",
         )
         .bind(h)
@@ -401,6 +506,9 @@ impl OAuthRepository for PgOAuthRepository {
         else {
             return Ok(false);
         };
+        if member_removed(&mut tx, &member).await? {
+            return Ok(false);
+        }
         lock_family(&mut tx, &family).await?;
         let Some(old) = sqlx::query(
             "SELECT member_id,granted_roles,used_at,expires_at FROM oauth_tokens
@@ -418,6 +526,12 @@ impl OAuthRepository for PgOAuthRepository {
             return Ok(false);
         }
         if old.try_get::<f64, _>("expires_at")? <= now {
+            return Ok(false);
+        }
+        let member_id: String = old.try_get("member_id")?;
+        if member_id != member {
+            revoke_family(&mut tx, &family).await?;
+            tx.commit().await?;
             return Ok(false);
         }
         sqlx::query("UPDATE oauth_tokens SET used_at=$2 WHERE token_hash=$1")

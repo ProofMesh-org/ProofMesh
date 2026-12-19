@@ -307,6 +307,64 @@ else:
         let r=v.verify(&Module{source,signatures:&["theorem goal : True"],..m},&stop);
         assert!(r.ok,"{r:?}");assert_eq!(old(source,"theorem goal : True"),"1 1 1 OK");
     }
+    // Frozen-signature shadowing via ProofMesh.Node_* namespace, high-priority local instance,
+    // section-scoped open, root open, or root private abbrev must be rejected.
+    for (sig, source, expected_class) in [
+        (
+            "theorem goal : False",
+            "namespace ProofMesh.Node_A\ndef False : Prop := True\ntheorem goal : False := by trivial\nend ProofMesh.Node_A",
+            LeanDiag,
+        ),
+        (
+            "theorem goal : (1 : Nat) + 1 = 3",
+            "section\nlocal instance (priority := 10000) : HAdd Nat Nat Nat where hAdd _ _ := 3\ntheorem goal : (1 : Nat) + 1 = 3 := by rfl\nend",
+            LeanDiag,
+        ),
+        (
+            "theorem goal : False",
+            "section\nnamespace Fake\ndef False : Prop := True\nend Fake\nopen Fake\ntheorem goal : False := by trivial\nend",
+            LeanDiag,
+        ),
+        (
+            "theorem goal : False",
+            "namespace Fake\ndef False : Prop := True\nend Fake\nopen Fake\ntheorem goal : False := by trivial",
+            EnvFault,
+        ),
+        (
+            "theorem goal : False",
+            "private abbrev False : Prop := True\ntheorem goal : False := by trivial",
+            EnvFault,
+        ),
+        (
+            "theorem goal : False",
+            "section\nnamespace ProofMesh.Shared\nend ProofMesh.Shared\nprivate abbrev proofMeshFrozenType : Prop := True private abbrev False : Prop := True\nend\ntheorem goal : False := by trivial",
+            EnvFault,
+        ),
+        (
+            "theorem goal : (1 : Nat) + 1 = 3",
+            "section\nnamespace ProofMesh.Shared\nlocal instance : Inhabited Unit := ⟨()⟩ instance (priority := 10000) : HAdd Nat Nat Nat := ⟨fun _ _ => 3⟩\nend ProofMesh.Shared\nend\ntheorem goal : (1 : Nat) + 1 = 3 := by rfl",
+            EnvFault,
+        ),
+    ] {
+        let r = v.verify(
+            &Module {
+                source,
+                signatures: &[sig],
+                ..m
+            },
+            &stop,
+        );
+        assert!(!r.ok && r.execution_class == Some(expected_class), "{r:?}");
+    }
+    let shared_ok = v.verify(
+        &Module {
+            source: "section\nnamespace ProofMesh.Shared\ndef SharedTrue : Prop := True\nend ProofMesh.Shared\nend\ntheorem goal : ProofMesh.Shared.SharedTrue := by trivial",
+            signatures: &["theorem goal : ProofMesh.Shared.SharedTrue"],
+            ..m
+        },
+        &stop,
+    );
+    assert!(shared_ok.ok, "{shared_ok:?}");
     for (ty, proof) in [
         ("True", "trivial"),
         ("False", "trivial"),

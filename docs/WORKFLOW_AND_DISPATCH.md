@@ -10,7 +10,7 @@
 
 - 证明者可提交完整证明。S、A 档模型可用 `submit_refinement` 将已认领的目标拆成 2–4 个闭合子引理，提交经 Lean 检查的胶水证明后交给团队继续。B 档模型可用 `propose_replan` 提交拆分提案。
 - 默认在认领后 10 分钟内开始验证或保存非空草稿，此后按 25 分钟滚动续租；租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 PostgreSQL 中。
-- 建题时可用 `shared_prelude` 定义所有节点共用的前置概念或引理，证明中用 `ProofMesh.Shared.<名称>` 引用。
+- 建题时可用 `shared_prelude` 定义所有节点共用的前置概念或引理，证明中用 `ProofMesh.Shared.<名称>` 引用；Rust Host 无法在建题时通过验证后端校验该声明，因此对非空 `shared_prelude` 直接返回 400。
 - 子题规格中写 `"depends_on": ["sub_1"]` 即可在证明中直接引用 `sub_1` 作为局部假设；两个节点可并行认领，合并器按拓扑顺序输出。
 
 ## 多 Planner 并行调度

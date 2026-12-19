@@ -665,7 +665,10 @@ pub(super) async fn enqueue_verification_job(
                 .bind(&synced.record.job_id)
                 .fetch_one(&mut *tx)
                 .await?;
-            let record = decode_public_verification_job(&requeued)?;
+            let mut record = decode_public_verification_job(&requeued)?;
+            if repo.native_verification {
+                super::runner::dispatch(&mut tx, req, &mut record).await?;
+            }
             emit_notify(
                 &mut tx,
                 &repo.notify_channel,
@@ -684,7 +687,7 @@ pub(super) async fn enqueue_verification_job(
                     .job_id(Some(record.job_id.as_str()))
                     .member_id(Some(req.member_id.as_str()))
                     .transition(Some("FAILED"), Some("QUEUED"))
-                    .anomaly("enqueue_no_worker_bridge")
+                    .detail_kv("native_worker", json!(repo.native_verification))
                     .detail_kv("operation", json!(record.operation))
                     .detail_kv("requeued", json!(true))
                     .detail_kv("replayed", json!(false));
@@ -753,7 +756,10 @@ pub(super) async fn enqueue_verification_job(
             .bind(Some(cached_json.as_str()))
             .fetch_one(&mut *tx)
             .await?;
-        let record = decode_public_verification_job(&inserted)?;
+        let mut record = decode_public_verification_job(&inserted)?;
+        if repo.native_verification {
+            super::runner::dispatch(&mut tx, req, &mut record).await?;
+        }
         tx.commit().await?;
         return Ok(record);
     }
@@ -822,7 +828,10 @@ pub(super) async fn enqueue_verification_job(
         .fetch_one(&mut *tx)
         .await?;
 
-    let record = decode_public_verification_job(&inserted)?;
+    let mut record = decode_public_verification_job(&inserted)?;
+    if repo.native_verification {
+        super::runner::dispatch(&mut tx, req, &mut record).await?;
+    }
     emit_notify(
         &mut tx,
         &repo.notify_channel,
@@ -841,7 +850,7 @@ pub(super) async fn enqueue_verification_job(
             .job_id(Some(record.job_id.as_str()))
             .member_id(Some(req.member_id.as_str()))
             .transition(None::<&str>, Some("QUEUED"))
-            .anomaly("enqueue_no_worker_bridge")
+            .detail_kv("native_worker", json!(repo.native_verification))
             .detail_kv("operation", json!(record.operation))
             .detail_kv("requeued", json!(false))
             .detail_kv("replayed", json!(false));
@@ -895,9 +904,16 @@ pub(super) async fn commit_verified_proof(
     repo: &PgRepositories,
     req: &CommitVerifiedProofRequest,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
-    let started = Instant::now();
-    let mut tx = repo.pool.begin_read_write().await?;
+    let tx = repo.pool.begin_read_write().await?;
+    commit_in_transaction(repo, req, tx).await
+}
 
+pub(super) async fn commit_in_transaction(
+    repo: &PgRepositories,
+    req: &CommitVerifiedProofRequest,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<CommitVerifiedProofOutcome, DataError> {
+    let started = Instant::now();
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at
          FROM nodes WHERE node_id = $1 FOR UPDATE",
@@ -1044,7 +1060,10 @@ pub(super) async fn commit_verified_proof(
             .submission_id(req.submission_id.as_deref())
             .member_id(Some(req.member_key.as_str()))
             .transition(Some("LEASED"), Some("VERIFIED"))
-            .anomaly_if(req.submission_id.is_some(), "submission_attempt_left_open")
+            .anomaly_if(
+                !repo.native_verification && req.submission_id.is_some(),
+                "submission_attempt_left_open",
+            )
             .detail_kv("merge_version", json!(outcome.merge_version))
             .detail_kv("task_ready_for_merge", json!(outcome.task_ready_for_merge))
             .detail_kv("replayed", json!(false));
