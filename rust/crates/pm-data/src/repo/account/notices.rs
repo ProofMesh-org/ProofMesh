@@ -1,50 +1,82 @@
 use super::*;
 
-pub(super) async fn publish_global_notice(
-    repo: &PgRepositories,
-    params: &PublishNoticeDbParams,
-) -> Result<SiteNoticeRecord, DataError> {
-    let started = Instant::now();
-    let mut tx = repo.pool.begin_read_write().await?;
-    let existing = sqlx::query(
-        "SELECT id, publisher, request_key, audience, body, level, public, action, task_id, \
-                    created_at, starts_at, expires_at, deadline \
-             FROM global_notices WHERE publisher = $1 AND request_key = $2",
-    )
-    .bind(&params.publisher)
-    .bind(&params.request_key)
-    .fetch_optional(&mut *tx)
-    .await?;
+/// Transaction-scoped lock key for one `(publisher, request_key)` idempotency pair. The length
+/// prefix keeps distinct pairs from colliding in the advisory-lock hash.
+fn notice_lock_key(publisher: &str, request_key: &str) -> String {
+    format!("{}:{}:{}", publisher.len(), publisher, request_key)
+}
 
-    let start = params.starts_at.unwrap_or_else(|| match existing.as_ref() {
-        Some(r) => r.try_get::<f64, _>("created_at").unwrap_or(params.now),
-        None => params.now,
-    });
-    let deadline = if params.action == "pause" && params.deadline.is_none() {
+/// A `pause` notice without an explicit deadline hands off five minutes after it starts.
+fn notice_deadline(params: &PublishNoticeDbParams, start: f64) -> Option<f64> {
+    if params.action == "pause" && params.deadline.is_none() {
         Some(match params.expires_at {
             Some(exp) => (start + 300.0).min(exp),
             None => start + 300.0,
         })
     } else {
         params.deadline
-    };
+    }
+}
+
+/// `request_key` is the publisher's idempotency key. Replay the stored notice when the retry
+/// carries the same request, and reject it when the key was reused for a different notice.
+fn replay_published_notice(
+    r: &sqlx::postgres::PgRow,
+    params: &PublishNoticeDbParams,
+) -> Result<SiteNoticeRecord, DataError> {
+    let prev = decode_notice_row(r)?;
+    let start = params.starts_at.unwrap_or(prev.created_at);
+    let deadline = notice_deadline(params, start);
+    let same = prev.audience == params.audience
+        && prev.level == params.level
+        && prev.public == params.public
+        && prev.body == params.body
+        && prev.action == params.action
+        && prev.task_id == params.task_id
+        && prev.starts_at == start
+        && prev.expires_at == params.expires_at
+        && prev.deadline == deadline;
+    if !same {
+        return Err(DataError::Conflict(
+            "request_key already used for another notice".into(),
+        ));
+    }
+    Ok(prev)
+}
+
+pub(super) async fn publish_global_notice(
+    repo: &PgRepositories,
+    params: &PublishNoticeDbParams,
+) -> Result<SiteNoticeRecord, DataError> {
+    let started = Instant::now();
+    let mut tx = repo.pool.begin_read_write().await?;
+    // Serialize publishes that share an idempotency key. A retry must observe the committed
+    // notice of an in-flight publisher instead of racing it: without this lock the retry's
+    // lookup cannot see the uncommitted row, and it would either hit the unique violation or
+    // fail the time-window validation below before ever reaching the replay.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(notice_lock_key(&params.publisher, &params.request_key))
+        .execute(&mut *tx)
+        .await?;
+    // `request_key` is the publisher's idempotency key, so both the pre-check and the
+    // post-conflict lookup read the same row.
+    let by_request_key = "SELECT id, publisher, request_key, audience, body, level, public, \
+                          action, task_id, created_at, starts_at, expires_at, deadline \
+                          FROM global_notices WHERE publisher = $1 AND request_key = $2";
+    let existing = sqlx::query(by_request_key)
+        .bind(&params.publisher)
+        .bind(&params.request_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+    let start = params.starts_at.unwrap_or_else(|| match existing.as_ref() {
+        Some(r) => r.try_get::<f64, _>("created_at").unwrap_or(params.now),
+        None => params.now,
+    });
+    let deadline = notice_deadline(params, start);
 
     if let Some(prev_row) = existing {
-        let prev = decode_notice_row(&prev_row)?;
-        let same = prev.audience == params.audience
-            && prev.level == params.level
-            && prev.public == params.public
-            && prev.body == params.body
-            && prev.action == params.action
-            && prev.task_id == params.task_id
-            && prev.starts_at == start
-            && prev.expires_at == params.expires_at
-            && prev.deadline == deadline;
-        if !same {
-            return Err(DataError::Conflict(
-                "request_key already used for another notice".into(),
-            ));
-        }
+        let prev = replay_published_notice(&prev_row, params)?;
         tx.commit().await?;
         return Ok(prev);
     }
@@ -65,6 +97,7 @@ pub(super) async fn publish_global_notice(
              (publisher, request_key, audience, body, level, public, action, task_id, \
               starts_at, expires_at, deadline, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             ON CONFLICT (publisher, request_key) DO NOTHING \
              RETURNING id, publisher, request_key, audience, body, level, public, action, task_id, \
                        created_at, starts_at, expires_at, deadline",
     )
@@ -80,8 +113,20 @@ pub(super) async fn publish_global_notice(
     .bind(params.expires_at)
     .bind(deadline)
     .bind(params.now)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(inserted) = inserted else {
+        // A concurrent publish with the same request_key committed first. Replay its notice
+        // instead of surfacing the unique violation, and leave its side effects alone.
+        let row = sqlx::query(by_request_key)
+            .bind(&params.publisher)
+            .bind(&params.request_key)
+            .fetch_one(&mut *tx)
+            .await?;
+        let prev = replay_published_notice(&row, params)?;
+        tx.commit().await?;
+        return Ok(prev);
+    };
     let notice = decode_notice_row(&inserted)?;
 
     let mut capped_nodes_count: usize = 0;
