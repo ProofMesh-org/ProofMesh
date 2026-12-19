@@ -306,23 +306,25 @@ fn parse_create_task_input(
             "decomposed or overlay task creation requires Python fallback upstream",
         ));
     }
-    if map
-        .get("shared_child_ids")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return Err(ApiError::bad_request(
-            "a new task has no existing nodes to use as shared children",
-        ));
+    match map.get("shared_child_ids") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(ids)) if ids.is_empty() => {}
+        Some(Value::Array(_)) => {
+            return Err(ApiError::bad_request(
+                "a new task has no existing nodes to use as shared children",
+            ));
+        }
+        Some(_) => return Err(ApiError::bad_request("shared_child_ids must be a list")),
     }
-    if map
-        .get("helpers")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return Err(ApiError::bad_request(
-            "initial helpers require a glue proof",
-        ));
+    match map.get("helpers") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) if text.trim().is_empty() => {}
+        Some(Value::String(_)) => {
+            return Err(ApiError::bad_request(
+                "initial helpers require a glue proof",
+            ));
+        }
+        Some(_) => return Err(ApiError::bad_request("helpers must be a string")),
     }
 
     let module_name = required_string(map, "module_name")?;
