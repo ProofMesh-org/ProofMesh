@@ -61,6 +61,12 @@ SH
 - [PG 集成测试](../rust/crates/pm-data/tests/pg_projects.rs) 从旧版 schema 升级并重跑迁移，检查全局调度、维护开关、并发认领、租约过期、清单更新期间的重放、复核退回，以及事件写入失败时交付与租约一起回滚。
 - [HTTP 黑盒样例](../rust/crates/pm-host/tests/project_workbenches.rs) 在 `alpha` 和 `beta` 分别绑定 [725](../rust/crates/pm-host/tests/fixtures/bench-725.json) 与 [Lean 4](../rust/crates/pm-host/tests/fixtures/bench-lean4.json) 清单。`Author` 在 `alpha` 认领 `probe`，725 升版并暂停后仍按 0.1.0 提交 `probe_report`。`Plan` 接受后引用回执中的 `delivery_id` 和 `version` 创建 `theorem`。读 `/alpha/work/theorem` 应见 `OPEN`、`unverified` 和原始证据等级 `numerical`。暂停期间 `Ada` 可继续认领 Lean 任务。通过 `beta` 读取或引用同一交付均返回 404。
 
+### 用新清单接入第三台
+
+同一个 Host 进程接着运行[第三台黑盒用例](../rust/crates/pm-host/tests/project_workbenches/third_manifest.rs)。它在运行时生成台名、工作种类与交付种类，只向 `alpha` 注册合成的行计数研究台。`Author` 认领并提交计数报告，`Plan` 复核。暂停第三台后，新建与新认领均返回 `bench_paused`，原请求仍能读回同一回执。Lean 台可以引用已接受版本，`Ada` 从新工作回查原文、摘要与复核人，证据仍是 `observation / unverified`。`beta` 不能引用该报告。
+
+这个用例只使用既有项目 HTTP 契约和临时数据，无需注册新的 Host 处理器、执行迁移或重启进程。它验证清单接入与数据流，未执行 Lean 证明。
+
 ### 复现研究台输入
 
 黑盒测试内置[一份 725 数值实验节选](../rust/crates/pm-host/tests/fixtures/bench-725-report.json)，常规 CI 无需其他仓库。可在 Linux x86_64 上把 [725 的固定提交](https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/86e38ff78014d2fa58d3cff36f1db1d92acf30df) 检出到同级目录，在 PM 根目录用 Bash 和 jq 比对。

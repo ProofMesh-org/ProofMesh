@@ -27,6 +27,9 @@ const REPORT: &str = include_str!("fixtures/bench-725-report.json");
 const CONTENT_SHA256: &str = "9c846cfe9838ba1c04a3791244a5c127b7b07f12963d24c2bb188cb9bca7ad31";
 const CONFIG_SHA256: &str = "820f66619a2f0fdf94a934d4c3fd8c2aa7caa6f56d21c855d893798a18db3ad3";
 
+#[path = "project_workbenches/third_manifest.rs"]
+mod third_manifest;
+
 struct Host {
     child: Child,
     base: String,
@@ -388,6 +391,7 @@ async fn exercise(dsn: String, schema: String) {
         "evidence_level":sample["proof_status"],"content":REPORT});
     let receipt = deliver(&host, &report).await;
     review_and_link(&host, receipt["delivery_id"].as_str().unwrap()).await;
+    third_manifest::exercise(&host).await;
     drop(host);
 
     let disabled = Host::start(&dsn, &schema, "none", &upstream, false).await;
