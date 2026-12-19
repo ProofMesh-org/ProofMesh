@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://proofmesh.org/contracts/runner-v1/job.schema.json",
+  "title": "ProofMesh Lab Runner Contract v1 Job",
+  "description": "Versioned container/CLI execution input contract for ProofMesh v4 pluggable lab runners and Lean 4 runners (#877, #954).",
+  "type": "object",
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+      "description": "Bounded ASCII protocol identifier aligned with ProofMesh-Verifier."
+    },
+    "runner_kind": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$",
+      "examples": [
+        "lean4",
+        "lab_probe"
+      ],
+      "description": "Runner kind identifier. Built-in reference kinds are 'lean4' and 'lab_probe'; external workbenches may define additional lowercase kinds matching this pattern without modifying the core schema."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "64-character lowercase hexadecimal SHA-256 digest."
+    },
+    "resource_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_memory_mb",
+        "max_cpus",
+        "max_output_bytes"
+      ],
+      "properties": {
+        "max_memory_mb": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 1048576,
+          "description": "Hard memory ceiling in MiB."
+        },
+        "max_cpus": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1024,
+          "description": "CPU quota in logical cores (fractional quotas allowed, e.g. 0.5)."
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1073741824,
+          "description": "Maximum combined byte budget for emitted artifacts and result payload."
+        },
+        "network": {
+          "type": "string",
+          "enum": [
+            "none",
+            "restricted"
+          ],
+          "default": "none",
+          "description": "Network isolation policy; defaults to 'none' (no egress) when omitted."
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "job_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "runner_kind": {
+      "$ref": "#/$defs/runner_kind"
+    },
+    "params": {
+      "type": "object",
+      "description": "Runner-specific input parameters included in canonical config_sha256."
+    },
+    "timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400,
+      "description": "Wall-clock execution timeout in seconds."
+    },
+    "resource_limits": {
+      "$ref": "#/$defs/resource_limits"
+    },
+    "project_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Optional ProofMesh /api/v4/projects identifier."
+    },
+    "work_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Optional ProofMesh work item identifier."
+    },
+    "work_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615,
+      "description": "Optional ProofMesh work revision aligned with ProofMesh-Verifier."
+    },
+    "bench_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Optional bound workbench identifier (e.g. 'parity-725', 'lean4-proof')."
+    },
+    "manifest_version": {
+      "$ref": "#/$defs/identifier",
+      "description": "Optional locked workbench manifest version (e.g. '0.1.0')."
+    },
+    "request_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Optional idempotency / verification request identifier."
+    },
+    "capability": {
+      "$ref": "#/$defs/identifier",
+      "description": "Optional ProofMesh-Verifier capability tag (e.g. 'lean4:l1', 'lab725:holdout-check')."
+    },
+    "environment_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Optional pinned execution environment identifier."
+    },
+    "source_delivery_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Optional upstream accepted delivery ID referenced by this job."
+    },
+    "source_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615,
+      "description": "Optional upstream accepted delivery version paired with source_delivery_id."
+    },
+    "input_content_sha256": {
+      "$ref": "#/$defs/sha256",
+      "description": "Optional SHA-256 digest of upstream delivery or source payload."
+    }
+  },
+  "required": [
+    "schema_version",
+    "job_id",
+    "runner_kind",
+    "params",
+    "timeout_secs",
+    "resource_limits"
+  ],
+  "dependentRequired": {
+    "source_delivery_id": [
+      "source_version"
+    ],
+    "source_version": [
+      "source_delivery_id"
+    ]
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "job_id": "job-probe-1000-1006",
+  "runner_kind": "lab_probe",
+  "ok": true,
+  "verdict": "passed",
+  "failure_class": null,
+  "trusted_execution": true,
+  "config_sha256": "6102c8efff8de9ec35ac03597e87cd89ba56c3acaa15fbf4dce23a82fff101c9",
+  "result_sha256": "fafeaaf69cafffad83d6a9fafdeabd90842c5cc24740573da8b421c0f5828825",
+  "metrics": {
+    "duration_ms": 0,
+    "checked_count": 4,
+    "passed_count": 4,
+    "failed_count": 0,
+    "min_representations": 18
+  },
+  "artifacts": [
+    {
+      "name": "probe-report.json",
+      "sha256": "050b775f91a191eb13c45a14de12f7002fc881a7a06b005d92254e95e4b16060",
+      "bytes": 850,
+      "media_type": "application/json"
+    }
+  ],
+  "diagnostics": "lab_probe even_goldbach_range satisfied for 4 sample(s) in [1000, 1006] (execution-only; does not set PM verification_status=verified)",
+  "summary": {
+    "mode": "even_goldbach_range",
+    "start_even": 1000,
+    "end_even": 1006,
+    "step": 2,
+    "require_min_representations": 1,
+    "all_satisfied": true,
+    "first_counterexample": null,
+    "evidence_level": "numerical"
+  },
+  "project_id": "demo",
+  "work_id": "work-parity-725",
+  "bench_id": "parity-725",
+  "manifest_version": "0.1.0",
+  "request_id": "req-probe-1000-1006",
+  "capability": "lab725:holdout-check",
+  "environment_id": "python-stdlib-v1",
+  "work_version": 1
+}

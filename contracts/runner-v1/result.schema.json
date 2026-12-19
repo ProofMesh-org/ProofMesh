@@ -1,0 +1,301 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://proofmesh.org/contracts/runner-v1/result.schema.json",
+  "title": "ProofMesh Lab Runner Contract v1 Result",
+  "description": "Versioned container/CLI execution result contract for ProofMesh v4 lab runners. Execution-level verdict='passed' records runner completion only and NEVER sets PM verification_status='verified' or auto-accepts a delivery (#877, #885, #954).",
+  "type": "object",
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+    },
+    "runner_kind": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "artifact_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9_-]|\\.[A-Za-z0-9_-])*(?:/[A-Za-z0-9](?:[A-Za-z0-9_-]|\\.[A-Za-z0-9_-])*)*$",
+      "description": "Bounded POSIX-style relative path; forbids '..', '.', leading '/', backslashes, drive prefixes, and empty segments."
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "sha256",
+        "bytes",
+        "media_type"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/artifact_name"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1073741824
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 127,
+          "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]{0,62}/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}$"
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "job_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "runner_kind": {
+      "$ref": "#/$defs/runner_kind"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "not_run",
+        "infra_fault"
+      ],
+      "description": "Aligned with ProofMesh-Verifier Outcome ('passed', 'failed', 'not_run', 'infra_fault')."
+    },
+    "failure_class": {
+      "enum": [
+        null,
+        "proof_rejected",
+        "resource_limit",
+        "timeout",
+        "environment",
+        "invalid_input"
+      ],
+      "description": "Aligned with ProofMesh-Verifier FailureClass plus runner CLI 'invalid_input'."
+    },
+    "trusted_execution": {
+      "type": "boolean",
+      "description": "MUST be false for offline/unverified dry-runs; verdict='passed' and verdict='failed' require trusted_execution=true."
+    },
+    "config_sha256": {
+      "$ref": "#/$defs/sha256",
+      "description": "SHA-256 of canonical JSON {params, runner_kind, schema_version}, or raw input bytes when job JSON cannot be parsed."
+    },
+    "result_sha256": {
+      "$ref": "#/$defs/sha256",
+      "description": "SHA-256 of canonical core result payload excluding result_sha256 and metrics.duration_ms."
+    },
+    "metrics": {
+      "type": "object",
+      "required": [
+        "duration_ms"
+      ],
+      "properties": {
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "additionalProperties": {
+        "type": "number"
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "$ref": "#/$defs/artifact"
+      }
+    },
+    "diagnostics": {
+      "type": "string",
+      "maxLength": 16384
+    },
+    "summary": {
+      "type": "object",
+      "description": "Optional deterministic runner-specific structured summary."
+    },
+    "project_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "work_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "work_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "bench_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "manifest_version": {
+      "$ref": "#/$defs/identifier"
+    },
+    "request_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "capability": {
+      "$ref": "#/$defs/identifier"
+    },
+    "environment_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "source_delivery_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "source_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    }
+  },
+  "required": [
+    "schema_version",
+    "job_id",
+    "runner_kind",
+    "ok",
+    "verdict",
+    "failure_class",
+    "trusted_execution",
+    "config_sha256",
+    "result_sha256",
+    "metrics",
+    "artifacts",
+    "diagnostics"
+  ],
+  "dependentRequired": {
+    "source_delivery_id": [
+      "source_version"
+    ],
+    "source_version": [
+      "source_delivery_id"
+    ]
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "verdict"
+        ],
+        "properties": {
+          "verdict": {
+            "const": "passed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "failure_class": {
+            "type": "null"
+          },
+          "trusted_execution": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "verdict"
+        ],
+        "properties": {
+          "verdict": {
+            "const": "not_run"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "failure_class": {
+            "type": "null"
+          },
+          "trusted_execution": {
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "verdict"
+        ],
+        "properties": {
+          "verdict": {
+            "const": "failed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "failure_class": {
+            "const": "proof_rejected"
+          },
+          "trusted_execution": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "verdict"
+        ],
+        "properties": {
+          "verdict": {
+            "const": "infra_fault"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "failure_class": {
+            "enum": [
+              "resource_limit",
+              "timeout",
+              "environment",
+              "invalid_input"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

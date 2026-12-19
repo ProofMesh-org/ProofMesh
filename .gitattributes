@@ -6,6 +6,7 @@ rust/crates/pm-data/src/schema_bundle.json text eol=lf
 # The project contract compares the exact UTF-8 report and manifest snapshots.
 rust/crates/pm-host/tests/fixtures/bench-*.json text eol=lf
 tests/cross_repo/*.json text eol=lf
+contracts/runner-v1/**/*.json text eol=lf
 # These released fragments include significant terminal whitespace. Keep it when applying patches.
 proofmesh/schema/sql/base/tasks/04-node_edges.sql whitespace=-blank-at-eof
 proofmesh/schema/sql/base/verification/16-public_verification_jobs.sql whitespace=-blank-at-eof

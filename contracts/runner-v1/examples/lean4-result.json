@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "job_id": "job-lean4-sample-gap",
+  "runner_kind": "lean4",
+  "ok": false,
+  "verdict": "not_run",
+  "failure_class": null,
+  "trusted_execution": false,
+  "config_sha256": "c4aa9d5c4e21ce997e266af68ea0d51d4f2896c3918f37f1e01ade7e0c9ce4c9",
+  "result_sha256": "f2822c1f4f32df097794977d9b5928912751e36afea2c8777d722432b43b5fb4",
+  "metrics": {
+    "duration_ms": 0,
+    "source_bytes": 60,
+    "sorry_tokens_detected": 0
+  },
+  "artifacts": [
+    {
+      "name": "lean4-dryrun.json",
+      "sha256": "0acc612cfd34456d7f38f7957d5c7591eab6485387b41bb5a6bbbfed313684c2",
+      "bytes": 488,
+      "media_type": "application/json"
+    }
+  ],
+  "diagnostics": "lean4 offline contract dry-run: inputs validated; no Lean 4 compiler executed (verdict=not_run, trusted_execution=false)",
+  "summary": {
+    "mode": "offline_dry_run",
+    "entrypoint": "Proofs/SampleGap.lean",
+    "toolchain": "leanprover/lean4:v4.36.0",
+    "capability": "lean4:l1",
+    "check_axioms": true,
+    "forbid_sorry": true,
+    "source_sha256": "3c0824fcc7b82cc4815b53b597c10d2bec344a8004c17aca9d65e550ee9c6281",
+    "compiler_executed": false
+  },
+  "project_id": "demo",
+  "work_id": "work-lean4-proof",
+  "bench_id": "lean4-proof",
+  "manifest_version": "0.1.0",
+  "request_id": "req-lean4-sample-gap",
+  "capability": "lean4:l1",
+  "environment_id": "lean4-v4.36.0",
+  "source_delivery_id": "delivery-parity-725",
+  "work_version": 1,
+  "source_version": 1
+}

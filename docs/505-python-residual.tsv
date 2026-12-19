@@ -1,4 +1,5 @@
 path	category	owner	retirement_precondition
+contracts/runner-v1/reference_runner.py	cli_retained	#954/#877	Keep minimal stdlib Lab Runner Contract v1 reference CLI until native Rust reference runner reaches parity
 deploy/production/plan.py	maintenance_script	#691/#505	Move release pin and version checks to native pm-tools with equivalent failure gates
 deploy/production/receive.py	maintenance_script	#691/#505	Retire after a native forced-command receiver passes production cutover and rollback drills
 proofmesh/__init__.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
@@ -41,6 +42,7 @@ tests/test_import_boundaries.py	legacy_test	#499	Equivalent Rust contract covera
 tests/test_participant_compose.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_presets.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_production_release.py	legacy_test	#691/#505	Replace with native deployment tests covering failed promotion, archive isolation and MCP verification
+tests/test_runner_contract.py	legacy_test	#954/#877	Port Lab Runner Contract v1 schema and CLI regression tests to native pm-tools once Rust reference runner ships
 tests/test_verifier_core.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_verifier_inventory.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_worker_admission.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review

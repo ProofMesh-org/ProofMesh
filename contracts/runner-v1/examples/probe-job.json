@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "job_id": "job-probe-1000-1006",
+  "runner_kind": "lab_probe",
+  "project_id": "demo",
+  "work_id": "work-parity-725",
+  "work_version": 1,
+  "bench_id": "parity-725",
+  "manifest_version": "0.1.0",
+  "request_id": "req-probe-1000-1006",
+  "capability": "lab725:holdout-check",
+  "environment_id": "python-stdlib-v1",
+  "timeout_secs": 30,
+  "resource_limits": {
+    "max_memory_mb": 256,
+    "max_cpus": 1,
+    "max_output_bytes": 1048576,
+    "network": "none"
+  },
+  "params": {
+    "mode": "even_goldbach_range",
+    "start_even": 1000,
+    "end_even": 1006,
+    "step": 2,
+    "require_min_representations": 1
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "job_id": "job-lean4-sample-gap",
+  "runner_kind": "lean4",
+  "project_id": "demo",
+  "work_id": "work-lean4-proof",
+  "work_version": 1,
+  "bench_id": "lean4-proof",
+  "manifest_version": "0.1.0",
+  "request_id": "req-lean4-sample-gap",
+  "capability": "lean4:l1",
+  "environment_id": "lean4-v4.36.0",
+  "source_delivery_id": "delivery-parity-725",
+  "source_version": 1,
+  "timeout_secs": 120,
+  "resource_limits": {
+    "max_memory_mb": 2048,
+    "max_cpus": 2,
+    "max_output_bytes": 4194304,
+    "network": "none"
+  },
+  "params": {
+    "entrypoint": "Proofs/SampleGap.lean",
+    "toolchain": "leanprover/lean4:v4.36.0",
+    "capability": "lean4:l1",
+    "check_axioms": true,
+    "forbid_sorry": true,
+    "source": "theorem sample_gap_1000 : (1000 : Nat) % 2 = 0 := by decide\n"
+  }
+}
