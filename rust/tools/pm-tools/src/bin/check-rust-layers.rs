@@ -203,12 +203,133 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
     Ok(errors)
 }
 
+fn strip_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        let ch = bytes[i];
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let prev_id = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let is_raw = ch == b'r' || (ch == b'b' && i + 1 < len && bytes[i + 1] == b'r');
+        if !prev_id && is_raw {
+            let mut j = i + if ch == b'b' { 2 } else { 1 };
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                out.extend_from_slice(&bytes[i..=j]);
+                i = j + 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        let mut k = i + 1;
+                        let mut seen = 0usize;
+                        while seen < hashes && k < len && bytes[k] == b'#' {
+                            seen += 1;
+                            k += 1;
+                        }
+                        if seen == hashes {
+                            out.extend_from_slice(&bytes[i..k]);
+                            i = k;
+                            break;
+                        }
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if ch == b'\'' {
+            if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                out.extend_from_slice(&bytes[i..i + 4]);
+                i += 4;
+                continue;
+            }
+            if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\'' {
+                out.extend_from_slice(&bytes[i..i + 3]);
+                i += 3;
+                continue;
+            }
+        }
+        if ch == b'"' {
+            out.push(ch);
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                out.push(c);
+                i += 1;
+                if c == b'\\' && i < len {
+                    out.push(bytes[i]);
+                    i += 1;
+                } else if c == b'"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII comment stripping preserves UTF-8")
+}
+
 fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
+    let pattern = concat!(
+        "(?i:parity|vaughan|liouville|goldbach[_-]barrier",
+        "|pm[_-](?:success[_-]miner|barrier[_-]ledger))",
+    );
+    let topic = Regex::new(pattern).unwrap();
+    let workspace_path = root.join("Cargo.toml");
+    if !workspace_path.is_file() {
+        return Ok(());
+    }
+    let workspace: Table =
+        toml::from_str(&fs::read_to_string(workspace_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let members: Vec<&str> = workspace
+        .get("workspace")
+        .and_then(|t| t.get("members"))
+        .and_then(|m| m.as_array())
+        .map(|arr| arr.iter().filter_map(|m| m.as_str()).collect())
+        .unwrap_or_default();
+    let has_concrete_members = members.iter().any(|m| !m.contains('*'));
     let policy = root.join("architecture.toml");
-    let limits: Table = if policy.exists() {
+    let limits: Table = if policy.is_file() {
         toml::from_str(&fs::read_to_string(&policy).map_err(|e| e.to_string())?)
             .map_err(|e| format!("{}: {e}", policy.display()))?
     } else {
+        if has_concrete_members {
+            let display = policy.display();
+            errors.push(format!("missing architecture policy at {display}"));
+        }
         Table::new()
     };
     let cap = |key: &str, path: &str| {
@@ -219,23 +340,10 @@ fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0)
     };
-    let topic = Regex::new(r"(?i)parity|vaughan|liouville|goldbach[_-]barrier|pm[_-](success[_-]miner|barrier[_-]ledger)").unwrap();
-    let workspace_path = root.join("Cargo.toml");
-    if !workspace_path.is_file() {
-        return Ok(());
-    }
-    let workspace: Table =
-        toml::from_str(&fs::read_to_string(workspace_path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    if let Some(members) = workspace
-        .get("workspace")
-        .and_then(|t| t.get("members"))
-        .and_then(|m| m.as_array())
-    {
-        for member in members.iter().filter_map(|m| m.as_str()) {
-            if topic.is_match(member)
-                || (limits.contains_key("members") && cap("members", member) == 0)
-            {
+    if !members.is_empty() {
+        let enforce_members = has_concrete_members || limits.contains_key("members");
+        for member in &members {
+            if topic.is_match(member) || (enforce_members && cap("members", member) == 0) {
                 errors.push(format!(
                     "unapproved workspace member {member} (architecture RFC required)"
                 ));
@@ -286,24 +394,22 @@ fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/");
-                if path.contains("/tests/") || path.ends_with("/tests.rs") {
-                    continue;
-                }
+                let is_test_module = path.contains("/tests/") || path.ends_with("/tests.rs");
                 let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
                 let n = text.lines().count();
-                let limit = cap("lines", &path).max(1000);
-                if n > limit {
-                    errors.push(format!("{path}: {n} lines exceeds {limit} (#880)"));
+                if !is_test_module {
+                    let limit = cap("lines", &path).max(1000);
+                    if n > limit {
+                        errors.push(format!("{path}: {n} lines exceeds {limit} (#880)"));
+                    }
                 }
                 if (path.contains("/mock/") || path.ends_with("/mock.rs")) && n > cap("mock", &path)
                 {
                     errors.push(format!("{path}: new or expanded mock repository"));
                 }
                 if core {
-                    let count = text
-                        .lines()
-                        .map(|l| topic.find_iter(l.split("//").next().unwrap()).count())
-                        .sum::<usize>();
+                    let stripped = strip_comments(&text);
+                    let count = topic.find_iter(&stripped).count();
                     if count > cap("topic", &path) || topic.is_match(&path) {
                         errors.push(format!("{path}: research logic belongs in an external lab"));
                     }

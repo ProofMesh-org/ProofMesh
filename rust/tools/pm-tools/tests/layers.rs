@@ -94,3 +94,106 @@ fn layer_gate_cli_contract() {
         "",
     );
 }
+
+fn run_native(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_check-rust-layers"))
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n"),
+        String::from_utf8(out.stderr).unwrap().replace("\r\n", "\n"),
+    )
+}
+
+#[test]
+fn architecture_gate_enforces_budgets_and_topics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    fs::create_dir(&root).unwrap();
+    let members = [
+        "crates/pm-domain",
+        "crates/pm-data",
+        "crates/pm-service",
+        "crates/pm-router",
+        "crates/pm-host",
+    ];
+    let members_toml = members
+        .iter()
+        .map(|m| format!("\"{m}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[workspace]\nmembers = [{members_toml}]\n"),
+    )
+    .unwrap();
+    for m in members {
+        let dir = root.join(m);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[dependencies]\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    }
+
+    // Missing architecture.toml must fail closed when concrete members are declared.
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("missing architecture policy"), "{stderr}");
+    assert!(stderr.contains("unapproved workspace member"), "{stderr}");
+
+    // Valid architecture.toml approving all members passes.
+    let policy_ok = concat!(
+        "[members]\n",
+        "\"crates/pm-domain\" = 1\n",
+        "\"crates/pm-data\" = 1\n",
+        "\"crates/pm-service\" = 1\n",
+        "\"crates/pm-router\" = 1\n",
+        "\"crates/pm-host\" = 1\n",
+    );
+    fs::write(root.join("architecture.toml"), policy_ok).unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Comments mentioning research terms must not false-positive.
+    let clean = concat!(
+        "// Vaughan parity\n",
+        "/* Liouville Goldbach_Barrier */\n",
+        "pub const QUOTE: char = '\"';\n",
+        "pub fn clean() {}\n",
+    );
+    fs::write(root.join("crates/pm-service/src/lib.rs"), clean).unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Case-insensitive topic gate catches uppercase variants on every alternation branch,
+    // including inside URL string literals containing `//`.
+    for sample in [
+        "pub fn run_Vaughan() {}\n",
+        "pub fn check_Liouville() {}\n",
+        "pub const X: &str = \"https://example.com/Goldbach_Barrier\";\n",
+        "pub const Y: &str = \"PM_SUCCESS_MINER\";\n",
+    ] {
+        fs::write(root.join("crates/pm-service/src/lib.rs"), sample).unwrap();
+        let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+        assert_eq!(code, 1, "expected topic block for: {sample}");
+        assert!(stderr.contains("research logic belongs in an external lab"), "{stderr}");
+    }
+    fs::write(root.join("crates/pm-service/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // Oversized production file (> 1000 lines) is blocked.
+    let big = "pub fn a() {}\n".repeat(1001);
+    fs::write(root.join("crates/pm-host/src/big.rs"), big).unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("exceeds 1000 (#880)"), "{stderr}");
+    fs::remove_file(root.join("crates/pm-host/src/big.rs")).unwrap();
+
+    // New unapproved mock repository file is blocked.
+    fs::create_dir_all(root.join("crates/pm-data/src/mock")).unwrap();
+    fs::write(root.join("crates/pm-data/src/mock/new.rs"), "pub struct M;\n").unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("new or expanded mock repository"), "{stderr}");
+}
