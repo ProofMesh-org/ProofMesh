@@ -144,6 +144,8 @@ python3 scripts/e2e_project_workbenches.py "${common[@]}" \
 
 `--compare-with` 要求固定版本、干净的外部工作区和离线 Verifier。每轮先验证草案，再跨轮比较全部字段。仅在比较时剔除 `theorem.lean4_draft_sha256` 和 `theorem.lean4_leaf_draft_sha256`，两份原文摘要仍保存在各轮结果中。两份模板摘要、PM 检出版本、三个外部提交、证据等级和离线结果均须一致。草案保持 `pending / unverified`，离线 `not_run` 不代表证明通过。
 
+路由恢复后，在同一 Host 恢复 725，再暂停目标台 Lean。Lean 新建与认领应返回 409 `bench_paused`，725 先前被拒的新建请求可成功并取得首份租约。暂停期间和恢复后都重放原草案，逐项核对回执、工作事件、引用、草案和 725 交付。恢复后再认领暂停前的等待项，租约轮次应为 1。两轮都须记录 `checks.lean_pause_and_resume=true`。旧版结果缺少此项，升级脚本后须从两个空库重新生成。
+
 独立跨仓 CI 见 [.github/workflows/workbench-cross-repo.yml](../.github/workflows/workbench-cross-repo.yml)（常规主仓 CI 仍保持零外部研究台编译依赖）。
 
 ## 暂停、回滚与恢复
