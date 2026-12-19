@@ -59,8 +59,17 @@ def _strip_gzip_headers(raw_headers):
 
 
 def _is_gzip_encoded(headers):
-    encoding = headers.get("Content-Encoding", "")
-    tokens = [part.strip().lower() for part in encoding.split(",") if part.strip()]
+    get_all = getattr(headers, "get_all", None)
+    raw_values = get_all("Content-Encoding") if callable(get_all) else None
+    if raw_values is None:
+        single = headers.get("Content-Encoding", "")
+        raw_values = [single] if single else []
+    tokens = [
+        part.strip().lower()
+        for value in raw_values
+        for part in str(value).split(",")
+        if part.strip()
+    ]
     return tokens == ["gzip"] or tokens == ["x-gzip"]
 
 
@@ -488,15 +497,15 @@ class _KeepAliveMixin:
         selector = req.selector
 
         for attempt in range(2):
-            conn = self._pool.acquire(pool_key)
+            conn = self._pool.acquire(pool_key) if attempt == 0 else None
             reused = conn is not None
             if conn is None:
                 conn = http_class(host, timeout=timeout, **http_conn_args)
             else:
                 conn.timeout = timeout
-                if conn.sock is not None:
-                    conn.sock.settimeout(timeout)
             try:
+                if reused and conn.sock is not None:
+                    conn.sock.settimeout(timeout)
                 conn.request(method, selector, body, headers, encode_chunked=req.has_header("Transfer-encoding"))
                 response = conn.getresponse()
             except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as exc:
@@ -547,15 +556,22 @@ class _ProxyGzipHandler(urllib.request.BaseHandler):
     https_response = http_response
 
 
+def _is_handler_subclass(handler, base):
+    if isinstance(handler, base):
+        return True
+    return isinstance(handler, type) and issubclass(handler, base)
+
+
 def build_opener(*handlers, pool=None):
     """Drop-in replacement for urllib.request.build_opener with Keep-Alive and gzip support."""
     active_pool = _DEFAULT_POOL if pool is None else pool
-    return urllib.request.build_opener(
-        KeepAliveHTTPHandler(pool=active_pool),
-        KeepAliveHTTPSHandler(pool=active_pool),
-        _ProxyGzipHandler(),
-        *handlers,
-    )
+    defaults = []
+    if not any(_is_handler_subclass(h, urllib.request.HTTPHandler) for h in handlers):
+        defaults.append(KeepAliveHTTPHandler(pool=active_pool))
+    if not any(_is_handler_subclass(h, urllib.request.HTTPSHandler) for h in handlers):
+        defaults.append(KeepAliveHTTPSHandler(pool=active_pool))
+    defaults.append(_ProxyGzipHandler())
+    return urllib.request.build_opener(*defaults, *handlers)
 
 
 def request_json(url, token, path, data=None, *, opener_factory=build_opener, timeout=30):

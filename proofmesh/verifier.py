@@ -1408,7 +1408,7 @@ class Verifier(VerificationChecks):
                 if truncated:
                     return [COMPILER_OUTPUT_LIMIT], False, usage
             if version_info is not None:
-                match = re.search(r"^ProofMeshSelfcheckLean:([0-9A-Za-z.+-]{1,80})$", diagnostic, re.M)
+                match = re.search(r"^ProofMeshSelfcheckLean:([0-9A-Za-z.+-]{1,80})\r?$", diagnostic, re.M)
                 if match:
                     version_info["lean_version"] = match[1]
             paths = _diagnostic_paths.get()

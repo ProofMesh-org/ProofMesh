@@ -172,6 +172,21 @@ impl CompletionJournal {
         }
         Ok(())
     }
+    pub(crate) fn release(&self, ticket: Ticket) -> Result<(), Error> {
+        let db = self.db.lock().map_err(|_| Error::Journal)?;
+        db.execute(
+            "DELETE FROM worker_completions_v1
+             WHERE scope=?1 AND job=?2 AND epoch=?3 AND report=?4 AND confirmed=0",
+            params![
+                ticket.key.scope,
+                ticket.key.job,
+                ticket.key.epoch,
+                ticket.report
+            ],
+        )
+        .map_err(|_| Error::Journal)?;
+        Ok(())
+    }
 }
 pub(crate) struct Ticket {
     key: Key,
@@ -181,4 +196,39 @@ pub(crate) enum Reservation {
     New(Ticket),
     Confirmed,
     Unconfirmed,
+}
+
+#[test]
+fn rejected_completion_releases_only_its_pending_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let journal = CompletionJournal::open(&path).unwrap();
+    let reserve = |epoch| {
+        journal
+            .reserve("fixture", "worker", "job", epoch, &Value::Null)
+            .unwrap()
+    };
+    let Reservation::New(first) = reserve(1) else {
+        panic!()
+    };
+    let Reservation::New(second) = reserve(2) else {
+        panic!()
+    };
+    journal.confirm(first).unwrap();
+    assert!(matches!(reserve(2), Reservation::Unconfirmed));
+    journal.release(second).unwrap();
+    drop(journal);
+    let reopened = CompletionJournal::open(&path).unwrap();
+    assert!(matches!(
+        reopened
+            .reserve("fixture", "worker", "job", 1, &Value::Null)
+            .unwrap(),
+        Reservation::Confirmed
+    ));
+    assert!(matches!(
+        reopened
+            .reserve("fixture", "worker", "job", 2, &Value::Null)
+            .unwrap(),
+        Reservation::New(_)
+    ));
 }

@@ -12,7 +12,7 @@ CREATE TABLE tasks(task_id TEXT,module_name TEXT,frozen_statement TEXT,imports T
 INSERT INTO tasks VALUES('demo','Demo','fixture','[]','lean');
 CREATE TABLE nodes(node_id TEXT,task_id TEXT,parent_node_id TEXT,statement TEXT,imports TEXT);
 INSERT INTO nodes VALUES('child','demo','root','fixture','[]'),('root','demo',NULL,'fixture','[]');
-CREATE TABLE verifier_admissions(token_hash TEXT,member_id TEXT,worker_id TEXT,tier TEXT,baseline_id TEXT,expires_at REAL);
-INSERT INTO verifier_admissions VALUES('synthetic','member','active','shared','test',1);
+CREATE TABLE verifier_admissions(token_hash TEXT,member_id TEXT,worker_id TEXT,tier TEXT,baseline_id TEXT,image TEXT NOT NULL,expires_at REAL);
+INSERT INTO verifier_admissions VALUES('synthetic','member','active','shared','test','legacy-image:latest',1);
 CREATE TABLE verifier_worker_owners(worker_id TEXT,member_id TEXT,first_seen_at REAL);
 INSERT INTO verifier_worker_owners VALUES('active','original',1),('retired','historical',0);
