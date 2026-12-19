@@ -111,26 +111,38 @@ jobs:
       - name: Build standalone pm-host binary
         run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
 
-      - name: Run four-repo end-to-end workbench & verifier regression
+      - name: Repeat four-repo workbench and verifier checks on two fresh databases
         run: |
-          python3 scripts/e2e_project_workbenches.py \
-            --host rust/target/debug/pm-host \
-            --bench-725 _benches/ProofMesh-Bench-725 \
-            --bench-lean4 _benches/ProofMesh-Bench-Lean4 \
-            --verifier _benches/ProofMesh-Verifier \
+          set -euo pipefail
+          docker exec "${{ job.services.postgres.id }}" createdb -U proofmesh replay
+          common=(
+            --host rust/target/debug/pm-host
+            --bench-725 _benches/ProofMesh-Bench-725
+            --bench-lean4 _benches/ProofMesh-Bench-Lean4
+            --verifier _benches/ProofMesh-Verifier
+          )
+          python3 scripts/e2e_project_workbenches.py "${common[@]}" \
             --database-url postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh \
             --output-json "$RUNNER_TEMP/cross-repo-summary.json"
+          python3 scripts/e2e_project_workbenches.py "${common[@]}" \
+            --database-url postgresql://proofmesh:proofmesh@127.0.0.1:5432/replay \
+            --compare-with "$RUNNER_TEMP/cross-repo-summary.json" \
+            --output-json "$RUNNER_TEMP/cross-repo-repeat.json"
           {
-            echo "### Cross-Repo Workbench & Verifier E2E Summary (#886 P0-E)"
+            echo "### Cross-Repo Workbench & Verifier E2E (#886 P0-E)"
+            echo "Both runs agree after checking each delivery and comparing both pinned templates."
             echo '```json'
             cat "$RUNNER_TEMP/cross-repo-summary.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload redacted workbench results
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: workbench-cross-repo
-          path: ${{ runner.temp }}/cross-repo-summary.json
+          path: |
+            ${{ runner.temp }}/cross-repo-summary.json
+            ${{ runner.temp }}/cross-repo-repeat.json
           if-no-files-found: error
           retention-days: 14

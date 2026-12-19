@@ -396,16 +396,27 @@ def concurrent_post(
     return first
 
 
+def bench_env() -> dict[str, str]:
+    """Keep the toolchain environment separate from the Host and test database."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("PROOFMESH_", "PG")) and k != "DATABASE_URL"
+    }
+
+
+def check_events(work: dict[str, Any], expected: list[str]) -> None:
+    actual = [event["event_kind"] for event in work["events"]]
+    if actual != expected:
+        raise CrossRepoMismatchError("events/" + work["work_id"], f"{actual} != {expected}")
+
+
 def run_bench_725_process(bench_725: Path, pin: dict[str, Any]) -> bytes:
     b725 = pin["bench_725"]
     manifest_toml = bench_725 / "rust/Cargo.toml"
     fixture = bench_725 / b725["fixture"]
     # Scrub PM database credentials and member secrets from the workbench environment.
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("PROOFMESH_")
-    }
+    env = bench_env()
     cmd = [
         "cargo",
         "run",
@@ -427,11 +438,7 @@ def run_bench_725_process(bench_725: Path, pin: dict[str, Any]) -> bytes:
 
 def run_bench_725_delivery_recovery_tests(bench_725: Path) -> None:
     manifest_toml = bench_725 / "rust/Cargo.toml"
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("PROOFMESH_")
-    }
+    env = bench_env()
     subprocess.run(
         [
             "cargo",
@@ -597,11 +604,7 @@ def run_bench_lean4_process(
     source_delivery_id: str,
 ) -> dict[str, Any]:
     lean_cfg = pin["bench_lean4"]
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("PROOFMESH_")
-    }
+    env = bench_env()
     with tempfile.TemporaryDirectory(prefix="pm-lean4-driver-") as tmpdir:
         drv = Path(tmpdir)
         (drv / "src").mkdir()
@@ -654,11 +657,7 @@ def run_verifier_offline_checks(
     pin: dict[str, Any],
     live_envelopes: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("PROOFMESH_")
-    }
+    env = bench_env()
     manifest = verifier_dir / "Cargo.toml"
     build = subprocess.check_output(
         [
@@ -1014,6 +1013,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         )
         assert probe_receipt["content_sha256"] == b725["expected"]["content_sha256"]
         probe_delivery_id = probe_receipt["delivery_id"]
+        probe_path = f"/alpha/deliveries/{probe_delivery_id}"
 
         # Same request_id with 1-byte different content must 409.
         conflict_body = dict(submit_probe_body, content=report_725_text + " ")
@@ -1057,6 +1057,10 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert review_resp["reviewer_id"] == "Plan"
         print("[5/8] Probe 24x concurrent replay, conflict guard, and non-author review verified.", flush=True)
 
+        probe_work = http_call(base, secret, "Author", "GET", "/alpha/work/probe")
+        check_events(probe_work, ["work.created", "work.claimed", "delivery.submitted", "delivery.accepted"])
+        assert probe_work["status"] == "ACCEPTED" and probe_work["delivery_id"] == probe_delivery_id
+
         # Step 6: Cross-bench Lean work creation (24x concurrent) + isolation + pause parity-725.
         theorem_body = {
             "work_id": "theorem",
@@ -1069,7 +1073,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
                 "samples": [1000, 1002],
                 "note": "Synthetic cross-repo reference; does not solve the analytic gap.",
             },
-            "source": {"delivery_id": probe_delivery_id, "version": 1},
+            "source": {"delivery_id": probe_delivery_id, "version": probe_receipt["version"]},
         }
         theorem_receipt = concurrent_post(
             base,
@@ -1083,6 +1087,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert theorem_receipt["work_id"] == "theorem"
 
         theorem_initial = http_call(base, secret, "Ada", "GET", "/alpha/work/theorem")
+        check_events(theorem_initial, ["work.created"])
         assert theorem_initial["status"] == "OPEN"
         assert theorem_initial["verification_status"] == "unverified"
         assert theorem_initial["source"]["delivery_id"] == probe_delivery_id
@@ -1135,7 +1140,12 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         print("[6/8] Referenced Lean work created (OPEN/unverified/numerical), beta isolated, 725 paused.", flush=True)
 
         # Step 7: Ada reads source delivery, verifies SHA-256, runs isolated Bench-Lean4 process, submits draft.
-        fetched_source = http_call(base, secret, "Ada", "GET", f"/alpha/deliveries/{probe_delivery_id}")
+        fetched_source = http_call(base, secret, "Ada", "GET", probe_path)
+        source = theorem_initial["source"]
+        for key in ("project_id", "work_id", "delivery_id", "version", "content_sha256",
+                    "reviewer_id", "review_status", "verification_status", "evidence_level"):
+            if source[key] != fetched_source[key]:
+                raise CrossRepoMismatchError("source/" + key, "reference and delivery disagree")
         assert fetched_source["review_status"] == "accepted"
         assert fetched_source["verification_status"] == "unverified"
         assert sha256_bytes(fetched_source["content"].encode("utf-8")) == b725["expected"]["content_sha256"]
@@ -1191,6 +1201,8 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         draft_delivery_id = draft_receipt["delivery_id"]
 
         theorem_after = http_call(base, secret, "Ada", "GET", "/alpha/work/theorem")
+        check_events(theorem_after, ["work.created", "work.claimed", "delivery.submitted"])
+        assert theorem_after["source"] == source
         assert theorem_after["status"] == "SUBMITTED"
         assert theorem_after["verification_status"] == "unverified"
         assert theorem_after["delivery_id"] == draft_delivery_id
@@ -1200,6 +1212,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert fetched_draft["review_status"] == "pending"
         assert fetched_draft["verification_status"] == "unverified"
         assert fetched_draft["content_sha256"] == draft_sha
+        assert fetched_draft["content"] == draft_text
         print("[7/8] Isolated Bench-Lean4 expanded 2 sample gaps & submitted planning draft (SUBMITTED/pending/unverified).", flush=True)
 
         # Step 8: Disable projects route -> local 404 & 0 fallback hits -> re-enable & verify replay.
@@ -1232,6 +1245,18 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert restored_work["delivery_id"] == draft_delivery_id
         replayed_draft = http_call(base_on, secret, "Ada", "POST", "/alpha/work/theorem/deliveries", submit_draft_body)
         assert replayed_draft == draft_receipt
+        replayed_probe = http_call(base_on, secret, "Author", "POST", "/alpha/work/probe/deliveries", submit_probe_body)
+        replayed_theorem = http_call(base_on, secret, "Plan", "POST", "/alpha/work", theorem_body)
+        if replayed_probe != probe_receipt or replayed_theorem != theorem_receipt:
+            raise CrossRepoMismatchError("restore/receipts", "replay changed a receipt")
+        if http_call(base_on, secret, "Ada", "GET", probe_path) != fetched_source:
+            raise CrossRepoMismatchError("restore/source", "replay changed the source delivery")
+        if http_call(base_on, secret, "Ada", "GET", "/alpha/work/theorem") != theorem_after:
+            raise CrossRepoMismatchError("restore/theorem", "replay changed the Lean work")
+        # Only the bench's enabled flag changed when parity-725 was paused.
+        restored_probe = http_call(base_on, secret, "Author", "GET", "/alpha/work/probe")
+        if restored_probe != dict(probe_work, enabled=False):
+            raise CrossRepoMismatchError("restore/probe", "replay changed the probe work")
         assert not fallback_hits, f"project requests leaked to fallback after restore: {fallback_hits}"
 
     tamper_results = run_tamper_negative_checks(pin, manifest_725_bytes, report_725_bytes)
@@ -1316,10 +1341,55 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             "pause_725_blocks_new_work": True,
             "route_disable_404_zero_fallback": True,
             "route_restore_replay_consistent": True,
+            "unique_event_history": True,
+            "source_fields_match_delivery": True,
             **tamper_results,
         },
     }
     return summary
+
+
+def comparable_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """Keep every stable field, including both independently verified templates."""
+    if not isinstance(summary, dict) or summary.get("stage") != "P0-E":
+        raise CrossRepoMismatchError("repeat/stage", "expected a P0-E summary")
+    pins = summary.get("pins")
+    if (
+        not isinstance(pins, dict)
+        or pins.get("require_clean_benches") is not True
+        or not all(pins.get(k) for k in ("pm_checkout", "bench_725", "bench_lean4", "verifier"))
+    ):
+        raise CrossRepoMismatchError("repeat/pins", "repeat requires fixed four-repo inputs")
+    verifier = summary.get("verifier")
+    if not isinstance(verifier, dict) or verifier.get("offline_examples_verified") is not True:
+        raise CrossRepoMismatchError("repeat/verifier", "missing offline verifier checks")
+    theorem = summary.get("theorem")
+    if not isinstance(theorem, dict):
+        raise CrossRepoMismatchError("repeat/theorem", "missing Lean results")
+    stable = theorem.copy()
+    for raw, template in (
+        ("lean4_draft_sha256", "lean4_draft_template_sha256"),
+        ("lean4_leaf_draft_sha256", "lean4_leaf_template_sha256"),
+    ):
+        for field in (raw, template):
+            value = theorem.get(field)
+            if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+                raise CrossRepoMismatchError("repeat/theorem/" + field, "expected a SHA-256 digest")
+        # verify_lean_draft checked the original bytes and delivery ID in each run.
+        # Only the copy used in the comparison omits these two digests.
+        del stable[raw]
+    return {**summary, "theorem": stable}
+
+
+def check_repeat(first: dict[str, Any], second: dict[str, Any]) -> None:
+    """Report the divergent section without printing any raw field values."""
+    left, right = comparable_summary(first), comparable_summary(second)
+    for section in sorted(left.keys() | right.keys()):
+        if (
+            section not in left or section not in right
+            or json.dumps(left[section], sort_keys=True) != json.dumps(right[section], sort_keys=True)
+        ):
+            raise CrossRepoMismatchError("repeat/" + section, "summaries differ between clean runs")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1333,12 +1403,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pin-file", default=str(DEFAULT_PIN_FILE), help="Path to versioned cross-repo pin JSON")
     parser.add_argument("--output-json", help="Optional path to write redacted summary JSON")
     parser.add_argument("--allow-unpinned", action="store_true", help="Allow changed commits or working trees for local diagnosis")
+    parser.add_argument("--compare-with", help="Compare this four-repo run with an earlier redacted JSON result")
     args = parser.parse_args(argv)
+    if args.compare_with and (not args.verifier or args.allow_unpinned):
+        parser.error("--compare-with requires --verifier and clean pinned checkouts")
+    baseline = None
+    if args.compare_with:
+        prior = Path(args.compare_with)
+        if args.output_json and Path(args.output_json).exists() and prior.samefile(args.output_json):
+            parser.error("--compare-with and --output-json must be different files")
+        baseline = json.loads(prior.read_text(encoding="utf-8"))
+        comparable_summary(baseline)
 
     summary = run_e2e(args)
     rendered = json.dumps(summary, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
     if args.output_json:
         Path(args.output_json).write_text(rendered, encoding="utf-8")
+    if baseline is not None:
+        check_repeat(baseline, summary)
     print(rendered)
     return 0
 

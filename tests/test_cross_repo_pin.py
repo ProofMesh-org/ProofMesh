@@ -6,6 +6,7 @@ Runs inside standard pytest without sibling checkouts, network, or PostgreSQL.
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 
@@ -137,3 +138,102 @@ def test_pinned_checkout_rejects_local_changes(tmp_path):
     with pytest.raises(e2e.CrossRepoMismatchError, match="git-pin/sample"):
         e2e.verify_git_pin(tmp_path, commit, "sample", False)
     assert e2e.verify_git_pin(tmp_path, commit, "sample", True) == commit
+
+
+def test_single_effect_check_rejects_duplicate_submission():
+    e2e = _load_e2e_module()
+    work = {"work_id": "probe", "events": [{"event_kind": "delivery.submitted"}]}
+    e2e.check_events(work, ["delivery.submitted"])
+    work["events"] *= 2
+    with pytest.raises(e2e.CrossRepoMismatchError) as exc:
+        e2e.check_events(work, ["delivery.submitted"])
+    assert exc.value.step == "events/probe"
+
+
+def test_bench_process_is_not_given_test_db_settings(monkeypatch):
+    e2e = _load_e2e_module()
+    for key in ("PGDATABASE", "PGHOST", "DATABASE_URL", "PROOFMESH_DATABASE_URL"):
+        monkeypatch.setenv(key, "synthetic")
+        assert key not in e2e.bench_env()
+
+
+def _summary():
+    return {
+        "stage": "P0-E",
+        "pins": {
+            "pm_checkout": "a" * 40,
+            "bench_725": "b" * 40,
+            "bench_lean4": "c" * 40,
+            "verifier": "d" * 40,
+            "require_clean_benches": True,
+        },
+        "theorem": {
+            "lean4_draft_sha256": "1" * 64,
+            "lean4_draft_template_sha256": "2" * 64,
+            "lean4_leaf_draft_sha256": "3" * 64,
+            "lean4_leaf_template_sha256": "4" * 64,
+            "source_evidence_level": "numerical",
+        },
+        "verifier": {"offline_examples_verified": True},
+        "checks": {"unique_event_history": True},
+    }
+
+
+def test_compare_clean_runs_saves_both_raw_digests_even_on_drift(tmp_path, monkeypatch):
+    e2e = _load_e2e_module()
+    first, second = _summary(), _summary()
+    second["theorem"].update(lean4_draft_sha256="5" * 64, lean4_leaf_draft_sha256="6" * 64)
+    baseline, result = tmp_path / "a.json", tmp_path / "b.json"
+    baseline.write_text(json.dumps(first), encoding="utf-8")
+    monkeypatch.setattr(e2e, "run_e2e", lambda args: second)
+    args = [
+        "--host", ".", "--bench-725", ".", "--bench-lean4", ".", "--verifier", ".",
+        "--compare-with", str(baseline), "--output-json", str(result),
+    ]
+    assert e2e.main(args) == 0
+    assert json.loads(result.read_text(encoding="utf-8")) == second
+    assert second["theorem"]["lean4_draft_sha256"] == "5" * 64
+    assert second["theorem"]["lean4_leaf_draft_sha256"] == "6" * 64
+    second["checks"]["new"] = None
+    with pytest.raises(e2e.CrossRepoMismatchError, match="repeat/checks"):
+        e2e.main(args)
+    assert json.loads(result.read_text(encoding="utf-8")) == second
+    assert json.loads(baseline.read_text(encoding="utf-8")) == first
+
+
+@pytest.mark.parametrize(
+    "section, key, value",
+    [
+        ("theorem", "lean4_draft_template_sha256", "7" * 64),
+        ("theorem", "lean4_leaf_template_sha256", "8" * 64),
+        ("theorem", "lean4_leaf_draft_sha256", "bad"),
+        ("theorem", "source_evidence_level", "other"),
+        ("checks", "unique_event_history", 1),
+        ("pins", "bench_725", "e" * 40),
+        ("pins", "require_clean_benches", False),
+        ("pins", "verifier", None),
+        ("verifier", "offline_examples_verified", False),
+    ],
+)
+def test_clean_runs_reject_changed_or_invalid_fields(section, key, value):
+    e2e = _load_e2e_module()
+    changed = _summary()
+    changed[section][key] = value
+    with pytest.raises(e2e.CrossRepoMismatchError, match="repeat/" + section):
+        e2e.check_repeat(_summary(), changed)
+    del changed[section][key]
+    with pytest.raises(e2e.CrossRepoMismatchError, match="repeat/" + section):
+        e2e.check_repeat(changed, _summary())
+
+
+def test_repeat_requires_clean_verifier_and_distinct_outputs(tmp_path, monkeypatch):
+    e2e = _load_e2e_module()
+    prior = tmp_path / "input.json"
+    prior.write_text(json.dumps(_summary()), encoding="utf-8")
+    args = ["--host", ".", "--bench-725", ".", "--bench-lean4", ".", "--compare-with", str(prior)]
+    monkeypatch.setattr(e2e, "run_e2e", lambda args: pytest.fail("must reject before running"))
+    for extra in ([], ["--verifier", ".", "--allow-unpinned"], ["--verifier", ".", "--output-json", str(prior)]):
+        with pytest.raises(SystemExit) as exc:
+            e2e.main(args + extra)
+        assert exc.value.code == 2
+    assert json.loads(prior.read_text(encoding="utf-8")) == _summary()
