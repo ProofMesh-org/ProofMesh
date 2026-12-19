@@ -24,6 +24,11 @@ struct StagedInventory {
     size: usize,
 }
 
+fn claimed<T>(items: &[T], wid: &str, f: fn(&T) -> (&str, &Option<String>)) -> i32 {
+    let hit = |j: &&T| f(j).0 == "CLAIMED" && f(j).1.as_deref() == Some(wid);
+    items.iter().filter(hit).count() as i32
+}
+
 fn stage_mock_inventory(
     inventory: &mut BTreeMap<(String, bool), StagedInventory>,
     key: &(String, bool),
@@ -395,26 +400,10 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 saved.current_instance = Some((instance, generation));
                 saved.handoff_challenge = None;
             }
-            if let Some(update) = change.update {
-                entry.selfcheck_interval = Some(update.interval);
-                entry.selfcheck_state_json = Some(update.state.to_string());
-                saved.challenge = update.challenge.map(|value| value.to_string());
-                saved.confirmed = update.confirmed;
-                for event in update.events {
-                    state.next_event_id += 1;
-                    state.health_events.push(WorkerHealthEventRecord {
-                        id: state.next_event_id,
-                        worker_id: event.worker_id,
-                        at: event.at,
-                        event: event.event,
-                        payload_json: event.payload_json,
-                    });
-                }
-            }
             entry.trusted = req.trusted;
             entry.backend = req.backend.clone();
             entry.worker_version = req.worker_version.clone();
-            entry.max_concurrency = req.max_concurrency;
+            entry.max_concurrency = req.max_concurrency.min(1024);
             entry.memory_tier = req.memory_tier.clone();
             entry.available_memory_bytes = req.available_memory_bytes;
             entry.capabilities_json = capabilities_json;
@@ -426,8 +415,17 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                 entry.hardware_at = req.hardware_at;
             }
             entry.last_heartbeat_at = req.now;
-
+            let events = change.update.map(|update| {
+                entry.selfcheck_interval = Some(update.interval);
+                entry.selfcheck_state_json = Some(update.state.to_string());
+                saved.challenge = update.challenge.map(|value| value.to_string());
+                saved.confirmed = update.confirmed;
+                update.events
+            });
             let mut out = entry.clone();
+            for event in events.into_iter().flatten() {
+                state.push_event(&event);
+            }
             Self::hydrate_member_cooldown(state, &mut out);
             Ok((out, change.response, true))
         })?;
@@ -436,12 +434,15 @@ impl VerifierWorkerRepository for MockVerifierRepo {
         }
 
         self.queue.seed(|q| {
-            let slot = q.workers.get(&req.worker_id);
+            let w = req.worker_id.as_str();
+            let v = claimed(&q.verification_jobs, w, |j| (&j.status, &j.worker_id));
+            let c = claimed(&q.certificate_jobs, w, |j| (&j.status, &j.worker_id));
+            let m = claimed(&q.module_build_jobs, w, |j| (&j.status, &j.worker_id));
             q.workers.insert(
                 req.worker_id.clone(),
                 MockWorkerSlot {
-                    max_concurrency: req.max_concurrency,
-                    active_jobs: slot.map_or(0, |s| s.active_jobs),
+                    max_concurrency: req.max_concurrency.min(1024),
+                    active_jobs: v + c + m,
                     last_heartbeat_at: req.now,
                 },
             );

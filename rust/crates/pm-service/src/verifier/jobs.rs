@@ -1,6 +1,6 @@
 use super::health::is_worker_dispatch_healthy;
 use super::selfcheck;
-use super::validation::{validate_lease_ttl, validate_worker_identity};
+use super::validation::{validate_lease_ttl, validate_worker_identity, MAX_WORKER_CONCURRENCY};
 use super::{authorize_verifier, check_worker_ownership, VerifierService};
 use pm_data::{DataError, LeaseReclaimer, VerifierQueueRepository, VerifierWorkerRepository};
 use pm_domain::{
@@ -75,7 +75,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             "CERTIFICATE",
             now,
             self.policy.worker_stale_seconds,
-        ) || worker.active_jobs >= worker.max_concurrency
+        ) || worker.active_jobs >= worker.max_concurrency.min(MAX_WORKER_CONCURRENCY)
         {
             return Ok(None);
         }
@@ -279,7 +279,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         }
 
         if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
-            || worker.active_jobs >= worker.max_concurrency
+            || worker.active_jobs >= worker.max_concurrency.min(MAX_WORKER_CONCURRENCY)
         {
             return Ok(None);
         }

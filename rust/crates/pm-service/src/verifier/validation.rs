@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 pub const KINDS: &[&str] = &["L1", "L2", "AXIOMS"];
 pub const BASE_KINDS: &[&str] = &["L1", "AXIOMS"];
 pub const JOB_CLASSES: &[&str] = &["SHORT", "LONG"];
+pub const MAX_WORKER_CONCURRENCY: i32 = 1024;
 
 /// Parsed validated capability metadata extracted from a worker heartbeat.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,7 +139,10 @@ pub fn validate_capacity(
     memory_tier: &str,
     available_memory_bytes: Option<i64>,
 ) -> Result<MemoryTier, DomainError> {
-    if max_concurrency < 1 || active_jobs < 0 || active_jobs > max_concurrency {
+    if !(1..=MAX_WORKER_CONCURRENCY).contains(&max_concurrency)
+        || active_jobs < 0
+        || active_jobs > max_concurrency
+    {
         return Err(DomainError::BadRequest(
             "invalid worker capacity or capabilities".into(),
         ));
