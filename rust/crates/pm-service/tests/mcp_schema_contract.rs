@@ -204,7 +204,14 @@ async fn mcp_schema_audits_every_role_and_the_complete_catalog() {
         .collect();
     assert_eq!(catalog.len(), 47);
     let mut seen = BTreeSet::new();
-    for role in ["prover", "researcher", "planner", "admin", "instance", "host"] {
+    for role in [
+        "prover",
+        "researcher",
+        "planner",
+        "admin",
+        "instance",
+        "host",
+    ] {
         let mut caller = session(role);
         match role {
             "instance" => {

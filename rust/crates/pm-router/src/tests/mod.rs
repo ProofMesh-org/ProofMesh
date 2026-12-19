@@ -2835,9 +2835,12 @@ async fn patrol_paths_register_only_with_the_patrol_group() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        call(full, post_json("/api/patrol/digest", Some("admin"), json!({})))
-            .await
-            .0,
+        call(
+            full,
+            post_json("/api/patrol/digest", Some("admin"), json!({}))
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND
     );
     let narrowed = build_router(state_with(&[RouteGroup::Health]));
@@ -2851,9 +2854,12 @@ async fn patrol_paths_register_only_with_the_patrol_group() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        call(narrowed, post_json("/api/patrol/run", Some("admin"), json!({})))
-            .await
-            .0,
+        call(
+            narrowed,
+            post_json("/api/patrol/run", Some("admin"), json!({}))
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND
     );
 }

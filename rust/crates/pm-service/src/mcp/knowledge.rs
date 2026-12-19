@@ -240,20 +240,18 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             } else {
                 None
             };
-        self.config
-            .toolkit_catalog
-            .search_with_filters(
-                query,
-                task_id,
-                task_scope.as_ref(),
-                sig_index,
-                verifier_ready_cb,
-                kind,
-                stage,
-                only_importable,
-                limit,
-                offset,
-                &filters,
-            )
+        self.config.toolkit_catalog.search_with_filters(
+            query,
+            task_id,
+            task_scope.as_ref(),
+            sig_index,
+            verifier_ready_cb,
+            kind,
+            stage,
+            only_importable,
+            limit,
+            offset,
+            &filters,
+        )
     }
 }
