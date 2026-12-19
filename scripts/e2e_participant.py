@@ -233,20 +233,42 @@ def run(args, stack):
                PROOFMESH_RUST_ROUTES="health,runtime,tasks,mcp,verifiers,github-device",
                PROOFMESH_RUST_BACKEND="lean", PROOFMESH_RUST_L1_SANDBOX="remote",
                RUST_LOG="error")
+    def start_host():
+        proc = subprocess.Popen([args.host], env=env)
+        for _ in range(80):
+            if proc.poll() is not None:
+                raise RuntimeError("pm-host exited")
+            try:
+                request(origin, "/api/runtime")
+                return proc
+            except OSError:
+                time.sleep(.25)
+        proc.terminate()
+        proc.wait(timeout=10)
+        raise RuntimeError("pm-host did not become ready")
+
+    def stop_host(proc):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
     subprocess.run([args.host, "--migrate"], check=True, env=env)
-    host = stack.enter_context(subprocess.Popen([args.host], env=env))
-    stack.callback(host.terminate)
-    for _ in range(80):
-        if host.poll() is not None:
-            raise RuntimeError("pm-host exited")
-        try:
-            request(origin, "/api/runtime")
-            break
-        except OSError:
-            time.sleep(.25)
-    assert request(origin, "/api/github/join")["open_registration"] is True
     if not args.client:
-        exercise_registration(origin, db, service)
+        # Registration negative checks consume 18 of the per-IP 20/60s auth rate-limit
+        # window; isolate them in a short-lived pm-host so native device activation starts fresh.
+        reg_host = start_host()
+        try:
+            assert request(origin, "/api/github/join")["open_registration"] is True
+            exercise_registration(origin, db, service)
+        finally:
+            stop_host(reg_host)
+    host = start_host()
+    stack.callback(stop_host, host)
+    assert request(origin, "/api/github/join")["open_registration"] is True
     account = request(origin, "/auth/github/account", setup, {})
     assert not account["member_id"] and not account["roles"]
     compose = ROOT / "deploy/verifier/compose.yml"
