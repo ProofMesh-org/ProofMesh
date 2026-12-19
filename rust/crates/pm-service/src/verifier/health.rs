@@ -1,9 +1,6 @@
 //! Verifier worker dispatch health evaluation and exponential cooldown backoff.
 
-use pm_domain::{
-    HealthPolicyConfig, NewHealthEvent, VerifierPoolMetrics, WorkerControlRecord,
-    WorkerHealthStatus,
-};
+use pm_domain::{HealthPolicyConfig, VerifierPoolMetrics, WorkerControlRecord, WorkerHealthStatus};
 use serde_json::{json, Value};
 
 /// Effective cooldown deadline across worker, manual, and member cooldowns.
@@ -80,54 +77,22 @@ pub fn is_worker_dispatch_healthy(
     )
 }
 
-/// Auto-cooldown escalation decision when consecutive `ENV_FAULT` completions hit `policy.env_streak`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AutoCooldownDecision {
-    pub until: f64,
-    pub reason: String,
-    pub level: i32,
-    pub event: NewHealthEvent,
-}
+pub use pm_domain::AutoCooldownDecision;
 
+/// Preview one fault for a caller with a worker snapshot. Completions use
+/// the same policy on the persisted streak returned by the counter update.
 pub fn evaluate_env_fault_cooldown(
     worker: &WorkerControlRecord,
     policy: &HealthPolicyConfig,
     now: f64,
 ) -> Option<AutoCooldownDecision> {
-    let next_streak = worker.env_streak + 1;
-    if next_streak < policy.env_streak {
-        return None;
-    }
-    let shift = worker.cooldown_level.clamp(0, 16) as u32;
-    let multiplier = 1_i64.checked_shl(shift).unwrap_or(i64::MAX);
-    let duration = policy
-        .cooldown_min_seconds
-        .saturating_mul(multiplier)
-        .clamp(policy.cooldown_min_seconds, policy.cooldown_max_seconds);
-    let until = now + duration as f64;
-    let next_level = worker.cooldown_level.saturating_add(1);
-    let reason = "ENV_FAULT_STREAK".to_string();
-    let payload = json!({
-        "worker_id": worker.worker_id,
-        "at": now,
-        "event": "WORKER_AUTO_COOLDOWN",
-        "reason": reason,
-        "cooldown_until": until,
-        "previous_cooldown_until": worker.cooldown_until,
-        "cooldown_level": next_level,
-        "env_streak": next_streak,
-    });
-    Some(AutoCooldownDecision {
-        until,
-        reason,
-        level: next_level,
-        event: NewHealthEvent {
-            worker_id: worker.worker_id.clone(),
-            at: now,
-            event: "WORKER_AUTO_COOLDOWN".into(),
-            payload_json: payload.to_string(),
-        },
-    })
+    policy.env_fault_cooldown(
+        &worker.worker_id,
+        now,
+        worker.env_streak.saturating_add(1),
+        worker.cooldown_level,
+        worker.cooldown_until,
+    )
 }
 
 /// Aggregate fleet metrics across all registered workers for Prometheus `/metrics`.

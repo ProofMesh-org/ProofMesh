@@ -109,7 +109,92 @@ pub struct MockVerifierRepo {
     worker_state: Arc<Mutex<MockVerifierWorkerState>>,
 }
 
+impl MockVerifierWorkerState {
+    fn push_event(&mut self, new: &NewHealthEvent) -> WorkerHealthEventRecord {
+        self.next_event_id += 1;
+        let event = WorkerHealthEventRecord {
+            id: self.next_event_id,
+            worker_id: new.worker_id.clone(),
+            at: new.at,
+            event: new.event.clone(),
+            payload_json: new.payload_json.clone(),
+        };
+        self.health_events.push(event.clone());
+        event
+    }
+}
+
 impl MockVerifierRepo {
+    fn commit_outcome(
+        &self,
+        update: &RecordWorkerOutcome,
+        policy: Option<&HealthPolicyConfig>,
+    ) -> Result<(WorkerControlRecord, Option<AutoCooldownDecision>), DataError> {
+        let mut update = update.clone();
+        let (mut record, decision) = self.with_workers(|state| {
+            let Some(worker) = state.workers.get_mut(&update.worker_id) else {
+                return Err(DataError::NotFound(format!("worker {}", update.worker_id)));
+            };
+            worker.jobs_completed += i32::from(update.ok);
+            match update.execution_class {
+                Some(ExecutionClass::LeanDiag) => worker.jobs_failed += 1,
+                Some(ExecutionClass::EnvFault) => worker.jobs_failed_env += 1,
+                Some(ExecutionClass::ResourceLimit) => worker.jobs_failed_resource += 1,
+                Some(ExecutionClass::Transport) => worker.jobs_failed_transport += 1,
+                None => {}
+            }
+            worker.total_compile_ms += update.duration_ms.max(0);
+            worker.last_heartbeat_at = update.now;
+            if update.execution_class == Some(ExecutionClass::EnvFault) {
+                worker.env_streak += 1;
+            } else {
+                worker.env_streak = 0;
+            }
+
+            let decision = update.apply_env_streak(
+                policy,
+                worker.env_streak,
+                worker.cooldown_level,
+                worker.cooldown_until,
+            );
+            let normal = update.ok || update.execution_class == Some(ExecutionClass::LeanDiag);
+            if normal {
+                let effective_cd = worker
+                    .cooldown_until
+                    .unwrap_or(0.0)
+                    .max(worker.manual_cooldown_until.unwrap_or(0.0));
+                if effective_cd <= update.now {
+                    worker.expired_leases = 0;
+                    worker.cooldown_until = None;
+                    worker.cooldown_reason = None;
+                    worker.cooldown_note = None;
+                    worker.cooldown_level = 0;
+                }
+            }
+
+            if let Some(until) = update.auto_cooldown_until {
+                worker.cooldown_until = Some(worker.cooldown_until.unwrap_or(0.0).max(until));
+                worker.cooldown_reason = Some(
+                    update
+                        .auto_cooldown_reason
+                        .clone()
+                        .unwrap_or_else(|| "ENV_FAULT_STREAK".into()),
+                );
+                worker.cooldown_level = update.auto_cooldown_level.unwrap_or(1);
+                worker.env_streak = 0;
+            }
+
+            let mut hydrated = worker.clone();
+            if let Some(event) = &update.health_event {
+                state.push_event(event);
+            }
+            Self::hydrate_member_cooldown(state, &mut hydrated);
+            Ok((hydrated, decision))
+        })?;
+        self.sync_worker_active_jobs(&mut record);
+        Ok((record, decision))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -398,10 +483,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             let mut out: Vec<_> = state
                 .workers
                 .values()
-                .filter(|w| match backend {
-                    Some(b) => w.backend == b,
-                    None => true,
-                })
+                .filter(|w| backend.is_none_or(|b| w.backend == b))
                 .cloned()
                 .collect();
             for w in &mut out {
@@ -454,78 +536,15 @@ impl VerifierWorkerRepository for MockVerifierRepo {
         report: &VerificationReport<'_>,
     ) -> Result<CompletionDisposition, DataError> {
         self.queue.complete_verification_job(report.request).await?;
-        self.record_worker_outcome(report.outcome).await?;
-        Ok(CompletionDisposition::Applied)
+        let (_, cooldown) = self.commit_outcome(report.outcome, Some(report.policy))?;
+        Ok(CompletionDisposition::Applied(cooldown))
     }
 
     async fn record_worker_outcome(
         &self,
         update: &RecordWorkerOutcome,
     ) -> Result<WorkerControlRecord, DataError> {
-        let mut record = self.with_workers(|state| {
-            let Some(worker) = state.workers.get_mut(&update.worker_id) else {
-                return Err(DataError::NotFound(format!("worker {}", update.worker_id)));
-            };
-            worker.jobs_completed += i32::from(update.ok);
-            match update.execution_class {
-                Some(ExecutionClass::LeanDiag) => worker.jobs_failed += 1,
-                Some(ExecutionClass::EnvFault) => worker.jobs_failed_env += 1,
-                Some(ExecutionClass::ResourceLimit) => worker.jobs_failed_resource += 1,
-                Some(ExecutionClass::Transport) => worker.jobs_failed_transport += 1,
-                None => {}
-            }
-            worker.total_compile_ms += update.duration_ms.max(0);
-            worker.last_heartbeat_at = update.now;
-            if update.execution_class == Some(ExecutionClass::EnvFault) {
-                worker.env_streak += 1;
-            } else {
-                worker.env_streak = 0;
-            }
-
-            let normal = update.ok || update.execution_class == Some(ExecutionClass::LeanDiag);
-            if normal {
-                let effective_cd = worker
-                    .cooldown_until
-                    .unwrap_or(0.0)
-                    .max(worker.manual_cooldown_until.unwrap_or(0.0));
-                if effective_cd <= update.now {
-                    worker.expired_leases = 0;
-                    worker.cooldown_until = None;
-                    worker.cooldown_reason = None;
-                    worker.cooldown_note = None;
-                    worker.cooldown_level = 0;
-                }
-            }
-
-            if let Some(until) = update.auto_cooldown_until {
-                worker.cooldown_until = Some(worker.cooldown_until.unwrap_or(0.0).max(until));
-                worker.cooldown_reason = Some(
-                    update
-                        .auto_cooldown_reason
-                        .clone()
-                        .unwrap_or_else(|| "ENV_FAULT_STREAK".into()),
-                );
-                worker.cooldown_level = update.auto_cooldown_level.unwrap_or(1);
-                worker.env_streak = 0;
-            }
-
-            let out = worker.clone();
-            if let Some(ref event) = update.health_event {
-                state.next_event_id += 1;
-                state.health_events.push(WorkerHealthEventRecord {
-                    id: state.next_event_id,
-                    worker_id: event.worker_id.clone(),
-                    at: event.at,
-                    event: event.event.clone(),
-                    payload_json: event.payload_json.clone(),
-                });
-            }
-            let mut hydrated = out;
-            Self::hydrate_member_cooldown(state, &mut hydrated);
-            Ok(hydrated)
-        })?;
-        self.sync_worker_active_jobs(&mut record);
-        Ok(record)
+        self.commit_outcome(update, None).map(|(worker, _)| worker)
     }
 
     async fn apply_cooldown(
@@ -557,16 +576,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                         .insert(member_id, (cmd.until, cmd.until.map(|_| "MANUAL".into())));
                 }
             }
-            state.next_event_id += 1;
-            let event = WorkerHealthEventRecord {
-                id: state.next_event_id,
-                worker_id: cmd.event.worker_id.clone(),
-                at: cmd.event.at,
-                event: cmd.event.event.clone(),
-                payload_json: cmd.event.payload_json.clone(),
-            };
-            state.health_events.push(event.clone());
-            Ok(event)
+            Ok(state.push_event(&cmd.event))
         })
     }
 
@@ -577,26 +587,15 @@ impl VerifierWorkerRepository for MockVerifierRepo {
     ) -> Result<Vec<WorkerHealthEventRecord>, DataError> {
         self.with_workers(|state| {
             let take = limit.max(0) as usize;
-            let mut events: Vec<_> = match after_id {
-                None => state
-                    .health_events
-                    .iter()
-                    .rev()
-                    .take(take)
-                    .cloned()
-                    .collect(),
-                Some(cursor) => state
-                    .health_events
-                    .iter()
-                    .filter(|e| e.id > cursor)
-                    .take(take)
-                    .cloned()
-                    .collect(),
+            let events = state.health_events.iter();
+            let mut records: Vec<_> = match after_id {
+                None => events.rev().take(take).cloned().collect(),
+                Some(id) => events.filter(|e| e.id > id).take(take).cloned().collect(),
             };
             if after_id.is_some() {
-                events.sort_by_key(|e| e.id);
+                records.sort_by_key(|e| e.id);
             }
-            Ok(events)
+            Ok(records)
         })
     }
 }

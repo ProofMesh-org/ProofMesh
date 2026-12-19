@@ -453,7 +453,7 @@ impl VerifierWorkerRepository for PgRepositories {
         update: &RecordWorkerOutcome,
     ) -> Result<WorkerControlRecord, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        apply_worker_outcome(&mut tx, update).await?;
+        apply_worker_outcome(&mut tx, update, None).await?;
         let record = fetch_worker_control(&mut tx, &update.worker_id)
             .await?
             .ok_or_else(|| DataError::NotFound(format!("worker {}", update.worker_id)))?;
@@ -894,7 +894,8 @@ SET jobs_completed = jobs_completed + $1,
     total_compile_ms = total_compile_ms + $6,
     last_heartbeat_at = $7,
     env_streak = CASE WHEN $8 <> 0 THEN env_streak + 1 ELSE 0 END
-WHERE worker_id = $9";
+WHERE worker_id = $9
+RETURNING env_streak, cooldown_level, cooldown_until";
 
 const RESET_EXPIRED_COOLDOWN_ON_HEALTHY_COMPLETION: &str = "
 UPDATE verifier_workers

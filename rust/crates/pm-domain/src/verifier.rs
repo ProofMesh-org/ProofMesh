@@ -185,6 +185,62 @@ impl Default for HealthPolicyConfig {
     }
 }
 
+/// Auto-cooldown escalation decision when consecutive `ENV_FAULT` completions hit `policy.env_streak`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoCooldownDecision {
+    pub until: f64,
+    pub reason: String,
+    pub level: i32,
+    pub event: NewHealthEvent,
+}
+
+impl HealthPolicyConfig {
+    /// Evaluate after incrementing the persisted ENV_FAULT streak, while
+    /// the worker is still locked by the transaction applying the report.
+    pub fn env_fault_cooldown(
+        &self,
+        worker_id: &str,
+        now: f64,
+        env_streak: i32,
+        cooldown_level: i32,
+        cooldown_until: Option<f64>,
+    ) -> Option<AutoCooldownDecision> {
+        if env_streak < self.env_streak {
+            return None;
+        }
+        let shift = cooldown_level.clamp(0, 16) as u32;
+        let multiplier = 1_i64.checked_shl(shift).unwrap_or(i64::MAX);
+        let duration = self
+            .cooldown_min_seconds
+            .saturating_mul(multiplier)
+            .clamp(self.cooldown_min_seconds, self.cooldown_max_seconds);
+        let until = (now + duration as f64).max(cooldown_until.unwrap_or_default());
+        let next_level = cooldown_level.saturating_add(1);
+        let reason = "ENV_FAULT_STREAK".to_string();
+        let payload = serde_json::json!({
+            "worker_id": worker_id,
+            "at": now,
+            "event": "WORKER_AUTO_COOLDOWN",
+            "reason": reason,
+            "cooldown_until": until,
+            "previous_cooldown_until": cooldown_until,
+            "cooldown_level": next_level,
+            "env_streak": env_streak,
+        });
+        Some(AutoCooldownDecision {
+            until,
+            reason,
+            level: next_level,
+            event: NewHealthEvent {
+                worker_id: worker_id.to_owned(),
+                at: now,
+                event: "WORKER_AUTO_COOLDOWN".into(),
+                payload_json: payload.to_string(),
+            },
+        })
+    }
+}
+
 /// Control-plane view of a registered verifier worker + effective member cooldown.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerControlRecord {
@@ -279,6 +335,29 @@ pub struct RecordWorkerOutcome {
     pub auto_cooldown_reason: Option<String>,
     pub auto_cooldown_level: Option<i32>,
     pub health_event: Option<NewHealthEvent>,
+}
+
+impl RecordWorkerOutcome {
+    /// Build the automatic transition from the worker row *after* its counter
+    /// update. Explicit outcomes from lower-level callers have no policy.
+    pub fn apply_env_streak(
+        &mut self,
+        policy: Option<&HealthPolicyConfig>,
+        streak: i32,
+        level: i32,
+        until: Option<f64>,
+    ) -> Option<AutoCooldownDecision> {
+        if self.execution_class != Some(ExecutionClass::EnvFault) {
+            return None;
+        }
+        let decision =
+            policy?.env_fault_cooldown(&self.worker_id, self.now, streak, level, until)?;
+        self.auto_cooldown_until = Some(decision.until);
+        self.auto_cooldown_level = Some(decision.level);
+        self.auto_cooldown_reason = Some(decision.reason.clone());
+        self.health_event = Some(decision.event.clone());
+        Some(decision)
+    }
 }
 
 /// Data-layer command to set or release a worker/member cooldown.

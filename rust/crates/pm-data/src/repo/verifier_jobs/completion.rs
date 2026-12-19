@@ -184,7 +184,7 @@ impl PgRepositories {
             .execute(&mut *tx)
             .await?;
 
-        if let (Some(report), Some(hash)) = (report, fingerprint) {
+        let cooldown = if let (Some(report), Some(hash)) = (report, fingerprint) {
             if attempt.rows_affected() != 1
                 || report.outcome.worker_id != req.worker_id
                 || worker_member_id.as_deref() != report.member_id
@@ -192,8 +192,11 @@ impl PgRepositories {
                 return Err(stale_lease("verification job"));
             }
             replay::store_report(&mut tx, req, &hash).await?;
-            verifier_workers::apply_worker_outcome(&mut tx, report.outcome).await?;
-        }
+            verifier_workers::apply_worker_outcome(&mut tx, report.outcome, Some(report.policy))
+                .await?
+        } else {
+            None
+        };
 
         // Do NOT decrement verifier_workers.active_jobs here: the PostgreSQL trigger
         // `release_verifier_slot` decrements it automatically when status leaves 'CLAIMED'.
@@ -204,7 +207,7 @@ impl PgRepositories {
         )
         .await?;
         tx.commit().await?;
-        Ok(CompletionDisposition::Applied)
+        Ok(CompletionDisposition::Applied(cooldown))
     }
 }
 

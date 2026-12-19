@@ -15,10 +15,7 @@ pub use certificate::decode_certificate_artifact;
 
 use crate::verifier::{
     classification::classify_verify_result,
-    health::{
-        aggregate_pool_metrics, compute_worker_health_status, evaluate_env_fault_cooldown,
-        is_worker_dispatch_healthy,
-    },
+    health::{aggregate_pool_metrics, compute_worker_health_status, is_worker_dispatch_healthy},
     validation::{
         effective_worker_kinds, eligible_memory_tiers, validate_capabilities, validate_capacity,
         validate_claim_filters, validate_cooldown_params, validate_lease_ttl,
@@ -609,25 +606,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             now,
         };
 
-        let auto_cd = if classified.execution_class == Some(ExecutionClass::EnvFault) {
-            evaluate_env_fault_cooldown(&worker, &self.policy, now)
-        } else {
-            None
-        };
-
-        let auto_cd_triggered = auto_cd.is_some();
-        let auto_cd_level = auto_cd.as_ref().map(|d| d.level);
-        let auto_cd_reason = auto_cd.as_ref().map(|d| d.reason.clone());
         let outcome = RecordWorkerOutcome {
             worker_id: worker.worker_id.clone(),
             now,
             ok: classified.effective_ok,
             execution_class: classified.execution_class,
             duration_ms: input.report.duration_ms,
-            auto_cooldown_until: auto_cd.as_ref().map(|d| d.until),
-            auto_cooldown_reason: auto_cd.as_ref().map(|d| d.reason.clone()),
-            auto_cooldown_level: auto_cd.as_ref().map(|d| d.level),
-            health_event: auto_cd.map(|d| d.event),
+            ..Default::default()
         };
         let disposition = self
             .repo
@@ -636,18 +621,19 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 member_id: worker.member_id.as_deref(),
                 report: &input.report,
                 outcome: &outcome,
+                policy: &self.policy,
             })
             .await
             .map_err(DataError::into_domain)?;
-        if disposition == CompletionDisposition::Replayed {
+        let CompletionDisposition::Applied(auto_cd) = disposition else {
             return Ok(classified);
-        }
-        if let Some(until) = outcome.auto_cooldown_until {
+        };
+        if let Some(decision) = &auto_cd {
             tracing::warn!(
                 worker_id = %worker.worker_id,
-                cooldown_until = until,
-                cooldown_level = ?auto_cd_level,
-                reason = ?auto_cd_reason,
+                cooldown_until = decision.until,
+                cooldown_level = decision.level,
+                reason = %decision.reason,
                 "verifier auto-cooldown triggered"
             );
         }
@@ -669,7 +655,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 .job_id(Some(input.job_id.as_str()))
                 .lease_epoch(Some(input.lease_epoch))
                 .transition(Some("RUNNING"), Some(after_state))
-                .anomaly_if(auto_cd_triggered, "auto_cooldown_triggered")
+                .anomaly_if(auto_cd.is_some(), "auto_cooldown_triggered")
                 .anomaly_if(classified.confirmed_oom, "confirmed_oom")
                 .detail_kv("queue", json!("verification"))
                 .detail_kv("effective_ok", json!(classified.effective_ok))
@@ -680,8 +666,14 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 .detail_kv("retryable", json!(classified.retryable))
                 .detail_kv("report_duration_ms", json!(input.report.duration_ms))
                 .detail_kv("peak_rss_mb", json!(input.report.peak_rss_mb))
-                .detail_kv("auto_cooldown_level", json!(auto_cd_level))
-                .detail_kv("auto_cooldown_reason", json!(auto_cd_reason));
+                .detail_kv(
+                    "auto_cooldown_level",
+                    json!(auto_cd.as_ref().map(|d| d.level)),
+                )
+                .detail_kv(
+                    "auto_cooldown_reason",
+                    json!(auto_cd.as_ref().map(|d| &d.reason)),
+                );
             tracing::info!(
                 target: CHECKPOINT_TARGET,
                 checkpoint_json = %ev.to_json_line()

@@ -71,9 +71,10 @@ async fn lock_claim_slot(
 }
 
 /// A retry must not be counted as another outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CompletionDisposition {
-    Applied,
+    /// Only a transition actually committed by this report is returned.
+    Applied(Option<AutoCooldownDecision>),
     Replayed,
 }
 
@@ -83,6 +84,7 @@ pub struct VerificationReport<'a> {
     pub member_id: Option<&'a str>,
     pub report: &'a VerifyResultReport,
     pub outcome: &'a RecordWorkerOutcome,
+    pub policy: &'a HealthPolicyConfig,
 }
 
 #[async_trait]

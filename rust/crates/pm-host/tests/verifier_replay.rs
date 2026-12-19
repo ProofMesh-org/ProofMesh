@@ -407,6 +407,124 @@ async fn check_old_and_expired_leases(host: &Host, peer: &Host, db: &PgPool) {
     }
 }
 
+// Two Hosts have already checked the same worker when they wait for the
+// two distinct jobs. The threshold may be reached by either commit.
+async fn concurrent_faults(host: &Host, peer: &Host, db: &PgPool, remaining: i32) {
+    let worker = if remaining == 2 {
+        "fault-pair"
+    } else {
+        "fault-split"
+    };
+    heartbeat(host, worker, 2, 0).await;
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority)
+         SELECT $1::text || '-' || n::text, 'L1','lean','synthetic draft',
+                extract(epoch FROM clock_timestamp()),'DRAFT','Fixture',10000 - $2::int
+         FROM generate_series(1,2) AS n",
+    )
+    .bind(worker)
+    .bind(remaining)
+    .execute(db)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let claim = json!({"worker_id":worker, "backend":"lean", "kinds":["L1"],
+            "claim_id":generate_entity_id("claim").unwrap(), "wait_seconds":0});
+        let reply = host.post("/jobs/claim", &claim, 200).await;
+        assert!(reply["job"]["job_id"].as_str().unwrap().starts_with(worker));
+        assert_eq!(reply["job"]["lease_epoch"], 1);
+    }
+    let threshold = pm_domain::HealthPolicyConfig::default().env_streak;
+    sqlx::query("UPDATE verifier_workers SET env_streak=$1 WHERE worker_id=$2")
+        .bind(threshold - remaining)
+        .bind(worker)
+        .execute(db)
+        .await
+        .unwrap();
+    let report = json!({"worker_id":worker,"lease_epoch":1,
+        "result":{"ok":false,"guard_ok":true,"backend":"lean","compiler_checked":false,
+                  "execution_class":"ENV_FAULT","diagnostic":"fixture offline","duration_ms":33}});
+    let a = &format!("/jobs/{worker}-1/complete");
+    let b = &format!("/jobs/{worker}-2/complete");
+    let check = || async {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_build_object(
+                'failures',jobs_failed_env,'active',active_jobs,'streak',env_streak,
+                'level',cooldown_level,'until',cooldown_until,'reason',cooldown_reason,
+                'events',(SELECT jsonb_agg(payload::jsonb ORDER BY id) FROM verifier_health_events
+                          WHERE worker_id=w.worker_id AND event='WORKER_AUTO_COOLDOWN'))
+             FROM verifier_workers w WHERE worker_id=$1",
+        )
+        .bind(worker)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    if remaining == 1 {
+        // A failed event write must roll back the receipt, counters, slot
+        // release and streak so the original report can still be accepted.
+        let job = format!("{worker}-1");
+        let before = snapshot(db, &job).await;
+        let worker_before = check().await;
+        sqlx::query("ALTER TABLE verifier_health_events ADD CONSTRAINT reject_health_event CHECK (event <> 'WORKER_AUTO_COOLDOWN') NOT VALID")
+            .execute(db).await.unwrap();
+        peer.post(a, &report, 500).await;
+        sqlx::query("ALTER TABLE verifier_health_events DROP CONSTRAINT reject_health_event")
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(snapshot(db, &job).await, before);
+        assert_eq!(check().await, worker_before);
+    }
+    let mut barrier = db.begin().await.unwrap();
+    let locked = sqlx::query_scalar::<_, String>(
+        "SELECT job_id FROM verification_jobs WHERE worker_id=$1 AND status='CLAIMED' FOR UPDATE",
+    )
+    .bind(worker)
+    .fetch_all(&mut *barrier)
+    .await
+    .unwrap();
+    assert_eq!(locked.len(), 2);
+    let unblock = async move {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(DISTINCT pid) FROM pg_locks
+                     WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                )
+                .fetch_one(&mut *barrier)
+                .await
+                .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both completions should reach their own job locks");
+        barrier.commit().await.unwrap();
+    };
+    let (first, second, ()) = tokio::join!(
+        host.post(a, &report, 200),
+        peer.post(b, &report, 200),
+        unblock
+    );
+    let saved = check().await;
+    assert_eq!(saved["failures"], 2);
+    assert_eq!(saved["active"], 0);
+    assert_eq!(saved["streak"], 2 - remaining, "{saved}");
+    assert_eq!(saved["level"], 1);
+    assert_eq!(saved["reason"], "ENV_FAULT_STREAK");
+    let events = saved["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["env_streak"], threshold);
+    assert_eq!(events[0]["cooldown_until"], saved["until"]);
+    assert_eq!(first, peer.post(a, &report, 200).await);
+    assert_eq!(second, host.post(b, &report, 200).await);
+    assert_eq!(check().await, saved);
+}
+
 async fn exercise(dsn: String, schema: String) {
     let host = Host::start(&dsn, &schema).await;
     let peer = Host::start(&dsn, &schema).await;
@@ -420,6 +538,9 @@ async fn exercise(dsn: String, schema: String) {
         check_requeue(&host, &peer, db.pool(), quorum).await;
     }
     check_old_and_expired_leases(&host, &peer, db.pool()).await;
+    for remaining in [2, 1] {
+        concurrent_faults(&host, &peer, db.pool(), remaining).await;
+    }
     db.close().await;
 }
 
