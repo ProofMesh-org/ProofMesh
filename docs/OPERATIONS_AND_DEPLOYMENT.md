@@ -35,7 +35,7 @@ HEAD 和 304 只消耗查询单位。即使之前的响应造成字节桶欠费�
 
 ## GitHub 登录与旧 Token 迁移
 
-Rust Host 原生提供 GitHub Web 登录。设置 `PROOFMESH_RUST_GITHUB_LOGIN=1` 并配置下表各项。需要设备授权、账号绑定和设备撤销时，在已有的 `PROOFMESH_RUST_ROUTES` 列表中加入 `github-device`。
+Rust Host 原生提供 GitHub Web 登录。设置 `PROOFMESH_RUST_GITHUB_LOGIN=1` 并配置下表各项。账号绑定和设备撤销通过 `/auth/github/account` 处理。仅 `/auth/github/device/*` 需要在已有的 `PROOFMESH_RUST_ROUTES` 列表中加入 `github-device`。
 
 为每台团队 Host 配置自己的 GitHub App，将用户授权回调 URL 设为 `https://proof.example.org/auth/github/callback`。登录只需要读取当前 GitHub 账号的数字 ID 和用户名，无需授予仓库读写权限。在 Host 进程环境中设置以下值并重启。
 
