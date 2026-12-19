@@ -24,9 +24,9 @@ pub(super) async fn lock_member(
         "SELECT pg_advisory_xact_lock(\
          hashtext('pm_member_lease'), hashtext(current_schema() || ':' || $1))",
     )
-        .bind(member)
-        .execute(&mut *db)
-        .await?;
+    .bind(member)
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 

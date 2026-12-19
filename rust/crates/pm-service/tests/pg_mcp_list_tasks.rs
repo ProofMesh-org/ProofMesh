@@ -347,7 +347,10 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
     // publish_global_notice enforces scheduling/secret invariants, and replan_node
     // rejects keep_children & externally shared descendants.
     let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
-    let service = McpService::new(repo.clone(), McpConfig::default().with_planner_tools(planner));
+    let service = McpService::new(
+        repo.clone(),
+        McpConfig::default().with_planner_tools(planner),
+    );
     let admin = McpSession::from_auth(AuthContext {
         member_id: Some("Admin".into()),
         primary_role: Some("admin".into()),
@@ -392,7 +395,11 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
         .execute(pool.pool())
         .await
         .unwrap();
-    let keep_err = call_mcp("replan_node", json!({"node_id":"n","keep_children":["child"]})).await;
+    let keep_err = call_mcp(
+        "replan_node",
+        json!({"node_id":"n","keep_children":["child"]}),
+    )
+    .await;
     assert_eq!(keep_err["isError"], true, "{keep_err}");
     assert!(
         keep_err["content"][0]["text"]
