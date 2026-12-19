@@ -9,6 +9,18 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc};
 
 pub const SCOPES: &[&str] = &["mcp", "prover", "planner", "verifier", "trusted_verifier"];
+/// Roles that may be stored in an OAuth authorization code / grant.
+///
+/// `draft_verifier` is stored directly (never collapsed into `"verifier"` or
+/// promoted to `"trusted_verifier"`) so `authenticate_mcp` intersects cleanly
+/// with `github_members.roles` for default open-registration members.
+pub const GRANTABLE_ROLES: &[&str] = &[
+    "prover",
+    "planner",
+    "verifier",
+    "draft_verifier",
+    "trusted_verifier",
+];
 const CODE_TTL: f64 = 300.0;
 const ACCESS_TTL: f64 = 3600.0;
 const REFRESH_TTL: f64 = 30.0 * 86400.0;
@@ -86,11 +98,7 @@ impl OAuthManager {
                 "invalid authorization request".into(),
             ));
         }
-        if roles.is_empty()
-            || !roles
-                .iter()
-                .all(|r| r != "mcp" && SCOPES.contains(&r.as_str()))
-        {
+        if roles.is_empty() || !roles.iter().all(|r| GRANTABLE_ROLES.contains(&r.as_str())) {
             return Err(DomainError::Forbidden("invalid granted roles".into()));
         }
         let raw = format!("pma_{}", random(32));
@@ -353,5 +361,49 @@ mod tests {
         );
         assert!(manager.refresh(&pair.refresh_token, &id, 5.).await.is_err());
         assert!(manager.access(&next.access_token, 6.).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn issue_code_accepts_draft_verifier_and_rejects_non_grantable_roles() {
+        let manager = OAuthManager::with_repository(Arc::new(pm_data::MockOAuthRepository::new()));
+        let redirect = "https://example.org/callback";
+        let id = manager
+            .register("test".into(), vec![redirect.into()], 0.)
+            .await
+            .unwrap()
+            .client_id;
+        let verifier = random(32);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+
+        for granted in [
+            BTreeSet::from(["prover".to_string(), "draft_verifier".to_string()]),
+            BTreeSet::from(["draft_verifier".to_string()]),
+        ] {
+            let code = manager
+                .issue_code(&id, redirect, &challenge, None, "Ada", granted.clone(), 1.)
+                .await
+                .unwrap();
+            let pair = manager
+                .exchange_code(&code, &id, redirect, &verifier, None, 2.)
+                .await
+                .unwrap();
+            let (member, roles) = manager.access(&pair.access_token, 3.).await.unwrap();
+            assert_eq!(member, "Ada");
+            assert_eq!(roles, granted);
+            assert!(!roles.contains("trusted_verifier"));
+        }
+
+        for rejected in [
+            BTreeSet::new(),
+            BTreeSet::from(["mcp".to_string()]),
+            BTreeSet::from(["admin".to_string()]),
+            BTreeSet::from(["prover".to_string(), "unknown".to_string()]),
+        ] {
+            let err = manager
+                .issue_code(&id, redirect, &challenge, None, "Ada", rejected, 4.)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DomainError::Forbidden(_)), "{err:?}");
+        }
     }
 }

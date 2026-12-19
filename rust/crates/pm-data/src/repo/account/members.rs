@@ -413,26 +413,43 @@ pub(super) async fn revoke_member_token(
         .execute(&mut *tx)
         .await?;
     let cleared = sqlx::query(
-        "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
-             WHERE member_id = $1",
+        "WITH locked AS MATERIALIZED (
+             SELECT member_id, slot FROM prover_instances
+             WHERE member_id = $1
+             ORDER BY slot ASC FOR UPDATE
+         )
+         UPDATE prover_instances p SET session_hash = NULL, issuer_hash = NULL
+         FROM locked
+         WHERE p.member_id = locked.member_id AND p.slot = locked.slot",
+    )
+    .bind(&record.member_id)
+    .execute(&mut *tx)
+    .await?;
+    let nodes = sqlx::query(
+        "WITH locked AS MATERIALIZED (
+             SELECT node_id FROM nodes
+             WHERE status = 'LEASED'
+               AND (claimed_by = $1 OR strpos(claimed_by, $1 || ':') = 1)
+             ORDER BY node_id ASC FOR UPDATE
+         )
+         UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL
+         WHERE node_id IN (SELECT node_id FROM locked)",
     )
     .bind(&record.member_id)
     .execute(&mut *tx)
     .await?;
     let sessions = sqlx::query(
-        "UPDATE contribution_sessions
+        "WITH locked AS MATERIALIZED (
+             SELECT session_id FROM contribution_sessions
+             WHERE outcome = 'ACTIVE' AND member_key = $2
+             ORDER BY session_id ASC FOR UPDATE
+         )
+         UPDATE contribution_sessions
              SET outcome = 'REVOKED', ended_at = $1,
                  active_seconds = GREATEST(0.0, last_activity_at - started_at)
-             WHERE outcome = 'ACTIVE' AND member_key = $2",
+         WHERE session_id IN (SELECT session_id FROM locked)",
     )
     .bind(now)
-    .bind(&record.member_id)
-    .execute(&mut *tx)
-    .await?;
-    let nodes = sqlx::query(
-        "UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL
-             WHERE status = 'LEASED' AND (claimed_by = $1 OR strpos(claimed_by, $1 || ':') = 1)",
-    )
     .bind(&record.member_id)
     .execute(&mut *tx)
     .await?;

@@ -337,38 +337,64 @@ async fn fetch_prover_slots(
         .collect()
 }
 
+/// Release leased `nodes` and active `contribution_sessions` in the canonical
+/// lock order `nodes (node_id ASC)` -> `contribution_sessions (session_id ASC)`.
+/// Callers must already hold any required `github_devices` and `prover_instances` locks.
+async fn release_agents_nodes_then_sessions(
+    tx: &mut PgConnection,
+    agent_ids: &[String],
+    now: f64,
+) -> Result<(u64, u64), DataError> {
+    if agent_ids.is_empty() {
+        return Ok((0, 0));
+    }
+    let nodes_res = sqlx::query(
+        "WITH locked AS MATERIALIZED (
+             SELECT node_id FROM nodes
+             WHERE status = 'LEASED' AND claimed_by = ANY($1)
+             ORDER BY node_id ASC FOR UPDATE
+         )
+         UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL
+         WHERE node_id IN (SELECT node_id FROM locked)",
+    )
+    .bind(agent_ids)
+    .execute(&mut *tx)
+    .await?;
+    let sessions_res = sqlx::query(
+        "WITH locked AS MATERIALIZED (
+             SELECT session_id FROM contribution_sessions
+             WHERE outcome = 'ACTIVE' AND agent_id = ANY($2)
+             ORDER BY session_id ASC FOR UPDATE
+         )
+         UPDATE contribution_sessions
+         SET outcome = 'RELEASED', ended_at = $1,
+             active_seconds = GREATEST(0.0, last_activity_at - started_at)
+         WHERE session_id IN (SELECT session_id FROM locked)",
+    )
+    .bind(now)
+    .bind(agent_ids)
+    .execute(&mut *tx)
+    .await?;
+    Ok((nodes_res.rows_affected(), sessions_res.rows_affected()))
+}
+
 async fn release_prover_agent_tx(
     tx: &mut PgConnection,
     agent_id: &str,
     now: f64,
 ) -> Result<(), DataError> {
     let started = Instant::now();
-    let sessions_res = sqlx::query(
-        "UPDATE contribution_sessions \
-         SET outcome = 'RELEASED', ended_at = $1, \
-             active_seconds = GREATEST(0.0, last_activity_at - started_at) \
-         WHERE agent_id = $2 AND outcome = 'ACTIVE'",
-    )
-    .bind(now)
-    .bind(agent_id)
-    .execute(&mut *tx)
-    .await?;
-    let nodes_res = sqlx::query(
-        "UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL \
-         WHERE status = 'LEASED' AND claimed_by = $1",
-    )
-    .bind(agent_id)
-    .execute(&mut *tx)
-    .await?;
+    let ids = [agent_id.to_owned()];
+    let (nodes_released, sessions_released) =
+        release_agents_nodes_then_sessions(tx, &ids, now).await?;
     if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
         let ev = CheckpointEvent::new("data", "account_auth", "account.prover_or_revoke.done")
             .outcome(CheckpointOutcome::Ok)
             .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-            .anomaly("lock_order_sessions_first")
             .detail_kv("action", json!("release_prover_agent"))
             .detail_kv("agent_id", json!(agent_id))
-            .detail_kv("sessions_released", json!(sessions_res.rows_affected()))
-            .detail_kv("nodes_released", json!(nodes_res.rows_affected()));
+            .detail_kv("sessions_released", json!(sessions_released))
+            .detail_kv("nodes_released", json!(nodes_released));
         tracing::info!(
             target: CHECKPOINT_TARGET,
             checkpoint_json = %ev.to_json_line()
@@ -915,22 +941,24 @@ async fn release_issuer(
     issuer_hash: &str,
     now: f64,
 ) -> Result<(), DataError> {
-    let agent_rows =
-        sqlx::query("SELECT agent_id FROM prover_instances WHERE issuer_hash = $1 FOR UPDATE")
-            .bind(issuer_hash)
-            .fetch_all(&mut *tx)
-            .await?;
-    for r in agent_rows {
-        let agent_id: String = r.try_get("agent_id")?;
-        release_prover_agent_tx(tx, &agent_id, now).await?;
-    }
-    sqlx::query(
-        "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
-                 WHERE issuer_hash = $1",
+    let agents: Vec<String> = sqlx::query_scalar(
+        "SELECT agent_id FROM prover_instances
+         WHERE issuer_hash = $1
+         ORDER BY member_id ASC, slot ASC FOR UPDATE",
     )
     .bind(issuer_hash)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    if !agents.is_empty() {
+        sqlx::query(
+            "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL
+             WHERE agent_id = ANY($1)",
+        )
+        .bind(&agents)
+        .execute(&mut *tx)
+        .await?;
+        release_agents_nodes_then_sessions(tx, &agents, now).await?;
+    }
     Ok(())
 }
 

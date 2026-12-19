@@ -3,6 +3,8 @@
 
 #[path = "common/bootstrap.rs"]
 mod bootstrap;
+#[path = "pg_account_admin_integration/lock_order.rs"]
+mod lock_order;
 use pm_data::{
     AccountAdminRepository, ClusterRepository, DataError, PgPoolConfig, PgPoolHandle,
     PgRepositories, SchemaMigrationRepository,
@@ -343,6 +345,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
 
     check_activation_atomicity(&pool, &repo).await;
     check_join_accounting(&pool, &repo).await;
+    lock_order::check_membership_lock_order(&pool, &repo).await;
     pool.close().await;
 }
 

@@ -248,7 +248,8 @@ pub(super) async fn manage_github(
             sqlx::query("INSERT INTO github_policy(singleton) VALUES(1) ON CONFLICT DO NOTHING")
                 .execute(&mut *tx)
                 .await?;
-            if roles.is_none() {
+            let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
+            if removed {
                 sqlx::query("DELETE FROM github_sessions WHERE github_id=$1")
                     .bind(uid)
                     .execute(&mut *tx)
@@ -265,25 +266,101 @@ pub(super) async fn manage_github(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| DataError::NotFound("not found".into()))?;
+            if removed {
+                sqlx::query(
+                    "UPDATE oauth_tokens SET revoked_at=$2
+                     WHERE member_id=$1 AND revoked_at IS NULL",
+                )
+                .bind(&member)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE oauth_authorization_codes SET consumed_at=$2
+                     WHERE member_id=$1 AND consumed_at IS NULL",
+                )
+                .bind(&member)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+            // Canonical lock order: github_devices (id ASC) ->
+            // prover_instances (member_id ASC, slot ASC) ->
+            // nodes (node_id ASC) -> contribution_sessions (session_id ASC).
             let devices: Vec<String> = sqlx::query_scalar(
-                "DELETE FROM github_devices WHERE github_id=$1 RETURNING token_hash",
+                "WITH locked AS MATERIALIZED (
+                     SELECT id FROM github_devices
+                     WHERE github_id = $1
+                     ORDER BY id ASC FOR UPDATE
+                 )
+                 DELETE FROM github_devices
+                 WHERE id IN (SELECT id FROM locked)
+                 RETURNING token_hash",
             )
             .bind(uid)
             .fetch_all(&mut *tx)
             .await?;
-            for hash in devices {
-                release_issuer(&mut tx, &hash, now).await?;
-            }
-            sqlx::query(
-                "UPDATE prover_instances
-                     SET session_hash=NULL,issuer_hash=NULL
-                     WHERE member_id=$1",
+            let agents: Vec<String> = sqlx::query_scalar(
+                "SELECT agent_id FROM prover_instances
+                 WHERE member_id = $1 OR issuer_hash = ANY($2)
+                 ORDER BY member_id ASC, slot ASC FOR UPDATE",
             )
             .bind(&member)
-            .execute(&mut *tx)
+            .bind(&devices)
+            .fetch_all(&mut *tx)
             .await?;
+            if !agents.is_empty() {
+                sqlx::query(
+                    "UPDATE prover_instances
+                     SET session_hash = NULL, issuer_hash = NULL
+                     WHERE agent_id = ANY($1)",
+                )
+                .bind(&agents)
+                .execute(&mut *tx)
+                .await?;
+            }
+            if removed {
+                // Bare and member-prefixed agents need not have an instance.
+                sqlx::query(
+                    "WITH locked AS MATERIALIZED (
+                         SELECT node_id FROM nodes
+                         WHERE status = 'LEASED' AND (
+                             claimed_by = $1
+                             OR strpos(claimed_by, $1 || ':') = 1
+                             OR claimed_by = ANY($2)
+                         )
+                         ORDER BY node_id ASC FOR UPDATE
+                     )
+                     UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL
+                     WHERE node_id IN (SELECT node_id FROM locked)",
+                )
+                .bind(&member)
+                .bind(&agents)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "WITH locked AS MATERIALIZED (
+                         SELECT session_id FROM contribution_sessions
+                         WHERE outcome = 'ACTIVE' AND (
+                             member_key = $1 OR agent_id = ANY($2)
+                         )
+                         ORDER BY session_id ASC FOR UPDATE
+                     )
+                     UPDATE contribution_sessions
+                     SET outcome = 'RELEASED', ended_at = $3,
+                         active_seconds = GREATEST(0.0, last_activity_at - started_at)
+                     WHERE session_id IN (SELECT session_id FROM locked)",
+                )
+                .bind(&member)
+                .bind(&agents)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                release_agents_nodes_then_sessions(&mut tx, &agents, now).await?;
+            }
             Some((
-                if roles.is_some() { "roles" } else { "remove" },
+                if removed { "remove" } else { "roles" },
                 Some(uid),
                 Some(member),
             ))
