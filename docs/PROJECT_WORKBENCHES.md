@@ -1,0 +1,87 @@
+# 项目与研究台试点（#886）
+
+在同一合成项目内，成员提交 725 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。清单中的验证能力只作元数据，Host 不调度验证、不生成通过结论，也不触发官方提交。
+
+本试点使用[固定版离线契约](https://github.com/ProofMesh-org/ProofMesh/tree/0cfb48a51b2530fabc98b724879ae20004875bc5/contracts/workbench-v1)的清单。研究台经 Host 操作，不能直连 PM 库。迁移 [0016](../proofmesh/schema/sql/migrations/0016-project-workbenches.sql) 只增设项目相关表，沿用 v3 写入路径，无须导入 725-dev 数据。
+
+## HTTP 契约
+
+试点默认关闭。新版 Host 启动前会检查完整迁移清单，即使关闭试点也要先在测试库运行 `pm-host --migrate`。版本 13–15 保留给旧研究分支，主线由 12 升至 16。启用时在原有 `PROOFMESH_RUST_ROUTES` 列表中追加 `projects` 再启动 Host。以下路径相对 `/api/v4/projects`，不带查询参数。可通过 `Authorization: Bearer <成员令牌>` 或已有成员会话访问，写入用 `Content-Type: application/json`，请求体上限 128 KiB。成功返回 HTTP 200、JSON 和 `Cache-Control: no-store`。
+
+- 每次调用都要求具名成员。匿名、无成员 ID 的 Host 凭据、实例凭据及仅有验证角色的身份不可用。项目创建者自动成为所有者，另可指定最多 128 个成员，名单创建后固定。读取、认领、提交及回执重放均受项目范围限制，管理员也须属于该项目。
+- 维护期间已认证的项目读写返回 503 `host_maintenance`。全局调度处于 `pause` 或 `focus` 时，新认领返回 409 `dispatch_restricted`。项目工作没有 v3 任务身份，与聚焦任务同名也不会取得资格。项目 GET 和 HEAD 计入 Host 读取流量预算。
+- 下表的「规划」要求主角色为 `planner` 或 `admin`。创建项目和工作时，`planner` 还须有生效的 `planner_can_create_tasks` 权限，运行时设置优先于 `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS`。
+
+| 方法和路径 | 权限和请求体字段 | 成功结果 |
+|---|---|---|
+| `POST` 根路径 | 规划。传 `project_id, title`，可选 `members` 数组 | `project_id, owner_id` |
+| `GET /{p}` | 项目成员 | `project_id, title, owner_id, benches[]`，每项含绑定状态及当前 `manifest` |
+| `PUT /{p}/benches/{b}` | 具备规划权限的所有者。传 `expected_revision, enabled`，首次必传 `manifest` | `project_id, bench_id, revision, enabled, manifest_version` |
+| `POST /{p}/work` | 项目内规划。传 `work_id, bench_id, manifest_version, kind, title, spec`，可选 `source` | `project_id, work_id, bench_id, manifest_version, source` |
+| `GET /{p}/work/{w}` | 项目成员 | 工作详情、锁定的清单、当前 `enabled`、状态、租约、当前版本的 `delivery_id`、来源和最近 64 条 `events`（按事件 ID 升序） |
+| `POST /{p}/work/{w}/claim` | 项目成员。传 `work_version, expected_epoch` | 项目、工作、研究台及清单版本，另含 `work_version, holder_id, lease_epoch, expires_at` |
+| `POST /{p}/work/{w}/deliveries` | 有效租约持有者。传 `work_version, lease_epoch, request_id, kind, input_fingerprint, config_sha256, evidence_level, content` | 固定回执含项目、工作、研究台及清单版本和 `work_version, lease_epoch, request_id, author_id, delivery_id, version, content_sha256` |
+| `GET /{p}/deliveries/{d}` | 项目成员 | 报告原文与摘要、输入指纹、配置摘要、证据等级、版本、作者及 `review_status, reviewer_id, review_note` |
+| `POST /{p}/deliveries/{d}/review` | 项目内规划，须与作者不同。传 `version, decision, note` | `delivery_id, version, review_status, reviewer_id` |
+
+### 版本与重放
+
+1. 每项目最多**绑定** 32 个研究台。首次 `expected_revision=0`，以后填当前 `revision`，每次成功加一。清单的 `schema_version` 为 1，`bench_id` 与路径一致，项目内同一研究台的同版内容不可变。`work_kinds` 和 `delivery_kinds` 各含 1–64 个对象，`auto_accept_on_verify_pass` 只能省略或为 `false`。创建工作时 `spec` 为对象，`kind` 来自当前清单的 `work_kinds`。后续提交按该工作锁定的 `delivery_kinds` 校验。
+2. 新工作为 `OPEN`，`work_version=1`，`lease_epoch=0`。**认领**时用读到的轮次作 `expected_epoch`，每次成功进入 `LEASED` 并将轮次加一。到期后读为 `OPEN`，轮次保留，旧租约失效。租期取 `PROOFMESH_RUST_MCP_LEASE_TTL_SECS`，默认 1800 秒。提交后释放租约，工作变为 `SUBMITTED`，交付 `version` 等于提交时的工作版本，复核状态为 `pending`。
+3. **交付**正文最多 64 KiB，Host 按正文 UTF-8 字节计算 `content_sha256`。作者提供 64 个小写十六进制字符的 `config_sha256`。同一项目、工作、作者和 `request_id` 下，提交字段相同即返回原回执，即使复核已结束。更改字段返回冲突。查询最新状态请用 GET。
+4. **复核**决定 `accepted` 使工作进入 `ACCEPTED`。`needs_revision` 将工作版本加一并重新开放，保留旧交付，下一次提交须换请求 ID。相同复核者、版本、决定和说明可重放。
+5. **引用**只传 `source={delivery_id,version}`，必须属于同项目且已接受。相同创建者以同一工作 ID 和相同内容重放只建一次。同一交付版本对同一目标研究台和工作种类最多建一项。读新工作可从 `source` 取得原项目、工作、交付版本、内容摘要、证据等级及复核者，再用交付 ID 查原文与复核说明。
+
+### 常见失败
+
+业务错误返回 JSON，例如 `{"error":"stale_work_or_lease"}`。发生版本冲突先读回当前状态，勿自动换键重提。
+
+| HTTP | 含义或错误值 |
+|---|---|
+| 400 / 413 / 415 | 查询参数、未知请求字段或参数非法分别见 `unexpected_query`、`invalid_project_json`、`invalid_project_request`。超限为 `project_body_too_large`，非 JSON 为 `expected_json` |
+| 401 / 403 | 缺失或无效凭据，或身份与权限不足，如 `named_member_required`、`planner_creation_disabled`、`project_owner_required`、`self_review_forbidden` |
+| 404 | 项目外成员与不存在的资源同为 `project_resource_not_found`。路由关闭或未知路径为 `project_route_not_found` |
+| 409 | 绑定与准入冲突包括 `binding_revision_changed`、`manifest_version_immutable`、`manifest_changed`、`bench_paused`、`unsupported_work_kind`、`unsupported_delivery_kind` |
+| 409 | 工作及交付冲突包括 `work_not_claimable`、`stale_work_or_lease`、`request_id_conflict`、`delivery_version_changed`、`delivery_already_reviewed`、`accepted_source_version_required`、`work_id_conflict`、`source_already_linked` |
+| 500 / 503 | `internal_error`、`host_maintenance` 或 `project_service_unavailable` |
+
+## 在临时 PostgreSQL 16 上复现
+
+从仓库根目录运行，需 Rust 工具链、Bash、PostgreSQL 16 和 `pg_virtualenv`。命令创建临时集群，退出时自动清理。`PROOFMESH_REQUIRE_PG_TEST=1` 防止漏配数据库时跳过测试。
+
+```bash
+pg_virtualenv -v 16 -t bash -eu <<'SH'
+export PROOFMESH_DATABASE_URL="postgresql://${PGUSER}:${PGPASSWORD}@127.0.0.1:${PGPORT}/${PGDATABASE:-postgres}"
+export PROOFMESH_REQUIRE_PG_TEST=1
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_projects
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --test project_workbenches
+SH
+```
+
+- [PG 集成测试](../rust/crates/pm-data/tests/pg_projects.rs) 从旧版 schema 升级并重跑迁移，检查全局调度、维护开关、并发认领、租约过期、清单更新期间的重放、复核退回，以及事件写入失败时交付与租约一起回滚。
+- [HTTP 黑盒样例](../rust/crates/pm-host/tests/project_workbenches.rs) 在 `alpha` 和 `beta` 分别绑定 [725](../rust/crates/pm-host/tests/fixtures/bench-725.json) 与 [Lean 4](../rust/crates/pm-host/tests/fixtures/bench-lean4.json) 清单。`Author` 在 `alpha` 认领 `probe`，725 升版并暂停后仍按 0.1.0 提交 `probe_report`。`Plan` 接受后引用回执中的 `delivery_id` 和 `version` 创建 `theorem`。读 `/alpha/work/theorem` 应见 `OPEN`、`unverified` 和原始证据等级 `numerical`。暂停期间 `Ada` 可继续认领 Lean 任务。通过 `beta` 读取或引用同一交付均返回 404。
+
+### 复现研究台输入
+
+黑盒测试内置[一份 725 数值实验节选](../rust/crates/pm-host/tests/fixtures/bench-725-report.json)，常规 CI 无需其他仓库。可在 Linux x86_64 上把 [725 的固定提交](https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/86e38ff78014d2fa58d3cff36f1db1d92acf30df) 检出到同级目录，在 PM 根目录用 Bash 和 jq 比对。
+
+```bash
+set -eo pipefail
+lab=../ProofMesh-Bench-725
+test "$(git -C "$lab" rev-parse HEAD)" = 86e38ff78014d2fa58d3cff36f1db1d92acf30df
+cmp "$lab/bench.json" rust/crates/pm-host/tests/fixtures/bench-725.json
+cargo run -q --locked --manifest-path "$lab/rust/Cargo.toml" -p pm-parity-lab -- \
+  run "$lab/rust/crates/pm-parity-lab/tests/fixtures/reflection_small.v02.json" \
+  --max-n 1006 --split explore --timeout-secs 10 |
+  jq -S '{candidate_id,config_sha256,source_sha256,split,samples:[.rows[].N],
+          control_precondition_match,rough_control_verdict,proof_status,
+          deduction,missing_inputs,report_sha256}' |
+  cmp - rust/crates/pm-host/tests/fixtures/bench-725-report.json
+```
+
+样例的 `input_fingerprint` 取 `sha256:<config_sha256>`，其中 `config_sha256` 按研究台规范化换行后的输入计算。`report_sha256` 是研究台内部的完整报告摘要，PM 回执里的 `content_sha256` 是本次提交的节选正文（含末尾 LF）的摘要。该实验记录了负面结果，接受报告只表示认可这份记录。
+
+## 暂停、回滚与恢复
+
+1. **暂停单个研究台**前先 GET 项目。若 `parity-725` 的 `revision` 为 1，所有者向 `/{p}/benches/parity-725` PUT `{"expected_revision":1,"enabled":false}`。新建和认领返回 409 `bench_paused`。已有有效租约仍可提交，历史引用仍可读，其他绑定照常工作。若最新修订号为 2，PUT `{"expected_revision":2,"enabled":true}` 即可恢复。
+2. **关闭整个试点**时保留当前 Host 和 0016，从显式路由列表只移除 `projects`，按原有 v3 路由及兼容服务配置重启。检查项目路径返回 404 `project_route_not_found` 且未转发到兼容服务，再核对原有 v3 读写。保留迁移记录、清单、交付和事件，不删表、不执行旧版迁移。恢复时重新追加 `projects` 并重启，读回项目、工作和租约再继续。若需切换二进制，另见 [Host 回滚演练](host-rollback.md)。

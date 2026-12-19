@@ -1,0 +1,193 @@
+use super::{conflict, event, forbidden, DbResult};
+use pm_domain::projects::{Decision, Review, Submission};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, Row};
+
+pub(super) async fn submit(
+    db: &mut PgConnection,
+    p: &str,
+    w: &str,
+    actor: &str,
+    s: &Submission,
+) -> DbResult<Value> {
+    // Serialize attempts on the work row, then read receipts in a new
+    // READ COMMITTED statement. This also handles the loser of a network retry.
+    let work = sqlx::query(
+        "SELECT w.bench_id,w.manifest_version,
+            (m.manifest->'delivery_kinds') ? $3 AS supported
+        FROM pm_work_items w JOIN pm_bench_manifests m
+          ON (m.project_id,m.bench_id,m.version)=(w.project_id,w.bench_id,w.manifest_version)
+        WHERE w.project_id=$1 AND w.work_id=$2 FOR UPDATE OF w",
+    )
+    .bind(p)
+    .bind(w)
+    .bind(&s.kind)
+    .fetch_one(&mut *db)
+    .await?;
+    let previous: Option<(String, bool)> = sqlx::query_as(
+        "SELECT delivery_id,version=$5 AND lease_epoch=$6 AND kind=$7 AND input_fingerprint=$8
+            AND config_sha256=$9 AND evidence_level=$10 AND content=$11
+         FROM pm_deliveries WHERE project_id=$1 AND work_id=$2 AND author_id=$3 AND request_id=$4",
+    )
+    .bind(p)
+    .bind(w)
+    .bind(actor)
+    .bind(&s.request_id)
+    .bind(s.work_version)
+    .bind(s.lease_epoch)
+    .bind(&s.kind)
+    .bind(&s.input_fingerprint)
+    .bind(&s.config_sha256)
+    .bind(&s.evidence_level)
+    .bind(&s.content)
+    .fetch_optional(&mut *db)
+    .await?;
+    let digest = format!("{:x}", Sha256::digest(s.content.as_bytes()));
+    let delivery_id = match previous {
+        Some((_, false)) => return Err(conflict("request_id_conflict")),
+        Some((id, true)) => id,
+        None => {
+            if !work.try_get::<bool, _>("supported")? {
+                return Err(conflict("unsupported_delivery_kind"));
+            }
+            let changed = sqlx::query(
+                "UPDATE pm_work_items SET status='SUBMITTED',holder_id=NULL,expires_at=NULL
+                 WHERE project_id=$1 AND work_id=$2 AND version=$3 AND lease_epoch=$4
+                   AND status='LEASED' AND holder_id=$5 AND expires_at>clock_timestamp()",
+            )
+            .bind(p)
+            .bind(w)
+            .bind(s.work_version)
+            .bind(s.lease_epoch)
+            .bind(actor)
+            .execute(&mut *db)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(conflict("stale_work_or_lease"));
+            }
+            let id: String = sqlx::query_scalar(
+                "INSERT INTO pm_deliveries
+                (project_id, work_id, author_id, request_id, version, lease_epoch, kind,
+                 input_fingerprint, config_sha256, evidence_level, content, content_sha256)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING delivery_id",
+            )
+            .bind(p)
+            .bind(w)
+            .bind(actor)
+            .bind(&s.request_id)
+            .bind(s.work_version)
+            .bind(s.lease_epoch)
+            .bind(&s.kind)
+            .bind(&s.input_fingerprint)
+            .bind(&s.config_sha256)
+            .bind(&s.evidence_level)
+            .bind(&s.content)
+            .bind(&digest)
+            .fetch_one(&mut *db)
+            .await?;
+            event(db, p, w, actor, "delivery.submitted", Some(&id)).await?;
+            id
+        }
+    };
+    // Deliberately immutable: status and review details come from GET.
+    Ok(
+        json!({"project_id":p,"work_id":w,"work_version":s.work_version,"delivery_id":delivery_id,
+        "version":s.work_version,"bench_id":work.try_get::<String,_>("bench_id")?,
+        "manifest_version":work.try_get::<String,_>("manifest_version")?,
+        "author_id":actor,"request_id":s.request_id,"lease_epoch":s.lease_epoch,
+        "content_sha256":digest}),
+    )
+}
+
+pub(super) async fn review(
+    db: &mut PgConnection,
+    p: &str,
+    id: &str,
+    actor: &str,
+    r: &Review,
+) -> DbResult<Value> {
+    // Work is always locked before its delivery, including on the revision path.
+    let w: String = sqlx::query_scalar(
+        "SELECT w.work_id FROM pm_work_items w
+        JOIN pm_deliveries d USING(project_id,work_id)
+        WHERE d.project_id=$1 AND d.delivery_id=$2 FOR UPDATE OF w",
+    )
+    .bind(p)
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
+    let row = sqlx::query(
+        "SELECT author_id,version,review_status,reviewer_id,review_note
+        FROM pm_deliveries WHERE project_id=$1 AND delivery_id=$2 FOR UPDATE",
+    )
+    .bind(p)
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
+    if row.try_get::<String, _>("author_id")? == actor {
+        return Err(forbidden("self_review_forbidden"));
+    }
+    if row.try_get::<i64, _>("version")? != r.version {
+        return Err(conflict("delivery_version_changed"));
+    }
+    let decision = r.decision.as_str();
+    let current: String = row.try_get("review_status")?;
+    if current == "pending" {
+        sqlx::query(
+            "UPDATE pm_deliveries SET review_status=$3,reviewer_id=$4,review_note=$5
+            WHERE project_id=$1 AND delivery_id=$2",
+        )
+        .bind(p)
+        .bind(id)
+        .bind(decision)
+        .bind(actor)
+        .bind(&r.note)
+        .execute(&mut *db)
+        .await?;
+        let (kind, next, bump) = match r.decision {
+            Decision::Accepted => ("delivery.accepted", "ACCEPTED", 0_i64),
+            Decision::NeedsRevision => ("delivery.needs_revision", "OPEN", 1_i64),
+        };
+        event(db, p, &w, actor, kind, Some(id)).await?;
+        let updated = sqlx::query(
+            "UPDATE pm_work_items SET status=$4,version=version+$5
+            WHERE project_id=$1 AND work_id=$2 AND version=$3 AND status='SUBMITTED'",
+        )
+        .bind(p)
+        .bind(&w)
+        .bind(r.version)
+        .bind(next)
+        .bind(bump)
+        .execute(db)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(conflict("stale_review"));
+        }
+    } else if current != decision
+        || row.try_get::<String, _>("reviewer_id")? != actor
+        || row.try_get::<String, _>("review_note")? != r.note
+    {
+        return Err(conflict("delivery_already_reviewed"));
+    }
+    Ok(json!({"delivery_id":id,"version":r.version,"review_status":decision,"reviewer_id":actor}))
+}
+
+pub(super) async fn get(db: &mut PgConnection, p: &str, id: &str) -> DbResult<Value> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'project_id',d.project_id,'work_id',d.work_id,'bench_id',w.bench_id,
+            'manifest_version',w.manifest_version,'verification_status','unverified',
+            'delivery_id',d.delivery_id,'version',d.version,'author_id',d.author_id,
+            'request_id',d.request_id,'lease_epoch',d.lease_epoch,'kind',d.kind,
+            'input_fingerprint',d.input_fingerprint,'config_sha256',d.config_sha256,
+            'content',d.content,'content_sha256',d.content_sha256,'evidence_level',d.evidence_level,
+            'review_status',d.review_status,'reviewer_id',d.reviewer_id,'review_note',d.review_note)
+        FROM pm_deliveries d JOIN pm_work_items w USING(project_id,work_id)
+        WHERE d.project_id=$1 AND d.delivery_id=$2",
+    )
+    .bind(p)
+    .bind(id)
+    .fetch_one(db)
+    .await?)
+}

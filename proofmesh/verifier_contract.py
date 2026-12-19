@@ -209,7 +209,8 @@ def apply_execution_class(result, *, force=False, source=None):
                         or any(marker in text for marker in (
                             "out of memory", "oomkilled", "cgroup kill", "killed by cgroup", "memory limit",
                             "resource limit", "exceeded its sandbox time budget", "timed out after",
-                            "timeout expired", "time limit exceeded", "resourcelimit")))
+                            "timeout expired", "time limit exceeded", "resourcelimit",
+                            "failed to create thread")))
     if not result.guard_ok or (in_body and result.compiler_checked and not result.failure_stage and not cgroup_oom):
         execution_class = "LEAN_DIAG"
         action = "Revise the Lean proof using the attached compiler diagnostic."

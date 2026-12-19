@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone)]
 pub struct AppState {
     pub(super) service: Arc<dyn ReadService>,
+    pub(super) projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     pub(super) account_service: Arc<dyn AccountControlService>,
     pub(super) device_flow: Arc<dyn DeviceFlowControlService>,
     pub(super) trust_proxy_hops: usize,
@@ -46,6 +47,7 @@ impl AppState {
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
+            projects: None,
             account_service: Arc::new(UnwiredAccountControlService),
             device_flow: Arc::new(UnwiredDeviceFlowService),
             invite_attempts: Default::default(),
@@ -68,6 +70,14 @@ impl AppState {
             oauth: Arc::new(OAuthManager::new()),
             patrol_run_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_projects(
+        mut self,
+        projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
+    ) -> Self {
+        self.projects = projects;
+        self
     }
 
     /// Attaches the Phase 4 account/admin service boundary.
@@ -241,9 +251,12 @@ impl AppState {
     /// True when this request is answered by a Rust handler instead of the
     /// Python upstream proxy.
     ///
-    /// Mirrors the routing in [`build_router`]: only registered methods/paths
-    /// reach a native Rust handler; every other method or route falls back.
+    /// Mirrors [`build_router`]. Reserved project paths use a local handler
+    /// even when disabled so project requests never reach the legacy proxy.
     pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
+        if path == RouteGroup::Projects.path() || path.starts_with("/api/v4/projects/") {
+            return true;
+        }
         let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
         if (is_read
             && matches!(

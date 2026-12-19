@@ -1,0 +1,21 @@
+{
+  "candidate_id": "goldbach-reflection-mobius-small",
+  "config_sha256": "820f66619a2f0fdf94a934d4c3fd8c2aa7caa6f56d21c855d893798a18db3ad3",
+  "control_precondition_match": true,
+  "deduction": "No proven implication from this finite statistic to the frozen simultaneous-peak integral.",
+  "missing_inputs": [
+    "Uniform analytic estimate with constants",
+    "Lean-checked implication to the frozen node"
+  ],
+  "proof_status": "numerical",
+  "report_sha256": "8e75d81f666469bf9bef0a2d605094e681310cce349cfc5ee815964553a58890",
+  "rough_control_verdict": "negative_finding",
+  "samples": [
+    1000,
+    1002,
+    1004,
+    1006
+  ],
+  "source_sha256": "056111cea3e286891f7be1a2501abb237bff4ecbd34ed35f87d9081938fbea06",
+  "split": "explore"
+}

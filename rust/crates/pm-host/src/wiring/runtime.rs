@@ -377,6 +377,11 @@ pub(crate) async fn build_with_github(
                 }
                 _ => Arc::new(DisabledDeviceFlowService),
             };
+            let projects = Arc::new(pm_service::projects::ProjectService::new(
+                repositories.clone(),
+                operator_settings.clone(),
+                config.mcp_lease_ttl,
+            ));
             let host_settings: Arc<dyn SettingsControlService> =
                 Arc::new(HostSettingsService::new(operator_settings));
             // The Rust Host always wires the certificate queue next to the
@@ -400,6 +405,7 @@ pub(crate) async fn build_with_github(
             ));
 
             WiredServices {
+                projects: Some(projects),
                 web,
                 read,
                 account,
@@ -414,6 +420,7 @@ pub(crate) async fn build_with_github(
             }
         }
         None if config.allow_unwired => WiredServices {
+            projects: None,
             web: None,
             read: Arc::new(UnwiredReadService),
             account: Arc::new(UnwiredAccountControlService),
@@ -434,6 +441,7 @@ pub(crate) async fn build_with_github(
     };
 
     let state = AppState::new(wired.read)
+        .with_projects(wired.projects)
         .with_github_web(wired.web)
         .with_traffic(config.traffic)
         .with_account_service(wired.account)

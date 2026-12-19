@@ -818,7 +818,7 @@ pub(crate) fn parse_routes(
             return Ok(BTreeSet::new());
         }
         return Err(format!(
-            "{source} is empty; set `none` to hand every route back"
+            "{source} is empty; set `none` to disable all optional route groups"
         ));
     }
     let parts: Vec<&str> = raw.split(',').collect();

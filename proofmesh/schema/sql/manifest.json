@@ -142,6 +142,12 @@
       "name": "internal-score-ledger",
       "sql": "migrations/0012-internal-score-ledger.sql",
       "checksum": "72b21f34e31109b1931c7a4e2d41ee7db9b12e39dd524d3bd451bc158adf06f8"
+    },
+    {
+      "version": 16,
+      "name": "project-workbenches",
+      "sql": "migrations/0016-project-workbenches.sql",
+      "checksum": "c5e7f361037d7b339d2914795dbdfa3a9fe4fcc8c29e01d520e5b026464f653c"
     }
   ]
 }

@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod oauth;
 pub mod patrol;
 pub mod planner;
+pub mod projects;
 pub mod verifier;
 pub mod workbench;
 pub use account::device::{

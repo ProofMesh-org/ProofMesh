@@ -4,6 +4,10 @@ use super::*;
 pub fn build_router(state: AppState) -> Router {
     let routes = state.routes().clone();
     let mut app = Router::new()
+        .nest(
+            RouteGroup::Projects.path(),
+            routes::projects::router(routes.contains(&RouteGroup::Projects)),
+        )
         .route(
             "/auth/github/start",
             axum::routing::get(routes::github::start),

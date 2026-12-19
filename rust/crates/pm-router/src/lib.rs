@@ -98,6 +98,8 @@ pub enum RouteGroup {
     Verifiers,
     Mcp,
     Planner,
+    /// Project-scoped collaboration pilot, opt-in only.
+    Projects,
 }
 
 impl RouteGroup {
@@ -114,8 +116,8 @@ impl RouteGroup {
 
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
-    /// the #642 patrol slice, and the #726 sync-health slice).
-    pub const ALL: [Self; 18] = [
+    /// the #642 patrol slice, the #726 sync-health slice and the project pilot).
+    pub const ALL: [Self; 19] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -134,6 +136,7 @@ impl RouteGroup {
         Self::SyncHealth,
         Self::RefluxCongestion,
         Self::TaskBreaker,
+        Self::Projects,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -159,6 +162,7 @@ impl RouteGroup {
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
             Self::Planner => "/api/tasks",
+            Self::Projects => "/api/v4/projects",
         }
     }
 
@@ -184,6 +188,7 @@ impl RouteGroup {
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
             Self::Planner => "planner",
+            Self::Projects => "projects",
         }
     }
 
@@ -208,6 +213,7 @@ impl RouteGroup {
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
             "planner" => Ok(Self::Planner),
+            "projects" => Ok(Self::Projects),
             other => Err(format!("unknown route group {other:?}")),
         }
     }
@@ -231,7 +237,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 18] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 19] = RouteGroup::ALL;
 
 mod state;
 pub use state::AppState;

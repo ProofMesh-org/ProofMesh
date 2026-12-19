@@ -50,6 +50,7 @@ pub(crate) struct Query {
 }
 
 impl Query {
+    pub const PROJECTS: Self = Self::new("project_read", 2);
     pub const TASK: Self = Self::new("task_overview", 8);
     pub const TASKS: Self = Self::new("tasks", 2);
     pub const QUEUE: Self = Self::new("dispatch_queue", 2);

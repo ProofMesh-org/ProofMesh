@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "bench_id": "lean4-proof",
+  "display_name": "Lean 4 证明研究台",
+  "version": "0.1.0",
+  "work_kinds": {
+    "theorem_node": {
+      "label": "theorem_node"
+    }
+  },
+  "delivery_kinds": {
+    "leaf_proof": {
+      "auto_verify_capability": "lean4:l1",
+      "auto_accept_on_verify_pass": false
+    },
+    "decomposition": {
+      "auto_verify_capability": "lean4:l1-glue",
+      "auto_accept_on_verify_pass": false
+    }
+  }
+}

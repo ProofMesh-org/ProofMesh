@@ -1048,6 +1048,47 @@ async fn non_oom_resource_limit_uses_retry_budget() {
 }
 
 #[tokio::test]
+async fn thread_exhaustion_does_not_trigger_env_fault_cooldown() {
+    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "16g").await;
+    let diag = "libc++abi: terminating due to uncaught exception of type lean::exception: \
+                failed to create thread: Resource temporarily unavailable\n";
+    input.report.ok = false;
+    input.report.compiler_checked = false;
+    input.report.diagnostic = diag.into();
+    input.report.errors = vec![diag.into()];
+
+    for attempt_now in [101.0, 103.0] {
+        let outcome = svc
+            .complete_verification_job(&caller, &input, attempt_now)
+            .await
+            .unwrap();
+        assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+        assert!(!outcome.confirmed_oom);
+        let worker = repo.get_worker("w", attempt_now).await.unwrap().unwrap();
+        assert_eq!(worker.cooldown_until, None);
+        assert_eq!(worker.cooldown_level, 0);
+        assert_eq!(worker.cooldown_reason, None);
+        if attempt_now == 101.0 {
+            let retry = svc
+                .claim_verification_job(
+                    &caller,
+                    &ClaimJobInput {
+                        worker_id: "w".into(),
+                        backend: "lean".into(),
+                        ..Default::default()
+                    },
+                    attempt_now + 1.0,
+                )
+                .await
+                .unwrap()
+                .expect("retry attempt remains without worker cooldown");
+            input.lease_epoch = retry.lease_epoch;
+        }
+    }
+    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "FAILED"));
+}
+
+#[tokio::test]
 async fn replica_votes_do_not_spend_the_resource_retry_budget() {
     let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
     repo.seed_queue(|q| {

@@ -818,6 +818,7 @@ impl DeviceFlowControlService for DisabledDeviceFlowService {
 }
 
 struct WiredServices {
+    projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,
     read: Arc<dyn ReadService>,
     account: Arc<dyn AccountControlService>,

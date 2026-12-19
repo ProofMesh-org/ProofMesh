@@ -35,7 +35,7 @@ impl DataError {
     }
 }
 
-fn is_unavailable_sqlstate(code: Option<&str>) -> bool {
+pub(crate) fn is_unavailable_sqlstate(code: Option<&str>) -> bool {
     matches!(
         code,
         Some("08000" | "08003" | "08006" | "53300" | "57014" | "57P01" | "57P02" | "57P03")

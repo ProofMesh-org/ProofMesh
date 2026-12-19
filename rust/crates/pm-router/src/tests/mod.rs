@@ -1046,6 +1046,7 @@ async fn every_wired_group_is_registered_by_build_router() {
             RouteGroup::Verifiers
                 | RouteGroup::Mcp
                 | RouteGroup::Planner
+                | RouteGroup::Projects
                 | RouteGroup::Invites
                 | RouteGroup::ProverAgents
                 | RouteGroup::AdminControl

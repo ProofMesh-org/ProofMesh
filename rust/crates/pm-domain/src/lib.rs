@@ -169,6 +169,7 @@ mod hardware;
 mod metrics;
 pub mod patrol;
 mod planner;
+pub mod projects;
 mod proof;
 mod queue;
 mod records;
