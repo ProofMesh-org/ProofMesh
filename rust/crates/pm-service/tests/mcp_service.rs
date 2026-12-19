@@ -3602,8 +3602,3 @@ async fn planner_atomic_takeover_and_countdown_free_lease() {
     ));
     assert!(renewed["remaining_seconds"].as_f64().unwrap() >= 86399.0);
 }
-
-// ===== #725 S8: Schema v2 catalog filters + parity barrier / promotion MCP tools =====
-
-const PINNED_LEDGER_SHA256: &str =
-    "f76f4d8c61116db5c91908e96638cf31bb3052b11461dcf8a200a432b492342c";
