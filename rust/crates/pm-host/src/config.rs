@@ -279,9 +279,12 @@ impl HostConfig {
             None => load_python_member_tokens(&lookup)?,
         };
         let github_login = flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN");
+        let github_origin = lookup("PROOFMESH_ORIGIN")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION") {
             Some(_) => flag(&lookup, "PROOFMESH_OPEN_REGISTRATION"),
-            None => lookup("PROOFMESH_ORIGIN").is_some_and(|origin| {
+            None => github_origin.as_deref().is_some_and(|origin| {
                 matches!(
                     origin.trim_end_matches('/'),
                     "https://proofmesh.dwknowledge.cloud" | "https://proofmesh.goldbach.tech"
@@ -697,9 +700,7 @@ impl HostConfig {
             github_login,
             open_registration,
             github_enforced,
-            github_origin: lookup("PROOFMESH_ORIGIN")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty()),
+            github_origin,
             github_client_id,
             github_client_secret,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
