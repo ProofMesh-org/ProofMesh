@@ -62,7 +62,13 @@ pub(super) async fn obligation(
     let mut hypotheses = Vec::new();
     let deps = strings(row.try_get("depends_on")?)?;
     let mut inherited = Vec::new();
+    // One node may be both a prerequisite and a shared child. Bind it once
+    // without changing the caller's first-seen order or either graph edge.
+    let mut seen = std::collections::BTreeSet::new();
     for id in deps.iter().chain(shared) {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
         let (statement, modules) = sqlx::query_as::<_, (String, String)>(
             "SELECT statement,imports FROM nodes WHERE node_id=$1 AND task_id=$2 AND status<>'PRUNED'",
         )
