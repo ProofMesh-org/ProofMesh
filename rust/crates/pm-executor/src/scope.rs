@@ -87,7 +87,10 @@ pub(crate) fn resolve<'a>(visible: &'a str, targets: &[&'a str]) -> Option<Vec<S
             match word {
                 "namespace" | "section" | "end" if idx != 0 => return None,
                 "open" if stack.is_empty() => return None,
-                "mutual" | "export" | "protected" | "scoped" => return None,
+                "mutual" | "export" | "protected" => return None,
+                "scoped" if !(idx > 0 && tokens[idx - 1] == "open" && !stack.is_empty()) => {
+                    return None
+                }
                 "private" if !(idx == 0 && is_allowed_private_contract) => return None,
                 w if w.starts_with("proofMeshExecutorExpectedType") => return None,
                 "instance" if allowed_instance_head != Some(idx) => return None,
@@ -164,10 +167,15 @@ mod tests {
             "theorem goal : True := by trivial\ninstance : Inhabited Unit := ⟨()⟩",
             "local instance : Inhabited Unit := ⟨()⟩\ntheorem goal : True := by trivial",
             "theorem goal : True := by trivial\nexport Nat (succ)",
+            "open scoped BigOperators\ntheorem goal : True := by trivial",
+            "section\nscoped def helper : Nat := 1\ntheorem goal : True := by trivial\nend",
             "theorem goal : True := by trivial\ntheorem goal : True := by trivial",
         ] {
             assert!(resolve(invalid, &["goal"]).is_none(), "{invalid}");
         }
+        let scoped_open =
+            "section\nopen scoped BigOperators\ntheorem goal : True := by trivial\nend";
+        assert_eq!(resolve(scoped_open, &["goal"]).unwrap(), ["goal"]);
         for modifier in ["local", "local noncomputable", "noncomputable local"] {
             let text=format!("section S\n{modifier} instance : Inhabited Unit := ⟨()⟩\ntheorem goal : True := by trivial\nend S");
             assert_eq!(resolve(&text, &["goal"]).unwrap(), ["goal"]);

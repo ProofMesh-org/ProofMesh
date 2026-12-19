@@ -247,7 +247,7 @@ fn strip_comments_and_literals(source: &str) -> String {
         };
         if let Some(q) = char_quote {
             if bytes.get(q + 1) == Some(&b'\\') {
-                let mut j = q + 2;
+                let mut j = q + 3;
                 while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
                     j += 1;
                 }
@@ -712,6 +712,13 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     if !check(root)?.is_empty() {
         return Err("false positive in #[cfg(test)] block or string literal".into());
+    }
+    fs::write(
+        root.join(source),
+        "const QUOTES: [char; 2] = ['\\'', '\"'];\nuse pm_data::UnwiredRepository;\n",
+    )?;
+    if check(root)?.is_empty() {
+        return Err("escaped single-quote char literal hid forbidden import".into());
     }
     println!(
         "check_rust_layers.py --self-test: OK (1 positive + 7 negative boundary checks passed)"

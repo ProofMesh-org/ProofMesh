@@ -373,7 +373,7 @@ pub(crate) fn execute_targets(
         source.push_str("section\nset_option linter.unusedVariables false\n");
         for (idx, (target, _)) in frozen_checks.iter().enumerate() {
             source.push_str(&format!(
-                "example : proofMeshExecutorExpectedType_{idx} := {target}\n"
+                "example : proofMeshExecutorExpectedType_{idx} := @{target}\n"
             ));
         }
         source.push_str("end\n");
@@ -429,7 +429,11 @@ pub(crate) fn execute_targets(
             ver_cmd.extend([OsStr::new("env"), probe.lean.as_os_str()]);
         }
         ver_cmd.push(OsStr::new("--version"));
-        let Some(remaining) = limits.timeout.checked_sub(started.elapsed()) else {
+        let Some(remaining) = limits
+            .timeout
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+        else {
             return false;
         };
         let ver_limits = Limits {
