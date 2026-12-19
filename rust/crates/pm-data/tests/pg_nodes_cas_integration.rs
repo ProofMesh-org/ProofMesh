@@ -761,7 +761,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     assert!(skel_replay.replayed);
 
     // 9. Concurrent parent/shared-child decomposition chaos (8 workers overlapping shared nodes,
-    //    ZERO AB-BA deadlocks) + recursive CTE DAG cycle rejection.
+    //    ZERO AB-BA deadlocks) + DAG cycle rejection.
     sqlx::query(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, status, \
          priority, dispatch_enabled)
@@ -2566,6 +2566,196 @@ async fn native_verification_survives_restart_and_fences_stale_proofs() {
             }
         );
     }
+}
+
+fn graph_request(parent: &str, deps: &[&str]) -> CommitDecompositionRequest {
+    CommitDecompositionRequest {
+        operation: "submit_refinement".into(),
+        parent_node_id: parent.into(),
+        agent_id: "ada:1".into(),
+        member_key: "ada".into(),
+        lease_epoch: Some(1),
+        submission_id: Some(format!("split_{parent}")),
+        request_digest: Some(format!("digest_{parent}")),
+        glue_proof: format!("by exact {parent}_1"),
+        children: (1..=2)
+            .map(|i| ChildNodeSpec {
+                node_id: format!("{parent}_{i}"),
+                statement: "True".into(),
+                difficulty: "normal".into(),
+                depends_on: if i == 1 {
+                    deps.iter().map(|s| s.to_string()).collect()
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            })
+            .collect(),
+        now: 101.,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn decomposition_graph_checks_all_live_edges_before_dispatch_and_commit() {
+    let Some(dsn) = test_dsn() else { return };
+    let (pool, repo, schema) = native_queue(&dsn).await;
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('other','Other','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO nodes(task_id,node_id,statement,imports,status,parent_node_id,depends_on)
+        VALUES ('native','root','True','[]','OPEN',NULL,'[]'),
+               ('native','x','True','[]','DECOMPOSED',NULL,'[]'),
+               ('native','y','True','[]','DECOMPOSED',NULL,'[]'),
+               ('native','z','True','[]','OPEN','y','["root"]'),
+               ('native','old','True','[]','PRUNED',NULL,'[]'),
+               ('other','foreign_node','True','[]','OPEN',NULL,'[]'),
+               ('native','base','True','[]','OPEN',NULL,'[]')"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_edges(task_id,parent_id,child_id)
+        VALUES ('native','x','y'), ('native','base','old')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    repo.claim_node(&ClaimNodeRequest {
+        node_id: "root".into(),
+        agent_id: "ada:1".into(),
+        member_key: "ada".into(),
+        now: 100.,
+        lease_ttl_seconds: 600.,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // x -> y (shared) -> z (ordinary child) -> root (dependency).
+    for dep in ["root_1", "root", "x", "old", "missing", "foreign_node"] {
+        let request = graph_request("root", &[dep]);
+        let result = repo.commit_decomposition(&request).await;
+        assert!(
+            matches!(result, Err(DataError::Conflict(_))),
+            "{dep}: {result:?}"
+        );
+    }
+    let mut siblings = graph_request("root", &["root_2"]);
+    siblings.children[1].depends_on = vec!["root_1".into()];
+    assert!(matches!(
+        repo.commit_decomposition(&siblings).await,
+        Err(DataError::Conflict(_))
+    ));
+    let mut shared = graph_request("root", &[]);
+    shared.shared_child_ids.push("x".into());
+    assert!(matches!(
+        repo.commit_decomposition(&shared).await,
+        Err(DataError::Conflict(_))
+    ));
+    let unchanged: (String, i64, i64, i64) = sqlx::query_as(
+        "SELECT status,(SELECT count(*) FROM verification_jobs),
+          (SELECT count(*) FROM nodes WHERE parent_node_id='root'),
+          (SELECT count(*) FROM submission_receipts) FROM nodes WHERE node_id='root'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(unchanged, ("LEASED".into(), 0, 0, 0));
+
+    // While glue is pending, a new edge makes the proposed split cyclic.
+    let request = graph_request("root", &["root_2", "base", "root_2"]);
+    let channel = queue_channel_for_schema(Some(&schema));
+    let mut listener = PgQueueNotifier::connect(&pool, &channel, Duration::from_secs(4))
+        .await
+        .unwrap();
+    let change = async {
+        let event = listener.wait_for_event().await.unwrap().unwrap();
+        let id = event.payload.strip_prefix("verification_queued:").unwrap();
+        sqlx::query(r#"UPDATE nodes SET depends_on='["root"]' WHERE node_id='base'"#)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE verification_jobs SET status='DONE' WHERE job_id=$1")
+            .bind(id)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(repo.commit_decomposition(&request), change);
+    assert!(matches!(result, Err(DataError::Conflict(msg)) if msg.contains("cycle")));
+
+    // Exercise the same write transaction with an already verified caller.
+    sqlx::query("UPDATE nodes SET depends_on='[]' WHERE node_id='base'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let verified = PgRepositories::new(pool.clone());
+    let outcome = verified.commit_decomposition(&request).await.unwrap();
+    assert_eq!(outcome.status, "DECOMPOSED");
+    let deps: String = sqlx::query_scalar("SELECT depends_on FROM nodes WHERE node_id='root_1'")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(deps, r#"["root_2","base"]"#);
+    assert!(
+        verified
+            .commit_decomposition(&request)
+            .await
+            .unwrap()
+            .replayed
+    );
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn decomposition_graph_serializes_disjoint_parent_dependency_writes() {
+    let Some(dsn) = test_dsn() else { return };
+    let (pool, _, schema) = native_queue(&dsn).await;
+    let repo = PgRepositories::new(pool.clone());
+    // Independent node lock sets (a,u) and (b,v). Either split is valid
+    // alone, but together they would add a -> a_1 -> u -> b -> b_1 -> v -> a.
+    sqlx::query(
+        r#"INSERT INTO nodes(task_id,node_id,statement,imports,status,claimed_by,
+            lease_epoch,lease_expires_at,depends_on)
+        VALUES ('native','a','True','[]','LEASED','ada:1',1,600.,'[]'),
+               ('native','b','True','[]','LEASED','ada:1',1,600.,'[]'),
+               ('native','u','True','[]','OPEN',NULL,0,NULL,'["b"]'),
+               ('native','v','True','[]','OPEN',NULL,0,NULL,'["a"]')"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let a = graph_request("a", &["u"]);
+    let b = graph_request("b", &["v"]);
+    let (left, right) = tokio::join!(repo.commit_decomposition(&a), repo.commit_decomposition(&b));
+    match (left, right) {
+        (Ok(_), Err(DataError::Conflict(message))) | (Err(DataError::Conflict(message)), Ok(_)) => {
+            assert!(message.contains("cycle"))
+        }
+        other => panic!("expected exactly one commit and one cycle conflict: {other:?}"),
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), (SELECT count(*) FROM submission_receipts)
+         FROM nodes WHERE parent_node_id IS NOT NULL",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 1));
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

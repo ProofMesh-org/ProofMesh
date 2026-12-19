@@ -18,13 +18,23 @@ pub struct AssemblyNode<'a> {
 /// to empty. Process all edges, including shared children, even when a
 /// prerequisite is blocked. An iterative topological pass also bounds stack use.
 pub fn assemblable_set(nodes: &[AssemblyNode<'_>]) -> BTreeSet<String> {
+    evaluate(nodes).unwrap_or_default()
+}
+
+/// Validate a proposed live graph even when none of its proofs are ready.
+/// Share the assembly traversal so writers and readers agree on every edge.
+pub fn validate_assembly_graph(nodes: &[AssemblyNode<'_>]) -> Result<(), String> {
+    evaluate(nodes).map(|_| ())
+}
+
+fn evaluate(nodes: &[AssemblyNode<'_>]) -> Result<BTreeSet<String>, String> {
     let ids: HashMap<_, _> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (n.node_id, i))
         .collect();
     if ids.len() != nodes.len() {
-        return BTreeSet::new();
+        return Err("duplicate node ID".into());
     }
     let mut parents = vec![Vec::new(); nodes.len()];
     let mut pending = vec![0usize; nodes.len()];
@@ -34,17 +44,17 @@ pub fn assemblable_set(nodes: &[AssemblyNode<'_>]) -> BTreeSet<String> {
         let mut deps = BTreeSet::new();
         for dep in node.depends_on {
             let Some(&index) = ids.get(dep.as_str()) else {
-                return BTreeSet::new();
+                return Err(format!("dependency {dep} is not a live node in this task"));
             };
             if !deps.insert(index) {
-                return BTreeSet::new();
+                return Err(format!("duplicate dependency {dep}"));
             }
             parents[index].push(i);
             pending[i] += 1;
         }
         if let Some(parent) = node.parent_node_id {
             let Some(&index) = ids.get(parent) else {
-                return BTreeSet::new();
+                return Err(format!("missing live parent {parent}"));
             };
             parents[i].push(index);
             pending[index] += 1;
@@ -52,7 +62,7 @@ pub fn assemblable_set(nodes: &[AssemblyNode<'_>]) -> BTreeSet<String> {
         }
         for child in &node.shared_children {
             let Some(&index) = ids.get(child) else {
-                return BTreeSet::new();
+                return Err(format!("missing live shared child {child}"));
             };
             if nodes[index].parent_node_id != Some(node.node_id) {
                 parents[index].push(i);
@@ -84,7 +94,7 @@ pub fn assemblable_set(nodes: &[AssemblyNode<'_>]) -> BTreeSet<String> {
         }
     }
     if processed != nodes.len() {
-        return BTreeSet::new();
+        return Err("decomposition would introduce a DAG cycle".into());
     }
-    result
+    Ok(result)
 }

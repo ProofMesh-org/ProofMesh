@@ -1,14 +1,15 @@
 //! Atomic parent -> child proof decomposition (`pm-data::repo::nodes::decomposition`).
 //!
 //! Enforces the global acyclic lock-ordering invariant (`nodes (asc) -> tasks`):
-//! - Locks `{parent} U shared_child_ids` in strictly ascending `node_id` order.
-//! - When adding `node_edges` (`!unique_shared.is_empty()`), subsequently locks the
-//!   single `tasks` row (`FOR UPDATE`) before executing the recursive CTE DAG cycle
-//!   check, eliminating concurrent 4-node cycle races under PG READ COMMITTED.
+//! - Locks the parent, shared children and dependency targets in node ID order.
+//! - Locks the task before reading its live graph, both before queueing glue
+//!   and when committing a completed verification under READ COMMITTED.
 //! - Enforces `hole_dependencies` subset validation against parent `depends_on` and
 //!   full `keep_hole` lease governance (`GOLDBACH_STANDBY`, `GLOBAL_SCHEDULE`,
 //!   `prover_instances` draining/concurrency, `max_active_leases_per_member`, and
 //!   `KEEP_TIER_CHANGED`).
+
+mod graph;
 
 use super::runner;
 use super::{
@@ -44,6 +45,11 @@ pub(super) async fn commit_decomposition(
 ) -> Result<CommitDecompositionOutcome, DataError> {
     let started = Instant::now();
     let mut request = req.clone();
+    for child in &mut request.children {
+        // Preserve hypothesis order while removing repeated dependency IDs.
+        let mut seen = BTreeSet::new();
+        child.depends_on.retain(|id| seen.insert(id.clone()));
+    }
     loop {
         let (job_id, epoch, version) = match attempt(repo, &request).await? {
             Attempt::Committed(outcome) => return Ok(*outcome),
@@ -111,6 +117,9 @@ async fn attempt(
     lock_set.insert(req.parent_node_id.clone());
     for shared_id in &req.shared_child_ids {
         lock_set.insert(shared_id.clone());
+    }
+    for child in &req.children {
+        lock_set.extend(child.depends_on.iter().cloned());
     }
     let ordered_ids: Vec<String> = lock_set.into_iter().collect();
     let locked_rows = sqlx::query(LOCK_NODES_FOR_DECOMPOSITION)
@@ -240,25 +249,7 @@ async fn attempt(
         unique_shared.push(shared_id.clone());
     }
 
-    if !unique_shared.is_empty() {
-        let _: String =
-            sqlx::query_scalar("SELECT task_id FROM tasks WHERE task_id = $1 FOR UPDATE")
-                .bind(&parent.task_id)
-                .fetch_one(&mut *tx)
-                .await?;
-
-        let creates_cycle: bool = sqlx::query_scalar(SHARED_CHILDREN_CREATE_CYCLE)
-            .bind(&req.parent_node_id)
-            .bind(&parent.task_id)
-            .bind(unique_shared.as_slice())
-            .fetch_one(&mut *tx)
-            .await?;
-        if creates_cycle {
-            return Err(DataError::Conflict(
-                "shared_child_ids would introduce a DAG cycle".into(),
-            ));
-        }
-    }
+    graph::validate(&mut tx, &parent.task_id, req, &unique_shared).await?;
 
     let mut parent_imports = req.parent_imports.clone();
     if repo.native_verification {
@@ -706,24 +697,6 @@ SELECT EXISTS(
       AND count_counterexample IS NOT NULL
       AND count_counterexample::jsonb ->> 'disposition' = 'PENDING'
 )";
-
-const SHARED_CHILDREN_CREATE_CYCLE: &str = "
-WITH RECURSIVE ancestors(nid) AS (
-    SELECT $1::text
-    UNION
-    SELECT p.parent_id
-    FROM ancestors a
-    JOIN (
-        SELECT node_id AS child_id, parent_node_id AS parent_id
-        FROM nodes
-        WHERE task_id = $2 AND parent_node_id IS NOT NULL
-        UNION
-        SELECT child_id, parent_id
-        FROM node_edges
-        WHERE task_id = $2
-    ) p ON p.child_id = a.nid
-)
-SELECT EXISTS(SELECT 1 FROM ancestors WHERE nid = ANY($3))";
 
 const INSERT_CHILD_NODE: &str = "
 INSERT INTO nodes(

@@ -13,7 +13,7 @@
 //!    — acquired ONLY after the required `nodes` row locks when serializing
 //!    task-scoped invariants:
 //!    - `commit_verified_proof`: terminal readiness & `tasks.merge_version` bump;
-//!    - `commit_decomposition`: shared-child (`node_edges`) DAG acyclicity checks.
+//!    - `commit_decomposition`: live dependency and child graph validation.
 //!
 //! No transaction in this repository ever locks `tasks` before `nodes`.
 //! Every lease mutation enforces optimistic CAS fencing on `claimed_by`,
